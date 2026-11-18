@@ -26,13 +26,13 @@ fn windows_icon() {
 	let (mut compiler, resource) = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
 	{
 		let host = std::env::var("HOST").unwrap();
-		let sdk = find_msvc_tools::find_windows_sdk(host.split('-').next().unwrap())
-			.expect("Windows SDK is required to embed the application icon");
-		let rc = sdk
-			.path()
-			.map(|path| path.join("rc.exe"))
-			.find(|path| path.is_file())
-			.expect("Windows SDK rc.exe");
+		let rc = find_msvc_tools::find_windows_sdk(host.split('-').next().unwrap())
+			.and_then(|sdk| {
+				sdk.path()
+					.map(|path| path.join("rc.exe"))
+					.find(|path| path.is_file())
+			})
+			.unwrap_or_else(|| PathBuf::from("llvm-rc"));
 		let resource = out.join("mashcord.res");
 		let mut compiler = Command::new(rc);
 		compiler
