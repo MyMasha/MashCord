@@ -1611,13 +1611,13 @@ impl State {
 		if list.channel == next || !list.lazy || list.freshness == Freshness::Unavailable {
 			return None;
 		}
-		let next_channel = self.channel(next)?.clone();
+		let next_channel = self.channel(next)?;
 		if next_channel.guild != list.guild || matches!(next_channel.kind, 10..=12) {
 			return None;
 		}
-		let next_id = self.member_list_id(&next_channel)?;
-		let current = self.channel(list.channel)?.clone();
-		self.member_list_id(&current)
+		let next_id = self.member_list_id(next_channel)?;
+		let current = self.channel(list.channel)?;
+		self.member_list_id(current)
 			.filter(|current| current == &next_id)
 	}
 
@@ -1853,11 +1853,10 @@ impl State {
 		if before.is_none() && after.is_none() {
 			self.history_targeted = false;
 		}
-		let Some(channel) = self.selected.filter(|id| {
-			self.channels
-				.iter()
-				.any(|channel| channel.id == *id && channel.supports_text())
-		}) else {
+		let Some(channel) = self
+			.selected
+			.filter(|id| self.channel(*id).is_some_and(Channel::supports_text))
+		else {
 			self.arrived_home();
 			self.search_target = None;
 			self.reply = None;
@@ -2782,10 +2781,24 @@ impl State {
 			}
 			return;
 		}
-		// Preserve the running total through channel-create/permission bursts at guild admission.
+		// Preserve the running total through channel-create/permission bursts and message/read events
+		// that never alter channel or guild heap allocations.
 		if !matches!(
 			&envelope.event,
-			Event::ChannelCreated(_) | Event::ChannelRestored(_) | Event::Permissions(_)
+			Event::ChannelCreated(_)
+				| Event::ChannelRestored(_)
+				| Event::Permissions(_)
+				| Event::Message(_)
+				| Event::History { .. }
+				| Event::HistoryFailed { .. }
+				| Event::Patch(_)
+				| Event::Delete { .. }
+				| Event::DeleteBulk { .. }
+				| Event::SendResult { .. }
+				| Event::Edited { .. }
+				| Event::Pinned { .. }
+				| Event::ReadState(_)
+				| Event::Reactions(_)
 		) {
 			self.navigation_index.bytes.set(None);
 		}
@@ -2884,10 +2897,14 @@ impl State {
 			self.clear_search();
 		}
 		let previous_channel = self.selected;
-		let previous_tail = matches!(
-			&envelope.event,
-			Event::History { .. } | Event::Message(_) | Event::Patch(_) | Event::SendResult { .. }
-		)
+		let previous_tail = (self.history_before.is_some()
+			&& matches!(
+				&envelope.event,
+				Event::History { .. }
+					| Event::Message(_)
+					| Event::Patch(_)
+					| Event::SendResult { .. }
+			))
 		.then(|| self.timeline.iter().next_back().map(|message| message.id))
 		.flatten();
 		let incoming_tail = match &envelope.event {
@@ -3249,7 +3266,15 @@ impl State {
 					self.server_settings.notification_default_changed = true;
 				}
 				if let Some(index) = self.guilds.iter().position(|guild| guild.id == patch.id) {
-					let previous = self.guilds[index].clone();
+					let previous = {
+						let guild = &self.guilds[index];
+						(
+							guild.default_message_notifications,
+							guild.name.clone(),
+							guild.icon.clone(),
+							guild.banner.clone(),
+						)
+					};
 					let guild = &mut self.guilds[index];
 					match patch.default_message_notifications {
 						Patch::Value(level) => {
@@ -3278,7 +3303,13 @@ impl State {
 					if self.navigation_bytes() + self.permissions.bytes()
 						> model::account::MAX_BYTES
 					{
-						self.guilds[index] = previous;
+						let guild = &mut self.guilds[index];
+						(
+							guild.default_message_notifications,
+							guild.name,
+							guild.icon,
+							guild.banner,
+						) = previous;
 						self.navigation_index.bytes.set(None);
 						self.fail(auth::Failure::Capacity);
 						return;
@@ -3723,10 +3754,7 @@ impl State {
 					|| request != self.request
 					|| !self.history_pending
 					|| !self.can_read_history(channel)
-					|| !self
-						.channels
-						.iter()
-						.any(|loaded| loaded.id == channel && loaded.supports_text())
+					|| !self.channel(channel).is_some_and(Channel::supports_text)
 				{
 					return;
 				}
@@ -3944,9 +3972,9 @@ impl State {
 				// A card must never keep showing a reply that no longer exists.
 				self.thread_previews.forget(channel, &[id]);
 				if let Some(channel) = self
-					.channels
-					.iter_mut()
-					.find(|c| c.id == channel && c.last_message == Some(id))
+					.channel_index(channel)
+					.and_then(|index| self.channels.get_mut(index))
+					.filter(|c| c.last_message == Some(id))
 				{
 					self.read_state.activity.observe_latest(channel.id, id);
 					channel.last_message = None;
@@ -3990,9 +4018,9 @@ impl State {
 					self.forget_pending_replies(channel, &ids);
 				}
 				if let Some(channel) = self
-					.channels
-					.iter_mut()
-					.find(|c| c.id == channel && c.last_message.is_some_and(|id| ids.contains(&id)))
+					.channel_index(channel)
+					.and_then(|index| self.channels.get_mut(index))
+					.filter(|c| c.last_message.is_some_and(|id| ids.contains(&id)))
 					&& let Some(id) = channel.last_message.take()
 				{
 					self.read_state.activity.observe_latest(channel.id, id);

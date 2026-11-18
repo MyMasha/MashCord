@@ -2237,28 +2237,31 @@ pub(crate) fn validate_effects(effects: &[HostEffect], manifest: &Manifest) -> R
 
 impl AudioSettingsSnapshot {
 	pub fn validate(&self) -> Result<(), Error> {
-		AudioSettingsPatch {
-			input_percent: Some(self.input_percent),
-			output_percent: Some(self.output_percent),
-			push_to_talk: Some(self.push_to_talk),
-			input_profile: Some(self.input_profile.clone()),
-			suppression: Some(self.suppression.clone()),
-			suppression_level: Some(self.suppression_level),
-			echo_cancellation: Some(self.echo_cancellation),
-			automatic_gain: Some(self.automatic_gain),
-			sensitivity_db: self.sensitivity_db,
-			open_microphone: self.sensitivity_db.is_none(),
+		if self.input_percent > 200
+			|| self.output_percent > 200
+			|| !matches!(
+				self.input_profile.as_str(),
+				"voice_isolation" | "studio" | "custom"
+			) || !matches!(self.suppression.as_str(), "off" | "rnnoise" | "webrtc")
+			|| self.suppression_level > 3
+			|| self
+				.sensitivity_db
+				.is_some_and(|value| !(-80..=0).contains(&value))
+		{
+			return Err(Error::Invalid);
 		}
-		.validate()
+		Ok(())
 	}
 }
 impl OwnPresenceSnapshot {
 	pub fn validate(&self) -> Result<(), Error> {
-		OwnPresencePatch {
-			status: Some(self.status.clone()),
-			custom_status: Some(self.custom_status.clone()),
-			clear_after_seconds: None,
+		if !matches!(
+			self.status.as_str(),
+			"online" | "idle" | "dnd" | "invisible"
+		) || self.custom_status.trim() != self.custom_status
+		{
+			return Err(Error::Invalid);
 		}
-		.validate()
+		action_text(&self.custom_status, 128, false, true)
 	}
 }

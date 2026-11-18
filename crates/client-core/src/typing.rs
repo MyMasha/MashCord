@@ -235,15 +235,34 @@ impl State {
 		Some(crate::Command::Typing { channel })
 	}
 	pub(crate) fn typing_message(&mut self, message: &model::Message) {
-		if message.author.id.0 == 0 || !session_cache::Timeline::valid_message(message) {
+		if message.author.id.0 == 0 {
+			return;
+		}
+		let is_owner = self
+			.user
+			.as_ref()
+			.is_some_and(|owner| owner.id == message.author.id);
+		let has_sent = is_owner
+			&& self
+				.typing
+				.sent
+				.iter()
+				.any(|slot| slot.is_some_and(|(at, _)| at == message.channel));
+		let has_user = self.typing.channel == Some(message.channel)
+			&& self
+				.typing
+				.users
+				.iter()
+				.any(|slot| slot.is_some_and(|(id, _)| id == message.author.id));
+		let has_direct = self.typing.direct.iter().any(|slot| {
+			slot.is_some_and(|(at, id, _)| at == message.channel && id == message.author.id)
+		});
+		if !(has_sent || has_user || has_direct) || !session_cache::Timeline::valid_message(message)
+		{
 			return;
 		}
 		// Discord ends the sender's indicator when their message arrives; so does sending ours.
-		if self
-			.user
-			.as_ref()
-			.is_some_and(|owner| owner.id == message.author.id)
-		{
+		if has_sent {
 			for slot in &mut self.typing.sent {
 				if slot.is_some_and(|(at, _)| at == message.channel) {
 					*slot = None;

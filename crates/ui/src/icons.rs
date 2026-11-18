@@ -400,8 +400,8 @@ fn decoded() -> egui::ColorImage {
 
 /// Upload the atlas for `ctx` during application creation, outside the render callback.
 pub fn install(ctx: &egui::Context) {
-	let _ = layer(ctx, 64);
-	let _ = layer(ctx, 32);
+	let _ = layer_id(ctx, 64);
+	let _ = layer_id(ctx, 32);
 }
 
 #[derive(Clone, Default)]
@@ -409,19 +409,32 @@ struct AtlasLayers {
 	cells: Vec<(u32, TextureHandle)>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct AtlasIds {
+	cells: [(u32, Option<egui::TextureId>); LAYER_CELLS.len()],
+	rows: f32,
+}
+
 fn source_image() -> &'static ColorImage {
 	static SOURCE: OnceLock<ColorImage> = OnceLock::new();
 	SOURCE.get_or_init(decoded)
 }
 
-fn layer(ctx: &egui::Context, cell: u32) -> TextureHandle {
-	let id = egui::Id::unique(TEXTURE_KEY);
-	if let Some(layers) = ctx.data(|data| data.get_temp::<AtlasLayers>(id))
+fn layer_id(ctx: &egui::Context, cell: u32) -> (egui::TextureId, f32) {
+	let ids_key = egui::Id::unique("phosphor-icon-ids");
+	if let Some(ids) = ctx.data(|data| data.get_temp::<AtlasIds>(ids_key))
+		&& let Some((_, Some(texture_id))) = ids.cells.iter().find(|(stored, _)| *stored == cell)
+	{
+		return (*texture_id, ids.rows);
+	}
+	let handles_key = egui::Id::unique(TEXTURE_KEY);
+	let source = source_image();
+	let rows = source.resolution()[1] as f32 / CELL;
+	if let Some(layers) = ctx.data(|data| data.get_temp::<AtlasLayers>(handles_key))
 		&& let Some((_, texture)) = layers.cells.iter().find(|(stored, _)| *stored == cell)
 	{
-		return texture.clone();
+		return (texture.id(), rows);
 	}
-	let source = source_image();
 	let longest = source.resolution()[0].max(source.resolution()[1]) as u32;
 	let edge = (longest / CELL as u32) * cell;
 	let image = crate::resample::downscale_filter(
@@ -430,14 +443,25 @@ fn layer(ctx: &egui::Context, cell: u32) -> TextureHandle {
 		image::imageops::FilterType::Triangle,
 	);
 	let texture = ctx.load_texture("Phosphor Icons 2.1.1", image, egui::TextureOptions::LINEAR);
+	let texture_id = texture.id();
 	ctx.data_mut(|data| {
-		let mut layers = data.get_temp::<AtlasLayers>(id).unwrap_or_default();
+		let mut layers = data
+			.get_temp::<AtlasLayers>(handles_key)
+			.unwrap_or_default();
 		if !layers.cells.iter().any(|(stored, _)| *stored == cell) {
-			layers.cells.push((cell, texture.clone()));
+			layers.cells.push((cell, texture));
 		}
-		data.insert_temp(id, layers);
+		let mut ids = AtlasIds {
+			cells: [(0, None); LAYER_CELLS.len()],
+			rows,
+		};
+		for (slot, (stored, handle)) in ids.cells.iter_mut().zip(layers.cells.iter()) {
+			*slot = (*stored, Some(handle.id()));
+		}
+		data.insert_temp(handles_key, layers);
+		data.insert_temp(ids_key, ids);
 	});
-	texture
+	(texture_id, rows)
 }
 
 /// Paint `icon` centred in `rect` with `color`.
@@ -447,11 +471,10 @@ pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
 	let drawn = size * (CELL / GLYPH);
 	let rect = Rect::from_center_size(rect.center(), Vec2::splat(drawn)).round_to_pixels(ppp);
 	let cell = crate::resample::covering_edge(drawn * ppp, &LAYER_CELLS);
-	let texture = layer(painter.ctx(), cell);
+	let (texture_id, rows) = layer_id(painter.ctx(), cell);
 	let index = icon.cell();
 	let col = (index % COLUMNS) as f32;
 	let row = (index / COLUMNS) as f32;
-	let rows = source_image().resolution()[1] as f32 / CELL;
 	let mut uv = Rect::from_min_max(
 		egui::pos2(col / COLUMNS as f32, row / rows),
 		egui::pos2((col + 1.0) / COLUMNS as f32, (row + 1.0) / rows),
@@ -459,7 +482,7 @@ pub fn paint(painter: &egui::Painter, icon: Icon, rect: Rect, color: Color32) {
 	if icon == Icon::Forward {
 		std::mem::swap(&mut uv.min.x, &mut uv.max.x);
 	}
-	painter.image(texture.id(), rect, uv, color);
+	painter.image(texture_id, rect, uv, color);
 }
 
 /// `icon` as an atom, so widgets built from atoms (buttons, combo boxes) can show it beside text.

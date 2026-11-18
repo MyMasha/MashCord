@@ -51,13 +51,12 @@ static ENTRIES: OnceLock<Vec<(&'static str, usize)>> = OnceLock::new();
 
 fn entries() -> &'static [(&'static str, usize)] {
 	ENTRIES.get_or_init(|| {
-		INDEX
-			.lines()
-			.map(|line| {
-				let (text, index) = line.split_once('\t').expect("bundled emoji index");
-				(text, index.parse().expect("bundled atlas cell"))
-			})
-			.collect()
+		let mut entries = Vec::with_capacity(VECTOR_COUNT);
+		for line in INDEX.lines() {
+			let (text, index) = line.split_once('\t').expect("bundled emoji index");
+			entries.push((text, index.parse().expect("bundled atlas cell")));
+		}
+		entries
 	})
 }
 

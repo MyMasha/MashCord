@@ -144,6 +144,15 @@ impl PrimaryGuildDto {
 		})
 	}
 }
+fn truncate_chars(mut s: String, max_chars: usize) -> String {
+	if s.len() > max_chars
+		&& let Some((index, _)) = s.char_indices().nth(max_chars)
+	{
+		s.truncate(index);
+		s.shrink_to_fit();
+	}
+	s
+}
 impl UserDto {
 	pub fn into_model(self) -> User {
 		let primary_guild = self
@@ -165,12 +174,7 @@ impl UserDto {
 				model::AccountKind::Human
 			},
 			id: self.id,
-			name: self
-				.global_name
-				.unwrap_or(self.username)
-				.chars()
-				.take(128)
-				.collect(),
+			name: truncate_chars(self.global_name.unwrap_or(self.username), 128),
 			avatar: self.avatar.filter(|hash| model::valid_avatar_hash(hash)),
 			webhook: false,
 			discriminator: self
@@ -810,7 +814,7 @@ impl Ready {
 						stickers
 					}),
 					id: g.id,
-					name: g.name.chars().take(128).collect(),
+					name: truncate_chars(g.name, 128),
 					icon: g.icon.filter(|hash| model::valid_avatar_hash(hash)),
 					banner: g.banner.filter(|hash| model::valid_avatar_hash(hash)),
 				}
@@ -1069,6 +1073,13 @@ impl MessageDto {
 		{
 			author.kind = model::AccountKind::App;
 		}
+		let (author_nick, author_roles) = match self.member {
+			Some(member) => (
+				member.nick.map(|nick| truncate_chars(nick, 128)),
+				member.roles,
+			),
+			None => (None, Vec::new()),
+		};
 		let has_poll = self.poll.is_some();
 		Message {
 			poll: self.poll.and_then(|poll| poll.0),
@@ -1092,13 +1103,8 @@ impl MessageDto {
 			channel: self.channel_id,
 			author,
 			content: self.content,
-			author_nick: self.member.as_ref().and_then(|member| {
-				member
-					.nick
-					.as_ref()
-					.map(|nick| nick.chars().take(128).collect())
-			}),
-			author_roles: self.member.map_or_else(Vec::new, |member| member.roles),
+			author_nick,
+			author_roles,
 			mention_roles: self.mention_roles,
 			mention_everyone: self.mention_everyone,
 			suppress_notifications: self.flags & (1 << 12) != 0,
@@ -1158,21 +1164,22 @@ pub struct PatchDto {
 }
 impl PatchDto {
 	pub fn into_model(self) -> MessagePatch {
+		let poll_extra = match &self.poll {
+			Patch::Absent => Patch::Absent,
+			Patch::Null => Patch::Null,
+			Patch::Value(_) => Patch::Value(true),
+		};
 		MessagePatch {
-			poll: match &self.poll {
+			poll: match self.poll {
 				Patch::Absent => Patch::Absent,
 				Patch::Null => Patch::Null,
-				Patch::Value(poll) => Patch::Value(poll.0.clone()),
+				Patch::Value(poll) => Patch::Value(poll.0),
 			},
 			sticker_items: stickers::items_patch(&self.sticker_items, &self.stickers),
 			flags: self.flags.clone(),
 			application_id: self.application_id,
 			extra_content: model::ExtraContentPatch {
-				poll: match self.poll {
-					Patch::Absent => Patch::Absent,
-					Patch::Null => Patch::Null,
-					Patch::Value(_) => Patch::Value(true),
-				},
+				poll: poll_extra,
 				sticker_items: match &self.sticker_items {
 					Patch::Absent => Patch::Absent,
 					Patch::Null => Patch::Null,
@@ -1917,7 +1924,7 @@ impl MemberItem {
 				let mut member = model::Member {
 					roles: m.roles,
 					user,
-					nick: m.nick.map(|n| n.chars().take(128).collect()),
+					nick: m.nick.map(|n| truncate_chars(n, 128)),
 					custom_status: presence
 						.as_ref()
 						.filter(|p| p.status != "offline")

@@ -35,10 +35,11 @@ pub struct Timeline {
 }
 impl Timeline {
 	pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Message> {
-		self.messages
-			.iter()
-			.filter(|(id, _)| !self.deleted.contains(id))
-			.filter_map(|(_, message)| message.as_ref())
+		let check_deleted = self.preserve_deleted_messages && !self.deleted.is_empty();
+		self.messages.iter().filter_map(move |(id, message)| {
+			let message = message.as_ref()?;
+			(!check_deleted || !self.deleted.contains(id)).then_some(message)
+		})
 	}
 	pub fn get(&self, id: Id) -> Option<&Message> {
 		self.get_display(id).filter(|_| !self.is_deleted(id))
@@ -139,10 +140,18 @@ impl Timeline {
 		true
 	}
 	pub fn len(&self) -> usize {
-		self.iter().count()
+		if !self.preserve_deleted_messages || self.deleted.is_empty() {
+			self.payload_count
+		} else {
+			self.iter().count()
+		}
 	}
 	pub fn is_empty(&self) -> bool {
-		self.iter().next().is_none()
+		if !self.preserve_deleted_messages || self.deleted.is_empty() {
+			self.payload_count == 0
+		} else {
+			self.iter().next().is_none()
+		}
 	}
 	/// Reading positions, including ID-only placeholders for previously loaded messages.
 	pub fn row_ids(&self) -> impl DoubleEndedIterator<Item = Id> {
@@ -218,7 +227,8 @@ impl Timeline {
 		live: bool,
 		older: bool,
 	) -> Result<(), &'static str> {
-		self.observe_deleted_reference(&message)?;
+		let initial_bytes = message.bytes();
+		self.observe_deleted_reference_with_bytes(&message, initial_bytes)?;
 		if self.deleted.contains(&message.id) {
 			return Ok(());
 		}
@@ -226,16 +236,19 @@ impl Timeline {
 			self.remember(message.id)?;
 		}
 		let mut message = message;
+		let mut bytes_dirty = false;
 		message.reply_deleted |= matches!(message.kind, 19 | 23)
 			&& message.reply_to.is_some_and(|target| {
 				target.0 != 0 && target < message.id && self.is_deleted(target)
 			});
 		if let Some(patch) = self.patches.get(&message.id) {
 			apply_patch(&mut message, patch);
+			bytes_dirty = true;
 		} else if !live && self.changed.contains(&message.id) {
 			return Ok(());
 		}
 		if let Some(previous) = self.get(message.id) {
+			bytes_dirty = true;
 			if let (Some(next), Some(old)) = (&mut message.poll, &previous.poll) {
 				next.retain_results(old);
 			}
@@ -269,7 +282,11 @@ impl Timeline {
 						|| previous.author_nick != message.author_nick,
 				);
 		}
-		self.bytes += message.bytes();
+		self.bytes += if bytes_dirty {
+			message.bytes()
+		} else {
+			initial_bytes
+		};
 		match self.messages.insert(message.id, Some(message)) {
 			Some(Some(old)) => self.bytes -= old.bytes(),
 			_ => self.payload_count += 1,
@@ -290,7 +307,10 @@ impl Timeline {
 	}
 	/// Shared admission check for an atomic history page and a single message.
 	pub fn valid_message(message: &Message) -> bool {
-		message.bytes() <= MAX_BYTES
+		Self::valid_message_with_bytes(message, message.bytes())
+	}
+	fn valid_message_with_bytes(message: &Message, bytes: usize) -> bool {
+		bytes <= MAX_BYTES
 			&& message.poll.as_ref().is_none_or(|poll| poll.valid())
 			&& (!message.reply_deleted
 				|| (matches!(message.kind, 19 | 23)
@@ -319,7 +339,14 @@ impl Timeline {
 	/// Preserve explicit deletion knowledge even when a correlated response must
 	/// not replace the source's newer loaded body.
 	pub fn observe_deleted_reference(&mut self, message: &Message) -> Result<(), &'static str> {
-		if !Self::valid_message(message) {
+		self.observe_deleted_reference_with_bytes(message, message.bytes())
+	}
+	fn observe_deleted_reference_with_bytes(
+		&mut self,
+		message: &Message,
+		bytes: usize,
+	) -> Result<(), &'static str> {
+		if !Self::valid_message_with_bytes(message, bytes) {
 			return Err("Message exceeds safe capacity");
 		}
 		if message.reply_deleted
@@ -407,59 +434,61 @@ impl Timeline {
 			apply_patch(&mut message, &patch);
 			self.insert(message, true, false)?;
 		} else if self.loading {
-			if self.patches.get(&patch.id).is_some_and(|previous| {
-                matches!((&previous.edited, &patch.edited), (Patch::Value(old), Patch::Value(new)) if new < old)
-            }) {
-                return Ok(());
-            }
-			let bytes = self.patch_bytes;
-			let mut merged = self
-				.patches
-				.get(&patch.id)
-				.cloned()
-				.unwrap_or_else(|| patch.clone());
-			if !matches!(patch.poll, Patch::Absent) {
-				merged.poll = patch.poll;
-			}
-			if !matches!(patch.flags, Patch::Absent) {
-				merged.flags = patch.flags;
-			}
-			if !matches!(patch.sticker_items, Patch::Absent) {
-				merged.sticker_items = patch.sticker_items;
-			}
-			if !matches!(patch.components, Patch::Absent) {
-				merged.components = patch.components;
-			}
-			if !matches!(patch.application_id, Patch::Absent) {
-				merged.application_id = patch.application_id;
-			}
-			if !matches!(patch.content, Patch::Absent) {
-				merged.content = patch.content;
-			}
-			if !matches!(patch.reactions, Patch::Absent) {
-				merged.reactions = patch.reactions;
-			}
-			if !matches!(patch.mentions, Patch::Absent) {
-				merged.mentions = patch.mentions;
-			}
-			if !matches!(patch.edited, Patch::Absent) {
-				merged.edited = patch.edited;
-			}
-			if !matches!(patch.embeds, Patch::Absent) {
-				merged.embeds = patch.embeds;
-			}
-			if !matches!(patch.attachments, Patch::Absent) {
-				merged.attachments = patch.attachments;
-			}
-			if !matches!(patch.embeds_suppressed, Patch::Absent) {
-				merged.embeds_suppressed = patch.embeds_suppressed;
-			}
-			merged.extra_content.merge(&patch.extra_content);
-			let replaced = self.patches.get(&patch.id).map_or(0, patch_bytes);
-			if bytes - replaced + patch_bytes(&merged) > 1024 * 1024 {
+			let (merged, replaced) = if let Some(previous) = self.patches.get(&patch.id) {
+				if matches!(
+					(&previous.edited, &patch.edited),
+					(Patch::Value(old), Patch::Value(new)) if new < old
+				) {
+					return Ok(());
+				}
+				let replaced = patch_bytes(previous);
+				let mut merged = previous.clone();
+				if !matches!(patch.poll, Patch::Absent) {
+					merged.poll = patch.poll;
+				}
+				if !matches!(patch.flags, Patch::Absent) {
+					merged.flags = patch.flags;
+				}
+				if !matches!(patch.sticker_items, Patch::Absent) {
+					merged.sticker_items = patch.sticker_items;
+				}
+				if !matches!(patch.components, Patch::Absent) {
+					merged.components = patch.components;
+				}
+				if !matches!(patch.application_id, Patch::Absent) {
+					merged.application_id = patch.application_id;
+				}
+				if !matches!(patch.content, Patch::Absent) {
+					merged.content = patch.content;
+				}
+				if !matches!(patch.reactions, Patch::Absent) {
+					merged.reactions = patch.reactions;
+				}
+				if !matches!(patch.mentions, Patch::Absent) {
+					merged.mentions = patch.mentions;
+				}
+				if !matches!(patch.edited, Patch::Absent) {
+					merged.edited = patch.edited;
+				}
+				if !matches!(patch.embeds, Patch::Absent) {
+					merged.embeds = patch.embeds;
+				}
+				if !matches!(patch.attachments, Patch::Absent) {
+					merged.attachments = patch.attachments;
+				}
+				if !matches!(patch.embeds_suppressed, Patch::Absent) {
+					merged.embeds_suppressed = patch.embeds_suppressed;
+				}
+				merged.extra_content.merge(&patch.extra_content);
+				(merged, replaced)
+			} else {
+				(patch, 0)
+			};
+			let merged_bytes = patch_bytes(&merged);
+			if self.patch_bytes - replaced + merged_bytes > 1024 * 1024 {
 				return Err("Pending patch byte budget exceeded; reload required");
 			}
-			self.patch_bytes = bytes - replaced + patch_bytes(&merged);
+			self.patch_bytes = self.patch_bytes - replaced + merged_bytes;
 			self.patches.insert(merged.id, merged);
 		}
 		Ok(())

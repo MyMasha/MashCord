@@ -496,13 +496,13 @@ impl Avatars {
 			}
 		}
 	}
-	fn remember_source(&mut self, key: &str, image: &ColorImage) {
+	fn remember_source(&mut self, key: &str, image: &Arc<ColorImage>) {
 		let edge = image.resolution()[0].max(image.resolution()[1]);
 		if key.starts_with("emoji-") || edge == 0 || edge > SOURCE_EDGE {
 			return;
 		}
 		let bytes = image.pixels().len() * 4;
-		if let Some(old) = self.sources.insert(key.to_owned(), Arc::new(image.clone())) {
+		if let Some(old) = self.sources.insert(key.to_owned(), Arc::clone(image)) {
 			self.source_bytes = self.source_bytes.saturating_sub(old.pixels().len() * 4);
 		}
 		self.source_bytes += bytes;
@@ -664,6 +664,7 @@ impl Avatars {
 			self.no_animations.insert(key);
 			return;
 		};
+		let image = Arc::new(image);
 		self.attempts.remove(&key);
 		self.failed.remove(&key);
 		self.forget_raster(&key);
@@ -702,7 +703,11 @@ impl Avatars {
 				.1
 				.byte_size();
 		}
-		let texture = ctx.load_texture("service-image", image, egui::TextureOptions::LINEAR);
+		let texture = ctx.load_texture(
+			"service-image",
+			egui::ImageData::Color(image),
+			egui::TextureOptions::LINEAR,
+		);
 		*bytes += texture.byte_size();
 		self.revision += 1;
 		textures.insert(key, (Instant::now(), texture));

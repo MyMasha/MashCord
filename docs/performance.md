@@ -1,5 +1,55 @@
 # Performance findings
 
+## Core reducer, Wasm extension cache, and UI/GPU hot-path optimizations
+
+Compared baseline `910af906` with this branch using locked Rust 1.99.1 `--release` builds on
+Linux 6.12.105+ x86-64 (2 vCPU Intel Xeon Platinum 8481C @ 2.70 GHz, 7.8 GiB RAM). Each
+`replay-bench` workload ran one warmup invocation followed by five measured invocations;
+`extensions --example benchmark` ran its built-in warmup followed by 5 cold (`parse_package` +
+`invoke`) and 100 repeated `invoke` samples on `message-delete-protector.mashcord-extension`
+(256,659 package bytes, 89,113 Wasm bytes); `ui` startup and memory workloads ran with
+`--release --locked -- --ignored --nocapture --test-threads=1`.
+
+```sh
+cargo run --release --locked -p extensions --example benchmark
+cargo run --release --locked -p replay-bench
+cargo run --release --locked -p replay-bench -- --wide-channels
+cargo run --release --locked -p replay-bench -- --navigation
+cargo run --release --locked -p replay-bench -- --ack-reconciliation
+cargo test --release --locked -p ui --test startup_memory -- --ignored --nocapture --test-threads=1
+cargo test --release --locked -p ui --lib -- animation_memory_workload --ignored --nocapture
+cargo test --release --locked -p ui --lib -- idle_artwork_workload --ignored --nocapture
+```
+
+| Synthetic workload / metric | Baseline `910af906` | After | Delta |
+| --- | ---: | ---: | ---: |
+| `extensions` `invoke_median_us` (n=100) | 1,521 µs | 108 µs | −1,413 µs (−92.9%, 14.1× faster) |
+| `extensions` `parse_plus_invoke_median_us` (n=5) | 3,294 µs | 1,304 µs | −1,990 µs (−60.4%, 2.5× faster) |
+| `replay-bench --wide-channels` (10k msgs, 20,001 channels), median | 84.20 ms | 8.51 ms | −75.69 ms (−89.9%, 9.9× faster) |
+| `replay-bench --ack-reconciliation` bulk reads (8 × 1,024 channels), median | 50.05 ms | 4.14 ms | −45.91 ms (−91.7%, 12.1× faster) |
+| `replay-bench --ack-reconciliation` partial reads (8 reads), median | 122.19 µs | 85.51 µs | −36.68 µs (−30.0%) |
+| `replay-bench` default (100,000 events), median | 82.27 ms | 75.56 ms | −6.71 ms (−8.2%) |
+| `replay-bench --navigation` select median / p95 (10,000 selects) | 313 ns / 341 ns | 310 ns / 340 ns | −3 ns / −1 ns |
+| `ui` `settled_font_frames` (5 samples), median | 39.219 ms | 35.096 ms | −4.123 ms (−10.5%) |
+| `ui` `font_install` (5 samples), median | 0.010 ms | 0.010 ms | 0.000 ms |
+| `ui` `emoji_install` (5 samples), median / max | 47.121 ms / 62.327 ms | 48.236 ms / 50.559 ms | +1.115 ms / −11.768 ms |
+| `ui` `animation_memory_workload` peak / settled retained | 111.7 MiB / 46.3 MiB | 111.7 MiB / 46.3 MiB | 0.0 MiB / 0.0 MiB |
+| `ui` `idle_artwork_workload` peak / settled bytes | 2,097,152 B / 0 B | 2,097,152 B / 0 B | 0 B / 0 B |
+
+The reducer and cache improvements come from replacing $O(N)$ channel scans and navigation-byte
+recomputations on message/history/delete/read-state events with $O(\log N)$ indexed lookups and
+cached navigation byte totals, consolidating `Activity::ack_local`, `Activity::ack` and bulk ACK
+reconciliation (`Activity::ack_local_bulk`) into single-pass scans, short-circuiting typing checks
+before full message validation, avoiding zero-truncation string reallocations during wire DTO
+conversion, and caching up to `MAX_PLUGINS` (8) compiled Wasm modules (`<= 2 MiB` total) in a
+thread-local LRU cache while creating a fresh fuel- and memory-bounded `wasmi::Store` on every
+invocation. UI and GPU hot paths share `Arc<egui::ColorImage>` across avatar source caching and
+texture upload, cache `TextureId` values for icon atlas painting, reuse a cached `wgpu::TextureView`
+for GPU video frame uploads, and avoid rebuilding `gif_favorites` on every frame when unchanged.
+Desktop package measurements (`cargo xtask package`) and live GPU/window traces were not collected
+on this headless Linux host because `graphene-gobject-1.0` (`webkit2gtk`/`gtk4` system pkg-config
+dependency) and a display server are not installed in the container environment.
+
 ## Voice connection ping
 
 Compared `5a11f95b` with the voice ping change using locked Rust 1.99.1 release builds

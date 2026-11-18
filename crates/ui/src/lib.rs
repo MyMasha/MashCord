@@ -1785,6 +1785,7 @@ impl MessagingUi {
 			.attach(ui, ("people", guild_or_channel, list.request), area)
 			.show_rows(ui, MEMBER_ROW, row_count, |ui, range| {
 				visible = range.clone();
+				let now = std::time::Instant::now();
 				for index in range {
 					let slot = if lazy {
 						state.member_slot(index).or_else(|| {
@@ -1935,7 +1936,7 @@ impl MessagingUi {
 								);
 								// Members typing in the open channel, as Discord's member list shows.
 								if state
-									.typing_users(std::time::Instant::now())
+									.typing_users(now)
 									.any(|typist| typist == member.user.id)
 								{
 									profiles::typing_badge(ui, avatar.rect, status, colors.sidebar);
@@ -4886,12 +4887,20 @@ impl MessagingUi {
 		name_styles::set_enabled(self.cosmetics.name_styles);
 		role_names::set_gradients(!self.cosmetics.solid_names);
 		let cosmetics_refresh = state.set_profile_cosmetics(self.cosmetics);
-		self.timeline.download.gif_favorites = state
-			.gifs
-			.favorites
-			.iter()
-			.map(|gif| gif.url.clone())
-			.collect();
+		if self.timeline.download.gif_favorites.len() != state.gifs.favorites.len()
+			|| !state
+				.gifs
+				.favorites
+				.iter()
+				.all(|gif| self.timeline.download.gif_favorites.contains(&gif.url))
+		{
+			self.timeline.download.gif_favorites = state
+				.gifs
+				.favorites
+				.iter()
+				.map(|gif| gif.url.clone())
+				.collect();
+		}
 		crate::scroll::apply_preferences(ui.ctx(), self.reading_preferences);
 		let diagnostics_chords: Vec<model::KeyChord> = self
 			.keybinds
