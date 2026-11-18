@@ -1,0 +1,9 @@
+[Flatpak Ref]
+Name=cz.viceverse.mashcord
+Branch=master
+Title=MashCord
+Comment=Fast, secure and lightweight native Discord client
+Icon=https://viceverse-cz.github.io/MashCord/icons/mashcord.png
+Url=https://viceverse-cz.github.io/MashCord/flatpak/repo
+RuntimeRepo=https://flathub.org/repo/flathub.flatpakrepo
+IsRuntime=false

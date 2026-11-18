@@ -1,0 +1,552 @@
+{
+  "api_version": 1,
+  "entries": [
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "forest-piano",
+        "name": "Forest Piano",
+        "version": "1.0.0",
+        "author": "Atsukoro",
+        "license": "CC0-1.0",
+        "source": "https://konachan.com/post/show/375564",
+        "kind": "theme",
+        "capabilities": [],
+        "actions": []
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/themes/forest-piano.mashcord-extension",
+      "sha256": "95b0300c0d7704ba15b0dfb903dc5a3afbff37ff5acf39831c472be591fe4c4f",
+      "download_bytes": 6452656,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/forest-piano.png",
+        "sha256": "f3e8df1046c03eeed4a477530c5dec114ee582caa0ec4bb28e24b4131b8ce29f",
+        "download_bytes": 147517
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "mashcord-forest",
+        "name": "Forest",
+        "version": "1.0.0",
+        "author": "MashCord contributors",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/ViceVerse-cz/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/themes/forest.mashcord-extension",
+      "sha256": "8170563e1245da19afdaa4cf6c18e036118c45835b34fc22ed930a50d97d2c95",
+      "download_bytes": 984,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/forest.png",
+        "sha256": "a55d6c1dedee9e9696bd7a634aca41977f20eb428580d32da12a0dc477b543a9",
+        "download_bytes": 66398
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "golden-theme",
+        "name": "Golden Theme",
+        "version": "1.0.0",
+        "author": "a1.lol",
+        "license": "MIT",
+        "source": "https://github.com/ViceVerse-cz/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/themes/golden.mashcord-extension",
+      "sha256": "80bfe2c317cdbdfaa3c2f911b60583615b2b840350bed90d4e6ad86dd88b6bef",
+      "download_bytes": 1210,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/golden.png",
+        "sha256": "1e9df1eaf7fe9906d9088924403f8cf4f4cd71527ce0af97681c600704536a1b",
+        "download_bytes": 66164
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "black-theme",
+        "name": "BlackTheme",
+        "version": "1.1.0",
+        "author": "a1.lol",
+        "license": "MIT",
+        "source": "https://github.com/ViceVerse-cz/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/themes/katana.mashcord-extension",
+      "sha256": "d3e4bb7f76d5f1ca2f694e8d03dcda5a8844c2b5c4692d051b9e55c50584c0c3",
+      "download_bytes": 678,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/katana.png",
+        "sha256": "693726039bd2edac1d44bdaa624c7b2bb3cf3e5245b87316a925418902097b06",
+        "download_bytes": 66257
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "mashcord-latte",
+        "name": "Latte",
+        "version": "1.0.0",
+        "author": "MashCord contributors",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/ViceVerse-cz/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/themes/latte.mashcord-extension",
+      "sha256": "02efcc73fc5ea6f01dce8d87f44c08ef90a3c25d0e24da7aa9a25c1a63c34c4f",
+      "download_bytes": 982,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/latte.png",
+        "sha256": "3c0a7016eb6994d1be6fb27368a06cd717657f4a042db7647255d7cbd6387275",
+        "download_bytes": 65904
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "mashcord-midnight",
+        "name": "Midnight",
+        "version": "1.0.0",
+        "author": "MashCord contributors",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/ViceVerse-cz/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/themes/midnight.mashcord-extension",
+      "sha256": "11c1e5efbbb0844bc6d1f33d6fc156c969c5ad467e7167ddd6b420ecdfa769a2",
+      "download_bytes": 988,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/midnight.png",
+        "sha256": "81eb4c6bd634cc7e624a7d9714ae2503e8e05260470b7ff0af63daa3e0a98c16",
+        "download_bytes": 65740
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "obsidian-theme",
+        "name": "Obsidian Theme",
+        "version": "1.0.0",
+        "author": "a1.lol",
+        "license": "MIT",
+        "source": "https://github.com/ViceVerse-cz/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/themes/obsidian.mashcord-extension",
+      "sha256": "986a6536b8453556721356aa09daf76d5f0870d48f74446cfd98793315b5b9bf",
+      "download_bytes": 1245,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/obsidian.png",
+        "sha256": "8860202e554147302139d5664714d65bdf6b94e8729228d4937a25c55f405588",
+        "download_bytes": 66162
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "mashcord-ocean",
+        "name": "Ocean",
+        "version": "1.0.0",
+        "author": "MashCord contributors",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/ViceVerse-cz/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/themes/ocean.mashcord-extension",
+      "sha256": "b7f830f072aa5667641ecf057309ce7479eb1e4eb485ef535202895db4169a61",
+      "download_bytes": 648,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/ocean.png",
+        "sha256": "7fd9532d983c52ec9f86a345d23e2c6822597ca29a34833958be816e0bcc1913",
+        "download_bytes": 85376
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "mashcord-rose",
+        "name": "Rose",
+        "version": "1.0.0",
+        "author": "MashCord contributors",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/ViceVerse-cz/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/themes/rose.mashcord-extension",
+      "sha256": "34b914b73cb26c60e6810b5bf3429d2d12d2a30e8200097e17ef1d5e48b0ef73",
+      "download_bytes": 980,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/rose.png",
+        "sha256": "c5b3380a76863535afb52314db03240cf86f481e7805f73ac3cd6789a404980b",
+        "download_bytes": 65114
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "soft-white",
+        "name": "Soft White Theme",
+        "version": "1.0.0",
+        "author": "a1.lol",
+        "license": "CC0-1.0",
+        "source": "https://github.com/ViceVerse-cz/MashCord",
+        "kind": "theme",
+        "capabilities": [],
+        "actions": []
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/themes/soft-white.mashcord-extension",
+      "sha256": "4d0b6553150103a0c0abf213b7ad0e77b00f28f8a6816bfa45b5fefe18520a62",
+      "download_bytes": 5860518,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/soft-white.png",
+        "sha256": "dbe0d64360c5eba021b03122cae6776a9f05585f5335c47580684e7d3ac73e60",
+        "download_bytes": 110890
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "teal-theme",
+        "name": "Teal Theme",
+        "version": "1.0.0",
+        "author": "a1.lol",
+        "license": "MIT",
+        "source": "https://github.com/ViceVerse-cz/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/themes/teal.mashcord-extension",
+      "sha256": "64e7443af650548f3a81facf86783dbb28792b9a076e05514a04e1d4a761cc76",
+      "download_bytes": 1234,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/teal.png",
+        "sha256": "07f686309198ce01ddf28bbc9e1d07b91fac27949e4e4c769c3c88e084b6c36c",
+        "download_bytes": 65843
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "api-proxy",
+        "name": "API Proxy",
+        "version": "1.0.0",
+        "author": "MashCord contributors",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/ViceVerse-cz/MashCord-extensions/tree/main/plugins/api-proxy",
+        "kind": "plugin",
+        "capabilities": [
+          "api_proxy",
+          "storage"
+        ],
+        "actions": [
+          {
+            "id": "open",
+            "label": "Configure API proxy",
+            "surface": "panel"
+          },
+          {
+            "id": "apply",
+            "label": "Apply API proxy",
+            "surface": "panel"
+          },
+          {
+            "id": "activate",
+            "label": "Restore API proxy",
+            "surface": "activation"
+          }
+        ]
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/plugins/packages/api-proxy.mashcord-extension",
+      "sha256": "042c4778ce46e489196ef0705d2cbfc3ccc6567dce8c6e281b39dac21994d07e",
+      "download_bytes": 916806,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/api-proxy.png",
+        "sha256": "3764a08ea4cfda49a365bdf79480b61753130c6cf623083ef64410a88ddb64a1",
+        "download_bytes": 69881
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "custom-rpc",
+        "name": "Custom Rich Presence",
+        "version": "1.0.0",
+        "author": "MashCord contributors",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/ViceVerse-cz/MashCord-extensions/tree/main/plugins/custom-rpc",
+        "kind": "plugin",
+        "capabilities": [
+          "rich_presence",
+          "storage"
+        ],
+        "actions": [
+          {
+            "id": "open",
+            "label": "Edit rich presence",
+            "surface": "panel"
+          },
+          {
+            "id": "preview",
+            "label": "Preview changes",
+            "surface": "panel"
+          },
+          {
+            "id": "apply",
+            "label": "Apply presence",
+            "surface": "panel"
+          },
+          {
+            "id": "stop",
+            "label": "Stop presence",
+            "surface": "panel"
+          },
+          {
+            "id": "reset",
+            "label": "Reset draft",
+            "surface": "panel"
+          },
+          {
+            "id": "activate",
+            "label": "Restore saved presence",
+            "surface": "activation"
+          }
+        ]
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/plugins/packages/custom-rpc.mashcord-extension",
+      "sha256": "f90a6507d71c4b2cd0767563454c91f10da684afc149c0e19675828095383028",
+      "download_bytes": 406502,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/custom-rpc.png",
+        "sha256": "32a89d15bce3c35b0d2d176f4a0fc2c30dc1be01bdd0db6a634910fdacb1bac9",
+        "download_bytes": 43030
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "external-search-tools",
+        "name": "External Search Tools",
+        "version": "1.0.3",
+        "author": "Equicord/Vencord contributors; MashCord port contributors",
+        "license": "GPL-3.0-or-later",
+        "source": "https://github.com/ViceVerse-cz/MashCord/tree/main/extensions/plugins/external-search-tools",
+        "kind": "plugin",
+        "capabilities": [
+          "selected_message",
+          "external_navigation",
+          "storage"
+        ],
+        "actions": [
+          {
+            "id": "translate",
+            "label": "Translate message in browser",
+            "surface": "message"
+          },
+          {
+            "id": "search",
+            "label": "Search message text in browser",
+            "surface": "message"
+          },
+          {
+            "id": "open",
+            "label": "Configure external search tools",
+            "surface": "panel"
+          },
+          {
+            "id": "save",
+            "label": "Save external search tools",
+            "surface": "panel"
+          }
+        ]
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/plugins/packages/external-search-tools.mashcord-extension",
+      "sha256": "61ede7a18aed3526ded79d8bb1207346d7019480420c7eb6154e44999faeefb9",
+      "download_bytes": 1856773,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f"
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "message-delete-protector",
+        "name": "Message delete protector",
+        "version": "1.0.0",
+        "author": "MashCord contributors",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/ViceVerse-cz/MashCord",
+        "kind": "plugin",
+        "capabilities": [
+          "deleted_messages"
+        ],
+        "actions": [
+          {
+            "id": "activate",
+            "label": "Protect loaded messages",
+            "surface": "activation"
+          }
+        ]
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/plugins/packages/message-delete-protector.mashcord-extension",
+      "sha256": "13d1b03042338ee8e7b24be91f946e8354ad88224248edcf1b21bd0486dc41a5",
+      "download_bytes": 256659,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f",
+      "preview": {
+        "url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/previews/message-delete-protector.png",
+        "sha256": "729063ad60d977fef21d630e07e09677ce07836b1a6bd18d447c3541af5a938c",
+        "download_bytes": 65905
+      }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "offline-composer-tools",
+        "name": "Offline Composer Tools",
+        "version": "1.0.2",
+        "author": "Equicord/Vencord contributors; MashCord port contributors",
+        "license": "GPL-3.0-or-later",
+        "source": "https://github.com/ViceVerse-cz/MashCord/tree/main/extensions/plugins/offline-composer-tools",
+        "kind": "plugin",
+        "capabilities": [
+          "composer"
+        ],
+        "actions": [
+          {
+            "id": "clear-urls",
+            "label": "Clear URL trackers",
+            "surface": "composer"
+          },
+          {
+            "id": "unindent",
+            "label": "Unindent code blocks",
+            "surface": "composer"
+          },
+          {
+            "id": "convert-units",
+            "label": "Convert units",
+            "surface": "composer"
+          },
+          {
+            "id": "transform-text",
+            "label": "Transform text",
+            "surface": "composer"
+          },
+          {
+            "id": "character-count",
+            "label": "Character count",
+            "surface": "composer"
+          }
+        ]
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/plugins/packages/offline-composer-tools.mashcord-extension",
+      "sha256": "2c455a1da86ed1775b07bdcc93da444b6aa5fc2e5484efea2b85d4fd6a101a22",
+      "download_bytes": 1160511,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f"
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "text-commands",
+        "name": "Text Commands",
+        "version": "1.0.1",
+        "author": "Equicord/Vencord contributors; MashCord port contributors",
+        "license": "GPL-3.0-or-later",
+        "source": "https://github.com/ViceVerse-cz/MashCord/tree/main/extensions/plugins/text-commands",
+        "kind": "plugin",
+        "capabilities": [
+          "composer",
+          "storage"
+        ],
+        "actions": [
+          {
+            "id": "open",
+            "label": "Edit text replacements and tags",
+            "surface": "panel"
+          },
+          {
+            "id": "save-rule",
+            "label": "Save replacement rule",
+            "surface": "panel"
+          },
+          {
+            "id": "delete-rule",
+            "label": "Delete replacement rule",
+            "surface": "panel"
+          },
+          {
+            "id": "save-tag",
+            "label": "Save tag",
+            "surface": "panel"
+          },
+          {
+            "id": "delete-tag",
+            "label": "Delete tag",
+            "surface": "panel"
+          },
+          {
+            "id": "load-rule",
+            "label": "Load selected replacement rule",
+            "surface": "panel"
+          },
+          {
+            "id": "load-tag",
+            "label": "Load selected tag",
+            "surface": "panel"
+          },
+          {
+            "id": "apply-replacements",
+            "label": "Apply replacement rules",
+            "surface": "composer"
+          },
+          {
+            "id": "expand-tag",
+            "label": "Expand tag in draft",
+            "surface": "composer"
+          }
+        ]
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/plugins/packages/text-commands.mashcord-extension",
+      "sha256": "c642983d4726fabe8a81847491e0898f114f9bbd9c5d6d669806b3386687ec34",
+      "download_bytes": 601866,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f"
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "view-raw-message",
+        "name": "ViewRaw — safe message view",
+        "version": "1.0.1",
+        "author": "Equicord/Vencord contributors; MashCord port contributors",
+        "license": "GPL-3.0-or-later",
+        "source": "https://github.com/ViceVerse-cz/MashCord/tree/main/extensions/plugins/view-raw-message",
+        "kind": "plugin",
+        "capabilities": [
+          "selected_message"
+        ],
+        "actions": [
+          {
+            "id": "view-raw",
+            "label": "View raw message text",
+            "surface": "message"
+          }
+        ]
+      },
+      "release_url": "https://raw.githubusercontent.com/ViceVerse-cz/MashCord/3abae434ebd9545fdbed044613653f917a27c19f/extensions/plugins/packages/view-raw-message.mashcord-extension",
+      "sha256": "56fcef13c8c3768ca6fc5d3a3524a6b5a8b05c540b1c055ce8e5268dff0b13fe",
+      "download_bytes": 1363707,
+      "source_commit": "3abae434ebd9545fdbed044613653f917a27c19f"
+    }
+  ]
+}

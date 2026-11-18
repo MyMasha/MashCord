@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MashCord
+Comment=Experimental unofficial native Discord client
+Exec=mashcord
+Icon=mashcord
+StartupWMClass=cz.viceverse.mashcord
+Terminal=false
+Categories=Network;InstantMessaging;
