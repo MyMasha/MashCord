@@ -190,7 +190,12 @@ pub fn debug_check() {
 			"Inter"
 		);
 		assert!(fonts.definitions().font_data.contains_key("Noto Sans CJK"));
-		assert!(!fonts.definitions().font_data.contains_key("MashCord Custom"));
+		assert!(
+			!fonts
+				.definitions()
+				.font_data
+				.contains_key("MashCord Custom")
+		);
 	});
 	let collection = ctx.fonts(|fonts| {
 		fonts.definitions().font_data["Noto Sans CJK"]

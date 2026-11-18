@@ -207,10 +207,13 @@ impl Worker {
 				finished_ready.store(false, Ordering::Release);
 				// The desktop only shows the latest status, which a later stop overwrites.
 				// Name the cause once so a share that ends by itself is never a mystery.
-				if std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|value| value == "1") {
+				if std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|value| value == "1")
+				{
 					match &result {
 						Ok(()) => eprintln!("[MashCord voice Screen] capture_stopped=ok"),
-						Err(reason) => eprintln!("[MashCord voice Screen] capture_stopped={reason}"),
+						Err(reason) => {
+							eprintln!("[MashCord voice Screen] capture_stopped={reason}")
+						}
 					}
 				}
 				let _ = complete.try_send(result);

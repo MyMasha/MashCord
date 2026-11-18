@@ -611,7 +611,8 @@ fn event_effects_allow_granted_storage_and_appearance_without_unsolicited_ui() {
 /// The published Custom RPC package through the real offline sandbox.
 #[test]
 fn custom_rpc_package_preserves_drafts_and_controls_presence() {
-	let bytes = include_bytes!("../../../extensions/plugins/packages/custom-rpc.mashcord-extension");
+	let bytes =
+		include_bytes!("../../../extensions/plugins/packages/custom-rpc.mashcord-extension");
 	let package = parse_package(bytes).expect("package validates");
 	let mut input = Invocation {
 		action: "open".into(),

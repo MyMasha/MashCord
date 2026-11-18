@@ -156,7 +156,8 @@ const VIDEO_SLOTS: usize = Video::CameraSendDrops as usize + 1;
 /// Opt-in only; media callbacks do no additional atomic work when diagnostics are off.
 pub(crate) fn enabled() -> bool {
 	static ENABLED: OnceLock<bool> = OnceLock::new();
-	*ENABLED.get_or_init(|| std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|v| v == "1"))
+	*ENABLED
+		.get_or_init(|| std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|v| v == "1"))
 }
 
 /// Dimensions of delivered pictures only. The packed key sorts by pixel count and retains

@@ -34,11 +34,15 @@ for data, mutate in (
         raise AssertionError("invalid extension accepted")
 # Equicord-derived packages distribute both source and full GPL text in an inert
 # Wasm custom section. The section does not introduce imports or executable behavior.
-expected_gpl = (catalog.ROOT / "licenses/Equicord-GPL-3.0.txt").read_bytes()
+expected_gpl = (catalog.ROOT / "licenses/Equicord-GPL-3.0.txt").read_bytes().replace(b"\r\n", b"\n")
 for stem in ["offline-composer-tools", "text-commands", "view-raw-message", "external-search-tools"]:
     packaged = json.loads((catalog.ROOT / f"plugins/packages/{stem}.mashcord-extension").read_bytes())
     wasm = bytes(packaged["wasm"])
-    licenses = [payload for name, payload in pack.custom_sections(wasm) if name == pack.LICENSE_SECTION]
+    licenses = [
+        payload.replace(b"\r\n", b"\n")
+        for name, payload in pack.custom_sections(wasm)
+        if name == pack.LICENSE_SECTION
+    ]
     assert licenses == [expected_gpl], stem
     assert pack.embed_license(wasm, expected_gpl) == wasm
 

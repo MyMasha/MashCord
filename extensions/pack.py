@@ -64,7 +64,7 @@ def embed_license(wasm, license_bytes):
         raise ValueError("license text must not be empty")
     existing = [payload for name, payload in custom_sections(wasm) if name == LICENSE_SECTION]
     if existing:
-        if existing == [license_bytes]:
+        if [p.replace(b"\r\n", b"\n") for p in existing] == [license_bytes.replace(b"\r\n", b"\n")]:
             return wasm
         raise ValueError(f"Wasm already contains a different {LICENSE_SECTION} section")
     name = LICENSE_SECTION.encode("utf-8")

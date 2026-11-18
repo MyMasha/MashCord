@@ -52,8 +52,7 @@ mod native {
 	const READ_ERROR: &str = "Could not read the Windows startup setting.";
 	const WRITE_ERROR: &str = "Could not update the Windows startup setting.";
 	const PATH_ERROR: &str = "This executable path cannot be registered for Windows startup.";
-	const INVALID_ENTRY: &str =
-		"The MashCord startup entry does not match this application. Turn startup on to replace it.";
+	const INVALID_ENTRY: &str = "The MashCord startup entry does not match this application. Turn startup on to replace it.";
 
 	pub fn load() -> Result<Settings, &'static str> {
 		let executable = std::env::current_exe().map_err(|_| PATH_ERROR)?;
@@ -169,7 +168,9 @@ mod native {
 			let executable = Path::new(r"C:\Program Files\MashCord\mashcord.exe");
 			for minimized in [false, true] {
 				let command = startup_command(executable, minimized).unwrap();
-				assert!(command.starts_with(r#""C:\Program Files\MashCord\mashcord.exe" --autostart"#));
+				assert!(
+					command.starts_with(r#""C:\Program Files\MashCord\mashcord.exe" --autostart"#)
+				);
 				assert_eq!(
 					parse_command(&command, executable),
 					Ok(Settings {
