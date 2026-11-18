@@ -135,24 +135,24 @@ pub(crate) fn complete_shortcode(
 pub(crate) fn standard() -> &'static [(&'static str, &'static str)] {
 	static ENTRIES: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
 	ENTRIES.get_or_init(|| {
-		NAMES
-			.lines()
-			.map(|line| line.split_once('\t').expect("bundled emoji name"))
-			.collect()
+		let mut entries = Vec::with_capacity(4009);
+		for line in NAMES.lines() {
+			entries.push(line.split_once('\t').expect("bundled emoji name"));
+		}
+		entries
 	})
 }
 
 pub(crate) fn discord_names() -> &'static [(&'static str, &'static str, &'static str)] {
 	static ENTRIES: OnceLock<Vec<(&'static str, &'static str, &'static str)>> = OnceLock::new();
 	ENTRIES.get_or_init(|| {
-		DISCORD_NAMES
-			.lines()
-			.map(|line| {
-				let (text, names) = line.split_once('\t').expect("bundled Discord emoji");
-				let (primary, aliases) = names.split_once('\t').expect("bundled Discord names");
-				(text, primary, aliases)
-			})
-			.collect()
+		let mut entries = Vec::with_capacity(4009);
+		for line in DISCORD_NAMES.lines() {
+			let (text, names) = line.split_once('\t').expect("bundled Discord emoji");
+			let (primary, aliases) = names.split_once('\t').expect("bundled Discord names");
+			entries.push((text, primary, aliases));
+		}
+		entries
 	})
 }
 

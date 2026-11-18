@@ -6,6 +6,50 @@ use wasmi::{
 
 const MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const FUEL: u64 = 10_000_000;
+const MAX_CACHED_MODULES: usize = crate::MAX_PLUGINS;
+const MAX_CACHED_MODULE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Default)]
+struct ModuleCache {
+	entries: std::collections::VecDeque<(Box<[u8]>, Engine, Module)>,
+	bytes: usize,
+}
+
+impl ModuleCache {
+	fn get(&mut self, wasm: &[u8]) -> Option<(Engine, Module)> {
+		let index = self
+			.entries
+			.iter()
+			.position(|(cached, _, _)| cached.as_ref() == wasm)?;
+		let entry = self.entries.remove(index)?;
+		let result = (entry.1.clone(), entry.2.clone());
+		self.entries.push_back(entry);
+		Some(result)
+	}
+
+	fn insert(&mut self, wasm: &[u8], engine: Engine, module: Module) {
+		if wasm.len() > MAX_CACHED_MODULE_BYTES {
+			return;
+		}
+		if self.get(wasm).is_some() {
+			return;
+		}
+		while self.entries.len() >= MAX_CACHED_MODULES
+			|| self.bytes + wasm.len() > MAX_CACHED_MODULE_BYTES
+		{
+			let Some((evicted, _, _)) = self.entries.pop_front() else {
+				break;
+			};
+			self.bytes = self.bytes.saturating_sub(evicted.len());
+		}
+		self.bytes += wasm.len();
+		self.entries.push_back((wasm.into(), engine, module));
+	}
+}
+
+std::thread_local! {
+	static MODULE_CACHE: std::cell::RefCell<ModuleCache> = std::cell::RefCell::new(ModuleCache::default());
+}
 
 fn engine() -> Engine {
 	let mut config = Config::default();
@@ -38,10 +82,22 @@ fn module(engine: &Engine, bytes: &[u8]) -> Result<Module, Error> {
 	Ok(module)
 }
 
-pub(crate) fn validate_module(bytes: &[u8]) -> Result<(), Error> {
+fn instantiate_cached(bytes: &[u8]) -> Result<(Store<StoreLimits>, Instance), Error> {
+	if bytes.len() > MAX_MODULE_BYTES {
+		return Err(Error::Limit);
+	}
+	if let Some((engine, module)) = MODULE_CACHE.with(|cache| cache.borrow_mut().get(bytes)) {
+		return instantiate(&engine, &module);
+	}
 	let engine = engine();
 	let module = module(&engine, bytes)?;
-	instantiate(&engine, &module).map(|_| ())
+	let instance = instantiate(&engine, &module)?;
+	MODULE_CACHE.with(|cache| cache.borrow_mut().insert(bytes, engine, module));
+	Ok(instance)
+}
+
+pub(crate) fn validate_module(bytes: &[u8]) -> Result<(), Error> {
+	instantiate_cached(bytes).map(|_| ())
 }
 
 // Classify only engine-owned codes: never surface Wasm-provided text or input/output bytes.
@@ -107,9 +163,7 @@ pub fn invoke(package: &Package, input: &Invocation) -> Result<Output, Error> {
 	if bytes.len() > MAX_IO_BYTES {
 		return Err(Error::InputLimit);
 	}
-	let engine = engine();
-	let module = module(&engine, &package.wasm)?;
-	let (mut store, instance) = instantiate(&engine, &module)?;
+	let (mut store, instance) = instantiate_cached(&package.wasm)?;
 	let memory = instance.get_memory(&store, "memory").ok_or(Error::Module)?;
 	let alloc = instance
 		.get_typed_func::<i32, i32>(&store, "mashcord_alloc")
@@ -146,4 +200,47 @@ pub fn invoke(package: &Package, input: &Invocation) -> Result<Output, Error> {
 			other => other,
 		})?;
 	Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn module_cache_enforces_entry_and_byte_bounds_with_lru_eviction() {
+		let package = crate::parse_package(include_bytes!(
+			"../../../extensions/plugins/packages/message-delete-protector.mashcord-extension"
+		))
+		.expect("bundled package parses");
+		let engine = engine();
+		let compiled = module(&engine, &package.wasm).expect("valid module");
+
+		let mut cache = ModuleCache::default();
+		for id in 0..=(MAX_CACHED_MODULES as u8 + 2) {
+			let mut key = package.wasm.clone();
+			key.push(id);
+			cache.insert(&key, engine.clone(), compiled.clone());
+			assert!(cache.entries.len() <= MAX_CACHED_MODULES);
+			assert!(cache.bytes <= MAX_CACHED_MODULE_BYTES);
+		}
+		// Touch the oldest surviving key so it moves to the back of the LRU queue.
+		let oldest_surviving = {
+			let mut key = package.wasm.clone();
+			key.push(3);
+			key
+		};
+		assert!(cache.get(&oldest_surviving).is_some());
+		let mut replacement = package.wasm.clone();
+		replacement.push(99);
+		cache.insert(&replacement, engine.clone(), compiled.clone());
+		assert!(
+			cache.get(&oldest_surviving).is_some(),
+			"recently accessed module should survive eviction"
+		);
+
+		let oversized = vec![0_u8; MAX_CACHED_MODULE_BYTES + 1];
+		let before_bytes = cache.bytes;
+		cache.insert(&oversized, engine, compiled);
+		assert_eq!(cache.bytes, before_bytes);
+	}
 }

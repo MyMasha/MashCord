@@ -75,11 +75,19 @@ impl Activity {
 		self.notifications.retain(|n| n.channel != channel);
 	}
 	pub(crate) fn delete(&mut self, channel: Id, message: Id) {
-		self.observed
-			.retain(|(c, id, ..)| (*c, *id) != (channel, message));
-		self.notifications
-			.retain(|n| (n.channel, n.message) != (channel, message));
-		if self.observed_counts.contains_key(&channel) {
+		let mut removed = false;
+		if !self.observed.is_empty() {
+			self.observed.retain(|(c, id, ..)| {
+				let keep = (*c, *id) != (channel, message);
+				removed |= !keep;
+				keep
+			});
+		}
+		if !self.notifications.is_empty() {
+			self.notifications
+				.retain(|n| (n.channel, n.message) != (channel, message));
+		}
+		if removed && self.observed_counts.contains_key(&channel) {
 			self.recount(channel);
 		}
 	}
@@ -90,26 +98,36 @@ impl Activity {
 	pub(crate) fn set_count(&mut self, channel: Id, count: u32) {
 		self.counts.insert(channel, count);
 	}
-	/// Prune read observations/alerts and count only proven service contributions removed.
-	fn retain_unread(&mut self, channel: Id, message: Option<Id>) -> u32 {
-		let mut acknowledged = 0;
-		self.observed
-			.retain(|(c, id, _, covered, service_mention)| {
-				let keep = *c != channel || message.is_none_or(|read| *id > read);
-				if !keep && *covered && *service_mention {
-					acknowledged += 1;
-				}
-				keep
-			});
-		self.notifications
-			.retain(|n| n.channel != channel || message.is_none_or(|read| n.message > read));
-		acknowledged
-	}
 
 	/// HTTP success removes known acknowledged mentions without discarding unknown service
 	/// activity. The monotonic high water prevents stale latest metadata clearing the baseline.
 	pub(crate) fn ack_local(&mut self, channel: Id, message: Id, latest: Option<Id>) {
-		let acknowledged = self.retain_unread(channel, Some(message));
+		let mut acknowledged = 0;
+		let mut counts = (0, 0);
+		if !self.observed.is_empty() {
+			self.observed
+				.retain(|(c, id, mention, covered, service_mention)| {
+					if *c != channel {
+						return true;
+					}
+					if *id > message {
+						if !*covered {
+							counts.0 += 1;
+							counts.1 += u32::from(*mention);
+						}
+						true
+					} else {
+						if *covered && *service_mention {
+							acknowledged += 1;
+						}
+						false
+					}
+				});
+		}
+		if !self.notifications.is_empty() {
+			self.notifications
+				.retain(|n| n.channel != channel || n.message > message);
+		}
 		if let Some(count) = self.counts.get_mut(&channel) {
 			*count = count.saturating_sub(acknowledged);
 		}
@@ -117,30 +135,104 @@ impl Activity {
 		if latest.is_some_and(|latest| latest <= message) {
 			self.counts.remove(&channel);
 		}
-		self.recount(channel);
+		if counts.0 == 0 {
+			self.observed_counts.remove(&channel);
+		} else {
+			self.observed_counts.insert(channel, counts);
+		}
+	}
+
+	/// Reconcile a confirmed multi-channel HTTP acknowledgement in a single pass over observed activity.
+	pub(crate) fn ack_local_bulk(&mut self, targets: &BTreeMap<Id, (Id, Option<Id>)>) {
+		if targets.len() == 1 {
+			if let Some((&channel, &(message, latest))) = targets.iter().next() {
+				self.ack_local(channel, message, latest);
+			}
+			return;
+		}
+		let mut stats: BTreeMap<Id, (u32, u32, u32)> = BTreeMap::new();
+		if !self.observed.is_empty() {
+			self.observed
+				.retain(|(c, id, mention, covered, service_mention)| {
+					let Some(&(message, _)) = targets.get(c) else {
+						return true;
+					};
+					if *id > message {
+						if !*covered {
+							let entry = stats.entry(*c).or_default();
+							entry.1 += 1;
+							entry.2 += u32::from(*mention);
+						}
+						true
+					} else {
+						if *covered && *service_mention {
+							stats.entry(*c).or_default().0 += 1;
+						}
+						false
+					}
+				});
+		}
+		if !self.notifications.is_empty() {
+			self.notifications.retain(|n| {
+				targets
+					.get(&n.channel)
+					.is_none_or(|&(message, _)| n.message > message)
+			});
+		}
+		for (&channel, &(message, latest)) in targets {
+			let (acknowledged, unread, mentions) = stats.get(&channel).copied().unwrap_or_default();
+			if let Some(count) = self.counts.get_mut(&channel) {
+				*count = count.saturating_sub(acknowledged);
+			}
+			let latest = latest.max(self.high_water.get(&channel).copied());
+			if latest.is_some_and(|latest| latest <= message) {
+				self.counts.remove(&channel);
+			}
+			if unread == 0 {
+				self.observed_counts.remove(&channel);
+			} else {
+				self.observed_counts.insert(channel, (unread, mentions));
+			}
+		}
 	}
 
 	/// Apply a Gateway count while retaining bounded per-message evidence for later local reads.
 	pub(crate) fn ack(&mut self, channel: Id, message: Option<Id>, count: Option<u32>) {
-		self.retain_unread(channel, message);
+		let covered_value = count.is_some();
+		let mut counts = (0, 0);
+		if !self.observed.is_empty() {
+			self.observed.retain_mut(|(c, id, mention, covered, _)| {
+				if *c != channel {
+					return true;
+				}
+				if message.is_none_or(|read| *id > read) {
+					*covered = covered_value;
+					if !covered_value {
+						counts.0 += 1;
+						counts.1 += u32::from(*mention);
+					}
+					true
+				} else {
+					false
+				}
+			});
+		}
+		if !self.notifications.is_empty() {
+			self.notifications
+				.retain(|n| n.channel != channel || message.is_none_or(|read| n.message > read));
+		}
 		// The service count includes messages after this ACK. Avoid counting those twice.
 		if let Some(count) = count {
 			self.counts.insert(channel, count);
-			for (c, _, _, covered, _) in &mut self.observed {
-				if *c == channel {
-					*covered = true;
-				}
-			}
 		} else {
 			// Without a refreshed service count, only retained observed messages are countable.
 			self.counts.remove(&channel);
-			for (c, _, _, covered, _) in &mut self.observed {
-				if *c == channel {
-					*covered = false;
-				}
-			}
 		}
-		self.recount(channel);
+		if counts.0 == 0 {
+			self.observed_counts.remove(&channel);
+		} else {
+			self.observed_counts.insert(channel, counts);
+		}
 	}
 	/// Count only activity not already represented by the current service baseline.
 	fn recount(&mut self, channel: Id) {

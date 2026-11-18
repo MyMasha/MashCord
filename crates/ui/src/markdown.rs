@@ -3345,6 +3345,9 @@ impl Formatted {
 		galley: &egui::Galley,
 		emojis: &[PreviewEmoji],
 	) {
+		if emojis.is_empty() {
+			return;
+		}
 		let colors = crate::design::palette(ui);
 		// Channel icons sit on ordinary spaces: place them by character offset.
 		for emoji in emojis {

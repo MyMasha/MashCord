@@ -326,9 +326,10 @@ impl State {
 				.selected
 				.is_some_and(|channel| self.can_read_history(channel))
 			&& self.forward_cursor().is_some_and(|last| {
-				self.channels.iter().any(|channel| {
-					Some(channel.id) == self.selected
-						&& channel.last_message.map_or(
+				self.selected
+					.and_then(|id| self.channel(id))
+					.is_some_and(|channel| {
+						channel.last_message.map_or(
 							self.newer_may_have_more
 								|| (self.history_targeted && self.history_after.is_none()),
 							|latest| {
@@ -338,7 +339,7 @@ impl State {
 										|| self.history_after.is_none())
 							},
 						)
-				})
+					})
 			})
 	}
 	pub fn newer_history(&mut self) -> Option<crate::Command> {
@@ -768,9 +769,8 @@ impl State {
 				version,
 			} => {
 				if !self
-					.channels
-					.iter()
-					.any(|c| c.id == channel && (c.supports_text() || matches!(c.kind, 15 | 16)))
+					.channel(channel)
+					.is_some_and(|c| c.supports_text() || matches!(c.kind, 15 | 16))
 					|| matches!((self.read_state.version,version),(Some(old),Some(new)) if new<old)
 				{
 					return Ok(());
@@ -890,7 +890,7 @@ impl State {
 				}
 				match result {
 					Ok(()) => {
-						if self.channels.iter().any(|c| c.id == channel)
+						if let Some(known_channel) = self.channel(channel)
 							&& self
 								.read_state
 								.entries
@@ -898,6 +898,7 @@ impl State {
 								.map_or(0, |(_, epoch)| *epoch)
 								== epoch
 						{
+							let latest = known_channel.last_message;
 							self.read_state.revision = self.read_state.revision.wrapping_add(1);
 							let current = self
 								.read_state
@@ -912,7 +913,6 @@ impl State {
 							if manual {
 								self.read_state.activity.ack(channel, next, mention_count);
 							} else {
-								let latest = self.channel(channel).and_then(|c| c.last_message);
 								self.read_state.activity.ack_local(channel, message, latest);
 							}
 							self.read_state
@@ -1002,6 +1002,7 @@ impl State {
 			Ok(()) => {
 				self.read_state.revision = self.read_state.revision.wrapping_add(1);
 				let revision = self.read_state.revision;
+				let mut acked = BTreeMap::new();
 				for (channel, epoch, message) in channels {
 					if !self.read_state.entries.contains_key(&channel)
 						&& self.read_state.entries.len() >= crate::MAX_NAV
@@ -1018,10 +1019,13 @@ impl State {
 						continue;
 					}
 					let latest = self.channel(channel).and_then(|c| c.last_message);
-					self.read_state.activity.ack_local(channel, message, latest);
 					self.read_state
 						.entries
 						.insert(channel, (Some(message), revision));
+					acked.insert(channel, (message, latest));
+				}
+				if !acked.is_empty() {
+					self.read_state.activity.ack_local_bulk(&acked);
 				}
 				self.read_state.status = None;
 			}
