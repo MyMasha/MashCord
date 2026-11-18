@@ -30,7 +30,8 @@ local checks, synthetic screenshots and measurements when relevant, commit, push
 and create or update a PR. Follow `.agents/skills/mashcord-delivery/SKILL.md`. Reuse an open task
 PR. Mark complete implementations ready for review; only unfinished requested work belongs in draft.
 CI failures or unavailable evidence do not determine draft status. Report checks and limitations
-accurately. Never deploy, release or change repository permissions.
+accurately. Do not deploy or publish a release without an explicit owner request; never change
+repository permissions.
 
 After pushing changes to an open PR, request fresh review from its existing human reviewers
 and prompt the review bots that reviewed it using their supported re-review commands. This is
