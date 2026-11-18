@@ -10,11 +10,11 @@
 </p>
 
 <h3 align="center">
-  <a href="https://discord.gg/Dsey8eU6UG">💬 Rejoindre le serveur Discord officiel MashCord</a>
+  <a href="https://discord.gg/xCtX7NTj53">💬 Rejoindre le serveur Discord officiel MashCord</a>
 </h3>
 
 <p align="center">
-  <a href="https://discord.gg/Dsey8eU6UG"><img src="https://img.shields.io/badge/Discord-MashCord%20Community-5865F2?logo=discord&logoColor=white" alt="Discord Server" /></a>
+  <a href="https://discord.gg/xCtX7NTj53"><img src="https://img.shields.io/badge/Discord-MashCord%20Community-5865F2?logo=discord&logoColor=white" alt="Discord Server" /></a>
   <a href="https://github.com/MyMasha/MashCord/releases"><img src="https://img.shields.io/github/v/release/MyMasha/MashCord?label=Release&color=7C3AED&logo=github" alt="GitHub Release" /></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.99.1-38BDF8.svg?logo=rust" alt="Rust 1.99.1" /></a>
   <a href="crates/ui"><img src="https://img.shields.io/badge/Renderer-egui%20%2B%20wgpu-8B5CF6.svg" alt="egui + wgpu" /></a>
