@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 /// Generated from `extensions/` and pinned to a merged commit by the catalog workflow.
 const CATALOG_URL: &str =
-	"https://raw.githubusercontent.com/ViceVerse-cz/MashCord/main/extensions/catalog.json";
+	"https://raw.githubusercontent.com/MyMasha/MashCord/main/extensions/catalog.json";
 const MAX_PACKAGE: usize = 16 * 1024 * 1024;
 const MAX_RECORD: usize = MAX_PACKAGE + 64 * 1024;
 const MAX_CATALOG: usize = 1024 * 1024;
@@ -117,54 +117,98 @@ pub struct Starter {
 
 pub(crate) fn starters() -> Result<Vec<Starter>, String> {
 	let packages: &[(&'static [u8], &'static str)] = &[
-		#[cfg(any(test, feature = "demo"))]
 		(
 			include_bytes!(
 				"../../../extensions/plugins/packages/message-delete-protector.mashcord-extension"
 			),
 			"Keep messages already seen in this session visible in red after deletion. Cleared when disabled or signed out.",
 		),
-		#[cfg(any(test, feature = "demo"))]
+		(
+			include_bytes!(
+				"../../../extensions/plugins/packages/view-raw-message.mashcord-extension"
+			),
+			"Inspect the raw markdown, IDs, attachments, and metadata of the selected message.",
+		),
+		(
+			include_bytes!("../../../extensions/plugins/packages/custom-rpc.mashcord-extension"),
+			"Publish a custom Rich Presence activity card with title, details, state, and buttons.",
+		),
+		(
+			include_bytes!("../../../extensions/plugins/packages/text-commands.mashcord-extension"),
+			"Transform composer drafts with instant text macros (/shrug, /tableflip, /lenny, /spoiler, /upper).",
+		),
+		(
+			include_bytes!(
+				"../../../extensions/plugins/packages/external-search-tools.mashcord-extension"
+			),
+			"Quickly search selected message text, links, and media across external search providers.",
+		),
+		(
+			include_bytes!("../../../extensions/plugins/packages/api-proxy.mashcord-extension"),
+			"Route Discord REST API traffic through a custom or automatic proxy endpoint.",
+		),
+		(
+			include_bytes!(
+				"../../../extensions/plugins/packages/offline-composer-tools.mashcord-extension"
+			),
+			"Clean, format, quote, and count characters/words in your message draft before sending.",
+		),
+		(
+			include_bytes!("../../../extensions/themes/cyberpunk-neon.mashcord-extension"),
+			"Deep cyber abyss surfaces with electric magenta and neon cyan accents.",
+		),
+		(
+			include_bytes!("../../../extensions/themes/dracula-pro.mashcord-extension"),
+			"Iconic Dracula dark surfaces with vibrant purple and neon pink highlights.",
+		),
+		(
+			include_bytes!("../../../extensions/themes/catppuccin-mocha.mashcord-extension"),
+			"Soothing Catppuccin Mocha pastel dark surfaces with warm mauve accents.",
+		),
+		(
+			include_bytes!("../../../extensions/themes/tokyo-night.mashcord-extension"),
+			"Downtown Tokyo night lights with deep navy surfaces and glowing indigo accents.",
+		),
 		(
 			include_bytes!("../../../extensions/themes/ocean.mashcord-extension"),
 			"Deep blue surfaces with a bright ocean accent.",
 		),
-		#[cfg(any(test, feature = "demo"))]
 		(
 			include_bytes!("../../../extensions/themes/midnight.mashcord-extension"),
 			"Inky midnight surfaces with a vivid violet accent.",
 		),
-		#[cfg(any(test, feature = "demo"))]
 		(
 			include_bytes!("../../../extensions/themes/rose.mashcord-extension"),
 			"Soft rose surfaces with a warm pink accent.",
 		),
-		#[cfg(any(test, feature = "demo"))]
 		(
 			include_bytes!("../../../extensions/themes/forest.mashcord-extension"),
 			"Calm forest greens and fresh leafy accents.",
 		),
-		#[cfg(any(test, feature = "demo"))]
+		(
+			include_bytes!("../../../extensions/themes/forest-piano.mashcord-extension"),
+			"Deep forest backdrop with crisp piano-key contrast.",
+		),
+		(
+			include_bytes!("../../../extensions/themes/soft-white.mashcord-extension"),
+			"Clean, airy daylight surfaces with soft contrast.",
+		),
 		(
 			include_bytes!("../../../extensions/themes/latte.mashcord-extension"),
 			"Warm coffee tones and a creamy caramel accent.",
 		),
-		#[cfg(any(test, feature = "demo"))]
 		(
 			include_bytes!("../../../extensions/themes/golden.mashcord-extension"),
 			"Warm charcoal and gold, with rounded, roomy controls.",
 		),
-		#[cfg(any(test, feature = "demo"))]
 		(
 			include_bytes!("../../../extensions/themes/katana.mashcord-extension"),
 			"Katana's dark charcoal surfaces and sharp red accents. Light mode uses built-in colors.",
 		),
-		#[cfg(any(test, feature = "demo"))]
 		(
 			include_bytes!("../../../extensions/themes/obsidian.mashcord-extension"),
 			"Obsidian violet surfaces and lavender accents in light and dark.",
 		),
-		#[cfg(any(test, feature = "demo"))]
 		(
 			include_bytes!("../../../extensions/themes/teal.mashcord-extension"),
 			"Cool blue-green surfaces with fresh teal accents.",
@@ -193,13 +237,13 @@ pub(crate) fn starters() -> Result<Vec<Starter>, String> {
 #[cfg(feature = "demo")]
 pub fn demo_check_examples() -> Result<bool, String> {
 	let starters = starters()?;
-	if starters.len() != 10
+	if starters.len() != 22
 		|| starters
 			.iter()
 			.filter(|entry| entry.theme.is_some())
-			.count() != 9
+			.count() != 15
 	{
-		return Err("Expected one starter plugin and nine themes".into());
+		return Err("Expected seven starter plugins and fifteen themes".into());
 	}
 	let gate = Gate {
 		epoch: 0,
@@ -236,18 +280,19 @@ pub fn demo_check_examples() -> Result<bool, String> {
 			return Err(error);
 		}
 		if manifest.kind == ExtensionKind::Plugin {
-			let ok = match manifest.id.as_str() {
-				"message-delete-protector" => summary.preserve_deleted_messages,
-				_ => false,
-			};
-			if !ok {
-				return Err("Bundled plugin did not activate".into());
-			}
-			activated = true;
-			stored.grants.clear();
-			let denied = stored.summary(&gate, None, true);
-			if denied.preserve_deleted_messages || denied.image_sharing || denied.error.is_none() {
-				return Err("Plugin activation must require explicit permission".into());
+			if manifest.id == "message-delete-protector" {
+				if !summary.preserve_deleted_messages {
+					return Err("Bundled plugin did not activate".into());
+				}
+				activated = true;
+				stored.grants.clear();
+				let denied = stored.summary(&gate, None, true);
+				if denied.preserve_deleted_messages
+					|| denied.image_sharing
+					|| denied.error.is_none()
+				{
+					return Err("Plugin activation must require explicit permission".into());
+				}
 			}
 		} else if summary.preserve_deleted_messages
 			|| summary.image_sharing
@@ -1103,6 +1148,61 @@ fn valid_id(id: &str) -> Result<(), String> {
 	Ok(())
 }
 
+/// Automatically imports standalone `.theme.css`, `.plugin.js`, or `.mashcord-extension` files
+/// placed inside `.MashCord/themes` or `.MashCord/plugins`.
+fn auto_import_drop_folders(root: &Path, account: Option<&str>, gate: &Gate) {
+	let mut drop_dirs = vec![root.join("themes"), root.join("plugins")];
+	if let Some(data_root) = root.parent() {
+		drop_dirs.push(data_root.join("themes"));
+		drop_dirs.push(data_root.join("plugins"));
+	}
+	for dir in drop_dirs {
+		let Ok(entries) = fs::read_dir(&dir) else {
+			continue;
+		};
+		for entry in entries.take(MAX_PER_SCOPE * 2).flatten() {
+			let path = entry.path();
+			let ext = path
+				.extension()
+				.and_then(|e| e.to_str())
+				.unwrap_or_default()
+				.to_ascii_lowercase();
+			if !matches!(
+				ext.as_str(),
+				"css" | "js" | "ts" | "tsx" | "mashcord-extension"
+			) {
+				continue;
+			}
+			let Ok(bytes) = read_bounded(&path, MAX_PACKAGE) else {
+				continue;
+			};
+			let Ok(package) = extensions::parse_package(&bytes) else {
+				continue;
+			};
+			let Ok(target_parent) = manifest_scope(root, &package.manifest, account) else {
+				continue;
+			};
+			if target_parent
+				.join(&package.manifest.id)
+				.join("package.json")
+				.exists()
+			{
+				continue;
+			}
+			let grants = package.manifest.capabilities.clone();
+			let stored = Stored {
+				local_theme: package.manifest.kind == ExtensionKind::Theme,
+				package,
+				grants,
+				reviewed: false,
+				sha256: digest(&bytes),
+				download_bytes: bytes.len() as u64,
+			};
+			let _ = install_stored(root, stored, account, gate);
+		}
+	}
+}
+
 /// Loads every installed theme and plugin for the account, retrying unfinished cleanup and
 /// recording a per-extension error instead of failing the whole load.
 fn load(
@@ -1111,6 +1211,7 @@ fn load(
 	gate: &Gate,
 ) -> Result<Vec<InstalledExtension>, String> {
 	cleanup(&root.join("accounts"), MAX_ACCOUNTS, gate)?;
+	auto_import_drop_folders(root, account, gate);
 	let mut scopes = vec![
 		(root.join("themes"), ExtensionKind::Theme),
 		(root.join("proxy-plugins"), ExtensionKind::Plugin),

@@ -61,6 +61,12 @@ codegen-units = 16
 strip = "symbols"
 debug = false
 
+[profile.dev]
+debug = false
+
+[profile.test]
+debug = false
+
 # Real-time echo processing must also keep up in otherwise unoptimized dev builds.
 [profile.dev.package.sonora]
 opt-level = 3

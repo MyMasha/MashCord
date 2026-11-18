@@ -355,6 +355,7 @@ impl Desktop {
 		egui::CentralPanel::default()
 			.frame(egui::Frame::NONE.fill(ui::design::window_palette(ui).canvas))
 			.show(ui, |ui| {
+				ui.style_mut().interaction.selectable_labels = false;
 				ui::design::window_drag(ui, ui.max_rect());
 				egui::Frame::NONE
 					.inner_margin(egui::Margin {
@@ -414,8 +415,10 @@ impl Desktop {
 					ui.add_space(24.0);
 					// Indeterminate track: progress is unknown, so a sweeping segment.
 					let width = ui.available_width().min(260.0);
-					let (track, _) =
-						ui.allocate_exact_size(egui::vec2(width, 4.0), egui::Sense::hover());
+					let (track, _) = ui.allocate_exact_size(
+						egui::vec2(width, 4.0),
+						egui::Sense::focusable_noninteractive(),
+					);
 					ui.painter().rect_filled(track, 2, p.raised);
 					let span = track.width() * 0.35;
 					let travel = (track.width() + span) * ((time * 0.5).fract());
@@ -468,108 +471,101 @@ impl Desktop {
 	}
 	pub(super) fn sign_in_screen(&mut self, ui: &mut egui::Ui) {
 		let p = ui::design::palette(ui);
-		egui::CentralPanel::default()
-			.frame(egui::Frame::NONE.fill(ui::design::window_palette(ui).canvas))
+		let canvas = ui::design::window_palette(ui).canvas;
+		egui::Panel::top("sign-in-header")
+			.exact_size(SIGN_IN_HEADER_HEIGHT)
+			.show_separator_line(false)
+			.frame(egui::Frame::NONE.fill(canvas))
 			.show(ui, |ui| {
-				egui::Panel::top("sign-in-header")
-					.exact_size(SIGN_IN_HEADER_HEIGHT)
-					.show_separator_line(false)
-					.frame(egui::Frame::NONE)
-					.show(ui, |ui| {
-						// Drag first: later widgets win hit testing, so the header buttons stay clickable.
-						ui::design::window_drag(ui, ui.max_rect());
-						ui.horizontal_centered(|ui| {
-							ui.add_space(16.0 + self.traffic_light_inset());
-							app_mark(ui, 20.0);
-							ui.add_space(8.0);
-							ui.label(
-								ui::design::semibold(
-									ui,
-									ui::i18n::translate("main-sign-in-screen-mashcord"),
-									15.0,
-								)
-								.color(p.text_strong),
-							);
-							ui.add_space(8.0);
-							ui.label(
-								egui::RichText::new("Early preview")
-									.size(13.0)
-									.color(p.muted),
-							);
-							ui.with_layout(
-								egui::Layout::right_to_left(egui::Align::Center),
-								|ui| {
-									if (ui::design::WINDOW_CONTROLS_WIDTH > 0.0
-										&& !self.messaging.hide_title_bar)
-										|| self.messaging.uses_custom_title_bar()
-									{
-										ui::design::window_controls(ui);
-									} else {
-										ui.add_space(24.0);
-									}
-									ui.add_space(12.0);
-									// These popups hold settings controls, so a click inside
-									// must not dismiss them the way a menu command would.
-									let sticky = || {
-										egui::containers::menu::MenuConfig::new().close_behavior(
-											egui::PopupCloseBehavior::CloseOnClickOutside,
-										)
-									};
-									// Quiet header actions: text only until hovered, like the rest of the chrome.
-									let quiet =
-										|ui: &egui::Ui, text: &str, color: egui::Color32| {
-											egui::Button::new(
-												ui::design::medium(ui, text, 13.0).color(color),
-											)
-											.frame_when_inactive(false)
-											.corner_radius(8)
-										};
-									egui::containers::menu::MenuButton::from_button(quiet(
-										ui,
-										&ui::i18n::translate("page-appearance"),
-										p.muted,
-									))
-									.config(sticky())
-									.ui(ui, |ui| self.messaging.appearance_menu(ui));
-									ui.add_space(4.0);
-									let updates = &self.messaging.updates;
-									let (label, color) = if updates.ready {
-										("updates-shows-update-banner-restart-to-update", p.link)
-									} else if updates.busy {
-										("updates-shows-update-banner-updating", p.muted)
-									} else if updates.available {
-										("updates-shows-update-banner-update-available", p.link)
-									} else {
-										("page-updates", p.muted)
-									};
-									let label = ui::i18n::translate(label);
-									let demo = self.fixture_only || self.state.demo;
-									egui::containers::menu::MenuButton::from_button(quiet(
-										ui, &label, color,
-									))
-									.config(sticky())
-									.ui(ui, |ui| self.messaging.updates_menu(ui, demo));
-								},
-							);
-						});
+				ui.style_mut().interaction.selectable_labels = false;
+				// Drag first: later widgets win hit testing, so the header buttons stay clickable.
+				ui::design::window_drag(ui, ui.max_rect());
+				ui.horizontal_centered(|ui| {
+					ui.add_space(16.0 + self.traffic_light_inset());
+					app_mark(ui, 20.0);
+					ui.add_space(8.0);
+					ui.label(
+						ui::design::semibold(
+							ui,
+							ui::i18n::translate("main-sign-in-screen-mashcord"),
+							15.0,
+						)
+						.color(p.text_strong),
+					);
+					ui.add_space(8.0);
+					ui.label(
+						egui::RichText::new("Early preview")
+							.size(13.0)
+							.color(p.muted),
+					);
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						if (ui::design::WINDOW_CONTROLS_WIDTH > 0.0
+							&& !self.messaging.hide_title_bar)
+							|| self.messaging.uses_custom_title_bar()
+						{
+							ui::design::window_controls(ui);
+						} else {
+							ui.add_space(24.0);
+						}
+						ui.add_space(12.0);
+						// These popups hold settings controls, so a click inside
+						// must not dismiss them the way a menu command would.
+						let sticky = || {
+							egui::containers::menu::MenuConfig::new()
+								.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+						};
+						// Quiet header actions: text only until hovered, like the rest of the chrome.
+						let quiet = |ui: &egui::Ui, text: &str, color: egui::Color32| {
+							egui::Button::new(ui::design::medium(ui, text, 13.0).color(color))
+								.frame_when_inactive(false)
+								.corner_radius(8)
+						};
+						egui::containers::menu::MenuButton::from_button(quiet(
+							ui,
+							&ui::i18n::translate("page-appearance"),
+							p.muted,
+						))
+						.config(sticky())
+						.ui(ui, |ui| self.messaging.appearance_menu(ui));
+						ui.add_space(4.0);
+						let updates = &self.messaging.updates;
+						let (label, color) = if updates.ready {
+							("updates-shows-update-banner-restart-to-update", p.link)
+						} else if updates.busy {
+							("updates-shows-update-banner-updating", p.muted)
+						} else if updates.available {
+							("updates-shows-update-banner-update-available", p.link)
+						} else {
+							("page-updates", p.muted)
+						};
+						let label = ui::i18n::translate(label);
+						let demo = self.fixture_only || self.state.demo;
+						egui::containers::menu::MenuButton::from_button(quiet(ui, &label, color))
+							.config(sticky())
+							.ui(ui, |ui| self.messaging.updates_menu(ui, demo));
 					});
-				// The independence note stays on the window's floor, apart from the form.
-				egui::Panel::bottom("sign-in-footer")
-					.exact_size(48.0)
-					.show_separator_line(false)
-					.frame(egui::Frame::NONE)
-					.show(ui, |ui| {
-						ui.vertical_centered(|ui| {
-							ui.add_space(12.0);
-							ui.label(
-								egui::RichText::new(ui::i18n::translate(
-									"main-sign-in-screen-independent-and-open-source-not-affiliated-with-discord",
-								))
-								.size(12.0)
-								.color(p.muted),
-							);
-						});
-					});
+				});
+			});
+		// The independence note stays on the window's floor, apart from the form.
+		egui::Panel::bottom("sign-in-footer")
+			.exact_size(48.0)
+			.show_separator_line(false)
+			.frame(egui::Frame::NONE.fill(canvas))
+			.show(ui, |ui| {
+				ui.vertical_centered(|ui| {
+					ui.add_space(12.0);
+					ui.label(
+						egui::RichText::new(ui::i18n::translate(
+							"main-sign-in-screen-independent-and-open-source-not-affiliated-with-discord",
+						))
+						.size(12.0)
+						.color(p.muted),
+					);
+				});
+			});
+		egui::CentralPanel::default()
+			.frame(egui::Frame::NONE.fill(canvas))
+			.show(ui, |ui| {
 				egui::ScrollArea::vertical()
 					.id_salt("sign-in-scroll")
 					.show(ui, |ui| {
@@ -1111,7 +1107,10 @@ impl Desktop {
 /// The MashCord mark on a solid accent tile; one shape at every size, no halo.
 fn app_mark(ui: &mut egui::Ui, size: f32) {
 	let p = ui::design::palette(ui);
-	let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+	let (mark, _) = ui.allocate_exact_size(
+		egui::Vec2::splat(size),
+		egui::Sense::focusable_noninteractive(),
+	);
 	ui.painter()
 		.rect_filled(mark, (size * 0.25).round() as u8, p.accent);
 	ui::icons::paint(

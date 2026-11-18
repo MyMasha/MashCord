@@ -7,8 +7,11 @@ pub fn extension_source(
 ) -> impl std::future::Future<Output = Option<PathBuf>> + Send + 'static {
 	let dialog = rfd::AsyncFileDialog::new()
 		.set_parent(parent.as_ref())
-		.set_title("Import MashCord extension")
-		.add_filter("MashCord extensions", &["mashcord-extension", "json"])
+		.set_title("Import MashCord / BetterDiscord / Vencord / Equicord extension")
+		.add_filter(
+			"MashCord, BetterDiscord, Vencord & Equicord",
+			&["mashcord-extension", "json", "css", "js", "ts", "tsx"],
+		)
 		.pick_file();
 	async move {
 		let file = dialog.await?;

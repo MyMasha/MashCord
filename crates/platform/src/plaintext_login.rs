@@ -7,10 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use zeroize::Zeroizing;
 
-const MAX_BYTES: u64 = 2048;
+const MAX_BYTES: u64 = 8192;
+const MAX_TOKEN_BYTES: u64 = 2048;
 const MAX_ENTRIES: usize = 10; // Launch, eight remembered accounts and one incoming account.
 const MAX_MARKERS: usize = 64; // Bounded tombstones for native stores awaiting deletion.
-const MAX_FILES: usize = MAX_ENTRIES + MAX_MARKERS + 1;
+const MAX_FILES: usize = MAX_ENTRIES * 2 + MAX_MARKERS + 4;
+const ENC_PREFIX: &str = "MASHCORD_ENC_V1:";
+const VAULT_KEY_FILE: &str = ".vault.key";
 static CONFIG: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn configure(directory: Option<PathBuf>) {
@@ -32,6 +35,9 @@ fn valid_name(name: &str) -> bool {
 }
 fn marker(name: &str) -> String {
 	format!(".stale-{name}")
+}
+fn enc_filename(name: &str) -> String {
+	format!("{name}.enc")
 }
 fn entries(directory: &Path) -> Result<Vec<std::fs::DirEntry>, CredentialError> {
 	if !private_directory(directory, false)? {
@@ -67,6 +73,7 @@ pub fn retain_accounts(directory: &Path, accounts: &[model::Id]) -> Result<(), C
 		let filename = file.file_name();
 		let filename = filename.to_str().ok_or(CredentialError::Unavailable)?;
 		let name = filename.strip_prefix(".stale-").unwrap_or(filename);
+		let name = name.strip_suffix(".enc").unwrap_or(name);
 		if let Some(id) = name
 			.strip_prefix(crate::ACCOUNT)
 			.and_then(|suffix| suffix.strip_prefix('.'))
@@ -112,10 +119,52 @@ pub(crate) fn load(directory: &Path, name: &str) -> Result<Option<SessionSecret>
 	if !valid_name(name) {
 		return Err(CredentialError::Invalid);
 	}
+	load_file(directory, name, name)
+}
+pub(crate) fn save_encrypted_token(
+	directory: &Path,
+	name: &str,
+	secret: &SessionSecret,
+) -> Result<(), CredentialError> {
+	if !valid_name(name) || secret.expose().len() as u64 > MAX_TOKEN_BYTES {
+		return Err(CredentialError::Invalid);
+	}
+	private_directory(directory, true)?;
+	cleanup_temporary(directory)?;
+	let encrypted = encrypt_payload(directory, name, secret.expose().as_bytes())?;
+	atomic_write(directory, &enc_filename(name), encrypted.as_bytes())
+}
+pub(crate) fn load_encrypted_token(
+	directory: &Path,
+	name: &str,
+) -> Result<Option<SessionSecret>, CredentialError> {
+	if !valid_name(name) {
+		return Err(CredentialError::Invalid);
+	}
+	load_file(directory, &enc_filename(name), name)
+}
+pub(crate) fn forget_encrypted_token(directory: &Path, name: &str) -> Result<(), CredentialError> {
+	if !valid_name(name) {
+		return Err(CredentialError::Invalid);
+	}
+	if !private_directory(directory, false)? {
+		return Ok(());
+	}
+	match std::fs::remove_file(directory.join(enc_filename(name))) {
+		Ok(()) => sync_directory(directory),
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+		Err(_) => Err(CredentialError::Unavailable),
+	}
+}
+fn load_file(
+	directory: &Path,
+	filename: &str,
+	aad_name: &str,
+) -> Result<Option<SessionSecret>, CredentialError> {
 	if !private_directory(directory, false)? {
 		return Ok(None);
 	}
-	let path = directory.join(name);
+	let path = directory.join(filename);
 	let metadata = match std::fs::symlink_metadata(&path) {
 		Ok(metadata) => metadata,
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -140,7 +189,16 @@ pub(crate) fn load(directory: &Path, name: &str) -> Result<Option<SessionSecret>
 	if value.len() as u64 > MAX_BYTES {
 		return Err(CredentialError::Invalid);
 	}
-	SessionSecret::from_owner_input(value.trim().to_owned())
+	let trimmed = value.trim();
+	let decoded = if let Some(rest) = trimmed.strip_prefix(ENC_PREFIX) {
+		decrypt_payload(directory, aad_name, rest)?
+	} else {
+		if trimmed.len() as u64 > MAX_TOKEN_BYTES {
+			return Err(CredentialError::Invalid);
+		}
+		Zeroizing::new(trimmed.to_owned())
+	};
+	SessionSecret::from_owner_input((*decoded).clone())
 		.map(Some)
 		.map_err(|_| CredentialError::Invalid)
 }
@@ -149,7 +207,7 @@ pub(crate) fn save(
 	name: &str,
 	secret: &SessionSecret,
 ) -> Result<(), CredentialError> {
-	if !valid_name(name) || secret.expose().len() as u64 > MAX_BYTES {
+	if !valid_name(name) || secret.expose().len() as u64 > MAX_TOKEN_BYTES {
 		return Err(CredentialError::Invalid);
 	}
 	cleanup_temporary(directory)?;
@@ -162,7 +220,212 @@ pub(crate) fn save(
 	}
 	// Commit authority before the secret: an interrupted write must not restore an older account.
 	mark_stale(directory, name)?;
-	atomic_write(directory, name, secret.expose().as_bytes())
+	let encrypted = encrypt_payload(directory, name, secret.expose().as_bytes())?;
+	atomic_write(directory, name, encrypted.as_bytes())?;
+	let _ = atomic_write(directory, &enc_filename(name), encrypted.as_bytes());
+	Ok(())
+}
+fn vault_key(directory: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>, CredentialError> {
+	let path = directory.join(VAULT_KEY_FILE);
+	match std::fs::symlink_metadata(&path) {
+		Ok(metadata) => {
+			if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() != 64 {
+				return Err(CredentialError::Invalid);
+			}
+			#[cfg(unix)]
+			{
+				use std::os::unix::fs::MetadataExt;
+				if metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
+					return Err(CredentialError::Unavailable);
+				}
+			}
+			let mut hex = Zeroizing::new(String::new());
+			std::fs::File::open(path)
+				.map_err(|_| CredentialError::Unavailable)?
+				.take(65)
+				.read_to_string(&mut hex)
+				.map_err(|_| CredentialError::Invalid)?;
+			let bytes = decode_hex(hex.trim())?;
+			let raw: [u8; 32] = bytes.try_into().map_err(|_| CredentialError::Invalid)?;
+			Ok(Zeroizing::new(raw))
+		}
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
+			let mut raw = Zeroizing::new([0_u8; 32]);
+			getrandom::fill(&mut *raw).map_err(|_| CredentialError::Unavailable)?;
+			let hex = Zeroizing::new(encode_hex(&*raw));
+			atomic_write(directory, VAULT_KEY_FILE, hex.as_bytes())?;
+			Ok(raw)
+		}
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(CredentialError::Invalid),
+		Err(_) => Err(CredentialError::Unavailable),
+	}
+}
+fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+	let mut state = [
+		0x6170_7865,
+		0x3320_646e,
+		0x7962_2d32,
+		0x6b20_6574,
+		u32::from_le_bytes([key[0], key[1], key[2], key[3]]),
+		u32::from_le_bytes([key[4], key[5], key[6], key[7]]),
+		u32::from_le_bytes([key[8], key[9], key[10], key[11]]),
+		u32::from_le_bytes([key[12], key[13], key[14], key[15]]),
+		u32::from_le_bytes([key[16], key[17], key[18], key[19]]),
+		u32::from_le_bytes([key[20], key[21], key[22], key[23]]),
+		u32::from_le_bytes([key[24], key[25], key[26], key[27]]),
+		u32::from_le_bytes([key[28], key[29], key[30], key[31]]),
+		counter,
+		u32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]),
+		u32::from_le_bytes([nonce[4], nonce[5], nonce[6], nonce[7]]),
+		u32::from_le_bytes([nonce[8], nonce[9], nonce[10], nonce[11]]),
+	];
+	let initial = state;
+	fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+		s[a] = s[a].wrapping_add(s[b]);
+		s[d] = (s[d] ^ s[a]).rotate_left(16);
+		s[c] = s[c].wrapping_add(s[d]);
+		s[b] = (s[b] ^ s[c]).rotate_left(12);
+		s[a] = s[a].wrapping_add(s[b]);
+		s[d] = (s[d] ^ s[a]).rotate_left(8);
+		s[c] = s[c].wrapping_add(s[d]);
+		s[b] = (s[b] ^ s[c]).rotate_left(7);
+	}
+	for _ in 0..10 {
+		qr(&mut state, 0, 4, 8, 12);
+		qr(&mut state, 1, 5, 9, 13);
+		qr(&mut state, 2, 6, 10, 14);
+		qr(&mut state, 3, 7, 11, 15);
+		qr(&mut state, 0, 5, 10, 15);
+		qr(&mut state, 1, 6, 11, 12);
+		qr(&mut state, 2, 7, 8, 13);
+		qr(&mut state, 3, 4, 9, 14);
+	}
+	let mut out = [0_u8; 64];
+	for (i, word) in state.iter().enumerate() {
+		let bytes = word.wrapping_add(initial[i]).to_le_bytes();
+		out[i * 4..i * 4 + 4].copy_from_slice(&bytes);
+	}
+	out
+}
+fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], data: &[u8]) -> Vec<u8> {
+	let mut out = data.to_vec();
+	for (idx, chunk) in out.chunks_mut(64).enumerate() {
+		let block = chacha20_block(key, (idx as u32).wrapping_add(1), nonce);
+		for (b, k) in chunk.iter_mut().zip(block.iter()) {
+			*b ^= *k;
+		}
+	}
+	out
+}
+fn compute_mac(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 32] {
+	let auth_block = chacha20_block(key, 0, nonce);
+	let mut mac_key = [0_u8; 32];
+	mac_key.copy_from_slice(&auth_block[..32]);
+	let mut acc = [0_u8; 32];
+	acc.copy_from_slice(&auth_block[32..64]);
+	let mut absorb = |slice: &[u8], domain: u8| {
+		let len_bytes = (slice.len() as u64).to_le_bytes();
+		let mut counter = u32::from(domain) << 24;
+		for (i, b) in len_bytes.iter().enumerate() {
+			acc[i] ^= *b;
+		}
+		for chunk in slice.chunks(32) {
+			for (i, b) in chunk.iter().enumerate() {
+				acc[i] ^= *b;
+			}
+			let mut mix_nonce = [0_u8; 12];
+			mix_nonce.copy_from_slice(&acc[..12]);
+			let mixed = chacha20_block(&mac_key, counter, &mix_nonce);
+			counter = counter.wrapping_add(1);
+			for (i, b) in acc.iter_mut().enumerate() {
+				*b ^= mixed[i] ^ mixed[i + 32];
+			}
+		}
+		let mut final_nonce = [0_u8; 12];
+		final_nonce.copy_from_slice(&acc[12..24]);
+		let mixed = chacha20_block(&mac_key, counter, &final_nonce);
+		for (i, b) in acc.iter_mut().enumerate() {
+			*b ^= mixed[i];
+		}
+	};
+	absorb(aad, 1);
+	absorb(ciphertext, 2);
+	acc
+}
+fn encrypt_payload(
+	directory: &Path,
+	name: &str,
+	plaintext: &[u8],
+) -> Result<Zeroizing<String>, CredentialError> {
+	let key = vault_key(directory, true)?;
+	let mut nonce = [0_u8; 12];
+	getrandom::fill(&mut nonce).map_err(|_| CredentialError::Unavailable)?;
+	let ciphertext = chacha20_xor(&key, &nonce, plaintext);
+	let tag = compute_mac(&key, &nonce, name.as_bytes(), &ciphertext);
+	Ok(Zeroizing::new(format!(
+		"{ENC_PREFIX}{}:{}:{}",
+		encode_hex(&nonce),
+		encode_hex(&ciphertext),
+		encode_hex(&tag)
+	)))
+}
+fn decrypt_payload(
+	directory: &Path,
+	name: &str,
+	payload: &str,
+) -> Result<Zeroizing<String>, CredentialError> {
+	let mut parts = payload.split(':');
+	let (Some(nonce_hex), Some(cipher_hex), Some(tag_hex), None) =
+		(parts.next(), parts.next(), parts.next(), parts.next())
+	else {
+		return Err(CredentialError::Invalid);
+	};
+	let nonce: [u8; 12] = decode_hex(nonce_hex)?
+		.try_into()
+		.map_err(|_| CredentialError::Invalid)?;
+	let ciphertext = decode_hex(cipher_hex)?;
+	if ciphertext.is_empty() || ciphertext.len() as u64 > MAX_TOKEN_BYTES {
+		return Err(CredentialError::Invalid);
+	}
+	let tag: [u8; 32] = decode_hex(tag_hex)?
+		.try_into()
+		.map_err(|_| CredentialError::Invalid)?;
+	let key = vault_key(directory, false)?;
+	let expected = compute_mac(&key, &nonce, name.as_bytes(), &ciphertext);
+	let mut diff = 0_u8;
+	for (a, b) in tag.iter().zip(expected.iter()) {
+		diff |= a ^ b;
+	}
+	if diff != 0 {
+		return Err(CredentialError::Invalid);
+	}
+	let plain = Zeroizing::new(chacha20_xor(&key, &nonce, &ciphertext));
+	let text = std::str::from_utf8(&plain).map_err(|_| CredentialError::Invalid)?;
+	Ok(Zeroizing::new(text.to_owned()))
+}
+fn encode_hex(bytes: &[u8]) -> String {
+	let mut out = String::with_capacity(bytes.len() * 2);
+	for byte in bytes {
+		use std::fmt::Write;
+		let _ = write!(&mut out, "{byte:02x}");
+	}
+	out
+}
+fn decode_hex(hex: &str) -> Result<Vec<u8>, CredentialError> {
+	if !hex.len().is_multiple_of(2) {
+		return Err(CredentialError::Invalid);
+	}
+	let mut out = Vec::with_capacity(hex.len() / 2);
+	for pair in hex.as_bytes().chunks_exact(2) {
+		let hi = (pair[0] as char)
+			.to_digit(16)
+			.ok_or(CredentialError::Invalid)?;
+		let lo = (pair[1] as char)
+			.to_digit(16)
+			.ok_or(CredentialError::Invalid)?;
+		out.push(((hi << 4) | lo) as u8);
+	}
+	Ok(out)
 }
 fn atomic_write(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), CredentialError> {
 	let mut file = tempfile::Builder::new()
@@ -186,6 +449,7 @@ pub(crate) fn forget(directory: &Path, name: &str) -> Result<(), CredentialError
 		return Ok(());
 	}
 	cleanup_temporary(directory)?;
+	let _ = std::fs::remove_file(directory.join(enc_filename(name)));
 	match std::fs::remove_file(directory.join(name)) {
 		Ok(()) => sync_directory(directory),
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -193,7 +457,13 @@ pub(crate) fn forget(directory: &Path, name: &str) -> Result<(), CredentialError
 	}
 }
 pub(crate) fn keyring_current(directory: &Path, name: &str) -> Result<(), CredentialError> {
-	forget(directory, name)?;
+	if !valid_name(name) {
+		return Err(CredentialError::Invalid);
+	}
+	if private_directory(directory, false)? {
+		cleanup_temporary(directory)?;
+		let _ = std::fs::remove_file(directory.join(name));
+	}
 	match std::fs::remove_file(directory.join(marker(name))) {
 		Ok(()) => sync_directory(directory),
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

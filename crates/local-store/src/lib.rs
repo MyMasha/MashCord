@@ -250,11 +250,15 @@ fn resolve_data_dir(configured: Option<OsString>, default: Option<PathBuf>) -> R
 fn default_data_dir() -> Option<PathBuf> {
 	#[cfg(feature = "development-data")]
 	{
-		dirs::data_local_dir().map(|root| root.join("mashcord-development"))
+		dirs::config_dir()
+			.or_else(dirs::data_local_dir)
+			.map(|root| root.join(".MashCord-development"))
 	}
 	#[cfg(not(feature = "development-data"))]
 	{
-		dirs::data_local_dir().map(|root| root.join("mashcord"))
+		dirs::config_dir()
+			.or_else(dirs::data_local_dir)
+			.map(|root| root.join(".MashCord"))
 	}
 }
 

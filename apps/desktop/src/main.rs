@@ -525,6 +525,9 @@ fn main() -> eframe::Result {
 	let log_directory = local_store::data_dir().ok().map(|root| root.join("logs"));
 	// Discord's cookies and installation ID make each launch the same device to the service.
 	if !demo && let Ok(root) = local_store::data_dir() {
+		for sub in ["tokens", "themes", "plugins", "logs"] {
+			let _ = std::fs::create_dir_all(root.join(sub));
+		}
 		discord_api::device::keep_in(root.join("discord-device.json"));
 	}
 	if !demo && let (Some(directory), Ok(saved)) = (&log_directory, &preferences) {
@@ -6695,11 +6698,14 @@ impl eframe::App for Desktop {
 						.inner_margin(egui::Margin::symmetric(16, 0)),
 				)
 				.show(ui, |ui| {
+					ui.style_mut().interaction.selectable_labels = false;
 					ui::design::window_drag(ui, ui.max_rect());
 					ui.horizontal_centered(|ui| {
 						ui.add_space(self.traffic_light_inset());
-						let (rect, _) =
-							ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+						let (rect, _) = ui.allocate_exact_size(
+							egui::vec2(32.0, 32.0),
+							egui::Sense::focusable_noninteractive(),
+						);
 						ui.painter().rect_filled(rect, 8, p.accent);
 						ui::icons::paint(
 							ui.painter(),
@@ -7474,11 +7480,9 @@ impl eframe::App for Desktop {
 	}
 }
 
-/// Holds logins saved where no OS keyring exists, inside the private local data directory.
+/// Holds encrypted logins inside the private .MashCord/tokens directory.
 fn plaintext_login_dir() -> Option<std::path::PathBuf> {
-	local_store::data_dir()
-		.ok()
-		.map(|root| root.join("plaintext-login"))
+	local_store::data_dir().ok().map(|root| root.join("tokens"))
 }
 
 #[cfg(test)]

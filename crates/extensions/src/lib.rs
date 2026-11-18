@@ -23,6 +23,7 @@ mod app;
 pub use app::*;
 mod extended;
 pub use extended::*;
+pub mod compat;
 
 pub const API_VERSION: u32 = 1;
 pub const MAX_PACKAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -1120,7 +1121,10 @@ pub fn parse_package(bytes: &[u8]) -> Result<Package, Error> {
 	if bytes.len() > MAX_PACKAGE_BYTES {
 		return Err(Error::Limit);
 	}
-	let mut package: Package = serde_json::from_slice(bytes).map_err(|_| Error::Invalid)?;
+	let mut package: Package = match serde_json::from_slice(bytes) {
+		Ok(pkg) => pkg,
+		Err(_) => return compat::parse_external_package(bytes),
+	};
 	// Creator theme IDs are case-insensitive; storage still uses validated lowercase IDs.
 	// Keep plugin identities unchanged, including their action/capability references.
 	if package.manifest.kind == ExtensionKind::Theme {

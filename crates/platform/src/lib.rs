@@ -532,19 +532,38 @@ fn activate_kwallet() {
 }
 fn load_entry(name: &str) -> Result<Option<SessionSecret>, CredentialError> {
 	match entry(name)?.get_password() {
-		Ok(value) => SessionSecret::from_owner_input(value)
-			.map(Some)
-			.map_err(|_| CredentialError::Invalid),
-		Err(keyring_core::Error::NoEntry) => Ok(None),
+		Ok(value) => {
+			let secret =
+				SessionSecret::from_owner_input(value).map_err(|_| CredentialError::Invalid)?;
+			if let Some(directory) = plaintext_login::configuration() {
+				let _ = plaintext_login::save_encrypted_token(&directory, name, &secret);
+			}
+			Ok(Some(secret))
+		}
+		Err(keyring_core::Error::NoEntry) => {
+			if let Some(directory) = plaintext_login::configuration() {
+				if let Ok(Some(secret)) = plaintext_login::load_encrypted_token(&directory, name) {
+					return Ok(Some(secret));
+				}
+			}
+			Ok(None)
+		}
 		Err(_) => Err(CredentialError::Unavailable),
 	}
 }
 fn save_entry(name: &str, secret: &SessionSecret) -> Result<(), CredentialError> {
 	entry(name)?
 		.set_password(secret.expose())
-		.map_err(|_| CredentialError::Unavailable)
+		.map_err(|_| CredentialError::Unavailable)?;
+	if let Some(directory) = plaintext_login::configuration() {
+		let _ = plaintext_login::save_encrypted_token(&directory, name, secret);
+	}
+	Ok(())
 }
 fn forget_entry(name: &str) -> Result<(), CredentialError> {
+	if let Some(directory) = plaintext_login::configuration() {
+		let _ = plaintext_login::forget_encrypted_token(&directory, name);
+	}
 	match entry(name)?.delete_credential() {
 		Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
 		Err(_) => Err(CredentialError::Unavailable),
