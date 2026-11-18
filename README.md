@@ -11,7 +11,7 @@
 </p>
 
 <h3 align="center">
-  <a href="https://discord.gg/UqTDGCENaN">💬 Join our Discord server for updates</a>
+  <a href="https://discord.gg/Dsey8eU6UG">💬 Join our Discord server for updates</a>
 </h3>
 
 <p align="center">
