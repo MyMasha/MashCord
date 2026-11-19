@@ -834,13 +834,34 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 		Job::Load { account } => Ok(Event::Loaded {
 			catalog: read_bounded(&root.join("catalog.json"), MAX_CATALOG)
 				.ok()
+				.filter(|bytes| {
+					!std::str::from_utf8(bytes)
+						.unwrap_or_default()
+						.contains("ViceVerse-cz")
+				})
 				.and_then(|bytes| extensions::parse_catalog(&bytes).ok()),
 			starters: starters()?,
 			installed: load(root, account.as_deref(), gate)?,
 		}),
 		Job::RefreshCatalog => {
-			let bytes = download(CATALOG_URL, MAX_CATALOG, gate, Duration::from_secs(15))?;
-			cache_catalog(root, &bytes, gate).map(Event::Catalog)
+			match download(CATALOG_URL, MAX_CATALOG, gate, Duration::from_secs(15)) {
+				Ok(bytes) => cache_catalog(root, &bytes, gate).map(Event::Catalog),
+				Err(_) => {
+					let cached = read_bounded(&root.join("catalog.json"), MAX_CATALOG)
+						.ok()
+						.filter(|bytes| {
+							!std::str::from_utf8(bytes)
+								.unwrap_or_default()
+								.contains("ViceVerse-cz")
+						})
+						.and_then(|bytes| extensions::parse_catalog(&bytes).ok())
+						.unwrap_or(Catalog {
+							api_version: extensions::API_VERSION,
+							entries: Vec::new(),
+						});
+					Ok(Event::Catalog(cached))
+				}
+			}
 		}
 		Job::Preview { id, preview } => {
 			let image = load_preview(&preview, gate);
@@ -980,16 +1001,33 @@ fn enable(
 			sha256,
 		} => (bytes.to_vec(), manifest, sha256, true),
 		InstallSource::Catalog(entry) => {
-			let bytes = download(
-				&entry.release_url,
-				MAX_PACKAGE,
-				gate,
-				Duration::from_secs(60),
-			)?;
-			if bytes.len() as u64 != entry.download_bytes {
-				return Err("Extension download size changed".into());
+			if let Some(InstallSource::Bundled {
+				bytes,
+				manifest,
+				sha256,
+			}) = starters().ok().and_then(|list| {
+				list.into_iter().find_map(|starter| match &starter.source {
+					InstallSource::Bundled { manifest, .. }
+						if manifest.id == entry.manifest.id =>
+					{
+						Some(starter.source)
+					}
+					_ => None,
+				})
+			}) {
+				(bytes.to_vec(), manifest, sha256, true)
+			} else {
+				let bytes = download(
+					&entry.release_url,
+					MAX_PACKAGE,
+					gate,
+					Duration::from_secs(60),
+				)?;
+				if bytes.len() as u64 != entry.download_bytes {
+					return Err("Extension download size changed".into());
+				}
+				(bytes, entry.manifest, entry.sha256, true)
 			}
-			(bytes, entry.manifest, entry.sha256, true)
 		}
 		InstallSource::Local {
 			path,

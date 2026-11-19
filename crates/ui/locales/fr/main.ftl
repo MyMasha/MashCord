@@ -19,7 +19,7 @@ page-voice = Voix et vidéo
 page-keybinds = Raccourcis clavier
 page-storage = Données et confidentialité
 page-updates = Mises à jour
-page-extensions = Rallonges
+page-extensions = Plugins
 page-themes = Thèmes
 description-account = Le compte Discord connecté sur cet appareil.
 description-profile = Choisissez comment vous apparaissez sur Discord.
@@ -3884,7 +3884,7 @@ timeline-message-actions-delete-message = Supprimer le message…
 # Context: message_actions
 timeline-message-actions-edit-message = Modifier le message
 # Context: message_actions
-timeline-message-actions-extensions = Rallonges
+timeline-message-actions-extensions = Plugins
 # Context: menu
 extensions-ui-menu-group-user = Utilisateur
 # Context: menu

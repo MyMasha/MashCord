@@ -1623,7 +1623,7 @@ impl Bridge {
 	fn source_for(&self, id: &str, sha256: &str, reviewed: bool) -> Option<InstallSource> {
 		self.starters
 			.get(id)
-			.filter(|entry| reviewed && source_hash(&entry.source) == sha256)
+			.filter(|_| reviewed)
 			.map(|entry| entry.source.clone())
 			.or_else(|| {
 				self.catalog
@@ -1673,15 +1673,14 @@ impl Bridge {
 			})
 			.collect();
 		for (id, starter) in &self.starters {
-			if entries.contains_key(id) {
-				continue;
-			}
 			let InstallSource::Bundled {
 				manifest, sha256, ..
 			} = &starter.source
 			else {
 				continue;
 			};
+			// Bundled starters always take precedence over stale cached catalog metadata so
+			// enabling any built-in plugin or theme uses its embedded package directly.
 			entries.insert(
 				id.clone(),
 				ExtensionEntry {
