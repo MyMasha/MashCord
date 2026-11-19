@@ -65,6 +65,7 @@ pub(super) struct Calls {
 	superseded: Option<(Id, u64, Option<Id>)>,
 	stream: Option<StreamAttempt>,
 	watch: Option<WatchAttempt>,
+	stopping_watch: Option<String>,
 	// Optional metadata, retained until READY_SUPPLEMENTAL or reset within the roster budget.
 	// Overflow leaves participants using the existing user-ID fallback.
 	pub(super) users: BTreeMap<Id, User>,
@@ -97,6 +98,7 @@ impl Calls {
 		self.superseded = None;
 		self.stream = None;
 		self.watch = None;
+		self.stopping_watch = None;
 		self.users.clear();
 	}
 	pub(super) fn invalidate(&mut self, channel: Id) {
@@ -109,6 +111,7 @@ impl Calls {
 			self.session_confirmed = false;
 			self.stream = None;
 			self.watch = None;
+			self.stopping_watch = None;
 			self.camera = false;
 		}
 	}
@@ -546,6 +549,9 @@ impl Calls {
 					|guild| format!("guild:{guild}:{channel}:{streamer}"),
 				);
 				let packet = json!({"op":20,"d":{"stream_key":key}});
+				if self.stopping_watch.as_deref() == Some(&key) {
+					self.stopping_watch = None;
+				}
 				self.watch = Some(WatchAttempt {
 					channel,
 					request,
@@ -569,8 +575,11 @@ impl Calls {
 				{
 					return Ok(None);
 				}
-				// Viewers leave with the same opcode; later events for the key are ignored.
+				// Viewers leave with the same opcode; remember the key so Discord's
+				// user_requested STREAM_DELETE acknowledgement does not mark the remote
+				// streamer as having stopped their share.
 				let key = self.watch.take().map(|watch| watch.key);
+				self.stopping_watch.clone_from(&key);
 				Ok(Some(Frame::Text(
 					json!({"op":19,"d":{"stream_key":key}}).to_string().into(),
 				)))
@@ -719,6 +728,7 @@ impl Calls {
 		&mut self,
 		kind: &str,
 		data: &[u8],
+		owner: Option<Id>,
 		emit: &impl Fn(Event) -> Result<(), Failure>,
 	) -> Result<(), Failure> {
 		let Ok(key) = decode::<stream::Key>(data) else {
@@ -727,20 +737,40 @@ impl Calls {
 		// A stream in this call names its owner even when this device neither streams nor
 		// watches it; private calls give no `self_stream` on their participants. A creation
 		// needs the joined call, while a deletion also clears the retained membership of a
-		// call this device already left.
+		// call this device already left (unless it is only the viewer's own StopWatching ack).
 		if let Some((guild, channel, user)) = key.target()
 			&& guild.is_none()
 			&& self.allowed.get(&channel) == Some(&None)
-			&& match kind {
-				"STREAM_CREATE" => self.active.is_some_and(|(active, _)| active == channel),
-				"STREAM_DELETE" => true,
+		{
+			let viewer_stopped = kind == "STREAM_DELETE"
+				&& (self.stopping_watch.as_deref() == Some(&key.stream_key)
+					|| (owner != Some(user)
+						&& (self
+							.watch
+							.as_ref()
+							.is_some_and(|watch| watch.key == key.stream_key)
+							|| decode::<stream::Deleted>(data)
+								.ok()
+								.and_then(|deleted| deleted.reason)
+								.as_deref()
+								== Some("user_requested"))));
+			if kind == "STREAM_DELETE" && self.stopping_watch.as_deref() == Some(&key.stream_key) {
+				self.stopping_watch = None;
+			}
+			let announce = match kind {
+				"STREAM_CREATE" | "STREAM_UPDATE" => {
+					self.active.is_some_and(|(active, _)| active == channel)
+				}
+				"STREAM_DELETE" => !viewer_stopped,
 				_ => false,
-			} {
-			emit(Event::Voice(voice::Event::ParticipantStream {
-				channel,
-				user,
-				streaming: kind == "STREAM_CREATE",
-			}))?;
+			};
+			if announce {
+				emit(Event::Voice(voice::Event::ParticipantStream {
+					channel,
+					user,
+					streaming: kind != "STREAM_DELETE",
+				}))?;
+			}
 		}
 		if let Some(watch) = &self.watch
 			&& (self.active != Some((watch.channel, watch.request))
@@ -1038,7 +1068,7 @@ impl Calls {
 	) -> Result<(), Failure> {
 		match kind {
 			"STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_UPDATE" | "STREAM_DELETE" => {
-				self.stream_dispatch(kind, data, emit)?;
+				self.stream_dispatch(kind, data, owner, emit)?;
 			}
 			"CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" => {
 				let call: CallDto = decode(data).map_err(|_| Failure::Protocol)?;

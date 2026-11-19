@@ -717,7 +717,7 @@ fn select_release(
 		.unwrap_or_else(|_| Asset {
 			name: wanted.clone(),
 			browser_download_url: format!(
-				"https://github.com/MyMasha/MashCord/raw/release-binaries/{}/{wanted}",
+				"https://github.com/MyMasha/MashCord/raw/{}/{wanted}",
 				release.tag_name
 			),
 			size: 0,
@@ -725,7 +725,7 @@ fn select_release(
 	let checksums = find("SHA256SUMS.txt").unwrap_or_else(|_| Asset {
 		name: "SHA256SUMS.txt".into(),
 		browser_download_url: format!(
-			"https://github.com/MyMasha/MashCord/raw/release-binaries/{}/SHA256SUMS.txt",
+			"https://github.com/MyMasha/MashCord/raw/{}/SHA256SUMS.txt",
 			release.tag_name
 		),
 		size: 0,

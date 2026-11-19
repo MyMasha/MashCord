@@ -87,7 +87,7 @@ pub(crate) fn bgra_to_yuv420(
 	let (luma, chroma_planes) = output.split_at_mut(width * height);
 	let bands = std::thread::available_parallelism()
 		.map_or(1, |count| count.get())
-		.clamp(1, 4)
+		.clamp(1, 2)
 		.min(height / 64)
 		.max(1);
 	// Even row counts keep every chroma row inside one band.
@@ -197,7 +197,34 @@ impl Band<'_> {
 			out.fill([0; 3]);
 			return;
 		};
-		let (near, far) = (&self.source[y.near..], &self.source[y.far..]);
+		let near = &self.source[y.near..];
+		if y.weight == 0 {
+			for (column, rgb) in out.iter_mut().enumerate() {
+				let Some(x) = self.columns.tap(column) else {
+					*rgb = [0; 3];
+					continue;
+				};
+				if x.weight == 0 {
+					*rgb = [
+						u32::from(near[x.near + 2]),
+						u32::from(near[x.near + 1]),
+						u32::from(near[x.near]),
+					];
+				} else {
+					let w1 = x.weight;
+					let w0 = 256 - w1;
+					*rgb = [
+						(u32::from(near[x.near + 2]) * w0 + u32::from(near[x.far + 2]) * w1 + 128)
+							>> 8,
+						(u32::from(near[x.near + 1]) * w0 + u32::from(near[x.far + 1]) * w1 + 128)
+							>> 8,
+						(u32::from(near[x.near]) * w0 + u32::from(near[x.far]) * w1 + 128) >> 8,
+					];
+				}
+			}
+			return;
+		}
+		let far = &self.source[y.far..];
 		for (column, rgb) in out.iter_mut().enumerate() {
 			let Some(x) = self.columns.tap(column) else {
 				*rgb = [0; 3];
@@ -214,11 +241,7 @@ impl Band<'_> {
 					a * (256 - x.weight) + u32::from(line[x.far + byte]) * x.weight
 				};
 				let upper = lerp(near);
-				*value = if y.weight == 0 {
-					(upper + 128) >> 8
-				} else {
-					(upper * (256 - y.weight) + lerp(far) * y.weight + 32_768) >> 16
-				};
+				*value = (upper * (256 - y.weight) + lerp(far) * y.weight + 32_768) >> 16;
 			}
 		}
 	}

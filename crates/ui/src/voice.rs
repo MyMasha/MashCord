@@ -1798,7 +1798,10 @@ impl MessagingUi {
 					self.voice_focus = Some(StageFocus::Stream(user));
 				}
 			}
-			Some(None) => state.stop_watching(),
+			Some(None) => {
+				state.stop_watching();
+				self.voice_focus = None;
+			}
 			None => {}
 		}
 	}
@@ -1957,7 +1960,7 @@ impl MessagingUi {
 			self.profile.person_click(ui, &avatar, None, user);
 		}
 		// Discord's LIVE pill marks a streamer on every tile size; strip tiles get a small one
-		// so it never covers the avatar.
+		// so it never covers the avatar. Clicking a remote streamer's LIVE pill starts watching.
 		if entry.participant.streaming {
 			let (pill, font) = if compact {
 				(egui::vec2(30.0, 15.0), 9.0)
@@ -1974,6 +1977,21 @@ impl MessagingUi {
 				egui::FontId::new(font, design::medium_family(ui.ctx())),
 				egui::Color32::WHITE,
 			);
+			let can_watch = !own && self.can_watch(state, entry.channel, entry.participant.user);
+			if can_watch {
+				let live_resp = ui.interact(
+					live.expand(4.0),
+					ui.scope_id().with(("voice-live-pill", entry.participant.user)),
+					egui::Sense::click(),
+				);
+				if live_resp
+					.on_hover_cursor(egui::CursorIcon::PointingHand)
+					.on_hover_text("Watch Stream")
+					.clicked()
+				{
+					self.watch_request = Some(Some(entry.participant.user));
+				}
+			}
 		}
 		if compact {
 			return;
@@ -3820,25 +3838,35 @@ impl MessagingUi {
 			.map(|call| call.channel)
 		{
 			let stage = self.stage_shows_video(state, channel) || state.is_group_dm(channel);
+			let available_h = ui.available_height();
 			// The stage also carries the conversation header when it draws one.
 			let height = if stage {
-				(ui.available_height() * 0.74).clamp(320.0, 900.0)
+				(available_h * 0.74).clamp(320.0, 900.0)
 			} else {
-				(ui.available_height() * 0.36).clamp(240.0, 320.0)
+				(available_h * 0.36).clamp(240.0, 320.0)
 					+ if header.is_some() { 48.0 } else { 0.0 }
 			};
 			// Dragging the bottom edge resizes the call; video and voice-only keep separate sizes.
-			// The conversation and composer below always keep at least 160 points.
-			let maximum = (ui.available_height() - 160.0).max(180.0);
-			let id = if stage {
+			// When expanded via the bottom-left chevron arrow, the call fills the full panel height.
+			let maximum = (available_h - 160.0).max(180.0);
+			let id = if self.dm_call_expanded {
+				"dm-call-expanded"
+			} else if stage {
 				"dm-call-video"
 			} else {
 				"dm-call-voice"
 			};
-			egui::Panel::top(id)
-				.resizable(true)
-				.default_size(height)
-				.size_range(180.0..=maximum)
+			let panel = if self.dm_call_expanded {
+				egui::Panel::top(id)
+					.resizable(false)
+					.exact_size(available_h.max(180.0))
+			} else {
+				egui::Panel::top(id)
+					.resizable(true)
+					.default_size(height)
+					.size_range(180.0..=maximum)
+			};
+			panel
 				.show_separator_line(false)
 				.frame(egui::Frame::new().fill(STAGE_FILL))
 				.show(ui, |ui| {
@@ -3940,6 +3968,59 @@ impl MessagingUi {
 					);
 					bar_ui.set_opacity(reveal);
 					self.call_controls(&mut bar_ui, state, channel, commands);
+					// Bottom-left chevron arrow to expand the DM call stage to full panel
+					// height or collapse it back to show chat below (Discord DM stage arrow).
+					let expand_rect = egui::Rect::from_min_size(
+						egui::pos2(bar.left() + STAGE_MARGIN, bar.center().y - 20.0),
+						egui::Vec2::splat(40.0),
+					);
+					let mut expand_ui = ui.new_child(
+						egui::UiBuilder::new()
+							.max_rect(expand_rect)
+							.layout(egui::Layout::left_to_right(egui::Align::Center)),
+					);
+					expand_ui.set_opacity(reveal);
+					let (chevron_label, chevron_tip) = if self.dm_call_expanded {
+						("Show chat", "Collapse call to show chat messages")
+					} else {
+						("Expand call", "Expand call to full window height")
+					};
+					let (btn_rect, btn_resp) =
+						expand_ui.allocate_exact_size(egui::Vec2::splat(40.0), egui::Sense::click());
+					if btn_resp.hovered() || btn_resp.has_focus() {
+						expand_ui.painter().rect_filled(
+							btn_rect.shrink(4.0),
+							8,
+							egui::Color32::from_white_alpha(28),
+						);
+					}
+					let c = btn_rect.center();
+					let stroke = egui::Stroke::new(2.0, STAGE_TEXT);
+					if self.dm_call_expanded {
+						// Upward chevron (^) to collapse call and reveal chat below (image 6).
+						expand_ui.painter().line_segment(
+							[egui::pos2(c.x - 5.5, c.y + 2.5), egui::pos2(c.x, c.y - 3.0)],
+							stroke,
+						);
+						expand_ui.painter().line_segment(
+							[egui::pos2(c.x, c.y - 3.0), egui::pos2(c.x + 5.5, c.y + 2.5)],
+							stroke,
+						);
+					} else {
+						// Downward chevron (v) to expand call to full panel height (image 5).
+						crate::icons::paint(
+							expand_ui.painter(),
+							crate::icons::Icon::ChevronDown,
+							egui::Rect::from_center_size(c, egui::Vec2::splat(20.0)),
+							STAGE_TEXT,
+						);
+					}
+					btn_resp.widget_info(|| {
+						egui::WidgetInfo::labeled(egui::Role::Button, true, chevron_label)
+					});
+					if btn_resp.on_hover_text(chevron_tip).clicked() {
+						self.dm_call_expanded = !self.dm_call_expanded;
+					}
 				});
 			self.apply_watch_request(state);
 		}

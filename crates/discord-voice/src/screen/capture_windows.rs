@@ -96,6 +96,7 @@ pub(crate) fn sources() -> Result<Vec<Source>, &'static str> {
 #[derive(Clone)]
 struct Flags {
 	frames: SyncSender<RawFrame>,
+	recycle: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 	stop: Arc<AtomicBool>,
 	pending: Arc<AtomicBool>,
 	next_frame: Instant,
@@ -167,9 +168,23 @@ impl GraphicsCaptureApiHandler for Handler {
 			self.0.stop.store(true, Ordering::Release);
 			return Err("Captured frame buffer is incomplete");
 		}
-		let mut data = Vec::with_capacity(data_len);
-		for row in source[..source_len].chunks_exact(stride) {
-			data.extend_from_slice(&row[..row_bytes]);
+		let mut data = self
+			.0
+			.recycle
+			.try_lock()
+			.ok()
+			.and_then(|mut slot| slot.take())
+			.unwrap_or_default();
+		data.clear();
+		if data.capacity() < data_len {
+			data.reserve(data_len - data.capacity());
+		}
+		if stride == row_bytes {
+			data.extend_from_slice(&source[..data_len]);
+		} else {
+			for row in source[..source_len].chunks_exact(stride) {
+				data.extend_from_slice(&row[..row_bytes]);
+			}
 		}
 		if self
 			.0
@@ -205,6 +220,7 @@ impl Capture {
 	pub(crate) fn start(
 		settings: CaptureSettings,
 		frames: SyncSender<RawFrame>,
+		recycle: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 		audio: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
 		stop: Arc<AtomicBool>,
 		ready: Arc<AtomicBool>,
@@ -230,7 +246,7 @@ impl Capture {
 					.into_iter()
 					.find(|monitor| monitor_id(monitor) == id)
 					.ok_or("Selected display is no longer available")?;
-				start_item(settings, monitor, frames, stop.clone(), pending, cancel)
+				start_item(settings, monitor, frames, recycle, stop.clone(), pending, cancel)
 			}
 			SourceId::Window(id) => {
 				let window = Window::enumerate()
@@ -239,7 +255,7 @@ impl Capture {
 					.find(|window| window_id(window) == id)
 					.ok_or("Selected window is no longer available")?;
 				window_process = window.process_id().ok();
-				start_item(settings, window, frames, stop.clone(), pending, cancel)
+				start_item(settings, window, frames, recycle, stop.clone(), pending, cancel)
 			}
 			#[allow(unreachable_patterns)] // Portal may be absent from platform-scoped models.
 			_ => return Err("The desktop screen picker is available only on Linux".into()),
@@ -314,6 +330,7 @@ fn start_item<T>(
 	settings: CaptureSettings,
 	item: T,
 	frames: SyncSender<RawFrame>,
+	recycle: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 	stop: Arc<AtomicBool>,
 	pending: Arc<AtomicBool>,
 	cancel: Arc<AtomicBool>,
@@ -332,12 +349,14 @@ where
 	request_access(&cancel)?;
 	// The item conversion can still refuse the source (a protected window, for example).
 	item.probe()?;
+	let interval = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
 	let flags = Flags {
 		frames,
+		recycle,
 		stop,
 		pending,
 		next_frame: Instant::now(),
-		interval: Duration::from_secs_f64(1.0 / f64::from(settings.fps)),
+		interval,
 	};
 	let cursor =
 		if settings.cursor && GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false) {
@@ -347,10 +366,15 @@ where
 		} else {
 			CursorCaptureSettings::WithoutCursor
 		};
-	// An unset interval lets Windows batch pointer-only updates away from the frame rate.
+	// Pace Windows Graphics Capture at the target stream frame interval instead of 1ms so DWM
+	// does not copy the game's DirectX backbuffer on every 144Hz/240Hz frame and tank in-game FPS.
 	let minimum_update =
 		if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
-			MinimumUpdateIntervalSettings::Custom(Duration::from_millis(1))
+			MinimumUpdateIntervalSettings::Custom(
+				interval
+					.saturating_sub(Duration::from_millis(1))
+					.max(Duration::from_millis(8)),
+			)
 		} else {
 			MinimumUpdateIntervalSettings::Default
 		};

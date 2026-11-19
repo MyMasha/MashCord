@@ -49,9 +49,9 @@ Les binaires pré-compilés pour Windows 10 / 11 (64-bit) sont disponibles direc
 
 | Format | Fichier | Description |
 | :--- | :--- | :--- |
-| **Installateur Windows (`installateur.exe`)** | [**`installateur.exe`**](https://github.com/MyMasha/MashCord/raw/release-binaries/v0.2.0-pro/installateur.exe) | Installe MashCord dans `%LOCALAPPDATA%\Programs\MashCord`, initialise `%APPDATA%\.MashCord`, crée les raccourcis Bureau & Menu Démarrer et lance l'application. |
-| **Exécutable & Mise à jour (`windows.exe`)** | [**`windows.exe`**](https://github.com/MyMasha/MashCord/raw/release-binaries/v0.2.0-pro/windows.exe) | Déploie ou met à jour directement MashCord et le lance immédiatement sans assistant d'installation. |
-| **Package Auto-Updater (`.zip`)** | [**`mashcord-v0.2.0-pro-Windows-X64.zip`**](https://github.com/MyMasha/MashCord/raw/release-binaries/v0.2.0-pro/mashcord-v0.2.0-pro-Windows-X64.zip) | Archive de mise à jour automatique (`Updater`) accompagnée de [`SHA256SUMS.txt`](https://github.com/MyMasha/MashCord/raw/release-binaries/v0.2.0-pro/SHA256SUMS.txt). |
+| **Installateur Windows (`installateur.exe`)** | [**`installateur.exe`**](https://github.com/MyMasha/MashCord/raw/v0.2.0-pro/installateur.exe) | Installe MashCord dans `%LOCALAPPDATA%\Programs\MashCord`, initialise `%APPDATA%\.MashCord`, crée les raccourcis Bureau & Menu Démarrer et lance l'application. |
+| **Exécutable & Mise à jour (`windows.exe`)** | [**`windows.exe`**](https://github.com/MyMasha/MashCord/raw/v0.2.0-pro/windows.exe) | Déploie ou met à jour directement MashCord et le lance immédiatement sans assistant d'installation. |
+| **Package Auto-Updater (`.zip`)** | [**`mashcord-v0.2.0-pro-Windows-X64.zip`**](https://github.com/MyMasha/MashCord/raw/v0.2.0-pro/mashcord-v0.2.0-pro-Windows-X64.zip) | Archive de mise à jour automatique (`Updater`) accompagnée de [`SHA256SUMS.txt`](https://github.com/MyMasha/MashCord/raw/v0.2.0-pro/SHA256SUMS.txt). |
 
 ---
 

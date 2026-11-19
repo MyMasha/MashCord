@@ -533,6 +533,8 @@ pub struct MessagingUi {
 	voice_chrome_hidden: f32,
 	/// Session-only visibility of the selected guild voice channel's chat.
 	pub voice_chat_open: bool,
+	/// Session-only expansion of the DM call stage to full panel height (hiding chat below).
+	pub dm_call_expanded: bool,
 	/// Tile click to start (`Some(user)`) or stop (`None`) watching, applied by the stage.
 	watch_request: Option<Option<Id>>,
 	ring_request: Option<(Id, u64, Id, bool)>,
@@ -5593,6 +5595,9 @@ impl MessagingUi {
 						wide_members,
 					)),
 				);
+				if self.dm_call_expanded && self.dm_call_stage(state).is_some() {
+					return;
+				}
 				self.timeline.download.show_status(ui);
 				let Some(channel) = state.selected else {
 					ui.add_space((ui.available_height() * 0.32).max(24.0));

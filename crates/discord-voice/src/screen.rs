@@ -310,9 +310,12 @@ fn encode_loop(
 	#[cfg(target_os = "windows")]
 	let raw_pending = Arc::new(AtomicBool::new(false));
 	#[cfg(target_os = "windows")]
+	let raw_recycle: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+	#[cfg(target_os = "windows")]
 	let _native = capture::Capture::start(
 		settings,
 		raw_send,
+		raw_recycle.clone(),
 		audio,
 		capture_stop.clone(),
 		ready.clone(),
@@ -334,7 +337,8 @@ fn encode_loop(
 	let mut encoding = None;
 	let mut first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
 	let mut next_frame = Instant::now();
-	let mut latest_frame = None;
+	let mut next_preview = Instant::now();
+	let mut latest_frame: Option<RawFrame> = None;
 	let mut preview_shown = preview_visible.load(Ordering::Acquire);
 
 	while !stop.load(Ordering::Acquire) && !send.is_closed() {
@@ -379,8 +383,11 @@ fn encode_loop(
 				if let Ok(mut slot) = preview.try_lock() {
 					slot.take();
 				}
-			} else {
-				let image = preview_frame(frame)?;
+			} else if resumed || now >= next_preview {
+				// Throttle local thumbnail preview to ~8 FPS at <= 640x360 so the UI thread
+				// and GPU are not forced to upload full 1080p/1440p textures 60 times/sec while gaming.
+				next_preview = now + Duration::from_millis(125);
+				let image = preview_frame_scaled(frame)?;
 				if let Ok(mut slot) = preview.try_lock() {
 					*slot = Some(image);
 				}
@@ -389,11 +396,19 @@ fn encode_loop(
 		} else if resumed && let Some(frame) = &latest_frame {
 			// A change-driven capture does not emit again while the picture is still.
 			// The encode path already kept that frame.
-			let image = preview_frame(frame)?;
+			next_preview = now + Duration::from_millis(125);
+			let image = preview_frame_scaled(frame)?;
 			if let Ok(mut slot) = preview.try_lock() {
 				*slot = Some(image);
 			}
 			wake();
+		}
+		#[cfg(target_os = "windows")]
+		if frame.is_some()
+			&& let Some(old) = latest_frame.take()
+			&& let Ok(mut slot) = raw_recycle.try_lock()
+		{
+			*slot = Some(old.data);
 		}
 		let encode = retain_screen_frame(
 			&mut latest_frame,
@@ -667,7 +682,7 @@ pub(super) fn encoder(settings: Settings, bitrate: u32) -> Result<Encoder, &'sta
 }
 
 fn encoder_threads() -> u16 {
-	std::thread::available_parallelism().map_or(2, |count| count.get().clamp(2, 8) as u16)
+	std::thread::available_parallelism().map_or(2, |count| count.get().clamp(2, 4) as u16)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -738,6 +753,7 @@ fn validate_frame(frame: &RawFrame) -> Result<(usize, usize), &'static str> {
 	Ok((row_bytes, required))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn preview_frame(frame: &RawFrame) -> Result<image::RgbaImage, &'static str> {
 	let (row_bytes, _) = validate_frame(frame)?;
 	let mut image = image::RgbaImage::new(frame.width, frame.height);
@@ -747,6 +763,28 @@ pub(super) fn preview_frame(frame: &RawFrame) -> Result<image::RgbaImage, &'stat
 		let (src_pixels, _) = frame.data[start..start + row_bytes].as_chunks::<4>();
 		for (dst, src) in dst_pixels.iter_mut().zip(src_pixels) {
 			*dst = [src[2], src[1], src[0], 255];
+		}
+	}
+	Ok(image)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn preview_frame_scaled(frame: &RawFrame) -> Result<image::RgbaImage, &'static str> {
+	let _ = validate_frame(frame)?;
+	let step = ((frame.width.div_ceil(640)).max(frame.height.div_ceil(360))).max(1);
+	if step == 1 {
+		return preview_frame(frame);
+	}
+	let dst_w = (frame.width / step).max(1);
+	let dst_h = (frame.height / step).max(1);
+	let step_usize = step as usize;
+	let mut image = image::RgbaImage::new(dst_w, dst_h);
+	for (dy, row) in image.chunks_mut(dst_w as usize * 4).enumerate() {
+		let src_row = &frame.data[(dy * step_usize) * frame.stride..];
+		let (dst_pixels, _) = row.as_chunks_mut::<4>();
+		for (dx, dst) in dst_pixels.iter_mut().enumerate() {
+			let offset = dx * step_usize * 4;
+			*dst = [src_row[offset + 2], src_row[offset + 1], src_row[offset], 255];
 		}
 	}
 	Ok(image)
