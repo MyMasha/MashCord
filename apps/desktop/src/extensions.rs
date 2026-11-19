@@ -111,6 +111,7 @@ pub enum Job {
 pub struct Starter {
 	pub source: InstallSource,
 	pub theme: Option<Theme>,
+	pub cover_image: Option<Arc<eframe::egui::ColorImage>>,
 	pub description: &'static str,
 	pub download_bytes: u64,
 }
@@ -152,6 +153,10 @@ pub(crate) fn starters() -> Result<Vec<Starter>, String> {
 				"../../../extensions/plugins/packages/offline-composer-tools.mashcord-extension"
 			),
 			"Clean, format, quote, and count characters/words in your message draft before sending.",
+		),
+		(
+			include_bytes!("../../../extensions/themes/masha.mashcord-extension"),
+			"Maria Mikhailovna Kujou (Masha · Roshidere) signature theme with honey-cream & sakura-rose palette, translucent glass panels, and custom anime wallpaper.",
 		),
 		(
 			include_bytes!("../../../extensions/themes/cyberpunk-neon.mashcord-extension"),
@@ -219,6 +224,7 @@ pub(crate) fn starters() -> Result<Vec<Starter>, String> {
 		.copied()
 		.map(|(bytes, description)| {
 			let package = extensions::parse_package(bytes).map_err(|error| error.to_string())?;
+			let cover_image = package_cover(&package).ok().flatten();
 			Ok(Starter {
 				source: InstallSource::Bundled {
 					bytes,
@@ -226,6 +232,7 @@ pub(crate) fn starters() -> Result<Vec<Starter>, String> {
 					manifest: package.manifest,
 				},
 				theme: package.theme,
+				cover_image,
 				description,
 				download_bytes: bytes.len() as u64,
 			})
@@ -237,13 +244,13 @@ pub(crate) fn starters() -> Result<Vec<Starter>, String> {
 #[cfg(feature = "demo")]
 pub fn demo_check_examples() -> Result<bool, String> {
 	let starters = starters()?;
-	if starters.len() != 22
+	if starters.len() != 23
 		|| starters
 			.iter()
 			.filter(|entry| entry.theme.is_some())
-			.count() != 15
+			.count() != 16
 	{
-		return Err("Expected seven starter plugins and fifteen themes".into());
+		return Err("Expected seven starter plugins and sixteen themes".into());
 	}
 	let gate = Gate {
 		epoch: 0,
@@ -1260,6 +1267,7 @@ fn load(
 			ExtensionKind::Plugin,
 		));
 	}
+	let bundled_starters = starters().unwrap_or_default();
 	let mut installed = Vec::new();
 	for (parent, kind) in scopes {
 		let cleanup_error = cleanup(&parent, MAX_PER_SCOPE, gate).err();
@@ -1293,7 +1301,7 @@ fn load(
 					remove_owned_directory(&entry.path())?;
 					continue;
 				}
-				let stored = read_stored(&package_path).and_then(|stored| {
+				let stored = read_stored(&package_path).and_then(|mut stored| {
 					if entry.path().with_extension("disabled").exists() {
 						return Err(cleanup_error.clone().unwrap_or_else(|| {
 							"Extension is disabled; cleanup needs retrying".into()
@@ -1305,6 +1313,29 @@ fn load(
 							!= (parent == root.join("proxy-plugins"))
 					{
 						return Err("Installed extension identity changed".into());
+					}
+					if !stored.local_theme
+						&& let Some((bytes, sha256)) =
+							bundled_starters.iter().find_map(|starter| match &starter.source {
+								InstallSource::Bundled {
+									bytes,
+									sha256,
+									manifest,
+								} if manifest.id == id && manifest.kind == kind => Some((*bytes, sha256.as_str())),
+								_ => None,
+							})
+						&& !stored.sha256.eq_ignore_ascii_case(sha256)
+						&& let Ok(package) = extensions::parse_package(bytes)
+					{
+						stored.grants.clone_from(&package.manifest.capabilities);
+						stored.package = package;
+						stored.sha256 = sha256.to_ascii_lowercase();
+						stored.download_bytes = bytes.len() as u64;
+						if let Ok(record) = serde_json::to_vec(&stored)
+							&& record.len() <= MAX_RECORD
+						{
+							let _ = atomic_write(&package_path, &record, gate);
+						}
 					}
 					Ok(stored)
 				});

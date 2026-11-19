@@ -563,9 +563,7 @@ fn asset_name(tag: &str) -> Option<String> {
 }
 fn on_channel(release: &Release, version: &semver::Version, nightly: bool) -> bool {
 	let is_nightly = version.pre.as_str().starts_with("nightly.");
-	!release.draft
-		&& ((nightly && release.prerelease && is_nightly)
-			|| (!nightly && !release.prerelease && !is_nightly))
+	!release.draft && (nightly || (!release.prerelease && !is_nightly))
 }
 /// Releases between the running build and the newest one, notes reduced to plain bullets.
 fn release_log(
@@ -666,7 +664,7 @@ fn select_release(
 		})
 		.max_by(|a, b| a.0.cmp(&b.0));
 	let Some((version, release)) = candidate else {
-		return Err("No published release is available on this channel yet.".into());
+		return Ok(None);
 	};
 	// Channel changes never silently downgrade an installed build.
 	if version <= *current {
@@ -750,18 +748,17 @@ async fn check_release(
 	cancel: Arc<AtomicBool>,
 ) -> Result<(Option<Package>, Vec<ui::updates::LogEntry>), String> {
 	let client = client()?;
-	let endpoint = if nightly {
-		format!("{RELEASES}?per_page=100")
-	} else {
-		format!("{RELEASES}/latest")
+	let endpoint = format!("{RELEASES}?per_page=100");
+	let body = match bounded_body(&client, &endpoint, MAX_METADATA, &cancel).await {
+		Ok(body) => body,
+		Err(err) if err == "No published release is available on this channel yet." => {
+			return Ok((None, Vec::new()));
+		}
+		Err(err) => return Err(err),
 	};
-	let body = bounded_body(&client, &endpoint, MAX_METADATA, &cancel).await?;
-	let releases = if nightly {
-		serde_json::from_slice::<Vec<Release>>(&body)
-	} else {
-		serde_json::from_slice::<Release>(&body).map(|r| vec![r])
-	}
-	.map_err(|_| "GitHub returned invalid release metadata.".to_owned())?;
+	let releases = serde_json::from_slice::<Vec<Release>>(&body)
+		.or_else(|_| serde_json::from_slice::<Release>(&body).map(|r| vec![r]))
+		.map_err(|_| "GitHub returned invalid release metadata.".to_owned())?;
 	let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))
 		.map_err(|_| "This build has an invalid version.".to_owned())?;
 	let log = release_log(&releases, nightly, &current);
