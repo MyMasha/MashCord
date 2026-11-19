@@ -18,7 +18,7 @@ mod delta;
 #[path = "updater_install.rs"]
 mod install;
 
-const RELEASES: &str = "https://api.github.com/repos/ViceVerse-cz/MashCord/releases";
+const RELEASES: &str = "https://api.github.com/repos/MyMasha/MashCord/releases";
 const MAX_METADATA: usize = 2 * 1024 * 1024;
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -564,7 +564,7 @@ fn on_channel(release: &Release, version: &semver::Version, nightly: bool) -> bo
 	let is_nightly = version.pre.as_str().starts_with("nightly.");
 	!release.draft
 		&& ((nightly && release.prerelease && is_nightly)
-			|| (!nightly && !release.prerelease && version.pre.is_empty()))
+			|| (!nightly && !release.prerelease && !is_nightly))
 }
 /// Releases between the running build and the newest one, notes reduced to plain bullets.
 fn release_log(
@@ -697,7 +697,7 @@ fn select_release(
 			return Err("The release asset metadata is invalid.".into());
 		}
 		let expected = format!(
-			"https://github.com/ViceVerse-cz/MashCord/releases/download/{}/{name}",
+			"https://github.com/MyMasha/MashCord/releases/download/{}/{name}",
 			release.tag_name
 		);
 		if asset.browser_download_url != expected {
@@ -705,7 +705,13 @@ fn select_release(
 		}
 		Ok(asset.clone())
 	};
-	let archive = find(&wanted)?;
+	let archive = find(&wanted).or_else(|e| {
+		if cfg!(all(windows, target_arch = "x86_64")) {
+			find("mashcord-windows-x64.zip").or(Err(e))
+		} else {
+			Err(e)
+		}
+	})?;
 	let checksums = find("SHA256SUMS.txt")?;
 	let zsync = wanted
 		.ends_with(".AppImage")

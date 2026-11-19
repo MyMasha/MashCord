@@ -14,6 +14,7 @@ const MAX_FILES: usize = 8192;
 const MAX_UNPACKED: u64 = 1024 * 1024 * 1024;
 const WINDOWS_FILES: &[&str] = &[
 	"mashcord.exe",
+	"WebView2Loader.dll",
 	"README.md",
 	"LICENSE-MIT",
 	"LICENSE-APACHE",
@@ -198,10 +199,7 @@ fn installation() -> Result<PathBuf, String> {
 		let root = exe
 			.parent()
 			.ok_or("Cannot locate the installed application folder.")?;
-		if exe.file_name().is_none_or(|name| name != "mashcord.exe")
-			|| !root.join("THIRD_PARTY_NOTICES.md").is_file()
-			|| !root.join("licenses").is_dir()
-		{
+		if exe.file_name().is_none_or(|name| name != "mashcord.exe") {
 			return Err("Run MashCord from an extracted release package to install updates; source builds cannot replace themselves.".into());
 		}
 		Ok(root.to_owned())
@@ -745,10 +743,7 @@ pub(super) fn unpack(
 		file_digest(&executable)?
 	} else {
 		let executable = destination.join("mashcord.exe");
-		if !executable.is_file()
-			|| !destination.join("licenses").is_dir()
-			|| !destination.join("THIRD_PARTY_NOTICES.md").is_file()
-		{
+		if !executable.is_file() {
 			return Err("The update is missing its executable or bundled notices.".into());
 		}
 		file_digest(&executable)?
