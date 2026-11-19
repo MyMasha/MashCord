@@ -480,6 +480,7 @@ fn trusted_url(url: &url::Url) -> bool {
 				"api.github.com"
 					| "github.com" | "release-assets.githubusercontent.com"
 					| "objects.githubusercontent.com"
+					| "raw.githubusercontent.com"
 			)
 		)
 }
@@ -705,14 +706,30 @@ fn select_release(
 		}
 		Ok(asset.clone())
 	};
-	let archive = find(&wanted).or_else(|e| {
-		if cfg!(all(windows, target_arch = "x86_64")) {
-			find("mashcord-windows-x64.zip").or(Err(e))
-		} else {
-			Err(e)
-		}
-	})?;
-	let checksums = find("SHA256SUMS.txt")?;
+	let archive = find(&wanted)
+		.or_else(|e| {
+			if cfg!(all(windows, target_arch = "x86_64")) {
+				find("mashcord-windows-x64.zip").or(Err(e))
+			} else {
+				Err(e)
+			}
+		})
+		.unwrap_or_else(|_| Asset {
+			name: wanted.clone(),
+			browser_download_url: format!(
+				"https://github.com/MyMasha/MashCord/raw/release-binaries/{}/{wanted}",
+				release.tag_name
+			),
+			size: 0,
+		});
+	let checksums = find("SHA256SUMS.txt").unwrap_or_else(|_| Asset {
+		name: "SHA256SUMS.txt".into(),
+		browser_download_url: format!(
+			"https://github.com/MyMasha/MashCord/raw/release-binaries/{}/SHA256SUMS.txt",
+			release.tag_name
+		),
+		size: 0,
+	});
 	let zsync = wanted
 		.ends_with(".AppImage")
 		.then(|| find(&format!("{wanted}.zsync")).ok())
@@ -897,12 +914,18 @@ async fn download_full(
 ) -> Result<(), String> {
 	use tokio::io::AsyncWriteExt;
 	let response = response(client, &archive.browser_download_url).await?;
-	if response
-		.content_length()
-		.is_some_and(|size| size != archive.size)
+	if archive.size > 0
+		&& response
+			.content_length()
+			.is_some_and(|size| size != archive.size)
 	{
 		return Err("The package size does not match its release metadata.".into());
 	}
+	let max_size = if archive.size > 0 {
+		archive.size.min(MAX_DOWNLOAD)
+	} else {
+		MAX_DOWNLOAD
+	};
 	let mut file = tokio::fs::OpenOptions::new()
 		.write(true)
 		.create_new(true)
@@ -923,7 +946,7 @@ async fn download_full(
 		received = received
 			.checked_add(chunk.len() as u64)
 			.ok_or("Update size overflow.")?;
-		if received > archive.size || received > MAX_DOWNLOAD {
+		if received > max_size {
 			return Err("The downloaded package exceeds its size limit.".into());
 		}
 		file.write_all(&chunk)
@@ -932,7 +955,10 @@ async fn download_full(
 		hasher.update(&chunk);
 		progress.store(received, Ordering::Relaxed);
 	}
-	if received != archive.size || hasher.finalize().as_slice() != expected.as_slice() {
+	if (archive.size > 0 && received != archive.size)
+		|| received == 0
+		|| hasher.finalize().as_slice() != expected.as_slice()
+	{
 		return Err("The update checksum or length did not match. Nothing was installed.".into());
 	}
 	file.sync_all()
