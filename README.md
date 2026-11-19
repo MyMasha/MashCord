@@ -45,12 +45,12 @@
 
 ## 📥 Téléchargement & Installation (Windows)
 
-Les binaires pré-compilés pour Windows 10 / 11 (64-bit) sont disponibles directement sur la page [**GitHub Releases**](https://github.com/MyMasha/MashCord/releases/tag/v0.1.0-perf) :
+Les binaires pré-compilés pour Windows 10 / 11 (64-bit) sont disponibles directement sur la page [**GitHub Releases**](https://github.com/MyMasha/MashCord/releases/tag/v0.2.0-pro) :
 
 | Format | Fichier | Description |
 | :--- | :--- | :--- |
-| **Installateur Windows (Recommandé)** | [**`MashCord-Setup.exe`**](https://github.com/MyMasha/MashCord/raw/release-binaries/v0.1.0-perf/MashCord-Setup.exe) | Installe MashCord dans `%LOCALAPPDATA%\Programs\MashCord`, initialise `%APPDATA%\.MashCord`, crée les raccourcis Bureau & Menu Démarrer et lance l'application. |
-| **Archive Portable (`.zip`)** | [**`mashcord-windows-x64.zip`**](https://github.com/MyMasha/MashCord/raw/release-binaries/v0.1.0-perf/mashcord-windows-x64.zip) | Archive autonome contenant `mashcord.exe` prête à être décompressée et lancée sans installation. |
+| **Installateur Windows (Recommandé)** | [**`MashCord-Setup.exe`**](https://github.com/MyMasha/MashCord/raw/release-binaries/v0.2.0-pro/MashCord-Setup.exe) | Installe MashCord dans `%LOCALAPPDATA%\Programs\MashCord`, initialise `%APPDATA%\.MashCord`, crée les raccourcis Bureau & Menu Démarrer et lance l'application. |
+| **Archive Portable (`.zip`)** | [**`mashcord-windows-x64.zip`**](https://github.com/MyMasha/MashCord/raw/release-binaries/v0.2.0-pro/mashcord-windows-x64.zip) | Archive autonome contenant `mashcord.exe` prête à être décompressée et lancée sans installation. |
 
 ---
 
