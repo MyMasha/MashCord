@@ -44,6 +44,17 @@ lcov.info
 .stale-*
 .pending-*
 discord-session*
+.MashCord/
+.MashCord-development/
+tokens/
+plaintext-login/
+*.enc
+.vault.key
+discord-device.json
+logs/
+*.log
+.xwin-cache/
+*.exe
 
 # Python & Node tooling
 node_modules/

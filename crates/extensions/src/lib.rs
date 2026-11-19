@@ -34,7 +34,7 @@ pub const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 pub const MAX_IO_BYTES: usize = 256 * 1024;
 pub const MAX_EVENT_CONTENT_BYTES: usize = 16 * 1024;
 pub const MAX_STORAGE_BYTES: usize = 1024 * 1024;
-pub const MAX_PLUGINS: usize = 8;
+pub const MAX_PLUGINS: usize = 256;
 pub const MAX_PANEL_ELEMENTS: usize = 64;
 pub const MAX_CAPABILITIES: usize = 64;
 /// Minimum delay between completed host-scheduled appearance ticks.
@@ -1142,7 +1142,7 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<Catalog, Error> {
 	if catalog.api_version != API_VERSION {
 		return Err(Error::Version);
 	}
-	if catalog.entries.len() > 256 {
+	if catalog.entries.len() > 1024 {
 		return Err(Error::Limit);
 	}
 	let mut ids = BTreeSet::new();

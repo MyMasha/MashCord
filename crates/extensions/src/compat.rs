@@ -155,9 +155,21 @@ fn slugify_id(name: &str, prefix: &str) -> String {
 	}
 }
 
+fn short_hash(text: &str) -> String {
+	let mut h: u32 = 0x811c_9dc5;
+	for &b in text.as_bytes() {
+		h ^= u32::from(b);
+		h = h.wrapping_mul(0x0100_0193);
+	}
+	format!("{h:08x}")
+}
+
 fn build_compat_theme(text: &str, meta: ExternalMeta) -> Result<Package, Error> {
 	let vars = parse_css_variables(text);
-	let name = meta.name.unwrap_or_else(|| "Imported CSS Theme".to_owned());
+	let hash = short_hash(text);
+	let name = meta
+		.name
+		.unwrap_or_else(|| format!("Imported CSS Theme {hash}"));
 	let id = slugify_id(&name, "theme");
 	let author = meta
 		.author
@@ -422,9 +434,10 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 	} else {
 		"BetterDiscord"
 	};
+	let hash = short_hash(text);
 	let name = meta
 		.name
-		.unwrap_or_else(|| format!("Imported {framework} Plugin"));
+		.unwrap_or_else(|| format!("Imported {framework} Plugin {hash}"));
 	let id = slugify_id(&name, "plugin");
 	let author = meta.author.unwrap_or_else(|| format!("{framework} Author"));
 	let version = meta.version.unwrap_or_else(|| "1.0.0".to_owned());
@@ -448,11 +461,17 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 	if lower.contains("role") || lower.contains("showallroles") {
 		tweaks.push(InterfaceTweak::ExpandedRoles);
 	}
-	if lower.contains("plainprofile") || lower.contains("profiletheme") {
+	if lower.contains("plainprofile") || lower.contains("profiletheme") || lower.contains("fakenitro") {
 		tweaks.push(InterfaceTweak::PlainProfiles);
 	}
 	if lower.contains("blocked") {
 		tweaks.push(InterfaceTweak::HiddenBlockedMessages);
+	}
+	if lower.contains("note") || lower.contains("hidenotes") || lower.contains("profilenotes") {
+		tweaks.push(InterfaceTweak::HiddenProfileNotes);
+	}
+	if lower.contains("pending") || lower.contains("requestcount") || lower.contains("friendrequest") {
+		tweaks.push(InterfaceTweak::HiddenRequestCounts);
 	}
 	if lower.contains("stream") || lower.contains("preview") {
 		tweaks.push(InterfaceTweak::LargeStreamPreview);

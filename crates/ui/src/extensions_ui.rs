@@ -1137,7 +1137,7 @@ impl ExtensionUi {
 			< if matches!(&request, ExtensionRequest::Disable { .. }) {
 				extensions::MAX_PLUGINS * 2
 			} else {
-				4
+				64
 			} && request_bytes(&request)
 			.saturating_add(self.requests.iter().map(request_bytes).sum::<usize>())
 			<= if matches!(

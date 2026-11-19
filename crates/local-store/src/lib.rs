@@ -117,8 +117,8 @@ impl Default for AppPreferences {
 			window_geometry: None,
 			language: None,
 			notifications_enabled: true,
-			auto_update: false,
-			update_nightly: true,
+			auto_update: true,
+			update_nightly: false,
 			notification_options: Default::default(),
 			show_hidden_channels: false,
 			hide_nitro_emojis: false,
@@ -246,20 +246,11 @@ fn resolve_data_dir(configured: Option<OsString>, default: Option<PathBuf>) -> R
 	}
 }
 
-/// Keeps source-build data persistent but separate from installed MashCord data.
+/// Keeps application data in `%APPDATA%\.MashCord` across all builds and updates.
 fn default_data_dir() -> Option<PathBuf> {
-	#[cfg(feature = "development-data")]
-	{
-		dirs::config_dir()
-			.or_else(dirs::data_local_dir)
-			.map(|root| root.join(".MashCord-development"))
-	}
-	#[cfg(not(feature = "development-data"))]
-	{
-		dirs::config_dir()
-			.or_else(dirs::data_local_dir)
-			.map(|root| root.join(".MashCord"))
-	}
+	dirs::config_dir()
+		.or_else(dirs::data_local_dir)
+		.map(|root| root.join(".MashCord"))
 }
 
 /// Creates only missing directories privately on Unix and preserves existing permissions.
