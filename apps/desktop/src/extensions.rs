@@ -219,13 +219,13 @@ pub(crate) fn starters() -> Result<Vec<Starter>, String> {
 			"Cool blue-green surfaces with fresh teal accents.",
 		),
 	];
-	packages
+	Ok(packages
 		.iter()
 		.copied()
-		.map(|(bytes, description)| {
-			let package = extensions::parse_package(bytes).map_err(|error| error.to_string())?;
+		.filter_map(|(bytes, description)| {
+			let package = extensions::parse_package(bytes).ok()?;
 			let cover_image = package_cover(&package).ok().flatten();
-			Ok(Starter {
+			Some(Starter {
 				source: InstallSource::Bundled {
 					bytes,
 					sha256: digest(bytes),
@@ -237,7 +237,7 @@ pub(crate) fn starters() -> Result<Vec<Starter>, String> {
 				download_bytes: bytes.len() as u64,
 			})
 		})
-		.collect()
+		.collect())
 }
 
 /// Offline debug smoke check of the exact starter packages embedded in the app.
