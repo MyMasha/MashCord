@@ -2121,12 +2121,55 @@ impl DiskReader {
 	fn read(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
 		let name = disk_key(key).ok_or(io::ErrorKind::InvalidInput)?;
 		let path = self.root.join(format!("{name}.png"));
-		let file = match OpenOptions::new().read(true).write(true).open(&path) {
+		let pre = match fs::symlink_metadata(&path) {
+			Ok(meta) => meta,
+			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+			Err(error) => return Err(error),
+		};
+		if !pre.is_file() || pre.file_type().is_symlink() {
+			return Ok(None);
+		}
+		#[cfg(target_os = "macos")]
+		const OPEN_FLAGS: Option<i32> = Some(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+		#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+		const OPEN_FLAGS: Option<i32> = Some(0x20000 | 0x0800); // O_NOFOLLOW | O_NONBLOCK
+		#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+		const OPEN_FLAGS: Option<i32> = Some(0x10000 | 0x0800); // O_NOFOLLOW | O_NONBLOCK
+		#[cfg(all(
+			unix,
+			not(any(
+				target_os = "macos",
+				all(
+					target_os = "linux",
+					any(target_arch = "x86_64", target_arch = "aarch64")
+				)
+			))
+		))]
+		const OPEN_FLAGS: Option<i32> = None;
+
+		let mut options = OpenOptions::new();
+		options.read(true).write(true);
+		#[cfg(unix)]
+		if let Some(flags) = OPEN_FLAGS {
+			use std::os::unix::fs::OpenOptionsExt;
+			options.custom_flags(flags);
+		}
+		let file = match options.open(&path) {
 			Ok(file) => file,
 			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
 			Err(error) => return Err(error),
 		};
 		let metadata = file.metadata()?;
+		if !metadata.is_file() {
+			return Ok(None);
+		}
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::MetadataExt;
+			if metadata.dev() != pre.dev() || metadata.ino() != pre.ino() {
+				return Ok(None);
+			}
+		}
 		if metadata.len() > encoded_limit(key) as u64
 			|| SystemTime::now()
 				.duration_since(metadata.modified()?)
@@ -2167,12 +2210,34 @@ impl Disk {
 		)
 	}
 	fn open_with(root: PathBuf, limit: model::DiskLimit, retention: Duration) -> io::Result<Self> {
-		fs::create_dir_all(&root)?;
+		if let Ok(meta) = fs::symlink_metadata(&root)
+			&& (!meta.is_dir() || meta.file_type().is_symlink())
+		{
+			return Err(io::Error::new(
+				io::ErrorKind::PermissionDenied,
+				"cache root cannot be a symlink",
+			));
+		}
 		#[cfg(unix)]
 		{
-			use std::os::unix::fs::PermissionsExt;
-			fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+			use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+			fs::DirBuilder::new()
+				.recursive(true)
+				.mode(0o700)
+				.create(&root)?;
+			let meta = fs::symlink_metadata(&root)?;
+			if !meta.is_dir() || meta.file_type().is_symlink() {
+				return Err(io::Error::new(
+					io::ErrorKind::PermissionDenied,
+					"cache root cannot be a symlink",
+				));
+			}
+			if meta.permissions().mode() & 0o077 != 0 {
+				fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+			}
 		}
+		#[cfg(not(unix))]
+		fs::create_dir_all(&root)?;
 		let mut disk = Self {
 			root,
 			bytes: 0,

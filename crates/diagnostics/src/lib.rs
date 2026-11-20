@@ -205,7 +205,28 @@ const FALLBACK_FOLDER: &str = "mashcord-logs";
 
 /// The folder a log uses when the app has no writable data folder at all.
 pub fn fallback_directory() -> PathBuf {
-	std::env::temp_dir().join(FALLBACK_FOLDER)
+	#[cfg(unix)]
+	{
+		let uid = rustix::process::geteuid().as_raw();
+		if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+			let dir = PathBuf::from(runtime);
+			if dir.is_absolute()
+				&& let Ok(meta) = std::fs::symlink_metadata(&dir)
+				&& meta.is_dir()
+				&& !meta.file_type().is_symlink()
+			{
+				use std::os::unix::fs::MetadataExt;
+				if meta.uid() == uid && meta.mode() & 0o077 == 0 {
+					return dir.join(FALLBACK_FOLDER);
+				}
+			}
+		}
+		std::env::temp_dir().join(format!("{FALLBACK_FOLDER}-{uid}"))
+	}
+	#[cfg(not(unix))]
+	{
+		std::env::temp_dir().join(FALLBACK_FOLDER)
+	}
 }
 
 /// The folder that holds the running binary; a sandboxed run often keeps write access there even
@@ -795,10 +816,35 @@ impl FileSink {
 	/// to a file another program refused to move would grow past the cap.
 	fn rotate(&mut self) -> bool {
 		self.file = None;
-		let previous = self.path.with_file_name(PREVIOUS_LOG_FILE);
-		let _ = std::fs::remove_file(&previous);
-		if std::fs::rename(&self.path, &previous).is_err() {
-			return false;
+		#[cfg(unix)]
+		{
+			use rustix::fs::{self, AtFlags, Mode, OFlags};
+			let Some(directory) = self.path.parent() else {
+				return false;
+			};
+			let Ok(dir) = fs::open(
+				directory,
+				OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+				Mode::empty(),
+			) else {
+				return false;
+			};
+			let uid = rustix::process::geteuid().as_raw();
+			if fs::fstat(&dir).ok().is_none_or(|stat| stat.st_uid != uid) {
+				return false;
+			}
+			let _ = fs::unlinkat(&dir, PREVIOUS_LOG_FILE, AtFlags::empty());
+			if fs::renameat(&dir, LOG_FILE, &dir, PREVIOUS_LOG_FILE).is_err() {
+				return false;
+			}
+		}
+		#[cfg(not(unix))]
+		{
+			let previous = self.path.with_file_name(PREVIOUS_LOG_FILE);
+			let _ = std::fs::remove_file(&previous);
+			if std::fs::rename(&self.path, &previous).is_err() {
+				return false;
+			}
 		}
 		self.file_bytes = 0;
 		true

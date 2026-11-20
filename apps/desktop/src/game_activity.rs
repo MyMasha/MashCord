@@ -707,13 +707,11 @@ async fn serve_web<A: Applications>(
 	serve(channel, application, send, slot, invites, service).await
 }
 
-/// Only Discord's own web origins, or a native client that sends no origin, may connect.
+/// Only Discord's own web origins may connect over the localhost WebSocket RPC listener.
+/// Native local games use the per-user IPC socket / named pipe instead.
 fn upgrade_application(request: &Handshake) -> Option<Id> {
-	let origin = request.headers().get("origin");
-	if let Some(origin) = origin {
-		let origin = origin.to_str().ok()?;
-		WEB_ORIGINS.contains(&origin).then_some(())?;
-	}
+	let origin = request.headers().get("origin")?.to_str().ok()?;
+	WEB_ORIGINS.contains(&origin).then_some(())?;
 	let query = request.uri().query()?;
 	let mut version = None;
 	let mut client = None;
@@ -1243,7 +1241,7 @@ mod tests {
 		let service = Offline::default();
 		let server = tokio::spawn(async move {
 			let mut results = Vec::new();
-			for slot in 0..3 {
+			for slot in 0..4 {
 				let (stream, _) = listener.accept().await.unwrap();
 				results.push(
 					serve_web(
@@ -1280,6 +1278,7 @@ mod tests {
 				.await
 				.is_err()
 		);
+		assert!(connect(None, "?v=1&client_id=7").await.is_err());
 		assert!(connect(None, "?v=2&client_id=7").await.is_err());
 		let (mut socket, _) = connect(Some("https://discord.com"), "?v=1&client_id=7")
 			.await

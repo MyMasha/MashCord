@@ -742,15 +742,39 @@ pub(super) fn unpack(
 		verify_mac(&destination.join("MashCord.app"), installed)?;
 		file_digest(&executable)?
 	} else {
-		let executable = destination.join("mashcord.exe");
-		if !executable.is_file() {
-			return Err("The update is missing its executable or bundled notices.".into());
-		}
-		file_digest(&executable)?
+		windows_stage_digest(&destination)?
 	};
 	fs::remove_file(directory.join("package.zip"))
 		.map_err(|_| "Cannot clean the verified update archive.".to_owned())?;
 	Ok(digest)
+}
+
+fn windows_stage_digest(package_dir: &Path) -> Result<[u8; 32], String> {
+	use sha2::{Digest, Sha256};
+	let executable = package_dir.join("mashcord.exe");
+	if !executable.is_file() {
+		return Err("The update is missing its executable or bundled notices.".into());
+	}
+	let mut hasher = Sha256::new();
+	hasher.update(b"mashcord.exe\0");
+	hasher.update(file_digest(&executable)?);
+	let loader = package_dir.join("WebView2Loader.dll");
+	match fs::symlink_metadata(&loader) {
+		Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+			hasher.update(b"WebView2Loader.dll\0");
+			hasher.update(file_digest(&loader)?);
+		}
+		Ok(_) => {
+			return Err("The staged update contains an invalid WebView2Loader.dll.".into());
+		}
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+			hasher.update(b"WebView2Loader.dll:absent\0");
+		}
+		Err(_) => {
+			return Err("Cannot verify staged WebView2Loader.dll.".into());
+		}
+	}
+	Ok(hasher.finalize().into())
 }
 fn verify_mac(candidate: &Path, installed: &Path) -> Result<(), String> {
 	if !cfg!(target_os = "macos") {
@@ -887,7 +911,7 @@ pub(super) fn prepare_restart(
 	};
 	#[cfg(windows)]
 	let mut child = {
-		if file_digest(&directory.join("package/mashcord.exe"))? != *expected_digest {
+		if windows_stage_digest(&directory.join("package"))? != *expected_digest {
 			return Err("The staged update was modified; download the update again.".into());
 		}
 		let script = directory.join("install.ps1");

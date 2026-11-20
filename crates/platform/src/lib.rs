@@ -596,6 +596,7 @@ impl LoginView {
 			+ ":";
 		let script =
 			include_str!("login-handoff.js").replace("__MASHCORD_LOGIN_CAPABILITY__", &capability);
+		let opened = Instant::now();
 		let builder = WebViewBuilder::new()
 			.with_url("https://discord.com/login")
 			.with_incognito(true)
@@ -605,7 +606,10 @@ impl LoginView {
 			.with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
 			.with_download_started_handler(|_, _| false)
 			.with_ipc_handler(move |request| {
-				if !discord_origin(&request.uri().to_string()) || request.body().len() > 2113 {
+				if opened.elapsed() > Duration::from_secs(600)
+					|| !discord_origin(&request.uri().to_string())
+					|| request.body().len() > 2113
+				{
 					return;
 				}
 				let body = zeroize::Zeroizing::new(request.into_body());
@@ -624,10 +628,13 @@ impl LoginView {
 		Ok(Self {
 			view,
 			tokens,
-			opened: Instant::now(),
+			opened,
 		})
 	}
 	pub fn token(&self) -> Option<SessionSecret> {
+		if self.expired() {
+			return None;
+		}
 		self.tokens.try_recv().ok()
 	}
 	pub fn expired(&self) -> bool {

@@ -28,9 +28,9 @@ use tokio::{
 };
 use tokio_tungstenite::{
 	WebSocketStream,
-	tungstenite::{Message, protocol::WebSocketConfig},
+	tungstenite::{Bytes, Message, Utf8Bytes, protocol::WebSocketConfig},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 type Socket = WebSocketStream<wreq::Upgraded>;
 /// Time a sole member gives the roster announcement before waiting for a peer.
 const PEER_GRACE: Duration = Duration::from_millis(500);
@@ -57,19 +57,61 @@ fn negotiation_timeout(
 	}
 }
 
+fn zeroize_ws_text(text: Utf8Bytes) {
+	if let Ok(mut raw) = Bytes::from(text).try_into_mut() {
+		raw.as_mut().zeroize();
+	}
+}
+
+fn extract_secret_key(
+	data: &mut Value,
+	missing: &'static str,
+	invalid: &'static str,
+) -> Result<Zeroizing<[u8; 32]>, &'static str> {
+	let mut values = data["secret_key"].take();
+	let result = (|| {
+		let array = values.as_array().ok_or(missing)?;
+		if array.len() != 32 {
+			return Err(invalid);
+		}
+		let mut key = Zeroizing::new([0; 32]);
+		for (out, value) in key.iter_mut().zip(array) {
+			*out = value
+				.as_u64()
+				.and_then(|v| u8::try_from(v).ok())
+				.ok_or(invalid)?;
+		}
+		Ok(key)
+	})();
+	if let Some(array) = values.as_array_mut() {
+		for value in array.iter_mut() {
+			*value = Value::Null;
+		}
+	}
+	result
+}
+
 fn endpoint(raw: &str) -> Result<String, &'static str> {
 	if raw.len() > 256
 		|| raw.contains('/')
+		|| raw.contains('\\')
 		|| raw.contains('@')
 		|| raw.contains('?')
 		|| raw.contains('#')
+		|| raw
+			.bytes()
+			.any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
 	{
 		return Err("Invalid Discord voice endpoint");
 	}
 	let url = url::Url::parse(&format!("wss://{raw}/?v=8"))
 		.map_err(|_| "Invalid Discord voice endpoint")?;
 	let host = url.host_str().ok_or("Missing Discord voice host")?;
-	if !host.ends_with(".discord.media") || url.username() != "" || url.password().is_some() {
+	if !host.ends_with(".discord.media")
+		|| !matches!(url.port(), None | Some(443))
+		|| url.username() != ""
+		|| url.password().is_some()
+	{
 		return Err("Voice endpoint is outside Discord media");
 	}
 	Ok(url.into())
@@ -95,6 +137,7 @@ fn public_ip(ip: IpAddr) -> bool {
 				&& !ip.is_unique_local()
 				&& !ip.is_unicast_link_local()
 				&& ip.to_ipv4_mapped().is_none()
+				&& ip.segments()[0] != 0x2002
 				&& !(ip.segments()[0] == 0x2001 && ip.segments()[1] == 0xdb8)
 		}
 	}
@@ -820,7 +863,9 @@ async fn run_inner(
 					   signal_count+=1;if signal_count>256{return Err("Voice signaling exceeded the bounded processing rate");}
 					   match event {
 						   Message::Text(text)=>{
-							   let mut event:Value=serde_json::from_str(&text).map_err(|_|"Invalid voice JSON")?;
+							   let parsed = serde_json::from_str::<Value>(&text);
+							   zeroize_ws_text(text);
+							   let mut event = parsed.map_err(|_|"Invalid voice JSON")?;
 							   if let Some(seq)=event["seq"].as_i64(){seq_ack=seq;}
 							   let op=number(&event,"op")?;let data=&mut event["d"];
 							   metrics.signal(Signal::Text,1);
@@ -860,9 +905,7 @@ async fn run_inner(
 								   4=>{
 									   if encryption.is_some() || udp.is_none() || discovering {return Err("Unexpected voice session description");}
 									   if data["mode"].as_str()!=Some(MODE) || data["dave_protocol_version"].as_u64()!=Some(1){return Err("Required DAVE version 1 encryption was not negotiated");}
-									   let values=data["secret_key"].take();let values=values.as_array().ok_or("Missing voice transport key")?;
-									   if values.len()!=32{return Err("Invalid voice transport key");}
-									   let mut key=Zeroizing::new([0;32]);for (out,v) in key.iter_mut().zip(values){*out=v.as_u64().and_then(|v|u8::try_from(v).ok()).ok_or("Invalid voice transport key")?;}
+									   let key = extract_secret_key(data, "Missing voice transport key", "Invalid voice transport key")?;
 									   encryption=Some(Encryption::new(&key));secured_at=Some(Instant::now());
 									   // Register the audio SSRC without opening a microphone or sending media.
 									   json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await?;
@@ -1851,7 +1894,9 @@ async fn run_stream_inner(
 				signal_count+=1;if signal_count>256{return Err("Stream signaling exceeded the bounded processing rate");}
 				match event {
 					Message::Text(text)=>{
-						let mut event:Value=serde_json::from_str(&text).map_err(|_|"Invalid stream JSON")?;
+						let parsed = serde_json::from_str::<Value>(&text);
+						zeroize_ws_text(text);
+						let mut event = parsed.map_err(|_|"Invalid stream JSON")?;
 						if let Some(seq)=event["seq"].as_i64(){seq_ack=seq;}
 						let op=number(&event,"op")?;
 						let data=&mut event["d"];
@@ -1883,8 +1928,7 @@ async fn run_stream_inner(
 								let codec=stream_codec(data,hevc,av1).ok_or("Discord selected an unavailable stream codec")?;
 								if data["mode"].as_str()!=Some(MODE)||data["dave_protocol_version"].as_u64()!=Some(1){return Err("Discord did not negotiate encrypted stream media");}
 								metrics.video(match codec {Codec::H265=>Video::SessionH265,Codec::Av1=>Video::SessionAv1,Codec::H264=>Video::SessionH264},1);
-								let values=data["secret_key"].take();let values=values.as_array().ok_or("Missing stream transport key")?;if values.len()!=32{return Err("Invalid stream transport key");}
-								let mut key=Zeroizing::new([0;32]);for(out,value)in key.iter_mut().zip(values){*out=value.as_u64().and_then(|value|u8::try_from(value).ok()).ok_or("Invalid stream transport key")?;}
+								let key = extract_secret_key(data, "Missing stream transport key", "Invalid stream transport key")?;
 								encryption=Some(Encryption::new(&key));secured_at=Some(Instant::now());send(&mut ws,Message::Binary(dave.key_package()?.into())).await?;metrics.signal(Signal::KeyPackageSent,1);emit(Status::TransportReady).map_err(|_|"Stream interface closed")?;emit(Status::Securing).map_err(|_|"Stream interface closed")?;
 							},
 							14=>{
@@ -2833,6 +2877,8 @@ mod tests {
 			"127.0.0.1",
 			"voice.discord.media.evil.test",
 			"voice.discord.media/path",
+			"voice.discord.media\\path",
+			"voice.discord.media:8443",
 			"token@voice.discord.media",
 			"voice.discord.media?token=x",
 		] {
@@ -2840,6 +2886,7 @@ mod tests {
 		}
 		assert!(!public_ip("127.0.0.1".parse().unwrap()));
 		assert!(!public_ip("192.168.1.1".parse().unwrap()));
+		assert!(!public_ip("2002::1".parse().unwrap()));
 		let mut reply = [0; 74];
 		reply[..4].copy_from_slice(&[0, 2, 0, 70]);
 		reply[4..8].copy_from_slice(&42u32.to_be_bytes());

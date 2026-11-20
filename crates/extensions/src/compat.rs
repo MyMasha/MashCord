@@ -493,27 +493,37 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 		capabilities.push(Capability::DeletedMessages);
 	}
 
-	let output = Output {
+	let mut heading = format!("{name} ({framework} Bridge)");
+	if heading.len() > 128 {
+		let cut = heading.floor_char_boundary(128);
+		heading.truncate(cut);
+	}
+	let panel_elements = vec![
+		Element::Heading { text: heading },
+		Element::Text { text: description },
+		Element::Separator,
+		Element::Text {
+			text: format!(
+				"Active inside MashCord Wasm sandbox • Deleted message retention: {} • Interface tweaks active: {}",
+				if preserve_deleted { "Enabled" } else { "Off" },
+				tweaks.len()
+			),
+		},
+	];
+	let activation_output = Output {
 		preserve_deleted_messages: preserve_deleted,
 		interface_tweaks: Some(tweaks.clone()),
-		panel: vec![
-			Element::Heading {
-				text: format!("{name} ({framework} Bridge)"),
-			},
-			Element::Text { text: description },
-			Element::Separator,
-			Element::Text {
-				text: format!(
-					"Active inside MashCord Wasm sandbox • Deleted message retention: {} • Interface tweaks active: {}",
-					if preserve_deleted { "Enabled" } else { "Off" },
-					tweaks.len()
-				),
-			},
-		],
 		..Output::default()
 	};
-	let output_json = serde_json::to_vec(&output).map_err(|_| Error::Invalid)?;
-	let wasm = build_static_output_wasm(&output_json);
+	let panel_output = Output {
+		preserve_deleted_messages: false,
+		interface_tweaks: Some(tweaks),
+		panel: panel_elements,
+		..Output::default()
+	};
+	let activation_json = serde_json::to_vec(&activation_output).map_err(|_| Error::Invalid)?;
+	let panel_json = serde_json::to_vec(&panel_output).map_err(|_| Error::Invalid)?;
+	let wasm = build_compat_wasm(&activation_json, &panel_json);
 
 	let package = Package {
 		manifest: Manifest {
@@ -549,12 +559,15 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 }
 
 /// Builds a self-contained WebAssembly module implementing MashCord's plugin ABI
-/// (`memory`, `mashcord_alloc(i32) -> i32`, `mashcord_invoke(i32, i32) -> i64`)
-/// that returns the serialized `output_json` buffer from linear memory offset `1024`.
-fn build_static_output_wasm(output_json: &[u8]) -> Vec<u8> {
-	const OUT_PTR: u32 = 1024;
-	const ALLOC_PTR: i32 = 16384;
-	let packed = ((u64::from(OUT_PTR)) << 32) | (output_json.len() as u64);
+/// (`memory`, `mashcord_alloc(i32) -> i32`, `mashcord_invoke(i32, i32) -> i64`).
+/// Returns `activation_json` when the serialized `Invocation` begins with
+/// `{"action":"activate"` and `panel_json` for all other invocations.
+fn build_compat_wasm(activation_json: &[u8], panel_json: &[u8]) -> Vec<u8> {
+	const ACT_PTR: u32 = 1024;
+	let panel_ptr = (ACT_PTR as usize + activation_json.len() + 15) & !15;
+	let alloc_ptr = ((panel_ptr + panel_json.len() + 255) & !255).max(16384) as i32;
+	let act_packed = (u64::from(ACT_PTR) << 32) | (activation_json.len() as u64);
+	let panel_packed = ((panel_ptr as u64) << 32) | (panel_json.len() as u64);
 
 	let mut wasm = Vec::from(&b"\0asm\x01\0\0\0"[..]);
 
@@ -582,24 +595,59 @@ fn build_static_output_wasm(output_json: &[u8]) -> Vec<u8> {
 	push_section(&mut wasm, 7, &exp_sec);
 
 	// Code section (10)
-	let mut func0 = vec![0x00, 0x41]; // 0 locals, i32.const ALLOC_PTR
-	push_sleb128(&mut func0, i64::from(ALLOC_PTR));
+	let mut func0 = vec![0x00, 0x41]; // 0 locals, i32.const alloc_ptr
+	push_sleb128(&mut func0, i64::from(alloc_ptr));
 	func0.push(0x0b); // end
 
-	let mut func1 = vec![0x00, 0x42]; // 0 locals, i64.const packed
-	push_sleb128(&mut func1, packed as i64);
-	func1.push(0x0b); // end
+	// func1(ptr: i32, len: i32) -> i64:
+	// if len >= 19 && mem[ptr + 11] == b'a' { act_packed } else { panel_packed }
+	let mut func1 = vec![
+		0x00, // 0 locals
+		0x20, 0x01, // local.get 1 (len)
+		0x41, 19,   // i32.const 19 (length of `{"action":"activate`)
+		0x4f, // i32.ge_u
+		0x04, 0x7e, // if (result i64)
+		0x20, 0x00, // local.get 0 (ptr)
+		0x2d, 0x00, 11,   // i32.load8_u align=0 offset=11
+		0x41, // i32.const b'a'
+	];
+	push_sleb128(&mut func1, i64::from(b'a'));
+	func1.extend_from_slice(&[
+		0x46, // i32.eq
+		0x04, 0x7e, // if (result i64)
+		0x42, // i64.const act_packed
+	]);
+	push_sleb128(&mut func1, act_packed as i64);
+	func1.extend_from_slice(&[
+		0x05, // else
+		0x42, // i64.const panel_packed
+	]);
+	push_sleb128(&mut func1, panel_packed as i64);
+	func1.extend_from_slice(&[
+		0x0b, // end inner if
+		0x05, // else
+		0x42, // i64.const panel_packed
+	]);
+	push_sleb128(&mut func1, panel_packed as i64);
+	func1.extend_from_slice(&[
+		0x0b, // end outer if
+		0x0b, // end func
+	]);
 
 	let mut code_sec = vec![0x02];
 	push_bytes(&mut code_sec, &func0);
 	push_bytes(&mut code_sec, &func1);
 	push_section(&mut wasm, 10, &code_sec);
 
-	// Data section (11): active segment at memory 0, offset OUT_PTR
-	let mut data_sec = vec![0x01, 0x00, 0x41];
-	push_sleb128(&mut data_sec, i64::from(OUT_PTR));
+	// Data section (11): 2 active segments at ACT_PTR and panel_ptr
+	let mut data_sec = vec![0x02, 0x00, 0x41];
+	push_sleb128(&mut data_sec, i64::from(ACT_PTR));
 	data_sec.push(0x0b);
-	push_bytes(&mut data_sec, output_json);
+	push_bytes(&mut data_sec, activation_json);
+	data_sec.extend_from_slice(&[0x00, 0x41]);
+	push_sleb128(&mut data_sec, panel_ptr as i64);
+	data_sec.push(0x0b);
+	push_bytes(&mut data_sec, panel_json);
 	push_section(&mut wasm, 11, &data_sec);
 
 	wasm
@@ -713,6 +761,34 @@ module.exports = class MessageLoggerV2 {
 				.unwrap()
 				.contains(&InterfaceTweak::StaticTypingIndicator)
 		);
+		let panel_out = invoke(
+			&plugin_pkg,
+			&Invocation {
+				action: "panel".into(),
+				..Invocation::default()
+			},
+		)
+		.expect("panel invocation succeeds for DeletedMessages bridge plugin");
+		assert!(!panel_out.preserve_deleted_messages);
+		assert!(!panel_out.panel.is_empty());
+
+		let unicode_plugin = format!(
+			"/**\n * @name {}\n * @description UTF-8 heading bound\n */\nmodule.exports = class X {{}};",
+			"é".repeat(60)
+		);
+		let unicode_pkg = parse_package(unicode_plugin.as_bytes()).expect("unicode plugin parses");
+		let unicode_out = invoke(
+			&unicode_pkg,
+			&Invocation {
+				action: "panel".into(),
+				..Invocation::default()
+			},
+		)
+		.expect("unicode bridge heading stays within 128-byte cap");
+		assert!(matches!(
+			unicode_out.panel.first(),
+			Some(Element::Heading { text }) if text.len() <= 128
+		));
 
 		let vencord_plugin = br#"
 import definePlugin from "@utils/types";

@@ -2844,7 +2844,10 @@ impl Desktop {
 		report.push_str(&self.messaging.diagnostic_info(ctx));
 		report.push('\n');
 		let log_file = diagnostics::path()
-			.map(|path| path.display().to_string())
+			.and_then(|path| {
+				path.file_name()
+					.map(|name| name.to_string_lossy().into_owned())
+			})
 			.unwrap_or_else(|| "none".into());
 		let _ = writeln!(report, "\n- **Log level:** {:?}", diagnostics::level());
 		let _ = writeln!(report, "- **Log file:** {log_file}");

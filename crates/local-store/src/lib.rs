@@ -160,6 +160,8 @@ impl Default for AppPreferences {
 		}
 	}
 }
+const MAX_APP_PREFERENCES_BYTES: usize = 16384;
+
 impl AppPreferences {
 	pub fn is_valid(&self) -> bool {
 		self.window_geometry.is_none_or(WindowGeometry::is_valid)
@@ -185,6 +187,7 @@ impl AppPreferences {
 			&& [&self.voice_input, &self.voice_output]
 				.into_iter()
 				.all(|value| value.as_ref().is_none_or(|value| value.len() <= 1024))
+			&& serde_json::to_vec(self).is_ok_and(|json| json.len() <= MAX_APP_PREFERENCES_BYTES)
 	}
 }
 
@@ -253,20 +256,68 @@ fn default_data_dir() -> Option<PathBuf> {
 		.map(|root| root.join(".MashCord"))
 }
 
-/// Creates only missing directories privately on Unix and preserves existing permissions.
+/// Creates only missing directories privately on Unix, rejects symlinks, and enforces 0o700.
 fn create_data_dir(root: &Path) -> Result<()> {
+	if let Ok(meta) = std::fs::symlink_metadata(root)
+		&& (!meta.is_dir() || meta.file_type().is_symlink())
+	{
+		return Err(StoreError::Unavailable);
+	}
 	#[cfg(unix)]
 	{
-		use std::os::unix::fs::DirBuilderExt;
+		use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 		std::fs::DirBuilder::new()
 			.recursive(true)
 			.mode(0o700)
 			.create(root)
-			.map_err(|_| StoreError::Unavailable)
+			.map_err(|_| StoreError::Unavailable)?;
+		let meta = std::fs::symlink_metadata(root).map_err(|_| StoreError::Unavailable)?;
+		if !meta.is_dir() || meta.file_type().is_symlink() {
+			return Err(StoreError::Unavailable);
+		}
+		if meta.permissions().mode() & 0o077 != 0 {
+			std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))
+				.map_err(|_| StoreError::Unavailable)?;
+		}
+		Ok(())
 	}
 	#[cfg(not(unix))]
 	{
 		std::fs::create_dir_all(root).map_err(|_| StoreError::Unavailable)
+	}
+}
+
+fn reject_symlink(path: &Path) -> Result<()> {
+	match std::fs::symlink_metadata(path) {
+		Ok(meta) if meta.file_type().is_symlink() => Err(StoreError::Unavailable),
+		Ok(_) => Ok(()),
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+		Err(_) => Err(StoreError::Unavailable),
+	}
+}
+
+fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
+	let mut raw = path.as_os_str().to_os_string();
+	raw.push(suffix);
+	PathBuf::from(raw)
+}
+
+#[cfg(unix)]
+fn tighten_sqlite_file(path: &Path) -> Result<()> {
+	use std::os::unix::fs::PermissionsExt;
+	match std::fs::symlink_metadata(path) {
+		Ok(meta) => {
+			if !meta.is_file() || meta.file_type().is_symlink() {
+				return Err(StoreError::Unavailable);
+			}
+			if meta.permissions().mode() & 0o077 != 0 {
+				std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+					.map_err(|_| StoreError::Unavailable)?;
+			}
+			Ok(())
+		}
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+		Err(_) => Err(StoreError::Unavailable),
 	}
 }
 
@@ -315,7 +366,35 @@ impl LocalStore {
 		Self::open(&root.join("client.sqlite3"))
 	}
 	pub fn open(path: &Path) -> Result<Self> {
-		Self::initialize(Connection::open(path)?)
+		let wal = sqlite_sidecar(path, "-wal");
+		let shm = sqlite_sidecar(path, "-shm");
+		reject_symlink(path)?;
+		reject_symlink(&wal)?;
+		reject_symlink(&shm)?;
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::OpenOptionsExt;
+			match std::fs::OpenOptions::new()
+				.write(true)
+				.create_new(true)
+				.mode(0o600)
+				.open(path)
+			{
+				Ok(_) => {}
+				Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+					tighten_sqlite_file(path)?;
+				}
+				Err(_) => return Err(StoreError::Unavailable),
+			}
+		}
+		let store = Self::initialize(Connection::open(path)?)?;
+		#[cfg(unix)]
+		{
+			tighten_sqlite_file(path)?;
+			tighten_sqlite_file(&wal)?;
+			tighten_sqlite_file(&shm)?;
+		}
+		Ok(store)
 	}
 	fn initialize(mut connection: Connection) -> Result<Self> {
 		connection.busy_timeout(std::time::Duration::from_secs(2))?;
@@ -683,6 +762,9 @@ impl LocalStore {
 			return Err(StoreError::Incompatible);
 		}
 		let value = serde_json::to_string(value).map_err(|_| StoreError::Incompatible)?;
+		if value.len() > MAX_APP_PREFERENCES_BYTES {
+			return Err(StoreError::Incompatible);
+		}
 		self.0.execute(
 			"INSERT INTO app_preferences VALUES(1,?1)
             ON CONFLICT(singleton) DO UPDATE SET value=excluded.value",
@@ -3707,6 +3789,32 @@ mod component_storage_tests {
 			store.save_channel(Id(1), Id(2), &messages, false),
 			Err(StoreError::Capacity)
 		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn sqlite_open_enforces_private_mode_and_rejects_symlinks() {
+		use std::os::unix::fs::{PermissionsExt, symlink};
+		let nonce = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap_or_default()
+			.as_nanos();
+		let dir = std::env::temp_dir().join(format!(
+			"mashcord-local-store-test-{}-{nonce}",
+			std::process::id()
+		));
+		std::fs::create_dir_all(&dir).unwrap();
+		let db = dir.join("client.sqlite3");
+		let store = LocalStore::open(&db).unwrap();
+		assert_eq!(
+			std::fs::metadata(&db).unwrap().permissions().mode() & 0o077,
+			0
+		);
+		let link = dir.join("link.sqlite3");
+		symlink(&db, &link).unwrap();
+		assert_eq!(LocalStore::open(&link).err(), Some(StoreError::Unavailable));
+		drop(store);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
 

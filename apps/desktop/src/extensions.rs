@@ -1156,8 +1156,10 @@ fn enable(
 				sha256,
 			}) = starters().ok().and_then(|list| {
 				list.into_iter().find_map(|starter| match &starter.source {
-					InstallSource::Bundled { manifest, .. }
-						if manifest.id == entry.manifest.id =>
+					InstallSource::Bundled {
+						manifest, sha256, ..
+					} if manifest.id == entry.manifest.id
+						&& sha256.eq_ignore_ascii_case(&entry.sha256) =>
 					{
 						Some(starter.source)
 					}
@@ -1985,6 +1987,9 @@ async fn download_https(raw: &str, limit: usize, gate: &Gate) -> Result<Vec<u8>,
 		let client = wreq::Client::builder()
 			.no_proxy()
 			.no_gzip()
+			.no_deflate()
+			.no_brotli()
+			.no_zstd()
 			.redirect(wreq::redirect::Policy::none())
 			.resolve_to_addrs(host.to_owned(), addresses.iter().copied())
 			.timeout(Duration::from_secs(30))
@@ -2059,6 +2064,7 @@ fn public_ip(ip: IpAddr) -> bool {
 		IpAddr::V6(ip) => {
 			let segments = ip.segments();
 			segments[0] & 0xe000 == 0x2000
+				&& segments[0] != 0x2002
 				&& !(segments[0] == 0x2001 && (segments[1] == 0xdb8 || segments[1] < 0x200))
 		}
 	}
@@ -2755,6 +2761,7 @@ mod tests {
 			"fe80::1",
 			"::ffff:127.0.0.1",
 			"2001:db8::1",
+			"2002::1",
 		] {
 			assert!(!public_ip(ip.parse().unwrap()), "{ip}");
 		}

@@ -1656,7 +1656,7 @@ impl Bridge {
 	fn source_for(&self, id: &str, sha256: &str, reviewed: bool) -> Option<InstallSource> {
 		self.starters
 			.get(id)
-			.filter(|_| reviewed)
+			.filter(|entry| reviewed && source_hash(&entry.source).eq_ignore_ascii_case(sha256))
 			.map(|entry| entry.source.clone())
 			.or_else(|| {
 				self.catalog
@@ -2276,6 +2276,7 @@ mod tests {
 				manifest: catalog.manifest.clone(),
 			},
 			theme: None,
+			cover_image: None,
 			description: "Synthetic fixture",
 			download_bytes: 100,
 		};

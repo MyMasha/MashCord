@@ -216,31 +216,41 @@ mod tests {
 		let compiled = module(&engine, &package.wasm).expect("valid module");
 
 		let mut cache = ModuleCache::default();
-		for id in 0..=(MAX_CACHED_MODULES as u8 + 2) {
-			let mut key = package.wasm.clone();
-			key.push(id);
-			cache.insert(&key, engine.clone(), compiled.clone());
+		for id in 0_u16..=(MAX_CACHED_MODULES as u16 + 2) {
+			cache.insert(&id.to_le_bytes(), engine.clone(), compiled.clone());
 			assert!(cache.entries.len() <= MAX_CACHED_MODULES);
 			assert!(cache.bytes <= MAX_CACHED_MODULE_BYTES);
 		}
+		assert_eq!(cache.entries.len(), MAX_CACHED_MODULES);
 		// Touch the oldest surviving key so it moves to the back of the LRU queue.
-		let oldest_surviving = {
-			let mut key = package.wasm.clone();
-			key.push(3);
-			key
-		};
+		let oldest_surviving = 3_u16.to_le_bytes();
 		assert!(cache.get(&oldest_surviving).is_some());
-		let mut replacement = package.wasm.clone();
-		replacement.push(99);
-		cache.insert(&replacement, engine.clone(), compiled.clone());
+		cache.insert(&999_u16.to_le_bytes(), engine.clone(), compiled.clone());
 		assert!(
 			cache.get(&oldest_surviving).is_some(),
-			"recently accessed module should survive eviction"
+			"recently accessed module should survive entry-count eviction"
+		);
+
+		let mut byte_cache = ModuleCache::default();
+		for id in 0_u16..=(MAX_CACHED_MODULE_BYTES / package.wasm.len().max(1) + 2) as u16 {
+			let mut key = package.wasm.clone();
+			key.extend_from_slice(&id.to_le_bytes());
+			byte_cache.insert(&key, engine.clone(), compiled.clone());
+			assert!(byte_cache.bytes <= MAX_CACHED_MODULE_BYTES);
+		}
+		let oldest_byte_key = byte_cache.entries.front().unwrap().0.to_vec();
+		assert!(byte_cache.get(&oldest_byte_key).is_some());
+		let mut replacement = package.wasm.clone();
+		replacement.extend_from_slice(&u16::MAX.to_le_bytes());
+		byte_cache.insert(&replacement, engine.clone(), compiled.clone());
+		assert!(
+			byte_cache.get(&oldest_byte_key).is_some(),
+			"recently accessed module should survive byte-budget eviction"
 		);
 
 		let oversized = vec![0_u8; MAX_CACHED_MODULE_BYTES + 1];
-		let before_bytes = cache.bytes;
-		cache.insert(&oversized, engine, compiled);
-		assert_eq!(cache.bytes, before_bytes);
+		let before_bytes = byte_cache.bytes;
+		byte_cache.insert(&oversized, engine, compiled);
+		assert_eq!(byte_cache.bytes, before_bytes);
 	}
 }

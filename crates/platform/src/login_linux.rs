@@ -299,7 +299,9 @@ impl LoginView {
 		let notify = wake.clone();
 		view.connect_web_process_terminated(move |_, _| {
 			if let Some(state) = weak_state.upgrade() {
-				state.crashed.set(true);
+				if !state.closed.get() {
+					state.crashed.set(true);
+				}
 				state.close();
 			}
 			notify();
