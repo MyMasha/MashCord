@@ -557,13 +557,15 @@ fn escape_notification_markup(text: &str) -> String {
 fn notification(alert: &Alert) -> notify_rust::Notification {
 	let mut notification = notify_rust::Notification::new();
 	#[cfg(target_os = "linux")]
-	let body = escape_notification_markup(&alert.body);
+	let escaped = escape_notification_markup(&alert.body);
+	#[cfg(target_os = "linux")]
+	let body = escaped.as_str();
 	#[cfg(not(target_os = "linux"))]
 	let body = alert.body.as_str();
 	notification
 		.appname("MashCord")
 		.summary(&alert.title)
-		.body(&body)
+		.body(body)
 		.timeout(5_000);
 	#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 	notification.action("default", "Open channel");
