@@ -734,10 +734,10 @@ impl Calls {
 		let Ok(key) = decode::<stream::Key>(data) else {
 			return Ok(());
 		};
-		// A stream in this call names its owner even when this device neither streams nor
-		// watches it; private calls give no `self_stream` on their participants. A creation
-		// needs the joined call, while a deletion also clears the retained membership of a
-		// call this device already left (unless it is only the viewer's own StopWatching ack).
+		// A stream in an allowed private call names its owner even before this device joins or
+		// watches it; private calls give no `self_stream` on their participants. Creations and
+		// updates keep the pre-join call preview stage current, while deletions clear retained
+		// shares unless they are only the viewer's own StopWatching ack.
 		if let Some((guild, channel, user)) = key.target()
 			&& guild.is_none()
 			&& self.allowed.get(&channel) == Some(&None)
@@ -758,9 +758,7 @@ impl Calls {
 				self.stopping_watch = None;
 			}
 			let announce = match kind {
-				"STREAM_CREATE" | "STREAM_UPDATE" => {
-					self.active.is_some_and(|(active, _)| active == channel)
-				}
+				"STREAM_CREATE" | "STREAM_UPDATE" => true,
 				"STREAM_DELETE" => !viewer_stopped,
 				_ => false,
 			};
@@ -2731,18 +2729,31 @@ mod tests {
 				streaming: true,
 			})
 		));
-		// Another conversation's stream and a viewer refresh say nothing about this call.
+		// Another conversation's stream (not in allowed) emits nothing; a STREAM_UPDATE in an
+		// allowed call refreshes the live state so viewers see active shares cleanly.
 		for (kind, data) in [
 			("STREAM_CREATE", br#"{"stream_key":"call:21:2"}"#.as_slice()),
 			("STREAM_DELETE", br#"{"stream_key":"call:21:2"}"#.as_slice()),
-			(
-				"STREAM_UPDATE",
-				br#"{"stream_key":"call:20:2","viewer_ids":[]}"#.as_slice(),
-			),
 		] {
 			calls.dispatch(kind, data, Some(Id(1)), &emit).unwrap();
 			assert!(events.lock().unwrap().is_empty(), "{kind}");
 		}
+		calls
+			.dispatch(
+				"STREAM_UPDATE",
+				br#"{"stream_key":"call:20:2","viewer_ids":[]}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(matches!(
+			events.lock().unwrap().pop().unwrap(),
+			Event::Voice(voice::Event::ParticipantStream {
+				channel: Id(20),
+				user: Id(2),
+				streaming: true,
+			})
+		));
 		calls
 			.dispatch(
 				"STREAM_DELETE",
@@ -2759,8 +2770,8 @@ mod tests {
 				streaming: false,
 			})
 		));
-		// Leaving the call keeps the channel as an allowed private conversation: a later
-		// deletion still clears the retained share, while a creation needs the joined call.
+		// Leaving the call keeps the channel as an allowed private conversation: both deletions
+		// and pre-join creations update the retained share state for the DM call preview stage.
 		calls.active = None;
 		calls
 			.dispatch(
@@ -2786,9 +2797,13 @@ mod tests {
 				&emit,
 			)
 			.unwrap();
-		assert!(
-			events.lock().unwrap().is_empty(),
-			"a creation needs the joined call"
-		);
+		assert!(matches!(
+			events.lock().unwrap().pop().unwrap(),
+			Event::Voice(voice::Event::ParticipantStream {
+				channel: Id(20),
+				user: Id(2),
+				streaming: true,
+			})
+		));
 	}
 }

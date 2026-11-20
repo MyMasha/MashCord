@@ -1016,20 +1016,26 @@ impl MessagingUi {
 		let Some((channel, user)) = self.stream_preview_watch else {
 			return;
 		};
-		// DM calls have no guild roster entry; their live shares come from the call itself.
+		// DM calls have no guild roster entry; their live shares come from the call itself
+		// (or retained DM call participants before this device finishes joining).
 		let live = state.voice.roster.iter().any(|entry| {
 			entry.channel == channel
 				&& entry.participant.user == user
 				&& entry.participant.streaming
-		}) || state.voice.active.as_ref().is_some_and(|call| {
-			call.channel == channel
-				&& call.guild.is_none()
-				&& matches!(call.phase, Phase::Connected | Phase::Waiting)
-				&& call
-					.participants
-					.iter()
-					.any(|participant| participant.user == user && participant.streaming)
-		});
+		}) || state
+			.voice
+			.dm_participants(channel)
+			.iter()
+			.any(|participant| participant.user == user && participant.streaming)
+			|| state.voice.active.as_ref().is_some_and(|call| {
+				call.channel == channel
+					&& call.guild.is_none()
+					&& matches!(call.phase, Phase::Connected | Phase::Waiting)
+					&& call
+						.participants
+						.iter()
+						.any(|participant| participant.user == user && participant.streaming)
+			});
 		if !live {
 			self.stream_preview_watch = None;
 			state.status = "This stream is no longer live";
@@ -4023,18 +4029,13 @@ impl MessagingUi {
 					}
 				});
 			self.apply_watch_request(state);
+			self.apply_stream_preview_watch(state, commands);
 		}
-		let existing = selected.filter(|channel| {
-			state.voice.has_dm_call(*channel)
-				&& state.can_view(*channel)
-				&& state
-					.voice
-					.active
-					.as_ref()
-					.is_none_or(|call| call.channel != *channel)
-		});
-		if let Some(channel) = state.voice.incoming.or(existing) {
-			let incoming = state.voice.incoming == Some(channel);
+		if let Some(channel) = state
+			.voice
+			.incoming
+			.filter(|channel| Some(*channel) != selected)
+		{
 			let conversation = state.channel(channel).cloned();
 			let name = state
 				.channels
@@ -4067,43 +4068,25 @@ impl MessagingUi {
 						}
 						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 							ui.spacing_mut().item_spacing.x = 8.0;
-							if incoming {
-								let decline = round_action(
-									ui,
-									crate::icons::Icon::HangUp,
-									colors.danger,
-									!state.demo,
-									"Decline",
-								);
-								if decline.clicked()
-									&& let Some(command) = state.decline_call()
-								{
-									commands.push(command);
-								}
+							let decline = round_action(
+								ui,
+								crate::icons::Icon::HangUp,
+								colors.danger,
+								!state.demo,
+								"Decline",
+							);
+							if decline.clicked()
+								&& let Some(command) = state.decline_call()
+							{
+								commands.push(command);
 							}
-							let answer = if incoming {
-								round_action(
-									ui,
-									crate::icons::Icon::Phone,
-									colors.positive,
-									unavailable.is_none(),
-									"Answer",
-								)
-							} else {
-								ui.add_enabled(
-									unavailable.is_none(),
-									egui::Button::new(
-										design::medium(
-											ui,
-											crate::i18n::translate("voice-call-bar-join-call"),
-											13.0,
-										)
-										.color(egui::Color32::WHITE),
-									)
-									.fill(colors.positive)
-									.min_size(egui::vec2(84.0, 36.0)),
-								)
-							}
+							let answer = round_action(
+								ui,
+								crate::icons::Icon::Phone,
+								colors.positive,
+								unavailable.is_none(),
+								"Answer",
+							)
 							.on_disabled_hover_text(unavailable.unwrap_or(""));
 							if answer.clicked() {
 								self.request_call(state, channel, false, commands);
@@ -4122,14 +4105,8 @@ impl MessagingUi {
 										);
 										ui.label(
 											RichText::new(crate::i18n::translate_if_key(
-												if incoming {
-													unavailable
-														.unwrap_or("voice-call-bar-incoming-call")
-												} else if !state.gateway_connected {
-													"voice-call-bar-reconnect-to-refresh-call"
-												} else {
-													"voice-call-bar-call-in-progress"
-												},
+												unavailable
+													.unwrap_or("voice-call-bar-incoming-call"),
 											))
 											.size(13.0)
 											.color(colors.muted),
@@ -4140,6 +4117,186 @@ impl MessagingUi {
 						});
 					});
 				});
+		}
+		let preview = selected.filter(|channel| {
+			(state.voice.incoming == Some(*channel)
+				|| (state.voice.has_dm_call(*channel) && state.can_view(*channel)))
+				&& state
+					.voice
+					.active
+					.as_ref()
+					.is_none_or(|call| call.channel != *channel)
+		});
+		if let Some(channel) = preview {
+			let incoming = state.voice.incoming == Some(channel);
+			let conversation = state.channel(channel).cloned();
+			let name = conversation
+				.as_ref()
+				.map_or("Direct message", |c| c.name.as_str())
+				.to_owned();
+			let unavailable = self.call_unavailable(state, channel);
+			let entries = stage_participants(state, channel);
+			let has_video = self.stage_shows_video(state, channel) || state.is_group_dm(channel);
+			let available_h = ui.available_height();
+			let height = if has_video {
+				(available_h * 0.48).clamp(260.0, 420.0)
+			} else {
+				(available_h * 0.34).clamp(220.0, 280.0)
+			};
+			let maximum = (available_h - 140.0).max(180.0);
+			let id = if has_video {
+				"dm-call-preview-video"
+			} else {
+				"dm-call-preview-voice"
+			};
+			egui::Panel::top(id)
+				.resizable(true)
+				.default_size(height.min(maximum))
+				.size_range(180.0..=maximum)
+				.show_separator_line(false)
+				.frame(egui::Frame::new().fill(STAGE_FILL))
+				.show(ui, |ui| {
+					let rect = ui.max_rect();
+					ui.expand_to_include_rect(rect);
+					let status_text = crate::i18n::translate_if_key(if incoming {
+						unavailable.unwrap_or("voice-call-bar-incoming-call")
+					} else if !state.gateway_connected {
+						"voice-call-bar-reconnect-to-refresh-call"
+					} else {
+						"voice-call-bar-call-in-progress"
+					});
+					let notice_rect = egui::Rect::from_min_max(
+						egui::pos2(rect.left() + STAGE_MARGIN, rect.top() + 10.0),
+						egui::pos2(rect.right() - STAGE_MARGIN, rect.top() + 30.0),
+					);
+					let mut notice_ui = ui.new_child(
+						egui::UiBuilder::new()
+							.max_rect(notice_rect)
+							.layout(egui::Layout::top_down(egui::Align::Center)),
+					);
+					notice_ui.set_clip_rect(notice_rect.intersect(ui.clip_rect()));
+					notice_ui.add(
+						egui::Label::new(RichText::new(status_text).size(12.5).color(STAGE_MUTED))
+							.truncate(),
+					);
+					let bar_top = (rect.bottom() - CONTROL_HEIGHT - 12.0)
+						.max(notice_rect.bottom() + TILE_GAP);
+					let body = egui::Rect::from_min_max(
+						egui::pos2(rect.left() + STAGE_MARGIN, notice_rect.bottom() + TILE_GAP),
+						egui::pos2(
+							rect.right() - STAGE_MARGIN,
+							(bar_top - TILE_GAP).max(notice_rect.bottom() + TILE_GAP),
+						),
+					);
+					let mut body_ui = ui.new_child(
+						egui::UiBuilder::new()
+							.max_rect(body)
+							.layout(egui::Layout::top_down(egui::Align::Min)),
+					);
+					body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
+					if !entries.is_empty() {
+						self.participant_tiles(&mut body_ui, state, channel, &entries, true);
+					} else {
+						let avatar_size = (body.height() - 36.0).clamp(40.0, 80.0);
+						let content_h = avatar_size + 26.0;
+						let top_pad = ((body.height() - content_h) * 0.5).max(0.0);
+						body_ui.add_space(top_pad);
+						body_ui.vertical_centered(|ui| {
+							ui.spacing_mut().item_spacing.y = 8.0;
+							match conversation.as_ref() {
+								Some(group) if group.kind == 3 => {
+									self.avatars.show_group(ui, group, avatar_size, state.demo);
+								}
+								Some(dm) if dm.kind == 1 && !dm.recipients.is_empty() => {
+									self.avatars.show(
+										ui,
+										&dm.recipients[0],
+										avatar_size,
+										state.demo,
+									);
+								}
+								_ => {
+									design::avatar(ui, &name, avatar_size);
+								}
+							}
+							ui.add(
+								egui::Label::new(
+									design::semibold(ui, &name, 15.0).color(STAGE_TEXT),
+								)
+								.truncate(),
+							);
+						});
+					}
+					let bar = egui::Rect::from_min_max(
+						egui::pos2(rect.left() + STAGE_MARGIN, bar_top),
+						egui::pos2(rect.right() - STAGE_MARGIN, rect.bottom() - 12.0),
+					);
+					let mut bar_ui = ui.new_child(
+						egui::UiBuilder::new()
+							.max_rect(bar)
+							.layout(egui::Layout::top_down(egui::Align::Center)),
+					);
+					bar_ui.visuals_mut().dark_mode = true;
+					if incoming {
+						let total = CONTROL_HEIGHT * 2.0 + 16.0;
+						bar_ui.horizontal_centered(|ui| {
+							ui.add_space(((ui.available_width() - total) * 0.5).max(0.0));
+							ui.spacing_mut().item_spacing.x = 16.0;
+							let answer = round_action(
+								ui,
+								crate::icons::Icon::Phone,
+								colors.positive,
+								unavailable.is_none(),
+								"Answer",
+							)
+							.on_disabled_hover_text(unavailable.unwrap_or(""));
+							if answer.clicked() {
+								self.request_call(state, channel, false, commands);
+							}
+							let decline = round_action(
+								ui,
+								crate::icons::Icon::HangUp,
+								colors.danger,
+								!state.demo,
+								"Decline",
+							);
+							if decline.clicked()
+								&& let Some(command) = state.decline_call()
+							{
+								commands.push(command);
+							}
+						});
+					} else {
+						bar_ui.horizontal_centered(|ui| {
+							let label = crate::i18n::translate("voice-call-bar-join-call");
+							let font = egui::FontId::new(14.0, design::medium_family(ui.ctx()));
+							let text_w = ui
+								.painter()
+								.layout_no_wrap(label.clone(), font, egui::Color32::WHITE)
+								.size()
+								.x;
+							let button_w =
+								(text_w + 40.0).clamp(116.0, ui.available_width().max(84.0));
+							ui.add_space(((ui.available_width() - button_w) * 0.5).max(0.0));
+							let join = ui
+								.add_enabled(
+									unavailable.is_none(),
+									egui::Button::new(
+										design::medium(ui, label, 14.0).color(egui::Color32::WHITE),
+									)
+									.fill(colors.positive)
+									.stroke(egui::Stroke::NONE)
+									.corner_radius(20)
+									.min_size(egui::vec2(button_w, 40.0)),
+								)
+								.on_disabled_hover_text(unavailable.unwrap_or(""));
+							if join.clicked() {
+								self.request_call(state, channel, false, commands);
+							}
+						});
+					}
+				});
+			self.apply_stream_preview_watch(state, commands);
 		}
 	}
 
@@ -4993,6 +5150,18 @@ fn stage_participants(state: &State, channel: Id) -> Vec<RosterEntry> {
 		.filter(|call| call.channel == channel);
 	let mut entries: Vec<_> = if let Some(call) = call.filter(|call| call.guild.is_none()) {
 		call.participants
+			.iter()
+			.map(|participant| RosterEntry {
+				guild: Id(0),
+				channel,
+				participant: *participant,
+				member: None,
+			})
+			.collect()
+	} else if state.channel(channel).is_some_and(|c| c.guild.is_none()) {
+		state
+			.voice
+			.dm_participants(channel)
 			.iter()
 			.map(|participant| RosterEntry {
 				guild: Id(0),
@@ -7068,5 +7237,131 @@ mod tests {
 			"the lock must fill the speaker slot: {lock:?} vs {:?}",
 			speaker.1
 		);
+	}
+
+	#[test]
+	fn unjoined_dm_call_stage_shows_participants_and_watches_stream_on_click() {
+		fn frame(
+			ctx: &egui::Context,
+			messaging: &mut MessagingUi,
+			state: &mut State,
+			events: Vec<egui::Event>,
+		) -> (Vec<(String, egui::Rect)>, Vec<Command>) {
+			fn labels(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+				match shape {
+					egui::Shape::Text(text) => out.push((
+						text.galley.job.text.clone(),
+						text.galley.rect.translate(text.pos.to_vec2()),
+					)),
+					egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| labels(shape, out)),
+					_ => {}
+				}
+			}
+			let mut commands = vec![];
+			let mut output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 600.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| messaging.call_bar(ui, state, &mut commands, None),
+			);
+			output.textures_delta.clear();
+			let mut text = vec![];
+			for shape in output.shapes {
+				labels(&shape.shape, &mut text);
+			}
+			(text, commands)
+		}
+
+		let mut state = test_support::existing_call_demo_state();
+		state.demo = false;
+		let peer = state.channel(Id(22)).unwrap().recipients[0].clone();
+		state.apply_voice(client_core::voice::Event::Call {
+			channel: Id(22),
+			ringing: Some(vec![]),
+			participants: Some(vec![Participant {
+				user: peer.id,
+				muted: false,
+				deafened: false,
+				server_muted: false,
+				server_deafened: false,
+				video: false,
+				streaming: false,
+			}]),
+			unavailable: false,
+		});
+		state.apply_voice(client_core::voice::Event::ParticipantStream {
+			channel: Id(22),
+			user: peer.id,
+			streaming: true,
+		});
+
+		let mut messaging = MessagingUi {
+			voice_available: true,
+			..Default::default()
+		};
+		let ctx = egui::Context::default();
+		frame(&ctx, &mut messaging, &mut state, vec![]);
+		let (text, commands) = frame(&ctx, &mut messaging, &mut state, vec![]);
+		assert!(commands.is_empty(), "viewing a DM call must not auto-join");
+		assert!(
+			text.iter().any(|(label, _)| label == &peer.name),
+			"pre-join DM call stage should display active participant"
+		);
+		assert!(
+			text.iter().any(|(label, _)| label == "Join call"),
+			"pre-join DM call stage should display Join call button"
+		);
+		let watch_rect = text
+			.iter()
+			.find(|(label, _)| label == "Watch Stream")
+			.expect("pre-join DM call stage should show Watch Stream tile")
+			.1;
+
+		let mut sent = vec![];
+		for pressed in [true, false] {
+			let (_, commands) = frame(
+				&ctx,
+				&mut messaging,
+				&mut state,
+				vec![
+					egui::Event::PointerMoved(watch_rect.center()),
+					egui::Event::PointerButton {
+						pos: watch_rect.center(),
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+			sent.extend(commands);
+		}
+		assert!(matches!(
+			sent.as_slice(),
+			[Command::Voice(client_core::voice::Command::Join {
+				channel: Id(22),
+				ring: false,
+				..
+			})]
+		));
+		assert_eq!(messaging.stream_preview_watch, Some((Id(22), peer.id)));
+
+		let request = state.voice.active.as_ref().unwrap().request;
+		state.apply_voice(client_core::voice::Event::Progress {
+			channel: Id(22),
+			request,
+			phase: Phase::Connected,
+		});
+		frame(&ctx, &mut messaging, &mut state, vec![]);
+		assert_eq!(
+			state.voice.active.as_ref().unwrap().watching,
+			Some(peer.id),
+			"connected DM call should begin watching the clicked pre-join stream"
+		);
+		assert_eq!(messaging.voice_focus, Some(StageFocus::Stream(peer.id)));
 	}
 }

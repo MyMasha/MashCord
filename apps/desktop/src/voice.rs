@@ -68,6 +68,18 @@ fn device_wait(
 		)
 }
 
+/// Errors that can come from another device's still-active voice session before Discord
+/// delivers replacement credentials for this device. Endpoint, TLS, UDP, audio and protocol
+/// failures cannot be resolved by waiting for another session_id and should surface immediately.
+fn candidate_may_be_stale(error: &'static str) -> bool {
+	error == discord_voice::DISCONNECTED_BY_DISCORD
+		|| matches!(
+			error,
+			"Discord voice connection closed; rejoin the call"
+				| "Voice socket failed; rejoin the call"
+		)
+}
+
 struct Pending {
 	generation: u64,
 	channel: Id,
@@ -81,6 +93,7 @@ struct Pending {
 	server: Option<(Secret, String)>,
 	started: Instant,
 	failed_candidate: bool,
+	last_failure: Option<&'static str>,
 }
 impl Pending {
 	fn confirm_transport(&self, revision: u64) -> Option<Command> {
@@ -481,6 +494,7 @@ impl Voice {
 			server: None,
 			started: Instant::now(),
 			failed_candidate: false,
+			last_failure: None,
 		});
 		note(
 			Level::Info,
@@ -550,6 +564,7 @@ impl Voice {
 				pending.server = None;
 				pending.negotiation_revision = None;
 				pending.failed_candidate = false;
+				pending.last_failure = None;
 				pending.started = Instant::now();
 			}
 			return None;
@@ -693,6 +708,7 @@ impl Voice {
 		let changed = pending.changed(event);
 		if changed {
 			pending.failed_candidate = false;
+			pending.last_failure = None;
 		}
 		match event {
 			voice::Event::State {
@@ -763,6 +779,7 @@ impl Voice {
 			server: None,
 			started: Instant::now(),
 			failed_candidate: false,
+			last_failure: None,
 		};
 		note(Level::Info, "following channel move", &[]);
 		self.stop();
@@ -1107,6 +1124,9 @@ impl Voice {
 				.and_then(|live| live.negotiation.as_ref())
 		}) {
 			if pending.started.elapsed() >= Duration::from_secs(30) {
+				let message = pending.last_failure.unwrap_or(
+					"Discord did not answer the voice join within 30 seconds; the account may still be in the channel",
+				);
 				// #826: this branch reported a timeout as a permission problem, and the wait that
 				// ran out started at the original join, so record both rather than guess.
 				note(
@@ -1118,12 +1138,10 @@ impl Voice {
 							(pending.started.elapsed().as_millis() as u64).into(),
 						),
 						("redial", pending.failed_candidate.into()),
+						("reason", message.into()),
 					],
 				);
-				return self.fail_or_rejoin(
-                    state,
-                    "Discord did not answer the voice join within 30 seconds; the account may still be in the channel",
-                );
+				return self.fail_or_rejoin(state, message);
 			}
 			ctx.request_repaint_after(
 				Duration::from_secs(30).saturating_sub(pending.started.elapsed()),
@@ -1207,7 +1225,7 @@ impl Voice {
 				live.devices = devices;
 				live.device_deadline = None;
 			}
-			for _ in 0..8 {
+			for _ in 0..32 {
 				let Ok(event) = live.events.try_recv() else {
 					break;
 				};
@@ -1420,20 +1438,28 @@ impl Voice {
 			note(Level::Error, "removed by the service", &[]);
 			return self.give_up_rejoin(state, discord_voice::DISCONNECTED_BY_DISCORD, true);
 		}
-		if failure.is_some()
+		if let Some(error) = failure
 			&& self
 				.live
 				.as_ref()
 				.is_some_and(|live| live.negotiation.is_some())
 		{
-			let mut pending = self.live.as_mut().unwrap().negotiation.take().unwrap();
-			pending.failed_candidate = true;
-			self.stop();
-			self.pending = Some(pending);
-			// Only new service credentials can retry. Do not hang up another client's candidate.
-			state.status = "Waiting for current voice connection details";
-			ctx.request_repaint_after(Duration::from_millis(50));
-			return None;
+			note(
+				Level::Warn,
+				"candidate transport failed",
+				&[("reason", error.into())],
+			);
+			if candidate_may_be_stale(error) {
+				let mut pending = self.live.as_mut().unwrap().negotiation.take().unwrap();
+				pending.failed_candidate = true;
+				pending.last_failure = Some(error);
+				self.stop();
+				self.pending = Some(pending);
+				// Only new service credentials can retry. Do not hang up another client's candidate.
+				state.status = "Waiting for current voice connection details";
+				ctx.request_repaint_after(Duration::from_millis(50));
+				return None;
+			}
 		}
 		if failure == Some(discord_voice::DISCONNECTED_BY_DISCORD)
 			&& state
@@ -1888,7 +1914,7 @@ impl Voice {
 			mpsc::sync_channel(discord_voice::camera_video::MAX_QUEUED_FRAMES);
 		let (stream_audio, stream_audio_receive) = mpsc::sync_channel(8);
 		let (playback, playback_receive) = mpsc::sync_channel(8);
-		let (send, events) = mpsc::sync_channel(8);
+		let (send, events) = mpsc::sync_channel(32);
 		let failure = Arc::new(OnceLock::new());
 		let audio_failure = failure.clone();
 		let (speaking, speakers) = watch::channel([0; 64]);
@@ -3385,5 +3411,40 @@ mod tests {
 		assert!(manager.live.is_none());
 		manager.stop();
 		assert!(manager.pending.is_none());
+	}
+	#[test]
+	fn stale_candidate_errors_are_distinguished_and_cleared_by_fresh_credentials() {
+		assert!(candidate_may_be_stale(
+			discord_voice::DISCONNECTED_BY_DISCORD
+		));
+		assert!(candidate_may_be_stale(
+			"Discord voice connection closed; rejoin the call"
+		));
+		assert!(!candidate_may_be_stale("Rejected Discord voice endpoint"));
+		assert!(!candidate_may_be_stale(
+			"Could not reach the Discord voice server"
+		));
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		state.start_call(Id(22), false).unwrap();
+		let request = state.voice.active.as_ref().unwrap().request;
+		let mut manager = Voice::default();
+		manager.begin(&state, false).unwrap();
+		{
+			let pending = manager.pending.as_mut().unwrap();
+			pending.failed_candidate = true;
+			pending.last_failure = Some("Discord voice connection closed; rejoin the call");
+		}
+		let mut server = Event::Voice(voice::Event::Server {
+			channel: Id(22),
+			request,
+			token: Some(Secret::new("fresh-token".into()).unwrap()),
+			endpoint: Some("rotterdam1234.discord.media:2053".into()),
+			negotiation_revision: Some(2),
+		});
+		assert!(manager.observe(&state, &mut server).is_none());
+		let pending = manager.pending.as_ref().unwrap();
+		assert!(!pending.failed_candidate);
+		assert!(pending.last_failure.is_none());
 	}
 }

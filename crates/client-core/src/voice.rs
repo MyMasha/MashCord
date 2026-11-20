@@ -174,6 +174,8 @@ pub struct State {
 	pub(crate) dm_participants: Vec<(Id, Vec<Participant>)>,
 	/// Service-confirmed ringing, at most 64 calls with 64 recipient IDs each.
 	pub(crate) dm_ringing: Vec<(Id, Vec<Id>)>,
+	/// Stream owners announced by private call stream keys, bounded by MAX_DM_CALLS.
+	pub(crate) dm_streamers: Vec<(Id, Vec<Id>)>,
 	pub ring_error: Option<(Id, u64, &'static str)>,
 	pub roster: Vec<RosterEntry>,
 	pub preview: Option<StreamPreview>,
@@ -953,6 +955,7 @@ impl ClientState {
 						let evicted = self.voice.dm_calls.remove(0);
 						self.voice.dm_participants.retain(|(id, _)| *id != evicted);
 						self.voice.dm_ringing.retain(|(id, _)| *id != evicted);
+						self.voice.dm_streamers.retain(|(id, _)| *id != evicted);
 					}
 					self.voice.dm_calls.push(channel);
 				}
@@ -1010,6 +1013,16 @@ impl ClientState {
 							participant.streaming |= retained.iter().any(|previous| {
 								previous.user == participant.user && previous.streaming
 							});
+						}
+					}
+					if let Some((_, streamers)) = self
+						.voice
+						.dm_streamers
+						.iter()
+						.find(|(id, _)| *id == channel)
+					{
+						for participant in &mut participants {
+							participant.streaming |= streamers.contains(&participant.user);
 						}
 					}
 					if let Some(call) = &mut self.voice.active
@@ -1100,19 +1113,24 @@ impl ClientState {
 					}
 					// A private call announces a share with its stream key, not with
 					// `self_stream`, so a mute or camera update keeps the announced state.
-					let known_streaming = channel
-						.and_then(|channel| {
-							self.voice
-								.dm_participants
+					let known_streaming = channel.is_some_and(|channel| {
+						self.voice
+							.dm_participants
+							.iter()
+							.find(|(id, _)| *id == channel)
+							.and_then(|(_, participants)| {
+								participants
+									.iter()
+									.find(|participant| participant.user == user)
+							})
+							.is_some_and(|participant| participant.streaming)
+							|| self
+								.voice
+								.dm_streamers
 								.iter()
 								.find(|(id, _)| *id == channel)
-						})
-						.and_then(|(_, participants)| {
-							participants
-								.iter()
-								.find(|participant| participant.user == user)
-						})
-						.is_some_and(|participant| participant.streaming);
+								.is_some_and(|(_, users)| users.contains(&user))
+					});
 					let participant = Participant {
 						streaming: participant.streaming || known_streaming,
 						..participant
@@ -1125,6 +1143,14 @@ impl ClientState {
 							participants.push(participant);
 						}
 					}
+					for (id, streamers) in &mut self.voice.dm_streamers {
+						if channel != Some(*id) {
+							streamers.retain(|streamer| *streamer != user);
+						}
+					}
+					self.voice
+						.dm_streamers
+						.retain(|(_, streamers)| !streamers.is_empty());
 					if let Some(channel) = channel
 						&& self.voice.has_dm_call(channel)
 						&& !self
@@ -1198,7 +1224,38 @@ impl ClientState {
 				user,
 				streaming,
 			} => {
+				if !self.dm_call_participant(channel, user) {
+					return;
+				}
 				// A stream key is the only live signal a private call gives for its participants.
+				if streaming {
+					if let Some((_, streamers)) = self
+						.voice
+						.dm_streamers
+						.iter_mut()
+						.find(|(id, _)| *id == channel)
+					{
+						if !streamers.contains(&user) && streamers.len() < MAX_PARTICIPANTS {
+							streamers.push(user);
+						}
+					} else {
+						while self.voice.dm_streamers.len() >= MAX_DM_CALLS {
+							self.voice.dm_streamers.remove(0);
+						}
+						let mut streamers = Vec::with_capacity(MAX_PARTICIPANTS);
+						streamers.push(user);
+						self.voice.dm_streamers.push((channel, streamers));
+					}
+				} else {
+					for (known, streamers) in &mut self.voice.dm_streamers {
+						if *known == channel {
+							streamers.retain(|streamer| *streamer != user);
+						}
+					}
+					self.voice
+						.dm_streamers
+						.retain(|(_, streamers)| !streamers.is_empty());
+				}
 				if let Some(call) = &mut self.voice.active
 					&& call.channel == channel
 				{
@@ -1372,6 +1429,7 @@ impl ClientState {
 		}
 		self.voice.dm_participants.retain(|(id, _)| *id != channel);
 		self.voice.dm_ringing.retain(|(id, _)| *id != channel);
+		self.voice.dm_streamers.retain(|(id, _)| *id != channel);
 		self.voice.roster.retain(|r| r.channel != channel);
 		if self
 			.voice
@@ -1398,6 +1456,7 @@ impl ClientState {
 		self.voice.dm_calls.clear();
 		self.voice.dm_participants.clear();
 		self.voice.dm_ringing.clear();
+		self.voice.dm_streamers.clear();
 		self.voice.ring_error = None;
 		self.voice.roster.clear();
 		self.voice.preview = None;
@@ -2735,5 +2794,32 @@ mod tests {
 				.any(|participant| participant.user == Id(3) && participant.streaming),
 			"a rejoined call keeps the retained stream"
 		);
+
+		// A stream key arriving before CALL_CREATE still marks the peer live for the preview stage,
+		// and ending the call clears the retained stream owner.
+		state.apply_voice(Event::Deleted { channel: Id(2) });
+		assert!(state.voice.dm_streamers.is_empty());
+		state.apply_voice(Event::ParticipantStream {
+			channel: Id(2),
+			user: Id(3),
+			streaming: true,
+		});
+		state.apply_voice(Event::Call {
+			channel: Id(2),
+			ringing: None,
+			participants: Some(vec![peer]),
+			unavailable: false,
+		});
+		assert!(
+			state
+				.voice
+				.dm_participants(Id(2))
+				.iter()
+				.any(|participant| participant.user == Id(3) && participant.streaming),
+			"pre-join STREAM_CREATE before CALL_CREATE keeps streaming state"
+		);
+		state.apply_voice(Event::Deleted { channel: Id(2) });
+		assert!(state.voice.dm_streamers.is_empty());
+		assert!(state.voice.dm_participants(Id(2)).is_empty());
 	}
 }

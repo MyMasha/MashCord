@@ -107,8 +107,11 @@ fn endpoint(raw: &str) -> Result<String, &'static str> {
 	let url = url::Url::parse(&format!("wss://{raw}/?v=8"))
 		.map_err(|_| "Invalid Discord voice endpoint")?;
 	let host = url.host_str().ok_or("Missing Discord voice host")?;
-	if !host.ends_with(".discord.media")
-		|| !matches!(url.port(), None | Some(443))
+	if host.len() <= ".discord.media".len()
+		|| !host.ends_with(".discord.media")
+		|| host.starts_with('.')
+		|| host.contains("..")
+		|| url.port() == Some(0)
 		|| url.username() != ""
 		|| url.password().is_some()
 	{
@@ -326,10 +329,12 @@ pub(super) fn announce_video(
 	let ssrc = |value: &Value| value.as_u64().and_then(|v| u32::try_from(v).ok());
 	let streams = data
 		.get("streams")
+		.filter(|value| !value.is_null())
 		.map(|value| value.as_array().ok_or("Invalid video stream announcement"))
 		.transpose()?;
 	let primary = data
 		.get("video_ssrc")
+		.filter(|value| !value.is_null())
 		.map(|value| ssrc(value).ok_or("Invalid video SSRC"))
 		.transpose()?;
 	let mut sources = Vec::with_capacity(5);
@@ -1003,8 +1008,9 @@ async fn run_inner(
 										   if let Some(decoder) = decoder.as_ref() {announce_video(&mut receivers,decoder,user,data)?;}
 									   }
 								   },
-								   14..=20=>{},
-								   _=>return Err("Unsupported voice signaling opcode; call stopped"),
+								   // Ignore informational or newly rolled-out JSON voice opcodes under
+								   // the bounded signaling rate above; DAVE opcodes remain strictly checked.
+								   _=>{},
 							   }
 						   },
 						   Message::Binary(bytes)=>{
@@ -2872,17 +2878,26 @@ mod tests {
 	}
 	#[test]
 	fn validated_endpoints_discovery_and_real_opus() {
-		assert!(endpoint("voice-1.discord.media:443").is_ok());
+		for ok in [
+			"voice-1.discord.media",
+			"voice-1.discord.media:443",
+			"rotterdam1234.discord.media:2053",
+			"c-ord01-12345678.discord.media:2048",
+		] {
+			assert!(endpoint(ok).is_ok(), "{ok}");
+		}
 		for bad in [
 			"127.0.0.1",
+			".discord.media",
+			"..discord.media",
 			"voice.discord.media.evil.test",
 			"voice.discord.media/path",
 			"voice.discord.media\\path",
-			"voice.discord.media:8443",
+			"voice.discord.media:0",
 			"token@voice.discord.media",
 			"voice.discord.media?token=x",
 		] {
-			assert!(endpoint(bad).is_err());
+			assert!(endpoint(bad).is_err(), "{bad}");
 		}
 		assert!(!public_ip("127.0.0.1".parse().unwrap()));
 		assert!(!public_ip("192.168.1.1".parse().unwrap()));
