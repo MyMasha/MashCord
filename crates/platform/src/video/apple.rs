@@ -126,8 +126,12 @@ impl Scaler {
 pub(super) struct Session(pub(super) CFRetained<VTDecompressionSession>);
 impl Drop for Session {
 	fn drop(&mut self) {
-		// SAFETY: Invalidate stops callbacks before the shared output slot is released.
-		unsafe { self.0.invalidate() };
+		// SAFETY: Drain asynchronous callbacks before invalidating so no in-flight callback
+		// can dereference the owning decoder's output slot after teardown.
+		unsafe {
+			self.0.wait_for_asynchronous_frames();
+			self.0.invalidate();
+		}
 	}
 }
 
@@ -535,50 +539,53 @@ unsafe extern "C-unwind" fn output_frame(
 	pts: CMTime,
 	_duration: CMTime,
 ) {
-	if refcon.is_null() {
-		return;
-	}
-	// SAFETY: `refcon` is the `Mutex<Output>` owned by the live decoder; sessions are
-	// invalidated before that allocation is released.
-	let output = unsafe { &*refcon.cast::<Mutex<Output>>() };
-	let Ok(mut output) = output.lock() else {
-		return;
-	};
-	if output.error.is_some() {
-		return;
-	}
-	if status != 0 {
-		output.error = Some(if status == kVTVideoDecoderBadDataErr {
-			INVALID
-		} else {
-			UNSUPPORTED
-		});
-		return;
-	}
-	if image.is_null() || flags.contains(VTDecodeInfoFlags::FrameDropped) {
-		return;
-	}
-	if !pts.flags.contains(CMTimeFlags::Valid) || pts.timescale <= 0 {
-		output.error = Some(INVALID);
-		return;
-	}
-	let ticks = if pts.timescale as u32 == output.timescale {
-		pts.value
-	} else {
-		(pts.value as f64 / f64::from(pts.timescale) * f64::from(output.timescale)).round() as i64
-	};
-	// SAFETY: VideoToolbox keeps the image buffer alive for the duration of the callback.
-	match unsafe { scaled_nv12(&mut output, &*image) } {
-		Ok(mut picture) => {
-			// The renderer applies the track rotation; the planes stay in coded orientation.
-			picture.rotation = output.rotation as u16;
-			output.frames.push(Decoded {
-				pts: ticks,
-				picture,
-			});
+	let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		if refcon.is_null() {
+			return;
 		}
-		Err(error) => output.error = Some(error),
-	}
+		// SAFETY: `refcon` is the `Mutex<Output>` owned by the live decoder; sessions drain
+		// and invalidate before that allocation is released.
+		let output = unsafe { &*refcon.cast::<Mutex<Output>>() };
+		let Ok(mut output) = output.lock() else {
+			return;
+		};
+		if output.error.is_some() {
+			return;
+		}
+		if status != 0 {
+			output.error = Some(if status == kVTVideoDecoderBadDataErr {
+				INVALID
+			} else {
+				UNSUPPORTED
+			});
+			return;
+		}
+		if image.is_null() || flags.contains(VTDecodeInfoFlags::FrameDropped) {
+			return;
+		}
+		if !pts.flags.contains(CMTimeFlags::Valid) || pts.timescale <= 0 {
+			output.error = Some(INVALID);
+			return;
+		}
+		let ticks = if pts.timescale as u32 == output.timescale {
+			pts.value
+		} else {
+			(pts.value as f64 / f64::from(pts.timescale) * f64::from(output.timescale)).round()
+				as i64
+		};
+		// SAFETY: VideoToolbox keeps the image buffer alive for the duration of the callback.
+		match unsafe { scaled_nv12(&mut output, &*image) } {
+			Ok(mut picture) => {
+				// The renderer applies the track rotation; the planes stay in coded orientation.
+				picture.rotation = output.rotation as u16;
+				output.frames.push(Decoded {
+					pts: ticks,
+					picture,
+				});
+			}
+			Err(error) => output.error = Some(error),
+		}
+	}));
 }
 
 /// Scale on the callback's native surface before copying into the bounded frame queue.

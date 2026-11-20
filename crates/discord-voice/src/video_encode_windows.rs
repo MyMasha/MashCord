@@ -229,6 +229,7 @@ impl Encoder {
 				let _ = buffer.Unlock();
 				return Err(FAILED);
 			}
+			std::ptr::write_bytes(data, 0, length);
 			let destination = std::slice::from_raw_parts_mut(data, length);
 			if fill(destination).is_err() {
 				let _ = buffer.Unlock();

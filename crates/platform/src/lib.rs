@@ -51,6 +51,15 @@ const ACCOUNT: &str = "discord-session";
 #[cfg(feature = "development-data")]
 const ACCOUNT: &str = "discord-session.development";
 
+#[cfg(target_os = "windows")]
+pub(crate) fn system32_exe(name: &str) -> std::path::PathBuf {
+	let root = std::env::var_os("SystemRoot")
+		.map(std::path::PathBuf::from)
+		.filter(|path| path.is_absolute())
+		.unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+	root.join("System32").join(name)
+}
+
 /// Whether this process may start another one at all. A security product that refuses the shell
 /// for an unknown binary usually refuses process creation too, and the difference is what a report
 /// needs; `Err` carries the operating system's code. The probe writes nothing and opens no window.
@@ -59,7 +68,7 @@ pub fn spawn_probe() -> Result<(), i64> {
 	{
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 		use std::os::windows::process::CommandExt;
-		std::process::Command::new("cmd.exe")
+		std::process::Command::new(system32_exe("cmd.exe"))
 			.args(["/d", "/c", "exit"])
 			.creation_flags(CREATE_NO_WINDOW)
 			.status()
@@ -178,7 +187,7 @@ fn start_via_cmd(path: &std::path::Path) -> Result<(), i64> {
 	if !path.is_dir() {
 		return Err(-1);
 	}
-	let status = std::process::Command::new("cmd.exe")
+	let status = std::process::Command::new(system32_exe("cmd.exe"))
 		.args(["/d", "/c", "start", "", "."])
 		.current_dir(path)
 		.creation_flags(CREATE_NO_WINDOW)
@@ -532,38 +541,19 @@ fn activate_kwallet() {
 }
 fn load_entry(name: &str) -> Result<Option<SessionSecret>, CredentialError> {
 	match entry(name)?.get_password() {
-		Ok(value) => {
-			let secret =
-				SessionSecret::from_owner_input(value).map_err(|_| CredentialError::Invalid)?;
-			if let Some(directory) = plaintext_login::configuration() {
-				let _ = plaintext_login::save_encrypted_token(&directory, name, &secret);
-			}
-			Ok(Some(secret))
-		}
-		Err(keyring_core::Error::NoEntry) => {
-			if let Some(directory) = plaintext_login::configuration() {
-				if let Ok(Some(secret)) = plaintext_login::load_encrypted_token(&directory, name) {
-					return Ok(Some(secret));
-				}
-			}
-			Ok(None)
-		}
+		Ok(value) => SessionSecret::from_owner_input(value)
+			.map(Some)
+			.map_err(|_| CredentialError::Invalid),
+		Err(keyring_core::Error::NoEntry) => Ok(None),
 		Err(_) => Err(CredentialError::Unavailable),
 	}
 }
 fn save_entry(name: &str, secret: &SessionSecret) -> Result<(), CredentialError> {
 	entry(name)?
 		.set_password(secret.expose())
-		.map_err(|_| CredentialError::Unavailable)?;
-	if let Some(directory) = plaintext_login::configuration() {
-		let _ = plaintext_login::save_encrypted_token(&directory, name, secret);
-	}
-	Ok(())
+		.map_err(|_| CredentialError::Unavailable)
 }
 fn forget_entry(name: &str) -> Result<(), CredentialError> {
-	if let Some(directory) = plaintext_login::configuration() {
-		let _ = plaintext_login::forget_encrypted_token(&directory, name);
-	}
 	match entry(name)?.delete_credential() {
 		Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
 		Err(_) => Err(CredentialError::Unavailable),

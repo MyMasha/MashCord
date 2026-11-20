@@ -525,8 +525,18 @@ fn main() -> eframe::Result {
 	let log_directory = local_store::data_dir().ok().map(|root| root.join("logs"));
 	// Discord's cookies and installation ID make each launch the same device to the service.
 	if !demo && let Ok(root) = local_store::data_dir() {
-		for sub in ["tokens", "themes", "plugins", "logs"] {
-			let _ = std::fs::create_dir_all(root.join(sub));
+		for sub in ["themes", "plugins"] {
+			let path = root.join(sub);
+			#[cfg(unix)]
+			{
+				use std::os::unix::fs::DirBuilderExt;
+				let _ = std::fs::DirBuilder::new()
+					.recursive(true)
+					.mode(0o700)
+					.create(path);
+			}
+			#[cfg(not(unix))]
+			let _ = std::fs::create_dir_all(path);
 		}
 		discord_api::device::keep_in(root.join("discord-device.json"));
 	}

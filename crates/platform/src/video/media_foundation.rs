@@ -800,12 +800,21 @@ impl ISequentialStream_Impl for ReadStream_Impl {
 			return E_FAIL;
 		}
 		let count = (self.length.saturating_sub(*position)).min(u64::from(cb)) as usize;
-		let bytes = unsafe { std::slice::from_raw_parts_mut(pv.cast::<u8>(), count) };
+		let dst = pv.cast::<u8>();
+		let mut scratch = [0_u8; 16 * 1024];
 		let mut read = 0;
 		while read < count {
-			match source.read(&mut bytes[read..]) {
+			let chunk = (count - read).min(scratch.len());
+			match source.read(&mut scratch[..chunk]) {
 				Ok(0) => break,
-				Ok(n) => read += n,
+				Ok(n) => {
+					// SAFETY: `pv` is valid for `cb >= count >= read + n` writable bytes and does
+					// not overlap the local `scratch` buffer.
+					unsafe {
+						std::ptr::copy_nonoverlapping(scratch.as_ptr(), dst.add(read), n);
+					}
+					read += n;
+				}
 				Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
 				Err(_) => {
 					*position += read as u64;

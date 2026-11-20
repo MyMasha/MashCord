@@ -121,6 +121,7 @@ impl Desktop {
 		let was_demo = self.state.demo;
 		self.clear_avatars(ctx);
 		self.login = None;
+		self.deferred_connect = None;
 		self.connection = None;
 		self.pending_save = None;
 		self.pending_account_save = None;
@@ -344,8 +345,7 @@ impl Desktop {
 				"main-restoring-checking-your-saved-login",
 			));
 		}
-		self.connection
-			.is_some()
+		(self.connection.is_some() || self.deferred_connect.is_some())
 			.then(|| ui::i18n::translate("main-restoring-connecting-to-discord"))
 	}
 	/// Restore screen for returning accounts: no sign-in controls, just the stage,
@@ -450,6 +450,7 @@ impl Desktop {
 								if let Some(store) = &mut self.store {
 									store.cancel_load();
 								}
+								self.deferred_connect = None;
 								self.connection = None;
 								self.pending_save = None;
 								self.pending_account_save = None;
@@ -974,6 +975,7 @@ impl Desktop {
 			if let Some(store) = &mut self.store {
 				store.cancel_load();
 			}
+			self.deferred_connect = None;
 			self.connection = None;
 			self.pending_save = None;
 			self.pending_account_save = None;

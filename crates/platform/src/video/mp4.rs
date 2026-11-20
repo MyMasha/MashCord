@@ -77,7 +77,7 @@ pub(super) fn parse(source: &mut dyn ReadSeek, length: u64) -> Result<Movie, &'s
 	let mut offset = 0_u64;
 	let mut moov = None;
 	for _ in 0..MAX_TOP_LEVEL_BOXES {
-		if offset + 8 > length {
+		if offset.checked_add(8).is_none_or(|end| end > length) {
 			break;
 		}
 		source.seek(SeekFrom::Start(offset)).map_err(|_| INVALID)?;
@@ -95,7 +95,8 @@ pub(super) fn parse(source: &mut dyn ReadSeek, length: u64) -> Result<Movie, &'s
 		} else if size == 0 {
 			size = length - offset;
 		}
-		if size < header_len || offset + size > length {
+		let next_offset = offset.checked_add(size).ok_or(INVALID)?;
+		if size < header_len || next_offset > length {
 			return Err(INVALID);
 		}
 		match &kind {
@@ -115,7 +116,7 @@ pub(super) fn parse(source: &mut dyn ReadSeek, length: u64) -> Result<Movie, &'s
 			_ if offset == 0 => return Err(UNSUPPORTED),
 			_ => {}
 		}
-		offset += size;
+		offset = next_offset;
 	}
 	let moov = moov.ok_or(UNSUPPORTED)?;
 	parse_moov(&moov, length)
@@ -517,7 +518,7 @@ fn parse_avcc(avcc: &[u8]) -> Result<VideoCodec, &'static str> {
 	let nal_length = (avcc.get(4).ok_or(INVALID)? & 3) + 1;
 	let mut parameter_sets = Vec::new();
 	let mut at = 6;
-	let sps_count = usize::from(avcc[5] & 0x1f);
+	let sps_count = usize::from(*avcc.get(5).ok_or(INVALID)? & 0x1f);
 	at = read_parameter_sets(avcc, at, sps_count, &mut parameter_sets)?;
 	let pps_count = usize::from(*avcc.get(at).ok_or(INVALID)?);
 	read_parameter_sets(avcc, at + 1, pps_count, &mut parameter_sets)?;
@@ -785,12 +786,14 @@ impl<'a> Boxes<'a> {
 impl<'a> Iterator for Boxes<'a> {
 	type Item = ([u8; 4], &'a [u8]);
 	fn next(&mut self) -> Option<Self::Item> {
-		let header = self.bytes.get(self.at..self.at + 8)?;
+		let header_end = self.at.checked_add(8)?;
+		let header = self.bytes.get(self.at..header_end)?;
 		let mut size = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
 		let kind: [u8; 4] = header[4..8].try_into().ok()?;
 		let mut header_len = 8;
 		if size == 1 {
-			let large = self.bytes.get(self.at + 8..self.at + 16)?;
+			let large_end = self.at.checked_add(16)?;
+			let large = self.bytes.get(header_end..large_end)?;
 			size = usize::try_from(u64::from_be_bytes(large.try_into().ok()?)).ok()?;
 			header_len = 16;
 		} else if size == 0 {
@@ -799,8 +802,10 @@ impl<'a> Iterator for Boxes<'a> {
 		if size < header_len {
 			return None;
 		}
-		let body = self.bytes.get(self.at + header_len..self.at + size)?;
-		self.at += size;
+		let body_start = self.at.checked_add(header_len)?;
+		let body_end = self.at.checked_add(size)?;
+		let body = self.bytes.get(body_start..body_end)?;
+		self.at = body_end;
 		Some((kind, body))
 	}
 }
@@ -908,5 +913,23 @@ mod tests {
 		assert!(parse(&mut truncated, 64).is_err());
 		let mut junk = std::io::Cursor::new(vec![0_u8; 64]);
 		assert!(parse(&mut junk, 64).is_err());
+		// Truncated 5-byte avcC must return Err instead of panicking on avcc[5].
+		assert_eq!(
+			parse_avcc(&[1, 0x42, 0x00, 0x1e, 0xff]).err(),
+			Some(INVALID)
+		);
+		// Extended 64-bit box size overflowing u64/usize after an initial box must fail closed.
+		let mut overflow = Vec::new();
+		overflow.extend_from_slice(&8_u32.to_be_bytes());
+		overflow.extend_from_slice(b"ftyp");
+		overflow.extend_from_slice(&1_u32.to_be_bytes());
+		overflow.extend_from_slice(b"free");
+		overflow.extend_from_slice(&u64::MAX.to_be_bytes());
+		let mut cursor = std::io::Cursor::new(&overflow);
+		assert_eq!(
+			parse(&mut cursor, overflow.len() as u64).err(),
+			Some(INVALID)
+		);
+		assert_eq!(Boxes::new(&overflow).count(), 1);
 	}
 }

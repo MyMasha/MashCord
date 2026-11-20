@@ -322,6 +322,8 @@ fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, &'static str> {
 			|| (length != 0 && data.is_null())
 		{
 			Err(INVALID)
+		} else if length == 0 {
+			Ok(Vec::new())
 		} else {
 			Ok(std::slice::from_raw_parts(data, length as usize).to_vec())
 		};
