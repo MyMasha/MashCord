@@ -198,6 +198,34 @@ pub struct Bridge {
 	connection_interrupted: bool,
 	ticks: BTreeMap<String, TickSchedule>,
 	transitions: BTreeMap<String, Transition>,
+	demo_root: Option<PathBuf>,
+}
+fn create_private_demo_dir() -> Option<PathBuf> {
+	let mut nonce = [0_u8; 16];
+	getrandom::fill(&mut nonce).ok()?;
+	let mut suffix = String::with_capacity(32);
+	for byte in nonce {
+		use std::fmt::Write;
+		let _ = write!(&mut suffix, "{byte:02x}");
+	}
+	let path = std::env::temp_dir().join(format!("mashcord-extension-demo-{suffix}"));
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::DirBuilderExt;
+		std::fs::DirBuilder::new().mode(0o700).create(&path).ok()?;
+	}
+	#[cfg(not(unix))]
+	std::fs::DirBuilder::new().create(&path).ok()?;
+	Some(path)
+}
+
+impl Drop for Bridge {
+	fn drop(&mut self) {
+		self.host = None;
+		if let Some(root) = self.demo_root.take() {
+			let _ = std::fs::remove_dir_all(root);
+		}
+	}
 }
 impl Bridge {
 	fn tick_pending(&self, generation: u64, id: &str) -> bool {
@@ -511,10 +539,19 @@ impl Bridge {
 		self.data_key = None;
 		self.connection_observed = false;
 		self.connection_interrupted = false;
+		for entry in &mut self.installed {
+			entry.preserve_deleted_messages = false;
+			entry.image_sharing = false;
+			entry.rich_presence = None;
+			entry.interface_tweaks.clear();
+		}
+		self.rich_presence_changed = true;
 		self.picker = None;
 		self.theme_picker = None;
 		self.theme_preview = None;
-		self.pending.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
+		self.ticks.clear();
+		self.transitions.clear();
+		self.pending.retain(|_, pending| pending.cleanup);
 		if let Some(host) = &mut self.host {
 			host.cancel();
 			if let Some((generation, Some(account))) = &self.scope {
@@ -559,7 +596,10 @@ impl Bridge {
 			.map(|u| u.id.0.to_string());
 		if self.host.is_none() {
 			let root = if demo {
-				Some(std::env::temp_dir().join("mashcord-extension-demo"))
+				create_private_demo_dir().map(|dir| {
+					self.demo_root = Some(dir.clone());
+					dir
+				})
 			} else {
 				local_store::data_dir()
 					.ok()
@@ -572,7 +612,30 @@ impl Bridge {
 			self.host = Some(ExtensionHost::new(root));
 		}
 		let scope = (state.generation, account.clone());
-		if self.scope.is_none() {
+		if self.scope.as_ref() != Some(&scope) {
+			self.message_events.clear();
+			self.app_key = None;
+			self.app_context_changed = false;
+			self.data_changes = Default::default();
+			self.data_key = None;
+			self.connection_observed = false;
+			self.connection_interrupted = false;
+			self.message_events_dropped = false;
+			state.set_preserve_deleted_messages(false);
+			self.cancel_previews(messaging);
+			self.host.as_mut().unwrap().cancel();
+			self.pending.retain(|_, pending| pending.cleanup);
+			self.picker = None;
+			self.theme_picker = None;
+			self.theme_preview = None;
+			self.ticks.clear();
+			self.transitions.clear();
+			self.imported = None;
+			self.api_proxy_loaded = false;
+			self.installed.clear();
+			self.disabled.clear();
+			self.rich_presence_changed = true;
+			messaging.extensions.reset_runtime();
 			self.scope = Some(scope);
 			self.submit(
 				Job::Load {
@@ -583,17 +646,6 @@ impl Bridge {
 				ctx,
 				messaging,
 			);
-			self.entries(messaging);
-		} else if self.scope.as_ref() != Some(&scope) {
-			self.message_events.clear();
-			self.app_key = None;
-			self.app_context_changed = false;
-			self.data_changes = Default::default();
-			self.data_key = None;
-			self.connection_observed = false;
-			self.connection_interrupted = false;
-			self.message_events_dropped = false;
-			self.scope = Some(scope);
 			self.entries(messaging);
 		}
 		if self.pending.values().any(|pending| {
@@ -606,15 +658,27 @@ impl Bridge {
 							&& !crate::extension_events::available(state)
 				})
 		}) {
+			self.cancel_previews(messaging);
 			self.host.as_mut().unwrap().cancel();
-			self.pending.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
+			self.pending.retain(|_, pending| pending.cleanup);
 			self.message_events.clear();
+			self.submit(
+				Job::Load {
+					account: account.clone(),
+				},
+				None,
+				state.generation,
+				ctx,
+				messaging,
+			);
+			messaging.extensions.status =
+				"Result discarded because the conversation or draft changed.".into();
 		}
 		while let Some((token, outcome)) = self.host.as_mut().unwrap().poll() {
 			let pending = self.pending.remove(&token);
 			if pending
 				.as_ref()
-				.is_none_or(|p| p.invocation.is_some() && p.generation != state.generation)
+				.is_none_or(|p| p.generation != state.generation)
 			{
 				if let Err(error) = outcome {
 					messaging.extensions.status = error;
@@ -1592,7 +1656,7 @@ impl Bridge {
 	fn source_for(&self, id: &str, sha256: &str, reviewed: bool) -> Option<InstallSource> {
 		self.starters
 			.get(id)
-			.filter(|_| reviewed)
+			.filter(|entry| reviewed && source_hash(&entry.source).eq_ignore_ascii_case(sha256))
 			.map(|entry| entry.source.clone())
 			.or_else(|| {
 				self.catalog
@@ -2212,6 +2276,7 @@ mod tests {
 				manifest: catalog.manifest.clone(),
 			},
 			theme: None,
+			cover_image: None,
 			description: "Synthetic fixture",
 			download_bytes: 100,
 		};

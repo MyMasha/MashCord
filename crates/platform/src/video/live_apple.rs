@@ -94,6 +94,7 @@ impl H264Decoder {
 				.as_ref()
 				.is_none_or(|active| active.sps != sps || active.pps != pps)
 		{
+			self.flush();
 			self.active = None;
 			let format = format_description(sps, pps)?;
 			let refcon = Arc::as_ptr(&self.output).cast_mut().cast::<c_void>();
@@ -218,6 +219,13 @@ impl H264Decoder {
 	}
 }
 
+impl Drop for H264Decoder {
+	fn drop(&mut self) {
+		self.flush();
+		self.active = None;
+	}
+}
+
 fn nal_units(frame: &[u8]) -> Vec<&[u8]> {
 	let mut starts = Vec::new();
 	let mut at = 0;
@@ -285,34 +293,36 @@ unsafe extern "C-unwind" fn output_frame(
 	pts: CMTime,
 	_duration: CMTime,
 ) {
-	if refcon.is_null() {
-		return;
-	}
-	// SAFETY: `refcon` is the `Mutex<Output>` owned by the live decoder; sessions are
-	// invalidated before that allocation is released.
-	let output = unsafe { &*refcon.cast::<Mutex<Output>>() };
-	let Ok(mut output) = output.lock() else {
-		return;
-	};
-	if status != 0 {
-		output.error = Some(if status == kVTVideoDecoderBadDataErr {
-			INVALID
-		} else {
-			UNSUPPORTED
-		});
-		return;
-	}
-	if image.is_null() || flags.contains(VTDecodeInfoFlags::FrameDropped) {
-		return;
-	}
-	// SAFETY: VideoToolbox keeps the image buffer alive for the duration of the callback.
-	match unsafe { apple::copy_nv12(&*image, super::check_live_dimensions) } {
-		Ok(picture) if pts.timescale > 0 && pts.value >= 0 => {
-			(output.sink)(picture, (pts.value as u64 * 1000) / pts.timescale as u64)
+	let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		if refcon.is_null() {
+			return;
 		}
-		Ok(_) => output.error = Some(INVALID),
-		Err(error) => output.error = Some(error),
-	}
+		// SAFETY: `refcon` is the `Mutex<Output>` owned by the live decoder; sessions drain
+		// and invalidate before that allocation is released.
+		let output = unsafe { &*refcon.cast::<Mutex<Output>>() };
+		let Ok(mut output) = output.lock() else {
+			return;
+		};
+		if status != 0 {
+			output.error = Some(if status == kVTVideoDecoderBadDataErr {
+				INVALID
+			} else {
+				UNSUPPORTED
+			});
+			return;
+		}
+		if image.is_null() || flags.contains(VTDecodeInfoFlags::FrameDropped) {
+			return;
+		}
+		// SAFETY: VideoToolbox keeps the image buffer alive for the duration of the callback.
+		match unsafe { apple::copy_nv12(&*image, super::check_live_dimensions) } {
+			Ok(picture) if pts.timescale > 0 && pts.value >= 0 => {
+				(output.sink)(picture, (pts.value as u64 * 1000) / pts.timescale as u64)
+			}
+			Ok(_) => output.error = Some(INVALID),
+			Err(error) => output.error = Some(error),
+		}
+	}));
 }
 
 #[cfg(test)]

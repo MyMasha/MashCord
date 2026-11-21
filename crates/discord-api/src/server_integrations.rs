@@ -62,9 +62,10 @@ impl DiscordApi {
 				|| format!("/guilds/{guild}/webhooks"),
 				|channel| format!("/channels/{channel}/webhooks"),
 			);
-			let bytes = self
-				.request_limited(Method::GET, &path, None, wire::MAX_WIRE)
-				.await?;
+			let bytes = zeroize::Zeroizing::new(
+				self.request_limited(Method::GET, &path, None, wire::MAX_WIRE)
+					.await?,
+			);
 			page.webhooks = wire::webhooks(&bytes, guild)
 				.map_err(|_| {
 					Failure::ProtocolAt(
@@ -112,15 +113,16 @@ impl DiscordApi {
 			}
 			Action::CreateWebhook { channel, name, .. } => {
 				self.integration_channel(guild, *channel).await?;
-				let bytes = self
-					.request_limited(
+				let bytes = zeroize::Zeroizing::new(
+					self.request_limited(
 						Method::POST,
 						&format!("/channels/{channel}/webhooks"),
 						Some(json!({"name":name})),
 						64 * 1024,
 					)
 					.await
-					.map_err(write_failure)?;
+					.map_err(write_failure)?,
+				);
 				let value = wire::webhook(&bytes, guild).map_err(|_| Failure::Ambiguous)?;
 				if value.kind != 1
 					|| value.channel != Some(*channel)
@@ -148,15 +150,16 @@ impl DiscordApi {
 					return Err(Failure::Forbidden);
 				}
 				self.integration_channel(guild, *channel).await?;
-				let bytes = self
-					.request_limited(
+				let bytes = zeroize::Zeroizing::new(
+					self.request_limited(
 						Method::PATCH,
 						&format!("/webhooks/{webhook}"),
 						Some(json!({"name":name,"channel_id":channel.to_string()})),
 						64 * 1024,
 					)
 					.await
-					.map_err(write_failure)?;
+					.map_err(write_failure)?,
+				);
 				let value = wire::webhook(&bytes, guild).map_err(|_| Failure::Ambiguous)?;
 				if value.id != *webhook
 					|| value.kind != 1

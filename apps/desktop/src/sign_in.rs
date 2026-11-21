@@ -121,6 +121,7 @@ impl Desktop {
 		let was_demo = self.state.demo;
 		self.clear_avatars(ctx);
 		self.login = None;
+		self.deferred_connect = None;
 		self.connection = None;
 		self.pending_save = None;
 		self.pending_account_save = None;
@@ -172,14 +173,17 @@ impl Desktop {
 					credentials::Operation::Forget,
 				))
 				.is_ok();
-			if let Some(account) = old_account {
-				let _ = store.send.try_send((
-					self.state.generation,
-					credentials::Request::NONE,
-					credentials::Operation::ForgetAccount(account),
-				));
-			}
-			self.credential_status = if self.forgetting {
+			let account_forgotten = old_account.is_none_or(|account| {
+				store
+					.send
+					.try_send((
+						self.state.generation,
+						credentials::Request::NONE,
+						credentials::Operation::ForgetAccount(account),
+					))
+					.is_ok()
+			});
+			self.credential_status = if self.forgetting && account_forgotten {
 				"Removing saved login…"
 			} else {
 				"Credential queue unavailable; saved login may remain"
@@ -254,18 +258,28 @@ impl Desktop {
 			return;
 		}
 		self.messaging.accounts.retain(|saved| saved.id != account);
-		if let Some(store) = &self.store {
-			let _ = store.send.try_send((
-				self.state.generation,
-				credentials::Request::NONE,
-				credentials::Operation::ForgetAccount(account),
-			));
-		}
+		let token_queued = self.store.as_ref().is_none_or(|store| {
+			store
+				.send
+				.try_send((
+					self.state.generation,
+					credentials::Request::NONE,
+					credentials::Operation::ForgetAccount(account),
+				))
+				.is_ok()
+		});
 		if self.queue_cache_for(account, cache::Operation::Forget) {
-			self.credential_status = "Saved account removed from this device";
+			self.credential_status = if token_queued {
+				"Saved account removed from this device"
+			} else {
+				"Credential queue unavailable; saved login may remain"
+			};
 		} else {
 			self.cache_error = true;
 			self.cache_status = "Could not queue local account data removal";
+			if !token_queued {
+				self.credential_status = "Credential queue unavailable; saved login may remain";
+			}
 		}
 	}
 	/// Keeps the switcher entry for the signed-in account current, without retrying failures.
@@ -344,8 +358,7 @@ impl Desktop {
 				"main-restoring-checking-your-saved-login",
 			));
 		}
-		self.connection
-			.is_some()
+		(self.connection.is_some() || self.deferred_connect.is_some())
 			.then(|| ui::i18n::translate("main-restoring-connecting-to-discord"))
 	}
 	/// Restore screen for returning accounts: no sign-in controls, just the stage,
@@ -450,6 +463,7 @@ impl Desktop {
 								if let Some(store) = &mut self.store {
 									store.cancel_load();
 								}
+								self.deferred_connect = None;
 								self.connection = None;
 								self.pending_save = None;
 								self.pending_account_save = None;
@@ -974,6 +988,7 @@ impl Desktop {
 			if let Some(store) = &mut self.store {
 				store.cancel_load();
 			}
+			self.deferred_connect = None;
 			self.connection = None;
 			self.pending_save = None;
 			self.pending_account_save = None;

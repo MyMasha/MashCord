@@ -704,30 +704,16 @@ fn select_release(
 		}
 		Ok(asset.clone())
 	};
-	let archive = find(&wanted)
-		.or_else(|e| {
-			if cfg!(all(windows, target_arch = "x86_64")) {
-				find("mashcord-windows-x64.zip").or(Err(e))
-			} else {
-				Err(e)
-			}
-		})
-		.unwrap_or_else(|_| Asset {
-			name: wanted.clone(),
-			browser_download_url: format!(
-				"https://github.com/MyMasha/MashCord/raw/{}/{wanted}",
-				release.tag_name
-			),
-			size: 0,
-		});
-	let checksums = find("SHA256SUMS.txt").unwrap_or_else(|_| Asset {
-		name: "SHA256SUMS.txt".into(),
-		browser_download_url: format!(
-			"https://github.com/MyMasha/MashCord/raw/{}/SHA256SUMS.txt",
-			release.tag_name
-		),
-		size: 0,
-	});
+	let archive = find(&wanted).or_else(|error| {
+		if cfg!(all(windows, target_arch = "x86_64"))
+			&& !release.assets.iter().any(|asset| asset.name == wanted)
+		{
+			find("mashcord-windows-x64.zip").or(Err(error))
+		} else {
+			Err(error)
+		}
+	})?;
+	let checksums = find("SHA256SUMS.txt")?;
 	let zsync = wanted
 		.ends_with(".AppImage")
 		.then(|| find(&format!("{wanted}.zsync")).ok())

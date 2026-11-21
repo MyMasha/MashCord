@@ -25,6 +25,8 @@ const MAX_DECODERS: usize = 8;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 const MAX_DECODE_AGE: Duration = Duration::from_millis(150);
+const MAX_KEYFRAME_DECODE_AGE: Duration = Duration::from_millis(500);
+const MAX_H264_PARAM_BYTES: usize = 4096;
 
 #[path = "video_reorder.rs"]
 mod reorder;
@@ -342,6 +344,8 @@ pub(crate) struct Receivers {
 	rtx: Vec<(u32, u32)>,
 	/// Users whose decoder lost a reference picture; only a keyframe restarts their video.
 	awaiting_keyframe: Vec<u64>,
+	/// Users nudged for a keyframe during an apparent stall whose reference chain is still intact.
+	requested_keyframe: Vec<u64>,
 	/// Depacketizer outcomes since the last `take_stats`, for diagnostics.
 	stats: ReceiveStats,
 }
@@ -435,6 +439,7 @@ impl Receivers {
 			.retain(|(_, media)| self.sources.iter().any(|(ssrc, _, _)| ssrc == media));
 		if !self.sources.iter().any(|(_, owner, _)| *owner == user) {
 			self.awaiting_keyframe.retain(|u| *u != user);
+			self.requested_keyframe.retain(|u| *u != user);
 		}
 	}
 	pub fn announce_rtx(&mut self, media: u32, rtx: u32) -> Result<(), &'static str> {
@@ -470,9 +475,34 @@ impl Receivers {
 	}
 	/// A dropped or undecodable picture invalidates every later prediction until an IDR.
 	pub fn require_keyframe(&mut self, user: u64) {
+		self.requested_keyframe.retain(|u| *u != user);
 		if !self.awaiting_keyframe.contains(&user) {
 			self.awaiting_keyframe.push(user);
 		}
+	}
+	/// Ask every announced sender for a keyframe without discarding intact predicted frames.
+	/// Static screen shares pause video without losing reference state, so gating P-frames
+	/// on elapsed time alone would freeze video whenever motion resumes before a PLI IDR.
+	pub fn request_all_keyframes(&mut self) {
+		for index in 0..self.sources.len() {
+			let user = self.sources[index].1;
+			if !self.awaiting_keyframe.contains(&user) && !self.requested_keyframe.contains(&user) {
+				self.requested_keyframe.push(user);
+			}
+		}
+	}
+	pub fn clear_keyframe_requests(&mut self) {
+		self.requested_keyframe.clear();
+	}
+	/// Distinct users with at least one announced video source.
+	pub fn users(&self) -> Vec<u64> {
+		let mut users = Vec::with_capacity(self.sources.len());
+		for &(_, user, _) in &self.sources {
+			if !users.contains(&user) {
+				users.push(user);
+			}
+		}
+		users
 	}
 	/// Adopt decoder-side losses so a keyframe gets requested for them too.
 	pub fn absorb(&mut self, lost: &Lost) {
@@ -485,13 +515,22 @@ impl Receivers {
 	/// Recover the source actually receiving media, falling back to announcement order
 	/// before the first packet. Announced but idle simulcast layers need no refresh.
 	pub fn keyframe_requests(&self) -> impl Iterator<Item = u32> + '_ {
-		self.awaiting_keyframe.iter().filter_map(|user| {
-			self.sources
-				.iter()
-				.filter(|(_, u, _)| u == user)
-				.min_by_key(|(_, _, source)| std::cmp::Reverse(source.activity.map(|(_, at)| at)))
-				.map(|(ssrc, _, _)| *ssrc)
-		})
+		self.awaiting_keyframe
+			.iter()
+			.chain(
+				self.requested_keyframe
+					.iter()
+					.filter(|user| !self.awaiting_keyframe.contains(user)),
+			)
+			.filter_map(|user| {
+				self.sources
+					.iter()
+					.filter(|(_, u, _)| u == user)
+					.min_by_key(|(_, _, source)| {
+						std::cmp::Reverse(source.activity.map(|(_, at)| at))
+					})
+					.map(|(ssrc, _, _)| *ssrc)
+			})
 	}
 	/// Cooldowns start only when a request is issued, independently per source. Idle
 	/// ticks cannot postpone a fresh loss; retries remain capped at two per second.
@@ -532,8 +571,7 @@ impl Receivers {
 			.find(|(known, _, _)| *known == ssrc)
 			.map(|(_, user, _)| *user)
 	}
-	/// Ask every announced sender for a keyframe. Used when video stops without the
-	/// depacketizer seeing loss, which no per-picture signal would ever reveal.
+	/// Ask every announced sender for a keyframe and gate predictions until an IDR arrives.
 	pub fn require_all_keyframes(&mut self) {
 		for index in 0..self.sources.len() {
 			self.require_keyframe(self.sources[index].1);
@@ -548,6 +586,7 @@ impl Receivers {
 	pub fn accept(&mut self, user: u64, keyframe: bool) -> bool {
 		if keyframe {
 			self.awaiting_keyframe.retain(|u| *u != user);
+			self.requested_keyframe.retain(|u| *u != user);
 			return true;
 		}
 		!self.awaiting_keyframe.contains(&user)
@@ -852,6 +891,9 @@ struct Participant {
 	decoder: Option<Decoder>,
 	/// Codec of the last decoder built; another codec restarts from a keyframe.
 	codec: Option<Codec>,
+	/// Latest valid H.264 SPS/PPS NAL units for prepending when a recreated decoder
+	/// receives a recovery IDR without inline parameter sets.
+	h264_params: Option<Vec<u8>>,
 	/// The hardware decoder rejected an H.264 keyframe, so later decoders use software.
 	software_only: bool,
 	/// After a decode error, predictions are skipped until a keyframe rebuilds the references.
@@ -868,6 +910,23 @@ impl Participant {
 			lost.push(user);
 		}
 	}
+}
+
+fn extract_h264_params(frame: &[u8]) -> Option<Vec<u8>> {
+	if !Codec::H264.has_parameter_sets(frame) {
+		return None;
+	}
+	let mut params = Vec::new();
+	for nal in Codec::H264.nals(frame) {
+		if matches!(nal[0] & 31, 7 | 8) {
+			if params.len() + START_CODE.len() + nal.len() > MAX_H264_PARAM_BYTES {
+				return None;
+			}
+			params.extend_from_slice(&START_CODE);
+			params.extend_from_slice(nal);
+		}
+	}
+	(!params.is_empty()).then_some(params)
 }
 
 /// A decoder and the presentation stamps of the inputs it has not returned yet.
@@ -910,6 +969,19 @@ impl Timings {
 		let (_, at, stamp) = self.pending.remove(index)?;
 		Some((stamp, at.elapsed()))
 	}
+	/// Exact tag correlation first; if a hardware decoder synthesized/shifted an output
+	/// sample time while frames are still pending, pop the oldest pending entry in FIFO
+	/// order so video stays alive rather than silently freezing.
+	fn take_or_front(
+		&mut self,
+		tag: u64,
+	) -> Option<(Option<crate::Presentation>, std::time::Duration, bool)> {
+		if let Some((stamp, elapsed)) = self.take(tag) {
+			return Some((stamp, elapsed, false));
+		}
+		let (_, at, stamp) = self.pending.pop_front()?;
+		Some((stamp, at.elapsed(), true))
+	}
 }
 enum Backend {
 	Hardware(platform::video::live::H264Decoder),
@@ -948,14 +1020,17 @@ impl Backend {
 			let counters = counters.clone();
 			let lifetime = lifetime.clone();
 			let deliver: platform::video::TimedLiveSink = Box::new(move |frame, tag| {
-				let Some((presentation, elapsed)) = timings
+				let Some((presentation, elapsed, mismatched)) = timings
 					.lock()
 					.ok()
-					.and_then(|mut timings| timings.take(tag))
+					.and_then(|mut timings| timings.take_or_front(tag))
 				else {
 					counters.stale.fetch_add(1, Ordering::Relaxed);
 					return;
 				};
+				if mismatched {
+					counters.stale.fetch_add(1, Ordering::Relaxed);
+				}
 				record_decode_time(&counters, elapsed);
 				if lifetime.load(Ordering::Acquire)
 					&& bounded(frame.width as usize, frame.height as usize).is_ok()
@@ -1185,6 +1260,7 @@ impl Worker {
 				lifetime: lifetime.clone(),
 				decoder: None,
 				codec: None,
+				h264_params: None,
 				software_only: false,
 				broken: false,
 			});
@@ -1194,7 +1270,12 @@ impl Worker {
 			age.as_millis().min(u128::from(u64::MAX)) as u64,
 			Ordering::Relaxed,
 		);
-		if age > MAX_DECODE_AGE {
+		let max_age = if frame.keyframe {
+			MAX_KEYFRAME_DECODE_AGE
+		} else {
+			MAX_DECODE_AGE
+		};
+		if age > max_age {
 			counters.stale.fetch_add(1, Ordering::Relaxed);
 			participant.decoder = None;
 			participant.mark_broken(user, lost);
@@ -1202,6 +1283,7 @@ impl Worker {
 		}
 		if participant.codec.is_some_and(|codec| codec != frame.codec) {
 			participant.decoder = None;
+			participant.h264_params = None;
 			participant.software_only = false;
 			participant.mark_broken(user, lost);
 		}
@@ -1215,6 +1297,11 @@ impl Worker {
 			participant.decoder = None;
 			participant.mark_broken(user, lost);
 			return;
+		}
+		if frame.codec == Codec::H264
+			&& let Some(params) = extract_h264_params(&frame.data)
+		{
+			participant.h264_params = Some(params);
 		}
 		// Inspect authenticated wire OBUs before native normalization adds framing.
 		if participant.decoder.is_none()
@@ -1236,6 +1323,17 @@ impl Worker {
 		if participant.decoder.is_none() {
 			if others >= MAX_DECODERS {
 				return;
+			}
+			if frame.codec == Codec::H264
+				&& frame.keyframe
+				&& !Codec::H264.has_parameter_sets(&frame.data)
+				&& let Some(params) = &participant.h264_params
+				&& params.len() + frame.data.len() <= MAX_FRAME_BYTES
+			{
+				let mut combined = Vec::with_capacity(params.len() + frame.data.len());
+				combined.extend_from_slice(params);
+				combined.extend_from_slice(&frame.data);
+				frame.data = combined;
 			}
 			let timing = Arc::new(Mutex::new(Timings::default()));
 			let Some(backend) = Backend::new_timed(
@@ -1275,7 +1373,7 @@ impl Worker {
 		}
 		let scratch = &mut self.scratch;
 		let Some(result) = decode_when_ready(
-			queued + MAX_DECODE_AGE,
+			queued + max_age,
 			lifetime,
 			|| decoder.backend.decode_timed(&frame.data, scratch, serial),
 			std::thread::sleep,
@@ -1374,6 +1472,10 @@ mod tests {
 			timings.take(18).is_none(),
 			"duplicate output must not be delivered"
 		);
+		// A hardware decoder that shifts a sample timestamp still delivers in FIFO order.
+		let (stamp, _, mismatched) = timings.take_or_front(999).expect("FIFO fallback entry");
+		assert!(mismatched);
+		assert!(stamp.is_none());
 	}
 
 	#[test]

@@ -268,17 +268,19 @@ Section "Uninstall"
 
   ; Remove installed files
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\WebView2Loader.dll"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE-MIT"
   Delete "$INSTDIR\LICENSE-APACHE"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\install-notifications.ps1"
   Delete "$INSTDIR\setup.ps1"
+  Delete "$INSTDIR\.mashcord-update.lock"
   Delete "$INSTDIR\uninstall.exe"
   RMDir /r "$INSTDIR\docs"
   RMDir /r "$INSTDIR\licenses"
   RMDir /r "$INSTDIR\source"
 
-  ; Remove installation directory if empty or leftover update staging
-  RMDir /r "$INSTDIR"
+  ; Remove installation directory only if empty (never recursively wipe custom user directories)
+  RMDir "$INSTDIR"
 SectionEnd

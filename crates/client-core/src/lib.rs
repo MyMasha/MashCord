@@ -3538,6 +3538,14 @@ impl State {
 							ringing.retain(|id| *id != user);
 						}
 					}
+					for (id, streamers) in &mut self.voice.dm_streamers {
+						if *id == channel {
+							streamers.retain(|id| *id != user);
+						}
+					}
+					self.voice
+						.dm_streamers
+						.retain(|(_, streamers)| !streamers.is_empty());
 					if let Some(call) = &mut self.voice.active
 						&& call.channel == channel
 					{
@@ -3695,6 +3703,7 @@ impl State {
 				self.voice.dm_calls.clear();
 				self.voice.dm_participants.clear();
 				self.voice.dm_ringing.clear();
+				self.voice.dm_streamers.clear();
 				self.voice.ring_error = None;
 				self.members = None;
 				self.member_search = Default::default();

@@ -94,10 +94,10 @@ impl H264Decoder {
 
 	/// Queue one Annex-B access unit and deliver every picture the decoder releases.
 	pub fn decode(&mut self, access_unit: &[u8]) -> Result<(), &'static str> {
-		self.decode_timed(access_unit, (self.pictures as u64 + 1) * 33)
+		self.decode_timed(access_unit, self.pictures as u64 + 1)
 	}
 	pub fn decode_timed(&mut self, access_unit: &[u8], tag: u64) -> Result<(), &'static str> {
-		if tag > i64::MAX as u64 / 1_000_000 {
+		if tag > i64::MAX as u64 / TICKS_PER_PICTURE as u64 {
 			return Err(INVALID);
 		}
 		if access_unit.len() > MAX_ACCESS_UNIT || access_unit.is_empty() {
@@ -123,7 +123,7 @@ impl H264Decoder {
 			sample.AddBuffer(&buffer).map_err(|_| INVALID)?;
 			self.pictures += 1;
 			sample
-				.SetSampleTime(tag as i64 * 10_000)
+				.SetSampleTime(tag as i64 * TICKS_PER_PICTURE)
 				.map_err(|_| INVALID)?;
 			sample
 				.SetSampleDuration(TICKS_PER_PICTURE)
@@ -252,9 +252,28 @@ impl H264Decoder {
 					self.transform
 						.ProcessOutput(0, std::slice::from_mut(&mut output), &mut status);
 				let provided = std::mem::ManuallyDrop::into_inner(output.pSample);
-				drop(std::mem::ManuallyDrop::into_inner(output.pEvents));
+				let events = std::mem::ManuallyDrop::into_inner(output.pEvents);
+				let has_events = events.is_some();
+				drop(events);
 				match result {
-					Ok(()) => provided.or(own),
+					Ok(()) => {
+						// _MFT_OUTPUT_DATA_BUFFER_FLAGS are mutually exclusive values (not bitflags;
+						// NO_SAMPLE = 0x300 overlaps FORMAT_CHANGE = 0x100), so compare with `==`.
+						if output.dwStatus == MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32 {
+							self.negotiate_output()?;
+							continue;
+						}
+						if output.dwStatus == MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE.0 as u32 {
+							if has_events {
+								continue;
+							}
+							return Ok(());
+						}
+						if output.dwStatus == MFT_OUTPUT_DATA_BUFFER_STREAM_END.0 as u32 {
+							return Ok(());
+						}
+						provided.or(own)
+					}
 					Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
 					Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
 						self.negotiate_output()?;
@@ -268,9 +287,13 @@ impl H264Decoder {
 			};
 			let bytes = sample_bytes(&sample)?;
 			let tag = unsafe { sample.GetSampleTime() }.map_err(|_| INVALID)?;
+			let ticks = TICKS_PER_PICTURE as u64;
 			(self.sink)(
 				crop_nv12(&bytes, format)?,
-				u64::try_from(tag).map_err(|_| INVALID)? / 10_000,
+				u64::try_from(tag)
+					.map_err(|_| INVALID)?
+					.saturating_add(ticks / 2)
+					/ ticks,
 			);
 		}
 	}
@@ -322,6 +345,8 @@ fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, &'static str> {
 			|| (length != 0 && data.is_null())
 		{
 			Err(INVALID)
+		} else if length == 0 {
+			Ok(Vec::new())
 		} else {
 			Ok(std::slice::from_raw_parts(data, length as usize).to_vec())
 		};

@@ -253,21 +253,36 @@ pub fn safe_filename(filename: &str) -> String {
 	let name: String = filename
 		.chars()
 		.filter(|c| {
-			!c.is_control() && !matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+			!c.is_control()
+				&& !matches!(
+					c,
+					'/' | '\\'
+						| ':' | '<' | '>' | '"' | '|' | '?' | '*' | '\u{061C}'
+						| '\u{200E}'..='\u{200F}'
+						| '\u{202A}'..='\u{202E}'
+						| '\u{2066}'..='\u{2069}'
+				)
 		})
 		.take(120)
 		.collect();
 	let name = name.trim_matches(['.', ' ']);
-	let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+	let stem = name
+		.split('.')
+		.next()
+		.unwrap_or("")
+		.trim_end_matches([' ', '.'])
+		.to_ascii_uppercase();
 	if name.is_empty() {
 		"attachment".into()
-	} else if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-		|| stem
-			.strip_prefix("COM")
-			.or_else(|| stem.strip_prefix("LPT"))
-			.is_some_and(|suffix| {
-				matches!(suffix.as_bytes(), [b'0'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
-			}) {
+	} else if matches!(
+		stem.as_str(),
+		"CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+	) || stem
+		.strip_prefix("COM")
+		.or_else(|| stem.strip_prefix("LPT"))
+		.is_some_and(|suffix| {
+			matches!(suffix.as_bytes(), [b'0'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
+		}) {
 		format!("_{name}")
 	} else {
 		name.into()
@@ -320,6 +335,10 @@ mod tests {
 					assert_eq!(super::safe_filename(&name), format!("_{name}"));
 				}
 			}
+			assert_eq!(super::safe_filename("CON .png"), "_CON .png");
+			assert_eq!(super::safe_filename("CONIN$.txt"), "_CONIN$.txt");
+			assert_eq!(super::safe_filename("CONOUT$.txt"), "_CONOUT$.txt");
+			assert_eq!(super::safe_filename("photo\u{202E}gpj.exe"), "photogpj.exe");
 			for name in ["COM10.png", "LPT12.png", "COM¹photo.png", "COM⁴.png"] {
 				assert_eq!(super::safe_filename(name), name);
 			}

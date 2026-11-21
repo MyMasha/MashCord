@@ -170,7 +170,7 @@ mod native {
 	/// Session 0 holds only services, never a game the user is playing; Intel's `LMS.exe`
 	/// service there otherwise matches "Last Man Standing".
 	pub fn running() -> std::io::Result<Vec<String>> {
-		let output = Command::new("tasklist.exe")
+		let output = Command::new(crate::system32_exe("tasklist.exe"))
 			.args(["/nh", "/fo", "csv"])
 			.creation_flags(CREATE_NO_WINDOW)
 			.output()?;

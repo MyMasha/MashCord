@@ -3,26 +3,33 @@ name: Publish Release Assets
 on:
   push:
     branches:
-      - main
       - 'release-binaries/**'
     tags:
       - 'v*'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   upload-assets:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      - name: Checkout release binaries branch
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: release-binaries/v0.2.0-pro
+          fetch-depth: 1
+          path: rel-bins
+          persist-credentials: false
       - name: Upload Windows Installer and Executable to GitHub Release Assets
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euxo pipefail
-          git clone --depth 1 --branch release-binaries/v0.2.0-pro "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/rel-bins
-          cd /tmp/rel-bins
+          set -euo pipefail
+          cd rel-bins
           unzip -o mashcord-windows-x64.zip mashcord.exe
           cp MashCord-Setup.exe installateur.exe
           cp mashcord.exe windows.exe
@@ -37,11 +44,3 @@ jobs:
             mashcord-v0.2.0-pro-Windows-X64.zip \
             SHA256SUMS.txt \
             --clobber
-          gh release upload v0.1.0-perf \
-            installateur.exe \
-            MashCord-Setup.exe \
-            windows.exe \
-            mashcord.exe \
-            mashcord-windows-x64.zip \
-            SHA256SUMS.txt \
-            --clobber || true

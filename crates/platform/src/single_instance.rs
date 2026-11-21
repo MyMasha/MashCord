@@ -30,6 +30,10 @@ pub struct Instance {
 	requested: Arc<AtomicBool>,
 	#[cfg(target_os = "windows")]
 	event: Option<win::Event>,
+	#[cfg(target_os = "windows")]
+	stopped: Arc<AtomicBool>,
+	#[cfg(target_os = "windows")]
+	listening: bool,
 	#[cfg(target_os = "linux")]
 	listener: Option<std::os::unix::net::UnixListener>,
 	#[cfg(target_os = "linux")]
@@ -81,7 +85,8 @@ impl Instance {
 		};
 		#[cfg(target_os = "windows")]
 		if let Some(event) = self.event.take() {
-			event.listen(request);
+			self.listening = true;
+			event.listen(self.stopped.clone(), request);
 		}
 		#[cfg(target_os = "linux")]
 		if let Some(listener) = self.listener.take() {
@@ -103,6 +108,14 @@ impl Instance {
 	/// Gives up the claim when shutdown begins. A shutdown that then hangs, such as a media
 	/// driver's exit handler, would otherwise keep accepting and swallowing later launches.
 	pub fn release(&mut self) {
+		#[cfg(target_os = "windows")]
+		{
+			self.event.take();
+			if self.listening && !self.stopped.swap(true, Ordering::AcqRel) {
+				self.listening = false;
+				win::wake_for_release();
+			}
+		}
 		#[cfg(target_os = "linux")]
 		if let Some(socket) = self.socket.take() {
 			socket.remove();
@@ -113,6 +126,10 @@ impl Instance {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod win {
+	use std::sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	};
 	use windows::{
 		Win32::{
 			Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0},
@@ -129,6 +146,13 @@ mod win {
 	pub struct Event(HANDLE);
 	// SAFETY: kernel event handles may be waited on and closed from any thread.
 	unsafe impl Send for Event {}
+
+	impl Drop for Event {
+		fn drop(&mut self) {
+			// SAFETY: `self.0` is owned exclusively by this Event until Drop.
+			let _ = unsafe { CloseHandle(self.0) };
+		}
+	}
 
 	fn name() -> HSTRING {
 		HSTRING::from(format!("Local\\{}.show", super::NAME))
@@ -161,16 +185,30 @@ mod win {
 		None
 	}
 
+	pub fn wake_for_release() {
+		let name = name();
+		// SAFETY: signals this process's own listener handle so it exits and drops its Event.
+		if let Ok(existing) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &name) } {
+			unsafe {
+				let _ = SetEvent(existing);
+				let _ = CloseHandle(existing);
+			}
+		}
+	}
+
 	impl Event {
 		fn wait(&self) -> bool {
-			// SAFETY: the handle stays open for the process lifetime of the waiting thread.
+			// SAFETY: the handle stays open until `self` drops after this loop ends.
 			unsafe { WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0 }
 		}
-		pub fn listen(self, request: impl Fn() + Send + 'static) {
+		pub fn listen(self, stopped: Arc<AtomicBool>, request: impl Fn() + Send + 'static) {
 			let _ = std::thread::Builder::new()
 				.name("mashcord-instance".into())
 				.spawn(move || {
 					while self.wait() {
+						if stopped.load(Ordering::Acquire) {
+							break;
+						}
 						request();
 					}
 				});
@@ -183,7 +221,7 @@ mod linux {
 	use std::{
 		io::ErrorKind,
 		os::unix::{
-			fs::MetadataExt,
+			fs::{MetadataExt, PermissionsExt},
 			net::{UnixListener, UnixStream},
 		},
 		path::{Path, PathBuf},
@@ -204,30 +242,70 @@ mod linux {
 		}
 	}
 
+	fn current_uid() -> Option<u32> {
+		std::fs::symlink_metadata("/proc/self")
+			.ok()
+			.map(|meta| meta.uid())
+	}
+
 	fn inode(path: &Path) -> Option<(u64, u64)> {
 		let metadata = std::fs::symlink_metadata(path).ok()?;
 		Some((metadata.dev(), metadata.ino()))
 	}
 
-	/// The per-user runtime directory is private to this user, so only their launches connect.
+	/// The per-user runtime directory must be owned by this user and private (`0o700`).
 	pub fn path() -> Option<PathBuf> {
 		let directory = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
-		directory
-			.is_absolute()
-			.then(|| directory.join(format!("{}.sock", super::NAME)))
+		if !directory.is_absolute() {
+			return None;
+		}
+		let meta = std::fs::symlink_metadata(&directory).ok()?;
+		if !meta.is_dir()
+			|| meta.file_type().is_symlink()
+			|| meta.mode() & 0o077 != 0
+			|| current_uid().is_none_or(|uid| meta.uid() != uid)
+		{
+			return None;
+		}
+		Some(directory.join(format!("{}.sock", super::NAME)))
 	}
 
 	/// `None` when a running instance accepted the connection, which is its show request.
 	pub fn claim(path: &Path) -> Option<Option<(UnixListener, Socket)>> {
 		let bind = || {
+			if let Ok(existing) = std::fs::symlink_metadata(path)
+				&& existing.file_type().is_symlink()
+			{
+				return Err(std::io::Error::new(
+					ErrorKind::PermissionDenied,
+					"symlink socket path rejected",
+				));
+			}
 			let listener = UnixListener::bind(path)?;
-			let inode = inode(path).ok_or(ErrorKind::NotFound)?;
+			std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+			let meta = std::fs::symlink_metadata(path)?;
+			if meta.file_type().is_symlink() || meta.mode() & 0o077 != 0 {
+				let _ = std::fs::remove_file(path);
+				return Err(std::io::Error::new(
+					ErrorKind::PermissionDenied,
+					"socket permissions invalid",
+				));
+			}
+			let inode = (meta.dev(), meta.ino());
 			let path = path.to_owned();
 			Ok::<_, std::io::Error>((listener, Socket { path, inode }))
 		};
 		match bind() {
 			Ok(claim) => Some(Some(claim)),
 			Err(error) if error.kind() == ErrorKind::AddrInUse => {
+				let Ok(meta) = std::fs::symlink_metadata(path) else {
+					return Some(None);
+				};
+				if meta.file_type().is_symlink()
+					|| current_uid().is_none_or(|uid| meta.uid() != uid)
+				{
+					return Some(None);
+				}
 				if UnixStream::connect(path).is_ok() {
 					return None;
 				}

@@ -79,6 +79,16 @@ impl ApiProxy {
 				password,
 			} => {
 				validate_url(url)?;
+				let parsed = Url::parse(url).map_err(|_| "API proxy URL rejected")?;
+				let loopback = match parsed.host() {
+					Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+					Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+					Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+					None => false,
+				};
+				if parsed.scheme() != "https" && !loopback {
+					return Err("Authenticated API proxies require HTTPS outside localhost");
+				}
 				if username.is_empty()
 					|| username.len() > 256
 					|| password.len() > 1024
@@ -189,5 +199,15 @@ mod tests {
 			serde_json::from_str::<ApiProxy>(r#"{"mode":"automatic"}"#).unwrap(),
 			ApiProxy::Automatic
 		));
+		let auth = |url: &str| ApiProxy::Authenticated {
+			url: url.into(),
+			username: std::sync::Arc::new(zeroize::Zeroizing::new("user".into())),
+			password: std::sync::Arc::new(zeroize::Zeroizing::new("pass".into())),
+		};
+		assert!(auth("https://proxy.example:8443").validate().is_ok());
+		assert!(auth("http://127.0.0.1:8080").validate().is_ok());
+		assert!(auth("http://[::1]:8080").validate().is_ok());
+		assert!(auth("http://localhost:8080").validate().is_ok());
+		assert!(auth("http://proxy.example:8080").validate().is_err());
 	}
 }

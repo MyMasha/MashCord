@@ -362,18 +362,26 @@ impl Watch {
 			}
 			// Uploading copies the planes into GPU staging, so it runs under the slot lock
 			// and the decoder keeps refilling the same allocation.
-			if let Ok(mut slot) = live.frames.try_lock() {
-				if let Some(deadline) = slot.advance(Instant::now()) {
-					ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+			match live.frames.try_lock() {
+				Ok(mut slot) => {
+					if let Some(deadline) = slot.advance(Instant::now()) {
+						ctx.request_repaint_after(
+							deadline.saturating_duration_since(Instant::now()),
+						);
+					}
+					if let Some((picture, fresh)) = slot.latest.as_mut()
+						&& std::mem::take(fresh)
+						&& let Some(texture) =
+							self.texture.upload(ctx, "remote-stream", picture.borrow())
+					{
+						ui.voice_stream_view = Some(texture);
+						self.status = "Watching the stream";
+					}
 				}
-				if let Some((picture, fresh)) = slot.latest.as_mut()
-					&& std::mem::take(fresh)
-					&& let Some(texture) =
-						self.texture.upload(ctx, "remote-stream", picture.borrow())
-				{
-					ui.voice_stream_view = Some(texture);
-					self.status = "Watching the stream";
+				Err(std::sync::TryLockError::WouldBlock) => {
+					ctx.request_repaint_after(Duration::from_millis(4));
 				}
+				Err(std::sync::TryLockError::Poisoned(_)) => {}
 			}
 		} else {
 			ui.voice_stream_view = None;

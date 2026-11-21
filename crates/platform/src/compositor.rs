@@ -114,18 +114,37 @@ impl Hider {
 
 #[cfg(target_os = "linux")]
 fn hyprland_socket() -> Option<std::path::PathBuf> {
+	use std::os::unix::fs::MetadataExt;
 	let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
-	if signature.is_empty() || signature.contains(['/', '\0']) {
+	if signature.is_empty()
+		|| signature.len() > 128
+		|| signature == "."
+		|| signature.contains("..")
+		|| !signature
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+	{
 		return None;
 	}
+	let uid = std::fs::symlink_metadata("/proc/self").ok()?.uid();
 	let runtime = std::env::var_os("XDG_RUNTIME_DIR")
 		.map(std::path::PathBuf::from)
+		.filter(|dir| dir.is_absolute())
 		.map(|dir| dir.join("hypr"));
 	runtime
 		.into_iter()
 		.chain(std::iter::once(std::path::PathBuf::from("/tmp/hypr")))
-		.map(|dir| dir.join(&signature).join(".socket.sock"))
-		.find(|path| path.exists())
+		.map(|dir| dir.join(&signature))
+		.filter(|instance_dir| {
+			std::fs::symlink_metadata(instance_dir).is_ok_and(|meta| {
+				meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid
+			})
+		})
+		.map(|instance_dir| instance_dir.join(".socket.sock"))
+		.find(|path| {
+			std::fs::symlink_metadata(path)
+				.is_ok_and(|meta| !meta.file_type().is_symlink() && meta.uid() == uid)
+		})
 }
 
 #[cfg(target_os = "linux")]

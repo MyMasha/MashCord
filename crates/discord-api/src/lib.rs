@@ -81,7 +81,7 @@ fn route_label(method: &Method, path: &str) -> Box<str> {
 		label.push('/');
 		let free_form = matches!(
 			previous,
-			"invites" | "templates" | "gift-codes" | "reactions"
+			"invites" | "templates" | "gift-codes" | "reactions" | "spotify"
 		) || before == "webhooks";
 		(before, previous) = (previous, part);
 		if part.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -4406,6 +4406,11 @@ mod mention_tests {
 		assert_eq!(
 			super::allowed_mentions("@here", None),
 			serde_json::json!({"parse":["everyone"],"users":[],"roles":[],"replied_user":false})
+		);
+		assert_eq!(
+			super::route_label(&super::Method::GET, "/users/@me/connections/spotify/alice-id/access-token")
+				.as_ref(),
+			"GET /users/@me/connections/spotify/{}/access-token"
 		);
 	}
 }

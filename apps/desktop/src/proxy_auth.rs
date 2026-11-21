@@ -4,11 +4,13 @@ use platform::proxy_credentials::Credentials;
 use std::sync::mpsc;
 
 type Result = std::result::Result<Option<Credentials>, &'static str>;
+const CREDENTIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Default)]
 pub struct Authentication {
 	endpoint: Option<String>,
 	route: Option<ApiProxy>,
-	pending: Option<(String, mpsc::Receiver<Result>)>,
+	pending: Option<(String, std::time::Instant, mpsc::Receiver<Result>)>,
 }
 fn endpoint(value: &str) -> std::result::Result<String, &'static str> {
 	ApiProxy::Url { url: value.into() }.validate()?;
@@ -26,7 +28,8 @@ impl Authentication {
 	) -> Option<ApiProxy> {
 		self.route = None;
 		let (send, receive) = mpsc::sync_channel(1);
-		self.pending = Some((endpoint, receive));
+		self.pending = Some((endpoint, std::time::Instant::now(), receive));
+		ctx.request_repaint_after(CREDENTIAL_TIMEOUT);
 		let ctx = ctx.clone();
 		runtime.spawn_blocking(move || {
 			let _ = send.send(work());
@@ -42,13 +45,13 @@ impl Authentication {
 		ctx: &eframe::egui::Context,
 		demo: bool,
 	) -> Option<ApiProxy> {
-		if let Some((url, receive)) = &self.pending {
+		if let Some((url, started, receive)) = &self.pending {
 			match receive.try_recv() {
 				Ok(result) => {
 					if self.endpoint.as_ref() == Some(url) {
 						match result {
 							Ok(credentials) => {
-								self.route = Some(match credentials {
+								let candidate = match credentials {
 									Some(value) if value.endpoint == *url => {
 										ApiProxy::Authenticated {
 											url: url.clone(),
@@ -57,8 +60,17 @@ impl Authentication {
 										}
 									}
 									_ => ApiProxy::Url { url: url.clone() },
-								});
-								form.status = "Proxy credentials loaded. Future API requests use this setting.".into();
+								};
+								match candidate.validate() {
+									Ok(()) => {
+										self.route = Some(candidate);
+										form.status = "Proxy credentials loaded. Future API requests use this setting.".into();
+									}
+									Err(error) => {
+										self.route = None;
+										form.status = error.into();
+									}
+								}
 							}
 							Err(error) => {
 								self.route = None;
@@ -75,7 +87,15 @@ impl Authentication {
 						"Proxy credential operation ended; retry saving or removing credentials."
 							.into();
 				}
-				Err(mpsc::TryRecvError::Empty) => {}
+				Err(mpsc::TryRecvError::Empty) => {
+					if let Some(remaining) = CREDENTIAL_TIMEOUT.checked_sub(started.elapsed()) {
+						ctx.request_repaint_after(remaining);
+					} else {
+						self.route = None;
+						self.pending = None;
+						form.status = "OS credential store timed out; API routing is paused. Retry saving or removing credentials.".into();
+					}
+				}
 			}
 		}
 		let mut current = match config {
@@ -131,6 +151,15 @@ impl Authentication {
 						.is_some_and(|value| value.validate().is_err())
 					{
 						form.status = "Use a username of 1-256 bytes without a colon, and a password up to 1024 bytes; control characters are unsupported.".into();
+					} else if let Some(Err(error)) = value.as_ref().map(|value| {
+						ApiProxy::Authenticated {
+							url: url.clone(),
+							username: std::sync::Arc::new(value.username.clone()),
+							password: std::sync::Arc::new(value.password.clone()),
+						}
+						.validate()
+					}) {
+						form.status = error.into();
 					} else {
 						form.clear_draft();
 						current = self.start(url, runtime, ctx, move || {
@@ -208,7 +237,7 @@ mod tests {
 		let mut auth = Authentication {
 			endpoint: Some(old.clone()),
 			route: Some(ApiProxy::Url { url: old.clone() }),
-			pending: Some((old, receive)),
+			pending: Some((old.clone(), std::time::Instant::now(), receive)),
 		};
 		assert!(
 			auth.tick(
@@ -249,5 +278,24 @@ mod tests {
 			Some(ApiProxy::Direct)
 		));
 		assert!(auth.route.is_none() && auth.pending.is_none());
+		// A hung OS keyring lookup must expire instead of locking proxy_auth indefinitely.
+		if let Some(expired) = std::time::Instant::now()
+			.checked_sub(CREDENTIAL_TIMEOUT + std::time::Duration::from_secs(1))
+		{
+			let (_hold, stuck) = mpsc::sync_channel(1);
+			auth.endpoint = Some(old.clone());
+			auth.pending = Some((old.clone(), expired, stuck));
+			assert!(
+				auth.tick(
+					extensions::ApiProxyConfig::Url { url: old },
+					&mut form,
+					&runtime,
+					&ctx,
+					false
+				)
+				.is_none()
+			);
+			assert!(auth.pending.is_none() && auth.route.is_none());
+		}
 	}
 }

@@ -28,9 +28,9 @@ use tokio::{
 };
 use tokio_tungstenite::{
 	WebSocketStream,
-	tungstenite::{Message, protocol::WebSocketConfig},
+	tungstenite::{Bytes, Message, Utf8Bytes, protocol::WebSocketConfig},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 type Socket = WebSocketStream<wreq::Upgraded>;
 /// Time a sole member gives the roster announcement before waiting for a peer.
 const PEER_GRACE: Duration = Duration::from_millis(500);
@@ -57,19 +57,64 @@ fn negotiation_timeout(
 	}
 }
 
+fn zeroize_ws_text(text: Utf8Bytes) {
+	if let Ok(mut raw) = Bytes::from(text).try_into_mut() {
+		raw.as_mut().zeroize();
+	}
+}
+
+fn extract_secret_key(
+	data: &mut Value,
+	missing: &'static str,
+	invalid: &'static str,
+) -> Result<Zeroizing<[u8; 32]>, &'static str> {
+	let mut values = data["secret_key"].take();
+	let result = (|| {
+		let array = values.as_array().ok_or(missing)?;
+		if array.len() != 32 {
+			return Err(invalid);
+		}
+		let mut key = Zeroizing::new([0; 32]);
+		for (out, value) in key.iter_mut().zip(array) {
+			*out = value
+				.as_u64()
+				.and_then(|v| u8::try_from(v).ok())
+				.ok_or(invalid)?;
+		}
+		Ok(key)
+	})();
+	if let Some(array) = values.as_array_mut() {
+		for value in array.iter_mut() {
+			*value = Value::Null;
+		}
+	}
+	result
+}
+
 fn endpoint(raw: &str) -> Result<String, &'static str> {
 	if raw.len() > 256
 		|| raw.contains('/')
+		|| raw.contains('\\')
 		|| raw.contains('@')
 		|| raw.contains('?')
 		|| raw.contains('#')
+		|| raw
+			.bytes()
+			.any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
 	{
 		return Err("Invalid Discord voice endpoint");
 	}
 	let url = url::Url::parse(&format!("wss://{raw}/?v=8"))
 		.map_err(|_| "Invalid Discord voice endpoint")?;
 	let host = url.host_str().ok_or("Missing Discord voice host")?;
-	if !host.ends_with(".discord.media") || url.username() != "" || url.password().is_some() {
+	if host.len() <= ".discord.media".len()
+		|| !host.ends_with(".discord.media")
+		|| host.starts_with('.')
+		|| host.contains("..")
+		|| url.port() == Some(0)
+		|| url.username() != ""
+		|| url.password().is_some()
+	{
 		return Err("Voice endpoint is outside Discord media");
 	}
 	Ok(url.into())
@@ -95,6 +140,7 @@ fn public_ip(ip: IpAddr) -> bool {
 				&& !ip.is_unique_local()
 				&& !ip.is_unicast_link_local()
 				&& ip.to_ipv4_mapped().is_none()
+				&& ip.segments()[0] != 0x2002
 				&& !(ip.segments()[0] == 0x2001 && ip.segments()[1] == 0xdb8)
 		}
 	}
@@ -283,10 +329,12 @@ pub(super) fn announce_video(
 	let ssrc = |value: &Value| value.as_u64().and_then(|v| u32::try_from(v).ok());
 	let streams = data
 		.get("streams")
+		.filter(|value| !value.is_null())
 		.map(|value| value.as_array().ok_or("Invalid video stream announcement"))
 		.transpose()?;
 	let primary = data
 		.get("video_ssrc")
+		.filter(|value| !value.is_null())
 		.map(|value| ssrc(value).ok_or("Invalid video SSRC"))
 		.transpose()?;
 	let mut sources = Vec::with_capacity(5);
@@ -820,7 +868,9 @@ async fn run_inner(
 					   signal_count+=1;if signal_count>256{return Err("Voice signaling exceeded the bounded processing rate");}
 					   match event {
 						   Message::Text(text)=>{
-							   let mut event:Value=serde_json::from_str(&text).map_err(|_|"Invalid voice JSON")?;
+							   let parsed = serde_json::from_str::<Value>(&text);
+							   zeroize_ws_text(text);
+							   let mut event = parsed.map_err(|_|"Invalid voice JSON")?;
 							   if let Some(seq)=event["seq"].as_i64(){seq_ack=seq;}
 							   let op=number(&event,"op")?;let data=&mut event["d"];
 							   metrics.signal(Signal::Text,1);
@@ -860,9 +910,7 @@ async fn run_inner(
 								   4=>{
 									   if encryption.is_some() || udp.is_none() || discovering {return Err("Unexpected voice session description");}
 									   if data["mode"].as_str()!=Some(MODE) || data["dave_protocol_version"].as_u64()!=Some(1){return Err("Required DAVE version 1 encryption was not negotiated");}
-									   let values=data["secret_key"].take();let values=values.as_array().ok_or("Missing voice transport key")?;
-									   if values.len()!=32{return Err("Invalid voice transport key");}
-									   let mut key=Zeroizing::new([0;32]);for (out,v) in key.iter_mut().zip(values){*out=v.as_u64().and_then(|v|u8::try_from(v).ok()).ok_or("Invalid voice transport key")?;}
+									   let key = extract_secret_key(data, "Missing voice transport key", "Invalid voice transport key")?;
 									   encryption=Some(Encryption::new(&key));secured_at=Some(Instant::now());
 									   // Register the audio SSRC without opening a microphone or sending media.
 									   json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await?;
@@ -960,8 +1008,9 @@ async fn run_inner(
 										   if let Some(decoder) = decoder.as_ref() {announce_video(&mut receivers,decoder,user,data)?;}
 									   }
 								   },
-								   14..=20=>{},
-								   _=>return Err("Unsupported voice signaling opcode; call stopped"),
+								   // Ignore informational or newly rolled-out JSON voice opcodes under
+								   // the bounded signaling rate above; DAVE opcodes remain strictly checked.
+								   _=>{},
 							   }
 						   },
 						   Message::Binary(bytes)=>{
@@ -1118,6 +1167,8 @@ fn signal_of(op: u64) -> Signal {
 /// Video stops that no loss explains still need a keyframe request, so recovery cannot depend
 /// on the depacketizer noticing a gap. Ask again after this long without a decoded picture.
 const VIDEO_STALL: Duration = Duration::from_secs(1);
+/// Continuous stall duration before resetting playout and rebuilding a wedged decoder.
+const VIDEO_RECOVERY_STALL: Duration = Duration::from_secs(4);
 /// Discord stops forwarding video when a viewer's sink wants lapse, so refresh them while
 /// watching, and sooner while video is stalled.
 const SINK_WANTS_INTERVAL: Duration = Duration::from_secs(5);
@@ -1238,6 +1289,8 @@ fn receive_stream_video(
 /// Folds remote video state into the diagnostics report once per tick.
 struct VideoWatch {
 	last_picture_at: Instant,
+	last_recovery_at: Instant,
+	activity_since_picture: bool,
 	pictures: u64,
 	errors: u64,
 	stale: u64,
@@ -1245,8 +1298,11 @@ struct VideoWatch {
 
 impl VideoWatch {
 	fn new() -> Self {
+		let now = Instant::now();
 		Self {
-			last_picture_at: Instant::now(),
+			last_picture_at: now,
+			last_recovery_at: now,
+			activity_since_picture: false,
 			pictures: 0,
 			errors: 0,
 			stale: 0,
@@ -1254,7 +1310,8 @@ impl VideoWatch {
 	}
 
 	/// Returns true while video is stalled: a source is announced but no picture arrived
-	/// recently. Every announced sender is asked for a keyframe for as long as that holds.
+	/// recently. Sends non-gating keyframe nudges so static screens keep decoding intact
+	/// P-frames as soon as motion resumes.
 	fn tick(
 		&mut self,
 		metrics: &mut crate::diagnostics::Metrics,
@@ -1284,8 +1341,19 @@ impl VideoWatch {
 			decoder.counters.queue_ms.swap(0, Ordering::Relaxed),
 		);
 		let stale = decoder.counters.stale.load(Ordering::Relaxed);
-		metrics.video(Video::StaleFrames, stale.wrapping_sub(self.stale));
+		let stale_delta = stale.wrapping_sub(self.stale);
+		metrics.video(Video::StaleFrames, stale_delta);
 		self.stale = stale;
+		let errors = decoder
+			.counters
+			.errors
+			.load(std::sync::atomic::Ordering::Relaxed);
+		let errors_delta = errors.wrapping_sub(self.errors);
+		metrics.video(Video::DecoderErrors, errors_delta);
+		self.errors = errors;
+		if stats.complete > 0 || stats.incomplete > 0 || stale_delta > 0 || errors_delta > 0 {
+			self.activity_since_picture = true;
+		}
 		let pictures = decoder
 			.counters
 			.pictures
@@ -1294,13 +1362,10 @@ impl VideoWatch {
 			metrics.video(Video::Pictures, pictures.wrapping_sub(self.pictures));
 			self.pictures = pictures;
 			self.last_picture_at = now;
+			self.last_recovery_at = now;
+			self.activity_since_picture = false;
+			receivers.clear_keyframe_requests();
 		}
-		let errors = decoder
-			.counters
-			.errors
-			.load(std::sync::atomic::Ordering::Relaxed);
-		metrics.video(Video::DecoderErrors, errors.wrapping_sub(self.errors));
-		self.errors = errors;
 		let gap = now.saturating_duration_since(self.last_picture_at);
 		if self.pictures > 0 {
 			metrics.video_max(
@@ -1311,10 +1376,28 @@ impl VideoWatch {
 		// A clean stop leaves nothing marked lost, so only elapsed time can reveal it.
 		let stalled = receivers.has_sources() && gap >= VIDEO_STALL;
 		if stalled {
-			receivers.require_all_keyframes();
+			receivers.request_all_keyframes();
 			metrics.video(Video::StallTicks, 1);
 		}
 		stalled
+	}
+
+	/// True when video has stayed frozen with active input/loss long enough to warrant
+	/// rebuilding the decoder and clearing playout rather than waiting indefinitely.
+	fn should_recover(&mut self, receivers: &Receivers, now: Instant) -> bool {
+		let gap = now.saturating_duration_since(self.last_picture_at);
+		let cooled = now.saturating_duration_since(self.last_recovery_at);
+		if receivers.has_sources()
+			&& gap >= VIDEO_RECOVERY_STALL
+			&& cooled >= VIDEO_RECOVERY_STALL
+			&& (receivers.awaiting() || self.activity_since_picture)
+		{
+			self.last_recovery_at = now;
+			self.activity_since_picture = false;
+			true
+		} else {
+			false
+		}
 	}
 }
 
@@ -1713,6 +1796,14 @@ async fn run_stream_inner(
 					}
 				}
 				let stalled=watch.tick(&mut metrics,&mut receivers,decoder.as_ref(),now);
+				if secure && video.is_none() && let Some(decoder)=decoder.as_ref() && watch.should_recover(&receivers,now) {
+					playout.clear();
+					receivers.require_all_keyframes();
+					for user in receivers.users() {
+						remove_decoder(decoder,user);
+					}
+					next_sink_wants=now;
+				}
 				// A viewer's subscription lapses silently and video stops with no loss to
 				// observe; refresh the sink wants while watching, and sooner while stalled.
 				if secure && announced && video.is_none() && now>=next_sink_wants {
@@ -1851,7 +1942,9 @@ async fn run_stream_inner(
 				signal_count+=1;if signal_count>256{return Err("Stream signaling exceeded the bounded processing rate");}
 				match event {
 					Message::Text(text)=>{
-						let mut event:Value=serde_json::from_str(&text).map_err(|_|"Invalid stream JSON")?;
+						let parsed = serde_json::from_str::<Value>(&text);
+						zeroize_ws_text(text);
+						let mut event = parsed.map_err(|_|"Invalid stream JSON")?;
 						if let Some(seq)=event["seq"].as_i64(){seq_ack=seq;}
 						let op=number(&event,"op")?;
 						let data=&mut event["d"];
@@ -1883,8 +1976,7 @@ async fn run_stream_inner(
 								let codec=stream_codec(data,hevc,av1).ok_or("Discord selected an unavailable stream codec")?;
 								if data["mode"].as_str()!=Some(MODE)||data["dave_protocol_version"].as_u64()!=Some(1){return Err("Discord did not negotiate encrypted stream media");}
 								metrics.video(match codec {Codec::H265=>Video::SessionH265,Codec::Av1=>Video::SessionAv1,Codec::H264=>Video::SessionH264},1);
-								let values=data["secret_key"].take();let values=values.as_array().ok_or("Missing stream transport key")?;if values.len()!=32{return Err("Invalid stream transport key");}
-								let mut key=Zeroizing::new([0;32]);for(out,value)in key.iter_mut().zip(values){*out=value.as_u64().and_then(|value|u8::try_from(value).ok()).ok_or("Invalid stream transport key")?;}
+								let key = extract_secret_key(data, "Missing stream transport key", "Invalid stream transport key")?;
 								encryption=Some(Encryption::new(&key));secured_at=Some(Instant::now());send(&mut ws,Message::Binary(dave.key_package()?.into())).await?;metrics.signal(Signal::KeyPackageSent,1);emit(Status::TransportReady).map_err(|_|"Stream interface closed")?;emit(Status::Securing).map_err(|_|"Stream interface closed")?;
 							},
 							14=>{
@@ -2633,7 +2725,8 @@ mod tests {
 		let mut receivers = Receivers::default();
 		let (decoder, _lost) =
 			crate::video_receive::spawn_decoder(std::sync::Arc::new(|_| {})).expect("decoder");
-		let later = Instant::now() + VIDEO_STALL * 2;
+		let start = Instant::now();
+		let later = start + VIDEO_STALL * 2;
 		// No announced source yet: elapsed time alone must not manufacture a request.
 		assert!(!watch.tick(&mut metrics, &mut receivers, Some(&decoder), later));
 		assert!(!receivers.awaiting());
@@ -2649,11 +2742,31 @@ mod tests {
 		}
 		assert!(receivers.accept(7, true) && receivers.accept(8, true));
 		assert!(!receivers.awaiting());
+		decoder.counters.pictures.store(2, Ordering::Relaxed);
+		assert!(!watch.tick(&mut metrics, &mut receivers, Some(&decoder), start));
 		// Video stops with nothing marked lost; only the elapsed-time path can recover it.
+		// Static screens must keep accepting intact P-frames while still requesting a keyframe.
 		assert!(watch.tick(&mut metrics, &mut receivers, Some(&decoder), later));
 		assert_eq!(
 			receivers.keyframe_requests().collect::<Vec<_>>(),
 			vec![700, 800]
+		);
+		assert!(
+			receivers.accept(7, false) && receivers.accept(8, false),
+			"elapsed-time stall nudge must not gate intact P-frames"
+		);
+		let recovery = later + VIDEO_RECOVERY_STALL;
+		assert!(
+			!watch.should_recover(&receivers, recovery),
+			"truly idle static screen with no activity must not rebuild decoders"
+		);
+		// Incoming frames that fail to produce decoded pictures trigger automatic recovery.
+		assert!(receivers.push(700, 2, 1800, true, &[0x41, 2]).is_some());
+		assert!(watch.tick(&mut metrics, &mut receivers, Some(&decoder), recovery));
+		assert!(watch.should_recover(&receivers, recovery));
+		assert!(
+			!watch.should_recover(&receivers, recovery + Duration::from_secs(1)),
+			"decoder recovery is rate-limited"
 		);
 	}
 
@@ -2828,18 +2941,30 @@ mod tests {
 	}
 	#[test]
 	fn validated_endpoints_discovery_and_real_opus() {
-		assert!(endpoint("voice-1.discord.media:443").is_ok());
+		for ok in [
+			"voice-1.discord.media",
+			"voice-1.discord.media:443",
+			"rotterdam1234.discord.media:2053",
+			"c-ord01-12345678.discord.media:2048",
+		] {
+			assert!(endpoint(ok).is_ok(), "{ok}");
+		}
 		for bad in [
 			"127.0.0.1",
+			".discord.media",
+			"..discord.media",
 			"voice.discord.media.evil.test",
 			"voice.discord.media/path",
+			"voice.discord.media\\path",
+			"voice.discord.media:0",
 			"token@voice.discord.media",
 			"voice.discord.media?token=x",
 		] {
-			assert!(endpoint(bad).is_err());
+			assert!(endpoint(bad).is_err(), "{bad}");
 		}
 		assert!(!public_ip("127.0.0.1".parse().unwrap()));
 		assert!(!public_ip("192.168.1.1".parse().unwrap()));
+		assert!(!public_ip("2002::1".parse().unwrap()));
 		let mut reply = [0; 74];
 		reply[..4].copy_from_slice(&[0, 2, 0, 70]);
 		reply[4..8].copy_from_slice(&42u32.to_be_bytes());

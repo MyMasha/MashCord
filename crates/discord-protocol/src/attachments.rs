@@ -68,6 +68,15 @@ impl AttachmentDto {
 		let mut filename: String = self
 			.filename
 			.chars()
+			.filter(|ch| {
+				!matches!(
+					ch,
+					'\u{061C}'
+						| '\u{200E}'..='\u{200F}'
+						| '\u{202A}'..='\u{202E}'
+						| '\u{2066}'..='\u{2069}'
+				)
+			})
 			.take(256)
 			.map(|ch| {
 				if ch.is_control() || matches!(ch, '/' | '\\') {
@@ -296,9 +305,10 @@ mod tests {
 			assert!(!kinds.0[1].is_image());
 			assert!(!kinds.0[2].is_image());
 			assert!(kinds.0[3].is_image());
-			let malformed = json!([{"id":"4","filename":"../bad\nimage.png","content_type":"image/png\nwrong", "url":"https://example.com/\nunsafe", "proxy_url":"x".repeat(2049)}]);
+			let malformed = json!([{"id":"4","filename":"../bad\n\u{202E}gpj.exe","content_type":"image/png\nwrong", "url":"https://example.com/\nunsafe", "proxy_url":"x".repeat(2049)}]);
 			let list = crate::decode::<AttachmentList>(malformed.to_string().as_bytes()).unwrap();
 			assert!(!list.0[0].filename.contains('/'));
+			assert!(!list.0[0].filename.contains('\u{202E}'));
 			assert!(!list.0[0].filename.chars().any(char::is_control));
 			assert!(list.0[0].content_type.is_none());
 			assert!(list.0[0].media.url.is_none());

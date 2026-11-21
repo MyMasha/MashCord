@@ -177,7 +177,7 @@ impl GraphicsCaptureApiHandler for Handler {
 			.unwrap_or_default();
 		data.clear();
 		if data.capacity() < data_len {
-			data.reserve(data_len - data.capacity());
+			data.reserve(data_len);
 		}
 		if stride == row_bytes {
 			data.extend_from_slice(&source[..data_len]);

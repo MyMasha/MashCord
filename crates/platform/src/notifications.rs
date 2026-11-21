@@ -539,13 +539,33 @@ fn show(alert: &Alert, activation: Activation) -> Result<NotificationHandle, ()>
 	}
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn escape_notification_markup(text: &str) -> String {
+	let mut escaped = String::with_capacity(text.len());
+	for ch in text.chars() {
+		match ch {
+			'&' => escaped.push_str("&amp;"),
+			'<' => escaped.push_str("&lt;"),
+			'>' => escaped.push_str("&gt;"),
+			_ => escaped.push(ch),
+		}
+	}
+	escaped
+}
+
 #[cfg(any(not(target_os = "windows"), test))]
 fn notification(alert: &Alert) -> notify_rust::Notification {
 	let mut notification = notify_rust::Notification::new();
+	#[cfg(target_os = "linux")]
+	let escaped = escape_notification_markup(&alert.body);
+	#[cfg(target_os = "linux")]
+	let body = escaped.as_str();
+	#[cfg(not(target_os = "linux"))]
+	let body = alert.body.as_str();
 	notification
 		.appname("MashCord")
 		.summary(&alert.title)
-		.body(&alert.body)
+		.body(body)
 		.timeout(5_000);
 	#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 	notification.action("default", "Open channel");
@@ -646,6 +666,10 @@ mod tests {
 		});
 		assert_eq!(alert.summary, "MashCord");
 		assert_eq!(alert.body, "You have a new message.");
+		assert_eq!(
+			escape_notification_markup(r#"<a href="https://evil.test">click & win</a>"#),
+			r#"&lt;a href="https://evil.test"&gt;click &amp; win&lt;/a&gt;"#
+		);
 		let mut notifications = Notifications::new(|| {}, || {});
 		assert_eq!(notifications.status(), Status::Disabled);
 		assert!(notifications.send.is_none());
