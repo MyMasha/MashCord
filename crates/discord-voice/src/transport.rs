@@ -1167,6 +1167,8 @@ fn signal_of(op: u64) -> Signal {
 /// Video stops that no loss explains still need a keyframe request, so recovery cannot depend
 /// on the depacketizer noticing a gap. Ask again after this long without a decoded picture.
 const VIDEO_STALL: Duration = Duration::from_secs(1);
+/// Continuous stall duration before resetting playout and rebuilding a wedged decoder.
+const VIDEO_RECOVERY_STALL: Duration = Duration::from_secs(4);
 /// Discord stops forwarding video when a viewer's sink wants lapse, so refresh them while
 /// watching, and sooner while video is stalled.
 const SINK_WANTS_INTERVAL: Duration = Duration::from_secs(5);
@@ -1287,6 +1289,8 @@ fn receive_stream_video(
 /// Folds remote video state into the diagnostics report once per tick.
 struct VideoWatch {
 	last_picture_at: Instant,
+	last_recovery_at: Instant,
+	activity_since_picture: bool,
 	pictures: u64,
 	errors: u64,
 	stale: u64,
@@ -1294,8 +1298,11 @@ struct VideoWatch {
 
 impl VideoWatch {
 	fn new() -> Self {
+		let now = Instant::now();
 		Self {
-			last_picture_at: Instant::now(),
+			last_picture_at: now,
+			last_recovery_at: now,
+			activity_since_picture: false,
 			pictures: 0,
 			errors: 0,
 			stale: 0,
@@ -1303,7 +1310,8 @@ impl VideoWatch {
 	}
 
 	/// Returns true while video is stalled: a source is announced but no picture arrived
-	/// recently. Every announced sender is asked for a keyframe for as long as that holds.
+	/// recently. Sends non-gating keyframe nudges so static screens keep decoding intact
+	/// P-frames as soon as motion resumes.
 	fn tick(
 		&mut self,
 		metrics: &mut crate::diagnostics::Metrics,
@@ -1333,8 +1341,19 @@ impl VideoWatch {
 			decoder.counters.queue_ms.swap(0, Ordering::Relaxed),
 		);
 		let stale = decoder.counters.stale.load(Ordering::Relaxed);
-		metrics.video(Video::StaleFrames, stale.wrapping_sub(self.stale));
+		let stale_delta = stale.wrapping_sub(self.stale);
+		metrics.video(Video::StaleFrames, stale_delta);
 		self.stale = stale;
+		let errors = decoder
+			.counters
+			.errors
+			.load(std::sync::atomic::Ordering::Relaxed);
+		let errors_delta = errors.wrapping_sub(self.errors);
+		metrics.video(Video::DecoderErrors, errors_delta);
+		self.errors = errors;
+		if stats.complete > 0 || stats.incomplete > 0 || stale_delta > 0 || errors_delta > 0 {
+			self.activity_since_picture = true;
+		}
 		let pictures = decoder
 			.counters
 			.pictures
@@ -1343,13 +1362,10 @@ impl VideoWatch {
 			metrics.video(Video::Pictures, pictures.wrapping_sub(self.pictures));
 			self.pictures = pictures;
 			self.last_picture_at = now;
+			self.last_recovery_at = now;
+			self.activity_since_picture = false;
+			receivers.clear_keyframe_requests();
 		}
-		let errors = decoder
-			.counters
-			.errors
-			.load(std::sync::atomic::Ordering::Relaxed);
-		metrics.video(Video::DecoderErrors, errors.wrapping_sub(self.errors));
-		self.errors = errors;
 		let gap = now.saturating_duration_since(self.last_picture_at);
 		if self.pictures > 0 {
 			metrics.video_max(
@@ -1360,10 +1376,28 @@ impl VideoWatch {
 		// A clean stop leaves nothing marked lost, so only elapsed time can reveal it.
 		let stalled = receivers.has_sources() && gap >= VIDEO_STALL;
 		if stalled {
-			receivers.require_all_keyframes();
+			receivers.request_all_keyframes();
 			metrics.video(Video::StallTicks, 1);
 		}
 		stalled
+	}
+
+	/// True when video has stayed frozen with active input/loss long enough to warrant
+	/// rebuilding the decoder and clearing playout rather than waiting indefinitely.
+	fn should_recover(&mut self, receivers: &Receivers, now: Instant) -> bool {
+		let gap = now.saturating_duration_since(self.last_picture_at);
+		let cooled = now.saturating_duration_since(self.last_recovery_at);
+		if receivers.has_sources()
+			&& gap >= VIDEO_RECOVERY_STALL
+			&& cooled >= VIDEO_RECOVERY_STALL
+			&& (receivers.awaiting() || self.activity_since_picture)
+		{
+			self.last_recovery_at = now;
+			self.activity_since_picture = false;
+			true
+		} else {
+			false
+		}
 	}
 }
 
@@ -1762,6 +1796,14 @@ async fn run_stream_inner(
 					}
 				}
 				let stalled=watch.tick(&mut metrics,&mut receivers,decoder.as_ref(),now);
+				if secure && video.is_none() && let Some(decoder)=decoder.as_ref() && watch.should_recover(&receivers,now) {
+					playout.clear();
+					receivers.require_all_keyframes();
+					for user in receivers.users() {
+						remove_decoder(decoder,user);
+					}
+					next_sink_wants=now;
+				}
 				// A viewer's subscription lapses silently and video stops with no loss to
 				// observe; refresh the sink wants while watching, and sooner while stalled.
 				if secure && announced && video.is_none() && now>=next_sink_wants {
@@ -2683,7 +2725,8 @@ mod tests {
 		let mut receivers = Receivers::default();
 		let (decoder, _lost) =
 			crate::video_receive::spawn_decoder(std::sync::Arc::new(|_| {})).expect("decoder");
-		let later = Instant::now() + VIDEO_STALL * 2;
+		let start = Instant::now();
+		let later = start + VIDEO_STALL * 2;
 		// No announced source yet: elapsed time alone must not manufacture a request.
 		assert!(!watch.tick(&mut metrics, &mut receivers, Some(&decoder), later));
 		assert!(!receivers.awaiting());
@@ -2699,11 +2742,31 @@ mod tests {
 		}
 		assert!(receivers.accept(7, true) && receivers.accept(8, true));
 		assert!(!receivers.awaiting());
+		decoder.counters.pictures.store(2, Ordering::Relaxed);
+		assert!(!watch.tick(&mut metrics, &mut receivers, Some(&decoder), start));
 		// Video stops with nothing marked lost; only the elapsed-time path can recover it.
+		// Static screens must keep accepting intact P-frames while still requesting a keyframe.
 		assert!(watch.tick(&mut metrics, &mut receivers, Some(&decoder), later));
 		assert_eq!(
 			receivers.keyframe_requests().collect::<Vec<_>>(),
 			vec![700, 800]
+		);
+		assert!(
+			receivers.accept(7, false) && receivers.accept(8, false),
+			"elapsed-time stall nudge must not gate intact P-frames"
+		);
+		let recovery = later + VIDEO_RECOVERY_STALL;
+		assert!(
+			!watch.should_recover(&receivers, recovery),
+			"truly idle static screen with no activity must not rebuild decoders"
+		);
+		// Incoming frames that fail to produce decoded pictures trigger automatic recovery.
+		assert!(receivers.push(700, 2, 1800, true, &[0x41, 2]).is_some());
+		assert!(watch.tick(&mut metrics, &mut receivers, Some(&decoder), recovery));
+		assert!(watch.should_recover(&receivers, recovery));
+		assert!(
+			!watch.should_recover(&receivers, recovery + Duration::from_secs(1)),
+			"decoder recovery is rate-limited"
 		);
 	}
 
