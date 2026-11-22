@@ -4944,3 +4944,114 @@ moderation-delete-week = 7 derniers jours
 moderation-confirm-timeout = Exclure
 # Context: moderation
 moderation-confirm-ban = Bannir
+
+# Context: streamer-mode
+streamer-mode-banner-text = Le mode Streamer est activé — notifications, sons et pop-ups d'appel entrant sont masqués.
+# Context: streamer-mode
+streamer-mode-disable = Désactiver
+# Context: voice
+incoming-call-answer = Répondre à l'appel
+# Context: voice
+incoming-call-silence = Ignorer localement (laisse sonner pour l'appelant)
+# Context: voice
+incoming-call-decline = Refuser l'appel
+# Context: voice
+popout-stream-action = Détacher le stream
+# Context: voice
+popout-stream-hint = Ouvre le stream dans une fenêtre séparée redimensionnable pour le déplacer sur un autre écran tout en lisant le chat.
+# Context: voice
+popout-return-main = Ramener le stream dans la fenêtre principale
+# Context: voice
+popout-return-main-hint = Replace le stream détaché dans la vue d'appel principale de MashCord.
+# Context: voice
+popout-always-on-top = Toujours au premier plan
+# Context: voice
+popout-pin-hint = Garde la fenêtre du stream au-dessus des autres fenêtres.
+# Context: voice
+popout-unpin-hint = Autorise les autres fenêtres à passer devant le stream.
+# Context: voice
+popout-in-separate-window = Stream détaché dans une fenêtre séparée
+# Context: voice
+call-chevron-expand = Agrandir l'appel
+# Context: voice
+call-chevron-expand-tip = Agrandit l'appel et le stream pour occuper toute la zone de conversation.
+# Context: voice
+call-chevron-show-chat = Afficher le chat
+# Context: voice
+call-chevron-collapse-tip = Réduit la zone d'appel pour réafficher la conversation en dessous.
+# Context: voice
+call-chevron-expand-stage = Agrandir le stream
+# Context: voice
+call-chevron-hide-voice-chat = Masque le chat vocal latéral pour élargir le stream.
+# Context: voice
+call-chevron-show-voice-chat = Affiche le chat vocal latéral à côté du stream.
+# Context: voice
+voice-auto-sensitivity = Déterminer automatiquement la sensibilité d'entrée
+# Context: voice
+voice-auto-sensitivity-description = Utilise le détecteur vocal neuronal local et le seuil de bruit adaptatif au lieu d'un seuil dBFS fixe.
+# Context: voice
+voice-ptt-release-delay = Délai de relâchement Appuyer pour parler
+# Context: voice
+voice-ptt-release-delay-description = Laisse le micro ouvert brièvement après le relâchement de la touche afin de ne pas couper la fin des phrases.
+# Context: voice
+voice-incoming-call-popup = Pop-up d'appel entrant en haut à gauche
+# Context: voice
+voice-incoming-call-popup-description = Affiche une pop-up toujours au premier plan (Accepter / Ignorer / Refuser) en haut à gauche, même en jeu ou réduit dans la barre d'état.
+# Context: developer-mode
+developer-copy-author-id = Copier l'identifiant de l'utilisateur
+# Context: extensions
+rail-read-all-short = Tout lire
+# Context: extensions
+rail-read-all-tooltip = Marquer tous les serveurs et messages privés comme lus (ReadAllNotificationsButton).
+# Context: settings
+settings-streamer-and-advanced = Mode Streamer et avancé
+# Context: settings
+settings-streamer-mode = Mode Streamer
+# Context: settings
+settings-streamer-mode-description = Masque les notifications bureau, les sons d'alerte et les pop-ups d'appel entrant pendant un stream ou un partage d'écran.
+# Context: settings
+settings-developer-mode = Mode développeur
+# Context: settings
+settings-developer-mode-description = Ajoute des actions rapides de copie d'identifiants (comme Copier l'ID utilisateur) dans les menus contextuels.
+# Context: settings
+settings-appearance-accessibility = Accessibilité et taille du chat
+# Context: settings
+settings-chat-font-scale = Taille de la police du chat
+# Context: settings
+settings-chat-font-scale-description = Ajuste la taille du texte des messages sans redimensionner les barres latérales.
+# Context: settings
+settings-message-group-spacing = Espace entre les groupes de messages
+# Context: settings
+settings-message-group-spacing-description = Règle l'espacement vertical entre deux groupes de messages consécutifs.
+# Context: settings
+settings-reduced-motion = Activer la réduction des animations
+# Context: settings
+settings-reduced-motion-description = Réduit les effets de pulsation et les animations dans les appels et le chat.
+# Context: settings
+settings-always-underline-links = Toujours souligner les liens
+# Context: settings
+settings-always-underline-links-description = Souligne en permanence les liens cliquables dans les messages pour une meilleure lisibilité.
+# Context: settings
+settings-chat-display = Affichage du chat
+# Context: settings
+settings-show-embeds = Afficher les aperçus de liens et intégrations
+# Context: settings
+settings-show-embeds-description = Affiche les cartes d'aperçu enrichi sous les messages contenant des URL.
+# Context: settings
+settings-show-reactions = Afficher les réactions émoji sous les messages
+# Context: settings
+settings-show-reactions-description = Affiche les badges de réactions sous les messages pour les consulter et y répondre.
+# Context: settings
+settings-show-inline-media = Afficher les images, vidéos et pièces jointes en ligne
+# Context: settings
+settings-show-inline-media-description = Affiche directement les images, vidéos et médias importés dans le fil de conversation.
+# Context: settings
+settings-show-send-button = Afficher le bouton Envoyer le message
+# Context: settings
+settings-show-send-button-description = Affiche un bouton Envoyer dédié dans la zone de saisie en plus de la touche Entrée.
+# Context: extensions
+extensions-filter-all = Tous
+# Context: extensions
+extensions-filter-installed = Installés
+# Context: extensions
+extensions-filter-native = Natifs

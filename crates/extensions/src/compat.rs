@@ -425,6 +425,22 @@ fn normalize_css_color(raw: &str) -> Option<String> {
 	None
 }
 
+fn has_word(lower: &str, needle: &str) -> bool {
+	lower
+		.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+		.any(|token| token == needle)
+}
+
+fn has_any_word(lower: &str, needles: &[&str]) -> bool {
+	needles.iter().any(|needle| has_word(lower, needle))
+}
+
+fn push_unique(tweaks: &mut Vec<InterfaceTweak>, tweak: InterfaceTweak) {
+	if !tweaks.contains(&tweak) {
+		tweaks.push(tweak);
+	}
+}
+
 fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error> {
 	let lower = text.to_ascii_lowercase();
 	let framework = if text.contains("Equicord") || lower.contains("equicord") {
@@ -448,44 +464,167 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 	let description = meta.description.unwrap_or_else(|| {
 		format!("Imported via MashCord {framework} native Wasm compatibility bridge.")
 	});
+	// Match keywords by token boundaries so incidental JS substrings ("admin" -> "dm",
+	// "typing" -> "ping") never false-trigger unrelated tweaks.
+	let combined = format!("{name} {description} {text}").to_ascii_lowercase();
 
-	let preserve_deleted = lower.contains("messagelogger")
-		|| lower.contains("antidelete")
-		|| lower.contains("deleted")
-		|| lower.contains("preserve_deleted");
+	let preserve_deleted = has_any_word(
+		&combined,
+		&[
+			"messagelogger",
+			"messageloggerv2",
+			"antidelete",
+			"preserve_deleted",
+			"preserve_deleted_messages",
+		],
+	) || (has_word(&combined, "deleted")
+		&& has_any_word(
+			&combined,
+			&["message", "messages", "logger", "keep", "keeps"],
+		));
 
 	let mut tweaks = Vec::new();
-	if lower.contains("typing") {
-		tweaks.push(InterfaceTweak::StaticTypingIndicator);
-	}
-	if lower.contains("role") || lower.contains("showallroles") {
-		tweaks.push(InterfaceTweak::ExpandedRoles);
-	}
-	if lower.contains("plainprofile") || lower.contains("profiletheme") || lower.contains("fakenitro") {
-		tweaks.push(InterfaceTweak::PlainProfiles);
-	}
-	if lower.contains("blocked") {
-		tweaks.push(InterfaceTweak::HiddenBlockedMessages);
-	}
-	if lower.contains("note") || lower.contains("hidenotes") || lower.contains("profilenotes") {
-		tweaks.push(InterfaceTweak::HiddenProfileNotes);
-	}
-	if lower.contains("pending") || lower.contains("requestcount") || lower.contains("friendrequest") {
-		tweaks.push(InterfaceTweak::HiddenRequestCounts);
-	}
-	if lower.contains("stream") || lower.contains("preview") {
-		tweaks.push(InterfaceTweak::LargeStreamPreview);
-	}
-	if lower.contains("doubleclick") || lower.contains("quickreply") || lower.contains("quickedit")
+	if has_any_word(&combined, &["silenttyping", "silent_typing", "hidetyping"])
+		|| (has_word(&combined, "silent") && has_word(&combined, "typing"))
 	{
-		tweaks.push(InterfaceTweak::DoubleClickReplyEdit);
+		push_unique(&mut tweaks, InterfaceTweak::SilentTyping);
+	} else if has_any_word(&combined, &["statictyping", "typingindicator", "typing"]) {
+		push_unique(&mut tweaks, InterfaceTweak::StaticTypingIndicator);
 	}
-	if lower.contains("ping") || lower.contains("dm") {
-		tweaks.push(InterfaceTweak::OnePingPerDirectMessage);
+	if has_any_word(
+		&combined,
+		&[
+			"noreplymention",
+			"no_reply_mention",
+			"noreplies",
+			"noreplyping",
+		],
+	) || (has_word(&combined, "reply") && has_any_word(&combined, &["nomention", "noping"]))
+	{
+		push_unique(&mut tweaks, InterfaceTweak::NoReplyMention);
+	}
+	if has_any_word(
+		&combined,
+		&[
+			"showmeyourname",
+			"show_me_your_name",
+			"showusername",
+			"realname",
+		],
+	) {
+		push_unique(&mut tweaks, InterfaceTweak::ShowMeYourName);
+	}
+	if has_any_word(&combined, &["clearurls", "clear_urls", "tracking", "utm"]) {
+		push_unique(&mut tweaks, InterfaceTweak::ClearUrls);
+	}
+	if has_any_word(&combined, &["membercount", "member_count", "servercounter"]) {
+		push_unique(&mut tweaks, InterfaceTweak::MemberCount);
+	}
+	if has_any_word(
+		&combined,
+		&[
+			"readallnotifications",
+			"readallnotificationsbutton",
+			"read_all_notifications",
+			"markallread",
+		],
+	) {
+		push_unique(&mut tweaks, InterfaceTweak::ReadAllNotifications);
+	}
+	if has_any_word(
+		&combined,
+		&[
+			"role",
+			"roles",
+			"showallroles",
+			"equicordshowallroles",
+			"expanded_roles",
+		],
+	) {
+		push_unique(&mut tweaks, InterfaceTweak::ExpandedRoles);
+	}
+	if has_any_word(
+		&combined,
+		&[
+			"plainprofile",
+			"plainprofiles",
+			"profiletheme",
+			"noprofilethemes",
+		],
+	) {
+		push_unique(&mut tweaks, InterfaceTweak::PlainProfiles);
+	}
+	if has_any_word(
+		&combined,
+		&[
+			"blocked",
+			"hideblocked",
+			"noblockedmessages",
+			"betterblocked",
+		],
+	) {
+		push_unique(&mut tweaks, InterfaceTweak::HiddenBlockedMessages);
+	}
+	if has_any_word(
+		&combined,
+		&[
+			"hidenotes",
+			"profilenotes",
+			"hidden_profile_notes",
+			"nopersonalnotes",
+		],
+	) {
+		push_unique(&mut tweaks, InterfaceTweak::HiddenProfileNotes);
+	}
+	if has_any_word(
+		&combined,
+		&[
+			"requestcount",
+			"friendrequest",
+			"hidden_request_counts",
+			"relationshipnotifier",
+		],
+	) {
+		push_unique(&mut tweaks, InterfaceTweak::HiddenRequestCounts);
+	}
+	if has_any_word(
+		&combined,
+		&[
+			"streampreview",
+			"largestream",
+			"large_stream_preview",
+			"stream",
+			"previews",
+		],
+	) {
+		push_unique(&mut tweaks, InterfaceTweak::LargeStreamPreview);
+	}
+	if has_any_word(
+		&combined,
+		&[
+			"doubleclick",
+			"quickreply",
+			"quickedit",
+			"messageclickactions",
+		],
+	) {
+		push_unique(&mut tweaks, InterfaceTweak::DoubleClickReplyEdit);
+	}
+	if has_any_word(
+		&combined,
+		&["onepingperdm", "one_ping_per_direct_message", "oneping"],
+	) {
+		push_unique(&mut tweaks, InterfaceTweak::OnePingPerDirectMessage);
+	}
+	if has_word(&combined, "equicordsuite") {
+		push_unique(&mut tweaks, InterfaceTweak::ExpandedRoles);
+		push_unique(&mut tweaks, InterfaceTweak::LargeStreamPreview);
+		push_unique(&mut tweaks, InterfaceTweak::ShowMeYourName);
+		push_unique(&mut tweaks, InterfaceTweak::MemberCount);
 	}
 	if tweaks.is_empty() && !preserve_deleted {
-		tweaks.push(InterfaceTweak::ExpandedRoles);
-		tweaks.push(InterfaceTweak::LargeStreamPreview);
+		push_unique(&mut tweaks, InterfaceTweak::ExpandedRoles);
+		push_unique(&mut tweaks, InterfaceTweak::LargeStreamPreview);
 	}
 
 	let mut capabilities = vec![Capability::InterfaceTweaks];
@@ -493,27 +632,46 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 		capabilities.push(Capability::DeletedMessages);
 	}
 
-	let output = Output {
+	let tweak_names: Vec<String> = tweaks
+		.iter()
+		.filter_map(|t| {
+			serde_json::to_value(t)
+				.ok()
+				.and_then(|v| v.as_str().map(str::to_owned))
+		})
+		.collect();
+	let tweaks_summary = if tweak_names.is_empty() {
+		"None".to_owned()
+	} else {
+		tweak_names.join(", ")
+	};
+
+	let activate_output = Output {
 		preserve_deleted_messages: preserve_deleted,
+		interface_tweaks: Some(tweaks.clone()),
+		..Output::default()
+	};
+	let panel_output = Output {
+		preserve_deleted_messages: false,
 		interface_tweaks: Some(tweaks.clone()),
 		panel: vec![
 			Element::Heading {
-				text: format!("{name} ({framework} Bridge)"),
+				text: format!("{name} ({framework})"),
 			},
 			Element::Text { text: description },
 			Element::Separator,
 			Element::Text {
 				text: format!(
-					"Active inside MashCord Wasm sandbox • Deleted message retention: {} • Interface tweaks active: {}",
+					"Sandboxed via MashCord native {framework} bridge • Deleted message retention: {} • Active tweaks: {tweaks_summary}",
 					if preserve_deleted { "Enabled" } else { "Off" },
-					tweaks.len()
 				),
 			},
 		],
 		..Output::default()
 	};
-	let output_json = serde_json::to_vec(&output).map_err(|_| Error::Invalid)?;
-	let wasm = build_static_output_wasm(&output_json);
+	let activate_json = serde_json::to_vec(&activate_output).map_err(|_| Error::Invalid)?;
+	let panel_json = serde_json::to_vec(&panel_output).map_err(|_| Error::Invalid)?;
+	let wasm = build_dual_output_wasm(&activate_json, &panel_json);
 
 	let package = Package {
 		manifest: Manifest {
@@ -550,29 +708,33 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 
 /// Builds a self-contained WebAssembly module implementing MashCord's plugin ABI
 /// (`memory`, `mashcord_alloc(i32) -> i32`, `mashcord_invoke(i32, i32) -> i64`)
-/// that returns the serialized `output_json` buffer from linear memory offset `1024`.
-fn build_static_output_wasm(output_json: &[u8]) -> Vec<u8> {
-	const OUT_PTR: u32 = 1024;
-	const ALLOC_PTR: i32 = 16384;
-	let packed = ((u64::from(OUT_PTR)) << 32) | (output_json.len() as u64);
+/// that inspects the JSON invocation for `"action":"panel"` and returns `panel_json`
+/// for panel invocations or `activate_json` for activation invocations.
+fn build_dual_output_wasm(activate_json: &[u8], panel_json: &[u8]) -> Vec<u8> {
+	const ACTIVATE_PTR: u32 = 1024;
+	let panel_ptr = (ACTIVATE_PTR + activate_json.len() as u32 + 15) & !15;
+	let alloc_ptr = (panel_ptr + panel_json.len() as u32 + 255).max(16384) & !15;
+	let min_pages = ((alloc_ptr as usize + 65536).div_ceil(65536)).max(2) as u8;
+	let max_pages = min_pages.saturating_add(2);
+
+	let activate_packed = ((u64::from(ACTIVATE_PTR)) << 32) | (activate_json.len() as u64);
+	let panel_packed = ((u64::from(panel_ptr)) << 32) | (panel_json.len() as u64);
+	let word0 = u64::from_le_bytes(*b"\"action\"") as i64;
+	let word1 = u64::from_le_bytes(*b":\"panel\"") as i64;
 
 	let mut wasm = Vec::from(&b"\0asm\x01\0\0\0"[..]);
 
-	// Type section (1):
-	// type 0: (i32) -> (i32)
-	// type 1: (i32, i32) -> (i64)
+	// Type section (1): (i32)->(i32), (i32,i32)->(i64)
 	let type_sec = [
-		0x02, // 2 types
-		0x60, 0x01, 0x7f, 0x01, 0x7f, // (i32) -> i32
-		0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7e, // (i32, i32) -> i64
+		0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7e,
 	];
 	push_section(&mut wasm, 1, &type_sec);
 
 	// Function section (3): func 0 -> type 0, func 1 -> type 1
 	push_section(&mut wasm, 3, &[0x02, 0x00, 0x01]);
 
-	// Memory section (5): 1 memory, min 1 page, max 2 pages
-	push_section(&mut wasm, 5, &[0x01, 0x01, 0x01, 0x02]);
+	// Memory section (5): 1 memory, min_pages..max_pages
+	push_section(&mut wasm, 5, &[0x01, 0x01, min_pages, max_pages]);
 
 	// Export section (7): memory, mashcord_alloc (func 0), mashcord_invoke (func 1)
 	let mut exp_sec = vec![0x03];
@@ -582,24 +744,76 @@ fn build_static_output_wasm(output_json: &[u8]) -> Vec<u8> {
 	push_section(&mut wasm, 7, &exp_sec);
 
 	// Code section (10)
-	let mut func0 = vec![0x00, 0x41]; // 0 locals, i32.const ALLOC_PTR
-	push_sleb128(&mut func0, i64::from(ALLOC_PTR));
+	let mut func0 = vec![0x00, 0x41]; // 0 locals, i32.const alloc_ptr
+	push_sleb128(&mut func0, i64::from(alloc_ptr));
 	func0.push(0x0b); // end
 
-	let mut func1 = vec![0x00, 0x42]; // 0 locals, i64.const packed
-	push_sleb128(&mut func1, packed as i64);
-	func1.push(0x0b); // end
+	let mut func1 = vec![
+		0x01, 0x02, 0x7f, // 2 i32 locals: local 2 = i, local 3 = end
+		0x20, 0x01, // local.get 1 (len)
+		0x41, 0x10, // i32.const 16
+		0x6b, // i32.sub
+		0x21, 0x03, // local.set 3 (end = len - 16)
+		0x02, 0x40, // block void
+		0x03, 0x40, // loop void
+		0x20, 0x02, // local.get 2 (i)
+		0x20, 0x03, // local.get 3 (end)
+		0x4a, // i32.gt_s
+		0x0d, 0x01, // br_if 1
+		0x20, 0x00, // local.get 0 (ptr)
+		0x20, 0x02, // local.get 2 (i)
+		0x6a, // i32.add
+		0x29, 0x00, 0x00, // i64.load align=0 offset=0
+		0x42, // i64.const word0
+	];
+	push_sleb128(&mut func1, word0);
+	func1.extend_from_slice(&[
+		0x51, // i64.eq
+		0x04, 0x40, // if void
+		0x20, 0x00, // local.get 0 (ptr)
+		0x20, 0x02, // local.get 2 (i)
+		0x6a, // i32.add
+		0x29, 0x00, 0x08, // i64.load align=0 offset=8
+		0x42, // i64.const word1
+	]);
+	push_sleb128(&mut func1, word1);
+	func1.extend_from_slice(&[
+		0x51, // i64.eq
+		0x04, 0x40, // if void
+		0x42, // i64.const panel_packed
+	]);
+	push_sleb128(&mut func1, panel_packed as i64);
+	func1.extend_from_slice(&[
+		0x0f, // return
+		0x0b, // end inner if
+		0x0b, // end outer if
+		0x20, 0x02, // local.get 2 (i)
+		0x41, 0x01, // i32.const 1
+		0x6a, // i32.add
+		0x21, 0x02, // local.set 2 (i += 1)
+		0x0c, 0x00, // br 0
+		0x0b, // end loop
+		0x0b, // end block
+		0x42, // i64.const activate_packed
+	]);
+	push_sleb128(&mut func1, activate_packed as i64);
+	func1.push(0x0b); // end func1
 
 	let mut code_sec = vec![0x02];
 	push_bytes(&mut code_sec, &func0);
 	push_bytes(&mut code_sec, &func1);
 	push_section(&mut wasm, 10, &code_sec);
 
-	// Data section (11): active segment at memory 0, offset OUT_PTR
-	let mut data_sec = vec![0x01, 0x00, 0x41];
-	push_sleb128(&mut data_sec, i64::from(OUT_PTR));
+	// Data section (11): active segments for activate_json and panel_json
+	let mut data_sec = vec![0x02];
+	data_sec.extend_from_slice(&[0x00, 0x41]);
+	push_sleb128(&mut data_sec, i64::from(ACTIVATE_PTR));
 	data_sec.push(0x0b);
-	push_bytes(&mut data_sec, output_json);
+	push_bytes(&mut data_sec, activate_json);
+	data_sec.extend_from_slice(&[0x00, 0x41]);
+	push_sleb128(&mut data_sec, i64::from(panel_ptr));
+	data_sec.push(0x0b);
+	push_bytes(&mut data_sec, panel_json);
 	push_section(&mut wasm, 11, &data_sec);
 
 	wasm
@@ -713,15 +927,49 @@ module.exports = class MessageLoggerV2 {
 				.unwrap()
 				.contains(&InterfaceTweak::StaticTypingIndicator)
 		);
+		assert!(
+			!out.interface_tweaks
+				.as_ref()
+				.unwrap()
+				.contains(&InterfaceTweak::OnePingPerDirectMessage),
+			"word 'typing' must not false-match 'ping'"
+		);
+		// Clicking "Plugin Settings" (Surface::Panel) on a deleted-message plugin must not
+		// return preserve_deleted_messages=true (which would fail Surface::Panel validation).
+		let panel_out = invoke(
+			&plugin_pkg,
+			&Invocation {
+				action: "panel".into(),
+				..Invocation::default()
+			},
+		)
+		.expect("panel action executes cleanly without capability crash");
+		assert!(!panel_out.preserve_deleted_messages);
+		assert!(!panel_out.panel.is_empty());
 
 		let vencord_plugin = br#"
 import definePlugin from "@utils/types";
 export default definePlugin({
-	name: "EquicordShowAllRoles",
-	description: "Expands all member roles and stream previews in Equicord & Vencord",
+	name: "SilentTyping",
+	description: "Hide outgoing typing indicators in Equicord & Vencord",
 });
 "#;
 		let vc_pkg = parse_package(vencord_plugin).expect("valid Vencord/Equicord plugin import");
+		let vc_activate = invoke(
+			&vc_pkg,
+			&Invocation {
+				action: "activate".into(),
+				..Invocation::default()
+			},
+		)
+		.expect("Vencord activate executes cleanly");
+		assert!(
+			vc_activate
+				.interface_tweaks
+				.as_ref()
+				.unwrap()
+				.contains(&InterfaceTweak::SilentTyping)
+		);
 		let vc_out = invoke(
 			&vc_pkg,
 			&Invocation {

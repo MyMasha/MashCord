@@ -261,6 +261,55 @@ struct PreviewImage {
 	used: u64,
 	loading: bool,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PluginFilter {
+	#[default]
+	All,
+	Installed,
+	Vencord,
+	BetterDiscord,
+	Equicord,
+	Native,
+}
+
+impl PluginFilter {
+	const ALL: [Self; 6] = [
+		Self::All,
+		Self::Installed,
+		Self::Vencord,
+		Self::BetterDiscord,
+		Self::Equicord,
+		Self::Native,
+	];
+
+	fn label(self) -> &'static str {
+		match self {
+			Self::All => "extensions-filter-all",
+			Self::Installed => "extensions-filter-installed",
+			Self::Vencord => "Vencord",
+			Self::BetterDiscord => "BetterDiscord",
+			Self::Equicord => "Equicord",
+			Self::Native => "extensions-filter-native",
+		}
+	}
+
+	fn matches(self, entry: &ExtensionEntry) -> bool {
+		let author = entry.manifest.author.to_ascii_lowercase();
+		let desc = entry.description.to_ascii_lowercase();
+		let is_vc = author.contains("vencord") || desc.contains("vencord");
+		let is_bd = author.contains("betterdiscord") || desc.contains("betterdiscord");
+		let is_eq = author.contains("equicord") || desc.contains("equicord");
+		match self {
+			Self::All => true,
+			Self::Installed => entry.enabled,
+			Self::Vencord => is_vc,
+			Self::BetterDiscord => is_bd,
+			Self::Equicord => is_eq,
+			Self::Native => !is_vc && !is_bd && !is_eq,
+		}
+	}
+}
+
 #[derive(Default)]
 pub struct ExtensionUi {
 	pub proxy_auth: crate::proxy_auth::Form,
@@ -278,6 +327,7 @@ pub struct ExtensionUi {
 	/// User, channel, server and role menu entries, published to menus each frame.
 	context_actions: Arc<Vec<(Surface, MenuAction)>>,
 	themes: bool,
+	plugin_filter: PluginFilter,
 	query: String,
 	previews: BTreeMap<String, PreviewImage>,
 	preview_clock: u64,
@@ -912,6 +962,10 @@ impl ExtensionUi {
 				.rect_filled(rect, radius, crate::skeleton::fill(ui));
 			return;
 		}
+		if entry.preview.is_none() && entry.manifest.kind == ExtensionKind::Plugin {
+			paint_plugin_banner(ui, rect, radius, entry, &colors);
+			return;
+		}
 		ui.painter().rect_filled(rect, radius, colors.sidebar);
 		let inset = rect.shrink(18.0);
 		let icon = egui::Rect::from_center_size(
@@ -1477,7 +1531,49 @@ impl ExtensionUi {
 
 		let colors = design::palette(ui);
 		self.toolbar(ui, &colors);
-		ui.add_space(14.0);
+		if !self.themes {
+			ui.add_space(10.0);
+			ui.horizontal_wrapped(|ui| {
+				ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+				for filter in PluginFilter::ALL {
+					let count = self
+						.entries
+						.iter()
+						.filter(|entry| {
+							entry.manifest.kind == ExtensionKind::Plugin && filter.matches(entry)
+						})
+						.count();
+					let active = self.plugin_filter == filter;
+					let label = format!(
+						"{} ({count})",
+						crate::i18n::translate_if_key(filter.label())
+					);
+					let btn = ui.add(
+						egui::Button::new(
+							egui::RichText::new(label)
+								.size(12.0)
+								.family(design::medium_family(ui.ctx()))
+								.color(if active {
+									colors.accent_text
+								} else {
+									colors.text
+								}),
+						)
+						.fill(if active { colors.accent } else { colors.raised })
+						.stroke(egui::Stroke::new(
+							1.0,
+							if active { colors.accent } else { colors.border },
+						))
+						.corner_radius(14)
+						.min_size(egui::vec2(0.0, 26.0)),
+					);
+					if btn.clicked() {
+						self.plugin_filter = filter;
+					}
+				}
+			});
+		}
+		ui.add_space(12.0);
 		let mut enable = None;
 		let mut disable = None;
 		let mut invoke = None;
@@ -1488,6 +1584,7 @@ impl ExtensionUi {
 			.enumerate()
 			.filter(|(_, entry)| {
 				(entry.manifest.kind == ExtensionKind::Theme) == self.themes
+					&& (self.themes || self.plugin_filter.matches(entry))
 					&& (query.is_empty()
 						|| [
 							&entry.manifest.name,
@@ -2889,6 +2986,98 @@ fn request_bytes(request: &ExtensionRequest) -> usize {
 				context,
 			} => id.len() + result.request_id.len() + context.draft.as_ref().map_or(0, String::len),
 		}
+}
+
+/// Paints a crisp native banner card for plugins without cover art, colored by ecosystem
+/// (Vencord, BetterDiscord, Equicord, or Native MashCord).
+fn paint_plugin_banner(
+	ui: &egui::Ui,
+	rect: egui::Rect,
+	radius: egui::CornerRadius,
+	entry: &ExtensionEntry,
+	colors: &design::Palette,
+) {
+	let author = entry.manifest.author.to_ascii_lowercase();
+	let desc = entry.description.to_ascii_lowercase();
+	let (badge, tint) = if author.contains("equicord") && !author.contains("vencord") {
+		("EQUICORD", egui::Color32::from_rgb(16, 185, 129))
+	} else if author.contains("vencord") && author.contains("equicord") {
+		("VENCORD · EQUICORD", egui::Color32::from_rgb(124, 92, 255))
+	} else if author.contains("vencord") && author.contains("betterdiscord") {
+		("VENCORD · BD", egui::Color32::from_rgb(99, 102, 241))
+	} else if author.contains("vencord") || desc.contains("vencord") {
+		("VENCORD", egui::Color32::from_rgb(124, 92, 255))
+	} else if author.contains("betterdiscord") || desc.contains("betterdiscord") {
+		("BETTERDISCORD", egui::Color32::from_rgb(59, 130, 246))
+	} else if author.contains("equicord") || desc.contains("equicord") {
+		("EQUICORD", egui::Color32::from_rgb(16, 185, 129))
+	} else {
+		("MASHCORD NATIVE", colors.accent)
+	};
+	let painter = ui.painter().with_clip_rect(rect);
+	let base = design::mix(colors.sidebar, tint, 0.16);
+	painter.rect_filled(rect, radius, base);
+	// Subtle decorative corner glow circle.
+	painter.circle_filled(
+		egui::pos2(rect.right() - 28.0, rect.top() + 24.0),
+		rect.height() * 0.65,
+		tint.gamma_multiply(0.14),
+	);
+	painter.circle_filled(
+		egui::pos2(rect.left() + 30.0, rect.bottom() - 12.0),
+		rect.height() * 0.45,
+		tint.gamma_multiply(0.10),
+	);
+	// Top-left ecosystem pill.
+	let badge_font = egui::FontId::new(10.0, design::semibold_family(ui.ctx()));
+	let badge_galley = painter.layout_no_wrap(badge.to_owned(), badge_font, egui::Color32::WHITE);
+	let pill = egui::Rect::from_min_size(
+		rect.left_top() + egui::vec2(12.0, 12.0),
+		badge_galley.size() + egui::vec2(14.0, 8.0),
+	);
+	painter.rect_filled(pill, 6, tint.gamma_multiply(0.85));
+	painter.galley(
+		pill.center() - badge_galley.size() * 0.5,
+		badge_galley,
+		egui::Color32::WHITE,
+	);
+	// Centered plugin title & Wasm sandbox caption.
+	let mut title_job = egui::text::LayoutJob::simple_singleline(
+		entry.manifest.name.clone(),
+		egui::FontId::new(17.0, design::semibold_family(ui.ctx())),
+		colors.text_strong,
+	);
+	title_job.wrap.max_width = (rect.width() - 28.0).max(40.0);
+	title_job.wrap.max_rows = 1;
+	let title_galley = painter.layout_job(title_job);
+	let title_pos = egui::pos2(
+		rect.center().x - title_galley.size().x * 0.5,
+		rect.center().y - title_galley.size().y * 0.5 + 4.0,
+	);
+	painter.galley(title_pos, title_galley, colors.text_strong);
+
+	let subtitle = if entry
+		.manifest
+		.capabilities
+		.contains(&Capability::DeletedMessages)
+	{
+		"Sandboxed Wasm · Message History"
+	} else if entry
+		.manifest
+		.capabilities
+		.contains(&Capability::InterfaceTweaks)
+	{
+		"Sandboxed Wasm · Interface Tweak"
+	} else {
+		"Sandboxed Wasm Plugin"
+	};
+	painter.text(
+		egui::pos2(rect.center().x, rect.center().y + 24.0),
+		egui::Align2::CENTER_CENTER,
+		subtitle,
+		egui::FontId::proportional(11.5),
+		colors.muted,
+	);
 }
 
 /// Draw a small native conversation using the package's real palette, without image IO.

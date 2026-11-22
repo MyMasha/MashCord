@@ -26,6 +26,7 @@ struct StreamAttempt {
 	key: String,
 	created: Option<(Id, Id)>,
 	departing: bool,
+	unpause_pending: bool,
 }
 /// One explicitly requested view of another participant's stream (unofficial opcode 20).
 struct WatchAttempt {
@@ -182,6 +183,18 @@ impl Calls {
 			clients: model::ClientPlatforms::default(),
 		})
 	}
+	fn member_from_user(&self, user_id: Id) -> Option<Member> {
+		let user = self.users.get(&user_id)?.clone();
+		Some(Member {
+			roles: vec![],
+			user,
+			nick: None,
+			status: None,
+			custom_status: None,
+			activities: vec![],
+			clients: model::ClientPlatforms::default(),
+		})
+	}
 	/// Passive roster for one guild. Rows past the count or byte bound are dropped rather than
 	/// failing sign-in; the roster is display-only and refreshes on reconnect.
 	pub(super) fn snapshot(&self, guild: &mut GuildDto, partial: bool) -> Event {
@@ -203,7 +216,8 @@ impl Calls {
 			let member = state
 				.member
 				.and_then(|m| self.member(m))
-				.or_else(|| members.get(&state.user_id).cloned());
+				.or_else(|| members.get(&state.user_id).cloned())
+				.or_else(|| self.member_from_user(state.user_id));
 			let entry = RosterEntry {
 				guild: guild.id,
 				channel,
@@ -518,6 +532,7 @@ impl Calls {
 					key,
 					created: None,
 					departing: false,
+					unpause_pending: false,
 				});
 				Ok(Some(Frame::Text(
 					json!({"op":18,"d":{"type":kind,"guild_id":self.active_guild,"channel_id":channel,"preferred_region":null}})
@@ -599,6 +614,7 @@ impl Calls {
 					return Ok(None);
 				}
 				stream.departing = true;
+				stream.unpause_pending = false;
 				Ok(Some(Frame::Text(
 					json!({"op":19,"d":{"stream_key":stream.key}})
 						.to_string()
@@ -607,6 +623,20 @@ impl Calls {
 			}
 			_ => Ok(None),
 		}
+	}
+	/// Unofficial opcode 22 (`STREAM_SET_PAUSED` with `paused: false`) sent once Discord confirms
+	/// `STREAM_CREATE` so viewers see the share as live rather than paused.
+	pub(super) fn take_stream_unpause(&mut self) -> Option<Frame> {
+		let stream = self.stream.as_mut()?;
+		if !stream.unpause_pending || stream.departing {
+			return None;
+		}
+		stream.unpause_pending = false;
+		Some(Frame::Text(
+			json!({"op":22,"d":{"stream_key":stream.key,"paused":false}})
+				.to_string()
+				.into(),
+		))
 	}
 	fn emit_stream(
 		&self,
@@ -742,25 +772,17 @@ impl Calls {
 			&& guild.is_none()
 			&& self.allowed.get(&channel) == Some(&None)
 		{
+			let delete_reason = (kind == "STREAM_DELETE")
+				.then(|| decode::<stream::Deleted>(data).ok().and_then(|d| d.reason))
+				.flatten();
 			let viewer_stopped = kind == "STREAM_DELETE"
 				&& (self.stopping_watch.as_deref() == Some(&key.stream_key)
-					|| (owner != Some(user)
-						&& (self
-							.watch
-							.as_ref()
-							.is_some_and(|watch| watch.key == key.stream_key)
-							|| decode::<stream::Deleted>(data)
-								.ok()
-								.and_then(|deleted| deleted.reason)
-								.as_deref()
-								== Some("user_requested"))));
+					|| (owner != Some(user) && delete_reason.as_deref() == Some("user_requested")));
 			if kind == "STREAM_DELETE" && self.stopping_watch.as_deref() == Some(&key.stream_key) {
 				self.stopping_watch = None;
 			}
 			let announce = match kind {
-				"STREAM_CREATE" | "STREAM_UPDATE" => {
-					self.active.is_some_and(|(active, _)| active == channel)
-				}
+				"STREAM_CREATE" => self.active.is_some_and(|(active, _)| active == channel),
 				"STREAM_DELETE" => !viewer_stopped,
 				_ => false,
 			};
@@ -827,7 +849,9 @@ impl Calls {
 					)?,
 					Some(_) => {}
 					None => {
-						self.stream.as_mut().unwrap().created = Some(ids);
+						let stream = self.stream.as_mut().unwrap();
+						stream.created = Some(ids);
+						stream.unpause_pending = true;
 						self.emit_stream(
 							screen::Event::Created {
 								rtc_server: ids.0,
@@ -1039,6 +1063,7 @@ impl Calls {
 				.member
 				.and_then(|m| self.member(m))
 				.or(member)
+				.or_else(|| self.member_from_user(state.user_id))
 				.map(Box::new),
 			muted: participant.muted,
 			deafened: participant.deafened,

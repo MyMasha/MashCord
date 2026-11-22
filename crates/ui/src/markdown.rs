@@ -3475,7 +3475,16 @@ impl Formatted {
 				Stroke::NONE
 			},
 			underline: if style.link.is_some() || style.underline {
-				Stroke::new(1.0, color)
+				let width = if style.link.is_some()
+					&& ui.ctx().data(|d| {
+						d.get_temp::<bool>(egui::Id::unique("always-underline-links"))
+							.unwrap_or(false)
+					}) {
+					1.6
+				} else {
+					1.0
+				};
+				Stroke::new(width, color)
 			} else {
 				Stroke::NONE
 			},

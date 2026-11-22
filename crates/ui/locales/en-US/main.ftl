@@ -5177,3 +5177,114 @@ moderation-delete-week = Previous 7 days
 moderation-confirm-timeout = Timeout
 # Context: moderation
 moderation-confirm-ban = Ban
+
+# Context: streamer-mode
+streamer-mode-banner-text = Streamer Mode is enabled — notifications, sounds, and incoming call popups are hidden.
+# Context: streamer-mode
+streamer-mode-disable = Disable
+# Context: voice
+incoming-call-answer = Answer call
+# Context: voice
+incoming-call-silence = Ignore locally (keep ringing for caller)
+# Context: voice
+incoming-call-decline = Decline call
+# Context: voice
+popout-stream-action = Pop out stream
+# Context: voice
+popout-stream-hint = Open the stream in a separate resizable window so you can move it to another monitor while browsing chat.
+# Context: voice
+popout-return-main = Return stream to main window
+# Context: voice
+popout-return-main-hint = Dock the popped-out stream back into MashCord's call stage.
+# Context: voice
+popout-always-on-top = Keep on top
+# Context: voice
+popout-pin-hint = Keep the stream window above other windows.
+# Context: voice
+popout-unpin-hint = Allow other windows to cover the stream window.
+# Context: voice
+popout-in-separate-window = Stream popped out in a separate window
+# Context: voice
+call-chevron-expand = Expand call stage
+# Context: voice
+call-chevron-expand-tip = Expand the call and stream to fill the conversation area.
+# Context: voice
+call-chevron-show-chat = Show chat
+# Context: voice
+call-chevron-collapse-tip = Collapse the call stage to show the conversation below.
+# Context: voice
+call-chevron-expand-stage = Expand stream stage
+# Context: voice
+call-chevron-hide-voice-chat = Hide the voice text chat side pane to widen the stream.
+# Context: voice
+call-chevron-show-voice-chat = Show the voice text chat side pane next to the stream.
+# Context: voice
+voice-auto-sensitivity = Automatically determine input sensitivity
+# Context: voice
+voice-auto-sensitivity-description = Uses the local neural voice activity detector and adaptive noise floor instead of a fixed dBFS cutoff.
+# Context: voice
+voice-ptt-release-delay = Push-to-Talk release delay
+# Context: voice
+voice-ptt-release-delay-description = Keeps the microphone open briefly after you release the Push-to-Talk key so the end of sentences is not clipped.
+# Context: voice
+voice-incoming-call-popup = Top-left incoming call overlay popup
+# Context: voice
+voice-incoming-call-popup-description = Shows an always-on-top Answer / Silence / Decline popup in the top-left corner even when MashCord is behind a game or hidden to tray.
+# Context: developer-mode
+developer-copy-author-id = Copy User ID
+# Context: extensions
+rail-read-all-short = Read All
+# Context: extensions
+rail-read-all-tooltip = Mark all servers and direct messages as read (ReadAllNotificationsButton).
+# Context: settings
+settings-streamer-and-advanced = Streamer & Advanced
+# Context: settings
+settings-streamer-mode = Streamer Mode
+# Context: settings
+settings-streamer-mode-description = Suppresses desktop alerts, notification sounds, and incoming call popups while sharing your screen or streaming.
+# Context: settings
+settings-developer-mode = Developer Mode
+# Context: settings
+settings-developer-mode-description = Adds quick ID copy actions (such as Copy User ID) to message and context menus.
+# Context: settings
+settings-appearance-accessibility = Accessibility & Chat Scaling
+# Context: settings
+settings-chat-font-scale = Chat font scaling
+# Context: settings
+settings-chat-font-scale-description = Scales message text size across conversations without resizing sidebars or chrome.
+# Context: settings
+settings-message-group-spacing = Space between message groups
+# Context: settings
+settings-message-group-spacing-description = Controls the vertical spacing between consecutive author message groups.
+# Context: settings
+settings-reduced-motion = Enable Reduced Motion
+# Context: settings
+settings-reduced-motion-description = Reduces pulsing animations and animated indicators across calls and chat.
+# Context: settings
+settings-always-underline-links = Always underline links
+# Context: settings
+settings-always-underline-links-description = Draws a permanent underline beneath clickable links in messages for higher visibility.
+# Context: settings
+settings-chat-display = Chat Display
+# Context: settings
+settings-show-embeds = Show website previews and link embeds
+# Context: settings
+settings-show-embeds-description = Displays rich link preview cards beneath messages that contain URLs.
+# Context: settings
+settings-show-reactions = Show emoji reactions on messages
+# Context: settings
+settings-show-reactions-description = Renders reaction badges under messages so you can view and toggle reactions.
+# Context: settings
+settings-show-inline-media = Display images, videos, and inline attachments
+# Context: settings
+settings-show-inline-media-description = Renders uploaded images, videos, and media previews directly inside the chat timeline.
+# Context: settings
+settings-show-send-button = Show Send Message button
+# Context: settings
+settings-show-send-button-description = Displays an explicit Send button inside the message composer next to Enter-to-send.
+# Context: extensions
+extensions-filter-all = All
+# Context: extensions
+extensions-filter-installed = Installed
+# Context: extensions
+extensions-filter-native = Native

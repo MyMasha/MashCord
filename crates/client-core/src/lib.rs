@@ -3971,20 +3971,31 @@ impl State {
 				self.forget_pending_replies(channel, &[id]);
 				// A card must never keep showing a reply that no longer exists.
 				self.thread_previews.forget(channel, &[id]);
-				if let Some(channel) = self
+				let deleted_latest = self
 					.channel_index(channel)
 					.and_then(|index| self.channels.get_mut(index))
 					.filter(|c| c.last_message == Some(id))
-				{
-					self.read_state.activity.observe_latest(channel.id, id);
-					channel.last_message = None;
-				}
+					.map(|c| {
+						self.read_state.activity.observe_latest(c.id, id);
+						c.last_message = None;
+					})
+					.is_some();
 				if self.selected == Some(channel) {
 					self.deleted_navigation_target(channel, id);
 					if self.reply_target() == Some(id) {
 						self.reply = None;
 					}
-					self.timeline.delete(id)
+					let result = self.timeline.delete(id);
+					if deleted_latest && !self.history_targeted && self.history_after.is_none() {
+						let fallback = self.timeline.iter().next_back().map(|m| m.id);
+						if let Some(ch) = self
+							.channel_index(channel)
+							.and_then(|index| self.channels.get_mut(index))
+						{
+							ch.last_message = fallback;
+						}
+					}
+					result
 				} else {
 					Ok(())
 				}
@@ -4017,14 +4028,15 @@ impl State {
 					}
 					self.forget_pending_replies(channel, &ids);
 				}
-				if let Some(channel) = self
+				let deleted_latest = self
 					.channel_index(channel)
 					.and_then(|index| self.channels.get_mut(index))
 					.filter(|c| c.last_message.is_some_and(|id| ids.contains(&id)))
-					&& let Some(id) = channel.last_message.take()
-				{
-					self.read_state.activity.observe_latest(channel.id, id);
-				}
+					.and_then(|c| c.last_message.take().map(|id| (c.id, id)))
+					.map(|(ch_id, id)| {
+						self.read_state.activity.observe_latest(ch_id, id);
+					})
+					.is_some();
 				if ids.len() > 100 {
 					Err("Bulk deletion exceeds safe capacity")
 				} else if self.selected == Some(channel) {
@@ -4034,7 +4046,17 @@ impl State {
 					if self.reply_target().is_some_and(|id| ids.contains(&id)) {
 						self.reply = None;
 					}
-					ids.into_iter().try_for_each(|id| self.timeline.delete(id))
+					let result = ids.into_iter().try_for_each(|id| self.timeline.delete(id));
+					if deleted_latest && !self.history_targeted && self.history_after.is_none() {
+						let fallback = self.timeline.iter().next_back().map(|m| m.id);
+						if let Some(ch) = self
+							.channel_index(channel)
+							.and_then(|index| self.channels.get_mut(index))
+						{
+							ch.last_message = fallback;
+						}
+					}
+					result
 				} else {
 					Ok(())
 				}
@@ -4168,6 +4190,7 @@ impl State {
 				// The voice socket is independent and a RESUME replays roster changes, so the call,
 				// roster and known DM calls all stay. Only a fresh READY invalidates the voice state.
 				self.voice.incoming = None;
+				self.voice.silenced_incoming = None;
 				if std::mem::replace(&mut self.gateway_connected, false) {
 					self.cancel_history();
 					self.freshness = Freshness::Stale;

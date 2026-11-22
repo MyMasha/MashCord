@@ -39,11 +39,15 @@ pub enum NoiseSuppression {
 #[serde(default)]
 pub struct Processing {
 	pub suppression: NoiseSuppression,
-	/// WebRTC suppression strength, from low (0) through very high (3).
+	/// Noise suppression strength, from low (0) through very high (3).
 	pub suppression_level: u8,
 	pub echo_cancellation: bool,
 	pub automatic_gain: bool,
-	/// None is an open microphone; otherwise a dBFS threshold with a short release hold.
+	/// Automatically gate microphone input using neural speech detection or adaptive noise floor.
+	#[serde(default)]
+	pub auto_sensitivity: bool,
+	/// None is an open microphone; otherwise a manual dBFS threshold with a short release hold
+	/// (used when `auto_sensitivity` is false).
 	pub sensitivity_db: Option<i16>,
 }
 impl Default for Processing {
@@ -53,6 +57,7 @@ impl Default for Processing {
 			suppression_level: 2,
 			echo_cancellation: true,
 			automatic_gain: true,
+			auto_sensitivity: true,
 			sensitivity_db: Some(-55),
 		}
 	}
@@ -67,6 +72,7 @@ impl Processing {
 			suppression_level: 0,
 			echo_cancellation: false,
 			automatic_gain: false,
+			auto_sensitivity: false,
 			sensitivity_db: None,
 		}
 	}

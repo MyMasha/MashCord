@@ -54,13 +54,16 @@ pub(crate) struct Encoder {
 	codec: ICodecAPI,
 	_activate: Activated,
 	_runtime: Runtime,
-	frame: i64,
+	started: Instant,
+	last_sample_time: i64,
 	duration: i64,
 	need_input: usize,
 	have_output: usize,
 	provides_samples: bool,
 	max_bytes: usize,
 	max_buffer_bytes: usize,
+	sps: Vec<u8>,
+	pps: Vec<u8>,
 }
 
 struct Activated(IMFActivate);
@@ -74,13 +77,62 @@ impl Drop for Activated {
 	}
 }
 
+fn h264_level_for(config: Config) -> u32 {
+	let macroblocks_per_sec = u64::from(config.width.div_ceil(16))
+		* u64::from(config.height.div_ceil(16))
+		* u64::from(config.fps);
+	if macroblocks_per_sec > 983_040 || config.width > 2560 || config.fps > 60 {
+		eAVEncH264VLevel5_2.0 as u32
+	} else if macroblocks_per_sec > 589_824 || config.width > 1920 {
+		eAVEncH264VLevel5_1.0 as u32
+	} else if macroblocks_per_sec > 245_760 {
+		eAVEncH264VLevel4_2.0 as u32
+	} else {
+		eAVEncH264VLevel4.0 as u32
+	}
+}
+
+unsafe fn apply_codec_properties(codec: &ICodecAPI, config: Config) {
+	unsafe {
+		let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+		let _ = codec.SetValue(
+			&CODECAPI_AVEncCommonRateControlMode,
+			&VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+		);
+		let _ = codec.SetValue(
+			&CODECAPI_AVEncCommonMeanBitRate,
+			&VARIANT::from(config.bit_rate),
+		);
+		let _ = codec.SetValue(
+			&CODECAPI_AVEncMPVDefaultBPictureCount,
+			&VARIANT::from(0_u32),
+		);
+		let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(config.fps * 2));
+	}
+}
+
 impl Encoder {
 	pub(crate) fn new(config: Config) -> Result<Self, &'static str> {
 		let runtime = Runtime::open()?;
-		// SAFETY: Media Foundation owns returned COM objects; the activation array is cleared
-		// before its CoTaskMem allocation is released.
+		// SAFETY: Media Foundation owns returned COM objects; every candidate activation is
+		// cleanly shut down via `Activated::drop` if negotiation fails.
 		unsafe {
-			let activate = Activated(hardware_encoder()?);
+			let candidates = hardware_encoders()?;
+			for raw in candidates {
+				let activate = Activated(raw);
+				if let Ok(encoder) = Self::try_activate(config, activate) {
+					return Ok(Self {
+						_runtime: runtime,
+						..encoder
+					});
+				}
+			}
+			Err(UNAVAILABLE)
+		}
+	}
+
+	unsafe fn try_activate(config: Config, activate: Activated) -> Result<Self, &'static str> {
+		unsafe {
 			let transform: IMFTransform = activate.0.ActivateObject().map_err(|_| UNAVAILABLE)?;
 			let attributes = transform.GetAttributes().map_err(|_| UNAVAILABLE)?;
 			if attributes.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) == 0 {
@@ -91,26 +143,13 @@ impl Encoder {
 				.map_err(|_| UNAVAILABLE)?;
 			let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
 			let codec: ICodecAPI = transform.cast().map_err(|_| UNAVAILABLE)?;
-			let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
-			let _ = codec.SetValue(
-				&CODECAPI_AVEncCommonRateControlMode,
-				&VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
-			);
-			let _ = codec.SetValue(
-				&CODECAPI_AVEncCommonMeanBitRate,
-				&VARIANT::from(config.bit_rate),
-			);
-			let _ = codec.SetValue(
-				&CODECAPI_AVEncMPVDefaultBPictureCount,
-				&VARIANT::from(0_u32),
-			);
-			let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(config.fps * 2));
+			apply_codec_properties(&codec, config);
 
 			let output = video_type(config, MFVideoFormat_H264)?;
 			output
 				.SetUINT32(&MF_MT_AVG_BITRATE, config.bit_rate)
 				.map_err(|_| UNAVAILABLE)?;
-			// Advisory: an encoder that rejects the attribute keeps its own default profile.
+			// Advisory: an encoder that rejects the attribute keeps its own default profile/level.
 			let _ = output.SetUINT32(
 				&MF_MT_MPEG2_PROFILE,
 				match config.profile {
@@ -118,6 +157,7 @@ impl Encoder {
 					Profile::Main => eAVEncH264VProfile_Main.0 as u32,
 				},
 			);
+			let _ = output.SetUINT32(&MF_MT_MPEG2_LEVEL, h264_level_for(config));
 			transform
 				.SetOutputType(0, &output, 0)
 				.map_err(|_| UNAVAILABLE)?;
@@ -129,6 +169,10 @@ impl Encoder {
 			transform
 				.SetInputType(0, &input, 0)
 				.map_err(|_| UNAVAILABLE)?;
+
+			// Re-apply codec properties after media types are set: some hardware MFTs
+			// (NVENC/AMF/QSV) ignore or reset rate-control settings configured beforehand.
+			apply_codec_properties(&codec, config);
 
 			let info = transform.GetOutputStreamInfo(0).map_err(|_| UNAVAILABLE)?;
 			// cbSize is minimum output-buffer capacity, not the encoded sample length.
@@ -159,14 +203,17 @@ impl Encoder {
 				events,
 				codec,
 				_activate: activate,
-				_runtime: runtime,
-				frame: 0,
+				_runtime: Runtime(PhantomData),
+				started: Instant::now(),
+				last_sample_time: -1,
 				duration: 10_000_000 / i64::from(config.fps),
 				max_bytes: config.max_bytes,
 				max_buffer_bytes,
 				need_input: 0,
 				have_output: 0,
 				provides_samples,
+				sps: Vec::new(),
+				pps: Vec::new(),
 			})
 		}
 	}
@@ -238,13 +285,20 @@ impl Encoder {
 			buffer.SetCurrentLength(native_length).map_err(|_| FAILED)?;
 			let sample = MFCreateSample().map_err(|_| FAILED)?;
 			sample.AddBuffer(&buffer).map_err(|_| FAILED)?;
+			// Use monotonic wall-clock 100ns ticks so CBR bitrate stays accurate when capture
+			// FPS dips below the target refresh rate.
+			let elapsed_100ns = (self.started.elapsed().as_nanos() / 100) as i64;
+			let sample_time = elapsed_100ns.max(self.last_sample_time + 1);
+			let sample_duration = if self.last_sample_time >= 0 {
+				(sample_time - self.last_sample_time).clamp(self.duration / 2, self.duration * 4)
+			} else {
+				self.duration
+			};
+			self.last_sample_time = sample_time;
+			sample.SetSampleTime(sample_time).map_err(|_| FAILED)?;
 			sample
-				.SetSampleTime(self.frame * self.duration)
+				.SetSampleDuration(sample_duration)
 				.map_err(|_| FAILED)?;
-			sample
-				.SetSampleDuration(self.duration)
-				.map_err(|_| FAILED)?;
-			self.frame += 1;
 			self.transform
 				.ProcessInput(0, &sample, 0)
 				.map_err(|_| FAILED)?;
@@ -267,11 +321,13 @@ impl Encoder {
 
 	fn wait_until(&mut self, ready: impl Fn(&Self) -> bool) -> Result<(), &'static str> {
 		let deadline = Instant::now() + Duration::from_millis(250);
+		let mut spins = 0u8;
 		while !ready(self) {
 			// SAFETY: Event polling stays on the worker that owns this MFT.
 			let event = unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) };
 			match event {
 				Ok(event) => unsafe {
+					spins = 0;
 					if event.GetStatus().map_err(|_| FAILED)?.is_err() {
 						return Err(FAILED);
 					}
@@ -286,7 +342,12 @@ impl Encoder {
 					if Instant::now() >= deadline {
 						return Err(FAILED);
 					}
-					std::thread::sleep(Duration::from_millis(1));
+					if spins < 4 {
+						spins += 1;
+						std::thread::yield_now();
+					} else {
+						std::thread::sleep(Duration::from_millis(1));
+					}
 				}
 				Err(_) => return Err(FAILED),
 			}
@@ -294,7 +355,7 @@ impl Encoder {
 		Ok(())
 	}
 
-	fn take_output(&self) -> Result<(Vec<u8>, bool), &'static str> {
+	fn take_output(&mut self) -> Result<(Vec<u8>, bool), &'static str> {
 		// SAFETY: The output struct is fully initialized. We take ownership of either the
 		// transform-provided sample or our cloned sample before releasing its native fields.
 		unsafe {
@@ -322,9 +383,50 @@ impl Encoder {
 			drop(std::mem::ManuallyDrop::into_inner(output.pEvents));
 			result.map_err(|_| FAILED)?;
 			let sample = sample.ok_or(FAILED)?;
-			let data = sample_bytes(&sample, self.max_bytes)?;
+			let mut data = sample_bytes(&sample, self.max_bytes)?;
 			crate::video::validate_source(&data).map_err(|_| FAILED)?;
+			// Cache SPS/PPS parameter sets and prepend them on every IDR keyframe that omits
+			// them so late-joining viewers and PLI recoveries decode cleanly on official Discord.
+			let mut has_sps = false;
+			let mut has_pps = false;
+			if let Ok(nalus) = crate::video::nalus(&data) {
+				for nalu in nalus {
+					if nalu.is_empty() || nalu.len() > 4096 {
+						continue;
+					}
+					match nalu[0] & 0x1f {
+						7 => {
+							has_sps = true;
+							self.sps.clear();
+							self.sps.extend_from_slice(&[0, 0, 0, 1]);
+							self.sps.extend_from_slice(nalu);
+						}
+						8 => {
+							has_pps = true;
+							self.pps.clear();
+							self.pps.extend_from_slice(&[0, 0, 0, 1]);
+							self.pps.extend_from_slice(nalu);
+						}
+						_ => {}
+					}
+				}
+			}
 			let keyframe = crate::video_receive::is_keyframe(&data);
+			if keyframe && (!has_sps || !has_pps) && !self.sps.is_empty() && !self.pps.is_empty() {
+				let extra = (if has_sps { 0 } else { self.sps.len() })
+					+ (if has_pps { 0 } else { self.pps.len() });
+				if data.len().saturating_add(extra) <= self.max_bytes {
+					let mut prefixed = Vec::with_capacity(data.len() + extra);
+					if !has_sps {
+						prefixed.extend_from_slice(&self.sps);
+					}
+					if !has_pps {
+						prefixed.extend_from_slice(&self.pps);
+					}
+					prefixed.extend_from_slice(&data);
+					data = prefixed;
+				}
+			}
 			Ok((data, keyframe))
 		}
 	}
@@ -353,7 +455,7 @@ impl Drop for Encoder {
 	}
 }
 
-unsafe fn hardware_encoder() -> Result<IMFActivate, &'static str> {
+unsafe fn hardware_encoders() -> Result<Vec<IMFActivate>, &'static str> {
 	unsafe {
 		let input = MFT_REGISTER_TYPE_INFO {
 			guidMajorType: MFMediaType_Video,
@@ -382,12 +484,20 @@ unsafe fn hardware_encoder() -> Result<IMFActivate, &'static str> {
 			return Err(UNAVAILABLE);
 		}
 		let entries_slice = std::slice::from_raw_parts_mut(entries, count as usize);
-		let selected = entries_slice.first_mut().and_then(Option::take);
+		let mut candidates = Vec::with_capacity(entries_slice.len().min(8));
 		for entry in entries_slice {
-			*entry = None;
+			if let Some(activate) = entry.take() {
+				if candidates.len() < 8 {
+					candidates.push(activate);
+				}
+			}
 		}
 		CoTaskMemFree(Some(entries.cast()));
-		selected.ok_or(UNAVAILABLE)
+		if candidates.is_empty() {
+			Err(UNAVAILABLE)
+		} else {
+			Ok(candidates)
+		}
 	}
 }
 

@@ -166,6 +166,8 @@ pub struct State {
 	/// blocks the next join any more, so a pending call switch may go ahead.
 	pub abandoned: Option<(Id, u64)>,
 	pub incoming: Option<Id>,
+	/// Incoming DM call silenced locally (ringtone/popup dismissed without sending Decline).
+	pub silenced_incoming: Option<Id>,
 	/// One explicit outgoing attempt, confirmed only by service ringing recipients.
 	outgoing: Option<(Id, u64, bool)>,
 	/// Known service calls, independent of ringing and this device's media session.
@@ -671,6 +673,9 @@ impl ClientState {
 		if self.voice.incoming == Some(channel) {
 			self.voice.incoming = None;
 		}
+		if self.voice.silenced_incoming == Some(channel) {
+			self.voice.silenced_incoming = None;
+		}
 		Ok(crate::Command::Voice(Command::Join {
 			channel,
 			request,
@@ -778,9 +783,20 @@ impl ClientState {
 		}))
 	}
 	pub fn decline_call(&mut self) -> Option<crate::Command> {
-		Some(crate::Command::Voice(Command::Decline {
-			channel: self.voice.incoming.take()?,
-		}))
+		let channel = self.voice.incoming.take()?;
+		if self.voice.silenced_incoming == Some(channel) {
+			self.voice.silenced_incoming = None;
+		}
+		Some(crate::Command::Voice(Command::Decline { channel }))
+	}
+	/// Silence and dismiss an incoming call locally without telling Discord to stop ringing.
+	/// The caller continues ringing as if unanswered; a new call after ringing ends alerts again.
+	pub fn ignore_incoming_call(&mut self) -> bool {
+		let Some(channel) = self.voice.incoming.take() else {
+			return false;
+		};
+		self.voice.silenced_incoming = Some(channel);
+		true
 	}
 	pub fn set_call_camera(&mut self, enabled: bool) -> Option<crate::Command> {
 		let call = self.voice.active.as_ref()?;
@@ -985,11 +1001,18 @@ impl ClientState {
 							.as_ref()
 							.is_none_or(|c| c.channel != channel)
 					{
-						if self.voice.incoming.is_none() {
+						if self.voice.incoming.is_none()
+							&& self.voice.silenced_incoming != Some(channel)
+						{
 							self.voice.incoming = Some(channel);
 						}
-					} else if self.voice.incoming == Some(channel) {
-						self.voice.incoming = None;
+					} else {
+						if self.voice.incoming == Some(channel) {
+							self.voice.incoming = None;
+						}
+						if self.voice.silenced_incoming == Some(channel) {
+							self.voice.silenced_incoming = None;
+						}
 					}
 					self.voice.dm_ringing.retain(|(id, _)| *id != channel);
 					let mut retained = Vec::with_capacity(MAX_PARTICIPANTS);
@@ -1288,11 +1311,9 @@ impl ClientState {
 		}
 	}
 	fn update_roster(&mut self, entry: RosterEntry) -> bool {
-		if !self
-			.channels
-			.iter()
-			.any(|c| c.id == entry.channel && c.guild == Some(entry.guild) && c.kind == 2)
-		{
+		if !self.channels.iter().any(|c| {
+			c.id == entry.channel && c.guild == Some(entry.guild) && matches!(c.kind, 2 | 13)
+		}) {
 			return true;
 		}
 		self.voice
@@ -1384,6 +1405,9 @@ impl ClientState {
 		if self.voice.incoming == Some(channel) {
 			self.voice.incoming = None;
 		}
+		if self.voice.silenced_incoming == Some(channel) {
+			self.voice.silenced_incoming = None;
+		}
 		if self
 			.voice
 			.active
@@ -1402,6 +1426,7 @@ impl ClientState {
 		self.voice.roster.clear();
 		self.voice.preview = None;
 		self.voice.incoming = None;
+		self.voice.silenced_incoming = None;
 		if let Some(call) = &mut self.voice.active {
 			call.phase = Phase::Failed;
 			call.camera = false;
@@ -2735,5 +2760,81 @@ mod tests {
 				.any(|participant| participant.user == Id(3) && participant.streaming),
 			"a rejoined call keeps the retained stream"
 		);
+	}
+
+	#[test]
+	fn ignore_incoming_call_silences_locally_and_rearms_after_ringing_ends() {
+		let mut state = ClientState {
+			auth: AuthState::Authenticated,
+			user: Some(model::User {
+				id: Id(1),
+				name: "you".into(),
+				avatar: None,
+				kind: Default::default(),
+				webhook: false,
+				discriminator: 0,
+				primary_guild: None,
+				cosmetics: Default::default(),
+			}),
+			channels: vec![model::Channel {
+				id: Id(2),
+				guild: None,
+				parent_id: None,
+				position: 0,
+				name: "Peer".into(),
+				kind: 1,
+				recipients: vec![model::User {
+					id: Id(3),
+					name: "peer".into(),
+					avatar: None,
+					kind: Default::default(),
+					webhook: false,
+					discriminator: 0,
+					primary_guild: None,
+					cosmetics: Default::default(),
+				}],
+				user_limit: None,
+				slowmode: 0,
+				member_list_id: None,
+				tags: None,
+				message_count: None,
+				icon: None,
+				last_message: None,
+			}],
+			..Default::default()
+		};
+		state.apply_voice(Event::Call {
+			channel: Id(2),
+			ringing: Some(vec![Id(1)]),
+			participants: Some(vec![]),
+			unavailable: false,
+		});
+		assert_eq!(state.voice.incoming, Some(Id(2)));
+		assert!(state.ignore_incoming_call());
+		assert_eq!(state.voice.incoming, None);
+		assert_eq!(state.voice.silenced_incoming, Some(Id(2)));
+		// Repeated ringing updates for the same call must not re-pop the alert.
+		state.apply_voice(Event::Call {
+			channel: Id(2),
+			ringing: Some(vec![Id(1)]),
+			participants: None,
+			unavailable: false,
+		});
+		assert_eq!(state.voice.incoming, None);
+		// Once ringing stops, a subsequent call rings again normally.
+		state.apply_voice(Event::Call {
+			channel: Id(2),
+			ringing: Some(vec![]),
+			participants: None,
+			unavailable: false,
+		});
+		assert_eq!(state.voice.silenced_incoming, None);
+		state.apply_voice(Event::Call {
+			channel: Id(2),
+			ringing: Some(vec![Id(1)]),
+			participants: None,
+			unavailable: false,
+		});
+		assert_eq!(state.voice.incoming, Some(Id(2)));
 	}
 }

@@ -60,6 +60,8 @@ pub struct TimelineView {
 	applied_hide_ignored_messages: bool,
 	pub(super) compact_messages: bool,
 	applied_compact_messages: bool,
+	pub(super) classic: crate::ClassicPreferences,
+	applied_classic: crate::ClassicPreferences,
 	pub(super) gif_favorite: Option<model::Gif>,
 	pub(super) invite_requests: Vec<String>,
 	pub(super) invite_action: Option<crate::invites::Action>,
@@ -1884,6 +1886,16 @@ fn message_actions(
 			ui.ctx().copy_text(message.id.to_string());
 			ui.close();
 		}
+		if ui.ctx().data(|d| {
+			d.get_temp::<bool>(egui::Id::unique("developer-mode"))
+				.unwrap_or(false)
+		}) && ui
+			.button(crate::i18n::translate("developer-copy-author-id"))
+			.clicked()
+		{
+			ui.ctx().copy_text(message.author.id.to_string());
+			ui.close();
+		}
 		if ui
 			.add_enabled(
 				can_reply,
@@ -2413,6 +2425,9 @@ impl TimelineView {
 		self.unread_dismissed = None;
 		self.revision = u64::MAX;
 	}
+	pub(super) fn has_unread_divider(&self) -> bool {
+		self.unread_boundary.is_some()
+	}
 	/// Newest message the reader has already read during this visit, when it lies inside the
 	/// divider's section: the banner counts only what arrived after it.
 	fn read_through(&self) -> Option<Id> {
@@ -2627,8 +2642,19 @@ impl TimelineView {
 			&& self.at_current_latest
 			&& state.live_edge_latest().is_some()
 			&& ui.input(|input| input.focused);
+		ui.ctx().data_mut(|d| {
+			d.insert_temp(
+				egui::Id::unique("developer-mode"),
+				self.classic.developer_mode,
+			);
+			d.insert_temp(
+				egui::Id::unique("always-underline-links"),
+				self.classic.always_underline_links,
+			);
+		});
 		let first_unread = state
 			.selected
+			.filter(|channel| state.unread(*channel) == Some(true))
 			.and_then(|channel| state.read_marker(channel))
 			.and_then(|read| {
 				state
@@ -2669,12 +2695,14 @@ impl TimelineView {
 			|| self.hide_media_links != self.applied_hide_media_links
 			|| self.hide_blocked_messages != self.applied_hide_blocked_messages
 			|| self.hide_ignored_messages != self.applied_hide_ignored_messages
-			|| self.compact_messages != self.applied_compact_messages;
+			|| self.compact_messages != self.applied_compact_messages
+			|| self.classic != self.applied_classic;
 		let dimensions_changed = width_changed || content_dimensions_changed;
 		self.applied_hide_media_links = self.hide_media_links;
 		self.applied_hide_blocked_messages = self.hide_blocked_messages;
 		self.applied_hide_ignored_messages = self.hide_ignored_messages;
 		self.applied_compact_messages = self.compact_messages;
+		self.applied_classic = self.classic;
 		// The extension tweak and the device preference are alternatives for the same filter; a
 		// plugin can only turn blocked rows off, and only the preference widens it to ignored
 		// authors.
@@ -3325,8 +3353,10 @@ impl TimelineView {
 					// a divider already separates the group.
 					let group_lift = if compact || new_day || unread_boundary {
 						0
-					} else {
+					} else if self.classic.message_group_spacing == 16 {
 						group_gap(false) - 2
+					} else {
+						self.classic.message_group_spacing.min(24) as i8
 					};
 					ui.add_space(f32::from(group_lift));
 					let colors = crate::design::palette(ui);
@@ -3848,6 +3878,27 @@ impl TimelineView {
 													&message.author,
 												);
 												surface.keep(&author);
+												if crate::interface_tweaks::on(
+													ui.ctx(),
+													extensions::InterfaceTweak::ShowMeYourName,
+												) {
+													let shown_name =
+														state.message_author_name(message);
+													if !message.author.name.is_empty()
+														&& shown_name
+															!= message.author.name.as_str()
+													{
+														let handle = ui.label(
+															RichText::new(format!(
+																"(@{})",
+																message.author.name
+															))
+															.size(12.0)
+															.color(colors.muted),
+														);
+														surface.exclude(handle.rect);
+													}
+												}
 												let time = timestamp(id);
 												let time = ui
 													.label(
@@ -3946,6 +3997,27 @@ impl TimelineView {
 													.scope(|ui| {
 														if jumbo {
 															crate::design::jumbo_emoji(ui);
+														} else if self
+															.classic
+															.chat_font_scale_percent != 100
+														{
+															let scale = f32::from(
+																self.classic
+																	.chat_font_scale_percent
+																	.clamp(75, 150),
+															) / 100.0;
+															for style in [
+																egui::TextStyle::Body,
+																egui::TextStyle::Monospace,
+															] {
+																if let Some(font) = ui
+																	.style_mut()
+																	.text_styles
+																	.get_mut(&style)
+																{
+																	font.size *= scale;
+																}
+															}
 														}
 														if let Some(color) = body_color {
 															ui.visuals_mut().override_text_color =
@@ -4006,35 +4078,64 @@ impl TimelineView {
 											let concealed =
 												crate::embeds::has_media_spoilers(message)
 													&& !media;
-											if !message.extra_content.components_v2 {
-												let previous_view = self.viewing;
-												// Unmarked attachments stay visible; only spoilered ones wait for the reveal.
-												for run in message
-													.attachments
-													.split(|a| {
-														concealed
-															&& crate::embeds::attachment_spoiler(a)
-													})
-													.filter(|run| !run.is_empty())
-												{
-													crate::attachments::show_subset(
-														ui,
-														message,
-														run,
-														avatars,
-														&mut self.viewing,
-														&mut self.opening,
-														&mut self.download,
-														&mut self.audio,
-														&mut self.video,
-														state.demo,
-														&mut surface,
-														crate::design::MessageCardSurface::Conversation,
-													);
-												}
-												if self.viewing != previous_view {
-													self.component_viewing = None;
-													self.embed_viewing = None;
+											if !message.extra_content.components_v2
+												&& !message.attachments.is_empty()
+											{
+												if self.classic.show_inline_media {
+													let previous_view = self.viewing;
+													// Unmarked attachments stay visible; only spoilered ones wait for the reveal.
+													for run in message
+														.attachments
+														.split(|a| {
+															concealed
+																&& crate::embeds::attachment_spoiler(
+																	a,
+																)
+														})
+														.filter(|run| !run.is_empty())
+													{
+														crate::attachments::show_subset(
+															ui,
+															message,
+															run,
+															avatars,
+															&mut self.viewing,
+															&mut self.opening,
+															&mut self.download,
+															&mut self.audio,
+															&mut self.video,
+															state.demo,
+															&mut surface,
+															crate::design::MessageCardSurface::Conversation,
+														);
+													}
+													if self.viewing != previous_view {
+														self.component_viewing = None;
+														self.embed_viewing = None;
+													}
+												} else {
+													for attachment in &message.attachments {
+														let link = ui
+															.add(
+																egui::Button::new(
+																	RichText::new(format!(
+																		"📎 {}",
+																		attachment.filename
+																	))
+																	.color(colors.link),
+																)
+																.frame(false),
+															)
+															.on_hover_cursor(
+																egui::CursorIcon::PointingHand,
+															);
+														surface.keep(&link);
+														if link.clicked()
+															&& let Some(url) = &attachment.media.url
+														{
+															self.opening = Some(url.clone());
+														}
+													}
 												}
 											}
 											if concealed {
@@ -4078,18 +4179,19 @@ impl TimelineView {
 												{
 													self.request_reply_target(poll);
 												}
-												if let Some(gif) = crate::embeds::show(
-													ui,
-													message,
-													&mut self.formatted,
-													avatars,
-													&mut self.opening,
-													&mut self.download,
-													profile,
-													state,
-													crate::design::MessageCardSurface::Conversation,
-													self.hide_media_links,
-												) {
+												if self.classic.show_embeds
+													&& let Some(gif) = crate::embeds::show(
+														ui,
+														message,
+														&mut self.formatted,
+														avatars,
+														&mut self.opening,
+														&mut self.download,
+														profile,
+														state,
+														crate::design::MessageCardSurface::Conversation,
+														self.hide_media_links,
+													) {
 													self.gif_favorite = Some(gif);
 												}
 												surface.exclude(egui::Rect::from_min_max(
@@ -4391,7 +4493,8 @@ impl TimelineView {
 										}
 									}
 									let reactions_top = ui.cursor().top();
-									if deleted {
+									if !self.classic.show_reactions {
+									} else if deleted {
 										crate::reactions::show_frozen(
 											ui,
 											state.reactions.display(message),
@@ -5124,8 +5227,12 @@ impl TimelineView {
 				.map(|(id, _)| (*id, inset - height)),
 			row => row.map(|(id, _)| (*id, inset)),
 		};
-		if selected_reply.is_some() {
-			state.reply = selected_reply.map(client_core::Reply::to);
+		if let Some(id) = selected_reply {
+			let mut reply = client_core::Reply::to(id);
+			if crate::interface_tweaks::on(ui.ctx(), extensions::InterfaceTweak::NoReplyMention) {
+				reply.mention = false;
+			}
+			state.reply = Some(reply);
 			self.reply_started = true;
 		}
 		let distance_from_bottom =
@@ -5390,6 +5497,7 @@ impl TimelineView {
 				self.unread_dismissed = Some(channel_latest);
 			}
 			if mark_read {
+				self.reset_unread_divider();
 				self.unread_dismissed = Some(channel_latest);
 				self.hold_read_ack = false;
 				self.mark_channel_read = state.selected;
@@ -11225,6 +11333,56 @@ mod tests {
 				"opening onto loaded history walked the tail {arrived:?}, settled at {settled}"
 			);
 		}
+	}
+
+	#[test]
+	fn read_channel_without_entry_never_shows_stale_divider_and_mark_read_clears_it() {
+		let ctx = egui::Context::default();
+		// Channel present with messages but omitted from READY.read_state.entries: Discord omits
+		// fully-read channels, so unread() returns Some(false) and no red divider must appear.
+		let mut state = loading_unread_channel(false);
+		state.freshness = model::Freshness::Fresh;
+		state.history_pending = false;
+		state
+			.apply_read_state(client_core::read_state::Event::Snapshot {
+				entries: Some(vec![]),
+				version: Some(2),
+				partial: false,
+			})
+			.unwrap();
+		state
+			.timeline
+			.insert(text_message(19), false, false)
+			.unwrap();
+		state
+			.timeline
+			.insert(text_message(20), false, false)
+			.unwrap();
+
+		let mut view = TimelineView::default();
+		let _ = banner_frame_bounds(&ctx, &mut view, &mut state, vec![], false, false);
+		assert!(
+			!view.has_unread_divider(),
+			"channel omitted from read_state must not display a stuck red New messages divider"
+		);
+
+		// When a real unread boundary exists, explicit Mark as read clears the divider immediately.
+		state
+			.apply_read_state(client_core::read_state::Event::Snapshot {
+				entries: Some(vec![(Id(20), Some(Id(19)), 1)]),
+				version: Some(3),
+				partial: false,
+			})
+			.unwrap();
+		view.unread_boundary = Some(Id(20));
+		assert!(view.has_unread_divider());
+		view.reset_unread_divider();
+		let _ = state.prepare_mark_channel_read(Id(20));
+		let _ = banner_frame_bounds(&ctx, &mut view, &mut state, vec![], false, false);
+		assert!(
+			!view.has_unread_divider(),
+			"marking the channel read must clear the red New messages divider"
+		);
 	}
 }
 

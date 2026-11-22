@@ -352,12 +352,19 @@ fn rows_at<'a>(
 		}
 		tree.push(Row::Category(category, count(&children)));
 		for channel in children {
-			append(
-				channel,
-				Slot::Tree,
-				collapsed.contains(&category.id),
-				&mut tree,
-			);
+			let voice_occupied = matches!(channel.kind, 2 | 13)
+				&& (state
+					.voice
+					.roster
+					.iter()
+					.any(|entry| entry.channel == channel.id)
+					|| state
+						.voice
+						.active
+						.as_ref()
+						.is_some_and(|call| call.channel == channel.id));
+			let hidden = collapsed.contains(&category.id) && !voice_occupied;
+			append(channel, Slot::Tree, hidden, &mut tree);
 		}
 	}
 	// Home keeps its heading even with no unpinned DMs: it carries the New Message action.
@@ -662,8 +669,20 @@ impl MessagingUi {
 				channel_rows.retain(|row| match row {
 					Row::Channel(_, _, true) => parent_kept,
 					Row::Channel(channel, ..) => {
+						let voice_occupied = matches!(channel.kind, 2 | 13)
+							&& (state
+								.voice
+								.roster
+								.iter()
+								.any(|entry| entry.channel == channel.id)
+								|| state
+									.voice
+									.active
+									.as_ref()
+									.is_some_and(|call| call.channel == channel.id));
 						parent_kept = focus == Some(Some(channel.id))
-							|| state.guild_channel_muted(channel.id) != Some(true);
+							|| voice_occupied || state.guild_channel_muted(channel.id)
+							!= Some(true);
 						parent_kept
 					}
 					_ => true,
@@ -688,7 +707,9 @@ impl MessagingUi {
 			let mut rows = Vec::with_capacity(channel_rows.len() + state.voice.roster.len());
 			for row in channel_rows {
 				let channel = match &row {
-					Row::Channel(channel, _, _) if channel.kind == 2 => Some(channel.id),
+					Row::Channel(channel, _, _) if matches!(channel.kind, 2 | 13) => {
+						Some(channel.id)
+					}
 					_ => None,
 				};
 				rows.push(row);
@@ -725,6 +746,48 @@ impl MessagingUi {
 			self.channel_cache.key = Some(key);
 		}
 		let colors = design::palette(ui);
+		if let Some(guild) = self.guild
+			&& crate::interface_tweaks::on(ui.ctx(), extensions::InterfaceTweak::MemberCount)
+			&& let Some(list) = state
+				.members
+				.as_ref()
+				.filter(|list| list.guild == Some(guild))
+		{
+			let online: u64 = list
+				.groups
+				.iter()
+				.filter(|(id, _)| id != "offline")
+				.map(|(_, count)| *count)
+				.sum();
+			let total: u64 = list
+				.groups
+				.iter()
+				.map(|(_, count)| *count)
+				.sum::<u64>()
+				.max(list.total);
+			if total > 0 {
+				egui::Frame::new()
+					.fill(colors.raised)
+					.corner_radius(6)
+					.inner_margin(egui::Margin::symmetric(10, 5))
+					.show(ui, |ui| {
+						ui.set_width((ui.available_width() - 4.0).max(0.0));
+						ui.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = 6.0;
+							let (dot, _) = ui
+								.allocate_exact_size(egui::Vec2::splat(7.0), egui::Sense::hover());
+							ui.painter()
+								.circle_filled(dot.center(), 3.5, colors.positive);
+							ui.label(
+								RichText::new(format!("{online} online · {total} members"))
+									.size(11.5)
+									.color(colors.muted),
+							);
+						});
+					});
+				ui.add_space(4.0);
+			}
+		}
 		let mut selected = None;
 		if self.guild.is_some() && self.channel_cache.rows.is_empty() {
 			ui.label(RichText::new(language.text("no-conversations")).color(colors.muted));
@@ -2993,5 +3056,115 @@ mod tests {
 				}
 			)]
 		));
+	}
+
+	#[test]
+	fn occupied_voice_and_stage_channels_stay_visible_under_collapsed_and_hidden_muted() {
+		let mut state = test_support::voice_demo_state();
+		let guild = Id(10);
+		let category = state
+			.channels
+			.iter()
+			.find(|c| c.guild == Some(guild) && c.kind == 4)
+			.expect("voice demo guild has a category")
+			.id;
+		let voice_id = Id(25);
+		let stage_id = Id(26);
+		for channel in &mut state.channels {
+			if channel.id == voice_id {
+				channel.kind = 2;
+				channel.parent_id = Some(category);
+			} else if channel.id == stage_id {
+				channel.kind = 13;
+				channel.parent_id = Some(category);
+			}
+		}
+		state.voice.active = None;
+		state.voice.roster.clear();
+		// Put a remote friend in each channel (voice + stage).
+		state.voice.roster.push(client_core::voice::RosterEntry {
+			guild,
+			channel: voice_id,
+			participant: client_core::voice::Participant {
+				user: Id(2),
+				muted: false,
+				deafened: false,
+				server_muted: false,
+				server_deafened: false,
+				video: false,
+				streaming: false,
+			},
+			member: None,
+		});
+		state.voice.roster.push(client_core::voice::RosterEntry {
+			guild,
+			channel: stage_id,
+			participant: client_core::voice::Participant {
+				user: Id(3),
+				muted: false,
+				deafened: false,
+				server_muted: false,
+				server_deafened: false,
+				video: false,
+				streaming: false,
+			},
+			member: None,
+		});
+		let _ = state.apply_notification_preferences(client_core::notifications::Event::Settings {
+			entries: vec![client_core::notifications::Setting {
+				overrides_known: true,
+				guild: Some(guild),
+				muted: Some(false),
+				mute_until: None,
+				level: Some(3),
+				suppress_everyone: Some(false),
+				suppress_roles: Some(false),
+				hide_muted_channels: Some(true),
+				channels: vec![
+					(voice_id, Some(true), Some(3)),
+					(stage_id, Some(true), Some(3)),
+				],
+				channel_mute_until: vec![],
+				flags: Some(0),
+				channel_flags: vec![],
+			}],
+			replace: false,
+		});
+		state.invalidate_navigation();
+
+		let mut view = MessagingUi {
+			guild: Some(guild),
+			..Default::default()
+		};
+		view.channel_preferences.collapsed_categories.push(category);
+		let ctx = egui::Context::default();
+		ctx.run_ui(egui::RawInput::default(), |ui| {
+			view.channel_list(ui, &mut state);
+		})
+		.drop_without_applying_deltas();
+
+		let has_channel = |target: Id| {
+			view.channel_cache.rows.iter().any(
+				|row| matches!(row, CachedRow::Channel(idx, _, _) if state.channels[*idx].id == target),
+			)
+		};
+		assert!(
+			has_channel(voice_id),
+			"occupied voice channel must stay visible under collapsed category + Hide Muted"
+		);
+		assert!(
+			has_channel(stage_id),
+			"occupied stage channel must stay visible under collapsed category + Hide Muted"
+		);
+		let participant_count = view
+			.channel_cache
+			.rows
+			.iter()
+			.filter(|row| matches!(row, CachedRow::Participant(_)))
+			.count();
+		assert!(
+			participant_count >= 2,
+			"roster participants in both voice and stage channels must be rendered"
+		);
 	}
 }

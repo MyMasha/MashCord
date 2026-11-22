@@ -62,6 +62,7 @@ pub struct Connection {
 	pub activity_observation: watch::Receiver<discord_gateway::ActivityObservation>,
 	pub activity_sharing: watch::Receiver<Result<Option<bool>, Failure>>,
 	pub activity_sharing_request: mpsc::Sender<bool>,
+	pub active_guilds: watch::Sender<[Option<model::Id>; 2]>,
 	typing_channel: Arc<AtomicU64>,
 	reconnect: Arc<tokio::sync::Notify>,
 	send_recovery_pending: std::cell::Cell<bool>,
@@ -285,6 +286,7 @@ impl Connection {
 			watch::channel(discord_gateway::ActivityObservation::Unconfirmed);
 		let (sharing_report, activity_sharing) = watch::channel(Ok(None));
 		let (activity_sharing_request, sharing_requests) = mpsc::channel(1);
+		let (active_guilds, active_guilds_receive) = watch::channel([None, None]);
 		let wake = ctx.clone();
 		let typing_channel = Arc::new(AtomicU64::new(0));
 		let active_typing = typing_channel.clone();
@@ -410,7 +412,7 @@ impl Connection {
                 let gateway_wake=wake.clone();
                 let activity_wake=wake.clone();
                 let mut gateway_task=AbortTask(tokio::spawn(async move {
-                    let error=discord_gateway::run_with_activity_recovery(secret,discord_gateway::GATEWAY_URL.to_owned(),member_receive,voice_receive,gateway_reconnect,(activity_receive,presence_receive,member_query_receive,spotify_receive,afk_receive),move |observation| {
+                    let error=discord_gateway::run_with_activity_recovery(secret,discord_gateway::GATEWAY_URL.to_owned(),member_receive,voice_receive,gateway_reconnect,(activity_receive,presence_receive,member_query_receive,spotify_receive,afk_receive,active_guilds_receive),move |observation| {
                         if activity_observed.send_if_modified(|current| { if *current == observation { false } else { *current = observation; true } }) { activity_wake.request_repaint(); }
                         Ok(())
                     },move |report| record_gateway_report(&report_slot, report),|event|{
@@ -960,6 +962,7 @@ impl Connection {
 			activity_observation,
 			activity_sharing,
 			activity_sharing_request,
+			active_guilds,
 			typing_channel,
 			reconnect,
 			send_recovery_pending: std::cell::Cell::new(false),

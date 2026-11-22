@@ -142,7 +142,9 @@ impl Runtime {
 		fixture: bool,
 	) -> Option<Alert> {
 		let live = !fixture && !state.demo && state.auth == AuthState::Authenticated;
-		let audible = live && ui.own_presence.status != PresenceStatus::DoNotDisturb;
+		let audible = live
+			&& !ui.classic.streamer_mode
+			&& ui.own_presence.status != PresenceStatus::DoNotDisturb;
 		let options = ui.notification_options;
 		let badges = platform::badge::supported() && options.unread_badge;
 		if options != self.options || (self.was_audible && !audible) {

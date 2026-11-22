@@ -30,8 +30,8 @@ pub(crate) fn normalize(frame: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
 	if starts.first().is_none_or(|&(start, _)| start != 0) {
 		return Err(INVALID);
 	}
-	let mut output = Vec::new();
-	let mut copied = 0;
+	let mut needs_rewrite = starts.iter().any(|&(pos, start)| start - pos != 4);
+	let mut rewritten_sps: Vec<Option<Vec<u8>>> = Vec::with_capacity(starts.len());
 	for (index, &(_, start)) in starts.iter().enumerate() {
 		let end = starts
 			.get(index + 1)
@@ -43,23 +43,33 @@ pub(crate) fn normalize(frame: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
 		if nal[0] & 31 == 7
 			&& let Some(rewritten) = rewrite(&nal[1..])?
 		{
-			output.extend_from_slice(&frame[copied..start + 1]);
-			output.extend_from_slice(&rewritten);
-			copied = end;
-			if output.len() > MAX_FRAME {
-				return Err(INVALID);
-			}
+			needs_rewrite = true;
+			rewritten_sps.push(Some(rewritten));
+		} else {
+			rewritten_sps.push(None);
 		}
 	}
-	if copied == 0 {
-		Ok(Cow::Borrowed(frame))
-	} else {
-		output.extend_from_slice(&frame[copied..]);
+	if !needs_rewrite {
+		return Ok(Cow::Borrowed(frame));
+	}
+	let mut output = Vec::with_capacity(frame.len() + starts.len());
+	for (index, (&(_, start), sps)) in starts.iter().zip(rewritten_sps).enumerate() {
+		let end = starts
+			.get(index + 1)
+			.map_or(frame.len(), |&(start, _)| start);
+		let nal = &frame[start..end];
+		output.extend_from_slice(&[0, 0, 0, 1]);
+		if let Some(rewritten) = sps {
+			output.push(nal[0]);
+			output.extend_from_slice(&rewritten);
+		} else {
+			output.extend_from_slice(nal);
+		}
 		if output.len() > MAX_FRAME {
 			return Err(INVALID);
 		}
-		Ok(Cow::Owned(output))
 	}
+	Ok(Cow::Owned(output))
 }
 
 struct Bits {
@@ -276,20 +286,21 @@ fn rewrite(escaped: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
 			if bits.at != bits.data.len() {
 				return Err(INVALID);
 			}
-			if reorder == 0 && buffering <= refs {
+			let max_dec = refs.max(1);
+			if reorder == 0 && buffering >= 1 && buffering <= max_dec {
 				return Ok(None);
 			}
 			start = values_start;
 			replacement.clear();
 			ue(&mut replacement, 0);
-			ue(&mut replacement, refs);
+			ue(&mut replacement, max_dec);
 		} else {
-			restrictions(&mut replacement, refs);
+			restrictions(&mut replacement, refs.max(1));
 		}
 	} else {
 		replacement.extend([false; 8]);
 		replacement.push(true);
-		restrictions(&mut replacement, refs);
+		restrictions(&mut replacement, refs.max(1));
 	}
 	if bits.at != bits.data.len() {
 		return Err(INVALID);
@@ -318,5 +329,22 @@ fn restrictions(bits: &mut Vec<bool>, refs: u32) {
 	bits.push(true); // motion_vectors_over_pic_boundaries_flag
 	for value in [2, 1, 16, 16, 0, refs] {
 		ue(bits, value);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn normalizes_three_byte_annex_b_start_codes_to_four_byte() {
+		let frame = [0, 0, 1, 0x68, 0xee, 0x3c, 0x80, 0, 0, 1, 0x65, 0x88, 0x84];
+		let normalized = normalize(&frame).unwrap();
+		assert_eq!(
+			normalized.as_ref(),
+			&[
+				0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80, 0, 0, 0, 1, 0x65, 0x88, 0x84
+			]
+		);
 	}
 }

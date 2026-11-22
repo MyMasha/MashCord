@@ -60,6 +60,12 @@ enum Notice {
 }
 struct Live {
 	context: Context,
+	settings: Settings,
+	user: Id,
+	peer: Option<Id>,
+	session: Zeroizing<String>,
+	identity: Arc<Identity>,
+	rtc: (Id, Id),
 	worker: Worker,
 	task: JoinHandle<()>,
 	events: watch::Receiver<Option<Notice>>,
@@ -67,7 +73,6 @@ struct Live {
 struct Closing {
 	context: Context,
 	started: Instant,
-	timed_out: bool,
 }
 struct SourceScan {
 	generation: u64,
@@ -158,7 +163,6 @@ impl Screen {
 			self.closing = Some(Closing {
 				context,
 				started: Instant::now(),
-				timed_out: false,
 			});
 			self.command = Some(Command::Voice(voice::Command::StopStream {
 				channel: context.channel,
@@ -196,25 +200,47 @@ impl Screen {
 			} => {
 				if let Some(pending) = &mut self.pending {
 					pending.rtc = Some((*rtc_server, *rtc_channel));
+				} else if let Some(live) = &mut self.live {
+					live.rtc = (*rtc_server, *rtc_channel);
 				}
 			}
 			screen::Event::Server { token, endpoint } => {
-				if self.live.is_some() {
-					let _ = token.take();
-					let _ = endpoint.take();
-					self.fail("Discord changed the active screen-share server");
-					return;
-				}
-				let Some(pending) = &mut self.pending else {
-					return;
-				};
+				// Discord sends endpoint: null briefly while allocating or migrating a stream
+				// server; wait for the follow-up update instead of failing the share.
 				let Some(endpoint) = endpoint.take() else {
 					let _ = token.take();
-					self.fail("Discord screen-share server is unavailable");
+					self.status = "Waiting for Discord screen-share server…".into();
 					return;
 				};
 				let Some(token) = token.take() else {
 					self.fail("Discord omitted the screen-share token");
+					return;
+				};
+				if let Some(live) = self.live.take() {
+					let context = live.context;
+					let settings = live.settings;
+					let user = live.user;
+					let peer = live.peer;
+					let session = live.session;
+					let identity = live.identity;
+					let rtc = live.rtc;
+					live.task.abort();
+					self.retiring = Some(live.worker.shutdown());
+					self.pending = Some(Pending {
+						context,
+						settings,
+						user,
+						peer,
+						session,
+						identity,
+						rtc: Some(rtc),
+						server: Some((token, endpoint)),
+						started: Instant::now(),
+					});
+					self.status = "Reconnecting screen-share server…".into();
+					return;
+				}
+				let Some(pending) = &mut self.pending else {
 					return;
 				};
 				pending.server = Some((token, endpoint));
@@ -501,8 +527,11 @@ impl Screen {
 		}
 		if let Some(live) = &self.live {
 			let on_channel = state.selected == Some(live.context.channel);
-			let shown = on_channel
-				&& ctx.input(|input| input.focused && !input.viewport().minimized.unwrap_or(false));
+			let shown = ui.voice_stream_popout
+				|| (on_channel
+					&& ctx.input(|input| {
+						input.focused && !input.viewport().minimized.unwrap_or(false)
+					}));
 			live.worker.set_preview_visible(shown);
 			ui.screen.preview_paused = !shown;
 			if !shown {
@@ -527,12 +556,11 @@ impl Screen {
 		}
 
 		if let Some(closing) = &mut self.closing {
-			if !closing.timed_out && closing.started.elapsed() >= SIGNAL_TIMEOUT {
-				closing.timed_out = true;
-				self.status = "Discord did not acknowledge stopping screen share; leave the call before sharing again".into();
+			if closing.started.elapsed() >= SIGNAL_TIMEOUT {
+				self.closing = None;
+				self.status = "Discord did not acknowledge stopping screen share".into();
 				self.toast = Some((ui::design::Level::Warning, self.status.clone()));
-			}
-			if !closing.timed_out {
+			} else {
 				ctx.request_repaint_after(SIGNAL_TIMEOUT.saturating_sub(closing.started.elapsed()));
 			}
 		}
@@ -583,7 +611,7 @@ impl Screen {
 		let (worker, video) = Worker::start(pending.settings, move || wake.request_repaint())?;
 		let (send, events) = watch::channel(None);
 		let wake = ctx.clone();
-		let identity = pending.identity;
+		let identity = pending.identity.clone();
 		let task = runtime.spawn(async move {
 			let (status_send, status_wake) = (send.clone(), wake.clone());
 			let result = discord_voice::run_stream(credentials, identity, video, move |event| {
@@ -617,6 +645,12 @@ impl Screen {
 		self.status = "Connecting screen-share transport…".into();
 		self.live = Some(Live {
 			context: pending.context,
+			settings: pending.settings,
+			user: pending.user,
+			peer: pending.peer,
+			session: pending.session,
+			identity: pending.identity,
+			rtc: (rtc_server, rtc_channel),
 			worker,
 			task,
 			events,
