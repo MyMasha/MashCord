@@ -514,7 +514,8 @@ impl Bridge {
 		self.picker = None;
 		self.theme_picker = None;
 		self.theme_preview = None;
-		self.pending.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
+		self.pending
+			.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
 		if let Some(host) = &mut self.host {
 			host.cancel();
 			if let Some((generation, Some(account))) = &self.scope {
@@ -607,7 +608,8 @@ impl Bridge {
 				})
 		}) {
 			self.host.as_mut().unwrap().cancel();
-			self.pending.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
+			self.pending
+				.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
 			self.message_events.clear();
 		}
 		while let Some((token, outcome)) = self.host.as_mut().unwrap().poll() {
@@ -2212,6 +2214,7 @@ mod tests {
 				manifest: catalog.manifest.clone(),
 			},
 			theme: None,
+			cover_image: None,
 			description: "Synthetic fixture",
 			download_bytes: 100,
 		};

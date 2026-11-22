@@ -1176,11 +1176,12 @@ impl Voice {
 				.set_gain(ui.voice_gain.input_percent, ui.voice_gain.output_percent);
 			let user_volumes = ui.voice_user_volumes();
 			let stream_volume = ui.voice_stream_volume();
-			let activity_threshold_db = ui
-				.voice_processing
-				.effective()
-				.sensitivity_db
-				.unwrap_or(-70);
+			let processing = ui.voice_processing.effective();
+			let activity_threshold_db = if processing.auto_sensitivity {
+				-65
+			} else {
+				processing.sensitivity_db.unwrap_or(-70)
+			};
 			live.controls.send_if_modified(|control| {
 				if control.muted == muted
 					&& control.deafened == deafened
@@ -1915,12 +1916,13 @@ impl Voice {
 				wake.request_repaint();
 			},
 		)?;
+		let initial_processing = ui.voice_processing.effective();
 		let (controls, control_receive) = watch::channel(Controls {
-			activity_threshold_db: ui
-				.voice_processing
-				.effective()
-				.sensitivity_db
-				.unwrap_or(-70),
+			activity_threshold_db: if initial_processing.auto_sensitivity {
+				-65
+			} else {
+				initial_processing.sensitivity_db.unwrap_or(-70)
+			},
 			muted: listen_only || ui.voice_push_to_talk,
 			camera: 0,
 			camera_rate: ui.voice_camera_rate,

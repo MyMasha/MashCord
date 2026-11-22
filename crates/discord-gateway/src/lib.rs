@@ -1332,6 +1332,7 @@ pub async fn run_with_activity(
 			member_queries: activity.2,
 			spotify: activity.3,
 			afk: activity.4,
+			active_guilds: watch::channel([None, None]).1,
 			observe: &observe,
 		}),
 		emit,
@@ -1355,6 +1356,7 @@ pub async fn run_with_activity_recovery(
 		watch::Receiver<[Option<client_core::member_search::Request>; 2]>,
 		watch::Receiver<Option<discord_protocol::spotify::Activity>>,
 		watch::Receiver<bool>,
+		watch::Receiver<[Option<Id>; 2]>,
 	),
 	observe: impl Fn(ActivityObservation) -> Result<(), Failure> + Sync,
 	report: impl Fn(Report) + Sync,
@@ -1371,6 +1373,7 @@ pub async fn run_with_activity_recovery(
 			member_queries: activity.2,
 			spotify: activity.3,
 			afk: activity.4,
+			active_guilds: activity.5,
 			observe: &observe,
 		}),
 		Some(&reconnect),
@@ -1387,6 +1390,7 @@ struct ActivityInput<'a> {
 	receiver: watch::Receiver<Option<discord_protocol::rpc::Activity>>,
 	own_presence: watch::Receiver<model::OwnPresence>,
 	afk: watch::Receiver<bool>,
+	active_guilds: watch::Receiver<[Option<Id>; 2]>,
 	observe: &'a (dyn Fn(ActivityObservation) -> Result<(), Failure> + Sync),
 }
 async fn run_inner(
@@ -1436,6 +1440,7 @@ async fn run_recoverable(
 		member_queries: watch::channel(Default::default()).1,
 		own_presence: watch::channel(model::OwnPresence::default()).1,
 		afk: watch::channel(false).1,
+		active_guilds: watch::channel([None, None]).1,
 		observe: &ignore_observation,
 	});
 	let site = SiteCell::default();
@@ -1533,12 +1538,14 @@ async fn run_session(
 	let mut presence_open = activity_enabled;
 	let mut afk_open = activity_enabled;
 	let mut spotify_open = activity_enabled;
+	let mut active_guilds_open = activity_enabled;
 	let ActivityInput {
 		receiver: activity,
 		spotify,
 		member_queries,
 		own_presence,
 		afk,
+		active_guilds,
 		observe,
 	} = activity;
 	let observe = *observe;
@@ -1712,12 +1719,73 @@ async fn run_session(
 		let mut subscriptions_open = true;
 		let mut queries_open = true;
 		let mut queries = member_search::Search::default();
+		let mut subscribed_guilds: Vec<Id> = Vec::new();
+		let mut sync_active_guilds = true;
 		outgoing_activity.reconnect();
 		loop {
 			site.set(Site::Local);
 			if activity_enabled && last_observation != Some(outgoing_activity.observation) {
 				observe(outgoing_activity.observation)?;
 				last_observation = Some(outgoing_activity.observation);
+			}
+			if ready_at.is_some() && sync_active_guilds {
+				let desired = *active_guilds.borrow_and_update();
+				let mut target: Vec<Id> = Vec::with_capacity(2);
+				for guild in desired.into_iter().flatten() {
+					if guild.0 != 0 && !target.contains(&guild) {
+						target.push(guild);
+					}
+				}
+				let mut failed = false;
+				for &guild in &target {
+					if !subscribed_guilds.contains(&guild) {
+						let already_member_open = active_members
+							.as_ref()
+							.is_some_and(|active| active.subscription.guild == guild);
+						if !already_member_open {
+							let packet = subscription_packet(guild, true, None, false);
+							if !matches!(
+								timeout(Duration::from_secs(5), socket.send(packet)).await,
+								Ok(Ok(()))
+							) {
+								failed = true;
+								break;
+							}
+						}
+						subscribed_guilds.push(guild);
+					}
+				}
+				if failed {
+					break;
+				}
+				let mut removed = Vec::new();
+				subscribed_guilds.retain(|guild| {
+					if target.contains(guild) {
+						true
+					} else {
+						removed.push(*guild);
+						false
+					}
+				});
+				for guild in removed {
+					let still_member_open = active_members
+						.as_ref()
+						.is_some_and(|active| active.subscription.guild == guild);
+					if !still_member_open {
+						let packet = subscription_packet(guild, false, None, false);
+						if !matches!(
+							timeout(Duration::from_secs(5), socket.send(packet)).await,
+							Ok(Ok(()))
+						) {
+							failed = true;
+							break;
+						}
+					}
+				}
+				if failed {
+					break;
+				}
+				sync_active_guilds = false;
 			}
 			if ready_at.is_some() && !sent_members {
 				let subscription = subscriptions.borrow_and_update().clone();
@@ -1736,11 +1804,12 @@ async fn run_session(
 					);
 					// The empty-channels frame is only the first guild subscribe. Sending it
 					// again replaces the open channel and drops the history stream.
-					let guild_open = active_members.as_ref().is_some_and(|active| {
-						active.subscription.guild == subscription.guild
-							&& !active.subscription.thread
-							&& !subscription.thread
-					});
+					let guild_open = subscribed_guilds.contains(&subscription.guild)
+						|| active_members.as_ref().is_some_and(|active| {
+							active.subscription.guild == subscription.guild
+								&& !active.subscription.thread
+								&& !subscription.thread
+						});
 					if !guild_open {
 						let typing = subscription_packet(subscription.guild, true, None, false);
 						if !matches!(
@@ -1868,6 +1937,10 @@ async fn run_session(
 					activity_open = changed.is_ok();
 					outgoing_activity.update(&activity.borrow_and_update())?;
 				}
+				changed = active_guilds.changed(), if active_guilds_open => {
+					active_guilds_open = changed.is_ok();
+					sync_active_guilds = true;
+				}
 				_ = tokio::time::sleep_until(activity_deadline.unwrap_or(ready_deadline)), if activity_deadline.is_some() => {
 					// Read the latest value even if a watch notification races the timer.
 					outgoing_activity.update_spotify(&spotify.borrow_and_update())?;
@@ -1971,7 +2044,8 @@ async fn run_session(
 								if retired_lists.len() == RETIRED_LISTS { retired_lists.remove(0); }
 								retired_lists.push((old.subscription.guild, old.subscription.list_id.clone(), old.wire_list.clone()));
 							}
-							if !matches!(timeout(Duration::from_secs(5),socket.send(subscription_packet(old.subscription.guild,false,None,old.subscription.thread))).await,Ok(Ok(()))) {break;}
+							let keep_guild = subscribed_guilds.contains(&old.subscription.guild);
+							if !matches!(timeout(Duration::from_secs(5),socket.send(subscription_packet(old.subscription.guild,keep_guild,None,old.subscription.thread))).await,Ok(Ok(()))) {break;}
 						}
 						members_deadline=None;
 					}
@@ -2054,6 +2128,7 @@ async fn run_session(
 										direct_presence=presence::Pending::default();
 										shared_presence=presence::Pending::shared();
 										active_members=None;members_deadline=None;sent_members = !subscriptions_open;
+										subscribed_guilds.clear();sync_active_guilds=true;
 										// A new session holds no channel ranges.
 										ranged = RangedGuilds::default();
 										let envelope = ready::decode(packet.d.get().as_bytes()).map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid READY identity or relationships"), ready::diagnose(packet.d.get().as_bytes())))?;
@@ -2110,7 +2185,7 @@ async fn run_session(
 										shared_presence.bootstrap_users=channels.iter().filter(|c|c.guild.is_none() && matches!(c.kind,1|3)).flat_map(|c|c.recipients.iter().map(|u|u.id)).filter(|id|!friends.as_ref().into_iter().flatten().any(|(u,_)|u.id==*id)).take(client_core::presence::MAX_DIRECT_PRESENCES).collect();
 										for (user,_) in friends.iter().flatten() { shared_presence.set_friend(user.id,true); }
 										for user in channels.iter().filter(|c|c.guild.is_none() && matches!(c.kind,1|3)).flat_map(|c|&c.recipients) { shared_presence.add_recipient(user.id); }
-										calls.allowed=channels.iter().filter(|c|(c.guild.is_none() && channel_events::private_call(c.kind,c.recipients.len())) || (c.guild.is_some() && c.kind==2)).map(|c|(c.id,c.guild)).collect();
+										calls.allowed=channels.iter().filter(|c|(c.guild.is_none() && channel_events::private_call(c.kind,c.recipients.len())) || (c.guild.is_some() && matches!(c.kind,2|13))).map(|c|(c.id,c.guild)).collect();
 										if was_ready { emit(Event::Resync)?; }
 										emit(Event::Interaction(client_core::interactions::Event::Session(state.session.clone().ok_or(Failure::Protocol)?)))?;
 										let notifications = ready.user_guild_settings.take().map(|snapshot| {
@@ -2185,10 +2260,12 @@ async fn run_session(
 											}
 										}
 										if !participants.is_empty() { emit(Event::Voice(client_core::voice::Event::Snapshot { partial: true, guild: None, participants }))?; }
-										calls.users.clear();
 									}
-									"RESUMED" => { emit(Event::Interaction(client_core::interactions::Event::Session(state.session.clone().ok_or(Failure::Protocol)?)))?; emit(Event::Resumed)?; state.failures = 0; ready_at = Some(Instant::now()); },
-									"CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" | "CHANNEL_INFO" | "VOICE_CHANNEL_START_TIME_UPDATE" | "VOICE_STATE_UPDATE" | "VOICE_SERVER_UPDATE" | "STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_UPDATE" | "STREAM_DELETE" => calls.dispatch(packet.t.as_deref().unwrap_or(""),packet.d.get().as_bytes(),owner_id,&emit)?,
+									"RESUMED" => { emit(Event::Interaction(client_core::interactions::Event::Session(state.session.clone().ok_or(Failure::Protocol)?)))?; emit(Event::Resumed)?; state.failures = 0; ready_at = Some(Instant::now()); sync_active_guilds = true; },
+									"CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" | "CHANNEL_INFO" | "VOICE_CHANNEL_START_TIME_UPDATE" | "VOICE_STATE_UPDATE" | "VOICE_SERVER_UPDATE" | "STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_UPDATE" | "STREAM_DELETE" => {
+										calls.dispatch(packet.t.as_deref().unwrap_or(""),packet.d.get().as_bytes(),owner_id,&emit)?;
+										if let Some(unpause)=calls.take_stream_unpause() && !matches!(timeout(Duration::from_secs(5),socket.send(unpause)).await,Ok(Ok(()))) {break;}
+									}
 									"THREAD_MEMBER_LIST_UPDATE" => {
 										if let Some(active) = &mut active_members {
 											match active.thread_update(packet.d.get().as_bytes()) {
@@ -2921,7 +2998,7 @@ mod tests {
 	                let result = run_inner(
 	                    Arc::new(SessionSecret::from_owner_input("synthetic-owner-session".into()).unwrap()),
 	                    "wss://gateway.discord.gg/".into(), watch::channel(None).1,
-	                    mpsc::channel(1).1, Some(ActivityInput { spotify: watch::channel(None).1, member_queries: watch::channel(Default::default()).1, receiver, own_presence: presence_receiver, afk: watch::channel(false).1, observe: &|value| { observations.send_replace(value); Ok(()) } }), |_| Ok(()), Some(&endpoint),
+	                    mpsc::channel(1).1, Some(ActivityInput { spotify: watch::channel(None).1, member_queries: watch::channel(Default::default()).1, receiver, own_presence: presence_receiver, afk: watch::channel(false).1, active_guilds: watch::channel([None, None]).1, observe: &|value| { observations.send_replace(value); Ok(()) } }), |_| Ok(()), Some(&endpoint),
 	                ).await;
 	                finished.send(()).unwrap();
 	                result

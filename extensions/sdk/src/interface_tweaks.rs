@@ -27,6 +27,20 @@ pub enum InterfaceTweak {
 	/// Double-clicking a message's blank space edits your own message or replies to someone
 	/// else's, in place of the double-click reaction.
 	DoubleClickReplyEdit,
+	/// Suppresses outgoing typing indicators so others do not see "is typing...".
+	SilentTyping,
+	/// Defaults reply mentions off (`@ OFF`) when starting a reply.
+	NoReplyMention,
+	/// Shows each member's `@username` beside their server nickname in chat headers.
+	ShowMeYourName,
+	/// Strips common tracking query parameters (`utm_*`, `si`, `fbclid`, `gclid`, etc.)
+	/// from links before sending messages.
+	ClearUrls,
+	/// Displays the server's total and online member count at the top of the channel sidebar.
+	MemberCount,
+	/// Shows a quick "Mark all read" control at the top of the server rail when unread
+	/// channels exist.
+	ReadAllNotifications,
 }
 
 /// Activation or panel output that sets the plugin's interface tweaks, preserving `Output`

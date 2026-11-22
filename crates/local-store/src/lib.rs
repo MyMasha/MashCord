@@ -75,12 +75,36 @@ pub struct AppPreferences {
 	#[serde(default)]
 	pub voice_processing: Option<model::voice_settings::VoiceProcessing>,
 	pub voice_push_to_talk: bool,
+	/// Milliseconds to keep Push-to-Talk open after releasing the key (0..=2000).
+	pub voice_ptt_release_delay_ms: u16,
+	/// Show floating top-left incoming call popup over other windows/games.
+	pub incoming_call_popup: bool,
 	pub voice_muted: bool,
 	pub voice_deafened: bool,
 	pub voice_input: Option<String>,
 	pub voice_output: Option<String>,
 	pub input_percent: u16,
 	pub output_percent: u16,
+	/// Chat message font scale percentage (75..=150).
+	pub chat_font_scale_percent: u16,
+	/// Extra vertical spacing in pixels between message groups (0..=24).
+	pub message_group_spacing: u8,
+	/// Minimize motion effects across animations, pulses and scrolling.
+	pub reduced_motion: bool,
+	/// Always underline links in chat messages.
+	pub always_underline_links: bool,
+	/// Show the explicit Send button in the message composer.
+	pub show_send_button: bool,
+	/// Render website embeds and rich previews on messages.
+	pub show_embeds: bool,
+	/// Render emoji reactions below messages.
+	pub show_reactions: bool,
+	/// Render inline image/video/audio media previews on messages.
+	pub show_inline_media: bool,
+	/// Suppress notifications, sounds and incoming call popups while streaming.
+	pub streamer_mode: bool,
+	/// Expose Copy ID actions in context menus.
+	pub developer_mode: bool,
 	/// Which GPU renders the window; applied on the next start.
 	pub gpu_preference: model::GpuPreference,
 	/// Preferred graphics API; applied on restart, with Automatic as a driver fallback.
@@ -138,12 +162,24 @@ impl Default for AppPreferences {
 			voice_noise_suppression: true,
 			voice_processing: Some(model::voice_settings::VoiceProcessing::default()),
 			voice_push_to_talk: false,
+			voice_ptt_release_delay_ms: 100,
+			incoming_call_popup: true,
 			voice_muted: false,
 			voice_deafened: false,
 			voice_input: None,
 			voice_output: None,
 			input_percent: 100,
 			output_percent: 100,
+			chat_font_scale_percent: 100,
+			message_group_spacing: 16,
+			reduced_motion: false,
+			always_underline_links: false,
+			show_send_button: true,
+			show_embeds: true,
+			show_reactions: true,
+			show_inline_media: true,
+			streamer_mode: false,
+			developer_mode: false,
 			gpu_preference: Default::default(),
 			graphics_api: Default::default(),
 			steady_refresh_rate: false,
@@ -173,6 +209,9 @@ impl AppPreferences {
 			&& self.blur <= 100
 			&& self.input_percent <= 200
 			&& self.output_percent <= 200
+			&& self.voice_ptt_release_delay_ms <= 2000
+			&& (75..=150).contains(&self.chat_font_scale_percent)
+			&& self.message_group_spacing <= 24
 			&& self
 				.voice_processing
 				.is_none_or(|value| value.custom.is_valid())

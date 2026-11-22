@@ -348,6 +348,35 @@ impl MessagingUi {
 					}
 					self.search.open = false;
 				}
+				if crate::interface_tweaks::on(
+					ui.ctx(),
+					extensions::InterfaceTweak::ReadAllNotifications,
+				) {
+					let has_unread = state
+						.channels
+						.iter()
+						.any(|c| state.unread(c.id) == Some(true));
+					let btn = ui
+						.add_enabled(
+							has_unread,
+							egui::Button::new(
+								egui::RichText::new(crate::i18n::translate("rail-read-all-short"))
+									.size(10.0)
+									.color(if has_unread {
+										colors.text_strong
+									} else {
+										colors.muted
+									}),
+							)
+							.fill(colors.raised)
+							.corner_radius(6)
+							.min_size(egui::vec2(46.0, 22.0)),
+						)
+						.on_hover_text(crate::i18n::translate("rail-read-all-tooltip"));
+					if btn.clicked() {
+						self.server_menu.mark_all_read_requested = true;
+					}
+				}
 				self.scroll
 					.attach(
 						ui,

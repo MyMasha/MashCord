@@ -87,9 +87,10 @@ pub(crate) fn bgra_to_yuv420(
 	let (luma, chroma_planes) = output.split_at_mut(width * height);
 	let bands = std::thread::available_parallelism()
 		.map_or(1, |count| count.get())
-		.clamp(1, 2)
+		.clamp(1, 8)
 		.min(height / 64)
 		.max(1);
+	let direct_1to1 = source_width == width && source_height == height;
 	// Even row counts keep every chroma row inside one band.
 	let band_rows = height.div_ceil(bands).next_multiple_of(2);
 	let (mut u, mut v): (&mut [u8], &mut [u8]) = match chroma {
@@ -119,6 +120,8 @@ pub(crate) fn bgra_to_yuv420(
 			};
 			let job = Band {
 				source: &frame.data,
+				stride: frame.stride,
+				direct_1to1,
 				columns: &columns,
 				rows: &rows,
 				width,
@@ -144,6 +147,8 @@ enum Out<'a> {
 
 struct Band<'a> {
 	source: &'a [u8],
+	stride: usize,
+	direct_1to1: bool,
 	columns: &'a Axis,
 	rows: &'a Axis,
 	width: usize,
@@ -155,6 +160,49 @@ struct Band<'a> {
 impl Band<'_> {
 	fn run(mut self) {
 		let width = self.width;
+		if self.direct_1to1 {
+			for pair in 0..self.luma.len() / width / 2 {
+				let row0 = &self.source[(self.first + pair * 2) * self.stride..];
+				let row1 = &self.source[(self.first + pair * 2 + 1) * self.stride..];
+				let luma_offset = pair * 2 * width;
+				let chroma_row = pair * width / 2;
+				for x in 0..width / 2 {
+					let p = x * 8;
+					let b00 = u32::from(row0[p]);
+					let g00 = u32::from(row0[p + 1]);
+					let r00 = u32::from(row0[p + 2]);
+					let b01 = u32::from(row0[p + 4]);
+					let g01 = u32::from(row0[p + 5]);
+					let r01 = u32::from(row0[p + 6]);
+					let b10 = u32::from(row1[p]);
+					let g10 = u32::from(row1[p + 1]);
+					let r10 = u32::from(row1[p + 2]);
+					let b11 = u32::from(row1[p + 4]);
+					let g11 = u32::from(row1[p + 5]);
+					let r11 = u32::from(row1[p + 6]);
+					self.luma[luma_offset + 2 * x] = luma([r00, g00, b00]);
+					self.luma[luma_offset + 2 * x + 1] = luma([r01, g01, b01]);
+					self.luma[luma_offset + width + 2 * x] = luma([r10, g10, b10]);
+					self.luma[luma_offset + width + 2 * x + 1] = luma([r11, g11, b11]);
+					let (u, v) = chroma([
+						(r00 + r01 + r10 + r11 + 2) >> 2,
+						(g00 + g01 + g10 + g11 + 2) >> 2,
+						(b00 + b01 + b10 + b11 + 2) >> 2,
+					]);
+					match &mut self.chroma {
+						Out::Interleaved(uv) => {
+							uv[2 * (chroma_row + x)] = u;
+							uv[2 * (chroma_row + x) + 1] = v;
+						}
+						Out::Planar(plane_u, plane_v) => {
+							plane_u[chroma_row + x] = u;
+							plane_v[chroma_row + x] = v;
+						}
+					}
+				}
+			}
+			return;
+		}
 		let mut top = vec![[0u32; 3]; width];
 		let mut bottom = vec![[0u32; 3]; width];
 		for pair in 0..self.luma.len() / width / 2 {
@@ -322,6 +370,8 @@ mod tests {
 			let (luma, uv) = single.split_at_mut(width * height);
 			Band {
 				source: &frame.data,
+				stride: frame.stride,
+				direct_1to1: false,
 				columns: &columns,
 				rows: &rows,
 				width,
@@ -331,6 +381,31 @@ mod tests {
 			}
 			.run();
 			assert!(banded == single);
+
+			// Verify 1:1 unscaled fast path matches general conversion bit-for-bit.
+			let mut native = solid(width as u32, height as u32, width * 4 + 16, [0; 4]);
+			for (index, byte) in native.data.iter_mut().enumerate() {
+				*byte = (index * 17 % 251) as u8;
+			}
+			let mut fast = vec![0; width * height * 3 / 2];
+			bgra_to_yuv420(&native, width, height, Chroma::Interleaved, &mut fast).unwrap();
+			let cols = Axis::new(width, width, width, 4);
+			let rows = Axis::new(height, height, height, native.stride);
+			let mut reference = vec![0; width * height * 3 / 2];
+			let (luma, uv) = reference.split_at_mut(width * height);
+			Band {
+				source: &native.data,
+				stride: native.stride,
+				direct_1to1: false,
+				columns: &cols,
+				rows: &rows,
+				width,
+				first: 0,
+				luma,
+				chroma: Out::Interleaved(uv),
+			}
+			.run();
+			assert!(fast == reference);
 		}
 	}
 }

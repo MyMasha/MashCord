@@ -74,12 +74,24 @@ impl Settings {
 				!= model::voice_settings::NoiseSuppression::Off,
 			voice_processing: Some(ui.voice_processing),
 			voice_push_to_talk: ui.voice_push_to_talk,
+			voice_ptt_release_delay_ms: ui.classic.voice_ptt_release_delay_ms,
+			incoming_call_popup: ui.classic.incoming_call_popup,
 			voice_muted: ui.voice_muted,
 			voice_deafened: ui.voice_deafened,
 			voice_input: ui.voice_input.clone(),
 			voice_output: ui.voice_output.clone(),
 			input_percent: ui.voice_gain.input_percent,
 			output_percent: ui.voice_gain.output_percent,
+			chat_font_scale_percent: ui.classic.chat_font_scale_percent,
+			message_group_spacing: ui.classic.message_group_spacing,
+			reduced_motion: ui.classic.reduced_motion,
+			always_underline_links: ui.classic.always_underline_links,
+			show_send_button: ui.classic.show_send_button,
+			show_embeds: ui.classic.show_embeds,
+			show_reactions: ui.classic.show_reactions,
+			show_inline_media: ui.classic.show_inline_media,
+			streamer_mode: ui.classic.streamer_mode,
+			developer_mode: ui.classic.developer_mode,
 			keybinds: ui.keybinds.clone(),
 			expanded_folders: ui.expanded_folders.clone(),
 			user_volumes: ui.voice_user_volume_overrides(),
@@ -132,12 +144,24 @@ impl Settings {
 			model::voice_settings::VoiceProcessing::from_legacy(value.voice_noise_suppression)
 		});
 		ui.voice_push_to_talk = value.voice_push_to_talk;
+		ui.classic.voice_ptt_release_delay_ms = value.voice_ptt_release_delay_ms;
+		ui.classic.incoming_call_popup = value.incoming_call_popup;
 		ui.voice_muted = value.voice_muted;
 		ui.voice_deafened = value.voice_deafened;
 		ui.voice_input.clone_from(&value.voice_input);
 		ui.voice_output.clone_from(&value.voice_output);
 		ui.voice_gain.input_percent = value.input_percent;
 		ui.voice_gain.output_percent = value.output_percent;
+		ui.classic.chat_font_scale_percent = value.chat_font_scale_percent;
+		ui.classic.message_group_spacing = value.message_group_spacing;
+		ui.classic.reduced_motion = value.reduced_motion;
+		ui.classic.always_underline_links = value.always_underline_links;
+		ui.classic.show_send_button = value.show_send_button;
+		ui.classic.show_embeds = value.show_embeds;
+		ui.classic.show_reactions = value.show_reactions;
+		ui.classic.show_inline_media = value.show_inline_media;
+		ui.classic.streamer_mode = value.streamer_mode;
+		ui.classic.developer_mode = value.developer_mode;
 		ui.keybinds = value.keybinds.clone();
 		ui.expanded_folders.clone_from(&value.expanded_folders);
 		ui.set_voice_user_volume_overrides(&value.user_volumes);

@@ -133,13 +133,13 @@ impl Page {
 			Self::Account => "my account profile logout",
 			Self::Profile => "profile edit display name about me bio pronouns color colour",
 			Self::General => {
-				"general windows macos linux login menu bar startup autostart automatically open minimized minimize close tray background title bar caption window buttons decorations borderless tiling graphics gpu adapter render discrete integrated hardware acceleration performance battery vrr variable refresh rate steady refresh rate g-sync gsync freesync adaptive sync flicker flickering steady frame rate fps vsync"
+				"general windows macos linux login menu bar startup autostart automatically open minimized minimize close tray background title bar caption window buttons decorations borderless tiling graphics gpu adapter render discrete integrated hardware acceleration performance battery vrr variable refresh rate steady refresh rate g-sync gsync freesync adaptive sync flicker flickering steady frame rate fps vsync streamer mode stream privacy developer mode copy id ids advanced"
 			}
 			Self::Appearance => {
-				"appearance customization font typography import ttf otf primary accent hex window effects transparency blur gradient names cosmetics decorations theme dark light system mode zoom scale layout sidebar width people members member list reset colour color preset"
+				"appearance customization accessibility font typography chat font scale size message group spacing reduced motion animations underline links import ttf otf primary accent hex window effects transparency blur gradient names cosmetics decorations theme dark light system mode zoom scale layout sidebar width people members member list reset colour color preset"
 			}
 			Self::Chat => {
-				"chat messages media reading animate animated gifs autoplay hide image links confirm confirmation external browser smooth scrolling scroll speed motion trackpad wheel hidden channels channel list reset emoji emojis nitro fake suggestions autocomplete locked emoticons chat box automatically convert"
+				"chat messages media embeds link previews reactions inline images attachments send button reading animate animated gifs autoplay hide image links confirm confirmation external browser smooth scrolling scroll speed motion trackpad wheel hidden channels channel list reset emoji emojis nitro fake suggestions autocomplete locked emoticons chat box automatically convert"
 			}
 			Self::MessagingPermissions => {
 				"messaging permissions spam filters direct messages dm friend requests personalized connected games"
@@ -151,7 +151,7 @@ impl Page {
 				"game activity playing osu status presence sharing registered games added current game detection detected process program executable rename wrong add hide last played"
 			}
 			Self::Voice => {
-				"voice video camera preview audio microphone speakers devices volume gain noise suppression push to talk"
+				"voice video camera preview audio microphone speakers devices volume gain noise suppression krisp rnnoise voice isolation sensitivity automatic push to talk release delay incoming call popup overlay"
 			}
 			Self::LanguageTime => {
 				"language time clock 12 hour 24 hour am pm format locale translation"
@@ -163,8 +163,12 @@ impl Page {
 			Self::Keybinds => {
 				"system keybinds keyboard shortcuts custom default formatting navigation"
 			}
-			Self::Extensions => "extensions plugins shop store catalog import community tools",
-			Self::Themes => "themes shop store catalog import community appearance colors",
+			Self::Extensions => {
+				"extensions plugins vencord betterdiscord equicord shop store catalog import community tools"
+			}
+			Self::Themes => {
+				"themes vencord betterdiscord equicord css shop store catalog import community appearance colors"
+			}
 		};
 		keywords.contains(query)
 			|| self.label(language).to_lowercase().contains(query)
@@ -1018,6 +1022,22 @@ impl MessagingUi {
 				&mut self.steady_refresh_rate,
 			);
 		});
+		let title = language.text("settings-streamer-and-advanced");
+		design::group(ui, &title, |ui| {
+			design::switch(
+				ui,
+				"settings-streamer-mode",
+				Some("settings-streamer-mode-description"),
+				&mut self.classic.streamer_mode,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"settings-developer-mode",
+				Some("settings-developer-mode-description"),
+				&mut self.classic.developer_mode,
+			);
+		});
 		design::card(ui, |ui| {
 			design::row(
 				ui,
@@ -1097,6 +1117,43 @@ impl MessagingUi {
 			&crate::i18n::translate("settings-appearance-settings-accent"),
 			|ui| {
 				self.primary_color_row(ui);
+			},
+		);
+		design::group(
+			ui,
+			&crate::i18n::translate("settings-appearance-accessibility"),
+			|ui| {
+				design::slider_row(
+					ui,
+					"settings-chat-font-scale",
+					Some("settings-chat-font-scale-description"),
+					&mut self.classic.chat_font_scale_percent,
+					75..=150,
+					"%",
+				);
+				ui.add_space(10.0);
+				design::slider_row(
+					ui,
+					"settings-message-group-spacing",
+					Some("settings-message-group-spacing-description"),
+					&mut self.classic.message_group_spacing,
+					0..=24,
+					" px",
+				);
+				design::card_divider(ui);
+				design::switch(
+					ui,
+					"settings-reduced-motion",
+					Some("settings-reduced-motion-description"),
+					&mut self.classic.reduced_motion,
+				);
+				design::card_divider(ui);
+				design::switch(
+					ui,
+					"settings-always-underline-links",
+					Some("settings-always-underline-links-description"),
+					&mut self.classic.always_underline_links,
+				);
 			},
 		);
 		design::group(
@@ -1186,12 +1243,41 @@ impl MessagingUi {
 	/// Shows device-local reading, composer and channel-list preferences.
 	fn chat_settings(&mut self, ui: &mut egui::Ui, demo: bool) {
 		self.chat_reading_settings(ui, demo);
+		design::group(ui, &crate::i18n::translate("settings-chat-display"), |ui| {
+			design::switch(
+				ui,
+				"settings-show-embeds",
+				Some("settings-show-embeds-description"),
+				&mut self.classic.show_embeds,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"settings-show-reactions",
+				Some("settings-show-reactions-description"),
+				&mut self.classic.show_reactions,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"settings-show-inline-media",
+				Some("settings-show-inline-media-description"),
+				&mut self.classic.show_inline_media,
+			);
+		});
 		design::group(ui, &crate::i18n::translate("settings-chat-box"), |ui| {
 			design::switch(
 				ui,
 				"settings-convert-emoticons",
 				Some("settings-convert-emoticons-description"),
 				&mut self.convert_emoticons,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"settings-show-send-button",
+				Some("settings-show-send-button-description"),
+				&mut self.classic.show_send_button,
 			);
 		});
 		design::group(

@@ -391,9 +391,14 @@ underrun/deafen, as the echo reference. Devices and encryption changes recreate
 the processor; mute transitions and dropped callback frames reset its history.
 Echo cancellation can be changed independently in Custom and is bypassed in Studio.
 No SDK account, model downloads or additional device access are needed.
-Optional digital automatic gain control follows denoising, with a maximum 20 dB gain;
-it never changes system microphone gain. Krisp SDK embedding requires a
-[commercial license](https://sdk-docs.krisp.ai/docs/licensing-information).
+Voice Isolation combines an 85 Hz high-pass filter, RNNoise neural denoising, a
+30 ms lookahead neural VAD / keyboard-impulse / adaptive-noise-floor gate, and
+post-gate digital automatic gain control (maximum 20 dB gain, bypassed while the
+gate is closed so background noise is not amplified). Automatic input sensitivity
+uses the local neural VAD and adaptive noise floor instead of a fixed dBFS cutoff;
+MashCord never changes system microphone gain. Krisp SDK embedding requires a
+[commercial license](https://sdk-docs.krisp.ai/docs/licensing-information) and is
+not bundled.
 
 The device-free debug command is `cargo run --locked -p discord-voice --example echo`.
 It checks synthetic delayed/reflected echo reduction and preservation of a local

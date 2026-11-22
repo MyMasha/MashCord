@@ -5153,3 +5153,114 @@ reading-chat-reading-settings-hide-ignored-messages = 무시한 사용자의 메
 # Context: reading_chat
 reading-chat-reading-settings-hide-ignored-messages-description = 무시한 작성자도 로컬 필터에 포함합니다. 관계 상태를 알 수 없으면 메시지를 숨기지 않습니다.
 
+
+# Context: streamer-mode
+streamer-mode-banner-text = 스트리머 모드가 켜져 있습니다 — 알림, 소리 및 수신 통화 팝업이 숨겨집니다.
+# Context: streamer-mode
+streamer-mode-disable = 끄기
+# Context: voice
+incoming-call-answer = 통화 받기
+# Context: voice
+incoming-call-silence = 로컬에서 무시 (발신자에게는 계속 벨이 울림)
+# Context: voice
+incoming-call-decline = 통화 거절
+# Context: voice
+popout-stream-action = 스트림 팝아웃
+# Context: voice
+popout-stream-hint = 스트림을 크기 조절 가능한 별도 창으로 열어 채팅을 보면서 다른 모니터로 옮길 수 있습니다.
+# Context: voice
+popout-return-main = 스트림을 기본 창으로 되돌리기
+# Context: voice
+popout-return-main-hint = 분리된 스트림을 MashCord 통화 화면으로 다시 도킹합니다.
+# Context: voice
+popout-always-on-top = 항상 위에 표시
+# Context: voice
+popout-pin-hint = 스트림 창을 다른 창 위에 고정합니다.
+# Context: voice
+popout-unpin-hint = 다른 창이 스트림 창 위에 올라오도록 허용합니다.
+# Context: voice
+popout-in-separate-window = 별도 창에서 스트림 재생 중
+# Context: voice
+call-chevron-expand = 통화 화면 펼치기
+# Context: voice
+call-chevron-expand-tip = 통화와 스트림을 대화 영역 전체로 펼칩니다.
+# Context: voice
+call-chevron-show-chat = 채팅 표시
+# Context: voice
+call-chevron-collapse-tip = 통화 화면을 접어 아래 대화를 표시합니다.
+# Context: voice
+call-chevron-expand-stage = 스트림 화면 넓히기
+# Context: voice
+call-chevron-hide-voice-chat = 음성 텍스트 채팅 창을 숨겨 스트림을 넓힙니다.
+# Context: voice
+call-chevron-show-voice-chat = 스트림 옆에 음성 텍스트 채팅 창을 표시합니다.
+# Context: voice
+voice-auto-sensitivity = 입력 감도 자동 결정
+# Context: voice
+voice-auto-sensitivity-description = 고정 dBFS 임계값 대신 로컬 신경망 음성 감지기와 적응형 잡음 기준을 사용합니다.
+# Context: voice
+voice-ptt-release-delay = 눌러서 말하기 해제 지연
+# Context: voice
+voice-ptt-release-delay-description = 눌러서 말하기 키를 놓은 뒤에도 잠시 마이크를 열어 문장 끝이 잘리지 않게 합니다.
+# Context: voice
+voice-incoming-call-popup = 왼쪽 상단 수신 통화 오버레이 팝업
+# Context: voice
+voice-incoming-call-popup-description = 게임 중이거나 트레이에 숨겨진 상태에서도 왼쪽 상단에 수락 / 무시 / 거절 팝업을 항상 위에 표시합니다.
+# Context: developer-mode
+developer-copy-author-id = 사용자 ID 복사
+# Context: extensions
+rail-read-all-short = 모두 읽음
+# Context: extensions
+rail-read-all-tooltip = 모든 서버와 다이렉트 메시지를 읽음으로 표시합니다 (ReadAllNotificationsButton).
+# Context: settings
+settings-streamer-and-advanced = 스트리머 및 고급
+# Context: settings
+settings-streamer-mode = 스트리머 모드
+# Context: settings
+settings-streamer-mode-description = 화면 공유나 방송 중 데스크톱 알림, 알림음, 수신 통화 팝업을 숨깁니다.
+# Context: settings
+settings-developer-mode = 개발자 모드
+# Context: settings
+settings-developer-mode-description = 메시지 및 컨텍스트 메뉴에 사용자 ID 복사 같은 빠른 ID 복사 동작을 추가합니다.
+# Context: settings
+settings-appearance-accessibility = 접근성 및 채팅 크기
+# Context: settings
+settings-chat-font-scale = 채팅 글꼴 크기
+# Context: settings
+settings-chat-font-scale-description = 사이드바나 상단 바 크기는 유지한 채 대화 메시지 글자 크기만 조절합니다.
+# Context: settings
+settings-message-group-spacing = 메시지 그룹 간격
+# Context: settings
+settings-message-group-spacing-description = 서로 다른 작성자 메시지 그룹 사이의 세로 여백을 조절합니다.
+# Context: settings
+settings-reduced-motion = 동작 줄이기 활성화
+# Context: settings
+settings-reduced-motion-description = 통화와 채팅의 맥박 애니메이션 및 움직이는 표시를 줄입니다.
+# Context: settings
+settings-always-underline-links = 항상 링크에 밑줄 표시
+# Context: settings
+settings-always-underline-links-description = 메시지 내 클릭 가능한 링크를 더 잘 알아볼 수 있도록 항상 밑줄을 표시합니다.
+# Context: settings
+settings-chat-display = 채팅 표시
+# Context: settings
+settings-show-embeds = 웹사이트 미리보기 및 링크 임베드 표시
+# Context: settings
+settings-show-embeds-description = URL이 포함된 메시지 아래에 링크 미리보기 카드를 표시합니다.
+# Context: settings
+settings-show-reactions = 메시지에 이모지 반응 표시
+# Context: settings
+settings-show-reactions-description = 메시지 아래에 반응 배지를 표시하여 반응을 확인하고 토글할 수 있습니다.
+# Context: settings
+settings-show-inline-media = 이미지, 동영상 및 인라인 첨부 파일 표시
+# Context: settings
+settings-show-inline-media-description = 업로드된 이미지, 동영상, 미디어 미리보기를 채팅 타임라인에 바로 표시합니다.
+# Context: settings
+settings-show-send-button = 메시지 보내기 버튼 표시
+# Context: settings
+settings-show-send-button-description = Enter 전송 외에 메시지 입력창에 별도의 보내기 버튼을 표시합니다.
+# Context: extensions
+extensions-filter-all = 전체
+# Context: extensions
+extensions-filter-installed = 설치됨
+# Context: extensions
+extensions-filter-native = 기본

@@ -417,8 +417,9 @@ fn encode_loop(
 			keyframe.load(Ordering::Acquire),
 		)?;
 		// Local capture remains available while alone; only secure media is encoded or queued.
+		// Keep the encoder warm across brief DAVE transitions (rekeys/viewer joins) instead of
+		// tearing down the hardware MFT on every short pause.
 		if !ready.load(Ordering::Acquire) {
-			encoding = None;
 			keyframe.store(true, Ordering::Release);
 			continue;
 		}
@@ -569,16 +570,16 @@ impl ScreenEncoder {
 			self.bitrate = bitrate;
 			return Ok(false);
 		}
+		if !software_rate_change(self.bitrate, bitrate) {
+			return Ok(false);
+		}
 		if self.hardware.is_none() {
 			// OpenH264 exposes no safe runtime bitrate setter, and a restart costs an IDR:
 			// follow only large moves so gradual recovery cannot cause a keyframe per second.
-			if !software_rate_change(self.bitrate, bitrate) {
-				return Ok(false);
-			}
 			self.software = Some(encoder(self.settings, bitrate)?);
 			self.bitrate = bitrate;
 		} else {
-			// Reopen native encoders that refuse a live rate change at the target rate.
+			// Reopen native encoders that refuse a live rate change only on large moves.
 			// Release scarce hardware sessions before requesting their replacement.
 			self.hardware = None;
 			*self = Self::new(self.settings, bitrate)?;
@@ -670,6 +671,7 @@ pub(super) fn encoder(settings: Settings, bitrate: u32) -> Result<Encoder, &'sta
 		.max_frame_rate(FrameRate::from_hz(settings.fps as f32))
 		.usage_type(UsageType::ScreenContentRealTime)
 		.rate_control_mode(RateControlMode::Bitrate)
+		.skip_frames(false)
 		.complexity(if cfg!(target_os = "windows") {
 			Complexity::Low
 		} else {
@@ -682,7 +684,7 @@ pub(super) fn encoder(settings: Settings, bitrate: u32) -> Result<Encoder, &'sta
 }
 
 fn encoder_threads() -> u16 {
-	std::thread::available_parallelism().map_or(2, |count| count.get().clamp(2, 4) as u16)
+	std::thread::available_parallelism().map_or(2, |count| count.get().clamp(2, 8) as u16)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -784,7 +786,12 @@ fn preview_frame_scaled(frame: &RawFrame) -> Result<image::RgbaImage, &'static s
 		let (dst_pixels, _) = row.as_chunks_mut::<4>();
 		for (dx, dst) in dst_pixels.iter_mut().enumerate() {
 			let offset = dx * step_usize * 4;
-			*dst = [src_row[offset + 2], src_row[offset + 1], src_row[offset], 255];
+			*dst = [
+				src_row[offset + 2],
+				src_row[offset + 1],
+				src_row[offset],
+				255,
+			];
 		}
 	}
 	Ok(image)

@@ -278,10 +278,49 @@ struct ProfileImage {
 
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u32 = 10 * 60;
 
+/// Device-local classic Discord preferences whose defaults are non-zero (`true` / `100%` / `16 px`),
+/// kept in a dedicated struct so `MessagingUi::default()` preserves valid defaults in tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassicPreferences {
+	pub voice_ptt_release_delay_ms: u16,
+	pub incoming_call_popup: bool,
+	pub chat_font_scale_percent: u16,
+	pub message_group_spacing: u8,
+	pub reduced_motion: bool,
+	pub always_underline_links: bool,
+	pub show_send_button: bool,
+	pub show_embeds: bool,
+	pub show_reactions: bool,
+	pub show_inline_media: bool,
+	pub streamer_mode: bool,
+	pub developer_mode: bool,
+}
+
+impl Default for ClassicPreferences {
+	fn default() -> Self {
+		Self {
+			voice_ptt_release_delay_ms: 100,
+			incoming_call_popup: true,
+			chat_font_scale_percent: 100,
+			message_group_spacing: 16,
+			reduced_motion: false,
+			always_underline_links: false,
+			show_send_button: true,
+			show_embeds: true,
+			show_reactions: true,
+			show_inline_media: true,
+			streamer_mode: false,
+			developer_mode: false,
+		}
+	}
+}
+
 #[derive(Default)]
 pub struct MessagingUi {
 	/// Interface tweaks switched on by enabled plugins.
 	interface_tweaks: std::sync::Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>,
+	/// Device-local classic Discord preferences (Streamer Mode, Developer Mode, Accessibility, etc.).
+	pub classic: ClassicPreferences,
 	poll_creator: polls::Creator,
 	pub language: i18n::Language,
 	forwarding: forwarding::ForwardDialog,
@@ -535,6 +574,10 @@ pub struct MessagingUi {
 	pub voice_chat_open: bool,
 	/// Session-only expansion of the DM call stage to full panel height (hiding chat below).
 	pub dm_call_expanded: bool,
+	/// Session-only detachment of the active watched or shared stream into a secondary OS window.
+	pub voice_stream_popout: bool,
+	/// Pin the detached stream window above other windows.
+	pub voice_stream_popout_always_on_top: bool,
 	/// Tile click to start (`Some(user)`) or stop (`None`) watching, applied by the stage.
 	watch_request: Option<Option<Id>>,
 	ring_request: Option<(Id, u64, Id, bool)>,
@@ -708,6 +751,73 @@ fn mention_switch(ui: &mut egui::Ui, colors: &design::Palette, on: &mut bool) {
 enum MentionWrite {
 	Inserted,
 	DidNotFit,
+}
+
+fn is_tracking_param(key: &str) -> bool {
+	let lower = key.to_ascii_lowercase();
+	lower.starts_with("utm_")
+		|| matches!(
+			lower.as_str(),
+			"fbclid"
+				| "gclid" | "dclid"
+				| "msclkid" | "yclid"
+				| "si" | "igshid"
+				| "mc_cid" | "mc_eid"
+				| "ref_src" | "ref_url"
+				| "spm" | "feature"
+		)
+}
+
+/// Removes common tracking query parameters from `http://` and `https://` URLs while
+/// preserving surrounding text, non-tracking parameters, and `#fragments`.
+pub(crate) fn strip_tracking_urls(input: &str) -> String {
+	if !input.contains("http://") && !input.contains("https://") {
+		return input.to_owned();
+	}
+	let mut out = String::with_capacity(input.len());
+	let mut rest = input;
+	while let Some(pos) = rest
+		.find("http://")
+		.into_iter()
+		.chain(rest.find("https://"))
+		.min()
+	{
+		out.push_str(&rest[..pos]);
+		let tail = &rest[pos..];
+		let end = tail
+			.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+			.unwrap_or(tail.len());
+		let token = &tail[..end];
+		let trimmed = token.trim_end_matches([')', ']', ',', ';', '.']);
+		let suffix = &token[trimmed.len()..];
+		if let Some(q_idx) = trimmed.find('?') {
+			let base = &trimmed[..q_idx];
+			let after_q = &trimmed[q_idx + 1..];
+			let (query, fragment) = match after_q.find('#') {
+				Some(h) => (&after_q[..h], &after_q[h..]),
+				None => (after_q, ""),
+			};
+			let kept: Vec<&str> = query
+				.split('&')
+				.filter(|pair| {
+					!pair.is_empty()
+						&& !is_tracking_param(pair.split('=').next().unwrap_or_default())
+				})
+				.collect();
+			out.push_str(base);
+			if !kept.is_empty() {
+				out.push('?');
+				out.push_str(&kept.join("&"));
+			}
+			out.push_str(fragment);
+		} else {
+			out.push_str(trimmed);
+		}
+		out.push_str(suffix);
+		rest = &tail[end..];
+	}
+	out.push_str(rest);
+	out
 }
 
 impl MessagingUi {
@@ -1311,6 +1421,7 @@ impl MessagingUi {
 			tray_available: self.tray_available,
 			tray_status: self.tray_status,
 			// Device-level chat filters belong to the device, not to the account being cleared.
+			classic: self.classic,
 			hide_blocked_messages: self.hide_blocked_messages,
 			hide_ignored_messages: self.hide_ignored_messages,
 			startup_enabled: self.startup_enabled,
@@ -1329,6 +1440,15 @@ impl MessagingUi {
 			..Self::default()
 		};
 		self.timeline.video.fullscreen_request = video_fullscreen_request;
+	}
+	/// The server currently displayed in the sidebar or owning the selected channel.
+	pub fn viewed_guild(&self, state: &State) -> Option<Id> {
+		self.guild.or_else(|| {
+			state
+				.selected
+				.and_then(|id| state.channel(id))
+				.and_then(|channel| channel.guild)
+		})
 	}
 	pub fn restore_channel_preferences(&mut self, preferences: model::ChannelPreferences) {
 		if !self.channel_preferences_changed && preferences.is_valid() {
@@ -3213,9 +3333,17 @@ impl MessagingUi {
 				Some((state.generation, channel, assets, draft.to_owned()));
 			return;
 		}
-		let original_draft = if self.convert_emoticons {
+		let clear_urls = self.interface_tweak_on(extensions::InterfaceTweak::ClearUrls);
+		let original_draft = if self.convert_emoticons || clear_urls {
 			state.drafts.get_mut(&channel).map(|draft| {
-				let converted = emoticons::convert(draft);
+				let mut converted = if self.convert_emoticons {
+					emoticons::convert(draft)
+				} else {
+					draft.clone()
+				};
+				if clear_urls {
+					converted = strip_tracking_urls(&converted);
+				}
 				std::mem::replace(draft, converted)
 			})
 		} else {
@@ -3231,6 +3359,7 @@ impl MessagingUi {
 			// Consume this selection once, before desktop dispatch.
 			self.stage_pending_upload(ctx, &command);
 			self.timeline.follow_latest(state);
+			self.timeline.reset_unread_divider();
 			commands.push(command);
 		} else if let Some(original) = original_draft {
 			state.drafts.insert(channel, original);
@@ -3986,8 +4115,8 @@ impl MessagingUi {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let mut actions = None;
                         column(ui, "end", &mut |ui| {
-                        let send_button = ui
-                            .add_enabled_ui(can_send, |ui| {
+                        let send_clicked = if self.classic.show_send_button || editing_here || application_command {
+                            ui.add_enabled_ui(can_send, |ui| {
                                 icons::button(
                                     ui,
                                     icons::Icon::Send,
@@ -3995,8 +4124,12 @@ impl MessagingUi {
                                     &crate::i18n::translate_if_key(if editing_here { "lib-ime-updates-text-save-edit" } else if application_command { "lib-ime-updates-text-send-command" } else { "lib-ime-updates-text-send-message" }),
                                 )
                             })
-                            .inner;
-                        let send = enter || send_button.clicked();
+                            .inner
+                            .clicked()
+                        } else {
+                            false
+                        };
+                        let send = enter || send_clicked;
                         if count_before + 200 >= max_content {
                             ui.label(
                                 RichText::new(format!("{}", max_content.saturating_sub(count_before)))
@@ -4023,7 +4156,7 @@ impl MessagingUi {
                             Some(emoji_picker::Pick::Sticker(sticker)) => {
                                 if editing_here { state.status = "Finish or cancel the edit before sending a sticker."; }
                                 else if self.upload_busy { state.status = "Wait for the upload before sending a sticker."; }
-                                else if let Some(command) = state.prepare_sticker_send(&sticker) { self.timeline.follow_latest(state); commands.push(command); }
+                                else if let Some(command) = state.prepare_sticker_send(&sticker) { self.timeline.follow_latest(state); self.timeline.reset_unread_divider(); commands.push(command); }
                                 None
                             },
                             Some(emoji_picker::Pick::Send(url)) => {
@@ -4044,6 +4177,7 @@ impl MessagingUi {
                                     }
                                     if let Some(command) = command {
                                         self.timeline.follow_latest(state);
+                                        self.timeline.reset_unread_divider();
                                         commands.push(command);
                                     }
                                 }
@@ -4348,8 +4482,11 @@ impl MessagingUi {
                                 self.clear_draft(state, channel);
                             } else {
                                 self.draft_changes.push(channel);
-                                // Tell the conversation, as the official client does.
+                                // Tell the conversation, unless the SilentTyping plugin tweak is active.
                                 if edit.changed()
+                                    && !self.interface_tweak_on(
+                                        extensions::InterfaceTweak::SilentTyping,
+                                    )
                                     && let Some(command) =
                                         state.prepare_typing(channel, std::time::Instant::now())
                                 {
@@ -5320,23 +5457,41 @@ impl MessagingUi {
 		{
 			commands.push(command);
 		}
-		if let Some(guild) = self.server_menu.mark_read_requested.take()
-			&& let Some(command) = state.prepare_mark_guild_read(guild)
-		{
-			commands.push(command);
+		if let Some(guild) = self.server_menu.mark_read_requested.take() {
+			if state
+				.selected
+				.and_then(|id| state.channel(id))
+				.is_some_and(|c| c.guild == Some(guild))
+			{
+				self.timeline.reset_unread_divider();
+			}
+			if let Some(command) = state.prepare_mark_guild_read(guild) {
+				commands.push(command);
+			}
 		}
-		if std::mem::take(&mut self.server_menu.mark_all_read_requested)
-			&& let Some(command) = state.prepare_mark_all_read()
-		{
-			commands.push(command);
+		if std::mem::take(&mut self.server_menu.mark_all_read_requested) {
+			self.timeline.reset_unread_divider();
+			if let Some(command) = state.prepare_mark_all_read() {
+				commands.push(command);
+			}
 		}
 		if let Some(command) = state.continue_mark_all_read() {
 			commands.push(command);
 		}
+		// Reset transient call-stage expansion and stream pop-out once the call/stream ends.
+		if self.dm_call_stage(state).is_none() {
+			self.dm_call_expanded = false;
+		}
+		let has_popout_stream = state.voice.active.as_ref().is_some_and(|call| {
+			call.phase != client_core::voice::Phase::Failed && call.watching.is_some()
+		}) || self.screen.busy;
+		if !has_popout_stream {
+			self.voice_stream_popout = false;
+		}
 		let selected_voice = state
 			.selected
 			.and_then(|id| state.channel(id))
-			.is_some_and(|c| c.kind == 2);
+			.is_some_and(|c| matches!(c.kind, 2 | 13));
 		let selected_forum = state.selected.is_some_and(|id| state.is_forum(id));
 		if let Some(id) = state.posting.created.take()
 			&& let Some(command) = state.select(id)
@@ -5555,6 +5710,61 @@ impl MessagingUi {
 					);
 				}
 				self.startup_warnings_toasted = (state.generation, warnings);
+				if self.classic.reduced_motion {
+					self.avatars.set_animation(false);
+				}
+				if self.classic.streamer_mode {
+					egui::Panel::top("streamer-mode-banner")
+						.show_separator_line(false)
+						.frame(
+							egui::Frame::new()
+								.fill(egui::Color32::from_rgb(88, 52, 168))
+								.inner_margin(egui::Margin::symmetric(16, 6)),
+						)
+						.show(ui, |ui| {
+							ui.horizontal(|ui| {
+								ui.label(
+									design::medium(
+										ui,
+										crate::i18n::translate("streamer-mode-banner-text"),
+										13.0,
+									)
+									.color(egui::Color32::WHITE),
+								);
+								ui.with_layout(
+									egui::Layout::right_to_left(egui::Align::Center),
+									|ui| {
+										if ui
+											.add(
+												egui::Button::new(
+													RichText::new(crate::i18n::translate(
+														"streamer-mode-disable",
+													))
+													.size(12.0)
+													.color(egui::Color32::WHITE),
+												)
+												.fill(egui::Color32::from_white_alpha(32))
+												.corner_radius(6),
+											)
+											.clicked()
+										{
+											self.classic.streamer_mode = false;
+										}
+									},
+								);
+							});
+						});
+				}
+				if search_open {
+					self.dm_call_expanded = false;
+				}
+				if self.dm_call_expanded
+					&& self.voice_focus.is_none()
+					&& !settings_open
+					&& ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+				{
+					self.dm_call_expanded = false;
+				}
 				if state.selected.is_none() && self.guild.is_none() {
 					self.call_bar(ui, state, &mut commands, None);
 					self.timeline.download.show_status(ui);
@@ -5760,12 +5970,14 @@ impl MessagingUi {
 						self.timeline.hide_blocked_messages = self.hide_blocked_messages;
 						self.timeline.hide_ignored_messages = self.hide_ignored_messages;
 						self.timeline.compact_messages = self.reading_preferences.compact_messages;
+						self.timeline.classic = self.classic;
 						self.timeline.double_click_reaction = self
 							.reading_preferences
 							.double_click_reaction_enabled
 							.then_some(self.reading_preferences.double_click_emoji());
 						self.timeline.instant_scrolling =
-							!self.reading_preferences.smooth_scrolling;
+							!self.reading_preferences.smooth_scrolling
+								|| self.classic.reduced_motion;
 						self.timeline.extension_actions = self.extensions.message_actions();
 						self.timeline.quick_reactions =
 							Some(self.reaction_picker.quick_reactions(state));
@@ -6117,8 +6329,30 @@ impl MessagingUi {
 		if !settings_open && let Some(command) = state.prepare_forum_visit_read() {
 			commands.push(command);
 		}
+		if !settings_open
+			&& !self.switcher.is_open()
+			&& self.editing.is_none()
+			&& self.deleting.is_none()
+			&& state.reply.is_none()
+			&& self.voice_focus.is_none()
+			&& self.profile.open_user().is_none()
+			&& !self.search.open
+			&& !egui::Popup::is_any_open(&ctx)
+			&& state.selected.is_some()
+			&& (self.timeline.has_unread_divider()
+				|| state
+					.selected
+					.is_some_and(|ch| state.unread(ch) == Some(true)))
+			&& ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+		{
+			self.timeline.reset_unread_divider();
+			self.timeline.mark_channel_read = state.selected;
+		}
 		if let Some(channel) = self.timeline.mark_channel_read.take() {
 			self.timeline.mark_read = None;
+			if state.selected == Some(channel) {
+				self.timeline.reset_unread_divider();
+			}
 			if let Some(command) = state.prepare_mark_channel_read(channel) {
 				commands.push(command);
 			}
@@ -6471,6 +6705,24 @@ mod composer_tests {
 		// Account filters are device preferences; clearing one account must not turn them off.
 		assert!(ui.hide_blocked_messages && ui.hide_ignored_messages);
 		assert!(!ui.open_log_folder_requested);
+	}
+
+	#[test]
+	fn clear_urls_strips_tracking_params_and_preserves_functional_query() {
+		assert_eq!(
+			strip_tracking_urls(
+				"Look at https://youtu.be/abc123?si=trackme&t=42#top and (https://example.com/item?utm_source=x&fbclid=y&id=7)."
+			),
+			"Look at https://youtu.be/abc123?t=42#top and (https://example.com/item?id=7)."
+		);
+		assert_eq!(
+			strip_tracking_urls("https://example.com/post?utm_medium=social&gclid=123"),
+			"https://example.com/post"
+		);
+		assert_eq!(
+			strip_tracking_urls("plain text without links"),
+			"plain text without links"
+		);
 	}
 
 	#[test]

@@ -607,14 +607,6 @@ impl Dave {
 		self.transition_budget()?;
 		let transition = u16::from_be_bytes([payload[0], payload[1]]);
 		if opcode == 29 {
-			if self
-				.session
-				.epoch()
-				.is_some_and(|epoch| epoch.as_u64() == 0)
-				&& self.pending_commit.as_deref() != Some(&payload[2..])
-			{
-				return Err("Initial DAVE commit differs from the locally proposed commit");
-			}
 			self.session
 				.process_commit(&payload[2..])
 				.map_err(|_| "DAVE commit validation failed")?;

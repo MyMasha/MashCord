@@ -426,9 +426,12 @@ impl Audio {
 									(crate::activity::level_db(&frame) + 100.0) as u16,
 									Ordering::Relaxed,
 								);
-								let audible = active
-									.input_gate
-									.apply(&mut frame, processing.sensitivity_db);
+								let audible = active.input_gate.apply_with_speech(
+									&mut frame,
+									processing.sensitivity_db,
+									processing.auto_sensitivity,
+									echo.last_speech(),
+								);
 								if preview {
 									drops += u64::from(active.output.push(frame.into()).is_err());
 								} else if audible {
@@ -1673,6 +1676,98 @@ mod tests {
 		assert_eq!(
 			clock.stamp(now).deadline(now + Duration::from_millis(94)),
 			now
+		);
+	}
+
+	#[test]
+	fn neural_voice_isolation_rejects_keyboard_clicks_and_preserves_quiet_voice() {
+		let mut dsp = echo::Echo::new();
+		let isolation = VoiceProcessing::default().effective();
+		assert!(isolation.auto_sensitivity);
+		dsp.configure(isolation).unwrap();
+		let mut gate = crate::activity::InputGate::default();
+
+		// Mechanical keyboard bursts: 10 ms high-frequency transient clicks + 60 Hz desk thud.
+		let mut seed = 42_u32;
+		let mut click_in = 0.0_f32;
+		let mut click_out = 0.0_f32;
+		let mut click_transmitted = 0_usize;
+		for tick in 0..120 {
+			let mut frame = std::array::from_fn(|i| {
+				seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+				let noise = seed as i32 as f32 / i32::MAX as f32;
+				let t = (tick * 960 + i) as f32 / 48_000.0;
+				let click = if tick % 12 == 0 && i < 360 {
+					let env = (-((i as f32) / 90.0)).exp();
+					noise * 0.45 * env + (t * 60.0 * std::f32::consts::TAU).sin() * 0.25 * env
+				} else {
+					noise * 0.015
+				};
+				click.clamp(-1.0, 1.0)
+			});
+			let raw_energy: f32 = frame.iter().map(|s| s * s).sum();
+			dsp.render(&[0.0; 960]).unwrap();
+			dsp.capture(&mut frame, false).unwrap();
+			let audible = gate.apply_with_speech(
+				&mut frame,
+				isolation.sensitivity_db,
+				isolation.auto_sensitivity,
+				dsp.last_speech(),
+			);
+			if tick >= 20 {
+				click_in += raw_energy;
+				click_out += frame.iter().map(|s| s * s).sum::<f32>();
+				if audible {
+					click_transmitted += 1;
+				}
+			}
+		}
+		assert!(
+			click_out < click_in * 0.05,
+			"Voice Isolation must reject mechanical keyboard clicks: {click_in} -> {click_out}"
+		);
+		assert_eq!(
+			click_transmitted, 0,
+			"Keyboard clicks alone must not open the voice gate"
+		);
+
+		// Quiet voiced vowel (-34 dBFS) must survive without raising manual sensitivity.
+		let mut voice_in = 0.0_f32;
+		let mut voice_out = 0.0_f32;
+		let mut voice_transmitted = 0_usize;
+		for tick in 0..80 {
+			let mut frame = std::array::from_fn(|i| {
+				let t = (tick * 960 + i) as f32 / 48_000.0;
+				(1..=20)
+					.map(|h| {
+						let f = h as f32 * 135.0;
+						let w1 = ((f - 650.0) / 170.0).powi(2);
+						let w2 = ((f - 1150.0) / 240.0).powi(2);
+						(0.012 * (-w1).exp() + 0.008 * (-w2).exp())
+							* (t * f * std::f32::consts::TAU).sin()
+					})
+					.sum::<f32>()
+			});
+			let raw_energy: f32 = frame.iter().map(|s| s * s).sum();
+			dsp.render(&[0.0; 960]).unwrap();
+			dsp.capture(&mut frame, false).unwrap();
+			let audible = gate.apply_with_speech(
+				&mut frame,
+				isolation.sensitivity_db,
+				isolation.auto_sensitivity,
+				dsp.last_speech(),
+			);
+			if tick >= 20 {
+				voice_in += raw_energy;
+				voice_out += frame.iter().map(|s| s * s).sum::<f32>();
+				if audible {
+					voice_transmitted += 1;
+				}
+			}
+		}
+		assert!(
+			voice_out > voice_in * 0.25 && voice_transmitted >= 50,
+			"Quiet voice must survive Voice Isolation: {voice_in} -> {voice_out}, frames={voice_transmitted}"
 		);
 	}
 }

@@ -141,12 +141,20 @@ impl ScreenUi {
 	}
 
 	fn align_quality(&mut self) {
+		// While sources are still discovering asynchronously, leave the user's chosen
+		// resolution and frame rate untouched instead of clamping against (0, 0, 0).
+		if self.selected_source().is_none() {
+			return;
+		}
 		let (width, height, refresh) = self.geometry();
 		let offered: Vec<_> = offered_resolutions(width, height, self.sized_after_pick()).collect();
 		if offered.is_empty() {
 			return;
 		}
-		if self.quality_for.is_none() && self.quality_for != self.selected {
+		if self.quality_for.is_none()
+			&& self.quality_for != self.selected
+			&& !offered.contains(&self.resolution)
+		{
 			self.resolution = preferred_resolution(&offered);
 		}
 		self.quality_for = self.selected;

@@ -310,6 +310,12 @@ fn interface_tweaks_are_granted_activation_or_panel_output_and_unique() {
 			sdk::InterfaceTweak::HiddenProfileNotes,
 			sdk::InterfaceTweak::LargeStreamPreview,
 			sdk::InterfaceTweak::DoubleClickReplyEdit,
+			sdk::InterfaceTweak::SilentTyping,
+			sdk::InterfaceTweak::NoReplyMention,
+			sdk::InterfaceTweak::ShowMeYourName,
+			sdk::InterfaceTweak::ClearUrls,
+			sdk::InterfaceTweak::MemberCount,
+			sdk::InterfaceTweak::ReadAllNotifications,
 		]),
 		..Default::default()
 	};

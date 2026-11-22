@@ -1105,6 +1105,8 @@ struct Desktop {
 	gsync: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	tray: Option<platform::tray::Tray>,
 	hotkeys: platform::hotkeys::Hotkeys,
+	ptt_key_held: bool,
+	ptt_release_until: Option<std::time::Instant>,
 	/// Linux desktop light/dark preference; winit reports it everywhere else.
 	system_theme: platform::system_theme::SystemTheme,
 	tray_error: Option<&'static str>,
@@ -1734,6 +1736,10 @@ impl Desktop {
 					)
 				}) {
 					test_support::voice_demo_state()
+				} else if std::env::args().any(|arg| arg == "--demo-incoming-call") {
+					let mut state = test_support::existing_call_demo_state();
+					state.voice.incoming = Some(model::Id(22));
+					state
 				} else if std::env::args().any(|arg| arg == "--demo-existing-call") {
 					test_support::existing_call_demo_state()
 				} else if std::env::args()
@@ -2652,6 +2658,8 @@ impl Desktop {
 			app_menu,
 			instance: Default::default(),
 			hotkeys,
+			ptt_key_held: false,
+			ptt_release_until: None,
 			system_theme,
 			tray_error: None,
 			#[cfg(feature = "demo")]
@@ -5352,6 +5360,18 @@ impl Desktop {
 		let mut expiry = None;
 		let mut stopped = None;
 		if let Some(connection) = &mut self.connection {
+			let active_guilds = [
+				self.messaging.viewed_guild(&self.state),
+				self.state.voice.active.as_ref().and_then(|call| call.guild),
+			];
+			let _ = connection.active_guilds.send_if_modified(|current| {
+				if *current == active_guilds {
+					false
+				} else {
+					*current = active_guilds;
+					true
+				}
+			});
 			for _ in 0..client_core::EVENT_SLOTS {
 				match connection.events.try_recv() {
 					Ok(event) => events.push(event),
@@ -6331,9 +6351,10 @@ impl eframe::App for Desktop {
 					avatar_key,
 					image_path,
 				} => {
-					if self
-						.notifications
-						.notify_channel(channel, title, body, image_path)
+					if !self.messaging.classic.streamer_mode
+						&& self
+							.notifications
+							.notify_channel(channel, title, body, image_path)
 						&& let Some(worker) = &self.avatars
 					{
 						worker.request(avatar_key);
@@ -6341,9 +6362,38 @@ impl eframe::App for Desktop {
 				}
 			}
 		}
-		self.messaging.voice_ptt_active = self.messaging.voice_push_to_talk
+		let ptt_pressed = self.messaging.voice_push_to_talk
 			&& self.state.voice.active.is_some()
 			&& (self.messaging.push_to_talk_down(ctx) || self.hotkeys.push_to_talk_down());
+		let now = std::time::Instant::now();
+		if ptt_pressed {
+			self.ptt_key_held = true;
+			self.ptt_release_until = None;
+			self.messaging.voice_ptt_active = true;
+		} else {
+			let delay = std::time::Duration::from_millis(u64::from(
+				self.messaging.classic.voice_ptt_release_delay_ms.min(2000),
+			));
+			if self.ptt_key_held
+				&& self.messaging.voice_push_to_talk
+				&& self.state.voice.active.is_some()
+				&& !delay.is_zero()
+			{
+				self.ptt_release_until = Some(now + delay);
+			}
+			self.ptt_key_held = false;
+			if self.messaging.voice_push_to_talk
+				&& self.state.voice.active.is_some()
+				&& let Some(until) = self.ptt_release_until
+				&& now < until
+			{
+				self.messaging.voice_ptt_active = true;
+				ctx.request_repaint_after(until.saturating_duration_since(now));
+			} else {
+				self.ptt_release_until = None;
+				self.messaging.voice_ptt_active = false;
+			}
+		}
 		self.notification_runtime.ptt(
 			self.messaging.voice_push_to_talk,
 			!self.fixture_only
@@ -6365,6 +6415,18 @@ impl eframe::App for Desktop {
 			self.poll_voice(ctx);
 		} else {
 			self.voice.stop();
+		}
+		if self.tray_window.hidden && self.state.voice.incoming.is_some() {
+			let mut popup_cmds = Vec::new();
+			let had_active = self.state.voice.active.is_some();
+			self.messaging
+				.show_incoming_call_popup(ctx, &mut self.state, &mut popup_cmds);
+			if !had_active && self.state.voice.active.is_some() {
+				self.tray_window.show(ctx);
+			}
+			for command in popup_cmds {
+				self.command(command);
+			}
 		}
 		self.sync_tray(ctx);
 		if self.state.voice.active.is_some() {
@@ -7249,6 +7311,11 @@ impl eframe::App for Desktop {
 				ctx.request_repaint_after(due - now);
 			}
 			commands.extend(self.state.take_preload_retries());
+			if !self.tray_window.hidden {
+				self.messaging
+					.show_incoming_call_popup(&ctx, &mut self.state, &mut commands);
+			}
+			self.messaging.show_stream_popout(&ctx, &mut self.state);
 			for command in commands {
 				self.command(command);
 			}

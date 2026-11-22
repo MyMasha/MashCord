@@ -246,7 +246,15 @@ impl Capture {
 					.into_iter()
 					.find(|monitor| monitor_id(monitor) == id)
 					.ok_or("Selected display is no longer available")?;
-				start_item(settings, monitor, frames, recycle, stop.clone(), pending, cancel)
+				start_item(
+					settings,
+					monitor,
+					frames,
+					recycle,
+					stop.clone(),
+					pending,
+					cancel,
+				)
 			}
 			SourceId::Window(id) => {
 				let window = Window::enumerate()
@@ -255,7 +263,15 @@ impl Capture {
 					.find(|window| window_id(window) == id)
 					.ok_or("Selected window is no longer available")?;
 				window_process = window.process_id().ok();
-				start_item(settings, window, frames, recycle, stop.clone(), pending, cancel)
+				start_item(
+					settings,
+					window,
+					frames,
+					recycle,
+					stop.clone(),
+					pending,
+					cancel,
+				)
 			}
 			#[allow(unreachable_patterns)] // Portal may be absent from platform-scoped models.
 			_ => return Err("The desktop screen picker is available only on Linux".into()),
@@ -366,15 +382,17 @@ where
 		} else {
 			CursorCaptureSettings::WithoutCursor
 		};
-	// Pace Windows Graphics Capture at the target stream frame interval instead of 1ms so DWM
-	// does not copy the game's DirectX backbuffer on every 144Hz/240Hz frame and tank in-game FPS.
+	// Pace Windows Graphics Capture below the target frame interval so DWM does not quantize
+	// onto every second vblank (halving 90/120fps streams to 45/60fps) while still avoiding
+	// unnecessary 240Hz backbuffer copies.
 	let minimum_update =
 		if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
-			MinimumUpdateIntervalSettings::Custom(
-				interval
-					.saturating_sub(Duration::from_millis(1))
-					.max(Duration::from_millis(8)),
-			)
+			let cap = if settings.fps > 60 {
+				Duration::from_millis(4)
+			} else {
+				Duration::from_millis(8)
+			};
+			MinimumUpdateIntervalSettings::Custom((interval / 2).min(cap))
 		} else {
 			MinimumUpdateIntervalSettings::Default
 		};
