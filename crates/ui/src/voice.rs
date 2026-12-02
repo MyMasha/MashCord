@@ -1981,7 +1981,8 @@ impl MessagingUi {
 			if can_watch {
 				let live_resp = ui.interact(
 					live.expand(4.0),
-					ui.scope_id().with(("voice-live-pill", entry.participant.user)),
+					ui.scope_id()
+						.with(("voice-live-pill", entry.participant.user)),
 					egui::Sense::click(),
 				);
 				if live_resp
@@ -2688,8 +2689,16 @@ impl MessagingUi {
 			.size(13.0)
 			.color(colors.muted),
 		);
-		ui.horizontal(|ui| {
-			ui.spacing_mut().item_spacing.x = 12.0;
+		let telemetry = self.voice_preview_telemetry;
+		let output_db = telemetry
+			.map(|t| t.output_db)
+			.or(self.voice_preview_level)
+			.unwrap_or(-100.0);
+		let input_db = telemetry.map(|t| t.input_db).unwrap_or(output_db);
+		let reduction_db = telemetry.map_or(0.0, |t| t.reduction_db);
+
+		ui.horizontal_wrapped(|ui| {
+			ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
 			ui.add_enabled_ui(!active, |ui| {
 				if design::button(
 					ui,
@@ -2709,48 +2718,107 @@ impl MessagingUi {
 					self.voice_preview_requested = !self.voice_preview_requested;
 					self.voice_preview_status = "";
 					self.voice_preview_level = None;
+					self.voice_preview_telemetry = None;
 					ui.ctx().request_repaint();
 				}
 			});
 			if self.voice_preview_requested || active {
-				let db = self.voice_preview_level.unwrap_or(-100.0);
-				ui.label(
-					RichText::new(format!(
-						"{} {db:.0} dBFS",
-						crate::i18n::translate("voice-microphone-preview-controls-input-level")
-					))
-					.size(13.0)
-					.color(colors.muted),
-				);
+				let pill =
+					|ui: &mut egui::Ui, text: String, fill: egui::Color32, fg: egui::Color32| {
+						egui::Frame::new()
+							.fill(fill)
+							.corner_radius(6.0)
+							.inner_margin(egui::Margin::symmetric(8, 3))
+							.show(ui, |ui| {
+								ui.label(RichText::new(text).size(12.0).color(fg));
+							});
+					};
+				if reduction_db >= 0.5 {
+					pill(
+						ui,
+						format!("Noise reduced: -{reduction_db:.1} dB"),
+						colors.accent.gamma_multiply(0.22),
+						colors.text_strong,
+					);
+				} else {
+					pill(
+						ui,
+						"Noise reduced: 0.0 dB".to_owned(),
+						colors.raised,
+						colors.muted,
+					);
+				}
+				if let Some(t) = telemetry {
+					let (vad_label, vad_fill, vad_fg) = if t.speech_active {
+						(
+							"VAD: Speech",
+							colors.positive.gamma_multiply(0.22),
+							colors.positive,
+						)
+					} else {
+						("VAD: Quiet", colors.raised, colors.muted)
+					};
+					pill(ui, vad_label.to_owned(), vad_fill, vad_fg);
+					let floor_text = if t.calibrated {
+						format!("Floor: {:.0} dBFS", t.noise_floor_db)
+					} else {
+						"Calibrating floor…".to_owned()
+					};
+					ui.label(RichText::new(floor_text).size(12.0).color(colors.muted));
+				}
 			}
 		});
-		let (rect, _) =
-			ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
-		let level = ((self.voice_preview_level.unwrap_or(-100.0) + 80.0) / 80.0).clamp(0.0, 1.0);
-		let bars = (rect.width() / 9.0).floor().max(1.0) as usize;
-		for index in 0..bars {
-			let fraction = index as f32 / bars as f32;
-			let color = if fraction < level {
-				if fraction > 0.9 {
-					colors.danger
-				} else if fraction > 0.7 {
-					colors.warning
+
+		let paint_meter = |ui: &mut egui::Ui, label: &str, db: f32, accent_color: egui::Color32| {
+			ui.horizontal(|ui| {
+				ui.label(RichText::new(label).size(12.0).color(colors.muted));
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					ui.label(
+						RichText::new(format!("{db:.0} dBFS"))
+							.size(12.0)
+							.color(colors.muted),
+					);
+				});
+			});
+			let (rect, _) = ui
+				.allocate_exact_size(egui::vec2(ui.available_width(), 14.0), egui::Sense::hover());
+			let level = ((db + 80.0) / 80.0).clamp(0.0, 1.0);
+			let bars = (rect.width() / 9.0).floor().max(1.0) as usize;
+			for index in 0..bars {
+				let fraction = index as f32 / bars as f32;
+				let color = if fraction < level {
+					if fraction > 0.9 {
+						colors.danger
+					} else if fraction > 0.7 {
+						colors.warning
+					} else {
+						accent_color
+					}
 				} else {
-					colors.positive
-				}
-			} else {
-				colors.border
-			};
-			let left = rect.left() + index as f32 * rect.width() / bars as f32;
-			ui.painter().rect_filled(
-				egui::Rect::from_min_size(
-					egui::pos2(left, rect.top()),
-					egui::vec2((rect.width() / bars as f32 - 3.0).max(1.0), rect.height()),
-				),
-				2.0,
-				color,
-			);
-		}
+					colors.border
+				};
+				let left = rect.left() + index as f32 * rect.width() / bars as f32;
+				ui.painter().rect_filled(
+					egui::Rect::from_min_size(
+						egui::pos2(left, rect.top()),
+						egui::vec2((rect.width() / bars as f32 - 3.0).max(1.0), rect.height()),
+					),
+					2.0,
+					color,
+				);
+			}
+		};
+
+		ui.add_space(4.0);
+		paint_meter(ui, "Raw microphone input", input_db, colors.accent);
+		ui.add_space(4.0);
+		paint_meter(
+			ui,
+			"Processed output (loopback / transmitted)",
+			output_db,
+			colors.positive,
+		);
+
 		if !self.voice_preview_status.is_empty() {
 			ui.label(
 				RichText::new(crate::i18n::translate_if_key(self.voice_preview_status))
@@ -3093,6 +3161,101 @@ impl MessagingUi {
 
 	fn voice_processing_controls(&mut self, ui: &mut egui::Ui) {
 		let colors = design::palette(ui);
+		let effective = self.voice_processing.effective();
+
+		// Dedicated AI Noise Suppression (MashKrisp / DeepFilter) control with live status badge.
+		let (badge_text, badge_fill, badge_fg) = match effective.suppression {
+			NoiseSuppression::DeepFilter => (
+				"ACTIVE • MAXIMUM (STUDIO AI)",
+				colors.accent.gamma_multiply(0.24),
+				colors.text_strong,
+			),
+			NoiseSuppression::RnNoise => (
+				"ACTIVE • BALANCED (LOW CPU)",
+				colors.positive.gamma_multiply(0.22),
+				colors.positive,
+			),
+			NoiseSuppression::WebRtc => ("ACTIVE • WEBRTC", colors.raised, colors.text),
+			NoiseSuppression::Off => ("OFF", colors.raised, colors.muted),
+		};
+		ui.horizontal_wrapped(|ui| {
+			ui.label(design::semibold(
+				ui,
+				"AI Noise Suppression (MashKrisp / DeepFilter)",
+				15.0,
+			));
+			egui::Frame::new()
+				.fill(badge_fill)
+				.stroke(egui::Stroke::new(1.0, colors.border))
+				.corner_radius(6.0)
+				.inner_margin(egui::Margin::symmetric(8, 2))
+				.show(ui, |ui| {
+					ui.label(RichText::new(badge_text).size(11.0).color(badge_fg));
+				});
+		});
+
+		let mut ai_enabled = matches!(
+			effective.suppression,
+			NoiseSuppression::RnNoise | NoiseSuppression::DeepFilter
+		);
+		if design::switch(
+			ui,
+			"Enable AI Noise Suppression",
+			Some("Suppresses mechanical keyboards, mouse clicks, PC fans and background voices locally in real time."),
+			&mut ai_enabled,
+		)
+		.changed()
+		{
+			let target = self.voice_processing.edit();
+			target.suppression = if ai_enabled {
+				NoiseSuppression::DeepFilter
+			} else {
+				NoiseSuppression::Off
+			};
+		}
+
+		let current_mode = self.voice_processing.effective().suppression;
+		for (mode, label, detail) in [
+			(
+				NoiseSuppression::RnNoise,
+				"Balanced (Low CPU)",
+				"Ultra-light RNNoise neural engine + 75 Hz high-pass filter + adaptive VAD (~0.1 ms/frame).",
+			),
+			(
+				NoiseSuppression::DeepFilter,
+				"Maximum (Studio AI)",
+				"DeepFilterNet3 48 kHz full-band AI + adaptive noise floor + hangover VAD for Krisp-grade clarity.",
+			),
+		] {
+			if design::radio_row(ui, current_mode == mode, label, Some(detail)).clicked() {
+				self.voice_processing.edit().suppression = mode;
+			}
+		}
+
+		if self.voice_processing.effective().suppression == NoiseSuppression::DeepFilter {
+			ui.add_space(4.0);
+			let mut atten = self.voice_processing.effective().attenuation_limit_db;
+			ui.horizontal(|ui| {
+				ui.label(design::medium(ui, "Attenuation limit", 14.0));
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					let value_label = if atten >= 100 {
+						"Uncapped (100 dB)".to_owned()
+					} else {
+						format!("{atten} dB")
+					};
+					ui.label(RichText::new(value_label).size(13.0).color(colors.muted));
+				});
+			});
+			if design::slider(ui, &mut atten, 12..=100, " dB").changed() {
+				self.voice_processing.edit().attenuation_limit_db = atten;
+			}
+			design::hint(
+				ui,
+				"Limits maximum suppression to preserve natural vocal warmth without cutting consonants (40 dB recommended).",
+			);
+		}
+
+		design::card_divider(ui);
 		design::section(
 			ui,
 			&crate::i18n::translate("voice-voice-processing-controls-input-profile"),
@@ -3104,7 +3267,7 @@ impl MessagingUi {
 			(
 				InputProfile::VoiceIsolation,
 				"Voice Isolation",
-				"RNNoise suppression, echo cancellation and automatic gain for speech.",
+				"Balanced AI suppression, echo cancellation and automatic gain for speech.",
 			),
 			(
 				InputProfile::Studio,
@@ -3176,7 +3339,8 @@ impl MessagingUi {
 			design::card_divider(ui);
 			let choices = [
 				(NoiseSuppression::Off, "Off"),
-				(NoiseSuppression::RnNoise, "RNNoise"),
+				(NoiseSuppression::RnNoise, "Balanced (RNNoise)"),
+				(NoiseSuppression::DeepFilter, "Maximum (DeepFilter AI)"),
 				(NoiseSuppression::WebRtc, "WebRTC"),
 			];
 			design::row(
@@ -3193,7 +3357,7 @@ impl MessagingUi {
 								.find(|(value, _)| *value == processing.suppression)
 								.map_or("voice-voice-processing-controls-off", |(_, label)| *label),
 						))
-						.width(ui.available_width().min(160.0))
+						.width(ui.available_width().min(180.0))
 						.show_ui(ui, |ui| {
 							for (value, label) in choices {
 								ui.selectable_value(
@@ -3843,8 +4007,7 @@ impl MessagingUi {
 			let height = if stage {
 				(available_h * 0.74).clamp(320.0, 900.0)
 			} else {
-				(available_h * 0.36).clamp(240.0, 320.0)
-					+ if header.is_some() { 48.0 } else { 0.0 }
+				(available_h * 0.36).clamp(240.0, 320.0) + if header.is_some() { 48.0 } else { 0.0 }
 			};
 			// Dragging the bottom edge resizes the call; video and voice-only keep separate sizes.
 			// When expanded via the bottom-left chevron arrow, the call fills the full panel height.
@@ -3985,8 +4148,8 @@ impl MessagingUi {
 					} else {
 						("Expand call", "Expand call to full window height")
 					};
-					let (btn_rect, btn_resp) =
-						expand_ui.allocate_exact_size(egui::Vec2::splat(40.0), egui::Sense::click());
+					let (btn_rect, btn_resp) = expand_ui
+						.allocate_exact_size(egui::Vec2::splat(40.0), egui::Sense::click());
 					if btn_resp.hovered() || btn_resp.has_focus() {
 						expand_ui.painter().rect_filled(
 							btn_rect.shrink(4.0),

@@ -1,5 +1,31 @@
 # Performance findings
 
+## AI voice noise suppression (`mashcord-noise-suppressor` — DeepFilterNet3 + RNNoise)
+
+Measured on Linux x86-64 (2 vCPU Intel Xeon @ 2.30 GHz, 7.8 GiB RAM) using Rust 1.99.1 `--release`
+builds (`cargo run --release -p mashcord-noise-suppressor --example noise_bench` and
+`cargo test -p mashcord-noise-suppressor --test zero_alloc`). Synthetic 3.0 s full-band 48 kHz
+mono workload (300 × 10 ms frames of 480 samples): 800 ms ambient fan + 52 Hz desk rumble
+(calibrates the 500 ms adaptive noise floor), 800 ms simulated mechanical keyboard switches +
+fan/rumble, and 1,400 ms synthetic harmonic speech + mechanical keyboard + fan/rumble, with the
+first 10 frames excluded as warmup.
+
+| Profile | Mean / 10 ms frame | Median | P99 | Fan + rumble atten | Keyboard atten | SNR gain | RT callback & Balanced allocs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Off (Bypass)` | 0.001 ms | 0.001 ms | 0.001 ms | +0.0 dB | +0.0 dB | +0.0 dB | 0 |
+| `Balanced (RNNoise + 75 Hz HPF + VAD)` | 0.117 ms | 0.105 ms | 0.393 ms | +65.1 dB | +13.4 dB | +9.3 dB | 0 |
+| `Maximum (DeepFilterNet3, atten=40 dB, pf=0.02)` | 0.862 ms | 0.980 ms | 1.354 ms | +35.6 dB | +45.3 dB | +41.2 dB | 0 (RT ring / pre+post DSP) |
+| `Maximum (DeepFilterNet3, atten=100 dB, pf=0.03)` | 0.853 ms | 0.951 ms | 1.514 ms | +35.7 dB | +45.4 dB | +41.3 dB | 0 (RT ring / pre+post DSP) |
+
+- Release desktop executable (`cargo build --release -p mashcord`, stripped): `175,440,568 B`
+  (`168 MiB`), embedding the `deep-filter-rt 0.2.0` DeepFilterNet3 ONNX graphs (~8.5 MiB) and
+  pure-Rust `tract` runtime.
+- `Maximum` (DeepFilterNet3) averages 8.6% of one 2.30 GHz Xeon core (P99 1.354 ms, well within
+  the 2.0 ms / 20% real-time quantum budget) on the dedicated `voice-audio` worker thread; CPAL
+  callbacks remain strictly lock-free and allocation-free.
+- Live hardware microphone capture, end-to-end call latency, and subjective perceptual quality on
+  real voices were not measured in this headless container environment.
+
 ## Core reducer, Wasm extension cache, and UI/GPU hot-path optimizations
 
 Compared baseline `910af906` with this branch using locked Rust 1.99.1 `--release` builds on

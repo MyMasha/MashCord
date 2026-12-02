@@ -13,6 +13,7 @@ license = "MIT OR Apache-2.0"
 diagnostics = { path = "crates/diagnostics" }
 extensions = { path = "crates/extensions" }
 discord-voice = { path = "crates/discord-voice" }
+mashcord-noise-suppressor = { path = "crates/mashcord-noise-suppressor" }
 model = { path = "crates/model" }
 client-core = { path = "crates/client-core" }
 discord-protocol = { path = "crates/discord-protocol" }
@@ -246,4 +247,36 @@ epaint = { path = "vendor/egui/epaint" }
 opt-level = 3
 
 [profile.dev.package.sonora-agc2]
+opt-level = 3
+
+# DeepFilterNet3 (tract) and rubato resampling run per 10 ms frame; unoptimized debug builds
+# run ~10x slower and cannot meet the 10 ms real-time audio budget.
+[profile.dev.package.mashcord-noise-suppressor]
+opt-level = 3
+
+[profile.dev.package.deep-filter-rt]
+opt-level = 3
+
+[profile.dev.package.tract-core]
+opt-level = 3
+
+[profile.dev.package.tract-data]
+opt-level = 3
+
+[profile.dev.package.tract-hir]
+opt-level = 3
+
+[profile.dev.package.tract-linalg]
+opt-level = 3
+
+[profile.dev.package.tract-onnx]
+opt-level = 3
+
+[profile.dev.package.tract-pulse]
+opt-level = 3
+
+[profile.dev.package.ndarray]
+opt-level = 3
+
+[profile.dev.package.rubato]
 opt-level = 3

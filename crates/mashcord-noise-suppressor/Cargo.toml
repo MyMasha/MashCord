@@ -1,0 +1,16 @@
+[package]
+name = "mashcord-noise-suppressor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Library code enforces `#![forbid(unsafe_code)]`; `deny` here lets the test-only GlobalAlloc counter compile.
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+deep-filter-rt = "=0.2.0"
+ndarray = "0.17"
+nnnoiseless = { version = "=0.5.2", default-features = false }
+rtrb = "=0.4.0"
+rubato = { version = "=5.1.0", default-features = false, features = ["fft_resampler"] }

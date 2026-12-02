@@ -1277,8 +1277,12 @@ impl Voice {
 			let devices_ready = live.audio.is_ready();
 			ui.voice_microphone_unavailable = live.audio.microphone_unavailable();
 			if ui.voice_settings_open() {
-				ui.voice_preview_level = Some(live.audio.preview_level_db());
+				let telemetry = live.audio.preview_telemetry();
+				ui.voice_preview_level = Some(telemetry.output_db);
+				ui.voice_preview_telemetry = Some(telemetry);
 				ctx.request_repaint_after(Duration::from_millis(50));
+			} else {
+				ui.voice_preview_telemetry = None;
 			}
 			if failure.is_none() {
 				let pending = live
@@ -1501,6 +1505,7 @@ impl Voice {
 			}
 			self.mic_preview = None;
 			ui.voice_preview_level = None;
+			ui.voice_preview_telemetry = None;
 			return;
 		}
 		if self.mic_preview.is_none() {
@@ -1533,6 +1538,7 @@ impl Voice {
 				Err(error) => {
 					ui.voice_preview_status = error;
 					ui.voice_preview_requested = false;
+					ui.voice_preview_telemetry = None;
 					return;
 				}
 			}
@@ -1569,11 +1575,14 @@ impl Voice {
 		if let Some(error) = error {
 			ui.voice_preview_requested = false;
 			ui.voice_preview_level = None;
+			ui.voice_preview_telemetry = None;
 			ui.voice_preview_status = error;
 			self.mic_preview = None;
 			return;
 		}
-		ui.voice_preview_level = Some(preview.audio.preview_level_db());
+		let telemetry = preview.audio.preview_telemetry();
+		ui.voice_preview_level = Some(telemetry.output_db);
+		ui.voice_preview_telemetry = Some(telemetry);
 		ui.voice_preview_status = if preview.audio.microphone_unavailable() {
 			"Microphone unavailable; check permission or choose another input. Retrying…"
 		} else if preview.audio.is_ready() {

@@ -2304,6 +2304,30 @@ mod tests {
 			.unwrap()
 			.custom
 			.suppression_level = 0;
+		value.voice_processing.as_mut().unwrap().custom.suppression =
+			model::voice_settings::NoiseSuppression::DeepFilter;
+		value
+			.voice_processing
+			.as_mut()
+			.unwrap()
+			.custom
+			.attenuation_limit_db = 5;
+		assert!(store.save_app_preferences(&value).is_err());
+		value
+			.voice_processing
+			.as_mut()
+			.unwrap()
+			.custom
+			.attenuation_limit_db = 101;
+		assert!(store.save_app_preferences(&value).is_err());
+		value
+			.voice_processing
+			.as_mut()
+			.unwrap()
+			.custom
+			.attenuation_limit_db = 35;
+		store.save_app_preferences(&value).unwrap();
+		assert_eq!(store.app_preferences().unwrap(), value);
 		value.transparency = 101;
 		assert!(store.save_app_preferences(&value).is_err());
 		value.transparency = 30;

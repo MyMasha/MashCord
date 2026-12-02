@@ -1,6 +1,6 @@
 //! Worker-owned speech processing; never runs in device callbacks.
-use model::voice_settings::{NoiseSuppression, Processing, VoiceProcessing};
-use nnnoiseless::DenoiseState;
+use mashcord_noise_suppressor::{NoiseSuppressor, SuppressorConfig, SuppressorMode, rms_db};
+use model::voice_settings::{NoiseSuppression, Processing, VoiceProcessing, VoiceTelemetry};
 use sonora::{
 	AudioProcessing, Config, StreamConfig,
 	config::{AdaptiveDigital, EchoCanceller, GainController2, NoiseSuppressionLevel},
@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 pub struct Echo {
 	processor: AudioProcessing,
 	gain: Option<AudioProcessing>,
-	noise: Option<Box<DenoiseState<'static>>>,
+	suppressor: Option<NoiseSuppressor>,
 	settings: Processing,
+	telemetry: VoiceTelemetry,
 }
 
 fn processor(config: Config) -> AudioProcessing {
@@ -21,11 +22,23 @@ fn processor(config: Config) -> AudioProcessing {
 		.render_config(StreamConfig::new(48_000, 1))
 		.build()
 }
-fn noise_state() -> Box<DenoiseState<'static>> {
-	let mut noise = DenoiseState::new();
-	noise.process_frame(&mut [0.0; 480], &[0.0; 480]);
-	noise
+
+fn suppressor_config(settings: Processing) -> Option<SuppressorConfig> {
+	let mode = match settings.suppression {
+		NoiseSuppression::RnNoise => SuppressorMode::Balanced,
+		NoiseSuppression::DeepFilter => SuppressorMode::Maximum,
+		NoiseSuppression::Off | NoiseSuppression::WebRtc => return None,
+	};
+	Some(SuppressorConfig {
+		mode,
+		attenuation_limit_db: f32::from(settings.attenuation_limit_db.clamp(6, 100)),
+		// Digital AGC2 is handled explicitly below when `settings.automatic_gain` is on;
+		// keep the built-in soft peak limiter active while avoiding double AGC.
+		soft_agc: false,
+		..SuppressorConfig::default()
+	})
 }
+
 impl Echo {
 	pub fn new() -> Self {
 		Self {
@@ -34,8 +47,9 @@ impl Echo {
 				..Default::default()
 			}),
 			gain: None,
-			noise: None,
+			suppressor: None,
 			settings: VoiceProcessing::from_legacy(false).effective(),
+			telemetry: VoiceTelemetry::default(),
 		}
 	}
 
@@ -46,10 +60,14 @@ impl Echo {
 		if settings == self.settings {
 			return Ok(());
 		}
-		if settings.suppression == NoiseSuppression::RnNoise && self.noise.is_none() {
-			self.noise = Some(noise_state());
-		} else if settings.suppression != NoiseSuppression::RnNoise {
-			self.noise = None;
+		if let Some(cfg) = suppressor_config(settings) {
+			if let Some(suppressor) = &mut self.suppressor {
+				suppressor.configure(cfg)?;
+			} else {
+				self.suppressor = Some(NoiseSuppressor::new(cfg)?);
+			}
+		} else {
+			self.suppressor = None;
 		}
 		if settings.echo_cancellation != self.settings.echo_cancellation
 			|| (settings.suppression == NoiseSuppression::WebRtc)
@@ -98,9 +116,14 @@ impl Echo {
 		if let Some(gain) = &mut self.gain {
 			gain.initialize(config, config, config, config);
 		}
-		if self.noise.is_some() {
-			self.noise = Some(noise_state());
+		if let Some(suppressor) = &mut self.suppressor {
+			let _ = suppressor.reset();
 		}
+		self.telemetry = VoiceTelemetry::default();
+	}
+
+	pub fn telemetry(&self) -> VoiceTelemetry {
+		self.telemetry
 	}
 
 	pub fn render(&mut self, frame: &[f32; 960]) -> Result<(), &'static str> {
@@ -128,7 +151,10 @@ impl Echo {
 				0.0
 			};
 		}
+		let raw_input_db = rms_db(frame);
 		let mut noise_time = Duration::ZERO;
+		let mut last_sup_telemetry = None;
+
 		for chunk in frame.as_chunks_mut::<480>().0 {
 			let mut output = *chunk;
 			if self.settings.echo_cancellation
@@ -141,19 +167,17 @@ impl Echo {
 					.process_capture_f32(&[chunk], &mut [&mut output])
 					.map_err(|_| "Microphone processing failed")?;
 			}
-			if let Some(noise) = &mut self.noise {
+			if let Some(suppressor) = &mut self.suppressor {
 				let start = time_noise.then(Instant::now);
-				let input = output.map(|s| (s * 32768.0).clamp(-32768.0, 32767.0));
-				noise.process_frame(&mut output, &input);
-				for sample in &mut output {
-					*sample = (*sample / 32768.0).clamp(-1.0, 1.0);
-				}
+				let stats = suppressor.process_frame(&mut output)?;
 				if let Some(start) = start {
 					noise_time += start.elapsed();
 				}
+				last_sup_telemetry = Some(stats);
 			}
 			chunk.copy_from_slice(&output);
 		}
+		let post_denoise_db = rms_db(frame);
 		if let Some(gain) = &mut self.gain {
 			for chunk in frame.as_chunks_mut::<480>().0 {
 				let mut output = [0.0; 480];
@@ -162,13 +186,40 @@ impl Echo {
 				chunk.copy_from_slice(&output);
 			}
 		}
-		for sample in frame {
+		for sample in frame.iter_mut() {
 			*sample = if sample.is_finite() {
 				sample.clamp(-1.0, 1.0)
 			} else {
 				0.0
 			};
 		}
+		let output_db = rms_db(frame);
+
+		self.telemetry = if let Some(stats) = last_sup_telemetry {
+			VoiceTelemetry {
+				input_db: raw_input_db,
+				output_db,
+				reduction_db: stats.reduction_db,
+				noise_floor_db: stats.noise_floor_db,
+				speech_active: stats.speech_active,
+				calibrated: stats.calibrated,
+			}
+		} else {
+			let reduction_db = if self.settings.suppression == NoiseSuppression::WebRtc {
+				(raw_input_db - post_denoise_db).clamp(0.0, 60.0)
+			} else {
+				0.0
+			};
+			VoiceTelemetry {
+				input_db: raw_input_db,
+				output_db,
+				reduction_db,
+				noise_floor_db: -60.0,
+				speech_active: output_db > -55.0,
+				calibrated: false,
+			}
+		};
+
 		Ok(noise_time)
 	}
 }

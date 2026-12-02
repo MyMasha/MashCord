@@ -59,9 +59,12 @@ but does not prove that the owner's live no-audio report is resolved.
 
 When enabled, AEC uses Sonora 0.2.0 with its default adaptive delay estimator and
 high-pass filter, in two 10 ms blocks per 20 ms mono frame. WebRTC suppression shares
-this processor; optional RNNoise follows it. Digital-only AGC, when
-enabled, follows denoising and is capped at 20 dB. Manual gain, the local input meter
-and optional sensitivity gating follow; Studio bypasses all DSP and sensitivity gating.
+this processor; optional AI noise suppression via `mashcord-noise-suppressor` (Balanced
+RNNoise or Maximum full-band 48 kHz DeepFilterNet3 via `deep-filter-rt` with 75 Hz HPF,
+500 ms adaptive noise floor, 200 ms hangover VAD, and soft peak limiter) follows it.
+Digital-only AGC, when enabled, follows denoising and is capped at 20 dB. Manual gain,
+the local raw/processed/reduction telemetry meters and optional sensitivity gating follow;
+Studio bypasses all DSP and sensitivity gating.
 The rendered-reference ring holds eight frames (30,720 PCM bytes / 160 ms), in
 addition to existing input/output rings. A single worker owns the processor;
 its fixed mono/rate configuration bounds internal filter/render history. Full
@@ -88,9 +91,10 @@ between transport ticks flush it. `cargo run --locked -p discord-voice --example
 checks batched capture continuity and gate/stall flushing alongside synthetic AEC.
 
 The desktop persists Voice Isolation, Studio and Custom profiles via the shared
-`VoiceProcessing` model. Voice Isolation selects RNNoise, AEC3, digital AGC and
+`VoiceProcessing` model. Voice Isolation selects Balanced AI (RNNoise), AEC3, digital AGC and
 −55 dBFS sensitivity; Studio retains only manual gain and privacy/permission gates.
-Custom selects Off, RNNoise (nnnoiseless 0.5.2), or WebRTC (levels 0–3),
+Custom selects Off, Balanced (RNNoise via nnnoiseless 0.5.2), Maximum (DeepFilterNet3 via
+deep-filter-rt 0.2.0 with configurable 6..=100 dB attenuation limit), or WebRTC (levels 0–3),
 independent echo cancellation/AGC and optional −80..=0 dBFS sensitivity. Sensitivity
 uses 3 dB hysteresis, 200 ms release and a 5 ms ramp. Local activity uses the selected
 threshold, or −70 dBFS when open; remote indicators remain display-only at −45 dBFS.

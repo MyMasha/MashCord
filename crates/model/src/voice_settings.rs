@@ -33,6 +33,42 @@ pub enum NoiseSuppression {
 	#[default]
 	RnNoise,
 	WebRtc,
+	/// Studio / Krisp-grade full-band 48 kHz AI suppression (DeepFilterNet3).
+	DeepFilter,
+}
+
+const fn default_attenuation_limit_db() -> u8 {
+	40
+}
+
+/// Live acoustic telemetry from the voice capture pipeline for the microphone test and meters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoiceTelemetry {
+	/// Raw pre-DSP microphone RMS level in dBFS (`-100.0..=0.0`).
+	pub input_db: f32,
+	/// Post-DSP processed microphone RMS level in dBFS (`-100.0..=0.0`).
+	pub output_db: f32,
+	/// Smoothed noise reduction applied in dB (`0.0..=60.0`).
+	pub reduction_db: f32,
+	/// Adaptive ambient noise floor estimate in dBFS (`-90.0..=-20.0`).
+	pub noise_floor_db: f32,
+	/// Intelligent VAD speech detection state.
+	pub speech_active: bool,
+	/// Whether initial 500 ms ambient noise floor calibration has finished.
+	pub calibrated: bool,
+}
+
+impl Default for VoiceTelemetry {
+	fn default() -> Self {
+		Self {
+			input_db: -100.0,
+			output_db: -100.0,
+			reduction_db: 0.0,
+			noise_floor_db: -60.0,
+			speech_active: false,
+			calibrated: false,
+		}
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +77,9 @@ pub struct Processing {
 	pub suppression: NoiseSuppression,
 	/// WebRTC suppression strength, from low (0) through very high (3).
 	pub suppression_level: u8,
+	/// DeepFilterNet3 maximum attenuation limit in dB (`6..=100`; `100` = uncapped).
+	#[serde(default = "default_attenuation_limit_db")]
+	pub attenuation_limit_db: u8,
 	pub echo_cancellation: bool,
 	pub automatic_gain: bool,
 	/// None is an open microphone; otherwise a dBFS threshold with a short release hold.
@@ -51,6 +90,7 @@ impl Default for Processing {
 		Self {
 			suppression: NoiseSuppression::RnNoise,
 			suppression_level: 2,
+			attenuation_limit_db: default_attenuation_limit_db(),
 			echo_cancellation: true,
 			automatic_gain: true,
 			sensitivity_db: Some(-55),
@@ -59,12 +99,15 @@ impl Default for Processing {
 }
 impl Processing {
 	pub fn is_valid(self) -> bool {
-		self.suppression_level <= 3 && self.sensitivity_db.is_none_or(|db| (-80..=0).contains(&db))
+		self.suppression_level <= 3
+			&& (6..=100).contains(&self.attenuation_limit_db)
+			&& self.sensitivity_db.is_none_or(|db| (-80..=0).contains(&db))
 	}
 	pub fn studio() -> Self {
 		Self {
 			suppression: NoiseSuppression::Off,
 			suppression_level: 0,
+			attenuation_limit_db: default_attenuation_limit_db(),
 			echo_cancellation: false,
 			automatic_gain: false,
 			sensitivity_db: None,
