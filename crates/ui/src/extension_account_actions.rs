@@ -37,6 +37,7 @@ impl MessagingUi {
 				NoiseSuppression::Off => "off",
 				NoiseSuppression::RnNoise => "rnnoise",
 				NoiseSuppression::WebRtc => "webrtc",
+				NoiseSuppression::DeepFilter => "deep_filter",
 			}
 			.into(),
 			suppression_level: effective.suppression_level,
@@ -199,6 +200,7 @@ impl MessagingUi {
 							"off" => NoiseSuppression::Off,
 							"rnnoise" => NoiseSuppression::RnNoise,
 							"webrtc" => NoiseSuppression::WebRtc,
+							"deep_filter" => NoiseSuppression::DeepFilter,
 							_ => return Err("Invalid suppression mode".into()),
 						};
 					}

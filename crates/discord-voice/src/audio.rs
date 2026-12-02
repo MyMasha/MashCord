@@ -3,7 +3,7 @@
 use crate::Frame;
 use crate::diagnostics::{Metrics, Scope, Stage};
 mod echo;
-use model::voice_settings::{NoiseSuppression, Processing, VoiceProcessing};
+use model::voice_settings::{NoiseSuppression, Processing, VoiceProcessing, VoiceTelemetry};
 #[cfg(target_os = "macos")]
 mod permission_macos;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -75,7 +75,12 @@ pub struct Gate {
 	input_gain: AtomicU16,
 	output_gain: AtomicU16,
 	echo_reset: AtomicBool,
+	preview_input_level: AtomicU16,
 	preview_level: AtomicU16,
+	preview_reduction_tenths: AtomicU16,
+	preview_noise_floor: AtomicU16,
+	preview_speech_active: AtomicBool,
+	preview_calibrated: AtomicBool,
 	processing_ready: AtomicBool,
 	diagnostics: bool,
 	output_gaps: [AtomicU64; 2],
@@ -101,7 +106,12 @@ impl Default for Gate {
 			input_gain: AtomicU16::new(100),
 			output_gain: AtomicU16::new(100),
 			echo_reset: AtomicBool::new(false),
+			preview_input_level: AtomicU16::new(0),
 			preview_level: AtomicU16::new(0),
+			preview_reduction_tenths: AtomicU16::new(0),
+			preview_noise_floor: AtomicU16::new(40),
+			preview_speech_active: AtomicBool::new(false),
+			preview_calibrated: AtomicBool::new(false),
 			processing_ready: AtomicBool::new(true),
 			diagnostics: crate::diagnostics::enabled(),
 			output_gaps: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -188,6 +198,21 @@ impl Audio {
 			return -100.0;
 		}
 		f32::from(self.gate.preview_level.load(Ordering::Relaxed)) - 100.0
+	}
+	pub fn preview_telemetry(&self) -> VoiceTelemetry {
+		if !self.gate.capture() {
+			return VoiceTelemetry::default();
+		}
+		VoiceTelemetry {
+			input_db: f32::from(self.gate.preview_input_level.load(Ordering::Relaxed)) - 100.0,
+			output_db: f32::from(self.gate.preview_level.load(Ordering::Relaxed)) - 100.0,
+			reduction_db: f32::from(self.gate.preview_reduction_tenths.load(Ordering::Relaxed))
+				/ 10.0,
+			noise_floor_db: f32::from(self.gate.preview_noise_floor.load(Ordering::Relaxed))
+				- 100.0,
+			speech_active: self.gate.preview_speech_active.load(Ordering::Relaxed),
+			calibrated: self.gate.preview_calibrated.load(Ordering::Relaxed),
+		}
 	}
 	fn start_inner(
 		settings: Devices,
@@ -422,10 +447,30 @@ impl Audio {
 							if worker_gate.capture()
 								&& !worker_gate.echo_reset.load(Ordering::Acquire)
 							{
-								worker_gate.preview_level.store(
-									(crate::activity::level_db(&frame) + 100.0) as u16,
+								let telemetry = echo.telemetry();
+								let out_db = crate::activity::level_db(&frame);
+								worker_gate.preview_input_level.store(
+									(telemetry.input_db.clamp(-100.0, 0.0) + 100.0) as u16,
 									Ordering::Relaxed,
 								);
+								worker_gate.preview_level.store(
+									(out_db.clamp(-100.0, 0.0) + 100.0) as u16,
+									Ordering::Relaxed,
+								);
+								worker_gate.preview_reduction_tenths.store(
+									(telemetry.reduction_db.clamp(0.0, 60.0) * 10.0) as u16,
+									Ordering::Relaxed,
+								);
+								worker_gate.preview_noise_floor.store(
+									(telemetry.noise_floor_db.clamp(-100.0, 0.0) + 100.0) as u16,
+									Ordering::Relaxed,
+								);
+								worker_gate
+									.preview_speech_active
+									.store(telemetry.speech_active, Ordering::Relaxed);
+								worker_gate
+									.preview_calibrated
+									.store(telemetry.calibrated, Ordering::Relaxed);
 								let audible = active
 									.input_gate
 									.apply(&mut frame, processing.sensitivity_db);
@@ -547,6 +592,7 @@ impl Audio {
 	/// Changes are coalesced and applied on the worker, never in device callbacks.
 	pub fn set_processing(&self, mut settings: Processing) {
 		settings.suppression_level = settings.suppression_level.min(3);
+		settings.attenuation_limit_db = settings.attenuation_limit_db.clamp(6, 100);
 		settings.sensitivity_db = settings.sensitivity_db.map(|db| db.clamp(-80, 0));
 		self.processing.send_if_modified(|current| {
 			if *current == settings {
@@ -1203,7 +1249,11 @@ pub fn debug_processing_check() {
 	let mut frame = original;
 	dsp.capture(&mut frame, false).unwrap();
 	assert_eq!(frame, original, "Studio must bypass DSP");
-	for suppression in [NoiseSuppression::RnNoise, NoiseSuppression::WebRtc] {
+	for suppression in [
+		NoiseSuppression::RnNoise,
+		NoiseSuppression::DeepFilter,
+		NoiseSuppression::WebRtc,
+	] {
 		dsp.configure(Processing {
 			suppression,
 			..Processing::default()

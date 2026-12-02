@@ -1504,7 +1504,7 @@ impl AudioSettingsPatch {
 			|| self
 				.suppression
 				.as_deref()
-				.is_some_and(|value| !matches!(value, "off" | "rnnoise" | "webrtc"))
+				.is_some_and(|value| !matches!(value, "off" | "rnnoise" | "webrtc" | "deep_filter"))
 			|| self.suppression_level.is_some_and(|value| value > 3)
 			|| self
 				.sensitivity_db
@@ -2242,8 +2242,10 @@ impl AudioSettingsSnapshot {
 			|| !matches!(
 				self.input_profile.as_str(),
 				"voice_isolation" | "studio" | "custom"
-			) || !matches!(self.suppression.as_str(), "off" | "rnnoise" | "webrtc")
-			|| self.suppression_level > 3
+			) || !matches!(
+			self.suppression.as_str(),
+			"off" | "rnnoise" | "webrtc" | "deep_filter"
+		) || self.suppression_level > 3
 			|| self
 				.sensitivity_db
 				.is_some_and(|value| !(-80..=0).contains(&value))

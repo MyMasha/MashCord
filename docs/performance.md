@@ -1,5 +1,43 @@
 # Performance findings
 
+## AI voice noise suppression (`mashcord-noise-suppressor` — DeepFilterNet3 + RNNoise)
+
+Measured on Linux x86-64 (2 vCPU Intel Xeon @ 2.30 GHz, 7.8 GiB RAM) using Rust 1.99.1 `--release`
+builds (`cargo run --release -p mashcord-noise-suppressor --example noise_bench` and
+`cargo test -p mashcord-noise-suppressor --test zero_alloc`). Synthetic 3.0 s full-band 48 kHz
+mono workload (300 × 10 ms frames of 480 samples): 800 ms ambient fan + 52 Hz desk rumble
+(calibrates the 500 ms adaptive noise floor), 800 ms simulated mechanical keyboard switches +
+fan/rumble, and 1,400 ms synthetic harmonic speech + mechanical keyboard + fan/rumble, with the
+first 10 frames excluded as warmup.
+
+| Profile | Mean / 10 ms frame | Median | P99 | Fan + rumble atten | Keyboard atten | SNR gain | RT callback & Balanced allocs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Off (Bypass)` | 0.001 ms | 0.001 ms | 0.001 ms | +0.0 dB | +0.0 dB | +0.0 dB | 0 |
+| `Balanced (RNNoise + 75 Hz HPF + VAD)` | 0.121 ms | 0.114 ms | 0.216 ms | +39.1 dB | +13.4 dB | +9.3 dB | 0 |
+| `Maximum (DeepFilterNet3, atten=40 dB, pf=0.00)` | 1.164 ms | 1.131 ms | 2.173 ms | +9.5 dB | +15.1 dB | +11.1 dB | 0 (RT ring / pre+post DSP) |
+| `Maximum (DeepFilterNet3, atten=100 dB, pf=0.03)` | 1.277 ms | 1.193 ms | 2.415 ms | +9.6 dB | +15.8 dB | +11.8 dB | 0 (RT ring / pre+post DSP) |
+
+- Offline real-speech 48 kHz validation (`Rikorose/DeepFilterNet` open-source Freesound WAV fixtures,
+  Dual-AI v3 continuous source separation without broadband word-cutting gate):
+  - Clean studio speech passthrough (`Maximum 40 dB`): **+40.91 dB SI-SDR**, **1.000** waveform
+    correlation, **0.00 dB** vocal energy delta, **0/619** frames cut > 8 dB (**0.68 ms** mean).
+  - Real 0 dB noisy speech (`noisy_snr0.wav`): **+20.38 dB SI-SDR (+8.97 dB gain)**, **0.995**
+    correlation, **−55.4 dBFS** pause floor, **2/619** frames cut > 15 dB (down from 13/619),
+    **1.34 ms** mean per 10 ms frame.
+  - Real +3 dB ambient noise (`noise_freesound_2530`): **+10.91 dB SI-SDR (+6.53 dB gain)**,
+    **3/619** frames cut > 15 dB (14× fewer than 42/619 before Dual-AI), **1.31 ms** mean.
+  - Real speech + mechanical keyboard + 52 Hz hum (0 dB): **+15.05 dB SI-SDR (+8.03 dB gain)**,
+    **0.985** correlation, **−0.16 dB** voice delta, **0/619** frames cut > 8 dB (worst −5.1 dB),
+    **1.26 ms** mean / **1.54 ms** P99 per 10 ms frame.
+- Release desktop executable (`cargo build --release -p mashcord`, stripped): `175,440,568 B`
+  (`168 MiB`), embedding the `deep-filter-rt 0.2.0` DeepFilterNet3 ONNX graphs (~8.5 MiB) and
+  pure-Rust `tract` runtime.
+- `Maximum` (Dual-AI DeepFilterNet3 + aligned RNNoise safeguard) averages ~0.68–1.34 ms per 10 ms
+  frame (7–13% of one 2.30 GHz Xeon core) on the dedicated `voice-audio` worker thread; CPAL
+  callbacks remain strictly lock-free and allocation-free.
+- Live hardware microphone capture and end-to-end Discord call latency were not measured in this
+  headless container environment.
+
 ## Core reducer, Wasm extension cache, and UI/GPU hot-path optimizations
 
 Compared baseline `910af906` with this branch using locked Rust 1.99.1 `--release` builds on

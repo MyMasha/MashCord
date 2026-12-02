@@ -439,13 +439,15 @@ lifecycle gates hide ineligible activity, including while alone.
 
 ## Input profiles and noise suppression
 
-Voice & Video settings offers three saved profiles:
+Voice & Video settings provides a dedicated **AI Noise Suppression (MashKrisp / DeepFilter)**
+control with a live status badge, mode selector (**Balanced (Low CPU)** vs **Maximum (Studio AI)**),
+and an attenuation limit slider (12–100 dB, default 40 dB) in addition to three saved profiles:
 
-- **Voice Isolation:** RNNoise suppression, AEC3 echo cancellation, digital automatic gain
+- **Voice Isolation:** Balanced AI suppression (RNNoise), AEC3 echo cancellation, digital automatic gain
   control (maximum 20 dB), and −55 dBFS input sensitivity.
 - **Studio:** bypasses processing and sensitivity gating. Manual gain, mute, deafen,
   push-to-talk and permission/security gates still apply.
-- **Custom:** Off, RNNoise, or WebRTC (four suppression strengths);
+- **Custom:** Off, Balanced (RNNoise), Maximum (DeepFilter AI), or WebRTC (four suppression strengths);
   independent echo cancellation and automatic gain controls; and optional manual
   sensitivity from −80 to 0 dBFS. The gate uses 3 dB hysteresis, a 200 ms release
   hold and a 5 ms ramp. This controls transmitted audio, not just the speaking glow.
@@ -454,16 +456,22 @@ Switching profiles retains Custom settings; editing a preset starts from its vis
 values. Saved preferences without a profile migrate to Custom with their prior
 RNNoise/Off choice, echo cancellation enabled, and gain control/sensitivity gating off.
 
-The worker processes AEC/WebRTC suppression, then optional RNNoise,
-then digital automatic gain, manual gain, the local meter, and sensitivity gating.
-Calls and microphone preview share this path; playback audio is not denoised.
+The worker processes AEC/WebRTC suppression, then optional AI noise suppression via
+`crates/mashcord-noise-suppressor` (2nd-order Butterworth 75 Hz high-pass filter,
+RNNoise via `nnnoiseless 0.5.2` in Balanced mode or continuous Dual-AI 48 kHz DeepFilterNet3
+(`deep-filter-rt 0.2.0` / `tract`) paired with phase-aligned RNNoise consonant protection and a
+speech-adaptive attenuation ceiling in Maximum mode, 500 ms adaptive ambient noise floor
+estimation, delay-aligned 300 ms lookahead hangover VAD, soft peak limiter, and click-free
+5 ms mode hot-swap crossfade), then digital automatic gain, manual gain, the dual raw/processed
+local meter with noise-reduction telemetry, and sensitivity gating.
+Calls and microphone preview (live loopback) share this path; playback audio is not denoised.
 No DSP runs in rendering or native audio callbacks. Settings replace one fixed-size
 worker snapshot and do not add a queue. Native PCM queues remain eight frames each.
 
-RNNoise uses bundled nnnoiseless 0.5.2. These processors keep bounded session state,
-with no audio recordings or remote processing. Quality, CPU cost, physical latency and
-cross-platform behavior require owner-operated checks; this local implementation does
-not establish production readiness or superiority over Discord's processing.
+These processors run 100% locally in pure Rust with bounded session state, no audio recordings,
+and no remote processing or model downloads. Quality, CPU cost, physical latency and
+cross-platform behavior on end-user hardware require live owner verification; synthetic
+benchmarks do not establish universal live call performance.
 
 ## Screen sharing
 

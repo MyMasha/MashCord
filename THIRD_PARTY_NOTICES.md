@@ -318,3 +318,15 @@ retain the same CC BY 4.0 attribution and license as the atlas, as described in
 - `svgtypes-0.16.1-LICENSE-MIT`: SHA-256 `f3c9fe731c701ed77fd5fbaac573872af04dc5869385eb9bd5e3c73c42713814`; unmodified registry `svgtypes-0.16.1`/LICENSE-MIT.
 
 The locally patched **gpu-allocator 0.28.0** retains its MIT/Apache-2.0 licenses under `vendor/gpu-allocator`. Only the Windows binding version bounds are widened to include 0.62 patch releases, aligning Direct3D types with wgpu-hal. See `vendor/gpu-allocator/MASHCORD-PATCH.md` for provenance; allocator source is unchanged. The license texts also ship under `licenses/dependencies`.
+
+Real-time AI voice noise suppression uses **deep-filter-rt 0.2.0** (MIT OR Apache-2.0,
+embedding the DeepFilterNet3 ONNX model by Hendrik Schröter, MIT OR Apache-2.0, executed
+in pure Rust via Sonos **tract**) and **rubato 5.1.0** (MIT OR Apache-2.0) for band-limited
+resampling. Their unmodified upstream license texts and notice are retained under
+`assets/licenses/voice`; registry archive checksums are recorded in `Cargo.lock`.
+
+- `deep-filter-rt-0.2.0-LICENSE-APACHE`: SHA-256 `1eaee808c5fb6b4e895ba30425285a5cdc5dd25bba2cd230f264c2200c331aec`; unmodified registry `deep-filter-rt-0.2.0`/LICENSE-APACHE.
+- `deep-filter-rt-0.2.0-LICENSE-MIT`: SHA-256 `24e6bb09c928af8d8e56268082f87413247ce36b39dd5d33add2f9893968065e`; unmodified registry `deep-filter-rt-0.2.0`/LICENSE-MIT.
+- `deep-filter-rt-0.2.0-NOTICE.md`: SHA-256 `b531de748f76cf3661dd27d9f8a1854c29f94d608002cbf50f54f9b12f6acce6`; unmodified registry `deep-filter-rt-0.2.0`/NOTICE.md.
+- `rubato-5.1.0-LICENSE-APACHE`: SHA-256 `db7332814a00615b025608278dc1cc53148209baaa4d71073e5f67cac82f979e`; unmodified registry `rubato-5.1.0`/LICENSE-APACHE.
+- `rubato-5.1.0-LICENSE-MIT`: SHA-256 `36dbd32f27adb0d2477b3d3f6ecbde9ca9ad8d72e24766bebe3ea631d235a7ef`; unmodified registry `rubato-5.1.0`/LICENSE-MIT.
