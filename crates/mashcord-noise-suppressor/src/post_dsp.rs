@@ -2,17 +2,17 @@
 
 use crate::FRAME_SAMPLES;
 
-/// Default hangover time in 10 ms frames (25 frames = 250 ms) so word tails never clip.
-pub const DEFAULT_VAD_HANGOVER_FRAMES: u16 = 25;
+/// Default hangover time in 10 ms frames (30 frames = 300 ms) so word tails never clip.
+pub const DEFAULT_VAD_HANGOVER_FRAMES: u16 = 30;
 
-/// Gentle soft-expander floor applied during confirmed pauses (~-18.4 dB) so residual fan and
-/// keyboard noise fades smoothly without hollow transitions or consonant chopping.
-const EXPANDER_FLOOR_GAIN: f32 = 0.12;
+/// Gentle soft-expander floor applied only during dual-confirmed deep pauses (~-14 dB) so
+/// residual ticks fade smoothly without ever cutting soft consonants or word onsets.
+const EXPANDER_FLOOR_GAIN: f32 = 0.20;
 
 /// Per-sample gain ramp during attack (~2 ms = 96 samples at 48 kHz) so transients stay crisp.
 const ATTACK_STEP: f32 = 1.0 / 96.0;
-/// Per-sample gain ramp during release (~60 ms = 2880 samples at 48 kHz) for smooth decay.
-const RELEASE_STEP: f32 = 1.0 / 2880.0;
+/// Per-sample gain ramp during release (~70 ms = 3360 samples at 48 kHz) for smooth decay.
+const RELEASE_STEP: f32 = 1.0 / 3360.0;
 
 /// Intelligent Voice Activity Detector fusing neural confidence (`lsnr_db` or `vad_prob`),
 /// optional zero-latency lookahead, and SNR margin above the adaptive ambient noise floor.

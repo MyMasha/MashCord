@@ -60,8 +60,9 @@ but does not prove that the owner's live no-audio report is resolved.
 When enabled, AEC uses Sonora 0.2.0 with its default adaptive delay estimator and
 high-pass filter, in two 10 ms blocks per 20 ms mono frame. WebRTC suppression shares
 this processor; optional AI noise suppression via `mashcord-noise-suppressor` (Balanced
-RNNoise or Maximum full-band 48 kHz DeepFilterNet3 via `deep-filter-rt` with 75 Hz HPF,
-500 ms adaptive noise floor, delay-aligned 250 ms lookahead hangover VAD, and soft peak limiter) follows it.
+RNNoise or Maximum continuous Dual-AI 48 kHz DeepFilterNet3 + phase-aligned RNNoise consonant
+safeguard via `deep-filter-rt` with 75 Hz HPF, speech-adaptive attenuation limit, 500 ms adaptive
+noise floor, delay-aligned 300 ms lookahead hangover VAD, and soft peak limiter) follows it.
 Digital-only AGC, when enabled, follows denoising and is capped at 20 dB. Manual gain,
 the local raw/processed/reduction telemetry meters and optional sensitivity gating follow;
 Studio bypasses all DSP and sensitivity gating.

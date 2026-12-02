@@ -17,6 +17,21 @@ const HOTSWAP_FADE_SAMPLES: usize = 240;
 /// Delay-line capacity in 10 ms frames (`3` frames = 30 ms for DeepFilterNet3 + current slot).
 const DELAY_RING_LEN: usize = 4;
 
+/// 3-frame ring buffer delaying RNNoise output by 2 frames (960 samples) so RNNoise's
+/// 10 ms (~477-sample) delay aligns sample-accurately with DeepFilterNet3's 30 ms (~1438-sample) delay.
+const RN_ALIGN_RING_LEN: usize = 3;
+
+/// Maximum attenuation limit (dB) allowed during active speech & speech transitions in Maximum mode.
+///
+/// Capping attenuation to 20 dB while the speaker is talking guarantees soft consonants buried in
+/// noise are separated rather than erased 100%, while confirmed pauses still receive the full
+/// user-configured `attenuation_limit_db` (e.g. 40–100 dB).
+const SPEECH_PROTECTED_ATTEN_DB: f32 = 20.0;
+
+/// Maximum blend weight for phase-aligned RNNoise consonant rescue when DeepFilterNet3 over-suppresses
+/// a quiet syllable inside confirmed speech.
+const MAX_CONSONANT_RESCUE_BLEND: f32 = 0.45;
+
 /// Default maximum attenuation limit (dB) for DeepFilterNet3.
 ///
 /// 40 dB aggressively removes mechanical keyboards, mouse clicks, fans and room chatter while
@@ -37,7 +52,8 @@ pub enum SuppressorMode {
 	/// Ultra-light neural suppression using RNNoise (`nnnoiseless`), 10 ms frame latency.
 	#[default]
 	Balanced,
-	/// Studio / Krisp-grade 48 kHz full-band AI suppression using DeepFilterNet3 (`deep-filter-rt`).
+	/// Studio / Krisp-grade 48 kHz Dual-AI voice separation using continuous DeepFilterNet3
+	/// (`deep-filter-rt`) paired with phase-aligned RNNoise consonant protection.
 	Maximum,
 }
 
@@ -51,9 +67,9 @@ pub struct SuppressorConfig {
 	pub post_filter_beta: f32,
 	/// Pre-DSP Butterworth high-pass cutoff frequency in Hz (`20.0..=160.0`, default `75.0` Hz).
 	pub high_pass_hz: f32,
-	/// Intelligent VAD hangover time in 10 ms frames (`5..=60`, default `25` = 250 ms).
+	/// Intelligent VAD hangover time in 10 ms frames (`5..=60`, default `30` = 300 ms).
 	pub vad_hangover_frames: u16,
-	/// Enable soft-expander residual noise attenuation during speech pauses.
+	/// Enable soft-expander residual noise attenuation during dual-confirmed speech pauses.
 	pub vad_soft_gate: bool,
 	/// Enable built-in speech-gated soft AGC (disable if an external AGC stage already runs).
 	pub soft_agc: bool,
@@ -138,6 +154,16 @@ pub struct NoiseSuppressor {
 	lsnr_delay: [f32; DELAY_RING_LEN],
 	input_db_delay: [f32; DELAY_RING_LEN],
 	delay_write_idx: usize,
+	/// Stack-allocated 2-frame alignment ring matching RNNoise (10 ms) to DeepFilterNet3 (30 ms)
+	/// for click-free Dual-AI consonant rescue without heap allocation.
+	rn_align_frames: [[f32; FRAME_SAMPLES]; RN_ALIGN_RING_LEN],
+	rn_align_probs: [f32; RN_ALIGN_RING_LEN],
+	rn_align_idx: usize,
+	rn_sustained_frames: u8,
+	/// Smoothly slewed DeepFilterNet3 attenuation limit (relaxes during speech, full in pauses).
+	dynamic_atten_db: f32,
+	speech_protect_hangover: u16,
+	prev_rescue_weight: f32,
 	crossfade_prev: [f32; HOTSWAP_FADE_SAMPLES],
 	crossfade_pending: bool,
 	last_tail: [f32; HOTSWAP_FADE_SAMPLES],
@@ -153,7 +179,10 @@ impl NoiseSuppressor {
 			config,
 			hpf: BiquadHighPass::new(SAMPLE_RATE, config.high_pass_hz),
 			floor: AdaptiveNoiseFloor::new(),
-			vad: IntelligentVad::new(config.vad_hangover_frames, config.vad_soft_gate),
+			vad: IntelligentVad::new(
+				config.vad_hangover_frames,
+				config.vad_soft_gate && config.mode != SuppressorMode::Maximum,
+			),
 			dynamics: SoftDynamics::new(config.soft_agc),
 			rnnoise: None,
 			rnnoise_in: [0.0; FRAME_SAMPLES],
@@ -165,6 +194,13 @@ impl NoiseSuppressor {
 			lsnr_delay: [-15.0; DELAY_RING_LEN],
 			input_db_delay: [-100.0; DELAY_RING_LEN],
 			delay_write_idx: 0,
+			rn_align_frames: [[0.0; FRAME_SAMPLES]; RN_ALIGN_RING_LEN],
+			rn_align_probs: [0.0; RN_ALIGN_RING_LEN],
+			rn_align_idx: 0,
+			rn_sustained_frames: 0,
+			dynamic_atten_db: config.attenuation_limit_db,
+			speech_protect_hangover: 0,
+			prev_rescue_weight: 0.0,
 			crossfade_prev: [0.0; HOTSWAP_FADE_SAMPLES],
 			crossfade_pending: false,
 			last_tail: [0.0; HOTSWAP_FADE_SAMPLES],
@@ -193,7 +229,7 @@ impl NoiseSuppressor {
 	///
 	/// - `Off`: `0` samples (0 ms)
 	/// - `Balanced` (RNNoise): `480` samples (10 ms)
-	/// - `Maximum` (DeepFilterNet3): `1440` samples (30 ms)
+	/// - `Maximum` (DeepFilterNet3 + aligned RNNoise safeguard): `1440` samples (30 ms)
 	pub fn algorithmic_delay_samples(&self) -> usize {
 		match self.config.mode {
 			SuppressorMode::Off => 0,
@@ -223,14 +259,17 @@ impl NoiseSuppressor {
 		if (next.high_pass_hz - self.config.high_pass_hz).abs() > 0.1 {
 			self.hpf = BiquadHighPass::new(SAMPLE_RATE, next.high_pass_hz);
 		}
-		self.vad
-			.configure(next.vad_hangover_frames, next.vad_soft_gate);
+		self.vad.configure(
+			next.vad_hangover_frames,
+			next.vad_soft_gate && next.mode != SuppressorMode::Maximum,
+		);
 		self.dynamics.set_agc_enabled(next.soft_agc);
 
 		self.ensure_backend_for(next)?;
 
 		if let Some(df) = &mut self.deep_filter {
 			if (next.attenuation_limit_db - self.config.attenuation_limit_db).abs() > 0.05 {
+				self.dynamic_atten_db = next.attenuation_limit_db;
 				df.set_atten_lim(next.attenuation_limit_db);
 			}
 			if (next.post_filter_beta - self.config.post_filter_beta).abs() > 1e-4 {
@@ -239,10 +278,7 @@ impl NoiseSuppressor {
 		}
 
 		if mode_changed {
-			self.conf_delay.fill(0.0);
-			self.lsnr_delay.fill(-15.0);
-			self.input_db_delay.fill(-100.0);
-			self.delay_write_idx = 0;
+			self.reset_alignment_state(next.attenuation_limit_db);
 			self.crossfade_prev = self.last_tail;
 			self.crossfade_pending = true;
 			if next.mode == SuppressorMode::Off {
@@ -260,10 +296,7 @@ impl NoiseSuppressor {
 		self.floor.reset();
 		self.vad.reset();
 		self.dynamics.reset();
-		self.conf_delay.fill(0.0);
-		self.lsnr_delay.fill(-15.0);
-		self.input_db_delay.fill(-100.0);
-		self.delay_write_idx = 0;
+		self.reset_alignment_state(self.config.attenuation_limit_db);
 		self.crossfade_prev.fill(0.0);
 		self.crossfade_pending = false;
 		self.last_tail.fill(0.0);
@@ -275,6 +308,22 @@ impl NoiseSuppressor {
 			self.deep_filter = Some(init_deep_filter(self.config)?);
 		}
 		Ok(())
+	}
+
+	fn reset_alignment_state(&mut self, atten_limit_db: f32) {
+		self.conf_delay.fill(0.0);
+		self.lsnr_delay.fill(-15.0);
+		self.input_db_delay.fill(-100.0);
+		self.delay_write_idx = 0;
+		for slot in &mut self.rn_align_frames {
+			slot.fill(0.0);
+		}
+		self.rn_align_probs.fill(0.0);
+		self.rn_align_idx = 0;
+		self.rn_sustained_frames = 0;
+		self.dynamic_atten_db = atten_limit_db;
+		self.speech_protect_hangover = 0;
+		self.prev_rescue_weight = 0.0;
 	}
 
 	/// Processes one exact 10 ms (`480`-sample @ 48 kHz mono `f32`) frame in place.
@@ -306,11 +355,11 @@ impl NoiseSuppressor {
 			return Ok(telemetry);
 		}
 
-		// Stage 1: 2nd-order Butterworth 70 Hz High-Pass Filter (removes desk rumble & 50/60 Hz hum
+		// Stage 1: 2nd-order Butterworth 75 Hz High-Pass Filter (removes desk rumble & 50/60 Hz hum
 		// before neural analysis without coloring vocal fundamentals).
 		self.hpf.process_in_place(frame);
 
-		// Stage 2: Neural noise suppression inference.
+		// Stage 2: Continuous neural source separation.
 		let (neural_conf, lookahead_conf, lsnr_db, aligned_input_db) = match self.config.mode {
 			SuppressorMode::Off => unreachable!(),
 			SuppressorMode::Balanced => {
@@ -335,10 +384,65 @@ impl NoiseSuppressor {
 				(prob, 0.0, approx_lsnr, raw_input_db)
 			}
 			SuppressorMode::Maximum => {
+				// Stage 2a: Parallel ultra-light RNNoise vocal detector & consonant safeguard
+				// (~0.12 ms/frame). Delayed by 2 frames so its 10 ms output matches DeepFilterNet3's
+				// 30 ms output sample-accurately.
+				let rn = self
+					.rnnoise
+					.as_mut()
+					.ok_or("RNNoise safeguard not initialized")?;
+				for (dst, &src) in self.rnnoise_in.iter_mut().zip(frame.iter()) {
+					*dst = (src * 32768.0).clamp(-32768.0, 32767.0);
+				}
+				let rn_cur_prob = rn
+					.process_frame(&mut self.rnnoise_out, &self.rnnoise_in)
+					.clamp(0.0, 1.0);
+				let rn_slot = &mut self.rn_align_frames[self.rn_align_idx];
+				for (dst, &src) in rn_slot.iter_mut().zip(self.rnnoise_out.iter()) {
+					*dst = if src.is_finite() {
+						(src / 32768.0).clamp(-1.0, 1.0)
+					} else {
+						0.0
+					};
+				}
+				self.rn_align_probs[self.rn_align_idx] = rn_cur_prob;
+				if rn_cur_prob >= 0.45 {
+					self.rn_sustained_frames = self.rn_sustained_frames.saturating_add(1);
+				} else {
+					self.rn_sustained_frames = 0;
+				}
+				let rn_aligned_idx = (self.rn_align_idx + 1) % RN_ALIGN_RING_LEN;
+				let rn_lookahead_idx = (self.rn_align_idx + 2) % RN_ALIGN_RING_LEN;
+				self.rn_align_idx = rn_aligned_idx;
+				let rn_aligned_prob = self.rn_align_probs[rn_aligned_idx];
+				let rn_lookahead_prob = self.rn_align_probs[rn_lookahead_idx];
+
+				// Stage 2b: Dynamic speech-preserving attenuation limit.
+				// During active speech/hangover or sustained RNNoise vocal detection (ignoring
+				// isolated 1-frame keyboard clicks), cap attenuation to 20 dB so soft consonants
+				// are never deleted 100%. In confirmed pauses, ramp smoothly up to the full limit.
+				let pause_atten = self.config.attenuation_limit_db;
+				let speech_atten = pause_atten.min(SPEECH_PROTECTED_ATTEN_DB);
+				let speech_protected =
+					self.speech_protect_hangover > 0 || self.rn_sustained_frames >= 2;
+				let target_atten = if speech_protected {
+					speech_atten
+				} else {
+					pause_atten
+				};
+				let atten_alpha = if target_atten < self.dynamic_atten_db {
+					0.50
+				} else {
+					0.05
+				};
+				self.dynamic_atten_db += atten_alpha * (target_atten - self.dynamic_atten_db);
+
+				// Stage 2c: Continuous full-band DeepFilterNet3 (ERB + Complex Deep Filter).
 				let df = self
 					.deep_filter
 					.as_mut()
 					.ok_or("DeepFilterNet3 backend not initialized")?;
+				df.set_atten_lim(self.dynamic_atten_db);
 				if let Some(in_slice) = self.df_in.as_slice_mut() {
 					in_slice.copy_from_slice(frame);
 				}
@@ -354,13 +458,45 @@ impl NoiseSuppressor {
 				} else {
 					-15.0
 				};
-				// Logistic speech confidence centered at -4.0 dB LSNR so quiet syllables in
-				// 0 dB noisy speech remain confidently active while pure noise pauses (<-10 dB)
-				// stay near 0.0.
-				let cur_conf = 1.0 / (1.0 + (-(finite_lsnr + 4.0) * 0.45).exp());
+				if finite_lsnr > -7.0 || self.rn_sustained_frames >= 2 {
+					self.speech_protect_hangover = self.config.vad_hangover_frames.max(30);
+				} else if self.speech_protect_hangover > 0 {
+					self.speech_protect_hangover -= 1;
+				}
 
-				// Store current input frame (t) in the 4-slot ring; read slot t-3 (aligned with
-				// DfTract's 30 ms STFT output) and slots t-2, t-1 for zero-latency onset lookahead.
+				// Stage 2d: Phase-aligned Dual-AI Consonant Rescue.
+				// When in confirmed speech context (hangover or 2 adjacent RNNoise speech frames),
+				// if DeepFilterNet3 over-attenuated a quiet consonant compared to phase-aligned
+				// RNNoise, smoothly crossfade in up to 45% of the denoised RNNoise consonant.
+				let rn_aligned = &self.rn_align_frames[rn_aligned_idx];
+				let confirmed_speech_context = self.speech_protect_hangover > 0
+					|| (rn_aligned_prob >= 0.45 && rn_lookahead_prob >= 0.45);
+				let df_energy: f32 =
+					frame.iter().map(|&x| x * x).sum::<f32>() / FRAME_SAMPLES as f32;
+				let rn_energy: f32 =
+					rn_aligned.iter().map(|&x| x * x).sum::<f32>() / FRAME_SAMPLES as f32;
+				let target_rescue_w = if confirmed_speech_context
+					&& rn_aligned_prob >= 0.35
+					&& rn_energy > df_energy * 2.5
+					&& rn_energy > 1e-6
+				{
+					((rn_aligned_prob - 0.30) * 0.85).clamp(0.0, MAX_CONSONANT_RESCUE_BLEND)
+				} else {
+					0.0
+				};
+				if target_rescue_w > 0.0 || self.prev_rescue_weight > 0.0 {
+					let step = (target_rescue_w - self.prev_rescue_weight) / FRAME_SAMPLES as f32;
+					let mut w = self.prev_rescue_weight;
+					for (df_s, &rn_s) in frame.iter_mut().zip(rn_aligned.iter()) {
+						w += step;
+						*df_s = *df_s * (1.0 - w) + rn_s * w;
+					}
+					self.prev_rescue_weight = target_rescue_w;
+				}
+
+				// Logistic speech confidence centered at -4.0 dB LSNR, fused with aligned RNNoise
+				// probability so VAD never closes prematurely on soft consonants.
+				let cur_conf = 1.0 / (1.0 + (-(finite_lsnr + 4.0) * 0.45).exp());
 				let w = self.delay_write_idx;
 				self.conf_delay[w] = cur_conf;
 				self.lsnr_delay[w] = finite_lsnr;
@@ -370,11 +506,27 @@ impl NoiseSuppressor {
 				let lookahead_2 = (w + 3) % DELAY_RING_LEN;
 				self.delay_write_idx = aligned_idx;
 
-				let aligned_conf = self.conf_delay[aligned_idx];
-				let lookahead = self.conf_delay[lookahead_1].max(self.conf_delay[lookahead_2]);
+				let df_aligned_conf = self.conf_delay[aligned_idx];
+				let df_lookahead = self.conf_delay[lookahead_1].max(self.conf_delay[lookahead_2]);
+				// Only fuse RNNoise into VAD when RNNoise confirms sustained speech (>= 20 ms)
+				// so isolated 1-frame keyboard clicks do not trigger 300 ms of pause hangover.
+				let rn_sustained_conf = if self.rn_sustained_frames >= 2
+					|| (rn_aligned_prob >= 0.45 && rn_lookahead_prob >= 0.45)
+				{
+					rn_aligned_prob
+				} else {
+					0.0
+				};
+				let rn_sustained_lookahead = if self.rn_sustained_frames >= 2 {
+					rn_lookahead_prob
+				} else {
+					0.0
+				};
+				let fused_conf = df_aligned_conf.max(rn_sustained_conf);
+				let fused_lookahead = df_lookahead.max(rn_sustained_lookahead);
 				(
-					aligned_conf,
-					lookahead,
+					fused_conf,
+					fused_lookahead,
 					self.lsnr_delay[aligned_idx],
 					self.input_db_delay[aligned_idx],
 				)
@@ -385,7 +537,7 @@ impl NoiseSuppressor {
 		let likely_noise = neural_conf < 0.22;
 		let noise_floor_db = self.floor.update(raw_input_db, likely_noise);
 
-		// Stage 4: Delay-aligned intelligent hangover VAD + gentle soft-expander pause cleanup.
+		// Stage 4: Dual-confirmed lookahead hangover VAD + gentle -12 dB deep-pause polish.
 		let denoised_db = rms_db(frame);
 		let speech_active = self.vad.process_frame_with_lookahead(
 			frame,
@@ -445,7 +597,9 @@ impl NoiseSuppressor {
 				}
 			}
 			SuppressorMode::Maximum => {
-				self.rnnoise = None;
+				if self.rnnoise.is_none() {
+					self.rnnoise = Some(init_rnnoise());
+				}
 				if self.deep_filter.is_none() {
 					self.deep_filter = Some(init_deep_filter(config)?);
 				}
@@ -464,13 +618,12 @@ fn init_rnnoise() -> Box<DenoiseState<'static>> {
 fn init_deep_filter(config: SuppressorConfig) -> Result<Box<DfTract>, &'static str> {
 	let mut rp = RuntimeParams::default_with_ch(1)
 		.with_atten_lim(config.attenuation_limit_db)
-		// DeepFilterNet3's LSNR head outputs [-15, +35] dB:
-		// - min_db_thresh = -10.0 (upstream default) cleanly zero-masks deep noise pauses while
-		//   preserving soft consonants and word tails.
+		// Continuous spectral/complex source separation:
+		// - min_db_thresh = -20.0 (below DeepFilterNet3's -15 dB LSNR floor) disables binary
+		//   zero-masking completely so soft consonants are separated rather than wiped out.
 		// - max_db_erb_thresh = 30.0 & max_db_df_thresh = 30.0 let clean studio speech (>30 dB)
-		//   bypass transparently while ensuring all noisy frames (<=30 dB) always get both ERB
-		//   and complex Deep Filtering (avoiding the ERB-only band that degrades noisy vowels).
-		.with_thresholds(-10.0, 30.0, 30.0);
+		//   pass through untouched while giving all noisy speech full ERB + complex DeepFilter.
+		.with_thresholds(-20.0, 30.0, 30.0);
 	if config.post_filter_beta > 0.0 {
 		rp = rp.with_post_filter(config.post_filter_beta);
 	}

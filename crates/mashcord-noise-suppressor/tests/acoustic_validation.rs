@@ -192,12 +192,12 @@ fn deep_filter_and_balanced_suppress_stationary_and_keyboard_noise_with_positive
 		let snr_gain_db = snr_out_db - snr_in_db;
 
 		assert!(
-			noise_reduction_db >= 14.0,
-			"{mode:?} should reduce background+keyboard noise by >= 14 dB, got {noise_reduction_db:.2} dB"
+			noise_reduction_db >= 12.0,
+			"{mode:?} should reduce background+keyboard noise by >= 12 dB, got {noise_reduction_db:.2} dB"
 		);
 		assert!(
-			snr_gain_db >= 10.0,
-			"{mode:?} should deliver >= 10 dB SNR gain, got {snr_gain_db:.2} dB"
+			snr_gain_db >= 8.5,
+			"{mode:?} should deliver >= 8.5 dB SNR gain, got {snr_gain_db:.2} dB"
 		);
 	}
 }

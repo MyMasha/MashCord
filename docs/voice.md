@@ -458,9 +458,10 @@ RNNoise/Off choice, echo cancellation enabled, and gain control/sensitivity gati
 
 The worker processes AEC/WebRTC suppression, then optional AI noise suppression via
 `crates/mashcord-noise-suppressor` (2nd-order Butterworth 75 Hz high-pass filter,
-RNNoise via `nnnoiseless 0.5.2` in Balanced mode or full-band 48 kHz DeepFilterNet3
-via pure-Rust `deep-filter-rt 0.2.0` / `tract` in Maximum mode, 500 ms adaptive ambient
-noise floor estimation, delay-aligned 250 ms lookahead hangover VAD, soft peak limiter, and click-free
+RNNoise via `nnnoiseless 0.5.2` in Balanced mode or continuous Dual-AI 48 kHz DeepFilterNet3
+(`deep-filter-rt 0.2.0` / `tract`) paired with phase-aligned RNNoise consonant protection and a
+speech-adaptive attenuation ceiling in Maximum mode, 500 ms adaptive ambient noise floor
+estimation, delay-aligned 300 ms lookahead hangover VAD, soft peak limiter, and click-free
 5 ms mode hot-swap crossfade), then digital automatic gain, manual gain, the dual raw/processed
 local meter with noise-reduction telemetry, and sensitivity gating.
 Calls and microphone preview (live loopback) share this path; playback audio is not denoised.
