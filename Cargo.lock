@@ -4304,6 +4304,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mashcord-mobile-ffi"
+version = "0.3.0"
+dependencies = [
+ "chacha20poly1305",
+ "jni 0.21.1",
+ "mashcord-noise-suppressor",
+ "model",
+ "opus2",
+ "zeroize",
+]
+
+[[package]]
 name = "mashcord-noise-suppressor"
 version = "0.3.0"
 dependencies = [
