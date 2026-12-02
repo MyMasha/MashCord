@@ -14,14 +14,20 @@ use crate::{
 /// Crossfade length in samples (5 ms at 48 kHz) applied when hot-swapping modes mid-call.
 const HOTSWAP_FADE_SAMPLES: usize = 240;
 
+/// Delay-line capacity in 10 ms frames (`3` frames = 30 ms for DeepFilterNet3 + current slot).
+const DELAY_RING_LEN: usize = 4;
+
 /// Default maximum attenuation limit (dB) for DeepFilterNet3.
 ///
 /// 40 dB aggressively removes mechanical keyboards, mouse clicks, fans and room chatter while
 /// keeping vocal timbre natural without hollowing out consonants.
 pub const DEFAULT_ATTENUATION_LIMIT_DB: f32 = 40.0;
 
-/// Default DeepFilterNet3 perceptual post-filter strength calibrated for transient suppression.
-pub const DEFAULT_POST_FILTER_BETA: f32 = 0.02;
+/// Default DeepFilterNet3 perceptual post-filter strength (`0.0` = disabled for cleanest voice).
+///
+/// Leaving the post-filter off by default eliminates watery/warbly artifacts on noisy consonants
+/// while keeping full-band suppression sharp; callers may still opt into `0.01..=0.05`.
+pub const DEFAULT_POST_FILTER_BETA: f32 = 0.0;
 
 /// Operational tier of the noise suppressor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,9 +49,9 @@ pub struct SuppressorConfig {
 	pub attenuation_limit_db: f32,
 	/// DeepFilterNet3 post-filter beta (`0.0..=0.05`). `0.0` disables the post-filter.
 	pub post_filter_beta: f32,
-	/// Pre-DSP Butterworth high-pass cutoff frequency in Hz (`20.0..=160.0`).
+	/// Pre-DSP Butterworth high-pass cutoff frequency in Hz (`20.0..=160.0`, default `75.0` Hz).
 	pub high_pass_hz: f32,
-	/// Intelligent VAD hangover time in 10 ms frames (`5..=60`, default `20` = 200 ms).
+	/// Intelligent VAD hangover time in 10 ms frames (`5..=60`, default `25` = 250 ms).
 	pub vad_hangover_frames: u16,
 	/// Enable soft-expander residual noise attenuation during speech pauses.
 	pub vad_soft_gate: bool,
@@ -126,6 +132,12 @@ pub struct NoiseSuppressor {
 	deep_filter: Option<Box<DfTract>>,
 	df_in: Array2<f32>,
 	df_out: Array2<f32>,
+	/// Stack-allocated 3-frame delay rings aligning DeepFilterNet3 LSNR/confidence/input level
+	/// with its 30 ms STFT output delay while providing zero-latency speech-onset lookahead.
+	conf_delay: [f32; DELAY_RING_LEN],
+	lsnr_delay: [f32; DELAY_RING_LEN],
+	input_db_delay: [f32; DELAY_RING_LEN],
+	delay_write_idx: usize,
 	crossfade_prev: [f32; HOTSWAP_FADE_SAMPLES],
 	crossfade_pending: bool,
 	last_tail: [f32; HOTSWAP_FADE_SAMPLES],
@@ -149,6 +161,10 @@ impl NoiseSuppressor {
 			deep_filter: None,
 			df_in: Array2::zeros((1, FRAME_SAMPLES)),
 			df_out: Array2::zeros((1, FRAME_SAMPLES)),
+			conf_delay: [0.0; DELAY_RING_LEN],
+			lsnr_delay: [-15.0; DELAY_RING_LEN],
+			input_db_delay: [-100.0; DELAY_RING_LEN],
+			delay_write_idx: 0,
 			crossfade_prev: [0.0; HOTSWAP_FADE_SAMPLES],
 			crossfade_pending: false,
 			last_tail: [0.0; HOTSWAP_FADE_SAMPLES],
@@ -223,6 +239,10 @@ impl NoiseSuppressor {
 		}
 
 		if mode_changed {
+			self.conf_delay.fill(0.0);
+			self.lsnr_delay.fill(-15.0);
+			self.input_db_delay.fill(-100.0);
+			self.delay_write_idx = 0;
 			self.crossfade_prev = self.last_tail;
 			self.crossfade_pending = true;
 			if next.mode == SuppressorMode::Off {
@@ -240,6 +260,10 @@ impl NoiseSuppressor {
 		self.floor.reset();
 		self.vad.reset();
 		self.dynamics.reset();
+		self.conf_delay.fill(0.0);
+		self.lsnr_delay.fill(-15.0);
+		self.input_db_delay.fill(-100.0);
+		self.delay_write_idx = 0;
 		self.crossfade_prev.fill(0.0);
 		self.crossfade_pending = false;
 		self.last_tail.fill(0.0);
@@ -259,7 +283,7 @@ impl NoiseSuppressor {
 		frame: &mut [f32; FRAME_SAMPLES],
 	) -> Result<FrameTelemetry, &'static str> {
 		sanitize_frame(frame);
-		let input_db = rms_db(frame);
+		let raw_input_db = rms_db(frame);
 
 		if self.config.mode == SuppressorMode::Off {
 			if self.crossfade_pending {
@@ -270,23 +294,24 @@ impl NoiseSuppressor {
 				.copy_from_slice(&frame[FRAME_SAMPLES - HOTSWAP_FADE_SAMPLES..]);
 			self.smoothed_reduction_db = 0.0;
 			let telemetry = FrameTelemetry {
-				input_db,
-				output_db: input_db,
+				input_db: raw_input_db,
+				output_db: raw_input_db,
 				reduction_db: 0.0,
 				noise_floor_db: self.floor.floor_db(),
 				lsnr_db: 0.0,
-				speech_active: input_db > -55.0,
+				speech_active: raw_input_db > -55.0,
 				calibrated: self.floor.is_calibrated(),
 			};
 			self.last_telemetry = telemetry;
 			return Ok(telemetry);
 		}
 
-		// Stage 1: 2nd-order Butterworth 75 Hz High-Pass Filter (removes desk rumble & plosives).
+		// Stage 1: 2nd-order Butterworth 70 Hz High-Pass Filter (removes desk rumble & 50/60 Hz hum
+		// before neural analysis without coloring vocal fundamentals).
 		self.hpf.process_in_place(frame);
 
 		// Stage 2: Neural noise suppression inference.
-		let (neural_conf, lsnr_db) = match self.config.mode {
+		let (neural_conf, lookahead_conf, lsnr_db, aligned_input_db) = match self.config.mode {
 			SuppressorMode::Off => unreachable!(),
 			SuppressorMode::Balanced => {
 				let rn = self
@@ -307,7 +332,7 @@ impl NoiseSuppressor {
 				// Convert RNNoise probability (0..1) into an equivalent LSNR estimate (-15..+25 dB).
 				let prob = vad_prob.clamp(0.0, 1.0);
 				let approx_lsnr = -15.0 + prob * 40.0;
-				(prob, approx_lsnr)
+				(prob, 0.0, approx_lsnr, raw_input_db)
 			}
 			SuppressorMode::Maximum => {
 				let df = self
@@ -323,30 +348,56 @@ impl NoiseSuppressor {
 				if let Some(out_slice) = self.df_out.as_slice() {
 					frame.copy_from_slice(out_slice);
 				}
+
 				let finite_lsnr = if lsnr.is_finite() {
 					lsnr.clamp(-20.0, 40.0)
 				} else {
 					-15.0
 				};
-				// Smooth logistic mapping from DeepFilterNet3 LSNR (dB) to 0..1 speech confidence.
-				let conf = 1.0 / (1.0 + (-(finite_lsnr - 2.0) * 0.35).exp());
-				(conf, finite_lsnr)
+				// Logistic speech confidence centered at -4.0 dB LSNR so quiet syllables in
+				// 0 dB noisy speech remain confidently active while pure noise pauses (<-10 dB)
+				// stay near 0.0.
+				let cur_conf = 1.0 / (1.0 + (-(finite_lsnr + 4.0) * 0.45).exp());
+
+				// Store current input frame (t) in the 4-slot ring; read slot t-3 (aligned with
+				// DfTract's 30 ms STFT output) and slots t-2, t-1 for zero-latency onset lookahead.
+				let w = self.delay_write_idx;
+				self.conf_delay[w] = cur_conf;
+				self.lsnr_delay[w] = finite_lsnr;
+				self.input_db_delay[w] = raw_input_db;
+				let aligned_idx = (w + 1) % DELAY_RING_LEN;
+				let lookahead_1 = (w + 2) % DELAY_RING_LEN;
+				let lookahead_2 = (w + 3) % DELAY_RING_LEN;
+				self.delay_write_idx = aligned_idx;
+
+				let aligned_conf = self.conf_delay[aligned_idx];
+				let lookahead = self.conf_delay[lookahead_1].max(self.conf_delay[lookahead_2]);
+				(
+					aligned_conf,
+					lookahead,
+					self.lsnr_delay[aligned_idx],
+					self.input_db_delay[aligned_idx],
+				)
 			}
 		};
 
 		// Stage 3: Adaptive ambient noise floor estimation (calibrates over initial 500 ms).
-		let likely_noise = neural_conf < 0.25;
-		let noise_floor_db = self.floor.update(input_db, likely_noise);
+		let likely_noise = neural_conf < 0.22;
+		let noise_floor_db = self.floor.update(raw_input_db, likely_noise);
 
-		// Stage 4: Intelligent hangover VAD + smooth soft-expander pause cleanup.
+		// Stage 4: Delay-aligned intelligent hangover VAD + gentle soft-expander pause cleanup.
 		let denoised_db = rms_db(frame);
-		let speech_active = self
-			.vad
-			.process_frame(frame, neural_conf, denoised_db, noise_floor_db);
+		let speech_active = self.vad.process_frame_with_lookahead(
+			frame,
+			neural_conf,
+			lookahead_conf,
+			denoised_db,
+			noise_floor_db,
+		);
 
 		// Measure pure noise reduction before soft AGC so makeup gain never masks suppression telemetry.
 		let post_vad_db = rms_db(frame);
-		let instant_reduction = (input_db - post_vad_db).clamp(0.0, 60.0);
+		let instant_reduction = (aligned_input_db - post_vad_db).clamp(0.0, 60.0);
 		let red_alpha = if instant_reduction > self.smoothed_reduction_db {
 			0.35
 		} else {
@@ -369,7 +420,7 @@ impl NoiseSuppressor {
 
 		let output_db = rms_db(frame);
 		let telemetry = FrameTelemetry {
-			input_db,
+			input_db: raw_input_db,
 			output_db,
 			reduction_db: self.smoothed_reduction_db,
 			noise_floor_db,
@@ -413,9 +464,13 @@ fn init_rnnoise() -> Box<DenoiseState<'static>> {
 fn init_deep_filter(config: SuppressorConfig) -> Result<Box<DfTract>, &'static str> {
 	let mut rp = RuntimeParams::default_with_ch(1)
 		.with_atten_lim(config.attenuation_limit_db)
-		// Calibrated for desk gaming/dev setups: pure noise frames (< -5 dB LSNR) zero-mask
-		// cleanly (capped by attenuation_limit_db) and skip both decoders for ~2x faster pauses.
-		.with_thresholds(-5.0, 30.0, 20.0);
+		// DeepFilterNet3's LSNR head outputs [-15, +35] dB:
+		// - min_db_thresh = -10.0 (upstream default) cleanly zero-masks deep noise pauses while
+		//   preserving soft consonants and word tails.
+		// - max_db_erb_thresh = 30.0 & max_db_df_thresh = 30.0 let clean studio speech (>30 dB)
+		//   bypass transparently while ensuring all noisy frames (<=30 dB) always get both ERB
+		//   and complex Deep Filtering (avoiding the ERB-only band that degrades noisy vowels).
+		.with_thresholds(-10.0, 30.0, 30.0);
 	if config.post_filter_beta > 0.0 {
 		rp = rp.with_post_filter(config.post_filter_beta);
 	}

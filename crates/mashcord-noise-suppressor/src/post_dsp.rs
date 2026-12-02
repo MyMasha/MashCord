@@ -2,20 +2,20 @@
 
 use crate::FRAME_SAMPLES;
 
-/// Default hangover time in 10 ms frames (20 frames = 200 ms) so word tails never clip.
-pub const DEFAULT_VAD_HANGOVER_FRAMES: u16 = 20;
+/// Default hangover time in 10 ms frames (25 frames = 250 ms) so word tails never clip.
+pub const DEFAULT_VAD_HANGOVER_FRAMES: u16 = 25;
 
-/// Soft-expander attenuation applied during confirmed pauses (~-26 dB) so residual fan and
-/// keyboard noise fades cleanly without harsh digital zero-cuts.
-const EXPANDER_FLOOR_GAIN: f32 = 0.05;
+/// Gentle soft-expander floor applied during confirmed pauses (~-18.4 dB) so residual fan and
+/// keyboard noise fades smoothly without hollow transitions or consonant chopping.
+const EXPANDER_FLOOR_GAIN: f32 = 0.12;
 
-/// Per-sample gain ramp during attack (~4 ms = 192 samples at 48 kHz).
-const ATTACK_STEP: f32 = 1.0 / 192.0;
-/// Per-sample gain ramp during release (~35 ms = 1680 samples at 48 kHz).
-const RELEASE_STEP: f32 = 1.0 / 1680.0;
+/// Per-sample gain ramp during attack (~2 ms = 96 samples at 48 kHz) so transients stay crisp.
+const ATTACK_STEP: f32 = 1.0 / 96.0;
+/// Per-sample gain ramp during release (~60 ms = 2880 samples at 48 kHz) for smooth decay.
+const RELEASE_STEP: f32 = 1.0 / 2880.0;
 
-/// Intelligent Voice Activity Detector fusing neural confidence (`lsnr_db` or `vad_prob`)
-/// with SNR margin above the adaptive ambient noise floor, plus 1-frame transient click rejection.
+/// Intelligent Voice Activity Detector fusing neural confidence (`lsnr_db` or `vad_prob`),
+/// optional zero-latency lookahead, and SNR margin above the adaptive ambient noise floor.
 #[derive(Clone, Debug)]
 pub struct IntelligentVad {
 	hangover_frames: u16,
@@ -78,11 +78,6 @@ impl IntelligentVad {
 
 	/// Evaluates one 10 ms frame and applies smooth soft-expander attenuation during pauses.
 	///
-	/// - `neural_confidence`: normalized `0.0..=1.0` speech likelihood (derived from DeepFilterNet3
-	///   `lsnr_db` or RNNoise `vad_prob`).
-	/// - `enhanced_db`: RMS level of the denoised frame (dBFS).
-	/// - `noise_floor_db`: calibrated ambient noise floor (dBFS).
-	///
 	/// Strictly zero-allocation.
 	#[inline]
 	pub fn process_frame(
@@ -92,23 +87,59 @@ impl IntelligentVad {
 		enhanced_db: f32,
 		noise_floor_db: f32,
 	) -> bool {
+		self.process_frame_with_lookahead(
+			frame,
+			neural_confidence,
+			0.0,
+			enhanced_db,
+			noise_floor_db,
+		)
+	}
+
+	/// Evaluates one 10 ms frame with optional zero-latency lookahead speech confidence.
+	///
+	/// When running behind a delayed STFT denoiser (e.g. DeepFilterNet3's 30 ms algorithmic delay),
+	/// `lookahead_confidence` represents the neural speech likelihood 10–20 ms ahead of `frame`,
+	/// allowing the envelope to pre-open smoothly before the first consonant arrives.
+	///
+	/// Strictly zero-allocation.
+	#[inline]
+	pub fn process_frame_with_lookahead(
+		&mut self,
+		frame: &mut [f32; FRAME_SAMPLES],
+		neural_confidence: f32,
+		lookahead_confidence: f32,
+		enhanced_db: f32,
+		noise_floor_db: f32,
+	) -> bool {
 		let conf = if neural_confidence.is_finite() {
 			neural_confidence.clamp(0.0, 1.0)
 		} else {
 			0.0
 		};
+		let lookahead = if lookahead_confidence.is_finite() {
+			lookahead_confidence.clamp(0.0, 1.0)
+		} else {
+			0.0
+		};
 		let snr_margin = enhanced_db - noise_floor_db;
 
-		// Hysteresis + transient click rejection:
-		// - Clear speech (conf >= 0.65) opens immediately with 0 ms added delay.
-		// - Moderate speech (conf >= 0.36) requires 2 consecutive frames (20 ms) so isolated
-		//   4-12 ms mechanical switch clacks or mouse clicks do not trigger 200 ms of hangover.
+		// Hysteresis + zero-clipping lookahead pre-opening:
+		// - Clear speech (conf >= 0.45) or strong incoming lookahead speech (lookahead >= 0.65)
+		//   opens immediately so leading plosives and soft fricatives are never clipped.
+		// - Borderline low-confidence speech requires 2 consecutive frames (20 ms) to ignore
+		//   isolated residual 4-10 ms switch clicks.
 		let detected = if self.speech_active {
-			(conf >= 0.28 && enhanced_db > -68.0) || (conf >= 0.20 && snr_margin >= 6.0)
-		} else if conf >= 0.65 && enhanced_db > -60.0 {
+			(conf >= 0.16 && enhanced_db > -70.0)
+				|| (lookahead >= 0.50 && enhanced_db > -72.0)
+				|| (conf >= 0.10 && snr_margin >= 5.0)
+		} else if (conf >= 0.45 && enhanced_db > -64.0) || lookahead >= 0.65 {
 			self.onset_frames = 2;
 			true
-		} else if (conf >= 0.36 && enhanced_db > -62.0) || (conf >= 0.28 && snr_margin >= 10.0) {
+		} else if (conf >= 0.26 && enhanced_db > -66.0)
+			|| (conf >= 0.20 && snr_margin >= 8.0)
+			|| (lookahead >= 0.45 && conf >= 0.18)
+		{
 			self.onset_frames = self.onset_frames.saturating_add(1);
 			self.onset_frames >= 2
 		} else {
@@ -152,12 +183,14 @@ impl IntelligentVad {
 
 /// Speech-gated gentle Automatic Gain Control and true-peak soft-knee limiter.
 ///
-/// Only updates gain while VAD confirms active speech so ambient noise, keyboard clicks, and
-/// breathing pauses are never amplified. Strictly zero-allocation.
+/// Uses a ±3.5 dB transparent deadband around `-18 dBFS` and slow broadcast time constants so
+/// natural speech dynamics never pump between syllables, while keeping the `-1 dBFS` soft-knee
+/// safety limiter active on every frame. Strictly zero-allocation.
 #[derive(Clone, Debug)]
 pub struct SoftDynamics {
 	agc_enabled: bool,
 	target_rms_db: f32,
+	deadband_db: f32,
 	max_gain_db: f32,
 	min_gain_db: f32,
 	current_gain_db: f32,
@@ -171,12 +204,13 @@ impl Default for SoftDynamics {
 }
 
 impl SoftDynamics {
-	/// Creates a soft voice leveler (`-18 dBFS` target, `-6..=+12 dB` range) + `-1 dBFS` limiter.
+	/// Creates a soft voice leveler (`-18 dBFS` target ±3.5 dB deadband, `-6..=+10 dB` range) + `-1 dBFS` limiter.
 	pub fn new(agc_enabled: bool) -> Self {
 		Self {
 			agc_enabled,
 			target_rms_db: -18.0,
-			max_gain_db: 12.0,
+			deadband_db: 3.5,
+			max_gain_db: 10.0,
 			min_gain_db: -6.0,
 			current_gain_db: 0.0,
 			smoothed_gain: 1.0,
@@ -207,16 +241,20 @@ impl SoftDynamics {
 		frame_rms_db: f32,
 		speech_active: bool,
 	) {
-		if self.agc_enabled && speech_active && frame_rms_db > -52.0 && frame_rms_db.is_finite() {
-			let desired =
-				(self.target_rms_db - frame_rms_db).clamp(self.min_gain_db, self.max_gain_db);
-			// Fast reduction on loud bursts, smooth slow boost on quiet voices.
-			let coeff = if desired < self.current_gain_db {
-				0.12
-			} else {
-				0.025
-			};
-			self.current_gain_db += coeff * (desired - self.current_gain_db);
+		if self.agc_enabled && speech_active && frame_rms_db > -45.0 && frame_rms_db.is_finite() {
+			let error_db = self.target_rms_db - frame_rms_db;
+			if error_db.abs() > self.deadband_db {
+				let adjusted = error_db - self.deadband_db.copysign(error_db);
+				let desired =
+					(self.current_gain_db + adjusted).clamp(self.min_gain_db, self.max_gain_db);
+				// Slow broadcast-style envelope (~0.5 s down, ~1.2 s up) avoids syllable pumping.
+				let coeff = if desired < self.current_gain_db {
+					0.02
+				} else {
+					0.008
+				};
+				self.current_gain_db += coeff * (desired - self.current_gain_db);
+			}
 		} else if !self.agc_enabled {
 			self.current_gain_db = 0.0;
 		}

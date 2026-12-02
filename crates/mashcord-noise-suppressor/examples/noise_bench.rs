@@ -174,11 +174,11 @@ fn main() {
 			},
 		),
 		(
-			"Maximum (DFN3, atten=40dB, pf=0.02) [DEFAULT]",
+			"Maximum (DFN3, atten=40dB, pf=0.00) [DEFAULT]",
 			SuppressorConfig {
 				mode: SuppressorMode::Maximum,
 				attenuation_limit_db: 40.0,
-				post_filter_beta: 0.02,
+				post_filter_beta: 0.0,
 				soft_agc: false,
 				..SuppressorConfig::default()
 			},

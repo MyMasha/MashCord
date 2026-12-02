@@ -13,18 +13,25 @@ first 10 frames excluded as warmup.
 | Profile | Mean / 10 ms frame | Median | P99 | Fan + rumble atten | Keyboard atten | SNR gain | RT callback & Balanced allocs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `Off (Bypass)` | 0.001 ms | 0.001 ms | 0.001 ms | +0.0 dB | +0.0 dB | +0.0 dB | 0 |
-| `Balanced (RNNoise + 75 Hz HPF + VAD)` | 0.117 ms | 0.105 ms | 0.393 ms | +65.1 dB | +13.4 dB | +9.3 dB | 0 |
-| `Maximum (DeepFilterNet3, atten=40 dB, pf=0.02)` | 0.862 ms | 0.980 ms | 1.354 ms | +35.6 dB | +45.3 dB | +41.2 dB | 0 (RT ring / pre+post DSP) |
-| `Maximum (DeepFilterNet3, atten=100 dB, pf=0.03)` | 0.853 ms | 0.951 ms | 1.514 ms | +35.7 dB | +45.4 dB | +41.3 dB | 0 (RT ring / pre+post DSP) |
+| `Balanced (RNNoise + 75 Hz HPF + VAD)` | 0.121 ms | 0.114 ms | 0.216 ms | +39.1 dB | +13.4 dB | +9.3 dB | 0 |
+| `Maximum (DeepFilterNet3, atten=40 dB, pf=0.00)` | 1.164 ms | 1.131 ms | 2.173 ms | +9.5 dB | +15.1 dB | +11.1 dB | 0 (RT ring / pre+post DSP) |
+| `Maximum (DeepFilterNet3, atten=100 dB, pf=0.03)` | 1.277 ms | 1.193 ms | 2.415 ms | +9.6 dB | +15.8 dB | +11.8 dB | 0 (RT ring / pre+post DSP) |
 
+- Offline real-speech 48 kHz validation (`Rikorose/DeepFilterNet` open-source Freesound WAV fixtures):
+  - Clean studio speech passthrough (`Maximum 40 dB`): **+38.30 dB SI-SDR**, **1.000** waveform
+    correlation, **0.00 dB** vocal energy delta (**0.486 ms** mean, **1.606 ms** P99 per 10 ms frame).
+  - Real 0 dB noisy speech (`noisy_snr0.wav`): **+20.18 dB SI-SDR (+8.77 dB gain)**, **0.995**
+    correlation, **−60.9 dBFS** pause floor (−25.4 dB pause reduction), **0.919 ms** mean / **1.635 ms** P99.
+  - Real speech + mechanical keyboard + 52 Hz hum (0 dB): **+16.10 dB SI-SDR (+9.08 dB gain)**,
+    **0.988** correlation, **−0.23 dB** voice delta, **1.194 ms** mean per 10 ms frame.
 - Release desktop executable (`cargo build --release -p mashcord`, stripped): `175,440,568 B`
   (`168 MiB`), embedding the `deep-filter-rt 0.2.0` DeepFilterNet3 ONNX graphs (~8.5 MiB) and
   pure-Rust `tract` runtime.
-- `Maximum` (DeepFilterNet3) averages 8.6% of one 2.30 GHz Xeon core (P99 1.354 ms, well within
-  the 2.0 ms / 20% real-time quantum budget) on the dedicated `voice-audio` worker thread; CPAL
-  callbacks remain strictly lock-free and allocation-free.
-- Live hardware microphone capture, end-to-end call latency, and subjective perceptual quality on
-  real voices were not measured in this headless container environment.
+- `Maximum` (DeepFilterNet3) averages ~0.49–1.19 ms per 10 ms frame (5–12% of one 2.30 GHz Xeon
+  core) on the dedicated `voice-audio` worker thread; CPAL callbacks remain strictly lock-free and
+  allocation-free.
+- Live hardware microphone capture and end-to-end Discord call latency were not measured in this
+  headless container environment.
 
 ## Core reducer, Wasm extension cache, and UI/GPU hot-path optimizations
 

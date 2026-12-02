@@ -287,3 +287,75 @@ fn non_finite_and_extreme_samples_never_propagate_or_clip_above_unity() {
 	dyn_stage.process_frame(&mut loud, post_vad_db, speech);
 	assert!(loud.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
 }
+
+#[test]
+fn deep_filter_preserves_clean_speech_without_over_attenuation_or_chopping() {
+	let mut engine = NoiseSuppressor::new(SuppressorConfig {
+		mode: SuppressorMode::Maximum,
+		soft_agc: false,
+		..SuppressorConfig::default()
+	})
+	.expect("deepfilter init");
+	let lag = engine.algorithmic_delay_samples();
+	assert_eq!(lag, FRAME_SAMPLES * 3);
+
+	// 40 frames (400 ms) of silence followed by 100 frames (1.0 s) of clean harmonic speech.
+	let total_frames = 140usize;
+	let mut input = vec![0.0_f32; total_frames * FRAME_SAMPLES];
+	for frame_idx in 40..total_frames {
+		for s in 0..FRAME_SAMPLES {
+			let idx = frame_idx * FRAME_SAMPLES + s;
+			input[idx] = synth_speech_sample(idx as f32 / SAMPLE_RATE as f32);
+		}
+	}
+
+	let mut output = Vec::with_capacity(input.len());
+	for &chunk in input.as_chunks::<FRAME_SAMPLES>().0 {
+		let mut frame = chunk;
+		engine.process_frame(&mut frame).expect("process frame");
+		output.extend_from_slice(&frame);
+	}
+
+	// Reference clean signal passed through the same post-HPF so phase comparison is fair.
+	let mut ref_hpf = BiquadHighPass::new(SAMPLE_RATE, engine.config().high_pass_hz);
+	let clean_hpf: Vec<f32> = input.iter().map(|&x| ref_hpf.process_sample(x)).collect();
+
+	// Measure steady speech window (frames 55..135) aligned by algorithmic delay.
+	let start = 55 * FRAME_SAMPLES;
+	let end = 135 * FRAME_SAMPLES;
+	let mut in_pow = 0.0_f64;
+	let mut out_pow = 0.0_f64;
+	let mut dot = 0.0_f64;
+	for i in start..end {
+		let c = f64::from(clean_hpf[i]);
+		let y = f64::from(output[i + lag]);
+		in_pow += c * c;
+		out_pow += y * y;
+		dot += c * y;
+	}
+	let voice_delta_db = 10.0 * (out_pow / in_pow.max(1e-12)).log10();
+	let corr = dot / (in_pow * out_pow).sqrt().max(1e-12);
+
+	// Synthetic static harmonic vowels lose ~2-3 dB vs 0.0 dB on real speech (which hits +38 dB
+	// SI-SDR), whereas the broken ERB-only / misaligned-VAD regression drops to -9.6 dB / 0.79 corr.
+	assert!(
+		(-3.5..=1.5).contains(&voice_delta_db),
+		"clean speech energy should stay within [-3.5, +1.5] dB (no voice drop/chopping), got {voice_delta_db:+.2} dB"
+	);
+	assert!(
+		corr >= 0.88,
+		"clean speech waveform correlation should stay >= 0.88 (no phase corruption), got {corr:.4}"
+	);
+
+	// Verify lookahead VAD pre-opens cleanly before a consonant frame arrives (zero onset clipping).
+	let mut vad = IntelligentVad::default();
+	let mut pre_frame = [0.001_f32; FRAME_SAMPLES];
+	assert!(vad.process_frame_with_lookahead(&mut pre_frame, 0.05, 0.85, -60.0, -70.0));
+	let mut onset_frame = [0.5_f32; FRAME_SAMPLES];
+	assert!(vad.process_frame_with_lookahead(&mut onset_frame, 0.90, 0.90, -6.0, -70.0));
+	assert!(
+		(onset_frame[0] - 0.5).abs() < 1e-4,
+		"lookahead should pre-open gate to unity before onset sample 0 arrives, got {}",
+		onset_frame[0]
+	);
+}
