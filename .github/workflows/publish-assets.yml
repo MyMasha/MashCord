@@ -10,17 +10,24 @@ on:
         description: Release tag to build and publish (e.g. v0.3.0)
         required: true
         type: string
+      artifact_run_id:
+        description: Optional existing workflow run ID to reuse compiled artifacts without rebuilding
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
-  group: mashcord-publish-${{ github.ref_name }}
+  group: mashcord-publish-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   build-windows:
     name: Build Windows x64
+    if: inputs.artifact_run_id == ''
     runs-on: windows-latest
     timeout-minutes: 90
     env:
@@ -69,6 +76,7 @@ jobs:
 
   build-linux:
     name: Build Linux x64
+    if: inputs.artifact_run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -108,23 +116,39 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [build-windows, build-linux]
+    if: always() && (inputs.artifact_run_id != '' || (needs.build-windows.result == 'success' && needs.build-linux.result == 'success'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/download-artifact@v8.0.1
+      - name: Download artifacts from current run
+        if: inputs.artifact_run_id == ''
+        uses: actions/download-artifact@v8.0.1
         with:
           pattern: '*-assets'
           path: release-assets
           merge-multiple: true
 
+      - name: Download artifacts from specified run
+        if: inputs.artifact_run_id != ''
+        uses: actions/download-artifact@v8.0.1
+        with:
+          pattern: '*-assets'
+          path: release-assets
+          merge-multiple: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.artifact_run_id }}
+
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets
         run: |
-          sha256sum ./* > SHA256SUMS.txt
+          rm -f SHA256SUMS.txt
+          sha256sum ./* | sed 's| \./|  |' > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
@@ -140,6 +164,7 @@ jobs:
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
           - \`mashcord-${TAG}-Windows-X64.zip\` / \`mashcord-windows-x64.zip\` : archive auto-updater & portable Windows x64
+          - \`mashcord.exe\` : exécutable autonome Windows x64
           - \`mashcord-${TAG}-Linux-X64.tar.gz\` : archive portable Linux x64
           - \`SHA256SUMS.txt\` : empreintes SHA-256 vérifiées par l'auto-updater"
 
