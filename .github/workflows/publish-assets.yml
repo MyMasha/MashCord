@@ -1,47 +1,154 @@
-name: Publish Release Assets
+name: Build and Publish Release
 
 on:
   push:
-    branches:
-      - main
-      - 'release-binaries/**'
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and publish (e.g. v0.3.0)
+        required: true
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: mashcord-publish-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
-  upload-assets:
-    runs-on: ubuntu-latest
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      PACKAGE_ROOT: dist
     steps:
-      - name: Upload Windows Installer and Executable to GitHub Release Assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Install NSIS
+        shell: bash
+        run: choco install nsis --no-progress -y
+
+      - name: Package Windows release
+        shell: bash
+        run: cargo xtask package
+
+      - name: Assemble Windows release assets
+        shell: pwsh
         run: |
-          set -euxo pipefail
-          git clone --depth 1 --branch release-binaries/v0.2.0-pro "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/rel-bins
-          cd /tmp/rel-bins
-          unzip -o mashcord-windows-x64.zip mashcord.exe
-          cp MashCord-Setup.exe installateur.exe
-          cp mashcord.exe windows.exe
-          cp mashcord-windows-x64.zip mashcord-v0.2.0-pro-Windows-X64.zip
-          sha256sum MashCord-Setup.exe installateur.exe mashcord.exe windows.exe mashcord-windows-x64.zip mashcord-v0.2.0-pro-Windows-X64.zip > SHA256SUMS.txt
-          gh release upload v0.2.0-pro \
-            installateur.exe \
-            MashCord-Setup.exe \
-            windows.exe \
-            mashcord.exe \
-            mashcord-windows-x64.zip \
-            mashcord-v0.2.0-pro-Windows-X64.zip \
-            SHA256SUMS.txt \
-            --clobber
-          gh release upload v0.1.0-perf \
-            installateur.exe \
-            MashCord-Setup.exe \
-            windows.exe \
-            mashcord.exe \
-            mashcord-windows-x64.zip \
-            SHA256SUMS.txt \
-            --clobber || true
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $zipPrimary = "release-assets/mashcord-$env:TAG-Windows-X64.zip"
+          Compress-Archive -Path "$env:PACKAGE_ROOT/*" -DestinationPath $zipPrimary -Force
+          Copy-Item -LiteralPath $zipPrimary -Destination "release-assets/mashcord-windows-x64.zip" -Force
+          $installer = Get-ChildItem -Path "dist-installer/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($installer) {
+            Copy-Item -LiteralPath $installer.FullName -Destination "release-assets/mashcord-$env:TAG-Windows-X64-Setup.exe" -Force
+            Copy-Item -LiteralPath $installer.FullName -Destination "release-assets/MashCord-Setup.exe" -Force
+          }
+          if (Test-Path "$env:PACKAGE_ROOT/mashcord.exe") {
+            Copy-Item -LiteralPath "$env:PACKAGE_ROOT/mashcord.exe" -Destination "release-assets/mashcord.exe" -Force
+          }
+          Get-ChildItem release-assets
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: windows-x64-assets
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux:
+    name: Build Linux x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav \
+            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev \
+            libvulkan-dev libasound2-dev libpulse-dev cmake libclang-dev pkg-config
+
+      - name: Package Linux directory bundle
+        run: |
+          cargo xtask package --format dir
+          mkdir -p release-assets
+          tar -C dist -czf "release-assets/mashcord-${TAG}-Linux-X64.tar.gz" .
+          ls -lh release-assets
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: linux-x64-assets
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          pattern: '*-assets'
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum ./* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        run: |
+          NOTES="## MashCord ${TAG} — MashKrisp Dual-AI Studio Noise Suppression
+
+          ### Nouveautés principales
+          - **Moteur de suppression de bruit IA temps réel Dual-AI (v3)** (\`mashcord-noise-suppressor\`, 100 % Rust pur, zéro télémétrie, lock-free) :
+            - Mode **Équilibré (Faible CPU)** : RNNoise (\`nnnoiseless 0.5.2\`) + passe-haut Butterworth 75 Hz (~0.13 ms/trame).
+            - Mode **Maximum (IA Studio / MashKrisp)** : séparation continue DeepFilterNet3 48 kHz (\`deep-filter-rt 0.2.0\` / \`tract\`) + filet de sécurité consonnes RNNoise aligné en phase (1440 samples) + plafond d'atténuation adaptatif parole/pause (20 dB ↔ 40 dB) pour **0 mot coupé** sur voix masculine/féminine FR & EN.
+          - **Interface Paramètres Vocaux & Vidéo** : interrupteur MashKrisp avec badge d'état actif, sélecteur de mode, curseur de limite d'atténuation (12–100 dB) et **Test Micro en direct (Loopback)** avec doubles vu-mètres brut/traité et réduction de bruit en temps réel.
+
+          ### Fichiers inclus
+          - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
+          - \`mashcord-${TAG}-Windows-X64.zip\` / \`mashcord-windows-x64.zip\` : archive auto-updater & portable Windows x64
+          - \`mashcord-${TAG}-Linux-X64.tar.gz\` : archive portable Linux x64
+          - \`SHA256SUMS.txt\` : empreintes SHA-256 vérifiées par l'auto-updater"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "MashCord ${TAG} — MashKrisp Dual-AI Studio" --notes "${NOTES}" --latest
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "MashCord ${TAG} — MashKrisp Dual-AI Studio" \
+              --notes "${NOTES}" \
+              --latest
+          fi
