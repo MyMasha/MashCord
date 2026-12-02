@@ -26,7 +26,7 @@ Prerequisites:
 
 ```bash
 # 1. Cross-compile Rust native audio/voice core for arm64-v8a
-cargo ndk -t arm64-v8a -p 26 -o apps/android/app/src/main/jniLibs \
+cargo ndk -t arm64-v8a --platform 26 -o apps/android/app/src/main/jniLibs \
   build --release --locked -p mashcord-mobile-ffi
 
 # 2. Build installable Android APK
