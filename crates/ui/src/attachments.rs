@@ -815,9 +815,10 @@ fn toolbar_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response 
 }
 
 fn toolbar_menu_item(ui: &mut egui::Ui, icon: Icon, key: &str) -> egui::Response {
+	let icon_color = design::palette(ui).text;
 	ui.add(
 		egui::Button::new((
-			icons::atom(icon, 18.0, Color32::from_gray(220)),
+			icons::atom(icon, 18.0, icon_color),
 			crate::i18n::translate(key),
 		))
 		.frame_when_inactive(false)
@@ -1375,7 +1376,7 @@ pub fn viewer(
 											ui.label(
 												RichText::new(value)
 													.size(13.0)
-													.color(Color32::from_gray(170)),
+													.color(design::palette(ui).muted),
 											);
 											ui.add_space(4.0);
 										}
@@ -1970,5 +1971,93 @@ mod tests {
 			frame(&ctx, Some(key), |ui| download.show_status(ui));
 		}
 		assert!(download.cancel_requested);
+	}
+
+	#[test]
+	fn toolbar_menu_item_icon_adapts_to_active_palette_and_keeps_contrast() {
+		fn collect_icon_tints(shape: &egui::Shape, out: &mut Vec<Color32>) {
+			match shape {
+				egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+					out.extend(mesh.vertices.iter().map(|v| v.color));
+				}
+				egui::Shape::Vec(shapes) => {
+					for child in shapes {
+						collect_icon_tints(child, out);
+					}
+				}
+				_ => {}
+			}
+		}
+		fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+			let (l1, l2) = (design::luminance(a) + 0.05, design::luminance(b) + 0.05);
+			l1.max(l2) / l1.min(l2)
+		}
+
+		let mut rendered_tints = Vec::new();
+		for theme in [egui::Theme::Dark, egui::Theme::Light] {
+			let ctx = egui::Context::default();
+			ctx.set_theme(theme);
+			design::apply(&ctx);
+			let mut palette = None;
+			let mut menu_fill = None;
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(320.0, 200.0),
+					)),
+					..Default::default()
+				},
+				|ui| {
+					palette = Some(design::palette(ui));
+					menu_fill = Some(ui.visuals().window_fill());
+					let _ = toolbar_menu_item(ui, Icon::Link, "attachments-viewer-copy-media-link");
+					let _ =
+						toolbar_menu_item(ui, Icon::Copy, "attachments-viewer-copy-attachment-id");
+				},
+			);
+			let mut tints = Vec::new();
+			for clipped in &output.shapes {
+				collect_icon_tints(&clipped.shape, &mut tints);
+			}
+			output.drop_without_applying_deltas();
+
+			let palette = palette.expect("palette captured");
+			let menu_fill = menu_fill.expect("menu fill captured");
+			assert!(
+				tints.len() >= 8,
+				"{theme:?}: expected painted icon quads for Link and Copy items, got {}",
+				tints.len()
+			);
+			for &tint in &tints {
+				assert_eq!(
+					tint, palette.text,
+					"{theme:?}: toolbar menu icon should use active palette text color"
+				);
+			}
+			assert!(
+				contrast_ratio(tints[0], palette.raised) >= 4.5,
+				"{theme:?}: icon tint {:?} lacks contrast against raised surface {:?}",
+				tints[0],
+				palette.raised
+			);
+			assert!(
+				contrast_ratio(tints[0], menu_fill) >= 4.5,
+				"{theme:?}: icon tint {:?} lacks contrast against menu fill {:?}",
+				tints[0],
+				menu_fill
+			);
+			assert!(
+				contrast_ratio(palette.muted, menu_fill) >= 4.5,
+				"{theme:?}: details value color {:?} lacks contrast against menu fill {:?}",
+				palette.muted,
+				menu_fill
+			);
+			rendered_tints.push(tints[0]);
+		}
+		assert_ne!(
+			rendered_tints[0], rendered_tints[1],
+			"toolbar menu icon tint must adapt between dark and light themes"
+		);
 	}
 }
