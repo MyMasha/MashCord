@@ -3468,35 +3468,6 @@ fn biography(
 	linked.open_user().cloned()
 }
 
-/// Shows the popout beside `anchor`; returns an action when the card wants to change or close.
-#[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
-#[cfg(test)]
-pub fn show(
-	ui: &mut egui::Ui,
-	user: &User,
-	view: Option<&ProfileView>,
-	state: &State,
-	avatars: &mut Avatars,
-	opening: &mut Option<String>,
-	formatted: &mut FormatCache,
-	confirm_links: bool,
-	anchor: Pos2,
-) -> Option<Action> {
-	show_with_session(
-		ui,
-		user,
-		view,
-		state,
-		avatars,
-		opening,
-		formatted,
-		confirm_links,
-		anchor,
-		&mut ProfileSession::default(),
-	)
-}
-
 /// Shows a card with one session-scoped footer draft and explicit biography expansion state.
 #[allow(clippy::too_many_arguments)]
 pub fn show_with_session(

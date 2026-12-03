@@ -514,16 +514,12 @@ impl Bridge {
 		self.picker = None;
 		self.theme_picker = None;
 		self.theme_preview = None;
-		self.pending.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
+		self.pending
+			.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
 		if let Some(host) = &mut self.host {
 			host.cancel();
-			if let Some((generation, Some(account))) = &self.scope {
-				let token = host.submit(
-					Job::Logout {
-						account: account.clone(),
-					},
-					ctx,
-				)?;
+			if let Some((generation, Some(_))) = &self.scope {
+				let token = host.submit(Job::Logout, ctx)?;
 				self.pending.insert(
 					token,
 					Pending {
@@ -607,7 +603,8 @@ impl Bridge {
 				})
 		}) {
 			self.host.as_mut().unwrap().cancel();
-			self.pending.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
+			self.pending
+				.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
 			self.message_events.clear();
 		}
 		while let Some((token, outcome)) = self.host.as_mut().unwrap().poll() {
@@ -1559,7 +1556,7 @@ impl Bridge {
 			Job::Preview { id, preview, .. } => Some((id.clone(), preview.sha256.clone())),
 			_ => None,
 		};
-		let cleanup = matches!(job, Job::Disable { .. } | Job::Logout { .. });
+		let cleanup = matches!(job, Job::Disable { .. } | Job::Logout);
 		let theme_save = matches!(job, Job::SaveTheme { .. });
 		let catalog = matches!(job, Job::RefreshCatalog);
 		let reconcile =
@@ -2212,6 +2209,7 @@ mod tests {
 				manifest: catalog.manifest.clone(),
 			},
 			theme: None,
+			cover_image: None,
 			description: "Synthetic fixture",
 			download_bytes: 100,
 		};
