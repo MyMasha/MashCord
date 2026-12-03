@@ -247,7 +247,7 @@ impl MessagingUi {
 			if !response.has_focus() && !response.lost_focus() {
 				response.request_focus();
 			}
-			let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+			let cancel = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 			if response.lost_focus() || cancel {
 				let draft = clamp(draft);
 				let target = target.clone();
@@ -567,5 +567,79 @@ mod tests {
 		assert!(list[0].hidden);
 		assert_eq!(list[0].name, "Renamed");
 		assert_eq!(clamp(&format!("  {}é ", "x".repeat(127))).len(), 127);
+	}
+
+	#[test]
+	fn escape_cancels_inline_rename_without_closing_settings() {
+		fn frame(
+			ctx: &egui::Context,
+			view: &mut MessagingUi,
+			state: &mut client_core::State,
+			events: Vec<egui::Event>,
+		) -> bool {
+			let mut commands = Vec::new();
+			let mut escape_remaining = false;
+			let mut output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1200.0, 800.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.show_settings(ui.ctx(), state, &mut commands);
+					escape_remaining = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+				},
+			);
+			output.textures_delta.clear();
+			escape_remaining
+		}
+
+		let escape = || egui::Event::Key {
+			key: egui::Key::Escape,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+
+		let ctx = egui::Context::default();
+		let mut state = client_core::State::default();
+		let mut view = MessagingUi::default();
+		view.registered_games.push(RegisteredGame {
+			executable: "lms.exe".into(),
+			name: "Last Man Standing".into(),
+			application: Some(model::Id(7)),
+			hidden: false,
+			last_played: None,
+		});
+		view.preview_settings("activity");
+		view.settings.games.editing = Some(("lms.exe".into(), "Draft Rename".into()));
+
+		// Settle modal layer and focus the inline rename input.
+		for _ in 0..2 {
+			frame(&ctx, &mut view, &mut state, vec![]);
+		}
+		assert!(view.settings.open);
+		assert!(view.settings.games.editing.is_some());
+
+		let escape_remaining = frame(&ctx, &mut view, &mut state, vec![escape()]);
+		assert!(view.settings.games.editing.is_none());
+		assert_eq!(view.registered_games[0].name, "Last Man Standing");
+		assert!(
+			!escape_remaining,
+			"Escape should be consumed by rename cancel"
+		);
+		assert!(
+			view.settings.open,
+			"canceling registered game rename with Escape must not close User Settings"
+		);
+
+		// A subsequent Escape with no active rename still closes User Settings.
+		frame(&ctx, &mut view, &mut state, vec![escape()]);
+		assert!(!view.settings.open);
 	}
 }
