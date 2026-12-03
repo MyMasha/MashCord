@@ -22,9 +22,15 @@ on:
         required: false
         default: ''
         type: string
+      artifact_run_id:
+        description: Optional existing workflow run ID to reuse its compiled mashcord-android-arm64-apk artifact
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: mashcord-android-${{ github.ref }}
@@ -33,6 +39,7 @@ concurrency:
 jobs:
   build-android-apk:
     name: Build Android ARM64 APK
+    if: inputs.artifact_run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -107,13 +114,32 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Attach APK to GitHub Release (when release_tag is provided)
-        if: inputs.release_tag != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
+  publish-android-release:
+    name: Attach Android APK to GitHub Release
+    needs: [build-android-apk]
+    if: always() && inputs.release_tag != '' && (inputs.artifact_run_id != '' || needs.build-android-apk.result == 'success')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download compiled Android APK artifact (current run)
+        if: inputs.artifact_run_id == ''
+        uses: actions/download-artifact@v5
+        with:
+          name: mashcord-android-arm64-apk
+          path: android-release
+
+      - name: Download compiled Android APK artifact (existing run)
+        if: inputs.artifact_run_id != ''
         run: |
-          gh release upload "${{ inputs.release_tag }}" \
-            "android-release/MashCord-${VERSION_TAG}-android-arm64.apk" \
-            "android-release/SHA256SUMS-android.txt" \
-            --clobber
+          mkdir -p android-release
+          gh run download "${{ inputs.artifact_run_id }}" \
+            -n mashcord-android-arm64-apk \
+            -D android-release
+
+      - name: Upload APK to GitHub Release
+        run: |
+          ls -lh android-release
+          cat android-release/SHA256SUMS-android.txt
+          gh release upload "${{ inputs.release_tag }}" android-release/* --clobber
