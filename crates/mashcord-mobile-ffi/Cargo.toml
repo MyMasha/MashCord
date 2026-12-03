@@ -1,0 +1,23 @@
+[package]
+name = "mashcord-mobile-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "mashcord_mobile"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mashcord-noise-suppressor.workspace = true
+model.workspace = true
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
+opus2 = { version = "=0.4.0", default-features = false, features = ["backend-libopus", "static", "bundled"] }
+zeroize.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21.1", default-features = false }
+
+[lints.rust]
+# Core DSP, Opus and AEAD modules forbid unsafe; only the Android JNI boundary may use unsafe FFI.
+unsafe_code = "deny"

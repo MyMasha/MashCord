@@ -1,0 +1,1 @@
+-keep class com.mymasha.mashcord.nativebridge.MashCordNative { *; }

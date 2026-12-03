@@ -1,0 +1,119 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/android/**'
+      - 'crates/mashcord-mobile-ffi/**'
+      - 'crates/mashcord-noise-suppressor/**'
+      - '.github/workflows/android-apk.yml'
+  pull_request:
+    paths:
+      - 'apps/android/**'
+      - 'crates/mashcord-mobile-ffi/**'
+      - 'crates/mashcord-noise-suppressor/**'
+      - '.github/workflows/android-apk.yml'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional existing GitHub Release tag to attach the built APK to (e.g. v0.3.0)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mashcord-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-apk:
+    name: Build Android ARM64 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      VERSION_TAG: ${{ inputs.release_tag || 'v0.3.0' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain with Android ARM64 target
+        uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          cache-on-failure: true
+
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Run host unit tests for mashcord-mobile-ffi
+        run: cargo test --locked -p mashcord-mobile-ffi -- --nocapture
+
+      - name: Cross-compile libmashcord_mobile.so (arm64-v8a)
+        run: |
+          NDK_PATH="${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}}"
+          export ANDROID_NDK_HOME="${NDK_PATH}"
+          echo "Using Android NDK: ${ANDROID_NDK_HOME}"
+          mkdir -p apps/android/app/src/main/jniLibs
+          cargo ndk \
+            -t arm64-v8a \
+            --platform 26 \
+            -o apps/android/app/src/main/jniLibs \
+            build --release --locked -p mashcord-mobile-ffi
+          ls -lh apps/android/app/src/main/jniLibs/arm64-v8a/libmashcord_mobile.so
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Assemble Android release APK
+        run: |
+          gradle -p apps/android assembleRelease --no-daemon --stacktrace
+          mkdir -p android-release
+          APK_SRC="apps/android/app/build/outputs/apk/release/app-release.apk"
+          APK_DST="android-release/MashCord-${VERSION_TAG}-android-arm64.apk"
+          cp "${APK_SRC}" "${APK_DST}"
+          (cd android-release && sha256sum "$(basename "${APK_DST}")" > SHA256SUMS-android.txt)
+          ls -lh android-release
+          cat android-release/SHA256SUMS-android.txt
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: mashcord-android-arm64-apk
+          path: android-release/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach APK to GitHub Release (when release_tag is provided)
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" \
+            "android-release/MashCord-${VERSION_TAG}-android-arm64.apk" \
+            "android-release/SHA256SUMS-android.txt" \
+            --clobber
