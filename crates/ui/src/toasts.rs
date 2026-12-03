@@ -148,7 +148,7 @@ impl Toasts {
 								dismissed |= icons::button(
 									ui,
 									icons::Icon::Close,
-									18.0,
+									24.0,
 									&crate::i18n::translate("toasts-show-dismiss"),
 								)
 								.clicked();
@@ -180,5 +180,54 @@ impl Toasts {
 		} else if fade_in.is_finite() {
 			ctx.request_repaint_after(std::time::Duration::from_secs_f64(fade_in));
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn toast_dismiss_button_has_accessible_24px_hitbox() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		ctx.enable_accesskit();
+		let mut toasts = Toasts::default();
+		toasts.push(design::Level::Info, "Saved changes");
+		let dismiss_label = crate::i18n::translate("toasts-show-dismiss");
+		let mut dismiss_bounds = None;
+		for frame in 0..2 {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					time: Some(1.0 + f64::from(frame) * 0.5),
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(800.0, 400.0),
+					)),
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					toasts.show(ui.ctx(), 16.0);
+				},
+			);
+			if let Some(update) = output.platform_output.accesskit_update.as_ref() {
+				for (_, node) in &update.nodes {
+					if node.role() == egui::accesskit::Role::Button
+						&& node.label() == Some(dismiss_label.as_str())
+					{
+						dismiss_bounds = node.bounds();
+					}
+				}
+			}
+			output.drop_without_applying_deltas();
+		}
+		let bounds = dismiss_bounds.expect("toast dismiss button accesskit bounds");
+		assert!(
+			bounds.width() >= 24.0 && bounds.height() >= 24.0,
+			"toast dismiss hitbox must be >= 24x24, got {}x{}",
+			bounds.width(),
+			bounds.height()
+		);
 	}
 }

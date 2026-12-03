@@ -648,7 +648,7 @@ impl ForumUi {
 							if icons::button(
 								ui,
 								icons::Icon::Close,
-								22.0,
+								24.0,
 								&crate::i18n::translate("forum-composer-discard-this-post"),
 							)
 							.clicked()

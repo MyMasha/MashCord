@@ -159,10 +159,14 @@ impl Browser {
 									&& let Some(guild) = state.guild(id)
 								{
 									let (rect, response) = ui.allocate_exact_size(
-										egui::Vec2::splat(20.0),
+										egui::Vec2::splat(24.0),
 										egui::Sense::click(),
 									);
-									avatars.paint_guild(ui, guild, rect, state.demo, 6);
+									let icon_rect = egui::Rect::from_center_size(
+										rect.center(),
+										egui::Vec2::splat(20.0),
+									);
+									avatars.paint_guild(ui, guild, icon_rect, state.demo, 6);
 									toggle |= response.clicked();
 								}
 								toggle |= ui

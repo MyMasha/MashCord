@@ -345,7 +345,7 @@ pub(crate) fn activity_card(
 					let more = icons::button(
 						ui,
 						Icon::More,
-						20.0,
+						24.0,
 						&crate::i18n::translate("profiles-activity-card-activity-options"),
 					);
 					egui::Popup::menu(&more).show(|ui| {
@@ -4191,7 +4191,7 @@ fn card_view(
 									let response = icons::button(
 										ui,
 										Icon::Sparkle,
-										22.0,
+										24.0,
 										&crate::i18n::translate("badges-manage"),
 									);
 									if response.clicked() {
@@ -4224,7 +4224,7 @@ fn card_view(
 										let response = icons::button(
 											ui,
 											Icon::Sparkle,
-											20.0,
+											24.0,
 											&crate::i18n::translate("badges-manage"),
 										);
 										if response.clicked() {

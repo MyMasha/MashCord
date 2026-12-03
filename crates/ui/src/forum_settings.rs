@@ -300,7 +300,7 @@ impl ForumSettingsUi {
 						if icons::button(
 							ui,
 							icons::Icon::Trash,
-							20.0,
+							24.0,
 							&crate::i18n::translate("forum-settings-tags-delete-tag"),
 						)
 						.clicked()
@@ -310,7 +310,7 @@ impl ForumSettingsUi {
 						if icons::button(
 							ui,
 							icons::Icon::Pencil,
-							20.0,
+							24.0,
 							&crate::i18n::translate("forum-settings-tags-edit-tag"),
 						)
 						.clicked()
