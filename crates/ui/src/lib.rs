@@ -5018,6 +5018,7 @@ impl MessagingUi {
 			data.remove::<egui::Rect>(profiles::profile_opener_id());
 		});
 		let ctx = ui.ctx().clone();
+		let popup_open_at_frame_start = egui::Popup::is_any_open(&ctx);
 		user_menu::set_voice_available(&ctx, self.voice_available);
 		self.extensions.reset_theme_shortcut(&ctx);
 		self.extensions.context_menus(&ctx, state);
@@ -5669,13 +5670,25 @@ impl MessagingUi {
 						clear: &mut self.remove_attachment_requested,
 						busy: self.upload_busy,
 					};
+					let allow_escape = !popup_open_at_frame_start
+						&& !settings_open && !self.switcher_frame
+						&& !self.switcher.is_open()
+						&& !self.ime_active
+						&& !self.search.open
+						&& self.pins_anchor.is_none()
+						&& self.profile.open_user().is_none()
+						&& self.profile_image.is_none()
+						&& self.deleting.is_none()
+						&& !self.emoji_picker.is_open()
+						&& !self.reaction_picker.is_open()
+						&& !self.timestamp_picker.is_open();
 					self.forum.show(
 						ui,
 						state,
 						channel,
 						&mut commands,
 						(&mut self.scroll, &mut staged, &mut self.avatars),
-						(&mut self.channel_menu, view),
+						(&mut self.channel_menu, view, allow_escape),
 					);
 					return;
 				}

@@ -103,9 +103,10 @@ impl ForumUi {
 			&mut Staged<'_>,
 			&mut crate::avatars::Avatars,
 		),
-		(menu, view): (
+		(menu, view, allow_escape): (
 			&mut crate::channel_menu::ChannelMenu,
 			crate::shortcuts::ShortcutView<'_>,
+			bool,
 		),
 	) {
 		if self.forum != Some(forum) {
@@ -126,7 +127,12 @@ impl ForumUi {
 		{
 			self.draft = None;
 		}
-		if self.draft.is_some()
+		if allow_escape
+			&& self.draft.is_some()
+			&& ui.is_enabled()
+			&& !self.emoji.is_open()
+			&& ui.ctx().memory(|memory| memory.top_modal_layer().is_none())
+			&& !egui::Popup::is_any_open(ui.ctx())
 			&& ui
 				.ctx()
 				.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -2199,6 +2205,7 @@ mod tests {
 						(
 							&mut crate::channel_menu::ChannelMenu::default(),
 							crate::shortcuts::ShortcutView::new(&Default::default(), true),
+							true,
 						),
 					);
 				},
@@ -2272,6 +2279,7 @@ mod tests {
 					(
 						&mut crate::channel_menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
+						true,
 					),
 				)
 			});
@@ -2294,6 +2302,7 @@ mod tests {
 					(
 						&mut crate::channel_menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
+						true,
 					),
 				)
 			});
@@ -2314,6 +2323,7 @@ mod tests {
 					(
 						&mut crate::channel_menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
+						true,
 					),
 				)
 			});
@@ -2367,6 +2377,7 @@ mod tests {
 					(
 						&mut crate::channel_menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
+						true,
 					),
 				)
 			});
@@ -2406,6 +2417,7 @@ mod tests {
 					(
 						&mut crate::channel_menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
+						true,
 					),
 				)
 			});
@@ -2433,6 +2445,7 @@ mod tests {
 					(
 						&mut crate::channel_menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
+						true,
 					),
 				)
 			});
@@ -2476,6 +2489,7 @@ mod tests {
 					(
 						&mut crate::channel_menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
+						true,
 					),
 				)
 			});
@@ -2488,5 +2502,281 @@ mod tests {
 				"Fetched posts join the list"
 			);
 		}
+	}
+
+	#[test]
+	fn escape_preserves_forum_draft_while_overlay_is_open_and_discards_when_clear() {
+		fn escape_event() -> egui::Event {
+			egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}
+		}
+
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		state.gateway_connected = true;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		assert!(state.select(Id(26)).is_none());
+		let mut forum = ForumUi::default();
+		let mut commands = Vec::new();
+		let mut scratch = Scratch::default();
+		let files = [("synthetic.png".to_owned(), 2_048)];
+		let textures = [None];
+		let run = |events: Vec<egui::Event>, draw: &mut dyn FnMut(&mut egui::Ui)| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(720.0, 640.0),
+					)),
+					events,
+					focused: true,
+					..Default::default()
+				},
+				draw,
+			);
+			output.drop_without_applying_deltas();
+		};
+		let draw_forum = |ui: &mut egui::Ui,
+		                  forum: &mut ForumUi,
+		                  state: &mut State,
+		                  commands: &mut Vec<Command>,
+		                  scratch: &mut Scratch,
+		                  allow_escape: bool| {
+			let mut staged = Staged {
+				files: &files,
+				textures: &textures,
+				choose: &mut scratch.choose,
+				remove: &mut scratch.remove,
+				clear: &mut scratch.clear,
+				busy: false,
+			};
+			forum.show(
+				ui,
+				state,
+				Id(26),
+				commands,
+				(
+					&mut crate::scroll::Session::default(),
+					&mut staged,
+					&mut crate::avatars::Avatars::default(),
+				),
+				(
+					&mut crate::channel_menu::ChannelMenu::default(),
+					crate::shortcuts::ShortcutView::new(&Default::default(), true),
+					allow_escape,
+				),
+			);
+		};
+
+		// Initialize forum channel and open a draft with a staged attachment.
+		run(vec![], &mut |ui| {
+			draw_forum(
+				ui,
+				&mut forum,
+				&mut state,
+				&mut commands,
+				&mut scratch,
+				true,
+			);
+		});
+		forum.start_draft("Keep this draft".into());
+		forum.draft.as_mut().unwrap().body = "Draft body".into();
+
+		// 1. Open popup (e.g. tag dropdown or context menu): Escape dismisses popup, keeps draft.
+		let popup_id = egui::Id::unique("forum-test-popup");
+		egui::Popup::open_id(&ctx, popup_id);
+		run(vec![escape_event()], &mut |ui| {
+			draw_forum(
+				ui,
+				&mut forum,
+				&mut state,
+				&mut commands,
+				&mut scratch,
+				true,
+			);
+			egui::Popup::new(
+				popup_id,
+				ui.ctx().clone(),
+				egui::PopupAnchor::Position(egui::pos2(120.0, 120.0)),
+				ui.layer_id(),
+			)
+			.open_memory(None)
+			.show(|ui| {
+				ui.label("Tag menu");
+			});
+		});
+		assert!(
+			forum.draft.is_some(),
+			"Escape must not discard the forum draft while a popup is open"
+		);
+		assert!(
+			!scratch.clear,
+			"Escape must not clear staged attachments while a popup is open"
+		);
+		assert!(
+			!egui::Popup::is_any_open(&ctx),
+			"Escape must stay available so the popup can close itself"
+		);
+
+		// 2. Post-panel modal open: Escape reaches the modal and keeps the draft.
+		let modal_id = egui::Id::unique("forum-test-modal");
+		run(vec![], &mut |ui| {
+			draw_forum(
+				ui,
+				&mut forum,
+				&mut state,
+				&mut commands,
+				&mut scratch,
+				true,
+			);
+			egui::Modal::new(modal_id).show(ui.ctx(), |ui| {
+				ui.label("Foreground dialog");
+			});
+		});
+		assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
+		let mut modal_closed = false;
+		run(vec![escape_event()], &mut |ui| {
+			draw_forum(
+				ui,
+				&mut forum,
+				&mut state,
+				&mut commands,
+				&mut scratch,
+				true,
+			);
+			let modal = egui::Modal::new(modal_id).show(ui.ctx(), |ui| {
+				ui.label("Foreground dialog");
+			});
+			modal_closed = modal.should_close();
+		});
+		assert!(
+			forum.draft.is_some() && !scratch.clear,
+			"Escape must not discard the forum draft while a modal is open"
+		);
+		assert!(
+			modal_closed,
+			"Escape must remain unconsumed for the foreground modal"
+		);
+		// Settle modal removal before testing non-modal overlays and bare Escape.
+		run(vec![], &mut |ui| {
+			draw_forum(
+				ui,
+				&mut forum,
+				&mut state,
+				&mut commands,
+				&mut scratch,
+				true,
+			);
+		});
+		assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+
+		// 3. Disabled parent UI (e.g. settings) or foreground overlay (allow_escape = false).
+		let mut escape_remaining = false;
+		run(vec![escape_event()], &mut |ui| {
+			ui.disable();
+			draw_forum(
+				ui,
+				&mut forum,
+				&mut state,
+				&mut commands,
+				&mut scratch,
+				true,
+			);
+			escape_remaining = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+		});
+		assert!(forum.draft.is_some() && !scratch.clear && escape_remaining);
+
+		escape_remaining = false;
+		run(vec![escape_event()], &mut |ui| {
+			draw_forum(
+				ui,
+				&mut forum,
+				&mut state,
+				&mut commands,
+				&mut scratch,
+				false,
+			);
+			escape_remaining = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+		});
+		assert!(forum.draft.is_some() && !scratch.clear && escape_remaining);
+
+		// 4. With no modal, popup, or overlay active, Escape discards the draft and staged files.
+		run(vec![escape_event()], &mut |ui| {
+			draw_forum(
+				ui,
+				&mut forum,
+				&mut state,
+				&mut commands,
+				&mut scratch,
+				true,
+			);
+		});
+		assert!(
+			forum.draft.is_none(),
+			"Escape discards the forum draft when no overlay is open"
+		);
+		assert!(
+			scratch.clear,
+			"Discarding the forum draft clears staged attachments"
+		);
+
+		// 5. End-to-end in MessagingUi: Escape closes an open profile popout before the draft.
+		let full_ctx = egui::Context::default();
+		crate::design::apply(&full_ctx);
+		let mut full_state = test_support::demo_state();
+		full_state.gateway_connected = true;
+		full_state.auth = client_core::auth::AuthState::Authenticated;
+		assert!(full_state.select(Id(26)).is_none());
+		let user = full_state.user.clone().expect("demo state provides a user");
+		let mut view = crate::MessagingUi {
+			navigation_channel: Some(Id(26)),
+			guild: Some(Id(10)),
+			..Default::default()
+		};
+		let run_view =
+			|view: &mut crate::MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+				let output = full_ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(1280.0, 900.0),
+						)),
+						events,
+						focused: true,
+						..Default::default()
+					},
+					|ui| {
+						view.show(ui, state);
+					},
+				);
+				output.drop_without_applying_deltas();
+			};
+		run_view(&mut view, &mut full_state, vec![]);
+		view.forum.start_draft("Keep across profile popout".into());
+		view.profile.command_open(user);
+		run_view(&mut view, &mut full_state, vec![]);
+		assert!(view.forum.draft.is_some());
+		assert!(view.profile.open_user().is_some());
+
+		run_view(&mut view, &mut full_state, vec![escape_event()]);
+		assert!(
+			view.profile.open_user().is_none(),
+			"Escape closes the foreground profile popout"
+		);
+		assert!(
+			view.forum.draft.is_some(),
+			"Closing the profile popout must preserve the forum draft"
+		);
+
+		run_view(&mut view, &mut full_state, vec![escape_event()]);
+		assert!(
+			view.forum.draft.is_none(),
+			"Next Escape discards the forum draft once the profile popout is gone"
+		);
 	}
 }
