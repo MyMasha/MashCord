@@ -3829,7 +3829,7 @@ theme-editor-show-window-effects = Эффекты окна
 # Context: show
 theme-editor-show-window-gradient = Градиент окна
 # Context: show
-theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent = Ваш основной цвет во Внешности имеет приоритет над этим акцентом.
+theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance = Если задать акцент здесь, он заменит ваш основной цвет во Внешнем виде, пока активна эта тема.
 # Context: show
 theme-editor-show-the-system-applies-its-standard-blur-strength = Система применяет стандартную силу размытия.
 # Context: key

@@ -3857,7 +3857,7 @@ theme-editor-show-window-effects = 視窗效果
 # Context: show
 theme-editor-show-window-gradient = 視窗漸層
 # Context: show
-theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent = 「外觀」的主色優先於這個強調色。
+theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance = 在此處設定強調色後，使用該主題期間會取代「外觀」中的主色。
 # Context: show
 theme-editor-show-the-system-applies-its-standard-blur-strength = 系統會套用標準模糊強度。
 # Context: key

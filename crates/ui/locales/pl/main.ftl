@@ -3828,7 +3828,7 @@ theme-editor-show-window-effects = Efekty okienne
 # Context: show
 theme-editor-show-window-gradient = Nachylenie okna
 # Context: show
-theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent = Twój podstawowy kolor w wyglądzie ma pierwszeństwo przed tym akcentem.
+theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance = Ustawienie akcentu tutaj zastępuje Twój podstawowy kolor w Wyglądzie, dopóki ten motyw jest aktywny.
 # Context: show
 theme-editor-show-the-system-applies-its-standard-blur-strength = System stosuje swoją standardową siłę rozmycia.
 # Context: key

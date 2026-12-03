@@ -3826,7 +3826,7 @@ theme-editor-show-window-effects = Effets de fenêtre
 # Context: show
 theme-editor-show-window-gradient = Dégradé de fenêtre
 # Context: show
-theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent = Votre couleur principale en Apparence prime sur cet accent.
+theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance = Définir un accent ici remplace votre couleur principale dans Apparence tant que ce thème est actif.
 # Context: show
 theme-editor-show-the-system-applies-its-standard-blur-strength = Le système applique son intensité de flou standard.
 # Context: key

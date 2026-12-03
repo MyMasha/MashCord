@@ -3855,7 +3855,7 @@ theme-editor-show-window-effects = 창 효과
 # Context: show
 theme-editor-show-window-gradient = 창 그라데이션
 # Context: show
-theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent = 외관의 기본 색상이 이 강조색보다 우선합니다.
+theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance = 여기서 강조색을 설정하면 이 테마가 활성화된 동안 외관의 기본 색상을 대체합니다.
 # Context: show
 theme-editor-show-the-system-applies-its-standard-blur-strength = 시스템의 기본 흐림 강도를 적용합니다.
 # Context: key

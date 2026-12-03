@@ -34,7 +34,10 @@ Color values are `#RRGGBB` or `#RRGGBBAA`. Supported color names are:
 
 `backdrop` is a two-color array for the existing top-to-bottom background
 gradient. Omitted colors fall back to the selected built-in appearance; omitting
-`backdrop` uses flat surfaces. The user's custom accent takes precedence.
+`backdrop` uses flat surfaces. A theme's `accent` takes precedence over the
+user's custom primary color while the theme is active (and derives readable
+`accent_text`, `mention_bg`, and `mention_text` automatically when omitted);
+omitting `accent` keeps the user's custom primary color.
 Small controls and popouts composite translucent surfaces into opaque colors.
 
 The optional `style` object customizes shared native controls in both appearances.
@@ -209,5 +212,6 @@ main surfaces. With `sections`, each main surface gets its own coverage, so chan
 one section does not change its neighbors. Popouts and small controls keep their
 readable composited surfaces. Opacity changes reuse the texture;
 changing, removing or resetting the background releases the previous texture.
-The custom accent preference still overrides theme accents, and Ctrl+Shift+F12
+A theme's `accent` takes precedence over the Appearance primary color while
+active (omitting `accent` keeps the user's preference), and Ctrl+Shift+F12
 remains available during editing and app preview.

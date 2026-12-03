@@ -3826,7 +3826,7 @@ theme-editor-show-window-effects = Efeitos de janela
 # Context: show
 theme-editor-show-window-gradient = Gradiente de janela
 # Context: show
-theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent = Sua cor primária na Aparência tem precedência sobre esse sotaque.
+theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance = Definir uma cor de destaque aqui substitui sua cor primária em Aparência enquanto este tema estiver ativo.
 # Context: show
 theme-editor-show-the-system-applies-its-standard-blur-strength = O sistema aplica sua intensidade de desfoque padrão.
 # Context: key
