@@ -1570,20 +1570,43 @@ async fn run_session(
 	let mut ranged = RangedGuilds::default();
 	let mut inbox = channel_events::Inbox::default();
 	let mut known_guilds = std::collections::BTreeSet::new();
+	enum Backoff {
+		Exponential,
+		Skip,
+		InvalidSession,
+	}
 	let mut voice_open = true;
-	let mut skip_backoff = false;
+	let mut backoff = Backoff::Exponential;
 	// Initial login is bounded, but an established session must survive long outages.
 	while was_ready || attempt < 6 {
 		site.set(Site::Local);
+		let next_backoff = std::mem::replace(&mut backoff, Backoff::Exponential);
 		if attempt > 0 {
 			calls.disconnected();
 			while voice_controls.try_recv().is_ok() {}
 			emit(Event::Disconnected)?;
-			if !std::mem::take(&mut skip_backoff) {
+			let wait = match next_backoff {
+				Backoff::Skip => None,
+				Backoff::InvalidSession => Some(Duration::from_millis(1000 + jitter_ms(4000))),
+				Backoff::Exponential => Some(Duration::from_millis(
+					(1000_u64 << attempt.min(5)) + jitter_ms(1000),
+				)),
+			};
+			if let Some(wait) = wait {
 				let _ = recoverable_wait(
-					sleep(Duration::from_millis(
-						(1000_u64 << attempt.min(5)) + jitter_ms(1000),
-					)),
+					async {
+						let delay = sleep(wait);
+						tokio::pin!(delay);
+						loop {
+							tokio::select! {
+								biased;
+								() = &mut delay => break,
+								control = voice_controls.recv(), if voice_open => {
+									voice_open = control.is_some();
+								}
+							}
+						}
+					},
 					if was_ready { reconnect } else { None },
 				)
 				.await;
@@ -1612,7 +1635,7 @@ async fn run_session(
 		)
 		.await
 		else {
-			skip_backoff = true;
+			backoff = Backoff::Skip;
 			continue;
 		};
 		let Ok(Ok(mut socket)) = connection else {
@@ -1638,7 +1661,7 @@ async fn run_session(
 		)
 		.await
 		else {
-			skip_backoff = true;
+			backoff = Backoff::Skip;
 			continue;
 		};
 		if let Ok(Err(failure)) = hello
@@ -1836,20 +1859,20 @@ async fn run_session(
 					// READY/RESUMED can reach the transport before the UI drains its events.
 					// Consume a late recovery request without dropping that healthy socket.
 					if ready_at.is_none() {
-						skip_backoff = true;
+						backoff = Backoff::Skip;
 						break;
 					}
 					// A network change can leave a ready socket silently dead until the next two
 					// heartbeats. Confirm it now with a heartbeat; a healthy socket acknowledges it.
 					if probe_deadline.is_none() {
 						let packet = serde_json::json!({"op":1,"d":state.sequence}).to_string();
-						if !matches!(timeout(Duration::from_secs(5), socket.send(Frame::Text(packet.into()))).await, Ok(Ok(()))) { skip_backoff = true; break; }
+						if !matches!(timeout(Duration::from_secs(5), socket.send(Frame::Text(packet.into()))).await, Ok(Ok(()))) { backoff = Backoff::Skip; break; }
 						heartbeat.sent(Instant::now());
 						probe_deadline = Some(Instant::now() + PROBE_TIMEOUT);
 					}
 				}
 				_ = tokio::time::sleep_until(probe_deadline.unwrap_or(ready_deadline)), if probe_deadline.is_some() => {
-					skip_backoff = true;
+					backoff = Backoff::Skip;
 					break;
 				}
 				changed = own_presence.changed(), if presence_open => {
@@ -2045,8 +2068,7 @@ async fn run_session(
 								9 => {
 									let resumable: bool = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
 									if !resumable { state = ResumeState::default(); }
-									emit(Event::Disconnected)?;
-									sleep(Duration::from_millis(1000 + jitter_ms(4000))).await;
+									backoff = Backoff::InvalidSession;
 									break;
 								}
 								0 => match packet.t.as_deref().unwrap_or("") {
@@ -2463,7 +2485,7 @@ async fn run_session(
 				}
 			}
 		}
-		if ready_at.is_none() && !skip_backoff {
+		if ready_at.is_none() && matches!(backoff, Backoff::Exponential) {
 			state.failed();
 		}
 		attempt = next_attempt(attempt, ready_at.map(|ready| ready.elapsed()));
@@ -3393,11 +3415,12 @@ mod tests {
 					]
 				);
 				let events = events.into_inner().unwrap();
-				assert!(
+				assert_eq!(
 					events
 						.iter()
 						.filter(|event| **event == "disconnected")
-						.count() >= 2
+						.count(),
+					2
 				);
 				assert_eq!(
 					events
@@ -3463,6 +3486,192 @@ mod tests {
 				"wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream"
 			);
 		}
+	}
+
+	#[tokio::test]
+	async fn invalid_session_single_disconnect_preserves_resume_and_interrupts_wait() {
+		timeout(Duration::from_secs(30), async {
+			let initial = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let resume = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let initial_url = format!("ws://{}/", initial.local_addr().unwrap());
+			let resume_url = format!("ws://{}/", resume.local_addr().unwrap());
+			let reconnect = Notify::new();
+			let (voice_tx, voice_rx) = mpsc::channel(1);
+			let events = std::sync::Mutex::new(Vec::new());
+			let (disconnected_tx, mut disconnected_rx) = mpsc::unbounded_channel();
+			let (client_finished, terminal_observed) = tokio::sync::oneshot::channel();
+			let server = async {
+				// 1. Establish a session with a dedicated resume URL, then drop TCP.
+				let (stream, _) = initial.accept().await.unwrap();
+				let mut socket = accept_async(stream).await.unwrap();
+				send(
+					&mut socket,
+					json!({"op":10,"d":{"heartbeat_interval":30000}}),
+				)
+				.await;
+				assert_eq!(packet(&mut socket).await["op"], 2);
+				let mut ready_packet = ready(41, "synthetic-op9-session");
+				ready_packet["d"]["resume_gateway_url"] = json!("wss://gateway-resume.discord.gg/");
+				send(&mut socket, ready_packet).await;
+				acknowledge(&mut socket, 41).await;
+				drop(socket);
+				disconnected_rx.recv().await.unwrap();
+				reconnect.notify_one();
+
+				// 2. Spend two resume failures (one short of the 3-failure discard threshold).
+				for _ in 0..2 {
+					let (stream, _) = resume.accept().await.unwrap();
+					let mut socket = accept_async(stream).await.unwrap();
+					send(
+						&mut socket,
+						json!({"op":10,"d":{"heartbeat_interval":30000}}),
+					)
+					.await;
+					let handshake = packet(&mut socket).await;
+					assert_eq!(handshake["op"], 6);
+					assert_eq!(handshake["d"]["session_id"], "synthetic-op9-session");
+					drop(socket);
+					disconnected_rx.recv().await.unwrap();
+					reconnect.notify_one();
+				}
+
+				// 3. Receive OP 9 (resumable: true) before RESUMED.
+				//    Must not increment resume failures, must emit Disconnected once,
+				//    and its 1-5s delay must be interruptible by manual reconnect.
+				let (stream, _) = resume.accept().await.unwrap();
+				let mut socket = accept_async(stream).await.unwrap();
+				send(
+					&mut socket,
+					json!({"op":10,"d":{"heartbeat_interval":30000}}),
+				)
+				.await;
+				let handshake = packet(&mut socket).await;
+				assert_eq!(handshake["op"], 6);
+				assert_eq!(handshake["d"]["session_id"], "synthetic-op9-session");
+				send(&mut socket, json!({"op":9,"d":true})).await;
+				disconnected_rx.recv().await.unwrap();
+				drop(socket);
+				reconnect.notify_one();
+
+				// 4. Must reconnect quickly to the resume URL with OP 6 (not initial OP 2)
+				//    and without a second Disconnected or exponential backoff.
+				let (stream, _) = timeout(Duration::from_millis(500), async {
+					tokio::select! {
+						res = resume.accept() => res.unwrap(),
+						_ = initial.accept() => {
+							panic!("resumable OP 9 must not discard the session or identify")
+						}
+					}
+				})
+				.await
+				.expect("manual reconnect must interrupt OP 9 wait without double backoff");
+				let mut socket = accept_async(stream).await.unwrap();
+				send(
+					&mut socket,
+					json!({"op":10,"d":{"heartbeat_interval":30000}}),
+				)
+				.await;
+				let handshake = packet(&mut socket).await;
+				assert_eq!(handshake["op"], 6);
+				assert_eq!(handshake["d"]["session_id"], "synthetic-op9-session");
+
+				// 5. Receive OP 9 (resumable: false) at attempt == 5 (where exponential backoff
+				//    would be 32-33s). Without signaling reconnect, verify voice controls drain
+				//    during the 1-5s wait and advancing 6s reaches initial OP 2 with no extra backoff.
+				send(&mut socket, json!({"op":9,"d":false})).await;
+				disconnected_rx.recv().await.unwrap();
+				drop(socket);
+				timeout(Duration::from_millis(500), async {
+					for id in 1..=3 {
+						voice_tx
+							.send(client_core::voice::Command::Sync { channel: Id(id) })
+							.await
+							.unwrap();
+					}
+				})
+				.await
+				.expect("OP 9 wait must drain bounded voice controls");
+				tokio::time::pause();
+				tokio::time::advance(Duration::from_secs(6)).await;
+				tokio::time::resume();
+
+				let (stream, _) = timeout(Duration::from_millis(500), async {
+					tokio::select! {
+						res = initial.accept() => res.unwrap(),
+						_ = resume.accept() => {
+							panic!("non-resumable OP 9 must identify at the initial gateway")
+						}
+					}
+				})
+				.await
+				.expect("non-resumable OP 9 must not add exponential backoff after its 1-5s delay");
+				let mut socket = accept_async(stream).await.unwrap();
+				send(
+					&mut socket,
+					json!({"op":10,"d":{"heartbeat_interval":30000}}),
+				)
+				.await;
+				let handshake = packet(&mut socket).await;
+				assert_eq!(handshake["op"], 2);
+				assert!(handshake["d"].get("session_id").is_none());
+				send(&mut socket, ready(1, "synthetic-fresh-session")).await;
+				socket
+					.send(Frame::Close(Some(CloseFrame {
+						code: CloseCode::from(4004),
+						reason: "synthetic expiration".into(),
+					})))
+					.await
+					.unwrap();
+				terminal_observed.await.unwrap();
+			};
+			let client = async {
+				let result = run_recoverable(
+					Arc::new(
+						SessionSecret::from_owner_input("synthetic-owner-session".into()).unwrap(),
+					),
+					"wss://gateway.discord.gg/".into(),
+					watch::channel(None).1,
+					voice_rx,
+					None,
+					Some(&reconnect),
+					&|_| {},
+					|event| {
+						let label = match event {
+							Event::Startup(_) => "ready",
+							Event::Resync => "resync",
+							Event::Disconnected => {
+								let _ = disconnected_tx.send(());
+								"disconnected"
+							}
+							_ => return Ok(()),
+						};
+						events.lock().unwrap().push(label);
+						Ok(())
+					},
+					Some((&initial_url, &resume_url)),
+				)
+				.await;
+				let _ = client_finished.send(());
+				result
+			};
+			let ((), result) = tokio::join!(server, client);
+			assert_eq!(result, Err(Failure::Expired));
+			assert_eq!(
+				events.into_inner().unwrap(),
+				vec![
+					"ready",
+					"disconnected",
+					"disconnected",
+					"disconnected",
+					"disconnected",
+					"disconnected",
+					"resync",
+					"ready",
+				]
+			);
+		})
+		.await
+		.expect("OP 9 regression test exceeded its bounded deadline");
 	}
 
 	#[tokio::test]
