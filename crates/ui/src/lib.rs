@@ -340,6 +340,7 @@ pub struct MessagingUi {
 	#[cfg(feature = "demo")]
 	preview_slash_commands: bool,
 	switcher_frame: bool,
+	popup_frame: bool,
 	archives: archives::ArchivesUi,
 	archive_parent: Option<Id>,
 	thread_create: thread_create::ThreadCreateUi,
@@ -5020,6 +5021,7 @@ impl MessagingUi {
 		let ctx = ui.ctx().clone();
 		let had_modal = ctx.memory(|memory| memory.top_modal_layer().is_some());
 		let had_popup = egui::Popup::is_any_open(&ctx);
+		self.popup_frame = had_popup;
 		let search_open_at_start = self.search.open;
 		user_menu::set_voice_available(&ctx, self.voice_available);
 		self.extensions.reset_theme_shortcut(&ctx);
@@ -6473,7 +6475,29 @@ impl MessagingUi {
 		if let Some(gif) = self.timeline.download.gif_favorite_request.take() {
 			state.toggle_gif_favorite(&gif);
 		}
+		self.popup_frame = false;
 		commands
+	}
+
+	/// True when a foreground overlay, picker, search pane, or autoscroll owns `Escape`
+	/// ahead of `CentralPanel` shortcuts such as exiting `voice_focus`.
+	pub(crate) fn overlay_blocks_escape(&self) -> bool {
+		self.popup_frame
+			|| self.settings.open
+			|| self.server_settings.is_open()
+			|| self.channel_menu.is_open()
+			|| self.switcher_frame
+			|| self.switcher.is_open()
+			|| self.ime_active
+			|| self.search.open
+			|| self.pins_anchor.is_some()
+			|| self.profile.open_user().is_some()
+			|| self.profile_image.is_some()
+			|| self.deleting.is_some()
+			|| self.emoji_picker.is_open()
+			|| self.reaction_picker.is_open()
+			|| self.timestamp_picker.is_open()
+			|| self.scroll.holding()
 	}
 }
 

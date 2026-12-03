@@ -246,20 +246,23 @@ impl Session {
 			return false;
 		};
 		let middle = std::mem::take(&mut self.middle);
-		let (focused, egui_pressed, escape, wheel, hover) = ui.input(|input| {
+		let (focused, egui_pressed, wheel, hover) = ui.input(|input| {
 			(
 				input.focused,
 				input.pointer.any_pressed(),
-				input.key_pressed(egui::Key::Escape),
 				input.smooth_scroll_delta() != egui::Vec2::ZERO,
 				input.pointer.hover_pos(),
 			)
 		});
 		aim.cursor = hover.unwrap_or(aim.cursor);
 
-		if !focused || escape || wheel || egui_pressed {
+		if !focused || wheel || egui_pressed {
 			self.idle();
 			return egui_pressed;
+		}
+		if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+			self.idle();
+			return false;
 		}
 		match hold {
 			Hold::Button { wandered } => {
@@ -321,4 +324,107 @@ impl Session {
 
 fn clamped_away(requested: f32, current: f32, next: f32) -> bool {
 	(requested - current).abs() > 0.5 && (next - current).signum() == (requested - current).signum()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn escape_event() -> egui::Event {
+		egui::Event::Key {
+			key: egui::Key::Escape,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		}
+	}
+
+	#[test]
+	fn escape_cancels_autoscroll_and_consumes_key_only_while_active() {
+		let ctx = egui::Context::default();
+		let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+		let target = egui::Id::unique("autoscroll-test");
+		let mut session = Session::default();
+
+		// When idle, Escape must stay unconsumed for dialogs or panels underneath.
+		let mut escape_remaining = false;
+		ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(area),
+				focused: true,
+				events: vec![escape_event()],
+				..Default::default()
+			},
+			|ui| {
+				session.bind(ui, target, area);
+				escape_remaining = ui.input(|i| i.key_pressed(egui::Key::Escape));
+			},
+		)
+		.drop_without_applying_deltas();
+		assert!(!session.holding());
+		assert!(escape_remaining, "idle autoscroll must not consume Escape");
+
+		// Middle-click press starts autoscroll; releasing inside the dead zone latches it.
+		let origin = pos2(120.0, 120.0);
+		session.middle(Middle {
+			pressed: Some(origin),
+			down: true,
+		});
+		ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(area),
+				focused: true,
+				events: vec![egui::Event::PointerMoved(origin)],
+				..Default::default()
+			},
+			|ui| {
+				session.bind(ui, target, area);
+			},
+		)
+		.drop_without_applying_deltas();
+		assert!(session.holding());
+
+		session.middle(Middle {
+			pressed: None,
+			down: false,
+		});
+		ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(area),
+				focused: true,
+				events: vec![egui::Event::PointerMoved(origin)],
+				..Default::default()
+			},
+			|ui| {
+				session.bind(ui, target, area);
+			},
+		)
+		.drop_without_applying_deltas();
+		assert!(session.holding());
+
+		// Pressing Escape cancels latched autoscroll and consumes the key so nothing else acts on it.
+		let mut escape_remaining = true;
+		let mut escape_consumable = true;
+		ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(area),
+				focused: true,
+				events: vec![escape_event()],
+				..Default::default()
+			},
+			|ui| {
+				session.bind(ui, target, area);
+				escape_remaining = ui.input(|i| i.key_pressed(egui::Key::Escape));
+				escape_consumable =
+					ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+			},
+		)
+		.drop_without_applying_deltas();
+		assert!(!session.holding(), "Escape must cancel active autoscroll");
+		assert!(
+			!escape_remaining && !escape_consumable,
+			"canceling autoscroll on Escape must consume Key::Escape"
+		);
+	}
 }
