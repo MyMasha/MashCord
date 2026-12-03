@@ -145,17 +145,17 @@ class DiscordRestClient(private val token: String) {
                 )
             }
             val source = resp.body?.source() ?: throw IOException("Réponse vide.")
-            val bytes = source.readByteArray()
-            if (bytes.size > MAX_BODY_BYTES) {
+            if (source.request(MAX_BODY_BYTES + 1L)) {
                 throw IOException("Réponse API trop volumineuse (> 2 Mio).")
             }
-            return String(bytes, Charsets.UTF_8)
+            return source.buffer.readUtf8()
         }
     }
 
     companion object {
         private const val API_ORIGIN = "https://discord.com/api/v10"
-        private const val USER_AGENT = "MashCord-Android/0.3.0"
+        private const val USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
         private const val MAX_BODY_BYTES = 2 * 1024 * 1024
         private const val MAX_GUILDS = 200
         private const val MAX_CHANNELS = 300

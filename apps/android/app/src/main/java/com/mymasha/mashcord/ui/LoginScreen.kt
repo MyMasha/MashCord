@@ -1,9 +1,15 @@
 package com.mymasha.mashcord.ui
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -29,12 +35,14 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Login
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -43,6 +51,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -55,6 +64,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun LoginScreen(
@@ -240,9 +251,78 @@ fun LoginScreen(
     }
 }
 
+private const val DISCORD_LOGIN_URL = "https://discord.com/login"
+private const val WEBVIEW_CHROME_UA =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+
+private fun isAllowedAuthHost(host: String): Boolean {
+    val h = host.lowercase()
+    return h == "discord.com" ||
+        h.endsWith(".discord.com") ||
+        h == "discordapp.com" ||
+        h.endsWith(".discordapp.com") ||
+        h == "hcaptcha.com" ||
+        h.endsWith(".hcaptcha.com") ||
+        h == "cloudflare.com" ||
+        h.endsWith(".cloudflare.com")
+}
+
+private fun buildHandoffScript(capability: String): String =
+    """
+    (function() {
+      if (window !== window.top || location.origin !== "https://discord.com") return;
+      if (window.__mashcordHandoffInstalled) return;
+      window.__mashcordHandoffInstalled = true;
+      var capability = "$capability";
+      var delivered = false;
+      var opened = Date.now();
+      function allowed(value) {
+        try {
+          var u = new URL(value, location.href);
+          return u.origin === "https://discord.com" && /^\/api\/v\d+\//.test(u.pathname);
+        } catch (e) { return false; }
+      }
+      function deliver(value) {
+        if (delivered || Date.now() - opened > 600000) return;
+        if (typeof value !== "string" || value.length < 16 || value.length > 2048 || /\s/.test(value)) return;
+        delivered = true;
+        if (window.MashCordAuth && window.MashCordAuth.onAuthHeader) {
+          window.MashCordAuth.onAuthHeader(capability, value);
+        }
+      }
+      var destinations = new WeakMap();
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+      XMLHttpRequest.prototype.open = function(method, url) {
+        destinations.set(this, allowed(url));
+        return origOpen.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+        if (destinations.get(this) && String(name).toLowerCase() === "authorization") {
+          deliver(value);
+        }
+        return origSetHeader.apply(this, arguments);
+      };
+      var origFetch = window.fetch;
+      if (typeof origFetch === "function") {
+        window.fetch = function(input, init) {
+          try {
+            var target = (input && typeof input === "object" && input.url) ? input.url : input;
+            if (allowed(target)) {
+              var headers = new Headers((init && init.headers) || (input && input.headers) || undefined);
+              deliver(headers.get("authorization"));
+            }
+          } catch (e) {}
+          return origFetch.apply(this, arguments);
+        };
+      }
+    })();
+    """.trimIndent()
+
 /**
- * Temporary ephemeral WebView restricted to discord.com/login for user-driven sign-in handoff.
- * Cleared and destroyed immediately once authentication completes or is cancelled.
+ * Temporary ephemeral WebView restricted to discord.com/login and hCaptcha/Cloudflare challenge
+ * origins for user-driven sign-in handoff. Observes only same-origin Discord API Authorization
+ * headers (never reads localStorage) and clears all cookies/storage immediately on exit.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -251,6 +331,18 @@ private fun EphemeralDiscordWebLogin(
     onCancel: () -> Unit,
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var loadProgress by remember { mutableIntStateOf(0) }
+    var webError by remember { mutableStateOf<String?>(null) }
+    val capability = remember { UUID.randomUUID().toString() }
+    val delivered = remember { AtomicBoolean(false) }
+
+    fun deliverTokenOnce(raw: String) {
+        val clean = raw.trim().removeSurrounding("\"")
+        if (clean.length !in 16..2048 || clean.any { it.isWhitespace() }) return
+        if (delivered.compareAndSet(false, true)) {
+            webViewRef?.post { onTokenReceived(clean) }
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -262,6 +354,7 @@ private fun EphemeralDiscordWebLogin(
                 wv.destroy()
             }
             CookieManager.getInstance().removeAllCookies(null)
+            CookieManager.getInstance().flush()
             WebStorage.getInstance().deleteAllData()
         }
     }
@@ -270,84 +363,178 @@ private fun EphemeralDiscordWebLogin(
         modifier = Modifier
             .fillMaxSize()
             .background(MashColors.BgDeep)
-            .systemBarsPadding(),
+            .systemBarsPadding()
+            .imePadding(),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(MashColors.BgRail)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(
-                text = "Connexion sécurisée Discord",
-                color = MashColors.TextPrimary,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 15.sp,
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Connexion sécurisée Discord",
+                    color = MashColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                )
+                if (loadProgress in 1..99) {
+                    Text(
+                        text = "Chargement de discord.com… $loadProgress%",
+                        color = MashColors.TextMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+            IconButton(
+                onClick = {
+                    webError = null
+                    webViewRef?.loadUrl(DISCORD_LOGIN_URL)
+                },
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = "Recharger", tint = MashColors.TextSecondary)
+            }
             IconButton(onClick = onCancel) {
                 Icon(Icons.Default.Close, contentDescription = "Fermer", tint = MashColors.TextSecondary)
             }
         }
 
+        if (loadProgress in 1..99) {
+            LinearProgressIndicator(
+                progress = { loadProgress / 100f },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp),
+                color = MashColors.AccentBlurple,
+                trackColor = MashColors.BgRail,
+            )
+        }
+
+        if (webError != null) {
+            Surface(
+                color = MashColors.AccentRed.copy(alpha = 0.22f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = webError ?: "",
+                    color = Color(0xFFFFC5C5),
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                )
+            }
+        }
+
         AndroidView(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .background(MashColors.BgDeep),
             factory = { ctx ->
                 WebView(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    setBackgroundColor(0xFF1E1F22.toInt())
+
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(this, true)
+
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    settings.setSupportZoom(true)
+                    settings.builtInZoomControls = true
+                    settings.displayZoomControls = false
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    settings.cacheMode = WebSettings.LOAD_DEFAULT
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
+                    settings.userAgentString = WEBVIEW_CHROME_UA
 
                     val bridge = object {
                         @JavascriptInterface
-                        fun onAuthToken(token: String) {
-                            val clean = token.trim().removeSurrounding("\"")
-                            if (clean.length in 24..512) {
-                                post { onTokenReceived(clean) }
+                        fun onAuthHeader(cap: String, token: String) {
+                            if (cap == capability) {
+                                deliverTokenOnce(token)
                             }
                         }
                     }
                     addJavascriptInterface(bridge, "MashCordAuth")
+
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                            loadProgress = newProgress
+                        }
+                    }
+
+                    val handoffJs = buildHandoffScript(capability)
 
                     webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(
                             view: WebView?,
                             request: WebResourceRequest?,
                         ): Boolean {
-                            val host = request?.url?.host?.lowercase() ?: return true
-                            val allowed = host == "discord.com" ||
-                                host.endsWith(".discord.com") ||
-                                host.endsWith(".hcaptcha.com") ||
-                                host.endsWith(".cloudflare.com")
-                            return !allowed
+                            val uri = request?.url ?: return true
+                            val scheme = uri.scheme?.lowercase() ?: return true
+                            if (scheme == "about") return false
+                            if (scheme != "https") return true
+                            val host = uri.host ?: return true
+                            return !isAllowedAuthHost(host)
+                        }
+
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            webError = null
+                            if (url != null && url.startsWith("https://discord.com/")) {
+                                view?.evaluateJavascript(handoffJs, null)
+                            }
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
-                            val current = url ?: return
-                            if (current.startsWith("https://discord.com/channels") ||
-                                current.startsWith("https://discord.com/app")
+                            if (url != null && url.startsWith("https://discord.com/")) {
+                                view?.evaluateJavascript(handoffJs, null)
+                            }
+                        }
+
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): WebResourceResponse? {
+                            val uri = request?.url
+                            if (uri != null &&
+                                uri.scheme == "https" &&
+                                uri.host == "discord.com" &&
+                                (uri.path?.startsWith("/api/v") == true)
                             ) {
-                                view?.evaluateJavascript(
-                                    """
-                                    (function() {
-                                      try {
-                                        var f = document.createElement('iframe');
-                                        document.body.appendChild(f);
-                                        var t = f.contentWindow.localStorage.getItem('token');
-                                        f.remove();
-                                        if (t) { window.MashCordAuth.onAuthToken(t); }
-                                      } catch (e) {}
-                                    })();
-                                    """.trimIndent(),
-                                    null,
-                                )
+                                val auth = request.requestHeaders?.entries
+                                    ?.firstOrNull { it.key.equals("authorization", ignoreCase = true) }
+                                    ?.value
+                                if (!auth.isNullOrBlank()) {
+                                    deliverTokenOnce(auth)
+                                }
+                            }
+                            return super.shouldInterceptRequest(view, request)
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?,
+                        ) {
+                            if (request?.isForMainFrame == true) {
+                                val desc = error?.description?.toString() ?: "Erreur réseau WebView"
+                                webError = "Impossible de charger discord.com : $desc"
                             }
                         }
                     }
 
-                    loadUrl("https://discord.com/login")
+                    loadUrl(DISCORD_LOGIN_URL)
                     webViewRef = this
                 }
             },
