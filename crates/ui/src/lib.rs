@@ -5018,7 +5018,9 @@ impl MessagingUi {
 			data.remove::<egui::Rect>(profiles::profile_opener_id());
 		});
 		let ctx = ui.ctx().clone();
-		let popup_open_at_frame_start = egui::Popup::is_any_open(&ctx);
+		let had_modal = ctx.memory(|memory| memory.top_modal_layer().is_some());
+		let had_popup = egui::Popup::is_any_open(&ctx);
+		let search_open_at_start = self.search.open;
 		user_menu::set_voice_available(&ctx, self.voice_available);
 		self.extensions.reset_theme_shortcut(&ctx);
 		self.extensions.context_menus(&ctx, state);
@@ -5369,7 +5371,7 @@ impl MessagingUi {
 		{
 			self.search.focus_conversation(channel, state);
 		}
-		self.search.sync(&ctx, state, &mut commands);
+		self.search.sync_state(&ctx, state, &mut commands);
 		self.search.extension_actions = self.extensions.message_actions();
 		let search_open =
 			self.search.results_visible(state) && state.selected.is_some() && !selected_voice;
@@ -5670,7 +5672,7 @@ impl MessagingUi {
 						clear: &mut self.remove_attachment_requested,
 						busy: self.upload_busy,
 					};
-					let allow_escape = !popup_open_at_frame_start
+					let allow_escape = !had_popup
 						&& !settings_open && !self.switcher_frame
 						&& !self.switcher.is_open()
 						&& !self.ime_active
@@ -6423,6 +6425,27 @@ impl MessagingUi {
 			self.show_setup(&ctx);
 		} else {
 			self.show_steady_refresh_prompt(&ctx);
+		}
+		if search_open_at_start {
+			let search_escape_blocked = had_modal
+				|| had_popup || settings_open
+				|| self.switcher_frame
+				|| self.switcher.is_open()
+				|| self.profile.open_user().is_some()
+				|| self.reaction_picker.is_open()
+				|| (!selected_forum
+					&& (!selected_voice || self.voice_chat_open)
+					&& self.emoji_picker.is_open())
+				|| self.deleting.is_some();
+			if self
+				.search
+				.handle_escape(&ctx, state, &mut commands, search_escape_blocked)
+			{
+				if !(self.search.open && self.search.pins()) {
+					self.pins_anchor = None;
+				}
+				ctx.request_repaint();
+			}
 		}
 		self.scroll.clear_if_unbound(&ctx);
 		self.scroll.paint(&ctx);
