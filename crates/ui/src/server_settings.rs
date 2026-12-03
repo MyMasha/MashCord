@@ -1687,7 +1687,7 @@ fn trait_cell(
 						.hint_text(crate::i18n::translate(
 							"server-settings-profile-form-trait-name",
 						))
-						.desired_width((cell_width - 90.0).max(24.0))
+						.desired_width((cell_width - 96.0).max(24.0))
 						.frame(egui::Frame::NONE),
 				)
 				.on_hover_text(crate::i18n::translate(
@@ -1697,7 +1697,7 @@ fn trait_cell(
 					&& crate::icons::button(
 						ui,
 						crate::icons::Icon::Close,
-						18.0,
+						24.0,
 						&crate::i18n::translate("server-settings-profile-form-remove-trait"),
 					)
 					.clicked()

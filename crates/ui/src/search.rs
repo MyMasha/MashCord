@@ -273,7 +273,7 @@ impl SearchUi {
 						.frame(egui::Frame::NONE)
 						.hint_text(RichText::new(hint).color(colors.muted))
 						.layouter(&mut layouter)
-						.desired_width((ui.available_width() - 28.0).max(30.0))
+						.desired_width((ui.available_width() - 30.0).max(30.0))
 						.show(ui);
 					let input = output
 						.response
@@ -306,7 +306,7 @@ impl SearchUi {
 					if icons::button(
 						ui,
 						icons::Icon::Close,
-						22.0,
+						24.0,
 						&crate::i18n::translate("search-header-input-close-search"),
 					)
 					.clicked()
@@ -705,7 +705,7 @@ impl SearchUi {
 												clear = icons::button(
 													ui,
 													icons::Icon::Trash,
-													22.0,
+													24.0,
 													&crate::i18n::translate(
 														"search-overlays-clear-history",
 													),

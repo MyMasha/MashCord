@@ -12,7 +12,7 @@ const ROW: f32 = 56.0;
 const PLACEHOLDER_ROWS: usize = 4;
 const RAIL: f32 = 56.0;
 const HEADING: f32 = 30.0;
-const FOOTER: f32 = 26.0;
+const FOOTER: f32 = 28.0;
 const HELP: f32 = 44.0;
 const CHIP: f32 = 32.0;
 const NO_PERMISSION: &str = "You don't have permission to use this command in this channel.";
@@ -654,7 +654,7 @@ impl Menu {
 			&& icons::button(
 				&mut body,
 				icons::Icon::Reload,
-				18.0,
+				24.0,
 				&crate::i18n::translate("slash-commands-footer-refresh-application-commands"),
 			)
 			.clicked()

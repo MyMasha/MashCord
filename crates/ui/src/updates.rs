@@ -132,7 +132,7 @@ impl MessagingUi {
 			dismiss = icons::button(
 				ui,
 				icons::Icon::Close,
-				18.0,
+				24.0,
 				&crate::i18n::translate("updates-update-banner-dismiss-update"),
 			)
 			.clicked();
@@ -777,6 +777,7 @@ mod tests {
 	fn dismissing_the_banner_hides_it_until_the_update_is_ready() {
 		let ctx = egui::Context::default();
 		crate::design::apply(&ctx);
+		ctx.enable_accesskit();
 		let mut state = test_support::demo_state();
 		let mut view = MessagingUi {
 			hide_title_bar: true,
@@ -786,6 +787,38 @@ mod tests {
 		scan(&ctx, &mut view, &mut state);
 		let (text, images) = scan(&ctx, &mut view, &mut state);
 		let prompt = banner(&text).expect("sidebar update prompt");
+		let dismiss_label = crate::i18n::translate("updates-update-banner-dismiss-update");
+		let mut dismiss_bounds = None;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(1200.0, 760.0),
+				)),
+				focused: true,
+				..Default::default()
+			},
+			|ui| {
+				view.show(ui, &mut state);
+			},
+		);
+		if let Some(update) = output.platform_output.accesskit_update.as_ref() {
+			for (_, node) in &update.nodes {
+				if node.role() == egui::accesskit::Role::Button
+					&& node.label() == Some(dismiss_label.as_str())
+				{
+					dismiss_bounds = node.bounds();
+				}
+			}
+		}
+		output.drop_without_applying_deltas();
+		let bounds = dismiss_bounds.expect("update banner dismiss button accesskit bounds");
+		assert!(
+			bounds.width() >= 24.0 && bounds.height() >= 24.0,
+			"update banner dismiss hitbox must be >= 24x24, got {}x{}",
+			bounds.width(),
+			bounds.height()
+		);
 		let close = images
 			.iter()
 			.filter(|rect| {
@@ -824,7 +857,13 @@ mod tests {
 				output.drop_without_applying_deltas();
 			}
 		};
-		click(&ctx, &mut view, &mut state, close.center());
+		// Clicking 10px off center used to miss the old 18x18 target and trigger the parent banner.
+		click(
+			&ctx,
+			&mut view,
+			&mut state,
+			close.center() + egui::vec2(10.0, 0.0),
+		);
 		assert!(banner(&scan(&ctx, &mut view, &mut state).0).is_none());
 		assert!(!view.settings.open, "dismissing must not open settings");
 		// A finished download is a new prompt, so it speaks up again.

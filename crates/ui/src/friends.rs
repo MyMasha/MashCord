@@ -476,7 +476,7 @@ impl MessagingUi {
 							if icons::button(
 								ui,
 								Icon::Close,
-								22.0,
+								24.0,
 								&language.text("friends-dismiss-warning"),
 							)
 							.clicked()
@@ -1006,7 +1006,7 @@ fn search(ui: &mut egui::Ui, query: &mut String, id: egui::Id, hint: &str) -> eg
 						.hint_text(hint)
 						.char_limit(128)
 						.frame(egui::Frame::NONE)
-						.desired_width((ui.available_width() - 30.0).max(40.0)),
+						.desired_width((ui.available_width() - 32.0).max(40.0)),
 				);
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 					if query.is_empty() {
@@ -1014,7 +1014,7 @@ fn search(ui: &mut egui::Ui, query: &mut String, id: egui::Id, hint: &str) -> eg
 					} else if icons::button(
 						ui,
 						Icon::Close,
-						22.0,
+						24.0,
 						&crate::i18n::translate("friends-search-clear-search"),
 					)
 					.clicked()

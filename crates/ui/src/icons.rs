@@ -505,6 +505,9 @@ pub fn channel(kind: u8) -> Icon {
 	}
 }
 
+/// Minimum clickable target size for icon buttons so compact controls stay easy to hit.
+pub const MIN_BUTTON_SIZE: f32 = 24.0;
+
 /// Glyph size for one square standard button. The validated theme scale never changes its hitbox.
 pub(crate) fn button_glyph_size(size: f32) -> f32 {
 	(size * 0.70 * design::icon_scale()).min(size)
@@ -541,7 +544,8 @@ fn button_with_tooltip(
 ) -> Response {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
-	let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+	let hit_size = size.max(MIN_BUTTON_SIZE);
+	let (rect, response) = ui.allocate_exact_size(Vec2::splat(hit_size), Sense::click());
 	if response.hovered() || response.has_focus() {
 		ui.painter().rect_filled(rect, 6, colors.hover);
 	}
@@ -578,7 +582,8 @@ fn button_with_tooltip(
 pub fn toggle(ui: &mut egui::Ui, icon: Icon, size: f32, active: bool, label: &str) -> Response {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
-	let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+	let hit_size = size.max(MIN_BUTTON_SIZE);
+	let (rect, response) = ui.allocate_exact_size(Vec2::splat(hit_size), Sense::click());
 	if response.hovered() || response.has_focus() {
 		ui.painter().rect_filled(rect, 6, colors.hover);
 	}
@@ -604,4 +609,46 @@ pub fn inline(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> Rect 
 	let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
 	paint(ui.painter(), icon, rect, color);
 	rect
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn icon_buttons_enforce_minimum_clickable_hitbox() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut small_btn = Rect::NOTHING;
+		let mut large_btn = Rect::NOTHING;
+		let mut small_toggle = Rect::NOTHING;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(320.0, 120.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				egui::CentralPanel::default().show(ui, |ui| {
+					ui.horizontal(|ui| {
+						small_btn = button(ui, Icon::Close, 16.0, "Close").rect;
+						large_btn = button(ui, Icon::Close, 28.0, "Large").rect;
+						small_toggle = toggle(ui, Icon::Pin, 18.0, false, "Pin").rect;
+					});
+				});
+			},
+		);
+		output.drop_without_applying_deltas();
+		assert!(
+			small_btn.width() >= MIN_BUTTON_SIZE && small_btn.height() >= MIN_BUTTON_SIZE,
+			"expected >= {MIN_BUTTON_SIZE}px hitbox, got {small_btn:?}"
+		);
+		assert!(
+			small_toggle.width() >= MIN_BUTTON_SIZE && small_toggle.height() >= MIN_BUTTON_SIZE,
+			"expected >= {MIN_BUTTON_SIZE}px hitbox, got {small_toggle:?}"
+		);
+		assert_eq!(large_btn.size(), Vec2::splat(28.0));
+	}
 }

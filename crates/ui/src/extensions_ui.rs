@@ -1282,8 +1282,8 @@ impl ExtensionUi {
 						icons::paint(ui.painter(), icons::Icon::Search, icon, colors.muted);
 						// Progress and clear affordances live inside the field so the
 						// buttons beside it never shift.
-						let trailing =
-							24.0 * f32::from(u8::from(working) + u8::from(!self.query.is_empty()));
+						let trailing = if working { 24.0 } else { 0.0 }
+							+ if !self.query.is_empty() { 32.0 } else { 0.0 };
 						ui.add(
 							egui::TextEdit::singleline(&mut self.query)
 								.align(egui::Align2::LEFT_CENTER)
@@ -1316,27 +1316,16 @@ impl ExtensionUi {
 									}),
 								));
 						}
-						if !self.query.is_empty() {
-							let (rect, response) = ui
-								.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::click());
-							icons::paint(
-								ui.painter(),
+						if !self.query.is_empty()
+							&& icons::button(
+								ui,
 								icons::Icon::Close,
-								rect,
-								if response.hovered() {
-									colors.text_strong
-								} else {
-									colors.muted
-								},
-							);
-							if response
-								.on_hover_text(crate::i18n::translate(
-									"extensions-ui-toolbar-clear-search",
-								))
-								.clicked()
-							{
-								self.query.clear();
-							}
+								24.0,
+								&crate::i18n::translate("extensions-ui-toolbar-clear-search"),
+							)
+							.clicked()
+						{
+							self.query.clear();
 						}
 					});
 				});
@@ -1434,7 +1423,7 @@ impl ExtensionUi {
 					ui.set_width((ui.available_width() - 24.0).max(1.0));
 					ui.horizontal_top(|ui| {
 						ui.spacing_mut().item_spacing.x = 8.0;
-						let text = (ui.available_width() - 24.0).max(1.0);
+						let text = (ui.available_width() - 32.0).max(1.0);
 						ui.allocate_ui(egui::vec2(text, 0.0), |ui| {
 							ui.add(
 								egui::Label::new(
@@ -1445,21 +1434,13 @@ impl ExtensionUi {
 								.wrap(),
 							);
 						});
-						let (rect, response) =
-							ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::click());
-						icons::paint(
-							ui.painter(),
+						dismiss = icons::button(
+							ui,
 							icons::Icon::Close,
-							rect,
-							if response.hovered() {
-								colors.text_strong
-							} else {
-								colors.muted
-							},
-						);
-						dismiss = response
-							.on_hover_text(crate::i18n::translate("extensions-ui-toolbar-dismiss"))
-							.clicked();
+							24.0,
+							&crate::i18n::translate("extensions-ui-toolbar-dismiss"),
+						)
+						.clicked();
 					});
 				});
 			if dismiss {
@@ -4714,5 +4695,63 @@ mod tests {
 		));
 		assert!(apply_proposal(&mut state, &context, "changed"));
 		assert_eq!(state.drafts[&Id(1)], "changed");
+	}
+
+	#[test]
+	fn toolbar_clear_and_status_dismiss_hitboxes_are_at_least_24px() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		ctx.enable_accesskit();
+		let mut extensions = ExtensionUi {
+			query: "theme".into(),
+			status: "Imported package".into(),
+			..Default::default()
+		};
+		let clear_label = crate::i18n::translate("extensions-ui-toolbar-clear-search");
+		let dismiss_label = crate::i18n::translate("extensions-ui-toolbar-dismiss");
+		let mut clear_bounds = None;
+		let mut dismiss_bounds = None;
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(720.0, 300.0),
+				)),
+				focused: true,
+				..Default::default()
+			},
+			|ui| {
+				egui::CentralPanel::default().show(ui, |ui| {
+					let colors = design::palette(ui);
+					extensions.toolbar(ui, &colors);
+				});
+			},
+		);
+		if let Some(update) = output.platform_output.accesskit_update.as_ref() {
+			for (_, node) in &update.nodes {
+				if node.role() == egui::accesskit::Role::Button {
+					if node.label() == Some(clear_label.as_str()) {
+						clear_bounds = node.bounds();
+					} else if node.label() == Some(dismiss_label.as_str()) {
+						dismiss_bounds = node.bounds();
+					}
+				}
+			}
+		}
+		output.drop_without_applying_deltas();
+		let clear = clear_bounds.expect("extensions search clear button accesskit bounds");
+		let dismiss = dismiss_bounds.expect("extensions status dismiss button accesskit bounds");
+		assert!(
+			clear.width() >= 24.0 && clear.height() >= 24.0,
+			"search clear hitbox must be >= 24x24, got {}x{}",
+			clear.width(),
+			clear.height()
+		);
+		assert!(
+			dismiss.width() >= 24.0 && dismiss.height() >= 24.0,
+			"status dismiss hitbox must be >= 24x24, got {}x{}",
+			dismiss.width(),
+			dismiss.height()
+		);
 	}
 }
