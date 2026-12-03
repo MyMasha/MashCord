@@ -20,11 +20,6 @@ impl ArchivesUi {
 		let Some(view) = &state.archives else {
 			return;
 		};
-		if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-			self.filter.clear();
-			commands.push(state.clear_archives());
-			return;
-		}
 		let parent = view.parent;
 		let allowed = state.can_archive(parent, view.kind);
 		let supports_private = state.channel(parent).is_some_and(|c| c.kind == 0);
@@ -681,5 +676,124 @@ mod tests {
 			assert!(state.archives.is_none());
 			assert!(matches!(commands.last(), Some(Command::CancelSearch)));
 		}
+	}
+
+	#[test]
+	fn escape_closes_kind_dropdown_before_archives_dialog() {
+		let ctx = egui::Context::default();
+		ctx.enable_accesskit();
+		let mut state = archive_state(0);
+		let mut archives = ArchivesUi {
+			filter: "synthetic".into(),
+			..Default::default()
+		};
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut commands = vec![];
+
+		let run = |events: Vec<egui::Event>,
+		           archives: &mut ArchivesUi,
+		           state: &mut State,
+		           commands: &mut Vec<Command>,
+		           avatars: &mut crate::avatars::Avatars| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(640.0, 480.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|_| archives.show(&ctx, state, commands, avatars),
+			);
+			let update = output.platform_output.accesskit_update.clone();
+			output.drop_without_applying_deltas();
+			update
+		};
+
+		// Settle the modal so it becomes the top modal layer.
+		let mut combo_id = None;
+		for _ in 0..2 {
+			let update = run(
+				vec![],
+				&mut archives,
+				&mut state,
+				&mut commands,
+				&mut avatars,
+			)
+			.expect("accesskit update");
+			combo_id = update
+				.nodes
+				.iter()
+				.find(|(_, node)| {
+					node.role() == egui::accesskit::Role::ComboBox && node.label() == Some("Public")
+				})
+				.map(|(id, _)| *id);
+		}
+		let combo_id = combo_id.expect("archive kind select combobox");
+
+		// Open the archive-kind dropdown via an accessible click.
+		run(
+			vec![egui::Event::AccessKitActionRequest(
+				egui::accesskit::ActionRequest {
+					action: egui::accesskit::Action::Click,
+					target_tree: egui::accesskit::TreeId::ROOT,
+					target_node: combo_id,
+					data: None,
+				},
+			)],
+			&mut archives,
+			&mut state,
+			&mut commands,
+			&mut avatars,
+		);
+		assert!(
+			egui::Popup::is_any_open(&ctx),
+			"archive kind dropdown should be open"
+		);
+		assert!(state.archives.is_some());
+
+		// First Escape closes only the dropdown popup, keeping ArchivesUi open.
+		let escape = || {
+			vec![egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}]
+		};
+		run(
+			escape(),
+			&mut archives,
+			&mut state,
+			&mut commands,
+			&mut avatars,
+		);
+		assert!(
+			!egui::Popup::is_any_open(&ctx),
+			"first Escape should close the open dropdown"
+		);
+		assert!(
+			state.archives.is_some(),
+			"first Escape must not close ArchivesUi while its dropdown is open"
+		);
+		assert_eq!(archives.filter, "synthetic");
+		assert!(commands.is_empty());
+
+		// Second Escape with no popup open closes ArchivesUi cleanly.
+		run(
+			escape(),
+			&mut archives,
+			&mut state,
+			&mut commands,
+			&mut avatars,
+		);
+		assert!(
+			state.archives.is_none(),
+			"Escape with no popup open should close ArchivesUi"
+		);
+		assert!(archives.filter.is_empty());
+		assert!(matches!(commands.last(), Some(Command::CancelSearch)));
 	}
 }
