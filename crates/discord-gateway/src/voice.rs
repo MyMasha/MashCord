@@ -752,8 +752,7 @@ impl Calls {
 							|| decode::<stream::Deleted>(data)
 								.ok()
 								.and_then(|deleted| deleted.reason)
-								.as_deref()
-								== Some("user_requested"))));
+								.as_deref() == Some("user_requested"))));
 			if kind == "STREAM_DELETE" && self.stopping_watch.as_deref() == Some(&key.stream_key) {
 				self.stopping_watch = None;
 			}
@@ -2731,14 +2730,31 @@ mod tests {
 				streaming: true,
 			})
 		));
-		// Another conversation's stream and a viewer refresh say nothing about this call.
+		// A viewer refresh on the joined call keeps the participant marked live, while
+		// another conversation's stream events say nothing about this call.
+		calls
+			.dispatch(
+				"STREAM_UPDATE",
+				br#"{"stream_key":"call:20:2","viewer_ids":[]}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(matches!(
+			events.lock().unwrap().pop().unwrap(),
+			Event::Voice(voice::Event::ParticipantStream {
+				channel: Id(20),
+				user: Id(2),
+				streaming: true,
+			})
+		));
 		for (kind, data) in [
 			("STREAM_CREATE", br#"{"stream_key":"call:21:2"}"#.as_slice()),
-			("STREAM_DELETE", br#"{"stream_key":"call:21:2"}"#.as_slice()),
 			(
 				"STREAM_UPDATE",
-				br#"{"stream_key":"call:20:2","viewer_ids":[]}"#.as_slice(),
+				br#"{"stream_key":"call:21:2","viewer_ids":[]}"#.as_slice(),
 			),
+			("STREAM_DELETE", br#"{"stream_key":"call:21:2"}"#.as_slice()),
 		] {
 			calls.dispatch(kind, data, Some(Id(1)), &emit).unwrap();
 			assert!(events.lock().unwrap().is_empty(), "{kind}");

@@ -28,6 +28,7 @@ const MAX_RECORD: usize = MAX_PACKAGE + 64 * 1024;
 const MAX_CATALOG: usize = 1024 * 1024;
 const MAX_STORAGE: usize = 1024 * 1024;
 const MAX_PER_SCOPE: usize = 256;
+#[cfg(test)]
 const MAX_ACCOUNTS: usize = 64;
 const MAX_QUEUE: usize = 64;
 
@@ -102,9 +103,7 @@ pub enum Job {
 		account: String,
 		invocation: Invocation,
 	},
-	Logout {
-		account: String,
-	},
+	Logout,
 }
 
 #[derive(Clone)]
@@ -588,7 +587,7 @@ impl ExtensionHost {
 	}
 
 	pub fn submit(&mut self, job: Job, context: &eframe::egui::Context) -> Result<u64, String> {
-		if matches!(job, Job::Logout { .. }) {
+		if matches!(job, Job::Logout) {
 			self.cancel();
 		}
 		if self.queue.len() >= MAX_QUEUE {
@@ -635,7 +634,7 @@ impl ExtensionHost {
 		};
 		let (sender, receiver) = mpsc::sync_channel(1);
 		let root = self.root.clone();
-		let generation = if matches!(job, Job::Disable { .. } | Job::Logout { .. }) {
+		let generation = if matches!(job, Job::Disable { .. } | Job::Logout) {
 			Arc::new(AtomicU64::new(0))
 		} else {
 			self.generation.clone()
@@ -1132,7 +1131,7 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 			}
 			Ok(Event::Invoked { id, output })
 		}
-		Job::Logout { account: _ } => Ok(Event::LoggedOut),
+		Job::Logout => Ok(Event::LoggedOut),
 	}
 }
 
@@ -1163,9 +1162,7 @@ fn enable(
 				sha256,
 			}) = starters().ok().and_then(|list| {
 				list.into_iter().find_map(|starter| match &starter.source {
-					InstallSource::Bundled { manifest, .. }
-						if manifest.id == entry.manifest.id =>
-					{
+					InstallSource::Bundled { manifest, .. } if manifest.id == entry.manifest.id => {
 						Some(starter.source)
 					}
 					_ => None,
@@ -1245,9 +1242,7 @@ fn install_stored(
 		let _ = remove_file(&parent.with_extension("disabled"));
 	}
 	if !directory.exists() && count_directories(&parent)? >= MAX_PER_SCOPE {
-		return Err(
-			"Disable an extension first; maximum installed extension limit reached".into(),
-		);
+		return Err("Disable an extension first; maximum installed extension limit reached".into());
 	}
 	let updating_theme = stored.reviewed
 		&& stored.package.manifest.kind == ExtensionKind::Theme
@@ -1367,7 +1362,8 @@ fn migrate_legacy_extensions(root: &Path) {
 							let dst = dst_parent.join(entry.file_name());
 							if !dst.exists() {
 								let _ = fs::create_dir_all(&dst);
-								let _ = fs::copy(src.join("package.json"), dst.join("package.json"));
+								let _ =
+									fs::copy(src.join("package.json"), dst.join("package.json"));
 								if src.join("data.json").exists() {
 									let _ = fs::copy(src.join("data.json"), dst.join("data.json"));
 								}
@@ -1398,10 +1394,8 @@ fn migrate_legacy_extensions(root: &Path) {
 										dst.join("package.json"),
 									);
 									if src.join("data.json").exists() {
-										let _ = fs::copy(
-											src.join("data.json"),
-											dst.join("data.json"),
-										);
+										let _ =
+											fs::copy(src.join("data.json"), dst.join("data.json"));
 									}
 								}
 							}
@@ -1532,22 +1526,21 @@ fn load(
 							"Extension is disabled; cleanup needs retrying".into()
 						}));
 					}
-					if stored.package.manifest.id != id
-						|| stored.package.manifest.kind != kind
-					{
+					if stored.package.manifest.id != id || stored.package.manifest.kind != kind {
 						return Err("Installed extension identity changed".into());
 					}
 					if !stored.local_theme
 						&& let Some((bytes, sha256)) =
-							bundled_starters.iter().find_map(|starter| match &starter.source {
-								InstallSource::Bundled {
-									bytes,
-									sha256,
-									manifest,
-								} if manifest.id == id && manifest.kind == kind => Some((*bytes, sha256.as_str())),
-								_ => None,
-							})
-						&& !stored.sha256.eq_ignore_ascii_case(sha256)
+							bundled_starters
+								.iter()
+								.find_map(|starter| match &starter.source {
+									InstallSource::Bundled {
+										bytes,
+										sha256,
+										manifest,
+									} if manifest.id == id && manifest.kind == kind => Some((*bytes, sha256.as_str())),
+									_ => None,
+								}) && !stored.sha256.eq_ignore_ascii_case(sha256)
 						&& let Ok(package) = extensions::parse_package(bytes)
 					{
 						stored.grants.clone_from(&package.manifest.capabilities);
@@ -2206,14 +2199,7 @@ mod tests {
 			)
 			.is_err()
 		);
-		run(
-			&root,
-			Job::Logout {
-				account: "one".into(),
-			},
-			&gate(),
-		)
-		.unwrap();
+		run(&root, Job::Logout, &gate()).unwrap();
 		assert!(directory.exists());
 		run(
 			&root,
@@ -2670,15 +2656,10 @@ mod tests {
 		disable(&directory, "broken", &gate()).unwrap();
 		let mut host = ExtensionHost::new(root);
 		host.queue.push_back((0, Job::RefreshCatalog));
-		host.queue.push_back((
-			1,
-			Job::Logout {
-				account: "account".into(),
-			},
-		));
+		host.queue.push_back((1, Job::Logout));
 		host.cancel();
 		assert_eq!(host.queue.len(), 1);
-		assert!(matches!(host.queue.front(), Some((1, Job::Logout { .. }))));
+		assert!(matches!(host.queue.front(), Some((1, Job::Logout))));
 		let cancelled = gate();
 		cancelled.generation.fetch_add(1, Ordering::Release);
 		assert!(atomic_write(&profile.0.join("cancelled.json"), b"no", &cancelled).is_err());

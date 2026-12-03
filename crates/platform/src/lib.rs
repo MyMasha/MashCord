@@ -541,10 +541,10 @@ fn load_entry(name: &str) -> Result<Option<SessionSecret>, CredentialError> {
 			Ok(Some(secret))
 		}
 		Err(keyring_core::Error::NoEntry) => {
-			if let Some(directory) = plaintext_login::configuration() {
-				if let Ok(Some(secret)) = plaintext_login::load_encrypted_token(&directory, name) {
-					return Ok(Some(secret));
-				}
+			if let Some(directory) = plaintext_login::configuration()
+				&& let Ok(Some(secret)) = plaintext_login::load_encrypted_token(&directory, name)
+			{
+				return Ok(Some(secret));
 			}
 			Ok(None)
 		}
