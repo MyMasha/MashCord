@@ -604,7 +604,7 @@ fn tri_state(ui: &mut egui::Ui, value: &mut i8, label: &str) {
 			);
 		}
 		let color = if selected {
-			egui::Color32::WHITE
+			design::contrast_text(colors.base.blend(fill))
 		} else {
 			fade(tint)
 		};
@@ -666,4 +666,71 @@ fn set_permission(rows: &mut Vec<p::Overwrite>, key: (u8, Id), bit: u128, value:
 	let row = rows.iter_mut().find(|o| (o.kind, o.id) == key).unwrap();
 	row.allow = (row.allow & !bit) | if value == 1 { bit } else { 0 };
 	row.deny = (row.deny & !bit) | if value == -1 { bit } else { 0 };
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn tri_state_selected_glyph_clears_contrast_across_themes_and_states() {
+		for dark in [true, false] {
+			let ctx = egui::Context::default();
+			ctx.set_theme(if dark {
+				egui::Theme::Dark
+			} else {
+				egui::Theme::Light
+			});
+			for enabled in [true, false] {
+				for (choice, glyph) in [(-1, "×"), (0, "/"), (1, "✓")] {
+					let mut value = choice;
+					let mut expected_bg = egui::Color32::TRANSPARENT;
+					let output = ctx.run_ui(Default::default(), |ui| {
+						let colors = design::palette(ui);
+						let tint = match choice {
+							-1 => colors.danger,
+							0 => colors.muted,
+							_ => colors.positive,
+						};
+						let fill = if enabled {
+							tint
+						} else {
+							tint.gamma_multiply(0.45)
+						};
+						expected_bg = colors.base.blend(fill);
+						ui.add_enabled_ui(enabled, |ui| {
+							tri_state(ui, &mut value, "Send Messages");
+						});
+					});
+					let glyph_color = output
+						.shapes
+						.iter()
+						.find_map(|shape| match &shape.shape {
+							egui::Shape::Text(text) if text.galley.job.text == glyph => {
+								text.override_text_color.or_else(|| {
+									text.galley
+										.job
+										.sections
+										.first()
+										.map(|section| section.format.color)
+								})
+							}
+							_ => None,
+						})
+						.expect("selected tri-state glyph shape");
+					assert_eq!(
+						glyph_color,
+						design::contrast_text(expected_bg),
+						"dark={dark} enabled={enabled} choice={choice}"
+					);
+					assert!(
+						design::contrast(glyph_color, expected_bg) >= 4.5,
+						"dark={dark} enabled={enabled} choice={choice} contrast={}",
+						design::contrast(glyph_color, expected_bg)
+					);
+					output.drop_without_applying_deltas();
+				}
+			}
+		}
+	}
 }

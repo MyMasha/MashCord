@@ -1300,12 +1300,12 @@ pub fn presence_label(status: &str) -> String {
 		_ => "friends-presence-unavailable",
 	})
 }
-pub(crate) fn presence_color(status: &str) -> Color32 {
+pub(crate) fn presence_color(colors: &design::Palette, status: &str) -> Color32 {
 	match status {
-		"online" => Color32::from_rgb(35, 165, 89),
-		"idle" => Color32::from_rgb(240, 178, 50),
-		"dnd" => Color32::from_rgb(242, 63, 67),
-		_ => Color32::from_rgb(128, 132, 142),
+		"online" => colors.positive,
+		"idle" => colors.warning,
+		"dnd" => colors.danger,
+		_ => colors.muted,
 	}
 }
 /// Dot radius, ring width and centre. Banner avatars use a ~19 px dot tucked onto the avatar's
@@ -1367,10 +1367,12 @@ pub(crate) fn presence_badge(
 	clients: model::ClientPlatforms,
 	ring: Color32,
 ) {
+	let colors = design::palette(ui);
 	let (radius, ring_width, center) = presence_badge_metrics(rect);
 	let mobile = shows_phone(status, clients);
 	paint_status(
 		ui.painter(),
+		&colors,
 		center,
 		radius,
 		status,
@@ -1394,14 +1396,17 @@ pub(crate) fn shown_theme_colors(
 /// Discord's typing badge: the status disc stretched leftward into a pill of the status
 /// colour holding three dots that pulse in turn. A group has no status, so `None` is grey.
 pub(crate) fn typing_badge(ui: &mut egui::Ui, rect: Rect, status: Option<&str>, ring: Color32) {
+	let colors = design::palette(ui);
 	let (radius, ring_width, center) = presence_badge_metrics(rect);
 	let pill = Rect::from_min_max(
 		pos2(center.x + radius - radius * 4.4, center.y - radius),
 		pos2(center.x + radius, center.y + radius),
 	);
+	let fill = presence_color(&colors, status.unwrap_or("offline"));
+	let dot_color = design::contrast_text(fill);
 	let painter = ui.painter();
 	painter.rect_filled(pill.expand(ring_width), radius + ring_width, ring);
-	painter.rect_filled(pill, radius, presence_color(status.unwrap_or("offline")));
+	painter.rect_filled(pill, radius, fill);
 	let time = ui.input(|input| input.time);
 	let animate =
 		!crate::interface_tweaks::on(ui.ctx(), extensions::InterfaceTweak::StaticTypingIndicator);
@@ -1419,7 +1424,7 @@ pub(crate) fn typing_badge(ui: &mut egui::Ui, rect: Rect, status: Option<&str>, 
 				pill.center().y,
 			),
 			radius * 0.34,
-			Color32::WHITE.gamma_multiply(0.45 + 0.55 * pulse),
+			dot_color.gamma_multiply(0.45 + 0.55 * pulse),
 		);
 	}
 	// Animates only while someone is typing; indicators expire within ten seconds, so still
@@ -1439,13 +1444,14 @@ pub(crate) fn typing_badge(ui: &mut egui::Ui, rect: Rect, status: Option<&str>, 
 /// grey ring offline or invisible, and a green phone for someone online from a phone.
 pub(crate) fn paint_status(
 	painter: &egui::Painter,
+	colors: &design::Palette,
 	center: egui::Pos2,
 	radius: f32,
 	status: &str,
 	mobile: bool,
 	(ring, ring_width): (Color32, f32),
 ) {
-	let color = presence_color(status);
+	let color = presence_color(colors, status);
 	if mobile {
 		// Discord's phone: a 3:5 rounded body, a large screen and a round home button.
 		let body = phone_body(center, radius);
@@ -2275,13 +2281,13 @@ fn connection_icons(
 			let width = (40.0 + name.size().x + arrow).min(row_width);
 			let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), sense);
 			let tile = Rect::from_min_size(rect.min, Vec2::splat(32.0));
-			ui.painter().rect_filled(tile, 8, Color32::WHITE);
-			icons::paint(
-				ui.painter(),
-				icon,
-				tile.shrink(6.0),
-				Color32::from_rgb(24, 27, 31),
-			);
+			let tile_fill = if response.hovered() && url.is_some() {
+				theme.chip_hover
+			} else {
+				theme.chip
+			};
+			ui.painter().rect_filled(tile, 8, tile_fill);
+			icons::paint(ui.painter(), icon, tile.shrink(6.0), theme.text);
 			let text = pos2(tile.right() + 8.0, rect.center().y - name.size().y * 0.5);
 			let name_right = (text.x + name.size().x).min(rect.right() - arrow);
 			if response.hovered() && url.is_some() {
@@ -6280,6 +6286,73 @@ mod tests {
 				!visible.is_positive() || visible.bottom() <= panel.bottom() + 0.5,
 				"{visible:?}"
 			);
+		}
+	}
+
+	#[test]
+	fn presence_color_and_connection_tiles_follow_theme() {
+		let dark = design::colors(true, Default::default());
+		let light = design::colors(false, Default::default());
+		for palette in [&dark, &light] {
+			assert_eq!(presence_color(palette, "online"), palette.positive);
+			assert_eq!(presence_color(palette, "idle"), palette.warning);
+			assert_eq!(presence_color(palette, "dnd"), palette.danger);
+			assert_eq!(presence_color(palette, "offline"), palette.muted);
+		}
+		assert_ne!(
+			presence_color(&dark, "online"),
+			presence_color(&light, "online")
+		);
+
+		let ctx = egui::Context::default();
+		ctx.set_theme(egui::Theme::Dark);
+		let connections = vec![model::ProfileConnection {
+			kind: "github".into(),
+			id: "1".into(),
+			name: "octocat".into(),
+			verified: true,
+		}];
+		for profile_colors in [None, Some([0x1c2841, 0x0f172a])] {
+			let mut expected_tile = Color32::TRANSPARENT;
+			let mut expected_icon = Color32::TRANSPARENT;
+			let mut opening = None;
+			let output = ctx.run_ui(input(vec2(300.0, 120.0), vec![]), |ui| {
+				let theme = Theme::new(&design::palette(ui), profile_colors);
+				expected_tile = theme.chip;
+				expected_icon = theme.text;
+				connection_icons(ui, &theme, &connections, &mut opening, true);
+			});
+			let tile_rect = output
+				.shapes
+				.iter()
+				.find_map(|s| match &s.shape {
+					egui::Shape::Rect(rect)
+						if (rect.rect.width() - 32.0).abs() < 0.5
+							&& (rect.rect.height() - 32.0).abs() < 0.5 =>
+					{
+						assert_eq!(rect.fill, expected_tile);
+						assert_ne!(rect.fill, Color32::WHITE);
+						Some(rect.rect)
+					}
+					_ => None,
+				})
+				.expect("32x32 connected account tile");
+			let icon_color = output
+				.shapes
+				.iter()
+				.find_map(|s| match &s.shape {
+					egui::Shape::Mesh(mesh)
+						if mesh.calc_bounds().contains(tile_rect.center())
+							&& !mesh.vertices.is_empty() =>
+					{
+						Some(mesh.vertices[0].color)
+					}
+					_ => None,
+				})
+				.expect("connected account brand icon mesh");
+			assert_eq!(icon_color, expected_icon);
+			assert_ne!(icon_color, Color32::from_rgb(24, 27, 31));
+			output.drop_without_applying_deltas();
 		}
 	}
 }

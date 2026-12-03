@@ -239,6 +239,7 @@ impl Surface {
 		let over_reserved =
 			pointer.is_some_and(|pos| self.holes.iter().any(|hole| hole.rect.contains(pos)));
 		let menu_open = Popup::is_any_open(ui.ctx());
+		let highlight = crate::design::palette(ui).search_highlight();
 		let holes: Vec<Rect> = self.holes.iter().map(|hole| hole.rect).collect();
 		for (position, run) in runs.into_iter().enumerate() {
 			while embeds
@@ -261,11 +262,7 @@ impl Surface {
 					);
 
 					for rect in &run.highlights {
-						ui.painter().rect_filled(
-							*rect,
-							0.0,
-							Color32::from_rgba_unmultiplied(200, 160, 30, 85),
-						);
+						ui.painter().rect_filled(*rect, 0.0, highlight);
 					}
 					layout.paint(ui, run.galley_pos);
 					for art in &run.artwork {
@@ -311,11 +308,7 @@ impl Surface {
 			};
 			if let Some(layout) = &run.mapping {
 				for rect in &run.highlights {
-					ui.painter().rect_filled(
-						*rect,
-						0.0,
-						Color32::from_rgba_unmultiplied(200, 160, 30, 85),
-					);
+					ui.painter().rect_filled(*rect, 0.0, highlight);
 				}
 				let selected = ui
 					.ctx()

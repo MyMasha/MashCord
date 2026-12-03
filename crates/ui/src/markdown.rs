@@ -2753,6 +2753,7 @@ impl Formatted {
 			}
 		}
 		if !query.is_empty() {
+			let highlight = crate::design::palette(ui).search_highlight();
 			let mut sections = Vec::new();
 			for section in &job.sections {
 				let mut start = section.byte_range.start;
@@ -2766,8 +2767,7 @@ impl Formatted {
 					sections.push(normal);
 					let mut highlighted = section.clone();
 					highlighted.byte_range = from..from + matched.len();
-					highlighted.format.background =
-						egui::Color32::from_rgba_unmultiplied(200, 160, 30, 85);
+					highlighted.format.background = highlight;
 					sections.push(highlighted);
 					start = from + matched.len();
 				}
@@ -6936,6 +6936,7 @@ mod tests {
 		let mut images = crate::avatars::Avatars::default();
 		let mut profile = crate::profiles::ProfileSession::default();
 		let mut expected = Vec::new();
+		let mut color = egui::Color32::TRANSPARENT;
 		let output = ctx.run_ui(
 			egui::RawInput {
 				screen_rect: Some(egui::Rect::from_min_size(
@@ -6945,6 +6946,7 @@ mod tests {
 				..Default::default()
 			},
 			|ui| {
+				color = crate::design::palette(ui).search_highlight();
 				let mut surface = crate::select::Surface::new(ui, "rtl-search-clusters");
 				parsed.show_search(
 					ui,
@@ -6973,7 +6975,6 @@ mod tests {
 				surface.finish(ui);
 			},
 		);
-		let color = egui::Color32::from_rgba_unmultiplied(200, 160, 30, 85);
 		let painted: Vec<_> = output
 			.shapes
 			.iter()

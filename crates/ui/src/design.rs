@@ -255,6 +255,11 @@ impl Palette {
 			self.danger
 		}
 	}
+	/// Translucent fill for search match highlights, derived from the active warning token.
+	pub(crate) fn search_highlight(&self) -> Color32 {
+		let [r, g, b, _] = self.warning.to_srgba_unmultiplied();
+		Color32::from_rgba_unmultiplied(r, g, b, 85)
+	}
 }
 const fn rgb(value: u32) -> Color32 {
 	Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
@@ -825,7 +830,7 @@ fn recolor(mut palette: Palette, theme: ExtensionPalette) -> Palette {
 			.blend(palette.chat);
 		let accent = surface.blend(palette.accent);
 		if theme.colors[ACCENT_TEXT_FIELD].is_none() {
-			palette.accent_text = accent_text_for(accent);
+			palette.accent_text = contrast_text(accent);
 		}
 		if theme.colors[MENTION_BG_FIELD].is_none() {
 			palette.mention_bg = palette.accent.gamma_multiply(76.0 / 255.0);
@@ -889,8 +894,10 @@ pub fn colors(dark: bool, variant: Variant) -> Palette {
 	palette
 }
 
-fn accent_text_for(accent: Color32) -> Color32 {
-	if contrast(Color32::WHITE, accent) >= 4.5 {
+/// High-contrast foreground (white or black) against an opaque `background`,
+/// preferring white whenever it clears WCAG AA (4.5:1) and otherwise using black.
+pub(crate) fn contrast_text(background: Color32) -> Color32 {
+	if contrast(Color32::WHITE, background) >= 4.5 {
 		Color32::WHITE
 	} else {
 		Color32::BLACK
@@ -900,7 +907,7 @@ fn accent_text_for(accent: Color32) -> Color32 {
 fn customize(mut palette: Palette, primary: Option<[u8; 3]>) -> Palette {
 	if let Some([r, g, b]) = primary {
 		palette.accent = Color32::from_rgb(r, g, b);
-		palette.accent_text = accent_text_for(palette.accent);
+		palette.accent_text = contrast_text(palette.accent);
 		// Mention pills tint with the user's accent too, not just the default house colour.
 		palette.mention_bg = palette.accent.gamma_multiply(76.0 / 255.0);
 		palette.mention_text = readable_tint(palette.accent, palette.chat);
@@ -1938,9 +1945,18 @@ pub fn disclosure(ui: &mut egui::Ui, label: &str, open: bool) -> egui::Response 
 
 /// Discord's status glyph with a surface-coloured ring, bottom-right of an avatar `rect`.
 pub fn presence_dot(ui: &egui::Ui, rect: egui::Rect, status: &str, ring: Color32) {
+	let colors = palette(ui);
 	let radius = (rect.width() * 0.16).clamp(4.0, 8.0);
 	let center = rect.right_bottom() - egui::vec2(radius + 0.5, radius + 0.5);
-	crate::profiles::paint_status(ui.painter(), center, radius, status, false, (ring, 2.0));
+	crate::profiles::paint_status(
+		ui.painter(),
+		&colors,
+		center,
+		radius,
+		status,
+		false,
+		(ring, 2.0),
+	);
 }
 
 /// Role mentions paint the role color at this alpha. The text sits on that tint
@@ -2034,7 +2050,7 @@ pub(crate) fn luminance(c: Color32) -> f32 {
 	};
 	0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
 }
-fn contrast(a: Color32, b: Color32) -> f32 {
+pub(crate) fn contrast(a: Color32, b: Color32) -> f32 {
 	let (l1, l2) = (luminance(a) + 0.05, luminance(b) + 0.05);
 	l1.max(l2) / l1.min(l2)
 }
@@ -2212,6 +2228,49 @@ mod tests {
 		assert_eq!(resolved.accent_text, Color32::BLACK);
 		assert!(contrast(resolved.accent_text, resolved.accent) >= 4.5);
 		set_extension_theme(None);
+	}
+
+	#[test]
+	fn contrast_text_and_search_highlight_adapt_to_theme() {
+		// Light/yellow/white surfaces take dark foreground; dark surfaces take white.
+		assert_eq!(contrast_text(rgb(0xF1C40F)), Color32::BLACK);
+		assert_eq!(contrast_text(Color32::WHITE), Color32::BLACK);
+		assert_eq!(contrast_text(Color32::BLACK), Color32::WHITE);
+		assert_eq!(contrast_text(rgb(0x1A237E)), Color32::WHITE);
+		assert_eq!(contrast_text(PRIMARY), Color32::WHITE);
+
+		// Every semantic pill token in light and dark modes clears WCAG AA (4.5:1).
+		for dark in [true, false] {
+			let palette = builtin_colors(dark, Variant::Standard);
+			for bg in [
+				palette.danger,
+				palette.muted,
+				palette.positive,
+				palette.warning,
+				palette.accent,
+			] {
+				let fg = contrast_text(bg);
+				assert!(
+					contrast(fg, bg) >= 4.5,
+					"dark={dark} bg={bg:?} fg={fg:?} contrast={}",
+					contrast(fg, bg)
+				);
+			}
+		}
+
+		// Search highlight derives its hue from palette.warning and adapts to theme overrides.
+		let dark = builtin_colors(true, Variant::Standard);
+		let light = builtin_colors(false, Variant::Standard);
+		assert_ne!(dark.search_highlight(), light.search_highlight());
+		let authored = extensions::ThemePalette {
+			colors: [("warning".into(), "#40C8FF".into())].into(),
+			..Default::default()
+		};
+		let themed = recolor(dark, extension_palette(&authored).unwrap());
+		assert_eq!(
+			themed.search_highlight(),
+			Color32::from_rgba_unmultiplied(0x40, 0xC8, 0xFF, 85)
+		);
 	}
 
 	#[test]
