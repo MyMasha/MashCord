@@ -155,6 +155,7 @@ fn capture(ui: &mut egui::Ui, bindings: &mut Keybinds, capturing: &mut Option<Ca
 	}
 	let mut captured = None;
 	let mut cancelled = false;
+	let mut consumed_key = None;
 	for event in ui.input(|input| input.events.clone()) {
 		match event {
 			Event::Key {
@@ -166,8 +167,10 @@ fn capture(ui: &mut egui::Ui, bindings: &mut Keybinds, capturing: &mut Option<Ca
 			} => {
 				if key == Key::Escape {
 					cancelled = true;
+					consumed_key = Some(key);
 				} else if let Some(name) = key_name(key) {
 					captured = Some(KeyChord::new(name, modifier_bits(modifiers)));
+					consumed_key = Some(key);
 				}
 				break;
 			}
@@ -190,9 +193,17 @@ fn capture(ui: &mut egui::Ui, bindings: &mut Keybinds, capturing: &mut Option<Ca
 	if cancelled || captured.is_some() {
 		// The press that ended capture must not also act on the rest of this frame.
 		ui.input_mut(|input| {
-			input
-				.events
-				.retain(|event| !matches!(event, Event::PointerButton { pressed: true, .. }));
+			input.events.retain(|event| {
+				!matches!(event, Event::PointerButton { pressed: true, .. })
+					&& !matches!(
+						event,
+						Event::Key {
+							key,
+							pressed: true,
+							..
+						} if consumed_key == Some(*key)
+					)
+			});
 		});
 	}
 	if cancelled {
