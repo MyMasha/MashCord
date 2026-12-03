@@ -3857,7 +3857,7 @@ theme-editor-show-window-effects = Efekty oken
 # Context: show
 theme-editor-show-window-gradient = Přechod okna
 # Context: show
-theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent = Vaše primární barva ve Vzhledu má přednost před tímto akcentem.
+theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance = Nastavení akcentu zde nahradí vaši primární barvu ve Vzhledu, dokud je tento motiv aktivní.
 # Context: show
 theme-editor-show-the-system-applies-its-standard-blur-strength = Systém použije svou standardní sílu rozostření.
 # Context: key

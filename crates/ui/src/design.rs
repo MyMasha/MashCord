@@ -816,10 +816,31 @@ fn recolor(mut palette: Palette, theme: ExtensionPalette) -> Palette {
 	palette.backdrop = theme.backdrop;
 	palette.canvas = palette.chat;
 	palette.surface = palette.sidebar;
+	if theme.colors[ACCENT_FIELD].is_some() {
+		let surface = palette
+			.backdrop
+			.map_or(palette.chat.to_opaque(), |[top, bottom]| {
+				mix(top, bottom, 0.5).to_opaque()
+			})
+			.blend(palette.chat);
+		let accent = surface.blend(palette.accent);
+		if theme.colors[ACCENT_TEXT_FIELD].is_none() {
+			palette.accent_text = accent_text_for(accent);
+		}
+		if theme.colors[MENTION_BG_FIELD].is_none() {
+			palette.mention_bg = palette.accent.gamma_multiply(76.0 / 255.0);
+		}
+		if theme.colors[MENTION_TEXT_FIELD].is_none() {
+			palette.mention_text = readable_tint(accent, surface);
+		}
+	}
 	palette
 }
-/// Index of `accent` in [`THEME_FIELDS`].
+/// Indices in [`THEME_FIELDS`] whose defaults follow `accent`.
 const ACCENT_FIELD: usize = 11;
+const ACCENT_TEXT_FIELD: usize = 12;
+const MENTION_BG_FIELD: usize = 16;
+const MENTION_TEXT_FIELD: usize = 17;
 /// Whether the active community theme brings its own accent for this mode. Such a theme
 /// replaces the user's primary colour instead of being tinted by it.
 pub fn theme_sets_accent(dark: bool) -> bool {
@@ -868,14 +889,18 @@ pub fn colors(dark: bool, variant: Variant) -> Palette {
 	palette
 }
 
+fn accent_text_for(accent: Color32) -> Color32 {
+	if contrast(Color32::WHITE, accent) >= 4.5 {
+		Color32::WHITE
+	} else {
+		Color32::BLACK
+	}
+}
+
 fn customize(mut palette: Palette, primary: Option<[u8; 3]>) -> Palette {
 	if let Some([r, g, b]) = primary {
 		palette.accent = Color32::from_rgb(r, g, b);
-		palette.accent_text = if contrast(Color32::WHITE, palette.accent) >= 4.5 {
-			Color32::WHITE
-		} else {
-			Color32::BLACK
-		};
+		palette.accent_text = accent_text_for(palette.accent);
 		// Mention pills tint with the user's accent too, not just the default house colour.
 		palette.mention_bg = palette.accent.gamma_multiply(76.0 / 255.0);
 		palette.mention_text = readable_tint(palette.accent, palette.chat);
@@ -2113,6 +2138,80 @@ mod tests {
 		);
 		let border = themed.border;
 		assert_eq!(opaque_surfaces(themed).border, border);
+	}
+
+	#[test]
+	fn theme_accent_auto_contrasts_accent_text_and_derives_mentions() {
+		for (hex, expected_accent) in [("#F5E042", rgb(0xF5E042)), ("#FFFFFF", Color32::WHITE)] {
+			let authored = extensions::ThemePalette {
+				colors: [("accent".into(), hex.into())].into(),
+				..Default::default()
+			};
+			for dark in [true, false] {
+				let base = customize(
+					builtin_colors(dark, Variant::Standard),
+					Some([0xD0, 0x20, 0x20]),
+				);
+				let themed = recolor(base, extension_palette(&authored).unwrap());
+				assert_eq!(themed.accent, expected_accent);
+				assert_eq!(themed.accent_text, Color32::BLACK, "{hex} dark={dark}");
+				assert!(
+					contrast(themed.accent_text, themed.accent) >= 4.5,
+					"{hex} dark={dark} contrast {}",
+					contrast(themed.accent_text, themed.accent)
+				);
+				assert_eq!(
+					themed.mention_bg,
+					expected_accent.gamma_multiply(76.0 / 255.0)
+				);
+				assert_eq!(
+					themed.mention_text,
+					readable_tint(expected_accent, themed.chat)
+				);
+			}
+		}
+
+		// Dark accents keep white text with >= 4.5 contrast.
+		let dark_accent = extensions::ThemePalette {
+			colors: [("accent".into(), "#1A237E".into())].into(),
+			..Default::default()
+		};
+		let themed_dark = recolor(
+			builtin_colors(true, Variant::Standard),
+			extension_palette(&dark_accent).unwrap(),
+		);
+		assert_eq!(themed_dark.accent_text, Color32::WHITE);
+		assert!(contrast(themed_dark.accent_text, themed_dark.accent) >= 4.5);
+
+		// Explicit accent_text and mention colors in the theme are preserved.
+		let explicit = extensions::ThemePalette {
+			colors: [
+				("accent".into(), "#F5E042".into()),
+				("accent_text".into(), "#1A1405".into()),
+				("mention_bg".into(), "#332612".into()),
+				("mention_text".into(), "#F3D899".into()),
+			]
+			.into(),
+			..Default::default()
+		};
+		let themed_explicit = recolor(
+			builtin_colors(true, Variant::Standard),
+			extension_palette(&explicit).unwrap(),
+		);
+		assert_eq!(themed_explicit.accent_text, rgb(0x1A1405));
+		assert_eq!(themed_explicit.mention_bg, rgb(0x332612));
+		assert_eq!(themed_explicit.mention_text, rgb(0xF3D899));
+
+		// End-to-end resolved_colors with an installed extension theme.
+		let mut theme = extensions::Theme::default();
+		theme.dark.colors.insert("accent".into(), "#F5E042".into());
+		set_extension_theme(Some(&theme));
+		assert!(theme_sets_accent(true));
+		let resolved = resolved_colors(true, Variant::Standard);
+		assert_eq!(resolved.accent, rgb(0xF5E042));
+		assert_eq!(resolved.accent_text, Color32::BLACK);
+		assert!(contrast(resolved.accent_text, resolved.accent) >= 4.5);
+		set_extension_theme(None);
 	}
 
 	#[test]

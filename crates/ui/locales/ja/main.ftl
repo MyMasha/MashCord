@@ -3824,7 +3824,7 @@ theme-editor-show-window-effects = ウィンドウ効果
 # Context: show
 theme-editor-show-window-gradient = ウィンドウのグラデーション
 # Context: show
-theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent = 外観の基本色がこのアクセントより優先されます。
+theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance = ここでアクセントを設定すると、このテーマが有効な間は外観の基本色の代わりに使用されます。
 # Context: show
 theme-editor-show-the-system-applies-its-standard-blur-strength = システム標準の強さでぼかしを適用します。
 # Context: key

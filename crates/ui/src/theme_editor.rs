@@ -674,7 +674,7 @@ impl ThemeEditor {
 						design::hint(
 							ui,
 							&crate::i18n::translate(
-								"theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent",
+								"theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance",
 							),
 						);
 					}

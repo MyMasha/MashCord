@@ -3826,7 +3826,7 @@ theme-editor-show-window-effects = Fenstereffekte
 # Context: show
 theme-editor-show-window-gradient = Fensterverlauf
 # Context: show
-theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent = Ihre Primärfarbe im Erscheinungsbild hat Vorrang vor diesem Akzent.
+theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance = Wenn Sie hier einen Akzent festlegen, ersetzt er Ihre Primärfarbe im Erscheinungsbild, solange dieses Thema aktiv ist.
 # Context: show
 theme-editor-show-the-system-applies-its-standard-blur-strength = Das System verwendet seine Standard-Unschärfestärke.
 # Context: key

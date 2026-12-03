@@ -430,7 +430,8 @@ current appearance unchanged, or return `{}` to remove its overrides. A plugin c
 use granted `storage` to save choices and read them during activation on the next
 account load. Activation does not receive conversation text. The host overlays
 plugin appearances on the selected theme in ascending plugin-ID order; the last
-explicit value wins. The user's own accent color setting still takes precedence.
+explicit value wins. An explicit `accent` takes precedence over the user's
+Appearance primary color while active; omitting `accent` keeps the user's setting.
 Disabling a plugin removes its overrides; Ctrl+Shift+F12 resets community themes
 and appearance plugins.
 

@@ -3900,7 +3900,7 @@ theme-editor-show-window-effects = Window effects
 # Context: show
 theme-editor-show-window-gradient = Window gradient
 # Context: show
-theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent = Your primary color in Appearance takes precedence over this accent.
+theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance = Setting an accent here replaces your primary color in Appearance while this theme is active.
 # Context: show
 theme-editor-show-the-system-applies-its-standard-blur-strength = The system applies its standard blur strength.
 # Context: key

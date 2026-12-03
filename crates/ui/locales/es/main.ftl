@@ -3826,7 +3826,7 @@ theme-editor-show-window-effects = Efectos de ventana
 # Context: show
 theme-editor-show-window-gradient = gradiente de ventana
 # Context: show
-theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent = Su color primario en Apariencia tiene prioridad sobre este acento.
+theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance = Configurar un acento aquí reemplaza su color primario en Apariencia mientras este tema esté activo.
 # Context: show
 theme-editor-show-the-system-applies-its-standard-blur-strength = El sistema aplica su intensidad de desenfoque estándar.
 # Context: key

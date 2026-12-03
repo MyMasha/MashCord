@@ -3824,7 +3824,7 @@ theme-editor-show-window-effects = Pencere efektleri
 # Context: show
 theme-editor-show-window-gradient = Pencere gradyanı
 # Context: show
-theme-editor-show-your-primary-color-in-appearance-takes-precedence-over-this-accent = Görünümdeki ana renginiz bu vurguya göre önceliklidir.
+theme-editor-show-setting-an-accent-here-replaces-your-primary-color-in-appearance = Burada bir vurgu rengi belirlemek, bu tema etkinken Görünümdeki ana renginizin yerini alır.
 # Context: show
 theme-editor-show-the-system-applies-its-standard-blur-strength = Sistem standart bulanıklık gücünü uygular.
 # Context: key
