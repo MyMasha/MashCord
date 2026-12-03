@@ -1228,15 +1228,31 @@ pub const WINDOW_CONTROLS_WIDTH: f32 = if cfg!(target_os = "windows") {
 	0.0
 };
 
-/// Tallest Windows caption strip that draws [`window_controls`]: the login
+/// Tallest caption strip that draws [`window_controls`]: on Windows the login
 /// header (56 pt) above the sign-in header (44 pt) and the title strip
-/// ([`TITLE_BAR_HEIGHT`]). Resize handles start below it so corner clicks
-/// reach Close on every screen, not just the title strip.
+/// ([`TITLE_BAR_HEIGHT`]); on Linux the sign-in header (60 pt) above the login
+/// header (56 pt) and the title strip. Resize handles start below it so corner
+/// clicks reach Close on every screen, not just the title strip.
 pub const WINDOW_CAPTION_HEIGHT: f32 = if cfg!(target_os = "windows") {
 	56.0
+} else if cfg!(target_os = "linux") {
+	60.0
 } else {
 	TITLE_BAR_HEIGHT
 };
+
+const GTK_WINDOW_CONTROL_SIZE: f32 = 24.0;
+const GTK_WINDOW_CONTROL_GAP: f32 = 6.0;
+const GTK_WINDOW_CONTROL_RIGHT_PAD: f32 = 8.0;
+/// Largest outer right margin among Linux headers that host [`gtk_window_controls`]
+/// (16 pt on login/restoring headers, 12 pt on the title bar, 0 pt on sign-in).
+const GTK_WINDOW_CONTROL_MAX_INSET: f32 = 16.0;
+/// Width from the right edge excluded from the north resize handle on Linux so
+/// Close, Maximize and Minimize stay clear on every custom header strip.
+const GTK_WINDOW_CONTROLS_EXCLUSION_WIDTH: f32 = GTK_WINDOW_CONTROL_MAX_INSET
+	+ GTK_WINDOW_CONTROL_RIGHT_PAD
+	+ 3.0 * GTK_WINDOW_CONTROL_SIZE
+	+ 2.0 * GTK_WINDOW_CONTROL_GAP;
 
 /// Make `rect` behave like a native title bar: drag moves the window and a double click
 /// toggles maximize.
@@ -1285,10 +1301,12 @@ pub fn window_drag(ui: &mut egui::Ui, rect: egui::Rect) {
 }
 
 /// Hit boxes for the native resize handles within `rect`, each paired with its
-/// resize direction and cursor. On Windows the top-right caption area is
-/// excluded so corner clicks reach Close; the east handle starts below
+/// resize direction and cursor. On Windows and Linux (when the custom GTK
+/// title bar is active), the top-right caption area is excluded so clicks on
+/// Close, Maximize and Minimize never trigger a resize: the north handle stops
+/// left of the caption buttons, the east handle starts below
 /// [`WINDOW_CAPTION_HEIGHT`], covering the tallest caption strip, and the
-/// north-east handle is empty. Linux's inset header bar buttons leave that corner free.
+/// north-east handle is empty.
 pub(crate) fn resize_handles(
 	rect: egui::Rect,
 ) -> [(egui::Rect, egui::ResizeDirection, egui::CursorIcon); 8] {
@@ -1296,8 +1314,11 @@ pub(crate) fn resize_handles(
 	let (l, r, t, b) = (rect.left(), rect.right(), rect.top(), rect.bottom());
 	let edge = 5.0;
 	let corner = 12.0;
+	let exclude_top_right = cfg!(any(target_os = "windows", target_os = "linux"));
 	let (north_end, east_start) = if cfg!(target_os = "windows") {
 		(WINDOW_CONTROLS_WIDTH, WINDOW_CAPTION_HEIGHT)
+	} else if cfg!(target_os = "linux") {
+		(GTK_WINDOW_CONTROLS_EXCLUSION_WIDTH, WINDOW_CAPTION_HEIGHT)
 	} else {
 		(corner, corner)
 	};
@@ -1339,7 +1360,7 @@ pub(crate) fn resize_handles(
 			C::ResizeHorizontal,
 		),
 		(
-			if cfg!(target_os = "windows") {
+			if exclude_top_right {
 				egui::Rect::NOTHING
 			} else {
 				rect_at([r - corner, t], [r, t + corner])
@@ -1493,14 +1514,17 @@ pub fn window_controls(ui: &mut egui::Ui) {
 
 /// GTK 4 / libadwaita style header bar buttons: round 24 pt buttons with a soft fill that
 /// darkens on hover, symbolic glyphs, close on the far right. Lay out in a right-to-left `ui`.
-fn gtk_window_controls(ui: &mut egui::Ui) {
+fn gtk_window_controls(ui: &mut egui::Ui) -> [egui::Rect; 3] {
 	let p = palette(ui);
 	let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
 	let saved_spacing = ui.spacing().item_spacing.x;
-	ui.spacing_mut().item_spacing.x = 6.0;
-	ui.add_space(8.0);
+	ui.spacing_mut().item_spacing.x = GTK_WINDOW_CONTROL_GAP;
+	ui.add_space(GTK_WINDOW_CONTROL_RIGHT_PAD);
 	let button = |ui: &mut egui::Ui, label: &str| -> (egui::Response, egui::Rect, Color32) {
-		let (rect, response) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+		let (rect, response) = ui.allocate_exact_size(
+			egui::Vec2::splat(GTK_WINDOW_CONTROL_SIZE),
+			egui::Sense::click(),
+		);
 		response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
 		let active = response.is_pointer_button_down_on();
 		let hovered = response.hovered() || response.has_focus();
@@ -1511,7 +1535,8 @@ fn gtk_window_controls(ui: &mut egui::Ui) {
 		} else {
 			p.hover.gamma_multiply(0.55)
 		};
-		ui.painter().circle_filled(rect.center(), 12.0, fill);
+		ui.painter()
+			.circle_filled(rect.center(), GTK_WINDOW_CONTROL_SIZE * 0.5, fill);
 		let color = if hovered || active {
 			p.text_strong
 		} else {
@@ -1519,8 +1544,8 @@ fn gtk_window_controls(ui: &mut egui::Ui) {
 		};
 		(response, rect, color)
 	};
-	let (close, rect, color) = button(ui, "Close");
-	let (c, stroke) = (rect.center(), Stroke::new(1.6, color));
+	let (close, close_rect, color) = button(ui, "Close");
+	let (c, stroke) = (close_rect.center(), Stroke::new(1.6, color));
 	ui.painter().line_segment(
 		[c + egui::vec2(-3.5, -3.5), c + egui::vec2(3.5, 3.5)],
 		stroke,
@@ -1532,8 +1557,8 @@ fn gtk_window_controls(ui: &mut egui::Ui) {
 	if close.clicked() {
 		ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
 	}
-	let (toggle, rect, color) = button(ui, if maximized { "Restore" } else { "Maximize" });
-	let (c, stroke) = (rect.center(), Stroke::new(1.6, color));
+	let (toggle, toggle_rect, color) = button(ui, if maximized { "Restore" } else { "Maximize" });
+	let (c, stroke) = (toggle_rect.center(), Stroke::new(1.6, color));
 	if maximized {
 		// The back window shows only where the front one does not cover it; the button fill
 		// is translucent, so it cannot mask the overlap.
@@ -1558,8 +1583,8 @@ fn gtk_window_controls(ui: &mut egui::Ui) {
 		ui.ctx()
 			.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
 	}
-	let (minimize, rect, color) = button(ui, "Minimize");
-	let c = rect.center();
+	let (minimize, minimize_rect, color) = button(ui, "Minimize");
+	let c = minimize_rect.center();
 	ui.painter().line_segment(
 		[c + egui::vec2(-4.0, 3.0), c + egui::vec2(4.0, 3.0)],
 		Stroke::new(1.6, color),
@@ -1569,6 +1594,7 @@ fn gtk_window_controls(ui: &mut egui::Ui) {
 			.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
 	}
 	ui.spacing_mut().item_spacing.x = saved_spacing;
+	[close_rect, toggle_rect, minimize_rect]
 }
 
 /// Full-width accent call to action with centred text and an optional leading icon.
@@ -2134,6 +2160,190 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn linux_custom_titlebar_resize_handles_do_not_overlap_caption_buttons() {
+		let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+		let handles = resize_handles(viewport);
+		let north = handles
+			.iter()
+			.find(|(_, dir, _)| *dir == egui::ResizeDirection::North)
+			.unwrap()
+			.0;
+		let east = handles
+			.iter()
+			.find(|(_, dir, _)| *dir == egui::ResizeDirection::East)
+			.unwrap()
+			.0;
+		let north_east = handles
+			.iter()
+			.find(|(_, dir, _)| *dir == egui::ResizeDirection::NorthEast)
+			.unwrap()
+			.0;
+		assert!(
+			north.is_positive(),
+			"north resize handle must remain active"
+		);
+		assert!(east.is_positive(), "east resize handle must remain active");
+		assert!(
+			!north_east.is_positive(),
+			"north-east handle must not cover the Linux caption corner"
+		);
+
+		let render_strip = |ctx: &egui::Context,
+		                    height: f32,
+		                    right_inset: f32,
+		                    events: Vec<egui::Event>|
+		 -> ([egui::Rect; 3], Vec<egui::ViewportCommand>) {
+			let mut buttons = [egui::Rect::NOTHING; 3];
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(viewport),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					egui::Panel::top("linux-caption-strip")
+						.exact_size(height)
+						.show_separator_line(false)
+						.frame(egui::Frame::NONE)
+						.show(ui, |ui| {
+							let strip = ui.max_rect();
+							ui.scope_builder(
+								egui::UiBuilder::new()
+									.max_rect(egui::Rect::from_min_max(
+										strip.left_top(),
+										strip.right_bottom() - egui::vec2(right_inset, 0.0),
+									))
+									.layout(egui::Layout::right_to_left(egui::Align::Center)),
+								|ui| {
+									buttons = gtk_window_controls(ui);
+								},
+							);
+						});
+					window_resize_if(ui.ctx(), true);
+				},
+			);
+			let commands = output.viewport_output[&egui::ViewportId::ROOT]
+				.commands
+				.clone();
+			output.drop_without_applying_deltas();
+			(buttons, commands)
+		};
+
+		// Every Linux header strip layout: flush right, title bar (12 pt inset),
+		// login header (56 pt / 16 pt inset), and sign-in header (60 pt / 0 pt inset).
+		for (height, right_inset) in [
+			(TITLE_BAR_HEIGHT, 0.0),
+			(TITLE_BAR_HEIGHT, 12.0),
+			(56.0, 16.0),
+			(60.0, 0.0),
+		] {
+			let ctx = egui::Context::default();
+			let (buttons, _) = render_strip(&ctx, height, right_inset, vec![]);
+			for (name, button_rect) in [
+				("Close", buttons[0]),
+				("Maximize", buttons[1]),
+				("Minimize", buttons[2]),
+			] {
+				assert!(
+					button_rect.is_positive(),
+					"{name} rect must be allocated for height={height} inset={right_inset}"
+				);
+				assert!(
+					north.right() <= button_rect.left(),
+					"north handle ({north:?}) extends above {name} ({button_rect:?}) \
+					 for height={height} right_inset={right_inset}"
+				);
+				assert!(
+					east.top() >= button_rect.bottom(),
+					"east handle ({east:?}) starts beside {name} ({button_rect:?}) \
+					 for height={height} right_inset={right_inset}"
+				);
+				for &(handle, direction, _) in
+					handles.iter().filter(|(rect, ..)| rect.is_positive())
+				{
+					assert!(
+						!handle.intersects(button_rect),
+						"resize handle {direction:?} ({handle:?}) overlaps {name} ({button_rect:?}) \
+						 for height={height} right_inset={right_inset}"
+					);
+				}
+			}
+		}
+
+		// Hit-test the flush-right title bar where Close's upper-right quadrant sits inside
+		// the former 12x12 NorthEast corner box, and confirm North/East edges still resize.
+		let ctx = egui::Context::default();
+		let ([close, maximize, minimize], _) = render_strip(&ctx, TITLE_BAR_HEIGHT, 0.0, vec![]);
+		let pointer = |pos: egui::Pos2, pressed: bool| {
+			vec![
+				egui::Event::PointerMoved(pos),
+				egui::Event::PointerButton {
+					pos,
+					button: egui::PointerButton::Primary,
+					pressed,
+					modifiers: egui::Modifiers::NONE,
+				},
+			]
+		};
+		for (pos, expected) in [
+			(
+				close.right_top() + egui::vec2(-2.0, 2.0),
+				egui::ViewportCommand::Close,
+			),
+			(maximize.center(), egui::ViewportCommand::Maximized(true)),
+			(minimize.center(), egui::ViewportCommand::Minimized(true)),
+		] {
+			let (_, press_cmds) = render_strip(&ctx, TITLE_BAR_HEIGHT, 0.0, pointer(pos, true));
+			assert!(
+				press_cmds.is_empty(),
+				"pressing caption button at {pos:?} must not begin resize: {press_cmds:?}"
+			);
+			let (_, release_cmds) = render_strip(&ctx, TITLE_BAR_HEIGHT, 0.0, pointer(pos, false));
+			assert_eq!(
+				release_cmds,
+				[expected],
+				"clicking caption button at {pos:?}"
+			);
+		}
+
+		let (_, north_cmds) = render_strip(
+			&ctx,
+			TITLE_BAR_HEIGHT,
+			0.0,
+			pointer(egui::pos2(viewport.center().x, 2.0), true),
+		);
+		assert_eq!(
+			north_cmds,
+			[egui::ViewportCommand::BeginResize(
+				egui::ResizeDirection::North
+			)]
+		);
+		render_strip(
+			&ctx,
+			TITLE_BAR_HEIGHT,
+			0.0,
+			pointer(egui::pos2(viewport.center().x, 2.0), false),
+		);
+		let (_, east_cmds) = render_strip(
+			&ctx,
+			TITLE_BAR_HEIGHT,
+			0.0,
+			pointer(
+				egui::pos2(viewport.right() - 2.0, WINDOW_CAPTION_HEIGHT + 20.0),
+				true,
+			),
+		);
+		assert_eq!(
+			east_cmds,
+			[egui::ViewportCommand::BeginResize(
+				egui::ResizeDirection::East
+			)]
+		);
 	}
 }
 
