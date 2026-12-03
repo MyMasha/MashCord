@@ -688,7 +688,7 @@ impl Connection {
                             }
 							if let Command::Voice(control @ client_core::voice::Command::Sync { channel }) = &command {
 								if *voice_availability.borrow() && dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(channel) {
-									voice_send.try_send(*control).map_err(|_|Failure::Capacity)?;
+									queue_voice_sync(&voice_send, *control).map_err(|failure| api.stop_reason().unwrap_or(failure))?;
 								}
 								continue;
 							}
@@ -702,9 +702,13 @@ impl Connection {
 								};
 								let message=if !*voice_availability.borrow() {
 									Some("Voice signaling is disconnected; screen-share action was not sent")
-								} else if voice_send.try_send(control).is_err() {
-									Some("Screen-share action was not sent; the voice queue is full")
-								} else {None};
+								} else {
+									match voice_send.try_send(control) {
+										Ok(()) => None,
+										Err(mpsc::error::TrySendError::Full(_)) => Some("Screen-share action was not sent; the voice queue is full"),
+										Err(mpsc::error::TrySendError::Closed(_)) => return Err(api.stop_reason().unwrap_or(Failure::Network)),
+									}
+								};
 								if let Some(message)=message {
 									emit(Event::Voice(E::Stream{channel,request,stream_request,event:screen::Event::Failed(message)}))?;
 								}
@@ -720,9 +724,13 @@ impl Connection {
 								};
 								let message=if !*voice_availability.borrow() {
 									Some("Voice signaling is disconnected; the stream request was not sent")
-								} else if voice_send.try_send(control).is_err() {
-									Some("Stream request was not sent; the voice queue is full")
-								} else {None};
+								} else {
+									match voice_send.try_send(control) {
+										Ok(()) => None,
+										Err(mpsc::error::TrySendError::Full(_)) => Some("Stream request was not sent; the voice queue is full"),
+										Err(mpsc::error::TrySendError::Closed(_)) => return Err(api.stop_reason().unwrap_or(Failure::Network)),
+									}
+								};
 								if let (Some(message),Some(streamer))=(message,streamer) {
 									emit(Event::Voice(E::Watch{channel,request,stream_request,streamer,event:screen::Event::Failed(message)}))?;
 								}
@@ -804,7 +812,8 @@ impl Connection {
                                     let private=dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(&channel);
                                     recipient_call.lock().map_err(|_|Failure::Protocol)?.join(channel,request,private);
                                 } else {
-                                    voice_send.try_send(control).map_err(|_|Failure::Capacity)?;
+                                    let event=queue_voice_control(&voice_send,&mut pending_abandonment,control).map_err(|failure| api.stop_reason().unwrap_or(failure))?;
+                                    if let Some(event)=event {emit(event)?;wake.request_repaint();}
                                 }
                                 if let Some((recipient,stop))=ring {
                                     drop(ringing.take());
@@ -921,7 +930,8 @@ impl Connection {
                                 })));
                             } else {
                                 if matches!(command,Command::Send{..}) {write_order.invalidate_typing();}
-                                write_send.try_send((command,None)).map_err(|_|Failure::Capacity)?;
+                                let event=queue_write(&write_send,command).map_err(|failure| api.stop_reason().unwrap_or(failure))?;
+                                if let Some(event)=event {emit(event)?;wake.request_repaint();}
                             }
                         }
                     }
@@ -1931,6 +1941,352 @@ fn queue_join(
 			}
 		},
 	})
+}
+
+// Optional DM call sync hints never terminate the connection when the voice queue is full.
+fn queue_voice_sync(
+	sender: &mpsc::Sender<client_core::voice::Command>,
+	control: client_core::voice::Command,
+) -> Result<(), Failure> {
+	debug_assert!(matches!(control, client_core::voice::Command::Sync { .. }));
+	match sender.try_send(control) {
+		Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+		Err(mpsc::error::TrySendError::Closed(_)) => Err(Failure::Network),
+	}
+}
+
+// Voice queue pressure must not tear down the whole Discord session; only a closed worker does.
+fn queue_voice_control(
+	sender: &mpsc::Sender<client_core::voice::Command>,
+	pending_abandonment: &mut Option<client_core::voice::Command>,
+	control: client_core::voice::Command,
+) -> Result<Option<Event>, Failure> {
+	use client_core::voice::{Command as V, Event as E};
+	// Ring and Decline are pure HTTP actions ignored by the Gateway; do not consume a voice slot.
+	if matches!(control, V::Ring { .. } | V::Decline { .. }) {
+		return if sender.is_closed() {
+			Err(Failure::Network)
+		} else {
+			Ok(None)
+		};
+	}
+	match sender.try_send(control) {
+		Ok(()) => Ok(None),
+		Err(mpsc::error::TrySendError::Closed(_)) => Err(Failure::Network),
+		Err(mpsc::error::TrySendError::Full(control)) => match control {
+			V::Leave { channel, request } => {
+				if pending_abandonment.is_none() {
+					*pending_abandonment = Some(control);
+					Ok(None)
+				} else {
+					Ok(Some(Event::Voice(E::Failed {
+						channel,
+						request,
+						message: "Call hangup was not sent; the voice queue is full",
+					})))
+				}
+			}
+			V::SetCamera { .. } => Ok(Some(Event::Failure(Failure::ProtocolAt(
+				"Camera control was not sent; the voice queue is full",
+			)))),
+			_ => Ok(Some(Event::Failure(Failure::ProtocolAt(
+				"Call control was not sent; the voice queue is full",
+			)))),
+		},
+	}
+}
+
+// REST write queue saturation fails only the rejected command locally; a closed worker ends the session.
+fn queue_write(
+	sender: &mpsc::Sender<(Command, Option<(u64, Instant)>)>,
+	command: Command,
+) -> Result<Option<Event>, Failure> {
+	match sender.try_send((command, None)) {
+		Ok(()) => Ok(None),
+		Err(mpsc::error::TrySendError::Closed(_)) => Err(Failure::Network),
+		Err(mpsc::error::TrySendError::Full((command, _))) => {
+			Ok(Some(write_queue_full_event(command)))
+		}
+	}
+}
+
+fn write_queue_full_event(command: Command) -> Event {
+	fn busy<T>(message: &'static str) -> Result<T, Failure> {
+		Err(Failure::ProtocolAt(message))
+	}
+	match command {
+		Command::Polls(request) => Event::Polls(client_core::polls::Event::Result {
+			channel: request.channel,
+			message: request.message,
+			request: request.request,
+			result: busy("Write queue is full; poll action was not sent"),
+		}),
+		Command::Interaction(request) => {
+			Event::Interaction(client_core::interactions::Event::Submitted {
+				nonce: request.nonce,
+				result: busy("Write queue is full; interaction was not sent"),
+			})
+		}
+		Command::MessagingPermissions { request, .. } => Event::MessagingPermissions {
+			request,
+			result: busy("Write queue is full; messaging permissions were not sent"),
+		},
+		Command::ChannelAction {
+			guild,
+			channel,
+			request,
+			..
+		} => Event::ChannelAction(client_core::channel_actions::Event::Finished {
+			guild,
+			channel,
+			request,
+			result: busy("Write queue is full; channel action was not sent"),
+		}),
+		Command::ServerAdmin { guild, request, .. } => {
+			Event::ServerAdmin(client_core::server_admin::Event {
+				guild,
+				request,
+				result: busy("Write queue is full; server administration was not sent"),
+			})
+		}
+		Command::ServerSettings { guild, request, .. } => {
+			Event::ServerSettings(client_core::server_settings::Event {
+				guild,
+				request,
+				result: busy("Write queue is full; server settings were not sent"),
+				refreshed: None,
+			})
+		}
+		Command::Onboarding {
+			guild,
+			request,
+			action,
+		} => Event::Onboarding(match action {
+			client_core::onboarding::Action::Load { .. } => {
+				client_core::onboarding::Event::Loaded {
+					guild,
+					request,
+					result: busy("Write queue is full; server onboarding was not sent"),
+				}
+			}
+			client_core::onboarding::Action::Submit { .. } => {
+				client_core::onboarding::Event::Submitted {
+					guild,
+					request,
+					result: busy("Write queue is full; server onboarding was not sent"),
+				}
+			}
+		}),
+		Command::SendServerInvite {
+			guild,
+			user,
+			request,
+			..
+		} => Event::ServerAction(client_core::server_actions::Event::InviteSent {
+			guild,
+			user,
+			request,
+			result: busy("Write queue is full; invite was not sent"),
+		}),
+		Command::GuildFolders(_) => Event::GuildFolders(busy(
+			"Write queue is full; server organization was not sent",
+		)),
+		Command::GroupAction { action, request } => {
+			Event::GroupAction(client_core::group_actions::Event::Written {
+				channel: action.channel(),
+				request,
+				result: busy("Write queue is full; group action was not sent"),
+			})
+		}
+		Command::ServerAction { action, request } => {
+			Event::ServerAction(client_core::server_actions::Event::Written {
+				action,
+				request,
+				result: busy("Write queue is full; server action was not sent"),
+			})
+		}
+		Command::ChannelList { request, write, .. } => {
+			Event::ChannelList(client_core::channel_list::Event::Written {
+				guild: write.guild,
+				request,
+				result: busy("Write queue is full; channel list change was not sent"),
+			})
+		}
+		Command::UserAction {
+			action, request, ..
+		} => Event::UserAction(match action {
+			client_core::user_actions::Action::OpenDm(user) => {
+				client_core::user_actions::Event::DmOpened {
+					user,
+					request,
+					result: busy("Write queue is full; user action was not sent"),
+				}
+			}
+			client_core::user_actions::Action::CreateGroup { recipients } => {
+				client_core::user_actions::Event::GroupCreated {
+					recipients,
+					request,
+					result: busy("Write queue is full; user action was not sent"),
+				}
+			}
+			client_core::user_actions::Action::LoadNote(user) => {
+				client_core::user_actions::Event::NoteLoaded {
+					user,
+					request,
+					result: busy("Write queue is full; user action was not sent"),
+				}
+			}
+			action => client_core::user_actions::Event::Written {
+				action,
+				request,
+				result: busy("Write queue is full; user action was not sent"),
+			},
+		}),
+		Command::JoinInvite { request, .. } => Event::JoinInvite {
+			request,
+			result: busy("Write queue is full; join was not sent"),
+		},
+		Command::CreateGuild { sequence, .. } => Event::GuildCreated {
+			sequence,
+			result: busy("Write queue is full; server creation was not sent"),
+		},
+		Command::CreatePost {
+			parent, request, ..
+		} => Event::PostCreated {
+			parent,
+			request,
+			result: busy("Write queue is full; post was not sent"),
+		},
+		Command::ForumSummaries { channels, request } => Event::ForumSummaries {
+			request,
+			results: channels
+				.into_iter()
+				.map(|channel| {
+					(
+						channel,
+						busy("Write queue is full; forum summaries were not sent"),
+					)
+				})
+				.collect(),
+		},
+		Command::ForumPosts {
+			parent, request, ..
+		} => Event::ForumPosts {
+			parent,
+			request,
+			result: busy("Write queue is full; forum posts were not sent"),
+		},
+		Command::ThreadStarter {
+			thread, request, ..
+		} => Event::ThreadStarter {
+			thread,
+			request,
+			result: busy("Write queue is full; thread starter was not sent"),
+		},
+		Command::MarkRead {
+			channel,
+			message,
+			request,
+			..
+		} => Event::ReadState(client_core::read_state::Event::Result {
+			channel,
+			message,
+			request,
+			result: busy("Write queue is full; read marker was not sent"),
+		}),
+		Command::MarkGuildRead { guild, request } => {
+			Event::ReadState(client_core::read_state::Event::GuildAck {
+				guild,
+				request,
+				result: busy("Write queue is full; read marker was not sent"),
+			})
+		}
+		Command::MarkAllRead { request, .. } => {
+			Event::ReadState(client_core::read_state::Event::AllAck {
+				request,
+				acked: 0,
+				result: busy("Write queue is full; read marker was not sent"),
+			})
+		}
+		Command::Reactions(command) => Event::Reactions(match command {
+			client_core::reactions::Command::Read {
+				channel,
+				message,
+				request,
+			} => client_core::reactions::Event::Read {
+				channel,
+				message,
+				request,
+				result: busy("Write queue is full; reaction action was not sent"),
+			},
+			client_core::reactions::Command::Set {
+				channel,
+				message,
+				request,
+				..
+			} => client_core::reactions::Event::Written {
+				channel,
+				message,
+				request,
+				result: busy("Write queue is full; reaction action was not sent"),
+			},
+			client_core::reactions::Command::Users {
+				channel,
+				message,
+				emoji,
+				request,
+				..
+			} => client_core::reactions::Event::Users {
+				channel,
+				message,
+				emoji,
+				request,
+				result: busy("Write queue is full; reaction action was not sent"),
+			},
+		}),
+		Command::BadgeSettings { request, .. } => Event::BadgeSettings {
+			request,
+			result: busy("Write queue is full; badge settings were not sent"),
+		},
+		Command::EditProfile { user, request, .. } => Event::ProfileEdited {
+			user,
+			request,
+			result: busy("Write queue is full; profile edit was not sent"),
+		},
+		Command::Send { nonce, .. }
+		| Command::VerifiedSend { nonce, .. }
+		| Command::VerifiedUpload { nonce, .. }
+		| Command::Forward { nonce, .. } => Event::SendResult {
+			nonce,
+			result: busy("Write queue is full; message was not sent"),
+		},
+		Command::Edit {
+			request,
+			channel,
+			message,
+			..
+		} => Event::Edited {
+			request,
+			channel,
+			message,
+			result: busy("Write queue is full; message edit was not sent"),
+		},
+		Command::Pin {
+			request,
+			channel,
+			message,
+			pinned,
+		} => Event::Pinned {
+			request,
+			channel,
+			message,
+			pinned,
+			result: busy("Write queue is full; pin action was not sent"),
+		},
+		_ => Event::Failure(Failure::ProtocolAt(
+			"Write queue is full; action was not sent",
+		)),
+	}
 }
 
 fn abandonment_blocks_join(
@@ -4411,6 +4767,293 @@ mod tests {
 		assert!(matches!(
 			scope_history_failure(Event::Failure(Failure::Expired), model::Id(1), 9),
 			Event::Failure(Failure::Expired)
+		));
+	}
+
+	#[tokio::test]
+	async fn voice_queue_saturation_never_ends_session_but_closed_worker_propagates() {
+		use client_core::voice::{Command as V, Event as E};
+		let (sender, mut receiver) = mpsc::channel(8);
+		let channel = model::Id(42);
+		for _ in 0..8 {
+			sender.try_send(V::Sync { channel }).unwrap();
+		}
+		// Optional Voice::Sync drops cleanly on Full without disturbing queued controls.
+		assert_eq!(queue_voice_sync(&sender, V::Sync { channel }), Ok(()));
+		assert_eq!(receiver.len(), 8);
+
+		let mut pending = None;
+		// Ring and Decline are pure HTTP actions and never fail or consume voice queue slots.
+		assert!(
+			queue_voice_control(
+				&sender,
+				&mut pending,
+				V::Ring {
+					channel,
+					request: 1,
+				},
+			)
+			.unwrap()
+			.is_none()
+		);
+		assert!(
+			queue_voice_control(&sender, &mut pending, V::Decline { channel })
+				.unwrap()
+				.is_none()
+		);
+		assert!(pending.is_none());
+
+		// SetMute and SetCamera report local non-fatal notices and leave the session authenticated.
+		let mut state = client_core::State {
+			generation: 3,
+			auth: client_core::auth::AuthState::Authenticated,
+			gateway_connected: true,
+			..Default::default()
+		};
+		for control in [
+			V::SetMute {
+				channel,
+				request: 1,
+				mute: true,
+				deaf: false,
+			},
+			V::SetCamera {
+				channel,
+				request: 1,
+				enabled: true,
+			},
+		] {
+			let event = queue_voice_control(&sender, &mut pending, control)
+				.unwrap()
+				.expect("full voice queue should emit a local notice");
+			assert!(matches!(event, Event::Failure(Failure::ProtocolAt(_))));
+			state.apply(Envelope {
+				generation: 3,
+				event,
+			});
+			assert_eq!(state.auth, client_core::auth::AuthState::Authenticated);
+			assert!(state.gateway_connected);
+		}
+
+		// Leave defers into the single release slot when free, blocking racing joins until sent.
+		let leave = V::Leave {
+			channel,
+			request: 1,
+		};
+		assert!(
+			queue_voice_control(&sender, &mut pending, leave)
+				.unwrap()
+				.is_none()
+		);
+		assert!(matches!(
+			pending,
+			Some(V::Leave {
+				channel: model::Id(42),
+				request: 1,
+			})
+		));
+		assert!(abandonment_blocks_join(
+			pending,
+			V::Join {
+				channel,
+				request: 2,
+				ring: false,
+				mute: false,
+				deaf: false,
+			},
+		));
+		// A second Leave while the slot is occupied fails locally rather than dropping the session.
+		let second_leave = queue_voice_control(
+			&sender,
+			&mut pending,
+			V::Leave {
+				channel,
+				request: 2,
+			},
+		)
+		.unwrap()
+		.expect("second saturated leave should emit local voice failure");
+		assert!(matches!(
+			second_leave,
+			Event::Voice(E::Failed {
+				channel: model::Id(42),
+				request: 2,
+				..
+			})
+		));
+		state.apply(Envelope {
+			generation: 3,
+			event: second_leave,
+		});
+		assert_eq!(state.auth, client_core::auth::AuthState::Authenticated);
+		assert!(state.gateway_connected);
+
+		// Draining one slot lets the deferred Leave deliver in order.
+		assert!(receiver.recv().await.is_some());
+		sender
+			.reserve()
+			.await
+			.unwrap()
+			.send(pending.take().unwrap());
+		for _ in 0..7 {
+			assert!(matches!(receiver.recv().await, Some(V::Sync { .. })));
+		}
+		assert!(matches!(
+			receiver.recv().await,
+			Some(V::Leave {
+				channel: model::Id(42),
+				request: 1,
+			})
+		));
+
+		// Dropping the worker receiver propagates Closed as Failure::Network.
+		drop(receiver);
+		assert_eq!(
+			queue_voice_sync(&sender, V::Sync { channel }),
+			Err(Failure::Network)
+		);
+		for control in [
+			V::Ring {
+				channel,
+				request: 1,
+			},
+			V::Decline { channel },
+			V::Leave {
+				channel,
+				request: 1,
+			},
+			V::SetMute {
+				channel,
+				request: 1,
+				mute: true,
+				deaf: false,
+			},
+			V::SetCamera {
+				channel,
+				request: 1,
+				enabled: false,
+			},
+		] {
+			assert!(matches!(
+				queue_voice_control(&sender, &mut pending, control),
+				Err(Failure::Network)
+			));
+		}
+	}
+
+	#[test]
+	fn write_queue_saturation_fails_command_locally_without_dropping_session() {
+		let (sender, mut receiver) = mpsc::channel(COMMAND_SLOTS);
+		for i in 0..COMMAND_SLOTS as u64 {
+			sender
+				.try_send((
+					Command::Delete {
+						channel: model::Id(10),
+						message: model::Id(i + 1),
+					},
+					None,
+				))
+				.unwrap();
+		}
+
+		let mut state = client_core::State {
+			generation: 5,
+			auth: client_core::auth::AuthState::Authenticated,
+			gateway_connected: true,
+			..Default::default()
+		};
+		state.pending.push(client_core::Pending {
+			sticker: None,
+			channel: model::Id(10),
+			content: "hello".into(),
+			attachments: Vec::new(),
+			nonce: "n-1".into(),
+			delivery: model::Delivery::Sending,
+			confirmed: None,
+			reply: None,
+		});
+
+		let send_event = queue_write(
+			&sender,
+			Command::Send {
+				sticker: None,
+				channel: model::Id(10),
+				content: "hello".into(),
+				nonce: "n-1".into(),
+				reply: None,
+			},
+		)
+		.unwrap()
+		.expect("full write queue should reject send locally");
+		assert!(matches!(
+			send_event,
+			Event::SendResult {
+				ref nonce,
+				result: Err(Failure::ProtocolAt(_)),
+			} if nonce == "n-1"
+		));
+		state.apply(Envelope {
+			generation: 5,
+			event: send_event,
+		});
+		assert_eq!(state.auth, client_core::auth::AuthState::Authenticated);
+		assert!(state.gateway_connected);
+		assert_eq!(state.pending[0].delivery, model::Delivery::Rejected);
+
+		for command in [
+			Command::Edit {
+				request: 7,
+				channel: model::Id(10),
+				message: model::Id(99),
+				content: "updated".into(),
+			},
+			Command::MarkRead {
+				channel: model::Id(10),
+				message: model::Id(99),
+				request: 8,
+				manual: true,
+				mention_count: None,
+			},
+			Command::Delete {
+				channel: model::Id(10),
+				message: model::Id(99),
+			},
+		] {
+			let event = queue_write(&sender, command)
+				.unwrap()
+				.expect("full write queue should return a local failure event");
+			state.apply(Envelope {
+				generation: 5,
+				event,
+			});
+			assert_eq!(state.auth, client_core::auth::AuthState::Authenticated);
+			assert!(state.gateway_connected);
+		}
+		assert_eq!(receiver.len(), COMMAND_SLOTS);
+
+		// Once space opens, writes enqueue normally; a closed worker still propagates Network.
+		assert!(receiver.try_recv().is_ok());
+		assert!(
+			queue_write(
+				&sender,
+				Command::Delete {
+					channel: model::Id(10),
+					message: model::Id(100),
+				},
+			)
+			.unwrap()
+			.is_none()
+		);
+		drop(receiver);
+		assert!(matches!(
+			queue_write(
+				&sender,
+				Command::Delete {
+					channel: model::Id(10),
+					message: model::Id(101),
+				},
+			),
+			Err(Failure::Network)
 		));
 	}
 }
