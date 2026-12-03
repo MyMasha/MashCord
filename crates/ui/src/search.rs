@@ -2106,7 +2106,7 @@ fn page_button(ui: &mut egui::Ui, page: u32, current: bool) -> egui::Response {
 		label,
 		egui::FontId::new(14.0, design::semibold_family(ui.ctx())),
 		if current {
-			egui::Color32::WHITE
+			colors.accent_text
 		} else if hot {
 			colors.text_strong
 		} else {
@@ -2941,5 +2941,48 @@ mod tests {
 			"a changed search excerpt without the source must restore its action: {text}"
 		);
 		assert_eq!(view.channel_reference_load, Some(Id(99)));
+	}
+
+	#[test]
+	fn page_button_uses_accent_text_for_active_page() {
+		let ctx = egui::Context::default();
+		for (hex, expected) in [
+			("#F5E042", egui::Color32::BLACK),
+			("#1A237E", egui::Color32::WHITE),
+		] {
+			let mut theme = extensions::Theme::default();
+			theme.dark.colors.insert("accent".into(), hex.into());
+			theme.light.colors.insert("accent".into(), hex.into());
+			design::set_extension_theme(Some(&theme));
+			let mut accent = egui::Color32::TRANSPARENT;
+			let mut accent_text = egui::Color32::TRANSPARENT;
+			let output = ctx.run_ui(Default::default(), |ui| {
+				let colors = design::palette(ui);
+				accent = colors.accent;
+				accent_text = colors.accent_text;
+				page_button(ui, 0, true);
+			});
+			design::set_extension_theme(None);
+			assert_eq!(accent_text, expected);
+			let label_color = output
+				.shapes
+				.iter()
+				.find_map(|shape| match &shape.shape {
+					egui::Shape::Text(text) if text.galley.job.text == "1" => {
+						text.override_text_color.or_else(|| {
+							text.galley
+								.job
+								.sections
+								.first()
+								.map(|section| section.format.color)
+						})
+					}
+					_ => None,
+				})
+				.expect("active page number text shape");
+			assert_eq!(label_color, expected, "accent {hex}");
+			assert!(design::contrast(label_color, accent) >= 4.5);
+			output.drop_without_applying_deltas();
+		}
 	}
 }

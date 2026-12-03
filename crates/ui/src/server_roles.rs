@@ -931,7 +931,7 @@ impl RolesUi {
 							ui.painter(),
 							icons::Icon::Check,
 							rect.shrink(15.0),
-							colors.text,
+							design::contrast_text(colors.muted),
 						);
 					}
 					if response
@@ -965,13 +965,14 @@ impl RolesUi {
 										egui::vec2(24.0, 24.0),
 										egui::Sense::click(),
 									);
-									ui.painter().circle_filled(rect.center(), 12.0, rgb(color));
+									let fill = rgb(color);
+									ui.painter().circle_filled(rect.center(), 12.0, fill);
 									if draft.colors.primary == color {
 										icons::paint(
 											ui.painter(),
 											icons::Icon::Check,
 											rect.shrink(5.0),
-											Color32::WHITE,
+											design::contrast_text(fill),
 										);
 									}
 									if response.on_hover_text(format!("#{color:06X}")).clicked() {
@@ -1931,5 +1932,86 @@ mod tests {
 		assert!(!editor.has_changes());
 		assert_eq!(editor.draft.as_ref().unwrap().name, "Member");
 		assert_eq!(editor.draft.as_ref().unwrap().permissions, 1 << 110);
+	}
+
+	#[test]
+	fn role_swatch_checkmark_contrasts_light_and_dark_swatches() {
+		fn check_color_over(
+			shapes: &[egui::epaint::ClippedShape],
+			point: egui::Pos2,
+		) -> Option<Color32> {
+			fn walk(shape: &egui::Shape, point: egui::Pos2) -> Option<Color32> {
+				match shape {
+					egui::Shape::Mesh(mesh)
+						if mesh.calc_bounds().contains(point) && !mesh.vertices.is_empty() =>
+					{
+						Some(mesh.vertices[0].color)
+					}
+					egui::Shape::Vec(list) => list.iter().find_map(|s| walk(s, point)),
+					_ => None,
+				}
+			}
+			shapes.iter().find_map(|s| walk(&s.shape, point))
+		}
+		fn swatch_center(
+			shapes: &[egui::epaint::ClippedShape],
+			fill: Color32,
+		) -> Option<egui::Pos2> {
+			fn walk(shape: &egui::Shape, fill: Color32) -> Option<egui::Pos2> {
+				match shape {
+					egui::Shape::Circle(circle)
+						if circle.fill == fill && (circle.radius - 12.0).abs() < 0.5 =>
+					{
+						Some(circle.center)
+					}
+					egui::Shape::Vec(list) => list.iter().find_map(|s| walk(s, fill)),
+					_ => None,
+				}
+			}
+			shapes.iter().find_map(|s| walk(&s.shape, fill))
+		}
+
+		let ctx = egui::Context::default();
+		let mut state = fixture();
+		let guild = state.guilds[0].id;
+		let mut editor = RolesUi::default();
+		let mut commands = Vec::new();
+		editor.sync(&state, guild);
+		editor.selected = Some(Id(901));
+		editor.sync(&state, guild);
+
+		// Yellow swatch (#F1C40F) must use a dark checkmark; dark purple (#71368A) uses white.
+		for (swatch, expected) in [
+			(0xf1c40f_u32, Color32::BLACK),
+			(0x71368a_u32, Color32::WHITE),
+		] {
+			editor.draft.as_mut().unwrap().colors.primary = swatch;
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(850.0, 1600.0),
+					)),
+					..Default::default()
+				},
+				|ui| {
+					ui.set_width(800.0);
+					editor.show(
+						ui,
+						&mut state,
+						guild,
+						&mut Avatars::default(),
+						&mut commands,
+					);
+				},
+			);
+			let fill = rgb(swatch);
+			let center = swatch_center(&output.shapes, fill).expect("preset swatch circle");
+			let check = check_color_over(&output.shapes, center)
+				.expect("checkmark mesh on selected swatch");
+			assert_eq!(check, expected, "swatch #{swatch:06X}");
+			assert!(design::contrast(check, fill) >= 4.5);
+			output.drop_without_applying_deltas();
+		}
 	}
 }

@@ -265,6 +265,7 @@ impl MessagingUi {
 			ui.painter().circle_filled(dot, 17.5, colors.raised);
 			presence_dot(
 				ui.painter(),
+				&colors,
 				dot,
 				11.5,
 				self.shown_presence_status(),
@@ -616,6 +617,7 @@ impl MessagingUi {
 		};
 		presence_dot(
 			ui.painter(),
+			&colors,
 			egui::pos2(rect.left() + 17.0, rect.center().y),
 			5.0,
 			status,
@@ -661,6 +663,7 @@ impl MessagingUi {
 			};
 			presence_dot(
 				ui.painter(),
+				&colors,
 				egui::pos2(response.rect.left() + 17.0, response.rect.center().y),
 				5.0,
 				status,
@@ -994,6 +997,7 @@ pub(super) fn presence_status_key(status: PresenceStatus) -> &'static str {
 /// Presence dot with Discord's status glyphs punched out in the surface colour.
 fn presence_dot(
 	painter: &egui::Painter,
+	colors: &design::Palette,
 	center: egui::Pos2,
 	radius: f32,
 	status: PresenceStatus,
@@ -1001,6 +1005,7 @@ fn presence_dot(
 ) {
 	profiles::paint_status(
 		painter,
+		colors,
 		center,
 		radius,
 		status.wire(),
