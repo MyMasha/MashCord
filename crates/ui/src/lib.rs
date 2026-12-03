@@ -5124,6 +5124,12 @@ impl MessagingUi {
 		if !settings_open
 			&& !self.switcher.is_open()
 			&& !self.ime_active
+			&& !had_modal
+			&& !had_popup
+			&& self.deleting.is_none()
+			&& !self.setup_pending
+			&& ctx.memory(|memory| memory.top_modal_layer().is_none())
+			&& !egui::Popup::is_any_open(&ctx)
 			&& ctx.input(|input| {
 				input.focused
 					&& !input
@@ -8250,6 +8256,112 @@ mod composer_tests {
 		assert_eq!(state.selected, Some(Id(10)));
 		assert_eq!(state.drafts, drafts);
 		assert_eq!(view.editing.as_ref().unwrap().2, "Keep this edit");
+	}
+
+	#[test]
+	fn switcher_shortcut_is_blocked_while_modal_or_popup_is_open() {
+		let ctx = egui::Context::default();
+		let mut state = edit_state();
+		let mut view = MessagingUi::default();
+		let shortcut = || egui::Event::Key {
+			key: egui::Key::K,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::COMMAND,
+		};
+		let frame = |view: &mut MessagingUi, state: &mut State, events| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1200.0, 800.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			);
+			output.drop_without_applying_deltas();
+		};
+
+		// 1. Active dialog modal (Join Server): Ctrl+K must not stack Quick Switcher on top.
+		view.preview_join_server(state.generation);
+		frame(&mut view, &mut state, vec![]);
+		assert!(ctx.memory(|memory| memory.top_modal_layer().is_some()));
+		frame(&mut view, &mut state, vec![shortcut()]);
+		assert!(
+			!view.switcher.is_open(),
+			"Ctrl+K must not open Quick Switcher while a modal dialog is active"
+		);
+		frame(&mut view, &mut state, vec![edit_key(egui::Key::Escape)]);
+		frame(&mut view, &mut state, vec![]);
+		assert!(ctx.memory(|memory| memory.top_modal_layer().is_none()));
+
+		// 2. Active confirmation modal (delete message): blocked on first frame and while open.
+		view.deleting = Some((Id(10), Id(20)));
+		frame(&mut view, &mut state, vec![shortcut()]);
+		assert!(
+			!view.switcher.is_open(),
+			"Ctrl+K must not open Quick Switcher while a delete confirmation is pending"
+		);
+		assert!(ctx.memory(|memory| memory.top_modal_layer().is_some()));
+		frame(&mut view, &mut state, vec![shortcut()]);
+		assert!(
+			!view.switcher.is_open(),
+			"Ctrl+K must stay blocked while the delete confirmation modal is open"
+		);
+		frame(&mut view, &mut state, vec![edit_key(egui::Key::Escape)]);
+		frame(&mut view, &mut state, vec![]);
+		assert!(view.deleting.is_none());
+		assert!(ctx.memory(|memory| memory.top_modal_layer().is_none()));
+
+		// 3. Active egui::Popup (e.g. context menu): Ctrl+K must not open Quick Switcher.
+		let popup_id = egui::Id::unique("switcher-test-context-menu");
+		egui::Popup::open_id(&ctx, popup_id);
+		assert!(egui::Popup::is_any_open(&ctx));
+		ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(1200.0, 800.0),
+				)),
+				focused: true,
+				events: vec![shortcut()],
+				..Default::default()
+			},
+			|ui| {
+				let _ = view.show(ui, &mut state);
+				egui::Popup::new(
+					popup_id,
+					ui.ctx().clone(),
+					egui::PopupAnchor::Position(egui::pos2(100.0, 100.0)),
+					ui.layer_id(),
+				)
+				.open_memory(None)
+				.show(|ui| {
+					ui.label("Context menu");
+				});
+			},
+		)
+		.drop_without_applying_deltas();
+		assert!(
+			!view.switcher.is_open(),
+			"Ctrl+K must not open Quick Switcher while a popup menu is open"
+		);
+		egui::Popup::close_all(&ctx);
+		frame(&mut view, &mut state, vec![]);
+		assert!(!egui::Popup::is_any_open(&ctx));
+
+		// 4. Unobstructed: Ctrl+K opens Quick Switcher normally.
+		frame(&mut view, &mut state, vec![shortcut()]);
+		assert!(
+			view.switcher.is_open(),
+			"Ctrl+K should open Quick Switcher when no modal or popup is active"
+		);
 	}
 
 	#[test]
