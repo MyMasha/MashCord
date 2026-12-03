@@ -1257,13 +1257,24 @@ impl MessagingUi {
 		if tiles.is_empty() {
 			return;
 		}
-		// Focus survives only while that tile still shows video; Escape restores the grid.
-		let focus = self.voice_focus.filter(|focus| {
+		// Focus survives only while that tile still shows video; Escape restores the grid
+		// once no modal, popup or foreground overlay owns it.
+		let mut focus = self.voice_focus.filter(|focus| {
 			tiles
 				.iter()
 				.any(|tile| tile.focus() == *focus && self.tile_has_video(state, channel, tile))
 		});
-		let focus = focus.filter(|_| !ui.input(|input| input.key_pressed(egui::Key::Escape)));
+		if focus.is_some()
+			&& ui.is_enabled()
+			&& !self.overlay_blocks_escape()
+			&& ui.ctx().memory(|memory| memory.top_modal_layer().is_none())
+			&& !egui::Popup::is_any_open(ui.ctx())
+			&& ui
+				.ctx()
+				.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+		{
+			focus = None;
+		}
 		self.voice_focus = focus;
 		// A live share turns the avatar-only DM stage into boxed tiles, as in Discord.
 		let video = tiles.iter().any(|tile| {
@@ -7230,6 +7241,193 @@ mod tests {
 			size_gap < 1.0 && center_gap < 1.0,
 			"the lock must fill the speaker slot: {lock:?} vs {:?}",
 			speaker.1
+		);
+	}
+
+	#[test]
+	fn voice_focus_escape_yields_to_overlays_and_consumes_when_clear() {
+		let escape_event = || egui::Event::Key {
+			key: egui::Key::Escape,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::voice_demo_state();
+		let channel = Id(25);
+		state.selected = Some(channel);
+		state.voice.active.as_mut().unwrap().watching = Some(Id(3));
+		let target_focus = StageFocus::Stream(Id(3));
+		let mut view = MessagingUi {
+			voice_available: true,
+			voice_focus: Some(target_focus),
+			..Default::default()
+		};
+		let mut commands = Vec::new();
+		let run = |events: Vec<egui::Event>, body: &mut dyn FnMut(&mut egui::Ui)| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(960.0, 640.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				body,
+			);
+			output.drop_without_applying_deltas();
+		};
+
+		// 1. Open popup: Escape closes the popup while keeping voice_focus.
+		let popup_id = egui::Id::unique("voice-stage-test-popup");
+		run(vec![], &mut |ui| {
+			let anchor = ui.allocate_response(egui::vec2(24.0, 24.0), egui::Sense::click());
+			egui::Popup::open_id(ui.ctx(), popup_id);
+			view.voice_channel(ui, &mut state, channel, &mut commands);
+			egui::Popup::from_response(&anchor).id(popup_id).show(|ui| {
+				ui.label("Stage menu");
+			});
+		});
+		assert!(egui::Popup::is_any_open(&ctx));
+		run(vec![escape_event()], &mut |ui| {
+			let anchor = ui.allocate_response(egui::vec2(24.0, 24.0), egui::Sense::click());
+			view.voice_channel(ui, &mut state, channel, &mut commands);
+			egui::Popup::from_response(&anchor).id(popup_id).show(|ui| {
+				ui.label("Stage menu");
+			});
+		});
+		assert_eq!(
+			view.voice_focus,
+			Some(target_focus),
+			"Escape must not exit voice_focus while a popup is open"
+		);
+		assert!(
+			!egui::Popup::is_any_open(&ctx),
+			"Escape must stay available so the popup closes"
+		);
+
+		// 2. Open modal: Escape reaches the modal while keeping voice_focus.
+		let modal_id = egui::Id::unique("voice-stage-test-modal");
+		run(vec![], &mut |ui| {
+			view.voice_channel(ui, &mut state, channel, &mut commands);
+			egui::Modal::new(modal_id).show(ui.ctx(), |ui| {
+				ui.label("Foreground modal");
+			});
+		});
+		assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
+		let mut modal_closed = false;
+		run(vec![escape_event()], &mut |ui| {
+			view.voice_channel(ui, &mut state, channel, &mut commands);
+			let modal = egui::Modal::new(modal_id).show(ui.ctx(), |ui| {
+				ui.label("Foreground modal");
+			});
+			modal_closed = modal.should_close();
+		});
+		assert_eq!(
+			view.voice_focus,
+			Some(target_focus),
+			"Escape must not exit voice_focus while a modal is open"
+		);
+		assert!(
+			modal_closed,
+			"Escape must remain unconsumed for the foreground modal"
+		);
+		// Settle modal removal.
+		run(vec![], &mut |ui| {
+			view.voice_channel(ui, &mut state, channel, &mut commands);
+		});
+		assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+
+		// 3. Disabled parent UI (e.g. settings open): voice_focus stays and Escape stays unconsumed.
+		let mut escape_remaining = false;
+		run(vec![escape_event()], &mut |ui| {
+			ui.disable();
+			view.voice_channel(ui, &mut state, channel, &mut commands);
+			escape_remaining = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+		});
+		assert_eq!(view.voice_focus, Some(target_focus));
+		assert!(
+			escape_remaining,
+			"disabled voice stage must not consume Escape"
+		);
+
+		// 4. With no overlay active, Escape exits voice_focus and consumes Key::Escape.
+		let mut escape_remaining = true;
+		let mut escape_consumable = true;
+		run(vec![escape_event()], &mut |ui| {
+			view.voice_channel(ui, &mut state, channel, &mut commands);
+			escape_remaining = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+			escape_consumable = ui
+				.ctx()
+				.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+		});
+		assert_eq!(
+			view.voice_focus, None,
+			"Escape must exit voice_focus when no modal or popup is open"
+		);
+		assert!(
+			!escape_remaining && !escape_consumable,
+			"exiting voice_focus on Escape must consume Key::Escape"
+		);
+
+		// 5. Full MessagingUi frame: dismissing a profile popout keeps voice_focus,
+		//    then the next Escape exits voice_focus.
+		let full_ctx = egui::Context::default();
+		crate::design::apply(&full_ctx);
+		let mut full_state = test_support::voice_demo_state();
+		full_state.selected = Some(channel);
+		full_state.voice.active.as_mut().unwrap().watching = Some(Id(3));
+		let user = full_state.user.clone().expect("voice demo state has user");
+		let mut full_view = MessagingUi {
+			voice_available: true,
+			voice_focus: Some(target_focus),
+			navigation_channel: Some(channel),
+			guild: Some(Id(10)),
+			..Default::default()
+		};
+		let run_view = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let output = full_ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1280.0, 900.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.show(ui, state);
+				},
+			);
+			output.drop_without_applying_deltas();
+		};
+		run_view(&mut full_view, &mut full_state, vec![]);
+		full_view.profile.command_open(user);
+		run_view(&mut full_view, &mut full_state, vec![]);
+		assert!(full_view.profile.open_user().is_some());
+		assert_eq!(full_view.voice_focus, Some(target_focus));
+
+		run_view(&mut full_view, &mut full_state, vec![escape_event()]);
+		assert!(
+			full_view.profile.open_user().is_none(),
+			"Escape must dismiss the foreground profile popout"
+		);
+		assert_eq!(
+			full_view.voice_focus,
+			Some(target_focus),
+			"dismissing the profile popout must not also exit voice_focus"
+		);
+
+		run_view(&mut full_view, &mut full_state, vec![escape_event()]);
+		assert_eq!(
+			full_view.voice_focus, None,
+			"next Escape exits voice_focus once the profile popout is closed"
 		);
 	}
 }
