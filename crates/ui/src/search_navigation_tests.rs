@@ -765,3 +765,144 @@ fn a_selection_belongs_to_the_result_it_was_made_in() {
 		"the selection does not belong to another item"
 	);
 }
+
+#[test]
+fn search_escape_yields_to_modals_popups_and_foreground_overlays() {
+	let ctx = egui::Context::default();
+	let mut state = state();
+	let mut view = MessagingUi::default();
+	view.search
+		.open_extension(Id(10), false, Some("needle".into()));
+	state.request_search("needle".into(), None).unwrap();
+	page(&mut state, 1);
+	frame(&ctx, &mut view, &mut state, vec![], false, false);
+	assert!(view.search.open && state.search.is_some());
+
+	// 1. Compact profile popout (non-modal Foreground Area) consumes Escape first.
+	view.profile
+		.command_open(test_support::message(2, Id(10)).author);
+	frame(&ctx, &mut view, &mut state, vec![], false, false);
+	assert!(view.profile.open_user().is_some());
+	frame(
+		&ctx,
+		&mut view,
+		&mut state,
+		vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+		false,
+		false,
+	);
+	assert!(
+		view.profile.open_user().is_none(),
+		"Escape should dismiss the profile card"
+	);
+	assert!(
+		view.search.open && state.search.is_some(),
+		"Escape dismissing a profile card must not close Search"
+	);
+
+	// 2. Emoji picker (non-modal Foreground Area inside CentralPanel) consumes Escape first.
+	view.emoji_picker.preview();
+	frame(&ctx, &mut view, &mut state, vec![], false, false);
+	assert!(view.emoji_picker.is_open());
+	frame(
+		&ctx,
+		&mut view,
+		&mut state,
+		vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+		false,
+		false,
+	);
+	assert!(
+		!view.emoji_picker.is_open(),
+		"Escape should dismiss the emoji picker"
+	);
+	assert!(
+		view.search.open && state.search.is_some(),
+		"Escape dismissing the emoji picker must not close Search"
+	);
+
+	// 3. Active modal blocks Escape both in full MessagingUi::show and direct SearchUi::sync.
+	frame(&ctx, &mut view, &mut state, vec![], false, true);
+	frame(
+		&ctx,
+		&mut view,
+		&mut state,
+		vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+		false,
+		true,
+	);
+	assert!(
+		view.search.open && state.search.is_some(),
+		"Escape with an open modal must not close Search"
+	);
+	frame(
+		&ctx,
+		&mut view,
+		&mut state,
+		vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+		true,
+		true,
+	);
+	assert!(
+		view.search.open && state.search.is_some(),
+		"SearchUi::sync must not close Search while a modal layer is active"
+	);
+	// Clear modal layer from previous frame.
+	frame(&ctx, &mut view, &mut state, vec![], false, false);
+
+	// 4. Open egui::Popup closes on Escape without consuming it; Search must still stay open.
+	let popup_id = egui::Id::unique("synthetic-search-escape-popup");
+	egui::Popup::open_id(&ctx, popup_id);
+	let mut popup_commands = Vec::new();
+	ctx.run_ui(
+		egui::RawInput {
+			screen_rect: Some(egui::Rect::from_min_size(
+				egui::Pos2::ZERO,
+				egui::vec2(1200.0, 800.0),
+			)),
+			events: vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+			..Default::default()
+		},
+		|ui| {
+			popup_commands.extend(view.show(ui, &mut state));
+			egui::Popup::new(
+				popup_id,
+				ui.ctx().clone(),
+				egui::PopupAnchor::Position(egui::pos2(100.0, 100.0)),
+				ui.layer_id(),
+			)
+			.open_memory(None)
+			.show(|ui| {
+				ui.label("Synthetic popup");
+			});
+		},
+	)
+	.drop_without_applying_deltas();
+	ctx.input_mut(|input| input.keys_down.clear());
+	assert!(
+		!egui::Popup::is_any_open(&ctx),
+		"Escape should close the open popup"
+	);
+	assert!(
+		view.search.open && state.search.is_some(),
+		"Escape closing a popup must not close Search on the same frame"
+	);
+
+	// 5. With no modal, popup or foreground overlay open, Escape closes Search and cancels it.
+	let (commands, _) = frame(
+		&ctx,
+		&mut view,
+		&mut state,
+		vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+		false,
+		false,
+	);
+	assert!(!view.search.open, "unobstructed Escape must close Search");
+	assert!(state.search.is_none());
+	assert!(
+		commands
+			.iter()
+			.any(|command| matches!(command, Command::CancelSearch)),
+		"closing Search on Escape must emit CancelSearch"
+	);
+}

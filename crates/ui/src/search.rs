@@ -133,16 +133,52 @@ impl SearchUi {
 	pub fn pins(&self) -> bool {
 		self.pins
 	}
-	/// Per-frame bookkeeping: Escape closes, navigation resets and closed views cancel requests.
+	/// Per-frame bookkeeping: Escape closes when unobstructed, navigation resets and closed views cancel requests.
+	#[cfg(test)]
 	pub fn sync(&mut self, ctx: &egui::Context, state: &mut State, commands: &mut Vec<Command>) {
+		self.handle_escape(ctx, state, commands, false);
+		self.sync_state(ctx, state, commands);
+	}
+	/// Close the search view on Escape when no modal, popup or foreground overlay is open.
+	pub(crate) fn handle_escape(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		blocked: bool,
+	) -> bool {
 		if self.open
+			&& !blocked
 			&& self.filter_draft.is_none()
 			&& self.viewing.is_none()
+			&& ctx.memory(|memory| memory.top_modal_layer().is_none())
+			&& !egui::Popup::is_any_open(ctx)
 			&& ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 		{
 			self.open = false;
-			self.filters_open = false;
+			self.clear_closed(state, commands);
+			return true;
 		}
+		false
+	}
+	fn clear_closed(&mut self, state: &mut State, commands: &mut Vec<Command>) {
+		self.formats.retain(|_| false);
+		self.previews.clear();
+		self.viewing = None;
+		self.filters_open = false;
+		self.filter_draft = None;
+		if state.search.is_some() {
+			commands.push(state.clear_search());
+		}
+	}
+	/// Per-frame bookkeeping without consuming Escape, for frames that let foreground overlays
+	/// handle Escape first and call [`Self::handle_escape`] afterward.
+	pub(crate) fn sync_state(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
 		if self.channel != state.selected {
 			self.channel = state.selected;
 			// A fixture preview adopts the initial selection instead of closing.
@@ -153,14 +189,7 @@ impl SearchUi {
 			}
 		}
 		if !self.open {
-			self.formats.retain(|_| false);
-			self.previews.clear();
-			self.viewing = None;
-			self.filters_open = false;
-			self.filter_draft = None;
-			if state.search.is_some() {
-				commands.push(state.clear_search());
-			}
+			self.clear_closed(state, commands);
 			return;
 		}
 		if state
