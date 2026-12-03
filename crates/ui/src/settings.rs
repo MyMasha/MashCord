@@ -328,6 +328,7 @@ impl MessagingUi {
 		let width = size.x.clamp(280.0, 1100.0);
 		let height = size.y.clamp(240.0, 820.0);
 		let wide = width >= 620.0;
+		let was_capturing_keybind = self.keybind_capture.is_some();
 		let modal = egui::Modal::new(egui::Id::unique("user-settings"))
 			.backdrop_color(egui::Color32::from_black_alpha(180))
 			.frame(
@@ -514,7 +515,8 @@ impl MessagingUi {
 		if modal.should_close() {
 			self.settings.open = false;
 		}
-		if self.keybind_capture.is_none()
+		if !was_capturing_keybind
+			&& self.keybind_capture.is_none()
 			&& ctx.input_mut(|input| {
 				self.keybinds
 					.chords(model::KeybindAction::CloseOverlay)
@@ -1977,5 +1979,97 @@ mod keybind_tests {
 				assert!(view.settings.query.is_empty());
 			}
 		}
+	}
+
+	#[test]
+	fn escape_cancels_keybind_capture_without_closing_settings() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let mut commands = Vec::new();
+		let mut view = MessagingUi::default();
+		view.settings.open = true;
+		view.settings.page = Page::Keybinds;
+
+		let run_frame = |view: &mut MessagingUi,
+		                 state: &mut State,
+		                 commands: &mut Vec<client_core::Command>,
+		                 events: Vec<egui::Event>| {
+			let mut output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1280.0, 800.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| view.show_settings(ui.ctx(), state, commands),
+			);
+			output.textures_delta.clear();
+		};
+
+		// Warm up one frame so the settings modal registers as the topmost modal layer.
+		run_frame(&mut view, &mut state, &mut commands, Vec::new());
+		assert!(view.settings.open);
+
+		// Pressing Escape during capture cancels capture without closing User Settings.
+		let original_mute = view
+			.keybinds
+			.chord(model::KeybindAction::ToggleMute)
+			.clone();
+		view.keybind_capture = Some(crate::keybinds::CaptureTarget::BuiltIn(
+			model::KeybindAction::ToggleMute,
+		));
+		let escape = egui::Event::Key {
+			key: egui::Key::Escape,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		};
+		run_frame(&mut view, &mut state, &mut commands, vec![escape.clone()]);
+		assert_eq!(view.keybind_capture, None);
+		assert!(
+			view.settings.open,
+			"Escape canceling keybind capture must not close User Settings"
+		);
+		assert_eq!(
+			view.keybinds.chord(model::KeybindAction::ToggleMute),
+			&original_mute
+		);
+
+		// Capturing a key currently bound to CloseOverlay also keeps User Settings open.
+		*view.keybinds.chord_mut(model::KeybindAction::CloseOverlay) =
+			model::KeyChord::new("F9", 0);
+		view.keybind_capture = Some(crate::keybinds::CaptureTarget::BuiltIn(
+			model::KeybindAction::ToggleMute,
+		));
+		run_frame(
+			&mut view,
+			&mut state,
+			&mut commands,
+			vec![egui::Event::Key {
+				key: egui::Key::F9,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		);
+		assert_eq!(view.keybind_capture, None);
+		assert!(
+			view.settings.open,
+			"Capturing a key bound to CloseOverlay must not close User Settings"
+		);
+
+		// A subsequent Escape when not capturing closes User Settings.
+		*view.keybinds.chord_mut(model::KeybindAction::CloseOverlay) =
+			model::KeyChord::new("Escape", 0);
+		run_frame(&mut view, &mut state, &mut commands, vec![escape]);
+		assert!(
+			!view.settings.open,
+			"Second Escape after capture ends must close User Settings"
+		);
 	}
 }
