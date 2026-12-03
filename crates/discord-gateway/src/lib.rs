@@ -2425,6 +2425,7 @@ async fn run_session(
 									}
 									"GUILD_DELETE" => {
 										let guild: GuildDto = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
+										known_guilds.remove(&guild.id);
 										let removed: Vec<_> = calls.allowed.iter().filter_map(|(channel, id)| (*id == Some(guild.id)).then_some(*channel)).collect();
 										for channel in removed { calls.invalidate(channel); emit(Event::Unavailable(channel))?; }
 										emit(Event::GuildStickers { guild: guild.id, stickers: Vec::new() })?;
@@ -3571,6 +3572,122 @@ mod tests {
             },Some(&endpoint));
             let ((),result)=tokio::join!(server,client);assert_eq!(result,Err(Failure::Expired));
         }).await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn guild_delete_allows_subsequent_guild_create_to_emit_guild_joined() {
+		timeout(Duration::from_secs(10), async {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+			let (client_finished, terminal_observed) = tokio::sync::oneshot::channel();
+			let server = async {
+				let (stream, _) = listener.accept().await.unwrap();
+				let mut socket = accept_async(stream).await.unwrap();
+				send(&mut socket, json!({"op": 10, "d": {"heartbeat_interval": 1000}})).await;
+				assert_eq!(packet(&mut socket).await["op"], 2);
+				let mut initial = ready(1, "synthetic-session");
+				initial["d"]["guilds"] = json!([{
+					"id": "2",
+					"name": "Initial guild",
+					"properties": {"owner_id": "9"},
+					"roles": [{"id": "2", "permissions": "68608"}],
+					"channels": [{"id": "4", "type": 0, "name": "general", "position": 0, "permission_overwrites": []}]
+				}]);
+				initial["d"]["merged_members"] = json!([[{"user_id": "1", "roles": []}]]);
+				send(&mut socket, initial).await;
+				for (sequence, name, data) in [
+					(2, "GUILD_DELETE", json!({"id": "2"})),
+					(
+						3,
+						"GUILD_CREATE",
+						json!({
+							"id": "2",
+							"name": "Rejoined guild",
+							"owner_id": "9",
+							"roles": [{"id": "2", "permissions": "68608"}],
+							"members": [{"user": {"id": "1", "username": "Synthetic"}, "roles": []}],
+							"channels": [{"id": "4", "type": 0, "name": "general", "position": 0, "permission_overwrites": []}]
+						}),
+					),
+					(4, "GUILD_DELETE", json!({"id": "2", "unavailable": true})),
+					(
+						5,
+						"GUILD_CREATE",
+						json!({
+							"id": "2",
+							"name": "Recovered guild",
+							"owner_id": "9",
+							"roles": [{"id": "2", "permissions": "68608"}],
+							"members": [{"user": {"id": "1", "username": "Synthetic"}, "roles": []}],
+							"channels": [{"id": "4", "type": 0, "name": "general", "position": 0, "permission_overwrites": []}]
+						}),
+					),
+				] {
+					send(&mut socket, json!({"op": 0, "t": name, "s": sequence, "d": data})).await;
+				}
+				acknowledge(&mut socket, 5).await;
+				socket
+					.send(Frame::Close(Some(CloseFrame {
+						code: CloseCode::from(4004),
+						reason: "synthetic stop".into(),
+					})))
+					.await
+					.unwrap();
+				terminal_observed.await.unwrap();
+			};
+			let state = std::sync::Mutex::new(client_core::State::default());
+			let joined = std::sync::Mutex::new(Vec::new());
+			let deletes = std::sync::atomic::AtomicUsize::new(0);
+			let client = run_inner(
+				Arc::new(SessionSecret::from_owner_input("synthetic-owner-session".into()).unwrap()),
+				"wss://gateway.discord.gg/".into(),
+				watch::channel(None).1,
+				mpsc::channel(1).1,
+				None,
+				|event| {
+					if let Event::GuildJoined(guild) = &event {
+						joined.lock().unwrap().push((guild.id, guild.name.clone()));
+					}
+					let unavailable = matches!(
+						&event,
+						Event::Permissions(client_core::permissions::Event::UnavailableGuild(Id(2)))
+					);
+					let mut state = state.lock().unwrap();
+					let generation = state.generation;
+					state.apply(client_core::Envelope { generation, event });
+					// First delete simulates leaving a guild in the same session; second keeps
+					// the guild entry to verify outage recovery does not duplicate it.
+					if unavailable
+						&& deletes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0
+					{
+						state.guilds.retain(|guild| guild.id != Id(2));
+					}
+					Ok(())
+				},
+				Some(&endpoint),
+			);
+			let client = async {
+				let result = client.await;
+				let _ = client_finished.send(());
+				result
+			};
+			let (result, ()) = tokio::join!(client, server);
+			assert_eq!(result, Err(Failure::Expired));
+			assert_eq!(
+				joined.into_inner().unwrap(),
+				vec![
+					(Id(2), "Rejoined guild".to_owned()),
+					(Id(2), "Recovered guild".to_owned()),
+				]
+			);
+			let state = state.into_inner().unwrap();
+			assert_eq!(state.guilds.len(), 1);
+			assert_eq!(state.guilds[0].id, Id(2));
+			assert_eq!(state.guilds[0].name, "Rejoined guild");
+			assert!(state.can_view(Id(4)));
+		})
+		.await
+		.unwrap();
 	}
 }
 
