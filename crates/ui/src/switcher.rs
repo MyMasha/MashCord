@@ -492,8 +492,12 @@ impl Switcher {
 		if up || down {
 			ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
 		}
+		if escape {
+			self.close(ctx, true);
+			return None;
+		}
 		let mut target = None;
-		let mut cancel = escape;
+		let mut cancel = false;
 		let colors = design::palette_for(ctx);
 		let narrow = ctx.content_rect().width() < 420.0;
 		let margin: i8 = if narrow { 12 } else { 16 };
