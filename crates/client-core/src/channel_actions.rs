@@ -22,6 +22,44 @@ pub struct Edit {
 	pub overwrites: Vec<model::permissions::Overwrite>,
 	/// Forum and media channel settings; None for every other channel type.
 	pub forum: Option<Box<ForumEdit>>,
+	/// Voice channel settings (`kind == 2`); None for every other channel type.
+	pub voice: Option<Box<VoiceEdit>>,
+}
+/// Voice channel settings (`kind == 2`), loaded and saved with the rest of the channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceEdit {
+	/// Audio bitrate in bits per second (`8_000..=384_000`).
+	pub bitrate: u32,
+	/// Maximum users allowed in the channel (`0` = unlimited, up to `99`).
+	pub user_limit: u16,
+	/// RTC region override slug (`None` = Automatic).
+	pub rtc_region: Option<String>,
+	/// Camera video quality mode (`Auto` = 1, `Full` 720p = 2).
+	pub video_quality_mode: model::voice_channel::VideoQualityMode,
+}
+impl Default for VoiceEdit {
+	fn default() -> Self {
+		Self {
+			bitrate: model::voice_channel::DEFAULT_BITRATE_BPS,
+			user_limit: 0,
+			rtc_region: None,
+			video_quality_mode: model::voice_channel::VideoQualityMode::Auto,
+		}
+	}
+}
+impl VoiceEdit {
+	pub fn valid(&self) -> bool {
+		(model::voice_channel::MIN_BITRATE_BPS..=model::voice_channel::MAX_BITRATE_BPS)
+			.contains(&self.bitrate)
+			&& self.user_limit <= model::voice_channel::MAX_USER_LIMIT
+			&& self.rtc_region.as_deref().is_none_or(|region| {
+				model::voice_channel::valid_rtc_region(region)
+					&& self.rtc_region.as_ref().is_some_and(|s| s.capacity() <= 64)
+			})
+	}
+	pub fn bytes(&self) -> usize {
+		size_of::<Self>() + self.rtc_region.as_ref().map_or(0, String::capacity)
+	}
 }
 /// Discord's forum tag name limit.
 pub const TAG_NAME_LIMIT: usize = 20;
@@ -89,6 +127,7 @@ pub fn valid_tag_name(name: &str) -> bool {
 impl Edit {
 	pub fn valid(&self) -> bool {
 		self.forum.as_deref().is_none_or(ForumEdit::valid)
+			&& self.voice.as_deref().is_none_or(VoiceEdit::valid)
 			&& valid_name(&self.name)
 			&& self.name.capacity() <= 400
 			&& self.topic.chars().count() <= 4096
@@ -109,6 +148,7 @@ impl Edit {
 			+ self.topic.capacity()
 			+ self.overwrites.capacity() * size_of::<model::permissions::Overwrite>()
 			+ self.forum.as_deref().map_or(0, ForumEdit::bytes)
+			+ self.voice.as_deref().map_or(0, VoiceEdit::bytes)
 	}
 }
 pub fn valid_name(name: &str) -> bool {
@@ -541,6 +581,13 @@ impl State {
 			&& !self
 				.channel(channel)
 				.is_some_and(|c| matches!(c.kind, 0 | 5))
+		{
+			return false;
+		}
+		if before.voice != after.voice
+			&& !(before.voice.is_some()
+				&& after.voice.is_some()
+				&& self.channel(channel).is_some_and(|c| c.kind == 2))
 		{
 			return false;
 		}

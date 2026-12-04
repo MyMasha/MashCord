@@ -429,6 +429,89 @@ pub struct ChannelPatch {
 	/// Channel updates carry whole objects, so present tags replace the known ones.
 	pub tags: Patch<Box<forum::Tags>>,
 }
+/// Documented voice channel settings bounds, RTC region overrides, and video quality modes.
+pub mod voice_channel {
+	/// Minimum Discord voice channel audio bitrate in bits per second (8 kbps).
+	pub const MIN_BITRATE_BPS: u32 = 8_000;
+	/// Default Discord voice channel audio bitrate in bits per second (64 kbps).
+	pub const DEFAULT_BITRATE_BPS: u32 = 64_000;
+	/// Standard non-boosted tier ceiling in bits per second (96 kbps).
+	pub const STANDARD_MAX_BITRATE_BPS: u32 = 96_000;
+	/// Boosted tier ceiling in bits per second (384 kbps).
+	pub const MAX_BITRATE_BPS: u32 = 384_000;
+	/// Maximum voice channel user limit (`0` means unlimited).
+	pub const MAX_USER_LIMIT: u16 = 99;
+	/// Maximum byte length of an RTC region identifier.
+	pub const MAX_RTC_REGION_BYTES: usize = 32;
+
+	/// Documented Discord voice RTC region override slugs and display names.
+	pub const RTC_REGIONS: [(&str, &str); 13] = [
+		("us-west", "US West"),
+		("us-east", "US East"),
+		("us-central", "US Central"),
+		("us-south", "US South"),
+		("rotterdam", "Rotterdam"),
+		("frankfurt", "Frankfurt"),
+		("singapore", "Singapore"),
+		("japan", "Japan"),
+		("sydney", "Sydney"),
+		("brazil", "Brazil"),
+		("hongkong", "Hong Kong"),
+		("india", "India"),
+		("southafrica", "South Africa"),
+	];
+
+	/// Validates a bounded lowercase ASCII Discord RTC region slug (known or custom).
+	pub fn valid_rtc_region(region: &str) -> bool {
+		!region.is_empty()
+			&& region.len() <= MAX_RTC_REGION_BYTES
+			&& region
+				.bytes()
+				.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+	}
+
+	/// Display label for a known RTC region slug, falling back to the raw slug.
+	pub fn region_label(region: &str) -> &str {
+		RTC_REGIONS
+			.iter()
+			.find(|(slug, _)| *slug == region)
+			.map_or(region, |(_, label)| *label)
+	}
+
+	/// Documented Discord camera video quality mode for a voice channel.
+	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+	pub enum VideoQualityMode {
+		/// Discord chooses the quality for optimal performance (`1`).
+		#[default]
+		Auto = 1,
+		/// 720p Full quality (`2`).
+		Full = 2,
+	}
+
+	impl VideoQualityMode {
+		pub fn from_wire(value: u8) -> Option<Self> {
+			match value {
+				1 => Some(Self::Auto),
+				2 => Some(Self::Full),
+				_ => None,
+			}
+		}
+
+		pub const fn wire(self) -> u8 {
+			match self {
+				Self::Auto => 1,
+				Self::Full => 2,
+			}
+		}
+
+		pub const fn label(self) -> &'static str {
+			match self {
+				Self::Auto => "Auto",
+				Self::Full => "720p Full",
+			}
+		}
+	}
+}
 /// The command invocation that produced an application response message.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interaction {

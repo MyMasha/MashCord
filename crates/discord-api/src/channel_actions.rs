@@ -1,7 +1,7 @@
 //! Documented channel administration routes and isolated unofficial user settings writes.
 use crate::{DiscordApi, Failure};
 use client_core::channel_actions::{
-	Action, Edit, ForumEdit, Mute, Outcome, PostDetails, REQUIRE_TAG,
+	Action, Edit, ForumEdit, Mute, Outcome, PostDetails, REQUIRE_TAG, VoiceEdit,
 };
 use model::{Id, permissions};
 use serde_json::{Value, json};
@@ -348,10 +348,72 @@ fn forum_body(body: &mut Value, before: &ForumEdit, after: &ForumEdit) {
 		body["default_auto_archive_duration"] = after.hide_after.into();
 	}
 }
+/// Documented voice channel settings (`type == 2`), falling back to Discord defaults when omitted.
+fn voice_from_value(value: &Value) -> Result<VoiceEdit, Failure> {
+	let bitrate = match value.get("bitrate") {
+		None | Some(Value::Null) => model::voice_channel::DEFAULT_BITRATE_BPS,
+		Some(v) => v
+			.as_u64()
+			.and_then(|n| u32::try_from(n).ok())
+			.filter(|n| {
+				(model::voice_channel::MIN_BITRATE_BPS..=model::voice_channel::MAX_BITRATE_BPS)
+					.contains(n)
+			})
+			.ok_or(Failure::Protocol)?,
+	};
+	let user_limit = match value.get("user_limit") {
+		None | Some(Value::Null) => 0,
+		Some(v) => v
+			.as_u64()
+			.and_then(|n| u16::try_from(n).ok())
+			.filter(|n| *n <= model::voice_channel::MAX_USER_LIMIT)
+			.ok_or(Failure::Protocol)?,
+	};
+	let rtc_region = match value.get("rtc_region") {
+		None | Some(Value::Null) => None,
+		Some(Value::String(s)) if s.is_empty() => None,
+		Some(Value::String(s)) if model::voice_channel::valid_rtc_region(s) => Some(s.clone()),
+		_ => return Err(Failure::Protocol),
+	};
+	let video_quality_mode = match value.get("video_quality_mode") {
+		None | Some(Value::Null) => model::voice_channel::VideoQualityMode::Auto,
+		Some(v) => v
+			.as_u64()
+			.and_then(|n| u8::try_from(n).ok())
+			.and_then(model::voice_channel::VideoQualityMode::from_wire)
+			.ok_or(Failure::Protocol)?,
+	};
+	Ok(VoiceEdit {
+		bitrate,
+		user_limit,
+		rtc_region,
+		video_quality_mode,
+	})
+}
+/// The changed voice channel fields of one edit, as a documented channel PATCH body.
+fn voice_body(body: &mut Value, before: &VoiceEdit, after: &VoiceEdit) {
+	if before.bitrate != after.bitrate {
+		body["bitrate"] = after.bitrate.into();
+	}
+	if before.user_limit != after.user_limit {
+		body["user_limit"] = after.user_limit.into();
+	}
+	if before.rtc_region != after.rtc_region {
+		body["rtc_region"] = after.rtc_region.as_deref().map_or(Value::Null, Into::into);
+	}
+	if before.video_quality_mode != after.video_quality_mode {
+		body["video_quality_mode"] = after.video_quality_mode.wire().into();
+	}
+}
 fn edit_from_value(value: &Value) -> Result<Edit, Failure> {
 	let edit = Edit {
 		forum: if matches!(value["type"].as_u64(), Some(15 | 16)) {
 			Some(Box::new(forum_from_value(value)?))
+		} else {
+			None
+		},
+		voice: if value["type"].as_u64() == Some(2) {
+			Some(Box::new(voice_from_value(value)?))
 		} else {
 			None
 		},
@@ -583,6 +645,12 @@ impl DiscordApi {
 				if forum_changed && !forum {
 					return Err(Failure::Protocol);
 				}
+				let voice = source["type"].as_u64() == Some(2);
+				let voice_changed =
+					before.voice.is_some() && after.voice.is_some() && before.voice != after.voice;
+				if voice_changed && !voice {
+					return Err(Failure::Protocol);
+				}
 				if (before.overwrites != after.overwrites
 					&& current.overwrites != before.overwrites)
 					|| (before.name != after.name && current.name != before.name)
@@ -590,6 +658,7 @@ impl DiscordApi {
 					|| (before.slowmode != after.slowmode && current.slowmode != before.slowmode)
 					|| (before.nsfw != after.nsfw && current.nsfw != before.nsfw)
 					|| (forum_changed && current.forum != before.forum)
+					|| (voice_changed && current.voice != before.voice)
 				{
 					return Err(Failure::ProtocolAt(
 						"Channel settings changed; reopen the editor before saving",
@@ -616,6 +685,11 @@ impl DiscordApi {
 					&& forum_changed
 				{
 					forum_body(&mut body, before, after);
+				}
+				if let (Some(before), Some(after)) = (&before.voice, &after.voice)
+					&& voice_changed
+				{
+					voice_body(&mut body, before, after);
 				}
 				if body.as_object().is_some_and(|o| o.is_empty()) {
 					return channel_result(&bytes, guild, Some(channel));
@@ -1168,6 +1242,7 @@ mod tests {
 				nsfw: true,
 				overwrites: edit_from_value(&source()).unwrap().overwrites,
 				forum: None,
+				voice: None,
 			},
 			after: Edit {
 				name: "rename".into(),
@@ -1176,6 +1251,7 @@ mod tests {
 				nsfw: true,
 				overwrites: edit_from_value(&source()).unwrap().overwrites,
 				forum: None,
+				voice: None,
 			},
 		};
 		let (result, ()) = tokio::join!(api.channel_action(Id(2), Id(3), &edit), server);
@@ -1435,5 +1511,133 @@ mod tests {
 				client_core::channel_actions::THREAD_ALREADY_OPENED
 			))
 		));
+	}
+
+	#[tokio::test]
+	async fn voice_channel_edit_serializes_bitrate_user_limit_rtc_region_and_video_quality() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_CHANNEL_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+
+		let voice_source = json!({
+			"id": "5",
+			"guild_id": "2",
+			"name": "Lounge",
+			"type": 2,
+			"bitrate": 64000,
+			"user_limit": 0,
+			"rtc_region": null,
+			"video_quality_mode": 1,
+			"permission_overwrites": []
+		});
+
+		// Load voice channel details via Action::Load and verify decoded defaults.
+		let server = async {
+			reply(
+				&listener,
+				"GET /channels/5 HTTP/1.1",
+				200,
+				voice_source.clone(),
+			)
+			.await;
+		};
+		let (loaded, ()) = tokio::join!(api.channel_action(Id(2), Id(5), &Action::Load), server);
+		let Outcome::Details(before) = loaded.unwrap() else {
+			panic!("expected Details outcome");
+		};
+		let before_voice = before.voice.as_deref().expect("voice settings parsed");
+		assert_eq!(before_voice.bitrate, 64_000);
+		assert_eq!(before_voice.user_limit, 0);
+		assert_eq!(before_voice.rtc_region, None);
+		assert_eq!(
+			before_voice.video_quality_mode,
+			model::voice_channel::VideoQualityMode::Auto
+		);
+
+		// Edit all 4 voice fields -> PATCH contains exact wire payload.
+		let mut after = before.clone();
+		{
+			let v = after.voice.as_deref_mut().unwrap();
+			v.bitrate = 96_000;
+			v.user_limit = 12;
+			v.rtc_region = Some("rotterdam".into());
+			v.video_quality_mode = model::voice_channel::VideoQualityMode::Full;
+		}
+		let mut updated = voice_source.clone();
+		updated["bitrate"] = 96_000.into();
+		updated["user_limit"] = 12.into();
+		updated["rtc_region"] = "rotterdam".into();
+		updated["video_quality_mode"] = 2.into();
+
+		let server = async {
+			reply(
+				&listener,
+				"GET /channels/5 HTTP/1.1",
+				200,
+				voice_source.clone(),
+			)
+			.await;
+			let body = reply(
+				&listener,
+				"PATCH /channels/5 HTTP/1.1",
+				200,
+				updated.clone(),
+			)
+			.await;
+			assert_eq!(
+				body,
+				json!({
+					"bitrate": 96000,
+					"user_limit": 12,
+					"rtc_region": "rotterdam",
+					"video_quality_mode": 2
+				})
+			);
+		};
+		let edit = Action::Edit {
+			before: before.clone(),
+			after: after.clone(),
+		};
+		let (result, ()) = tokio::join!(api.channel_action(Id(2), Id(5), &edit), server);
+		assert!(
+			matches!(result, Ok(Outcome::Channel { channel, .. }) if channel.user_limit == Some(12))
+		);
+
+		// Resetting rtc_region back to Automatic sends explicit JSON null and omits unchanged fields.
+		let mut clear_region = after.clone();
+		clear_region.voice.as_deref_mut().unwrap().rtc_region = None;
+		let mut cleared = updated.clone();
+		cleared["rtc_region"] = Value::Null;
+		let server = async {
+			reply(&listener, "GET /channels/5 HTTP/1.1", 200, updated.clone()).await;
+			let body = reply(&listener, "PATCH /channels/5 HTTP/1.1", 200, cleared).await;
+			assert_eq!(body, json!({"rtc_region": null}));
+		};
+		let clear_edit = Action::Edit {
+			before: after.clone(),
+			after: clear_region,
+		};
+		let (result, ()) = tokio::join!(api.channel_action(Id(2), Id(5), &clear_edit), server);
+		assert!(result.is_ok());
+
+		// Stale voice edit (server changed bitrate concurrently) is rejected cleanly.
+		let server = async {
+			let mut stale = voice_source.clone();
+			stale["bitrate"] = 128_000.into();
+			reply(&listener, "GET /channels/5 HTTP/1.1", 200, stale).await;
+		};
+		let (result, ()) = tokio::join!(api.channel_action(Id(2), Id(5), &edit), server);
+		assert!(matches!(result, Err(Failure::ProtocolAt(_))));
+
+		// Out-of-range bitrate or invalid region in GET response fails protocol validation.
+		let mut bad = voice_source.clone();
+		bad["bitrate"] = 4_000.into();
+		assert!(edit_from_value(&bad).is_err());
+		let mut bad_region = voice_source;
+		bad_region["rtc_region"] = "BAD REGION!".into();
+		assert!(edit_from_value(&bad_region).is_err());
 	}
 }

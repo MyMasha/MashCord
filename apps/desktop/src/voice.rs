@@ -155,6 +155,8 @@ struct Live {
 	ring_pending: bool,
 	cues: CallCues,
 	session: Zeroizing<String>,
+	/// Sanitized voice server hostname for the RTC connection info popout.
+	endpoint: Option<String>,
 	negotiation_revision: u64,
 	/// When Discord last moved this session to another channel; its voice server may follow.
 	moved: Option<Instant>,
@@ -1054,6 +1056,7 @@ impl Voice {
 			ui.voice_camera_preview = None;
 			ui.voice_camera_status = "";
 			ui.voice_privacy_code = None;
+			ui.voice_rtc_endpoint = None;
 		}
 		// Remote camera textures exist only for live media and are always dropped together
 		// with the ids the view borrows, so no tile can draw a freed texture.
@@ -1329,6 +1332,9 @@ impl Voice {
 			failure = live.failure.get().copied().or(failure);
 			if failure.is_none() {
 				ui.voice_latency = *live.latency.borrow();
+				if ui.voice_rtc_endpoint.as_deref() != live.endpoint.as_deref() {
+					ui.voice_rtc_endpoint = live.endpoint.clone();
+				}
 			}
 			if failure.is_none()
 				&& !state.demo
@@ -1969,6 +1975,7 @@ impl Voice {
 		let (token, endpoint) = pending.server.as_ref().ok_or("Missing voice server")?;
 		let token = Secret::new(token.expose().to_owned()).map_err(|_| "Invalid voice token")?;
 		let endpoint = endpoint.clone();
+		let sanitized_endpoint = ui::sanitize_rtc_endpoint(&endpoint).map(|ep| ep.host);
 		let credentials = voice::VoiceConnection {
 			channel: pending.channel,
 			request: pending.request,
@@ -2047,6 +2054,7 @@ impl Voice {
 			user: pending.user,
 			peer: pending.peer,
 			session: session_copy,
+			endpoint: sanitized_endpoint,
 			negotiation_revision,
 			media_ready: false,
 			waiting_for_peer: false,

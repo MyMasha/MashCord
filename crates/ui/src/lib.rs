@@ -157,9 +157,12 @@ use client_core::{Command, MAX_DRAFT_BYTES, NavStep, State};
 use egui::{RichText, TextEdit};
 use model::{Freshness, Id};
 pub use verification::VerificationUi;
-pub use voice::{PipCorner, StageFocus, VOICE_DEVICES_LOADED, VOICE_DEVICES_LOOKING};
+pub use voice::{
+	PipCorner, StageFocus, StageViewState, VOICE_DEVICES_LOADED, VOICE_DEVICES_LOOKING,
+	VideoScaleMode,
+};
 mod voice_latency;
-pub use voice_latency::VoiceLatency;
+pub use voice_latency::{RtcConnectionInfo, VoiceLatency, sanitize_rtc_endpoint};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VoiceGain {
@@ -611,6 +614,11 @@ pub struct MessagingUi {
 	pub expanded_folders: Vec<u64>,
 	pub voice_ptt_active: bool,
 	pub voice_ptm_active: bool,
+	/// Session-scoped stage view preferences (Hide Non-Video, Hide Self Camera Preview,
+	/// video fit/cover/zoom, and pinned participant); reset cleanly on logout.
+	pub voice_stage: voice::StageViewState,
+	/// Sanitized active voice server endpoint host for the RTC connection popout.
+	pub voice_rtc_endpoint: Option<String>,
 	pub voice_privacy_code: Option<String>,
 	pub voice_latency: VoiceLatency,
 	/// Latest media activity, capped at 64 IDs (512 bytes) by the voice host.

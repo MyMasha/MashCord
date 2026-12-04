@@ -144,7 +144,177 @@ impl PipCorner {
 	}
 }
 
+/// Framing and zoom mode for focused video and screen-share tiles on the voice stage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoScaleMode {
+	/// Preserve entire frame letterboxed inside the tile.
+	#[default]
+	Fit,
+	/// Crop edges to fill the tile edge to edge without distortion.
+	Cover,
+	/// Zoom 1.5x into the frame with drag-to-pan support.
+	Zoom150,
+	/// Zoom 2.0x into the frame with drag-to-pan support.
+	Zoom200,
+}
+
+impl VideoScaleMode {
+	pub const ALL: [Self; 4] = [Self::Fit, Self::Cover, Self::Zoom150, Self::Zoom200];
+
+	pub const fn label(self) -> &'static str {
+		match self {
+			Self::Fit => "Fit",
+			Self::Cover => "Cover",
+			Self::Zoom150 => "1.5×",
+			Self::Zoom200 => "2.0×",
+		}
+	}
+
+	pub const fn zoom_factor(self) -> f32 {
+		match self {
+			Self::Fit | Self::Cover => 1.0,
+			Self::Zoom150 => 1.5,
+			Self::Zoom200 => 2.0,
+		}
+	}
+
+	pub const fn is_zoomed(self) -> bool {
+		matches!(self, Self::Zoom150 | Self::Zoom200)
+	}
+
+	/// Computes `(destination_rect, uv_rect)` inside `container` for an `image` of size `image`,
+	/// preserving aspect ratio with optional zoom, clamped `pan` offset, and horizontal `mirror`.
+	pub fn uv_and_rect(
+		self,
+		container: egui::Rect,
+		image: egui::Vec2,
+		pan: egui::Vec2,
+		mirror: bool,
+	) -> (egui::Rect, egui::Rect) {
+		let mut default_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+		if mirror {
+			std::mem::swap(&mut default_uv.min.x, &mut default_uv.max.x);
+		}
+		if image.x <= 0.0 || image.y <= 0.0 || container.width() <= 0.0 || container.height() <= 0.0
+		{
+			return (container, default_uv);
+		}
+		match self {
+			Self::Fit => (fit_rect(container, image), default_uv),
+			Self::Cover => {
+				let scale = (container.width() / image.x).max(container.height() / image.y);
+				let shown = egui::vec2(
+					(container.width() / (image.x * scale)).min(1.0),
+					(container.height() / (image.y * scale)).min(1.0),
+				);
+				let mut uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), shown);
+				if mirror {
+					std::mem::swap(&mut uv.min.x, &mut uv.max.x);
+				}
+				(container, uv)
+			}
+			Self::Zoom150 | Self::Zoom200 => {
+				let zoom = self.zoom_factor();
+				let fit_scale = (container.width() / image.x).min(container.height() / image.y);
+				let scaled = image * (fit_scale * zoom);
+				let dest_size = egui::vec2(
+					scaled.x.min(container.width()),
+					scaled.y.min(container.height()),
+				);
+				let dest = egui::Rect::from_center_size(container.center(), dest_size);
+				let vis = egui::vec2(
+					(dest_size.x / scaled.x).clamp(0.05, 1.0),
+					(dest_size.y / scaled.y).clamp(0.05, 1.0),
+				);
+				let clamped = self.clamp_pan_for_vis(vis, pan);
+				let center = egui::pos2(0.5 + clamped.x, 0.5 + clamped.y);
+				let mut uv = egui::Rect::from_center_size(center, vis);
+				if mirror {
+					std::mem::swap(&mut uv.min.x, &mut uv.max.x);
+				}
+				(dest, uv)
+			}
+		}
+	}
+
+	/// Clamps normalized UV pan offsets so the viewport stays within `[0, 1]`.
+	pub fn clamp_pan(
+		self,
+		container: egui::Rect,
+		image: egui::Vec2,
+		pan: egui::Vec2,
+	) -> egui::Vec2 {
+		if !self.is_zoomed()
+			|| image.x <= 0.0
+			|| image.y <= 0.0
+			|| container.width() <= 0.0
+			|| container.height() <= 0.0
+		{
+			return egui::Vec2::ZERO;
+		}
+		let fit_scale = (container.width() / image.x).min(container.height() / image.y);
+		let scaled = image * (fit_scale * self.zoom_factor());
+		let dest_size = egui::vec2(
+			scaled.x.min(container.width()),
+			scaled.y.min(container.height()),
+		);
+		let vis = egui::vec2(
+			(dest_size.x / scaled.x).clamp(0.05, 1.0),
+			(dest_size.y / scaled.y).clamp(0.05, 1.0),
+		);
+		self.clamp_pan_for_vis(vis, pan)
+	}
+
+	fn clamp_pan_for_vis(self, vis: egui::Vec2, pan: egui::Vec2) -> egui::Vec2 {
+		let max_x = ((1.0 - vis.x) * 0.5).max(0.0);
+		let max_y = ((1.0 - vis.y) * 0.5).max(0.0);
+		egui::vec2(pan.x.clamp(-max_x, max_x), pan.y.clamp(-max_y, max_y))
+	}
+}
+
+/// Session-scoped layout controls for the inline and detached pop-out voice stages.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StageViewState {
+	/// Hide audio-only participant tiles while at least one video or screen-share tile is present.
+	pub hide_non_video: bool,
+	/// Hide the local user's self-view camera tile locally without turning off the camera.
+	pub hide_self_camera_preview: bool,
+	/// Explicitly pinned / spotlighted participant or video tile kept in the main focus slot.
+	pub pinned_tile: Option<StageFocus>,
+	/// Framing / zoom mode applied to the focused video or screen-share tile.
+	pub video_scale_mode: VideoScaleMode,
+	/// Normalized UV pan offset when zoomed into a focused video or screen-share tile.
+	pub video_pan: egui::Vec2,
+}
+
+impl StageViewState {
+	pub fn set_scale_mode(&mut self, mode: VideoScaleMode) {
+		self.video_scale_mode = mode;
+		if !mode.is_zoomed() {
+			self.video_pan = egui::Vec2::ZERO;
+		}
+	}
+
+	pub fn toggle_pin(&mut self, target: StageFocus) {
+		if self.pinned_tile == Some(target) {
+			self.pinned_tile = None;
+		} else {
+			self.pinned_tile = Some(target);
+		}
+		self.video_pan = egui::Vec2::ZERO;
+	}
+
+	pub fn clear_call_ephemeral(&mut self) {
+		self.pinned_tile = None;
+		self.video_pan = egui::Vec2::ZERO;
+	}
+}
+
 impl MessagingUi {
+	pub(super) fn active_stage_focus(&self) -> Option<StageFocus> {
+		self.voice_stage.pinned_tile.or(self.voice_focus)
+	}
+
 	pub(super) fn exit_voice_fullscreen(&mut self) {
 		if let Some((_, ctx, previous, focus)) = self.voice_fullscreen.take() {
 			self.voice_fullscreen_request = Some(previous);
@@ -180,6 +350,7 @@ impl MessagingUi {
 				self.voice_popout_open = false;
 				self.voice_pip_dismissed_call = None;
 				self.voice_pip_drag_pos = None;
+				self.voice_stage.clear_call_ephemeral();
 			}
 		}
 	}
@@ -281,12 +452,13 @@ impl MessagingUi {
 				let rect = egui::Rect::from_min_size(screen.min, screen.size());
 				ui.painter().rect_filled(rect, 0, STAGE_FILL);
 				match focus {
-					StageFocus::LocalScreen => self.screen_tile(ui, rect, false),
+					StageFocus::LocalScreen => self.screen_tile(ui, rect, false, true),
 					StageFocus::Stream(user) => {
-						self.stream_tile(ui, state, rect, channel, user, true)
+						self.stream_tile(ui, state, rect, channel, user, true, true)
 					}
 					StageFocus::Participant(_) => unreachable!("validated screen share"),
 				}
+				self.video_scale_selector(ui, rect, true);
 				let button = ui.put(
 					egui::Rect::from_min_size(
 						rect.right_top() + egui::vec2(-52.0, 12.0),
@@ -747,6 +919,21 @@ impl MessagingUi {
 										next_level,
 									));
 							}
+							let hide_non_video = self.voice_stage.hide_non_video;
+							let hide_btn = popout_header_button(
+								ui,
+								crate::icons::Icon::EyeSlash,
+								"Hide Non-Video",
+								hide_non_video,
+								if hide_non_video {
+									"Show audio-only participants in the stage"
+								} else {
+									"Hide audio-only participants while video or streams are active"
+								},
+							);
+							if hide_btn.clicked() {
+								self.voice_stage.hide_non_video = !hide_non_video;
+							}
 							ui.with_layout(
 								egui::Layout::left_to_right(egui::Align::Center),
 								|ui| {
@@ -841,7 +1028,7 @@ impl MessagingUi {
 		let guild = call.guild;
 		let call_request = call.request;
 		let watching = call.watching;
-		let local_camera = call.camera;
+		let local_camera = call.camera && !self.voice_stage.hide_self_camera_preview;
 		let has_video = (watching.is_some() && self.voice_stream_view.is_some())
 			|| (self.screen.context == Some((state.generation, channel, call_request))
 				&& self.screen.busy
@@ -1321,6 +1508,46 @@ impl MessagingUi {
 			.show(|ui| {
 				ui.set_width(220.0);
 				let id = entry.participant.user.0;
+				let focus_key = StageFocus::Participant(entry.participant.user);
+				let pinned = self.voice_stage.pinned_tile == Some(focus_key);
+				if ui
+					.button(if pinned {
+						"Unpin from Stage"
+					} else {
+						"Pin to Stage"
+					})
+					.on_hover_text(if pinned {
+						"Return this participant tile to the grid"
+					} else {
+						"Keep this participant tile spotlighted in the main stage slot"
+					})
+					.clicked()
+				{
+					self.voice_stage.toggle_pin(focus_key);
+					if pinned && self.voice_focus == Some(focus_key) {
+						self.voice_focus = None;
+					}
+					ui.close();
+				}
+				let is_own = state.user.as_ref().is_some_and(|own| own.id.0 == id);
+				if is_own && self.own_camera_active(state, entry.channel) {
+					let hidden = self.voice_stage.hide_self_camera_preview;
+					if ui
+						.button(if hidden {
+							"Show My Camera Preview"
+						} else {
+							"Hide My Camera Preview"
+						})
+						.on_hover_text(
+							"Hide or show your local camera tile without turning off your camera for others",
+						)
+						.clicked()
+					{
+						self.voice_stage.hide_self_camera_preview = !hidden;
+						ui.close();
+					}
+				}
+				ui.separator();
 				if let Some(call) = state
 					.voice
 					.active
@@ -2229,7 +2456,8 @@ impl MessagingUi {
 		} else {
 			1.0
 		};
-		let full = connected && self.voice_focus.is_some() && !self.voice_focus_participants;
+		let full =
+			connected && self.active_stage_focus().is_some() && !self.voice_focus_participants;
 		let body = if full {
 			rect
 		} else {
@@ -2354,6 +2582,68 @@ impl MessagingUi {
 		tiles
 	}
 
+	fn own_camera_active(&self, state: &State, channel: Id) -> bool {
+		state.voice.active.as_ref().is_some_and(|call| {
+			call.channel == channel && call.camera && call.phase != Phase::Failed
+		})
+	}
+
+	fn tile_is_video_source(&self, state: &State, channel: Id, tile: &Tile<'_>) -> bool {
+		match tile {
+			Tile::LocalScreen | Tile::Stream(_) => true,
+			Tile::Participant(entry) => {
+				if self
+					.power_modules
+					.is_enabled(model::PowerModuleId::DisableCameras)
+				{
+					return false;
+				}
+				let own = state
+					.user
+					.as_ref()
+					.is_some_and(|user| user.id == entry.participant.user);
+				if own {
+					self.own_camera_active(state, channel)
+				} else {
+					entry.participant.video || self.remote_texture(entry.participant.user).is_some()
+				}
+			}
+		}
+	}
+
+	/// Applies `Hide My Camera Preview` and `Hide Non-Video Participants` filters to stage tiles.
+	///
+	/// Returns `(visible_tiles, hidden_audio_only_count, self_camera_preview_hidden)`.
+	fn visible_stage_tiles<'a>(
+		&self,
+		state: &State,
+		channel: Id,
+		entries: &'a [RosterEntry],
+	) -> (Vec<Tile<'a>>, usize, bool) {
+		let mut tiles = self.stage_tiles(state, channel, entries);
+		let own_id = state.user.as_ref().map(|user| user.id);
+		let self_preview_hidden =
+			self.voice_stage.hide_self_camera_preview && self.own_camera_active(state, channel);
+		if self_preview_hidden && let Some(own) = own_id {
+			tiles.retain(
+				|tile| !matches!(tile, Tile::Participant(entry) if entry.participant.user == own),
+			);
+		}
+		let has_video = tiles
+			.iter()
+			.any(|tile| self.tile_is_video_source(state, channel, tile));
+		let mut hidden_audio_only = 0usize;
+		if self.voice_stage.hide_non_video && has_video {
+			let pinned = self.voice_stage.pinned_tile;
+			let before = tiles.len();
+			tiles.retain(|tile| {
+				self.tile_is_video_source(state, channel, tile) || pinned == Some(tile.focus())
+			});
+			hidden_audio_only = before.saturating_sub(tiles.len());
+		}
+		(tiles, hidden_audio_only, self_preview_hidden)
+	}
+
 	/// True once any stage tile carries video or a live share, so the direct-message stage
 	/// can grow.
 	pub(super) fn stage_shows_video(&self, state: &State, channel: Id) -> bool {
@@ -2365,7 +2655,7 @@ impl MessagingUi {
 			})
 	}
 
-	/// Stage tiles: a best-fit grid, or one enlarged video with the rest in a strip below.
+	/// Stage tiles: a best-fit grid, or one enlarged video/pinned tile with the rest in a strip below.
 	///
 	/// `dm` drops the tile plates while no one shares video, matching Discord's
 	/// direct-message calls where idle participants are avatars on the stage.
@@ -2377,18 +2667,71 @@ impl MessagingUi {
 		entries: &[RosterEntry],
 		dm: bool,
 	) {
-		let tiles = self.stage_tiles(state, channel, entries);
+		let (tiles, hidden_audio_only, self_preview_hidden) =
+			self.visible_stage_tiles(state, channel, entries);
+		if hidden_audio_only > 0 || self_preview_hidden {
+			let colors = design::palette(ui);
+			ui.horizontal_wrapped(|ui| {
+				ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+				if hidden_audio_only > 0 {
+					let label = format!("+{hidden_audio_only} audio-only hidden");
+					let pill = ui.add_sized(
+						egui::vec2(0.0, 26.0),
+						egui::Button::new(
+							RichText::new(label).size(12.0).color(colors.text_strong),
+						)
+						.fill(colors.raised)
+						.stroke(egui::Stroke::new(1.0, colors.border))
+						.corner_radius(13),
+					);
+					if pill
+						.on_hover_cursor(egui::CursorIcon::PointingHand)
+						.on_hover_text("Click to show audio-only participants")
+						.clicked()
+					{
+						self.voice_stage.hide_non_video = false;
+					}
+				}
+				if self_preview_hidden {
+					let pill = ui.add_sized(
+						egui::vec2(0.0, 26.0),
+						egui::Button::new(
+							RichText::new("Camera preview hidden · Show")
+								.size(12.0)
+								.color(colors.accent),
+						)
+						.fill(colors.raised)
+						.stroke(egui::Stroke::new(1.0, colors.border))
+						.corner_radius(13),
+					);
+					if pill
+						.on_hover_cursor(egui::CursorIcon::PointingHand)
+						.on_hover_text(
+							"Your camera is still visible to others; click to show your local preview",
+						)
+						.clicked()
+					{
+						self.voice_stage.hide_self_camera_preview = false;
+					}
+				}
+			});
+			ui.add_space(6.0);
+		}
 		if tiles.is_empty() {
 			return;
 		}
-		// Focus survives only while that tile still shows video; Escape restores the grid
-		// once no modal, popup or foreground overlay owns it.
+		// Pinned tiles survive even without video; video focus survives while that tile still
+		// shows video. Escape restores the grid once no modal, popup or overlay owns it.
+		let mut pinned = self
+			.voice_stage
+			.pinned_tile
+			.filter(|pinned| tiles.iter().any(|tile| tile.focus() == *pinned));
 		let mut focus = self.voice_focus.filter(|focus| {
 			tiles
 				.iter()
 				.any(|tile| tile.focus() == *focus && self.tile_has_video(state, channel, tile))
 		});
-		if focus.is_some()
+		if (pinned.is_some() || focus.is_some())
 			&& ui.is_enabled()
 			&& !self.overlay_blocks_escape()
 			&& ui.ctx().memory(|memory| memory.top_modal_layer().is_none())
@@ -2397,9 +2740,13 @@ impl MessagingUi {
 				.ctx()
 				.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 		{
+			pinned = None;
 			focus = None;
+			self.voice_stage.video_pan = egui::Vec2::ZERO;
 		}
+		self.voice_stage.pinned_tile = pinned;
 		self.voice_focus = focus;
+		let effective_focus = pinned.or(focus);
 		// A live share turns the avatar-only DM stage into boxed tiles, as in Discord.
 		let video = tiles.iter().any(|tile| {
 			matches!(tile, Tile::Stream(_) | Tile::LocalScreen)
@@ -2411,7 +2758,7 @@ impl MessagingUi {
 			return;
 		}
 		let mut toggle = None;
-		if let Some(focus) = focus {
+		if let Some(focus) = effective_focus {
 			let index = tiles
 				.iter()
 				.position(|tile| tile.focus() == focus)
@@ -2490,7 +2837,13 @@ impl MessagingUi {
 			}
 		}
 		if let Some(focus) = toggle {
-			self.voice_focus = (self.voice_focus != Some(focus)).then_some(focus);
+			if self.voice_stage.pinned_tile == Some(focus) {
+				self.voice_stage.pinned_tile = None;
+				self.voice_focus = None;
+			} else {
+				self.voice_focus = (self.voice_focus != Some(focus)).then_some(focus);
+			}
+			self.voice_stage.video_pan = egui::Vec2::ZERO;
 		}
 	}
 
@@ -2526,6 +2879,7 @@ impl MessagingUi {
 					.is_some_and(|user| user.id == entry.participant.user);
 				if own {
 					self.voice_camera_preview.is_some()
+						&& !self.voice_stage.hide_self_camera_preview
 						&& state.voice.active.as_ref().is_some_and(|call| {
 							call.channel == channel && call.camera && call.phase != Phase::Failed
 						})
@@ -2534,6 +2888,272 @@ impl MessagingUi {
 				}
 			}
 		}
+	}
+
+	fn tile_video_dimensions(
+		&self,
+		state: &State,
+		channel: Id,
+		tile: &Tile<'_>,
+	) -> Option<(egui::Vec2, bool)> {
+		match tile {
+			Tile::LocalScreen => self
+				.screen
+				.preview
+				.as_ref()
+				.map(|texture| (texture.resolution_vec2(), false)),
+			Tile::Stream(streamer) if self.watching(state, channel, *streamer) => self
+				.voice_stream_view
+				.as_ref()
+				.map(|texture| (texture.size, false)),
+			Tile::Participant(entry) => {
+				let own = state
+					.user
+					.as_ref()
+					.is_some_and(|user| user.id == entry.participant.user);
+				if own && self.own_camera_active(state, channel) {
+					self.voice_camera_preview
+						.as_ref()
+						.map(|texture| (texture.resolution_vec2(), true))
+				} else if entry.participant.video {
+					self.remote_texture(entry.participant.user)
+						.map(|texture| (texture.size, false))
+				} else {
+					None
+				}
+			}
+			_ => None,
+		}
+	}
+
+	/// Floating `Fit` / `Cover` / `1.5×` / `2.0×` selector for focused or fullscreen video tiles.
+	/// Returns `true` if the user clicked any mode button (so the parent tile ignores that click).
+	fn video_scale_selector(
+		&mut self,
+		ui: &mut egui::Ui,
+		rect: egui::Rect,
+		fullscreen: bool,
+	) -> bool {
+		if rect.width() < 240.0 || rect.height() < 96.0 {
+			return false;
+		}
+		let colors = design::palette(ui);
+		let btn_h = 26.0;
+		let btn_w = 46.0;
+		let gap = 4.0;
+		let total_w = btn_w * VideoScaleMode::ALL.len() as f32
+			+ gap * (VideoScaleMode::ALL.len() - 1) as f32
+			+ 8.0;
+		let right_offset = if fullscreen { 64.0 } else { 44.0 };
+		let bar_rect = egui::Rect::from_min_size(
+			egui::pos2(
+				(rect.right() - right_offset - total_w).max(rect.left() + 8.0),
+				rect.top() + 8.0,
+			),
+			egui::vec2(total_w, btn_h + 6.0),
+		);
+		ui.painter()
+			.rect_filled(bar_rect, 8, colors.base.gamma_multiply(0.88));
+		ui.painter().rect_stroke(
+			bar_rect,
+			8,
+			egui::Stroke::new(1.0, colors.border),
+			egui::StrokeKind::Inside,
+		);
+		let mut consumed = false;
+		let mut x = bar_rect.left() + 4.0;
+		let y = bar_rect.top() + 3.0;
+		for mode in VideoScaleMode::ALL {
+			let b_rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(btn_w, btn_h));
+			x += btn_w + gap;
+			let active = self.voice_stage.video_scale_mode == mode;
+			let resp = ui.interact(
+				b_rect,
+				ui.scope_id().with(("video-scale-mode", mode.label())),
+				egui::Sense::click(),
+			);
+			let fill = if active {
+				colors.accent
+			} else if resp.hovered() {
+				colors.hover
+			} else {
+				colors.raised
+			};
+			let fg = if active {
+				colors.accent_text
+			} else {
+				colors.text_strong
+			};
+			ui.painter().rect_filled(b_rect, 6, fill);
+			ui.painter().text(
+				b_rect.center(),
+				egui::Align2::CENTER_CENTER,
+				mode.label(),
+				egui::FontId::new(11.5, design::medium_family(ui.ctx())),
+				fg,
+			);
+			resp.widget_info(|| {
+				egui::WidgetInfo::labeled(
+					egui::Role::Button,
+					true,
+					format!("Video scale: {}", mode.label()),
+				)
+			});
+			if resp
+				.on_hover_cursor(egui::CursorIcon::PointingHand)
+				.on_hover_text(match mode {
+					VideoScaleMode::Fit => "Fit whole video inside the frame",
+					VideoScaleMode::Cover => "Crop edges to fill the frame",
+					VideoScaleMode::Zoom150 => "Zoom 1.5× (drag video to pan)",
+					VideoScaleMode::Zoom200 => "Zoom 2.0× (drag video to pan)",
+				})
+				.clicked()
+			{
+				self.voice_stage.set_scale_mode(mode);
+				consumed = true;
+			}
+		}
+		consumed
+	}
+
+	/// Top-right Pin / Spotlight and (on local camera tile) Hide Self Preview overlay buttons.
+	/// Returns `true` if any overlay button was clicked.
+	fn tile_corner_actions(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &State,
+		channel: Id,
+		tile: &Tile<'_>,
+		rect: egui::Rect,
+		compact: bool,
+	) -> bool {
+		if rect.width() < 64.0 || rect.height() < 48.0 {
+			return false;
+		}
+		let focus_key = tile.focus();
+		let pinned = self.voice_stage.pinned_tile == Some(focus_key);
+		let is_own_camera = matches!(tile, Tile::Participant(entry) if state
+			.user
+			.as_ref()
+			.is_some_and(|u| u.id == entry.participant.user)
+			&& self.own_camera_active(state, channel));
+		let pointer_over = ui.rect_contains_pointer(rect);
+		if !pinned && !pointer_over {
+			return false;
+		}
+		let colors = design::palette(ui);
+		let btn_size = if compact { 24.0 } else { 28.0 };
+		let margin = if compact { 5.0 } else { 8.0 };
+		let mut right = rect.right() - margin;
+		let top = rect.top() + margin;
+		let mut consumed = false;
+
+		let pin_rect = egui::Rect::from_min_size(
+			egui::pos2(right - btn_size, top),
+			egui::Vec2::splat(btn_size),
+		);
+		right -= btn_size + 4.0;
+		let pin_resp = ui.interact(
+			pin_rect,
+			ui.scope_id().with(("voice-tile-pin", tile.key())),
+			egui::Sense::click(),
+		);
+		let pin_fill = if pinned {
+			colors.accent
+		} else if pin_resp.hovered() {
+			colors.hover
+		} else {
+			colors.raised.gamma_multiply(0.92)
+		};
+		let pin_fg = if pinned {
+			colors.accent_text
+		} else {
+			colors.text_strong
+		};
+		ui.painter().rect_filled(pin_rect, 6, pin_fill);
+		ui.painter().rect_stroke(
+			pin_rect,
+			6,
+			egui::Stroke::new(1.0, colors.border),
+			egui::StrokeKind::Inside,
+		);
+		crate::icons::paint(
+			ui.painter(),
+			crate::icons::Icon::Pin,
+			pin_rect.shrink(5.0),
+			pin_fg,
+		);
+		pin_resp.widget_info(|| {
+			egui::WidgetInfo::labeled(
+				egui::Role::Button,
+				true,
+				if pinned {
+					"Unpin participant"
+				} else {
+					"Pin participant"
+				},
+			)
+		});
+		if pin_resp
+			.on_hover_cursor(egui::CursorIcon::PointingHand)
+			.on_hover_text(if pinned {
+				"Unpin from main stage slot"
+			} else {
+				"Pin / spotlight in main stage slot"
+			})
+			.clicked()
+		{
+			self.voice_stage.toggle_pin(focus_key);
+			if pinned && self.voice_focus == Some(focus_key) {
+				self.voice_focus = None;
+			}
+			consumed = true;
+		}
+
+		if is_own_camera && pointer_over && right - btn_size > rect.left() + margin {
+			let hide_rect = egui::Rect::from_min_size(
+				egui::pos2(right - btn_size, top),
+				egui::Vec2::splat(btn_size),
+			);
+			let hide_resp = ui.interact(
+				hide_rect,
+				ui.scope_id().with(("voice-tile-hide-self", tile.key())),
+				egui::Sense::click(),
+			);
+			let hide_fill = if hide_resp.hovered() {
+				colors.hover
+			} else {
+				colors.raised.gamma_multiply(0.92)
+			};
+			ui.painter().rect_filled(hide_rect, 6, hide_fill);
+			ui.painter().rect_stroke(
+				hide_rect,
+				6,
+				egui::Stroke::new(1.0, colors.border),
+				egui::StrokeKind::Inside,
+			);
+			crate::icons::paint(
+				ui.painter(),
+				crate::icons::Icon::EyeSlash,
+				hide_rect.shrink(5.0),
+				colors.text_strong,
+			);
+			hide_resp.widget_info(|| {
+				egui::WidgetInfo::labeled(egui::Role::Button, true, "Hide My Camera Preview")
+			});
+			if hide_resp
+				.on_hover_cursor(egui::CursorIcon::PointingHand)
+				.on_hover_text(
+					"Hide your self-view camera tile locally (others still see your camera)",
+				)
+				.clicked()
+			{
+				self.voice_stage.hide_self_camera_preview = true;
+				consumed = true;
+			}
+		}
+
+		consumed
 	}
 
 	/// One stage tile. Returns its focus key when a video tile is clicked to enlarge or restore.
@@ -2549,10 +3169,13 @@ impl MessagingUi {
 		focused: bool,
 	) -> Option<StageFocus> {
 		let has_video = self.tile_has_video(state, channel, tile);
+		let zoomed_drag = focused && has_video && self.voice_stage.video_scale_mode.is_zoomed();
 		let response = ui.interact(
 			rect,
 			ui.scope_id().with(("voice-tile", tile.key())),
-			if has_video || matches!(tile, Tile::Participant(_) | Tile::Stream(_)) {
+			if zoomed_drag {
+				egui::Sense::click_and_drag()
+			} else if has_video || matches!(tile, Tile::Participant(_) | Tile::Stream(_)) {
 				egui::Sense::click()
 			} else {
 				egui::Sense::hover()
@@ -2561,16 +3184,38 @@ impl MessagingUi {
 		if !ui.is_rect_visible(rect) {
 			return None;
 		}
+		if zoomed_drag
+			&& let Some((image_size, mirror)) = self.tile_video_dimensions(state, channel, tile)
+		{
+			if response.dragged() {
+				let delta = response.drag_delta();
+				let fit_scale = (rect.width() / image_size.x).min(rect.height() / image_size.y);
+				let scaled =
+					image_size * (fit_scale * self.voice_stage.video_scale_mode.zoom_factor());
+				if scaled.x > 0.0 && scaled.y > 0.0 {
+					let sign_x = if mirror { 1.0 } else { -1.0 };
+					let next = self.voice_stage.video_pan
+						+ egui::vec2(sign_x * delta.x / scaled.x, -delta.y / scaled.y);
+					self.voice_stage.video_pan = self
+						.voice_stage
+						.video_scale_mode
+						.clamp_pan(rect, image_size, next);
+				}
+			}
+			if response.double_clicked() {
+				self.voice_stage.video_pan = egui::Vec2::ZERO;
+			}
+		}
 		let compact = rect.height() < 132.0;
 		let hint = match tile {
 			Tile::LocalScreen => {
-				self.screen_tile(ui, rect, compact);
+				self.screen_tile(ui, rect, compact, focused);
 				self.screen
 					.capture_status
 					.unwrap_or("Your screen · local preview")
 			}
 			Tile::Stream(streamer) if has_video => {
-				self.stream_tile(ui, state, rect, channel, *streamer, false);
+				self.stream_tile(ui, state, rect, channel, *streamer, false, focused);
 				egui::Popup::context_menu(&response)
 					.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 					.show(|ui| {
@@ -2610,13 +3255,20 @@ impl MessagingUi {
 				"Join this voice channel before watching"
 			}
 			Tile::Participant(entry) => {
-				self.participant_tile(ui, state, entry, rect, frameless, compact);
+				self.participant_tile(ui, state, entry, rect, frameless, compact, focused);
 				self.voice_participant_menu(&response, state, entry);
 				""
 			}
 		};
+		let mut overlay_consumed = false;
+		if focused && has_video {
+			overlay_consumed |= self.video_scale_selector(ui, rect, false);
+		}
+		overlay_consumed |= self.tile_corner_actions(ui, state, channel, tile, rect, compact);
 		if has_video {
-			let label = if focused {
+			let label = if zoomed_drag {
+				"Drag to pan · double-click to center · Escape to exit"
+			} else if focused {
 				"Click or press Escape to return to the grid"
 			} else {
 				"Click to enlarge"
@@ -2627,17 +3279,26 @@ impl MessagingUi {
 			} else {
 				format!("{hint} · {label}")
 			};
-			if response.clicked() {
+			if !overlay_consumed && response.clicked() && !zoomed_drag {
 				return Some(tile.focus());
 			}
-			response.on_hover_text(hover);
+			if zoomed_drag {
+				let cursor = if response.dragged() {
+					egui::CursorIcon::Grabbing
+				} else {
+					egui::CursorIcon::Grab
+				};
+				response.on_hover_cursor(cursor).on_hover_text(hover);
+			} else {
+				response.on_hover_text(hover);
+			}
 		} else if !hint.is_empty() {
 			response.on_hover_text(hint);
 		}
 		None
 	}
 
-	fn screen_tile(&self, ui: &mut egui::Ui, rect: egui::Rect, compact: bool) {
+	fn screen_tile(&self, ui: &mut egui::Ui, rect: egui::Rect, compact: bool, focused: bool) {
 		if self.screen.preview_paused {
 			Self::paint_paused_preview(ui, rect);
 			return;
@@ -2647,12 +3308,25 @@ impl MessagingUi {
 			.preview
 			.as_ref()
 			.map(|texture| {
-				let content = fit_rect(rect, texture.resolution_vec2());
-				ui.put(
-					content,
-					egui::Image::from_texture((texture.id(), content.size())).corner_radius(8),
-				);
-				content
+				let mode = if focused {
+					self.voice_stage.video_scale_mode
+				} else {
+					VideoScaleMode::Fit
+				};
+				let pan = if focused {
+					self.voice_stage.video_pan
+				} else {
+					egui::Vec2::ZERO
+				};
+				paint_scaled_video(
+					ui,
+					rect,
+					texture.id(),
+					texture.resolution_vec2(),
+					mode,
+					pan,
+					false,
+				)
 			})
 			.unwrap_or(rect);
 		if !compact {
@@ -2696,6 +3370,7 @@ impl MessagingUi {
 	}
 
 	/// The screen share this device chose to watch: the latest decoded picture or a status.
+	#[allow(clippy::too_many_arguments)]
 	fn stream_tile(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -2704,17 +3379,23 @@ impl MessagingUi {
 		channel: Id,
 		streamer: Id,
 		overlay: bool,
+		focused: bool,
 	) {
 		let name = participant_user(state, channel, streamer)
 			.map_or_else(|| "Participant".to_owned(), |user| user.name.clone());
 		let content = match &self.voice_stream_view {
 			Some(texture) => {
-				let content = fit_rect(rect, texture.size);
-				ui.put(
-					content,
-					egui::Image::from_texture((texture.id, content.size())).corner_radius(8),
-				);
-				content
+				let mode = if focused {
+					self.voice_stage.video_scale_mode
+				} else {
+					VideoScaleMode::Fit
+				};
+				let pan = if focused {
+					self.voice_stage.video_pan
+				} else {
+					egui::Vec2::ZERO
+				};
+				paint_scaled_video(ui, rect, texture.id, texture.size, mode, pan, false)
 			}
 			None => {
 				ui.painter().rect_filled(rect, 8, TILE_FILL);
@@ -2958,6 +3639,7 @@ impl MessagingUi {
 		}
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	fn participant_tile(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -2966,6 +3648,7 @@ impl MessagingUi {
 		rect: egui::Rect,
 		frameless: bool,
 		compact: bool,
+		focused: bool,
 	) {
 		let size = rect.size();
 		let (user, name) = resolve_member(state, entry);
@@ -2988,7 +3671,10 @@ impl MessagingUi {
 		// The local preview is mirrored like a webcam; remote cameras fill the tile edge to edge.
 		let video = if cameras_disabled {
 			None
-		} else if own && call.is_some_and(|call| call.camera) {
+		} else if own
+			&& call.is_some_and(|call| call.camera)
+			&& !self.voice_stage.hide_self_camera_preview
+		{
 			self.voice_camera_preview
 				.as_ref()
 				.map(|texture| (texture.id(), texture.resolution_vec2(), true))
@@ -3002,7 +3688,19 @@ impl MessagingUi {
 			ui.painter().rect_filled(rect, 8, TILE_FILL);
 		}
 		if let Some((id, image, mirror)) = video {
-			cover_image(ui, rect, id, image, mirror);
+			if focused {
+				paint_scaled_video(
+					ui,
+					rect,
+					id,
+					image,
+					self.voice_stage.video_scale_mode,
+					self.voice_stage.video_pan,
+					mirror,
+				);
+			} else {
+				cover_image(ui, rect, id, image, mirror);
+			}
 		}
 		let full_vc_pfp = self
 			.power_modules
@@ -4303,6 +5001,13 @@ impl MessagingUi {
 				design::hint(ui, self.camera_test_status);
 			}
 		}
+		ui.add_space(6.0);
+		design::switch(
+			ui,
+			"Hide my camera preview locally",
+			Some("Hides your self-view camera tile without turning off your camera for others."),
+			&mut self.voice_stage.hide_self_camera_preview,
+		);
 	}
 
 	fn camera_settings_popup(&mut self, trigger: &egui::Response, demo: bool) {
@@ -4869,14 +5574,15 @@ impl MessagingUi {
 		let muted = self.voice_muted || deafened || !can_speak;
 		let controls = self.controls_enabled(state);
 		let voice_toggles = controls || state.demo;
-		let focused = self.voice_focus.is_some();
+		let active_focus = self.active_stage_focus();
+		let focused = active_focus.is_some();
 		let screen_focused = matches!(
-			self.voice_focus,
+			active_focus,
 			Some(StageFocus::LocalScreen | StageFocus::Stream(_))
 		);
 		// Discord's call bar: microphone and camera with their device menus, then share and
 		// more, then the red action; view actions sit at the right edge.
-		let watched = match self.voice_focus {
+		let watched = match active_focus {
 			Some(StageFocus::Stream(user)) if call.watching == Some(user) => Some(user),
 			_ => None,
 		};
@@ -4886,11 +5592,13 @@ impl MessagingUi {
 		let show_fullscreen = screen_focused && !in_popout;
 		let show_popout = !in_popout && phase != Phase::Failed;
 		let show_voice_mode = !in_popout && phase != Phase::Failed;
+		let show_hide_non_video = phase != Phase::Failed;
 		let actions = 2.0 * 48.0;
 		let essential = 2.0 * 48.0 + BAR_GAP + HANG_UP;
 		let side = [
 			watched.is_some(),
 			focused,
+			show_hide_non_video,
 			show_fullscreen,
 			show_popout,
 			show_voice_mode,
@@ -5072,6 +5780,26 @@ impl MessagingUi {
 								deafen_clicked = true;
 								ui.close();
 							}
+							ui.separator();
+							if ui
+								.checkbox(
+									&mut self.voice_stage.hide_non_video,
+									"Hide Non-Video Participants",
+								)
+								.clicked()
+							{
+								ui.close();
+							}
+							if camera
+								&& ui
+									.checkbox(
+										&mut self.voice_stage.hide_self_camera_preview,
+										"Hide My Camera Preview",
+									)
+									.clicked()
+							{
+								ui.close();
+							}
 						});
 				}
 			});
@@ -5137,9 +5865,8 @@ impl MessagingUi {
 			let fullscreen = fullscreen_control(&mut view, STAGE_TEXT);
 			if fullscreen.clicked() {
 				let previous = view.input(|input| input.viewport().fullscreen.unwrap_or(false));
-				self.voice_fullscreen = self
-					.voice_focus
-					.map(|focus| (focus, view.ctx().clone(), previous, fullscreen.id));
+				self.voice_fullscreen =
+					active_focus.map(|focus| (focus, view.ctx().clone(), previous, fullscreen.id));
 				self.voice_fullscreen_request = Some(true);
 			}
 		}
@@ -5171,6 +5898,30 @@ impl MessagingUi {
 			.clicked()
 			{
 				voice_mode_toggled = true;
+			}
+		}
+		if show_hide_non_video && side_shown {
+			let hiding = self.voice_stage.hide_non_video;
+			if control(
+				&mut view,
+				crate::icons::Icon::EyeSlash,
+				40.0,
+				true,
+				if hiding { colors.accent } else { STAGE_TEXT },
+				if hiding {
+					"Show Non-Video Participants"
+				} else {
+					"Hide Non-Video Participants"
+				},
+				if hiding {
+					"Show audio-only participants in the voice stage"
+				} else {
+					"Hide audio-only participants when camera or screen-share video is active"
+				},
+			)
+			.clicked()
+			{
+				self.voice_stage.hide_non_video = !hiding;
 			}
 		}
 		if focused && side_shown {
@@ -5411,7 +6162,7 @@ impl MessagingUi {
 						};
 						// An enlarged video fills the whole stage under the hover chrome, like
 						// Discord; the grid keeps clear of the header and the call bar.
-						let body = if self.voice_focus.is_some() {
+						let body = if self.active_stage_focus().is_some() {
 							egui::Rect::from_min_max(
 								rect.min,
 								egui::pos2(
@@ -5444,7 +6195,7 @@ impl MessagingUi {
 							true,
 						);
 						self.voice_chrome_hidden = 0.0;
-						if self.voice_focus.is_some() {
+						if self.active_stage_focus().is_some() {
 							chrome_shade(ui, rect, 72.0, true, reveal);
 							chrome_shade(ui, rect, 96.0, false, reveal);
 						}
@@ -5765,6 +6516,7 @@ impl MessagingUi {
 		let channel_id = call.channel;
 		let guild_id = call.guild;
 		let camera = call.camera;
+		let watching_stream = call.watching.is_some();
 		let connected = matches!(phase, Phase::Connected | Phase::Waiting);
 		let error = call.error;
 		let reconnecting = call.reconnecting;
@@ -5809,6 +6561,8 @@ impl MessagingUi {
 				.is_enabled(model::PowerModuleId::WhosWatching);
 		let bar_viewers = self.screen.viewers;
 		let bar_viewer_ids = self.screen.viewer_ids.clone();
+		let rtc_video_active =
+			camera || watching_stream || self.screen.sharing || !self.voice_remote_video.is_empty();
 		egui::Frame::new()
 			.inner_margin(egui::Margin {
 				left: 8,
@@ -5847,7 +6601,21 @@ impl MessagingUi {
 							true,
 							crate::i18n::translate("voice-connection-title"),
 						));
-						self.voice_latency.popup(connection.on_hover_cursor(egui::CursorIcon::PointingHand));
+						let rtc_info = crate::voice_latency::RtcConnectionInfo {
+							endpoint: self
+								.voice_rtc_endpoint
+								.as_deref()
+								.or(state.demo.then_some("synthetic.discord.media")),
+							audio_codec: crate::voice_latency::DEFAULT_AUDIO_CODEC,
+							video_codec: rtc_video_active.then_some("H264"),
+							transport_cipher: crate::voice_latency::DEFAULT_TRANSPORT_CIPHER,
+							dave_privacy_code: self.voice_privacy_code.as_deref(),
+							packet_loss_tenths: None,
+						};
+						self.voice_latency.popup(
+							connection.on_hover_cursor(egui::CursorIcon::PointingHand),
+							&rtc_info,
+						);
 					}
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 						ui.spacing_mut().item_spacing.x = 2.0;
@@ -6569,6 +7337,29 @@ fn fit_rect(rect: egui::Rect, image: egui::Vec2) -> egui::Rect {
 	egui::Rect::from_center_size(rect.center(), size)
 }
 
+/// Paints a video/stream texture inside `rect` according to [`VideoScaleMode`], `pan`, and `mirror`.
+fn paint_scaled_video(
+	ui: &mut egui::Ui,
+	rect: egui::Rect,
+	id: egui::TextureId,
+	image: egui::Vec2,
+	mode: VideoScaleMode,
+	pan: egui::Vec2,
+	mirror: bool,
+) -> egui::Rect {
+	if image.x <= 0.0 || image.y <= 0.0 {
+		return rect;
+	}
+	let (dest, uv) = mode.uv_and_rect(rect, image, pan, mirror);
+	ui.put(
+		dest,
+		egui::Image::from_texture((id, dest.size()))
+			.uv(uv)
+			.corner_radius(8),
+	);
+	dest
+}
+
 /// Fill the tile edge to edge, cropping the overflow (Discord's camera framing).
 fn cover_image(
 	ui: &mut egui::Ui,
@@ -6577,23 +7368,14 @@ fn cover_image(
 	image: egui::Vec2,
 	mirror: bool,
 ) {
-	if image.x <= 0.0 || image.y <= 0.0 {
-		return;
-	}
-	let scale = (rect.width() / image.x).max(rect.height() / image.y);
-	let shown = egui::vec2(
-		(rect.width() / (image.x * scale)).min(1.0),
-		(rect.height() / (image.y * scale)).min(1.0),
-	);
-	let mut uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), shown);
-	if mirror {
-		std::mem::swap(&mut uv.min.x, &mut uv.max.x);
-	}
-	ui.put(
+	let _ = paint_scaled_video(
+		ui,
 		rect,
-		egui::Image::from_texture((id, rect.size()))
-			.uv(uv)
-			.corner_radius(8),
+		id,
+		image,
+		VideoScaleMode::Cover,
+		egui::Vec2::ZERO,
+		mirror,
 	);
 }
 
@@ -9805,5 +10587,164 @@ mod tests {
 		assert!(view.voice_user_volumes().contains(&(7, 400)));
 		view.set_voice_user_volume(Id(9), 999);
 		assert!(view.voice_user_volumes().contains(&(9, 500)));
+	}
+
+	#[test]
+	fn hide_non_video_filters_audio_only_tiles_only_when_video_tiles_exist() {
+		let mut state = test_support::voice_demo_state();
+		let channel = state.voice.active.as_ref().unwrap().channel;
+		state.voice.active.as_mut().unwrap().phase = Phase::Connected;
+		state.voice.active.as_mut().unwrap().camera = false;
+		state.voice.active.as_mut().unwrap().watching = None;
+		for entry in &mut state.voice.roster {
+			if entry.channel == channel {
+				entry.participant.video = false;
+				entry.participant.streaming = false;
+			}
+		}
+		if let Some(call) = state.voice.active.as_mut() {
+			for p in &mut call.participants {
+				p.video = false;
+				p.streaming = false;
+			}
+		}
+		let entries = stage_participants(&state, channel);
+		assert!(entries.len() >= 2, "expected multiple demo participants");
+
+		let mut view = MessagingUi::default();
+		view.voice_stage.hide_non_video = true;
+
+		// No video or streams active: audio-only tiles must NOT be hidden.
+		let (visible, hidden, self_hidden) = view.visible_stage_tiles(&state, channel, &entries);
+		assert_eq!(hidden, 0);
+		assert!(!self_hidden);
+		assert_eq!(visible.len(), entries.len());
+
+		// Turn on camera for one remote participant -> non-video tiles are filtered out.
+		let remote_id = entries
+			.iter()
+			.find(|e| {
+				state
+					.user
+					.as_ref()
+					.is_none_or(|u| u.id != e.participant.user)
+			})
+			.unwrap()
+			.participant
+			.user;
+		let other_id = entries
+			.iter()
+			.find(|e| e.participant.user != remote_id)
+			.unwrap()
+			.participant
+			.user;
+		for entry in &mut state.voice.roster {
+			if entry.channel == channel && entry.participant.user == remote_id {
+				entry.participant.video = true;
+			}
+		}
+		let entries_with_video = stage_participants(&state, channel);
+		let (visible, hidden, _) = view.visible_stage_tiles(&state, channel, &entries_with_video);
+		assert_eq!(visible.len(), 1);
+		assert_eq!(hidden, entries_with_video.len() - 1);
+		assert_eq!(visible[0].focus(), StageFocus::Participant(remote_id));
+
+		// Pinning an audio-only participant keeps them visible even when Hide Non-Video is on.
+		view.voice_stage
+			.toggle_pin(StageFocus::Participant(other_id));
+		let (visible_pinned, hidden_pinned, _) =
+			view.visible_stage_tiles(&state, channel, &entries_with_video);
+		assert_eq!(visible_pinned.len(), 2);
+		assert_eq!(hidden_pinned, entries_with_video.len() - 2);
+
+		// Logout clears session stage view state cleanly.
+		view.clear();
+		assert_eq!(view.voice_stage, StageViewState::default());
+	}
+
+	#[test]
+	fn video_scale_mode_computes_fit_cover_and_zoom_uv_rects_with_clamped_pan() {
+		let square = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 800.0));
+		let hd = egui::vec2(1600.0, 900.0);
+
+		// Fit: full [0..1] UV and letterboxed 800x450 destination rect.
+		let (dest, uv) = VideoScaleMode::Fit.uv_and_rect(square, hd, egui::Vec2::ZERO, false);
+		assert!((dest.width() - 800.0).abs() < 0.01);
+		assert!((dest.height() - 450.0).abs() < 0.01);
+		assert_eq!(
+			uv,
+			egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+		);
+
+		// Cover: fills 800x800 container and crops horizontal UVs symmetrically to 9/16 = 0.5625.
+		let (dest, uv) = VideoScaleMode::Cover.uv_and_rect(square, hd, egui::Vec2::ZERO, false);
+		assert_eq!(dest, square);
+		assert!((uv.width() - 0.5625).abs() < 0.001, "uv={uv:?}");
+		assert!((uv.height() - 1.0).abs() < 0.001, "uv={uv:?}");
+		assert!((uv.center().x - 0.5).abs() < 0.001);
+
+		// Zoom150 / Zoom200 on matching 16:9 container shrink UV spans to 2/3 and 1/2.
+		let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+		let (dest150, uv150) =
+			VideoScaleMode::Zoom150.uv_and_rect(wide, hd, egui::Vec2::ZERO, false);
+		assert_eq!(dest150, wide);
+		assert!((uv150.width() - (2.0 / 3.0)).abs() < 0.001);
+		assert!((uv150.height() - (2.0 / 3.0)).abs() < 0.001);
+
+		// Excessive pan clamps cleanly within [0.0, 1.0].
+		let (dest200, uv200) =
+			VideoScaleMode::Zoom200.uv_and_rect(wide, hd, egui::vec2(5.0, -5.0), false);
+		assert_eq!(dest200, wide);
+		assert!((uv200.width() - 0.5).abs() < 0.001);
+		assert!((uv200.height() - 0.5).abs() < 0.001);
+		assert!((uv200.max.x - 1.0).abs() < 0.001);
+		assert!((uv200.min.y - 0.0).abs() < 0.001);
+
+		// Mirroring flips horizontal UV endpoints.
+		let (_, mirrored_uv) = VideoScaleMode::Fit.uv_and_rect(wide, hd, egui::Vec2::ZERO, true);
+		assert_eq!(mirrored_uv.min.x, 1.0);
+		assert_eq!(mirrored_uv.max.x, 0.0);
+	}
+
+	#[test]
+	fn hide_my_camera_preview_keeps_local_camera_active_while_hiding_self_tile() {
+		let mut state = test_support::voice_demo_state();
+		let channel = state.voice.active.as_ref().unwrap().channel;
+		let own_id = state.user.as_ref().unwrap().id;
+		state.voice.active.as_mut().unwrap().phase = Phase::Connected;
+		state.voice.active.as_mut().unwrap().camera = true;
+
+		let entries = stage_participants(&state, channel);
+		assert!(
+			entries.iter().any(|e| e.participant.user == own_id),
+			"own participant should be in roster"
+		);
+
+		let mut view = MessagingUi::default();
+		view.voice_stage.hide_self_camera_preview = true;
+
+		let (visible, _, self_hidden) = view.visible_stage_tiles(&state, channel, &entries);
+		assert!(self_hidden);
+		assert!(
+			state.voice.active.as_ref().unwrap().camera,
+			"hiding local preview must NOT turn off camera transmission for others"
+		);
+		assert!(
+			!visible
+				.iter()
+				.any(|tile| tile.focus() == StageFocus::Participant(own_id)),
+			"local self-view tile must be hidden when Hide My Camera Preview is enabled"
+		);
+
+		// Disabling the toggle restores the self-view tile.
+		view.voice_stage.hide_self_camera_preview = false;
+		let (restored, _, self_hidden) = view.visible_stage_tiles(&state, channel, &entries);
+		assert!(!self_hidden);
+		assert!(
+			restored
+				.iter()
+				.any(|tile| tile.focus() == StageFocus::Participant(own_id)),
+			"self-view tile must reappear when Hide My Camera Preview is turned off"
+		);
 	}
 }
