@@ -1000,9 +1000,11 @@ impl Avatars {
 		}
 		response
 	}
-	/// Whether GIFs animate right now: animation is on and the window has focus.
+	/// Whether GIFs animate right now: animation is on, reduced motion is off, and the window has focus.
 	pub(crate) fn gifs_playing(&self, ctx: &egui::Context) -> bool {
-		self.animate_gifs && ctx.input(|input| input.focused)
+		self.animate_gifs
+			&& !crate::power_modules::reduced_motion(ctx)
+			&& ctx.input(|input| input.focused)
 	}
 	/// Picker preview texture; a small GIF preview plays, never the full-size original.
 	/// Synthetic previews are painted locally.
@@ -1349,6 +1351,7 @@ impl Avatars {
 		hovered: bool,
 	) -> Option<TextureHandle> {
 		if !self.animate_gifs
+			|| crate::power_modules::reduced_motion(ctx)
 			|| !ctx.input(|input| input.focused)
 			|| !(hovered || self.avatar_animation || !is_animated_profile_or_avatar_key(key))
 		{

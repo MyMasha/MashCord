@@ -1738,6 +1738,7 @@ pub fn viewer(
 									},
 								);
 								if attachment.id != Id(0)
+									&& crate::power_modules::developer_mode(ui.ctx())
 									&& toolbar_menu_item(
 										ui,
 										Icon::Copy,

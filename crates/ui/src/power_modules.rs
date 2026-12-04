@@ -30,6 +30,38 @@ pub fn config(ctx: &egui::Context) -> Arc<PowerModulesConfig> {
 	})
 }
 
+/// Whether global Reduced Motion is active for this frame.
+pub fn reduced_motion(ctx: &egui::Context) -> bool {
+	enabled(ctx, PowerModuleId::ReducedMotion)
+}
+
+/// Whether Developer Mode (Copy ID actions in context menus) is active for this frame.
+pub fn developer_mode(ctx: &egui::Context) -> bool {
+	enabled(ctx, PowerModuleId::DeveloperMode)
+}
+
+/// How role colors are displayed beside author and member names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoleDotMode {
+	/// Tint the author/member name directly with their role color.
+	NameOnly,
+	/// Show a colored circular role dot beside a default-colored name.
+	DotOnly,
+	/// Show both a clickable colored role dot (copying `#RRGGBB`) and a role-colored name.
+	DotAndName,
+}
+
+/// Resolves the active role color display mode from `PowerModuleId::{RoleDot, BetterRoleDot}`.
+pub fn role_dot_mode(ctx: &egui::Context) -> RoleDotMode {
+	if enabled(ctx, PowerModuleId::BetterRoleDot) {
+		RoleDotMode::DotAndName
+	} else if enabled(ctx, PowerModuleId::RoleDot) {
+		RoleDotMode::DotOnly
+	} else {
+		RoleDotMode::NameOnly
+	}
+}
+
 /// Maps each host [`extensions::InterfaceTweak`] to its immediate native Rust module toggle.
 /// `HiddenBlockedMessages` is already controlled natively by Chat's blocked-message preference.
 pub(crate) const fn native_module_for_tweak(
@@ -786,5 +818,404 @@ mod tests {
 		page_state.query = "zzznomatchzzz".into();
 		assert!(filtered_modules(&page_state).is_empty());
 		assert!(!render(&mut page_state, &mut cfg));
+	}
+
+	fn collect_labels(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect, Color32)>) {
+		match shape {
+			egui::Shape::Text(text) => {
+				let color = text
+					.galley
+					.rows
+					.first()
+					.and_then(|row| row.row.visuals.mesh.vertices.first())
+					.map_or(text.fallback_color, |v| v.color);
+				out.push((
+					text.galley.job.text.clone(),
+					text.galley.rect.translate(text.pos.to_vec2()),
+					color,
+				));
+			}
+			egui::Shape::Vec(shapes) => {
+				for shape in shapes {
+					collect_labels(shape, out);
+				}
+			}
+			_ => {}
+		}
+	}
+
+	fn collect_circles(shape: &egui::Shape, out: &mut Vec<(egui::Pos2, f32, Color32)>) {
+		match shape {
+			egui::Shape::Circle(circle) => out.push((circle.center, circle.radius, circle.fill)),
+			egui::Shape::Vec(shapes) => {
+				for shape in shapes {
+					collect_circles(shape, out);
+				}
+			}
+			_ => {}
+		}
+	}
+
+	#[test]
+	fn reduced_motion_freezes_animations_and_preserves_gif_preference() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut view = crate::MessagingUi::default();
+		let mut state = test_support::demo_state();
+		let mut frame = |view: &mut crate::MessagingUi| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(960.0, 640.0),
+					)),
+					..Default::default()
+				},
+				|ui| {
+					view.show(ui, &mut state);
+				},
+			);
+			output.drop_without_applying_deltas();
+		};
+
+		frame(&mut view);
+		assert!(!reduced_motion(&ctx));
+		assert!(ctx.style_of(egui::Theme::Dark).animation_time > 0.0);
+		assert!(view.avatars.animate_gifs);
+		assert!(view.reading_preferences.animate_gifs);
+		assert!(view.reading_preferences.smooth_scrolling);
+		assert!(!view.timeline.instant_scrolling);
+
+		// Enable ReducedMotion: transitions, GIF playback, and smooth scroll freeze without
+		// destroying the user's saved ReadingPreferences.
+		view.set_power_module_enabled(PowerModuleId::ReducedMotion, true);
+		frame(&mut view);
+		assert!(reduced_motion(&ctx));
+		assert_eq!(ctx.style_of(egui::Theme::Dark).animation_time, 0.0);
+		assert_eq!(ctx.style_of(egui::Theme::Light).animation_time, 0.0);
+		assert!(!view.avatars.animate_gifs);
+		assert!(view.timeline.instant_scrolling);
+		assert!(view.reading_preferences.animate_gifs);
+		assert!(view.reading_preferences.smooth_scrolling);
+
+		// Disable ReducedMotion: transitions and GIF animation restore cleanly.
+		view.set_power_module_enabled(PowerModuleId::ReducedMotion, false);
+		frame(&mut view);
+		assert!(!reduced_motion(&ctx));
+		assert!(ctx.style_of(egui::Theme::Dark).animation_time > 0.0);
+		assert!(view.avatars.animate_gifs);
+		assert!(!view.timeline.instant_scrolling);
+	}
+
+	#[test]
+	fn role_dot_and_better_role_dot_paint_dots_and_copy_hex_with_toast() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let user = model::User {
+			id: model::Id(42),
+			name: "Alice".into(),
+			avatar: None,
+			webhook: false,
+			kind: model::AccountKind::Human,
+			discriminator: 0,
+			primary_guild: None,
+			cosmetics: None,
+		};
+		let role = model::server_roles::Colors {
+			primary: 0xE67E22,
+			secondary: None,
+			tertiary: None,
+		};
+		let bg = design::palette_for(&ctx).chat;
+		let default_text = design::palette_for(&ctx).text_strong;
+		let expected_role_text = design::role_name_color(role.primary, bg, default_text);
+
+		let render = |cfg: &PowerModulesConfig, events: Vec<egui::Event>| {
+			publish(&ctx, &Arc::new(cfg.clone()));
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(320.0, 80.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					ui.horizontal(|ui| {
+						crate::account_badge::name(
+							ui,
+							&user,
+							"Alice",
+							15.5,
+							(default_text, Some(role), bg),
+							egui::Sense::click(),
+							0.0,
+						);
+					});
+				},
+			);
+			let mut circles = Vec::new();
+			let mut labels = Vec::new();
+			for clipped in &output.shapes {
+				collect_circles(&clipped.shape, &mut circles);
+				collect_labels(&clipped.shape, &mut labels);
+			}
+			let copied: Vec<String> = output
+				.platform_output
+				.commands
+				.iter()
+				.filter_map(|cmd| match cmd {
+					egui::OutputCommand::CopyText(text) => Some(text.clone()),
+					_ => None,
+				})
+				.collect();
+			output.drop_without_applying_deltas();
+			(circles, labels, copied)
+		};
+
+		// 1. Default (Color Name): no 8px role dot, name tinted with role color.
+		let cfg = PowerModulesConfig::default();
+		let (circles, labels, _) = render(&cfg, vec![]);
+		assert!(circles.is_empty());
+		let alice = labels.iter().find(|(t, _, _)| t == "Alice").unwrap();
+		assert_eq!(alice.2, expected_role_text);
+
+		// 2. RoleDot: 8px (radius 4.0) colored dot painted, name kept in default text_strong.
+		let mut role_dot_cfg = PowerModulesConfig::default();
+		role_dot_cfg.set_enabled(PowerModuleId::RoleDot, true);
+		let (circles, labels, _) = render(&role_dot_cfg, vec![]);
+		let dot = circles
+			.iter()
+			.find(|(_, radius, _)| (*radius - 4.0).abs() < 0.01)
+			.expect("RoleDot must paint an 8px diameter dot");
+		assert_eq!(dot.2, Color32::from_rgb(0xE6, 0x7E, 0x22));
+		let alice = labels.iter().find(|(t, _, _)| t == "Alice").unwrap();
+		assert_eq!(alice.2, default_text);
+
+		// 3. BetterRoleDot: BOTH 8px colored dot AND tinted name, click copies #RRGGBB + queues toast.
+		let mut better_cfg = PowerModulesConfig::default();
+		better_cfg.set_enabled(PowerModuleId::BetterRoleDot, true);
+		let (circles, labels, _) = render(&better_cfg, vec![]);
+		let dot = circles
+			.iter()
+			.find(|(_, radius, _)| (*radius - 4.0).abs() < 0.01)
+			.expect("BetterRoleDot must paint an 8px diameter dot");
+		let alice = labels.iter().find(|(t, _, _)| t == "Alice").unwrap();
+		assert_eq!(alice.2, expected_role_text);
+
+		let dot_center = dot.0;
+		let (_, _, _) = render(
+			&better_cfg,
+			vec![
+				egui::Event::PointerMoved(dot_center),
+				egui::Event::PointerButton {
+					pos: dot_center,
+					button: egui::PointerButton::Primary,
+					pressed: true,
+					modifiers: egui::Modifiers::NONE,
+				},
+			],
+		);
+		let (_, _, copied) = render(
+			&better_cfg,
+			vec![
+				egui::Event::PointerMoved(dot_center),
+				egui::Event::PointerButton {
+					pos: dot_center,
+					button: egui::PointerButton::Primary,
+					pressed: false,
+					modifiers: egui::Modifiers::NONE,
+				},
+			],
+		);
+		assert_eq!(copied, vec!["#E67E22".to_owned()]);
+		let mut toasts = crate::toasts::Toasts::default();
+		toasts.drain_queued(&ctx);
+		let mut toast_labels = Vec::new();
+		for time in [1.0, 1.5] {
+			let toast_out = ctx.run_ui(
+				egui::RawInput {
+					time: Some(time),
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(640.0, 240.0),
+					)),
+					..Default::default()
+				},
+				|ui| {
+					toasts.show(ui.ctx(), 24.0);
+				},
+			);
+			toast_labels.clear();
+			for clipped in &toast_out.shapes {
+				collect_labels(&clipped.shape, &mut toast_labels);
+			}
+			toast_out.drop_without_applying_deltas();
+		}
+		assert!(
+			toast_labels
+				.iter()
+				.any(|(t, _, _)| t.contains("Copied role color #E67E22")),
+			"expected copy toast, got {toast_labels:?}"
+		);
+	}
+
+	#[test]
+	fn developer_mode_toggle_gates_copy_id_menu_entries() {
+		crate::i18n::set_current(crate::i18n::Language::English);
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let state = test_support::demo_state();
+		let friend = state.friends().next().unwrap().clone();
+		let guild = state.guilds.first().unwrap().id;
+		let server_menu = crate::server_menu::ServerMenu::default();
+
+		let menu_texts = |dev_on: bool| -> Vec<String> {
+			let mut cfg = PowerModulesConfig::default();
+			cfg.set_enabled(PowerModuleId::DeveloperMode, dev_on);
+			publish(&ctx, &Arc::new(cfg));
+			let mut profile = crate::profiles::ProfileSession::default();
+			let mut action = None;
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(480.0, 640.0),
+					)),
+					..Default::default()
+				},
+				|ui| {
+					crate::user_menu::contents(
+						ui,
+						&state,
+						&friend,
+						crate::user_menu::Place::Open,
+						&mut profile,
+						&mut action,
+						None,
+					);
+					server_menu.copy_id_item(ui, guild);
+				},
+			);
+			let mut labels = Vec::new();
+			for clipped in &output.shapes {
+				collect_labels(&clipped.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels.into_iter().map(|(text, _, _)| text).collect()
+		};
+
+		let with_dev = menu_texts(true);
+		assert!(with_dev.iter().any(|text| text == "Copy User ID"));
+		assert!(with_dev.iter().any(|text| text == "Copy Server ID"));
+
+		let without_dev = menu_texts(false);
+		assert!(!without_dev.iter().any(|text| text == "Copy User ID"));
+		assert!(!without_dev.iter().any(|text| text == "Copy Server ID"));
+	}
+
+	#[test]
+	fn accessibility_settings_controls_update_power_modules_and_reset() {
+		crate::i18n::set_current(crate::i18n::Language::English);
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut view = crate::MessagingUi::default();
+
+		let render = |view: &mut crate::MessagingUi, events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(520.0, 900.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.accessibility_settings(ui);
+				},
+			);
+			let mut labels = Vec::new();
+			for clipped in &output.shapes {
+				collect_labels(&clipped.shape, &mut labels);
+			}
+			output.drop_without_applying_deltas();
+			labels
+		};
+
+		let click = |view: &mut crate::MessagingUi, target: &str| {
+			let labels = render(view, vec![]);
+			let pos = labels
+				.iter()
+				.find(|(text, _, _)| text == target)
+				.unwrap_or_else(|| panic!("missing accessibility control {target:?}"))
+				.1
+				.center();
+			for pressed in [true, false] {
+				render(
+					view,
+					vec![
+						egui::Event::PointerMoved(pos),
+						egui::Event::PointerButton {
+							pos,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				);
+			}
+		};
+
+		click(&mut view, "Reduced motion");
+		assert!(
+			view.power_modules()
+				.is_enabled(PowerModuleId::ReducedMotion)
+		);
+		assert!(view.take_power_modules_changed().is_some());
+
+		click(&mut view, "Role Dot");
+		assert!(view.power_modules().is_enabled(PowerModuleId::RoleDot));
+		assert!(
+			!view
+				.power_modules()
+				.is_enabled(PowerModuleId::BetterRoleDot)
+		);
+
+		click(&mut view, "Better Role Dot (Dot + Color + Copy HEX)");
+		assert!(!view.power_modules().is_enabled(PowerModuleId::RoleDot));
+		assert!(
+			view.power_modules()
+				.is_enabled(PowerModuleId::BetterRoleDot)
+		);
+
+		click(&mut view, "Developer Mode");
+		assert!(
+			!view
+				.power_modules()
+				.is_enabled(PowerModuleId::DeveloperMode)
+		);
+
+		click(&mut view, "Reset accessibility");
+		assert!(
+			!view
+				.power_modules()
+				.is_enabled(PowerModuleId::ReducedMotion)
+		);
+		assert!(!view.power_modules().is_enabled(PowerModuleId::RoleDot));
+		assert!(
+			!view
+				.power_modules()
+				.is_enabled(PowerModuleId::BetterRoleDot)
+		);
+		assert!(
+			view.power_modules()
+				.is_enabled(PowerModuleId::DeveloperMode)
+		);
+		assert_eq!(
+			view.power_modules().saturation_percent,
+			model::power_modules::MAX_SATURATION_PERCENT
+		);
 	}
 }

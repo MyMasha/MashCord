@@ -5102,11 +5102,25 @@ impl MessagingUi {
 	pub fn take_power_modules_changed(&mut self) -> Option<model::PowerModulesConfig> {
 		std::mem::take(&mut self.power_modules_changed).then(|| (*self.power_modules).clone())
 	}
+	/// Publishes [`PowerModulesConfig`] and synchronizes saturation, reduced motion, and media animation.
+	pub(crate) fn sync_power_modules_runtime(&mut self, ctx: &egui::Context) {
+		power_modules::publish(ctx, &self.power_modules);
+		let next_saturation = self.power_modules.saturation_percent;
+		if design::saturation_percent() != next_saturation {
+			design::set_saturation_percent(next_saturation);
+			design::apply(ctx);
+		}
+		let reduced = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::ReducedMotion);
+		design::apply_reduced_motion(ctx, reduced);
+		self.sync_avatar_animation();
+	}
 	/// Draws one frame of the signed-in client and returns the commands it produced for the
 	/// service layer.
 	pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State) -> Vec<Command> {
 		interface_tweaks::publish(ui.ctx(), &self.interface_tweaks);
-		power_modules::publish(ui.ctx(), &self.power_modules);
+		self.sync_power_modules_runtime(ui.ctx());
 		rtl::scope(
 			ui.ctx(),
 			state.generation,
@@ -6091,8 +6105,11 @@ impl MessagingUi {
 							.reading_preferences
 							.double_click_reaction_enabled
 							.then_some(self.reading_preferences.double_click_emoji());
-						self.timeline.instant_scrolling =
-							!self.reading_preferences.smooth_scrolling;
+						self.timeline.instant_scrolling = !self
+							.reading_preferences
+							.smooth_scrolling || self
+							.power_modules
+							.is_enabled(model::PowerModuleId::ReducedMotion);
 						self.timeline.extension_actions = self.extensions.message_actions();
 						self.timeline.quick_reactions =
 							Some(self.reaction_picker.quick_reactions(state));
@@ -6775,6 +6792,7 @@ impl MessagingUi {
 		self.show_voice_pip(&ctx, state, &mut commands);
 		self.show_voice_popout(&ctx, state, &mut commands);
 		// Clear the title bar and channel header so a notice never sits on the chrome.
+		self.toasts.drain_queued(&ctx);
 		self.toasts
 			.show(&ctx, if self.shows_title_bar() { 96.0 } else { 60.0 });
 		self.preload.person(self.profile.take_hovered());

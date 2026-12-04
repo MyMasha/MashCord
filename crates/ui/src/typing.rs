@@ -169,7 +169,7 @@ pub(super) fn overlay(
 		&& !crate::interface_tweaks::on(
 			ui.ctx(),
 			extensions::InterfaceTweak::StaticTypingIndicator,
-		);
+		) && !crate::power_modules::reduced_motion(ui.ctx());
 	let time = ui.input(|input| input.time);
 	let dots_left = rect.left() + DOT_RADIUS + 2.0;
 	for index in 0..3 {
@@ -632,5 +632,73 @@ mod tests {
 			assert!(messaging.draft_changes.is_empty());
 			output.drop_without_applying_deltas();
 		}
+	}
+
+	#[test]
+	fn reduced_motion_forces_static_typing_indicator() {
+		let now = Instant::now();
+		let wall = SystemTime::now();
+		let mut state = state();
+		let timestamp = wall
+			.duration_since(SystemTime::UNIX_EPOCH)
+			.unwrap()
+			.as_secs();
+		state.observe_typing_at(
+			Signal {
+				channel: Id(10),
+				user: Id(8),
+				timestamp,
+			},
+			wall,
+			now,
+		);
+		let ctx = egui::Context::default();
+		let mut cfg = model::PowerModulesConfig::default();
+		cfg.set_enabled(model::PowerModuleId::ReducedMotion, true);
+		crate::power_modules::publish(&ctx, &std::sync::Arc::new(cfg));
+
+		let collect_dots = |time: f64| -> (Vec<(u32, egui::Color32)>, Duration) {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					time: Some(time),
+					focused: true,
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(400.0, 60.0),
+					)),
+					..Default::default()
+				},
+				|ui| {
+					let rect = egui::Rect::from_min_size(
+						egui::pos2(0.0, 0.0),
+						egui::vec2(300.0, OVERLAY_HEIGHT),
+					);
+					overlay(ui, rect, &state, Id(10), now);
+				},
+			);
+			let mut dots = Vec::new();
+			for clipped in &output.shapes {
+				if let egui::Shape::Circle(circle) = &clipped.shape {
+					dots.push(((circle.radius * 100.0).round() as u32, circle.fill));
+				}
+			}
+			let repaint = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+			output.drop_without_applying_deltas();
+			(dots, repaint)
+		};
+
+		let _ = collect_dots(0.05);
+		let _ = collect_dots(0.10);
+		let (first_dots, first_repaint) = collect_dots(0.25);
+		let (second_dots, second_repaint) = collect_dots(0.75);
+		assert_eq!(first_dots.len(), 3);
+		assert_eq!(
+			first_dots, second_dots,
+			"ReducedMotion must keep typing dots static across frames"
+		);
+		assert!(
+			first_repaint > Duration::from_secs(1) && second_repaint > Duration::from_secs(1),
+			"static typing indicator should only repaint at expiry, got {first_repaint:?} / {second_repaint:?}"
+		);
 	}
 }

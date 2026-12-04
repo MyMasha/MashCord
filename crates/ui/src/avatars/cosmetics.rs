@@ -220,7 +220,8 @@ impl Avatars {
 		}
 		let still = nameplate.key();
 		let mut texture = self.cosmetic(ui.ctx(), &still, demo);
-		if hovered && !demo && self.animate_gifs {
+		let allow_motion = self.animate_gifs && !crate::power_modules::reduced_motion(ui.ctx());
+		if hovered && !demo && allow_motion {
 			let animated = nameplate.animated_key();
 			if self.textures.contains_key(&animated) {
 				if let Some((used, _)) = self.textures.get_mut(&animated) {
@@ -265,7 +266,10 @@ impl Avatars {
 		effect: &ProfileEffect,
 		demo: bool,
 	) -> bool {
-		if !self.animate_gifs || !ui.input(|input| input.focused) {
+		if !self.animate_gifs
+			|| crate::power_modules::reduced_motion(ui.ctx())
+			|| !ui.input(|input| input.focused)
+		{
 			return false;
 		}
 		let mut ready = true;
@@ -338,7 +342,10 @@ impl Avatars {
 				vec2(f32::from(size[0]), f32::from(size[1])) * scale,
 			)
 		};
-		if !self.animate_gifs || effect.layers.is_empty() {
+		if !self.animate_gifs
+			|| crate::power_modules::reduced_motion(ui.ctx())
+			|| effect.layers.is_empty()
+		{
 			if let Some(still) = &effect.still
 				&& let Some(texture) = self.cosmetic(ui.ctx(), &still.still_key(), demo)
 				&& let Some(shape) = clipped_rounded(

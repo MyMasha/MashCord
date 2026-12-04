@@ -6,9 +6,10 @@ pub fn apply_preferences(ctx: &egui::Context, preferences: model::ReadingPrefere
 	if !preferences.is_valid() {
 		return;
 	}
+	let smooth = preferences.smooth_scrolling && !crate::power_modules::reduced_motion(ctx);
 	let options = ctx.options(|options| options.input_options);
 	ctx.input_mut(|input| {
-		let delta = if preferences.smooth_scrolling {
+		let delta = if smooth {
 			input.smooth_scroll_delta()
 		} else {
 			instant_wheel_delta(&input.raw.events, options, input.viewport_rect().height())

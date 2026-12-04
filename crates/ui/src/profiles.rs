@@ -1117,6 +1117,7 @@ fn more_menu(
 	let own_profile = state.user.as_ref().is_some_and(|own| own.id == user.id);
 	// The footer owns message composition, so the menu does not repeat it.
 	if user.webhook
+		&& crate::power_modules::developer_mode(ui.ctx())
 		&& ui
 			.button(crate::i18n::translate("profiles-more-menu-copy-webhook-id"))
 			.clicked()
@@ -1409,7 +1410,8 @@ pub(crate) fn typing_badge(ui: &mut egui::Ui, rect: Rect, status: Option<&str>, 
 	painter.rect_filled(pill, radius, fill);
 	let time = ui.input(|input| input.time);
 	let animate =
-		!crate::interface_tweaks::on(ui.ctx(), extensions::InterfaceTweak::StaticTypingIndicator);
+		!crate::interface_tweaks::on(ui.ctx(), extensions::InterfaceTweak::StaticTypingIndicator)
+			&& !crate::power_modules::reduced_motion(ui.ctx());
 	for dot in 0..3 {
 		// Each dot brightens a third of a 1.2 s cycle after the previous one.
 		let phase = (time / 1.2 - f64::from(dot) / 3.0).rem_euclid(1.0);
@@ -4622,6 +4624,7 @@ fn card_view(
 						action = Some(submitted);
 					}
 				} else if user.webhook
+					&& crate::power_modules::developer_mode(ui.ctx())
 					&& ui
 						.add_sized(
 							[ui.available_width(), 32.0],

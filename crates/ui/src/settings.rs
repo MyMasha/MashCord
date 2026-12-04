@@ -157,10 +157,10 @@ impl Page {
 			Self::Account => "my account profile logout",
 			Self::Profile => "profile edit display name about me bio pronouns color colour",
 			Self::General => {
-				"general windows macos linux login menu bar startup autostart automatically open minimized minimize close tray background title bar caption window buttons decorations borderless tiling graphics gpu adapter render discrete integrated hardware acceleration performance battery vrr variable refresh rate steady refresh rate g-sync gsync freesync adaptive sync flicker flickering steady frame rate fps vsync"
+				"general windows macos linux login menu bar startup autostart automatically open minimized minimize close tray background title bar caption window buttons decorations borderless tiling graphics gpu adapter render discrete integrated hardware acceleration performance battery vrr variable refresh rate steady refresh rate g-sync gsync freesync adaptive sync flicker flickering steady frame rate fps vsync advanced developer mode copy id"
 			}
 			Self::Appearance => {
-				"appearance customization font typography import ttf otf primary accent hex window effects transparency blur gradient names cosmetics decorations theme dark light system mode zoom scale layout sidebar width people members member list reset colour color preset minimal mode voice mode server columns servercolumns custom folder icons grid"
+				"appearance customization font typography import ttf otf primary accent hex window effects transparency blur gradient names cosmetics decorations theme dark light system mode zoom scale layout sidebar width people members member list reset colour color preset minimal mode voice mode server columns servercolumns custom folder icons grid accessibility saturation grayscale reduced motion role dot better role dot developer mode copy id"
 			}
 			Self::Chat => {
 				"chat messages media reading animate animated gifs autoplay hide image links confirm confirmation external browser smooth scrolling scroll speed motion trackpad wheel hidden channels channel list reset emoji emojis nitro fake suggestions autocomplete locked emoticons chat box automatically convert"
@@ -562,10 +562,7 @@ impl MessagingUi {
 											if *self.power_modules != next {
 												self.power_modules = std::sync::Arc::new(next);
 												self.power_modules_changed = true;
-												crate::power_modules::publish(
-													ui.ctx(),
-													&self.power_modules,
-												);
+												self.sync_power_modules_runtime(ui.ctx());
 											}
 										}
 									}
@@ -1104,6 +1101,24 @@ impl MessagingUi {
 				&mut self.steady_refresh_rate,
 			);
 		});
+		design::group(ui, "Advanced", |ui| {
+			let mut dev_mode = self
+				.power_modules
+				.is_enabled(model::PowerModuleId::DeveloperMode);
+			if design::switch(
+				ui,
+				"Developer Mode",
+				Some(
+					"Show Copy ID actions in user, channel, server, thread, and message context menus.",
+				),
+				&mut dev_mode,
+			)
+			.changed()
+			{
+				self.set_power_module_enabled(model::PowerModuleId::DeveloperMode, dev_mode);
+				self.sync_power_modules_runtime(ui.ctx());
+			}
+		});
 		design::card(ui, |ui| {
 			design::row(
 				ui,
@@ -1225,6 +1240,7 @@ impl MessagingUi {
 		);
 		self.cosmetic_settings(ui);
 		self.layout_settings(ui, demo);
+		self.accessibility_settings(ui);
 	}
 
 	/// Primary colour picker with its reset; shared by Settings > Appearance and setup.

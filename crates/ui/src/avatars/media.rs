@@ -1258,7 +1258,8 @@ impl Avatars {
 		let cover = surface.covers();
 		let viewer = surface == Surface::Viewer;
 		let radius = if cover { 8 } else { 5 };
-		let Some((source, may_animate)) = pick(media, self.animate_gifs)
+		let allow_motion = self.animate_gifs && !crate::power_modules::reduced_motion(ui.ctx());
+		let Some((source, may_animate)) = pick(media, allow_motion)
 			.and_then(|(raw, may_animate)| Some((self.media.source(raw)?, may_animate)))
 		else {
 			if surface != Surface::Tile {
@@ -1307,7 +1308,7 @@ impl Avatars {
 		} else {
 			choice
 		};
-		let playing = self.animate_gifs && ui.ctx().input(|input| input.focused);
+		let playing = allow_motion && ui.ctx().input(|input| input.focused);
 		// A shown still waits for playback before asking for frames, so an unfocused window
 		// does not decode frames that would only be released again unplayed.
 		let deferred = want.motion == Motion::Animated && !playing && choice.base.is_some();

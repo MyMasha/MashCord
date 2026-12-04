@@ -247,6 +247,7 @@ pub(super) fn contents(
 		}
 	}
 	if user.webhook || state.user.as_ref().is_some_and(|own| own.id == user.id) {
+		copy_user_id_item(ui, user);
 		return;
 	}
 	let dm = state
@@ -453,6 +454,23 @@ pub(super) fn contents(
 		.and_then(|id| state.channel(id).and_then(|channel| channel.guild))
 	{
 		moderation_menu(ui, state, guild, user, action);
+	}
+	copy_user_id_item(ui, user);
+}
+
+fn copy_user_id_item(ui: &mut egui::Ui, user: &User) {
+	if user.id.0 == 0 || !crate::power_modules::developer_mode(ui.ctx()) {
+		return;
+	}
+	ui.separator();
+	if ui
+		.button(crate::i18n::translate(
+			"server-admin-member-menu-copy-user-id",
+		))
+		.clicked()
+	{
+		ui.ctx().copy_text(user.id.to_string());
+		ui.close();
 	}
 }
 

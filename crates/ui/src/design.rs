@@ -183,11 +183,52 @@ impl Variant {
 static VARIANT: AtomicU8 = AtomicU8::new(0);
 static PRIMARY_COLOR: AtomicU32 = AtomicU32::new(0);
 static UI_DENSITY: AtomicU8 = AtomicU8::new(UiDensity::Default as u8);
+static SATURATION_PERCENT: AtomicU8 = AtomicU8::new(model::power_modules::MAX_SATURATION_PERCENT);
 static CUSTOM_GRADIENT: std::sync::OnceLock<std::sync::RwLock<CustomGradient>> =
 	std::sync::OnceLock::new();
 
 fn custom_gradient_lock() -> &'static std::sync::RwLock<CustomGradient> {
 	CUSTOM_GRADIENT.get_or_init(|| std::sync::RwLock::new(CustomGradient::default()))
+}
+
+/// Active global UI color saturation percentage (`0..=100`, default `100`).
+pub fn saturation_percent() -> u8 {
+	SATURATION_PERCENT
+		.load(Ordering::Relaxed)
+		.min(model::power_modules::MAX_SATURATION_PERCENT)
+}
+
+/// Updates the global UI color saturation percentage (`0..=100`).
+pub fn set_saturation_percent(percent: u8) {
+	SATURATION_PERCENT.store(
+		percent.min(model::power_modules::MAX_SATURATION_PERCENT),
+		Ordering::Relaxed,
+	);
+}
+
+/// Applies luma-preserving Rec. 709 desaturation to `color` at `percent` (`0` = grayscale, `100` = identity).
+pub fn apply_saturation_at(color: Color32, percent: u8) -> Color32 {
+	if percent >= model::power_modules::MAX_SATURATION_PERCENT {
+		return color;
+	}
+	let [r, g, b, a] = color.to_srgba_unmultiplied();
+	if a == 0 {
+		return color;
+	}
+	let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+	let s = f32::from(percent) / 100.0;
+	let channel = |c: u8| (luma + (f32::from(c) - luma) * s).round().clamp(0.0, 255.0) as u8;
+	let (nr, ng, nb) = (channel(r), channel(g), channel(b));
+	if a == 255 {
+		Color32::from_rgb(nr, ng, nb)
+	} else {
+		Color32::from_rgba_unmultiplied(nr, ng, nb, a)
+	}
+}
+
+/// Applies the active global UI saturation scale to `color`.
+pub fn apply_saturation(color: Color32) -> Color32 {
+	apply_saturation_at(color, saturation_percent())
 }
 
 pub fn ui_density() -> UiDensity {
@@ -411,8 +452,8 @@ impl Palette {
 	/// Fill for solid badges and pills carrying white text. A theme's own danger color is
 	/// kept; the dark default text red would read washed out as a fill.
 	pub fn badge_fill(&self) -> Color32 {
-		if self.danger == DARK_DANGER {
-			BADGE_RED
+		if self.danger == apply_saturation(DARK_DANGER) {
+			apply_saturation(BADGE_RED)
 		} else {
 			self.danger
 		}
@@ -1201,6 +1242,34 @@ pub fn theme_sets_accent(dark: bool) -> bool {
 		.is_some_and(|palettes| palettes[usize::from(dark)].colors[ACCENT_FIELD].is_some())
 		|| crate::css_theme::active_sets_accent(dark)
 }
+/// Applies saturation scaling to chromatic roles on `palette` while preserving WCAG AA contrast.
+pub(crate) fn apply_palette_saturation(mut palette: Palette, percent: u8) -> Palette {
+	if percent >= model::power_modules::MAX_SATURATION_PERCENT {
+		return palette;
+	}
+	palette.accent = apply_saturation_at(palette.accent, percent);
+	palette.accent_text = contrast_text(palette.accent);
+	palette.link = apply_saturation_at(palette.link, percent);
+	palette.positive = apply_saturation_at(palette.positive, percent);
+	palette.warning = apply_saturation_at(palette.warning, percent);
+	palette.danger = apply_saturation_at(palette.danger, percent);
+	palette.mention_bg = apply_saturation_at(palette.mention_bg, percent);
+	palette.mention_text = apply_saturation_at(palette.mention_text, percent);
+	palette.backdrop = palette
+		.backdrop
+		.map(|stops| stops.map(|stop| apply_saturation_at(stop, percent)));
+	let surface = palette
+		.backdrop
+		.map_or(palette.chat.to_opaque(), |[top, bottom]| {
+			mix(top, bottom, 0.5).to_opaque().blend(palette.chat)
+		});
+	let fallback = palette.text_strong;
+	for token in [&mut palette.link, &mut palette.mention_text] {
+		*token = ensure_contrast(*token, surface, fallback);
+	}
+	palette
+}
+
 /// Resolve theme and accent colors before applying desktop opacity.
 fn resolved_colors(dark: bool, variant: Variant) -> Palette {
 	let mut palette = builtin_colors(dark, variant);
@@ -1214,7 +1283,7 @@ fn resolved_colors(dark: bool, variant: Variant) -> Palette {
 		palette = customize(palette, primary_color());
 	}
 	crate::css_theme::apply_active_overlay(&mut palette, dark);
-	palette
+	apply_palette_saturation(palette, saturation_percent())
 }
 pub fn colors(dark: bool, variant: Variant) -> Palette {
 	let mut palette = resolved_colors(dark, variant);
@@ -1338,7 +1407,10 @@ pub fn paint_backdrop(ctx: &egui::Context) {
 		.is_some_and(|palettes| palettes[usize::from(dark)].backdrop.is_some());
 	if current_variant == Variant::CustomGradient && !extension_backdrop {
 		let custom = custom_gradient();
-		let mut stops = custom_gradient_stops(&custom);
+		let mut stops: Vec<Color32> = custom_gradient_stops(&custom)
+			.into_iter()
+			.map(apply_saturation)
+			.collect();
 		let (enabled, transparency, _) = window_effects();
 		if enabled && transparency > 0 {
 			let alpha = 100 - u16::from(transparency);
@@ -1618,6 +1690,24 @@ pub fn apply(ctx: &egui::Context) {
 		// instead of selecting a word.
 		options.input_options.max_double_click_delay = 0.5;
 	});
+	apply_reduced_motion(ctx, crate::power_modules::reduced_motion(ctx));
+}
+
+/// Applies or restores egui's UI transition duration for [`model::PowerModuleId::ReducedMotion`].
+pub(crate) fn apply_reduced_motion(ctx: &egui::Context, reduced: bool) {
+	let target = if reduced {
+		0.0
+	} else {
+		egui::Style::default().animation_time
+	};
+	for theme in [egui::Theme::Dark, egui::Theme::Light] {
+		let current = ctx.style_of(theme).animation_time;
+		if (current - target).abs() > f32::EPSILON {
+			ctx.style_mut_of(theme, |style| {
+				style.animation_time = target;
+			});
+		}
+	}
 }
 /// Height of the messaging window's custom title strip, in egui points.
 pub const TITLE_BAR_HEIGHT: f32 = 36.0;
@@ -2336,23 +2426,32 @@ const ROLE_MENTION_ALPHA: u8 = 38;
 
 /// Translucent role-mention fill, and the opaque color that fill paints over `panel`.
 pub(crate) fn role_mention_fill(rgb: u32, panel: Color32) -> (Color32, Color32) {
-	let tint = Color32::from_rgba_unmultiplied(
+	let tint = apply_saturation(Color32::from_rgba_unmultiplied(
 		(rgb >> 16) as u8,
 		(rgb >> 8) as u8,
 		rgb as u8,
 		ROLE_MENTION_ALPHA,
-	);
+	));
 	(tint, panel.blend(tint))
 }
 
-/// Keep the role hue. Lighten or darken along that hue until the name clears WCAG AA
-/// on `background`. Desaturate only when the extreme value still fails.
+/// Keep the role hue (scaled by global saturation). Lighten or darken along that hue until the
+/// name clears WCAG AA on `background`. Desaturate only when the extreme value still fails.
 pub fn role_name_color(rgb: u32, background: Color32, fallback: Color32) -> Color32 {
-	let role = Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
-	if contrast(role, background) >= 4.5 {
-		return role;
+	let role = apply_saturation(Color32::from_rgb(
+		(rgb >> 16) as u8,
+		(rgb >> 8) as u8,
+		rgb as u8,
+	));
+	ensure_contrast(role, background, fallback)
+}
+
+/// Adjusts `color` along its hue/value until it clears WCAG AA (4.5:1) against `background`.
+fn ensure_contrast(color: Color32, background: Color32, fallback: Color32) -> Color32 {
+	if contrast(color, background) >= 4.5 {
+		return color;
 	}
-	let hsva = egui::ecolor::Hsva::from_srgb([role.r(), role.g(), role.b()]);
+	let hsva = egui::ecolor::Hsva::from_srgb([color.r(), color.g(), color.b()]);
 	let lighten = luminance(fallback) >= luminance(background);
 	let paint = |value: f32, saturation: f32| {
 		let [r, g, b] = egui::ecolor::Hsva {
@@ -2761,6 +2860,86 @@ mod tests {
 		assert!(tiny.0.x >= 4.0 && tiny.1.y >= 3.0 && tiny.2 >= 24.0);
 		let huge = density_spacing(UiDensity::Spacious, [255, 255], [255, 255], 255);
 		assert!(huge.0.x <= 24.0 && huge.1.x <= 24.0 && huge.1.y <= 16.0 && huge.2 <= 48.0);
+	}
+
+	#[test]
+	fn apply_saturation_identity_grayscale_midpoint_and_wcag_contrast() {
+		let vivid = Color32::from_rgb(0x58, 0x65, 0xF2);
+		// 100% is exact identity (default global saturation is 100%).
+		assert_eq!(saturation_percent(), 100);
+		assert_eq!(apply_saturation(vivid), vivid);
+		assert_eq!(apply_saturation_at(vivid, 100), vivid);
+
+		// 0% yields exact Rec. 709 grayscale with equal RGB channels.
+		let luma = (0.2126 * f32::from(0x58_u8)
+			+ 0.7152 * f32::from(0x65_u8)
+			+ 0.0722 * f32::from(0xF2_u8))
+		.round() as u8;
+		let gray = apply_saturation_at(vivid, 0);
+		assert_eq!(gray, Color32::from_rgb(luma, luma, luma));
+		assert_eq!(gray.r(), gray.g());
+		assert_eq!(gray.g(), gray.b());
+
+		// 50% yields the exact midpoint between grayscale luma and the original channels.
+		let luma_f =
+			0.2126 * f32::from(0x58_u8) + 0.7152 * f32::from(0x65_u8) + 0.0722 * f32::from(0xF2_u8);
+		let expected_mid = Color32::from_rgb(
+			(luma_f + (f32::from(0x58_u8) - luma_f) * 0.5).round() as u8,
+			(luma_f + (f32::from(0x65_u8) - luma_f) * 0.5).round() as u8,
+			(luma_f + (f32::from(0xF2_u8) - luma_f) * 0.5).round() as u8,
+		);
+		assert_eq!(apply_saturation_at(vivid, 50), expected_mid);
+
+		// Translucent colors preserve alpha and stay grayscale at 0%.
+		let translucent = Color32::from_rgba_unmultiplied(0xE6, 0x7E, 0x22, 96);
+		let translucent_gray = apply_saturation_at(translucent, 0);
+		let [r, g, b, a] = translucent_gray.to_srgba_unmultiplied();
+		assert_eq!(a, 96);
+		assert!((i16::from(r) - i16::from(g)).abs() <= 1);
+		assert!((i16::from(g) - i16::from(b)).abs() <= 1);
+
+		// Desaturating built-in palettes keeps chromatic tokens grayscale at 0% and preserves WCAG AA.
+		for dark in [true, false] {
+			for variant in Variant::ALL {
+				let base = builtin_colors(dark, variant);
+				assert_eq!(apply_palette_saturation(base, 100), base);
+				for percent in [0_u8, 50] {
+					let p = apply_palette_saturation(base, percent);
+					assert!(
+						contrast(p.accent_text, p.accent) >= 4.5,
+						"accent contrast failed for {variant:?} dark={dark} sat={percent}"
+					);
+					let surface = p.backdrop.map_or(p.chat.to_opaque(), |[top, bottom]| {
+						mix(top, bottom, 0.5).to_opaque().blend(p.chat)
+					});
+					assert!(
+						contrast(p.link, surface) >= 4.5,
+						"link contrast failed for {variant:?} dark={dark} sat={percent}"
+					);
+					assert!(
+						contrast(p.mention_text, surface) >= 4.5,
+						"mention_text contrast failed for {variant:?} dark={dark} sat={percent}"
+					);
+					if percent == 0 {
+						for color in [
+							p.accent,
+							p.link,
+							p.positive,
+							p.warning,
+							p.danger,
+							p.mention_text,
+						] {
+							assert_eq!(color.r(), color.g());
+							assert_eq!(color.g(), color.b());
+						}
+						if let Some([top, bottom]) = p.backdrop {
+							assert_eq!(top.r(), top.g());
+							assert_eq!(bottom.r(), bottom.g());
+						}
+					}
+				}
+			}
+		}
 	}
 
 	#[test]
