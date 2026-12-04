@@ -159,6 +159,8 @@ pub struct TimelineView {
 	hidden_media: BTreeSet<Id>,
 	/// Messages in NSFW channels explicitly clicked to stay revealed for `PowerModuleId::BlurNsfw` (capped at 512).
 	nsfw_revealed: BTreeSet<Id>,
+	/// First-observed client reception timestamps (Unix ms) for `PowerModuleId::MessageLatency` (capped at 512).
+	received_at_ms: BTreeMap<Id, u64>,
 	pub(super) viewing: Option<(Id, Id)>,
 	embed_viewing: Option<(Id, u64, model::Attachment)>,
 	/// Fixture-only: viewer to open once its message has arrived in the timeline.
@@ -1563,6 +1565,29 @@ fn action_button(ui: &mut egui::Ui, icon: crate::icons::Icon, label: &str) -> eg
 	crate::icons::button_immediate(ui, icon, 28.0, label)
 }
 
+fn quick_mention_button(ui: &mut egui::Ui, author: &str) -> egui::Response {
+	let colors = crate::design::palette(ui);
+	let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::click());
+	let hot = response.hovered() || response.has_focus();
+	if hot {
+		ui.painter().rect_filled(rect, 6, colors.hover);
+	}
+	ui.painter().text(
+		rect.center(),
+		egui::Align2::CENTER_CENTER,
+		"@",
+		egui::FontId::new(15.0, crate::design::semibold_family(ui.ctx())),
+		if hot {
+			colors.text_strong
+		} else {
+			colors.muted
+		},
+	);
+	let label = format!("Mention {author}");
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+	crate::icons::immediate_tooltip(response, &label)
+}
+
 /// Whether Translate has text to send. The URL itself is built only when Translate is
 /// clicked, so hovering a message never serializes its text.
 fn translatable(message: &Message) -> bool {
@@ -1839,8 +1864,9 @@ fn insert_bounded_id(set: &mut BTreeSet<Id>, id: Id) {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn message_actions(
 	popup: egui::Popup<'_>,
-	(message, link, extension_actions, extension_request, hide_media): (
+	(message, guild, link, extension_actions, extension_request, hide_media): (
 		&Message,
+		Option<Id>,
 		Option<&str>,
 		&[crate::extensions_ui::MenuAction],
 		&mut Option<(
@@ -1857,7 +1883,7 @@ fn message_actions(
 		&mut Option<Id>,
 	),
 	editing: (&mut Option<(Id, Id, String)>, &mut bool),
-	deleting: &mut Option<(Id, Id)>,
+	deleting: (&mut Option<(Id, Id)>, &mut Option<(Id, Id)>),
 	pin: (bool, bool, &mut Option<(Id, Id, bool)>),
 	thread: (bool, &mut Option<(Id, Id)>),
 	forward: (bool, &mut Option<Id>),
@@ -1868,6 +1894,7 @@ fn message_actions(
 ) {
 	let (mark_read, mark_unread, reply) = selection;
 	let (editing, edit_started) = editing;
+	let (deleting, quick_delete) = deleting;
 	let (own, can_reply, can_edit, can_delete) = actions;
 	let (can_pin, pinned, pin_request) = pin;
 	let (can_thread, thread_request) = thread;
@@ -2025,6 +2052,15 @@ fn message_actions(
 			*toggled = true;
 			ui.close();
 		}
+		if crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ViewRaw)
+			&& ui.button("View Raw").clicked()
+		{
+			crate::inspect_tools::open_modal(
+				ui.ctx(),
+				crate::inspect_tools::raw_message_modal(message, pinned, guild),
+			);
+			ui.close();
+		}
 		if own || can_delete {
 			ui.separator();
 		}
@@ -2052,7 +2088,11 @@ fn message_actions(
 				)
 				.clicked()
 		{
-			*deleting = Some((message.channel, message.id));
+			if crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::NoDeleteSafety) {
+				*quick_delete = Some((message.channel, message.id));
+			} else {
+				*deleting = Some((message.channel, message.id));
+			}
 			ui.close();
 		}
 	});
@@ -2914,6 +2954,19 @@ impl TimelineView {
 			self.revealed.retain(|id, content| {
 				display_message(state, *id).is_some_and(|m| content.matches(m))
 			});
+			self.received_at_ms
+				.retain(|id, _| row_ids.binary_search(id).is_ok());
+			let observed_now = crate::inspect_tools::current_unix_ms();
+			for &id in &row_ids {
+				if id != INTRO && !self.received_at_ms.contains_key(&id) {
+					if self.received_at_ms.len()
+						>= crate::inspect_tools::MAX_TRACKED_LATENCY_ENTRIES
+					{
+						self.received_at_ms.pop_first();
+					}
+					self.received_at_ms.insert(id, observed_now);
+				}
+			}
 			let mut previous = None;
 			let mut lead_basis = 0.0;
 			let mut stale_heights = Vec::new();
@@ -3261,6 +3314,17 @@ impl TimelineView {
 		let mut measurements = Vec::new();
 		let mut intro_action = None;
 		let mut selected_reply = None;
+		let mut reveal_all_channel_spoilers = false;
+		let power_cfg = crate::power_modules::config(ui.ctx());
+		let reply_timestamp_on = power_cfg.is_enabled(model::PowerModuleId::ReplyTimestamp);
+		let pin_icon_on = power_cfg.is_enabled(model::PowerModuleId::PinIcon);
+		let message_latency_on = power_cfg.is_enabled(model::PowerModuleId::MessageLatency);
+		let keyword_notify_on = power_cfg.is_enabled(model::PowerModuleId::KeywordNotify);
+		let quick_mention_on = power_cfg.is_enabled(model::PowerModuleId::QuickMention);
+		let show_all_buttons_on = power_cfg.is_enabled(model::PowerModuleId::ShowAllMessageButtons);
+		let reveal_all_spoilers_on = power_cfg.is_enabled(model::PowerModuleId::RevealAllSpoilers);
+		let view_raw_on = power_cfg.is_enabled(model::PowerModuleId::ViewRaw);
+		let no_delete_safety_on = power_cfg.is_enabled(model::PowerModuleId::NoDeleteSafety);
 		// ScrollArea consumes wheel input while applying it; retain the viewing gesture.
 		let scroll_delta = wheel.y + autoscroll_delta;
 		let allow_hover = !session.holding()
@@ -3487,6 +3551,23 @@ impl TimelineView {
 					ui.add_space(f32::from(group_lift));
 					let colors = crate::design::palette(ui);
 					let background = ui.painter().add(egui::Shape::Noop);
+					let keyword_matched = if keyword_notify_on {
+						crate::inspect_tools::keyword_matches(
+							&message.content,
+							&power_cfg.keyword_notify_patterns,
+						)
+					} else {
+						None
+					};
+					let row_pinned = pin_icon_on && state.is_pinned(message.channel, id);
+					let row_latency_ms = if message_latency_on {
+						self.received_at_ms
+							.get(&id)
+							.copied()
+							.and_then(|rx| crate::inspect_tools::message_latency_ms(id.0, rx))
+					} else {
+						None
+					};
 					let mut time_rect = None;
 					// A reaction claims its own right click: the row menu must stay closed.
 					let mut reaction_menu = false;
@@ -3663,6 +3744,28 @@ impl TimelineView {
 																..Default::default()
 															},
 														);
+														if reply_timestamp_on && reply.0 != 0 {
+															let reply_time = timestamp(reply);
+															preview.append(
+																&format!(
+																	"{}  ",
+																	crate::local_time::clock(
+																		reply_time
+																	)
+																),
+																0.0,
+																egui::TextFormat {
+																	font_id:
+																		egui::FontId::proportional(
+																			11.5,
+																		),
+																	color: colors
+																		.muted
+																		.gamma_multiply(0.85),
+																	..Default::default()
+																},
+															);
+														}
 														if crate::embeds::has_spoilers(original) {
 															preview.append(
 																"Spoiler",
@@ -3723,8 +3826,20 @@ impl TimelineView {
 																);
 														}
 													} else {
+														let fallback =
+															if reply_timestamp_on && reply.0 != 0 {
+																format!(
+																	"Earlier message ({}) · View original",
+																	crate::local_time::clock(
+																		timestamp(reply)
+																	)
+																)
+															} else {
+																"Earlier message · View original"
+																	.to_owned()
+															};
 														preview.append(
-															"Earlier message · View original",
+															&fallback,
 															0.0,
 															egui::TextFormat {
 																font_id: egui::FontId::proportional(
@@ -3931,12 +4046,23 @@ impl TimelineView {
 												profile,
 												&mut self.user_action,
 											);
-											profile.person_click(
-												ui,
-												&author,
-												None,
-												&message.author,
-											);
+											let shift_mention = quick_mention_on
+												&& !message.author.webhook
+												&& author.clicked() && ui
+												.input(|i| i.modifiers.shift);
+											if shift_mention {
+												self.user_action =
+													Some(crate::user_menu::Action::Mention(
+														message.author.clone(),
+													));
+											} else {
+												profile.person_click(
+													ui,
+													&author,
+													None,
+													&message.author,
+												);
+											}
 											surface.keep(&author);
 										},
 									);
@@ -3969,6 +4095,67 @@ impl TimelineView {
 								ui.vertical(|ui| {
 									ui.set_width(ui.available_width());
 									let mut text_line = egui::Rect::NOTHING;
+									let paint_inline_badges =
+										|ui: &mut egui::Ui,
+										 surface: &mut crate::select::Surface| {
+											if row_pinned {
+												let (pin_rect, pin_resp) = ui.allocate_exact_size(
+													egui::vec2(16.0, 16.0),
+													egui::Sense::hover(),
+												);
+												crate::icons::paint(
+													ui.painter(),
+													crate::icons::Icon::Pin,
+													pin_rect.shrink(1.5),
+													colors.accent,
+												);
+												let pin_resp =
+													pin_resp.on_hover_text("Pinned message");
+												surface.exclude(pin_resp.rect);
+											}
+											if let Some(latency_ms) = row_latency_ms {
+												let tint = match crate::inspect_tools::latency_severity(
+												latency_ms,
+											) {
+												crate::inspect_tools::LatencySeverity::Good => {
+													colors.positive
+												}
+												crate::inspect_tools::LatencySeverity::Warn => {
+													colors.warning
+												}
+												crate::inspect_tools::LatencySeverity::High => {
+													colors.danger
+												}
+											};
+												let label =
+													crate::inspect_tools::format_latency_pill(
+														latency_ms,
+													);
+												let pill = crate::inspect_tools::compact_pill(
+													ui,
+													&label,
+													tint,
+													|| {
+														format!(
+														"Delivery latency: {latency_ms}ms (Created {})",
+														crate::inspect_tools::format_snowflake_utc(
+															id.0
+														)
+													)
+													},
+												);
+												surface.exclude(pill.rect);
+											}
+											if let Some(pattern) = keyword_matched {
+												let pill = crate::inspect_tools::compact_pill(
+													ui,
+													"Keyword match",
+													colors.warning,
+													|| format!("Matched keyword: {pattern}"),
+												);
+												surface.exclude(pill.rect);
+											}
+										};
 									if !compact && system.is_none() {
 										ui.allocate_ui_with_layout(
 											egui::vec2(ui.available_width(), MESSAGE_LINE),
@@ -4010,12 +4197,23 @@ impl TimelineView {
 													profile,
 													&mut self.user_action,
 												);
-												profile.person_click(
-													ui,
-													&author,
-													None,
-													&message.author,
-												);
+												let shift_mention = quick_mention_on
+													&& !message.author.webhook
+													&& author.clicked() && ui
+													.input(|i| i.modifiers.shift);
+												if shift_mention {
+													self.user_action =
+														Some(crate::user_menu::Action::Mention(
+															message.author.clone(),
+														));
+												} else {
+													profile.person_click(
+														ui,
+														&author,
+														None,
+														&message.author,
+													);
+												}
 												surface.keep(&author);
 												let time = timestamp(id);
 												let time = ui
@@ -4044,8 +4242,17 @@ impl TimelineView {
 														colors.danger,
 													);
 												}
+												paint_inline_badges(ui, &mut surface);
 											},
 										);
+									} else if (row_pinned
+										|| row_latency_ms.is_some() || keyword_matched
+										.is_some()) && system.is_none()
+									{
+										ui.horizontal(|ui| {
+											ui.spacing_mut().item_spacing.x = 6.0;
+											paint_inline_badges(ui, &mut surface);
+										});
 									}
 									if let Some(system) = &system {
 										// Only a thread-start row carries the thread affordances.
@@ -4475,6 +4682,14 @@ impl TimelineView {
 												}
 											}
 											if before != (text, media) {
+												if reveal_all_spoilers_on
+													&& ui.input(|i| {
+														i.modifiers.ctrl || i.modifiers.command
+													}) {
+													text = u32::MAX;
+													media = true;
+													reveal_all_channel_spoilers = true;
+												}
 												if text == 0 && !media {
 													self.revealed.remove(&id);
 												} else {
@@ -5189,8 +5404,9 @@ impl TimelineView {
 										.iter()
 										.any(|r| state.can_react(id, Some(&r.emoji), true))
 								});
-							// Holding Shift exposes direct utility actions and quick delete; More stays on normal hover.
+							// Holding Shift (or enabling ShowAllMessageButtons) exposes direct utility actions; More stays unless Shift is held.
 							let shift = ui.input(|input| input.modifiers.shift);
+							let expanded = shift || show_all_buttons_on;
 							let can_pin = state.can_pin(message.channel, id);
 							let can_delete = state.can_delete(message.channel, id);
 							let link = state
@@ -5202,16 +5418,26 @@ impl TimelineView {
 								ui.ctx(),
 								model::PowerModuleId::HideMedia,
 							) && message_has_media(message);
+							let can_quick_mention = quick_mention_on
+								&& !message.author.webhook
+								&& state
+									.channel(message.channel)
+									.is_some_and(|channel| channel.supports_text());
+							let message_guild =
+								state.channel(message.channel).and_then(|c| c.guild);
 							let buttons =
-								if shift {
+								if expanded {
 									3 + usize::from(dev_mode)
 										+ usize::from(link.is_some()) + usize::from(can_mark_unread)
 										+ usize::from(can_pin) + usize::from(translate)
-										+ usize::from(hide_media_action) + usize::from(own)
-										+ usize::from(can_delete)
+										+ usize::from(can_quick_mention)
+										+ usize::from(view_raw_on) + usize::from(hide_media_action)
+										+ usize::from(own) + usize::from(can_delete)
+										+ usize::from(!shift)
 								} else {
 									(if react { 4 } else { 1 })
-										+ 2 + usize::from(translate) + usize::from(hide_media_action)
+										+ 2 + usize::from(translate) + usize::from(can_quick_mention)
+										+ usize::from(view_raw_on) + usize::from(hide_media_action)
 										+ usize::from(own)
 								};
 							let width = buttons as f32 * 30.0;
@@ -5241,7 +5467,8 @@ impl TimelineView {
 								egui::Stroke::new(1.0, colors.border),
 								egui::StrokeKind::Inside,
 							);
-							if shift {
+							let pinned = state.is_pinned(message.channel, id);
+							if expanded {
 								if dev_mode {
 									copy_action_button(
 										&mut toolbar,
@@ -5272,7 +5499,6 @@ impl TimelineView {
 								{
 									self.mark_unread = Some(id);
 								}
-								let pinned = state.is_pinned(message.channel, id);
 								if can_pin
 									&& action_button(
 										&mut toolbar,
@@ -5316,7 +5542,7 @@ impl TimelineView {
 									self.browser_opening = Some(url);
 								}
 							}
-							if react && !shift {
+							if react && !expanded {
 								let quick = self
 									.quick_reactions
 									.unwrap_or(crate::reactions::QUICK_DEFAULTS);
@@ -5347,7 +5573,7 @@ impl TimelineView {
 									egui::Stroke::new(1.0, colors.border),
 								);
 							}
-							if !shift
+							if !expanded
 								&& translate && action_button(
 								&mut toolbar,
 								crate::icons::Icon::Globe,
@@ -5357,6 +5583,33 @@ impl TimelineView {
 							{
 								self.truncated_translation = truncated.then(|| url.clone());
 								self.browser_opening = Some(url);
+							}
+							if can_quick_mention
+								&& quick_mention_button(
+									&mut toolbar,
+									state.message_author_name(message),
+								)
+								.clicked()
+							{
+								self.user_action =
+									Some(crate::user_menu::Action::Mention(message.author.clone()));
+							}
+							if view_raw_on
+								&& action_button(
+									&mut toolbar,
+									crate::icons::Icon::FileCode,
+									"View Raw",
+								)
+								.clicked()
+							{
+								crate::inspect_tools::open_modal(
+									toolbar.ctx(),
+									crate::inspect_tools::raw_message_modal(
+										message,
+										pinned,
+										message_guild,
+									),
+								);
 							}
 							if let Some((anchor, trigger)) = crate::reactions::add_button(
 								&mut toolbar,
@@ -5383,7 +5636,7 @@ impl TimelineView {
 								*editing = Some((message.channel, id, message.content.clone()));
 								self.edit_started = true;
 							}
-							if shift
+							if expanded
 								&& toolbar
 									.add_enabled_ui(state.can_forward(id), |ui| {
 										action_button(
@@ -5397,7 +5650,7 @@ impl TimelineView {
 							{
 								self.forward_request = Some(id);
 							}
-							if !shift
+							if !expanded
 								&& toolbar
 									.add_enabled_ui(can_reply, |ui| {
 										action_button(
@@ -5412,7 +5665,7 @@ impl TimelineView {
 								selected_reply = Some(id);
 							}
 							if can_delete
-								&& shift && toolbar
+								&& expanded && toolbar
 								.push_id("quick-delete", |ui| {
 									action_button(
 										ui,
@@ -5423,7 +5676,11 @@ impl TimelineView {
 								.inner
 								.clicked()
 							{
-								self.quick_delete = Some((message.channel, id));
+								if shift || no_delete_safety_on {
+									self.quick_delete = Some((message.channel, id));
+								} else {
+									*deleting = Some((message.channel, id));
+								}
 							}
 							if hide_media_action
 								&& action_button(
@@ -5493,6 +5750,7 @@ impl TimelineView {
 								popup,
 								(
 									message,
+									message_guild,
 									link.as_deref(),
 									&self.extension_actions,
 									&mut self.extension_request,
@@ -5506,12 +5764,8 @@ impl TimelineView {
 									&mut selected_reply,
 								),
 								(editing, &mut self.edit_started),
-								deleting,
-								(
-									can_pin,
-									state.is_pinned(message.channel, id),
-									&mut self.pin_request,
-								),
+								(deleting, &mut self.quick_delete),
+								(can_pin, pinned, &mut self.pin_request),
 								(
 									state.can_create_thread(message.channel)
 										&& state.thread_of(message).is_none(),
@@ -5546,6 +5800,22 @@ impl TimelineView {
 								crate::design::row_highlight(ui, colors.accent, 0.25),
 							),
 						);
+					} else if keyword_matched.is_some() {
+						let bar = egui::Rect::from_min_max(
+							rect.min,
+							egui::pos2(rect.left() + 3.0, rect.bottom()),
+						);
+						ui.painter().set(
+							background,
+							egui::Shape::Vec(vec![
+								egui::Shape::rect_filled(
+									rect,
+									0.0,
+									crate::design::row_highlight(ui, colors.warning, 0.14),
+								),
+								egui::Shape::rect_filled(bar, 0.0, colors.warning),
+							]),
+						);
 					}
 				});
 				measurements.push((
@@ -5553,6 +5823,20 @@ impl TimelineView {
 					row_height_key(message, previous, self.unread_boundary, state, deleted),
 					response.response.rect.height(),
 				));
+			}
+			if reveal_all_channel_spoilers {
+				for loaded in state.timeline.iter() {
+					let has_text = self.formatted.get(loaded.id, &loaded.content).spoilers;
+					let has_media = crate::embeds::has_media_spoilers(loaded);
+					if (has_text || has_media) && self.revealed.len() < 500 {
+						self.revealed.insert(
+							loaded.id,
+							Revealed::new(loaded, if has_text { u32::MAX } else { 0 }, has_media),
+						);
+						self.heights.remove(&loaded.id);
+					}
+				}
+				ui.ctx().request_repaint();
 			}
 			// Names follow the hovered row a pass late; draw that pass even if the pointer stops.
 			if self.name_hover != name_hover {
@@ -7324,11 +7608,11 @@ mod tests {
 						let menu = action_button(ui, crate::icons::Icon::More, "More");
 						message_actions(
 							egui::Popup::menu(&menu),
-							(&message, None, &[], &mut None, None),
+							(&message, None, None, &[], &mut None, None),
 							(own, true, true, can_delete),
 							(None, None, &mut reply),
 							(&mut editing, &mut edit_started),
-							&mut deleting,
+							(&mut deleting, &mut None),
 							(false, false, &mut None),
 							(own, &mut thread_request),
 							(false, &mut None),

@@ -301,12 +301,30 @@ impl ChannelMenu {
 					}
 				}
 			}
-			if crate::power_modules::developer_mode(ui.ctx()) {
+			let show_perms =
+				crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::PermissionsViewer);
+			let show_raw = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ViewRaw);
+			let show_dev = crate::power_modules::developer_mode(ui.ctx());
+			if show_perms || show_raw || show_dev {
 				ui.separator();
-				if row(ui, "channel-menu-context-copy-channel-id", true, false).clicked() {
-					ui.ctx().copy_text(channel.id.to_string());
-					ui.close();
-				}
+			}
+			if show_perms && row(ui, "View Permissions", true, false).clicked() {
+				crate::inspect_tools::open_modal(
+					ui.ctx(),
+					crate::inspect_tools::channel_permissions_modal(state, channel),
+				);
+				ui.close();
+			}
+			if show_raw && row(ui, "View Raw", true, false).clicked() {
+				crate::inspect_tools::open_modal(
+					ui.ctx(),
+					crate::inspect_tools::raw_channel_modal(channel, state),
+				);
+				ui.close();
+			}
+			if show_dev && row(ui, "channel-menu-context-copy-channel-id", true, false).clicked() {
+				ui.ctx().copy_text(channel.id.to_string());
+				ui.close();
 			}
 			if let Some(intent) = intent {
 				self.requested = Some((channel.id, intent));

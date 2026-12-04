@@ -1455,9 +1455,23 @@ impl MessagingUi {
 									true,
 								);
 							}
+							let show_created = crate::power_modules::enabled(
+								ui.ctx(),
+								model::PowerModuleId::CreationDate,
+							);
 							let response = response.on_hover_text_with(|| {
+								let created = if show_created && channel.id.0 != 0 {
+									format!(
+										" · Created {}",
+										crate::inspect_tools::format_creation_date_now(
+											channel.id.0
+										)
+									)
+								} else {
+									String::new()
+								};
 								format!(
-									"{} · {}{}{}",
+									"{} · {}{}{}{}",
 									channel.name,
 									crate::i18n::translate_if_key(kind_label(channel.kind)),
 									channel_marks::label(access),
@@ -1469,7 +1483,8 @@ impl MessagingUi {
 										" · Unavailable with current permission information"
 									} else {
 										""
-									}
+									},
+									created,
 								)
 							});
 							response.widget_info(|| {

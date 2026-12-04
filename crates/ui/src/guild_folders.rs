@@ -423,7 +423,18 @@ impl MessagingUi {
 	fn guild_rail_name(&mut self, response: &egui::Response, state: &State, guild: &model::Guild) {
 		let voice = guild_voice(state, guild.id, false);
 		if voice.clone().next().is_none() {
-			design::rail_name(response, &guild.name);
+			if crate::power_modules::enabled(&response.ctx, model::PowerModuleId::CreationDate) {
+				design::rail_name(
+					response,
+					format!(
+						"{} · Created {}",
+						guild.name,
+						crate::inspect_tools::format_creation_date_now(guild.id.0)
+					),
+				);
+			} else {
+				design::rail_name(response, &guild.name);
+			}
 			return;
 		}
 		let dragging = response
@@ -706,6 +717,7 @@ impl MessagingUi {
 						if settings || notifications || leave {
 							self.guild = Some(id);
 						}
+						self.server_menu.inspect_items(ui, state, id);
 						self.server_menu.copy_id_item(ui, id);
 						ui.separator();
 					}
