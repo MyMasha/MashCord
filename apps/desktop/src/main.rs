@@ -1022,6 +1022,9 @@ impl SessionEnd {
 }
 /// Window placement, scale, monitor size and focus; any change re-reads the monitor's refresh rate.
 type MonitorKey = (Option<egui::Rect>, Option<f32>, Option<egui::Vec2>, bool);
+type CssImportResult = Result<Option<(String, String)>, String>;
+type CssExportResult = Result<Option<String>, String>;
+
 struct Desktop {
 	proxy_auth: proxy_auth::Authentication,
 	api_proxy: tokio::sync::watch::Sender<Option<discord_api::proxy::ApiProxy>>,
@@ -1097,6 +1100,10 @@ struct Desktop {
 	app_settings: app_settings::Settings,
 	font_picker: Option<std::sync::mpsc::Receiver<font_import::Selected>>,
 	font_families: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+	css_watcher: ui::css_theme::CssThemeWatcher,
+	css_import_picker: Option<std::sync::mpsc::Receiver<CssImportResult>>,
+	css_export_picker: Option<std::sync::mpsc::Receiver<CssExportResult>>,
+	css_saving: bool,
 	updater: updater::Updater,
 	game_activity: toggle_setting::Settings,
 	game_mentions: game_mentions::Loader,
@@ -1952,6 +1959,27 @@ impl Desktop {
 			} else {
 				"Could not load the saved font."
 			};
+			if cache.as_ref().is_some_and(|cache| {
+				cache.queue(
+					state.generation,
+					model::Id(0),
+					cache::Operation::LoadCustomCss,
+				)
+			}) {
+				cache_pending += 1;
+			}
+		}
+		let themes_dir = local_store::data_dir()
+			.map(|dir| dir.join("themes"))
+			.unwrap_or_else(|_| std::path::PathBuf::from("themes"));
+		let css_watcher = ui::css_theme::CssThemeWatcher::new(themes_dir.clone());
+		if !demo {
+			let discovered = css_watcher.discover_themes();
+			messaging
+				.custom_css
+				.set_discovered_themes(themes_dir, discovered);
+		} else {
+			messaging.custom_css.themes_dir = Some(themes_dir);
 		}
 		messaging.minimize_to_tray = tray_setting.enabled;
 		app_settings.apply(&mut messaging);
@@ -2638,6 +2666,10 @@ impl Desktop {
 			app_settings,
 			font_picker: None,
 			font_families: None,
+			css_watcher,
+			css_import_picker: None,
+			css_export_picker: None,
+			css_saving: false,
 			updater: updater::Updater::new(demo),
 			game_activity,
 			game_mentions: Default::default(),
@@ -3042,6 +3074,194 @@ impl Desktop {
 					self.messaging.custom_font.status = "Loading font…";
 				}
 				ui::fonts::Action::Reset => self.save_font(ctx, None),
+			}
+		}
+	}
+	fn sync_custom_css(&mut self, ctx: &egui::Context) {
+		use std::io::Read as _;
+		let now = std::time::Instant::now();
+
+		if let Some(picker) = &self.css_import_picker {
+			let result = match picker.try_recv() {
+				Ok(result) => Some(result),
+				Err(std::sync::mpsc::TryRecvError::Empty) => None,
+				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+					Some(Err("CSS import interrupted. Try again.".into()))
+				}
+			};
+			if let Some(result) = result {
+				self.css_import_picker = None;
+				match result {
+					Ok(Some((name, content))) => {
+						self.messaging
+							.custom_css
+							.receive_imported_css(ctx, &name, content);
+					}
+					Ok(None) => {}
+					Err(err) => self.messaging.custom_css.status = err,
+				}
+			}
+		}
+
+		if let Some(picker) = &self.css_export_picker {
+			let result = match picker.try_recv() {
+				Ok(result) => Some(result),
+				Err(std::sync::mpsc::TryRecvError::Empty) => None,
+				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+					Some(Err("CSS export interrupted. Try again.".into()))
+				}
+			};
+			if let Some(result) = result {
+				self.css_export_picker = None;
+				match result {
+					Ok(Some(msg)) => self.messaging.custom_css.status = msg,
+					Ok(None) => {}
+					Err(err) => self.messaging.custom_css.status = err,
+				}
+			}
+		}
+
+		let actions = std::mem::take(&mut self.messaging.custom_css.actions);
+		for action in actions {
+			match action {
+				ui::custom_css_ui::CustomCssAction::ImportFile
+					if self.css_import_picker.is_none() =>
+				{
+					let (send, receive) = std::sync::mpsc::sync_channel(1);
+					let future = platform::save::css_theme_source(self.window.clone());
+					let ctx = ctx.clone();
+					self.runtime.spawn(async move {
+						let outcome = match future.await {
+							None => Ok(None),
+							Some(path) => {
+								let name = path
+									.file_name()
+									.and_then(|n| n.to_str())
+									.unwrap_or("imported.theme.css")
+									.to_owned();
+								match std::fs::File::open(&path) {
+									Ok(file) => {
+										let mut buf = Vec::new();
+										let limit = (ui::css_theme::MAX_CSS_BYTES + 1) as u64;
+										match file.take(limit).read_to_end(&mut buf) {
+											Ok(_) => match String::from_utf8(buf) {
+												Ok(text) => Ok(Some((name, text))),
+												Err(_) => {
+													Err("Selected file is not valid UTF-8 CSS."
+														.into())
+												}
+											},
+											Err(err) => {
+												Err(format!("Could not read CSS file: {err}"))
+											}
+										}
+									}
+									Err(err) => Err(format!("Could not open CSS file: {err}")),
+								}
+							}
+						};
+						let _ = send.send(outcome);
+						ctx.request_repaint();
+					});
+					self.css_import_picker = Some(receive);
+				}
+				ui::custom_css_ui::CustomCssAction::ExportFile { content }
+					if self.css_export_picker.is_none() =>
+				{
+					let (send, receive) = std::sync::mpsc::sync_channel(1);
+					let future = platform::save::css_theme_destination(
+						self.window.clone(),
+						"mashcord-custom.theme.css",
+					);
+					let ctx = ctx.clone();
+					self.runtime.spawn(async move {
+						let outcome = match future.await {
+							None => Ok(None),
+							Some(path) => match std::fs::write(&path, content.as_bytes()) {
+								Ok(()) => {
+									let name = path
+										.file_name()
+										.and_then(|n| n.to_str())
+										.unwrap_or("mashcord-custom.theme.css");
+									Ok(Some(format!("Exported {name}.")))
+								}
+								Err(err) => Err(format!("Could not export CSS file: {err}")),
+							},
+						};
+						let _ = send.send(outcome);
+						ctx.request_repaint();
+					});
+					self.css_export_picker = Some(receive);
+				}
+				ui::custom_css_ui::CustomCssAction::ImportFile
+				| ui::custom_css_ui::CustomCssAction::ExportFile { .. } => {}
+				ui::custom_css_ui::CustomCssAction::RefreshThemes => {
+					let root = self.css_watcher.themes_root().to_path_buf();
+					let _ = std::fs::create_dir_all(&root);
+					let discovered = self.css_watcher.discover_themes();
+					let count = discovered.len();
+					self.messaging
+						.custom_css
+						.set_discovered_themes(root, discovered);
+					self.messaging.custom_css.status = format!("Found {count} .theme.css file(s).");
+				}
+				ui::custom_css_ui::CustomCssAction::OpenThemesFolder => {
+					let root = self.css_watcher.themes_root().to_path_buf();
+					let _ = std::fs::create_dir_all(&root);
+					if platform::open_folder(&root).is_err() {
+						self.messaging.custom_css.status =
+							format!("Could not open themes folder: {}", root.display());
+					}
+				}
+			}
+		}
+
+		if std::mem::take(&mut self.messaging.custom_css.active_theme_file_changed) {
+			if let Some(file_name) = self.messaging.custom_css.active_theme_file.clone() {
+				if let Some(bundle) = self
+					.css_watcher
+					.set_active_file(Some(std::path::PathBuf::from(&file_name)))
+				{
+					self.messaging
+						.custom_css
+						.receive_file_bundle(ctx, &file_name, bundle, false);
+				}
+			} else {
+				self.css_watcher.set_active_file(None);
+				self.messaging.custom_css.clear_file_bundle(ctx);
+			}
+		}
+
+		// Live 500 ms hot-reload polling while a local `.theme.css` file is active.
+		if let Some(active_name) = self.messaging.custom_css.active_theme_file.clone()
+			&& self.css_watcher.active_file().is_some()
+		{
+			if let Some(bundle) = self.css_watcher.poll_if_changed(now) {
+				self.messaging
+					.custom_css
+					.receive_file_bundle(ctx, &active_name, bundle, true);
+			}
+			ctx.request_repaint_after(ui::css_theme::DEFAULT_WATCH_INTERVAL);
+		}
+
+		// Debounced persistence to SQLite so typing never spams disk writes.
+		if !self.fixture_only
+			&& !self.state.demo
+			&& !self.css_saving
+			&& self.messaging.custom_css.ready_to_persist(now)
+		{
+			let (enabled, css, active_theme_file) =
+				self.messaging.custom_css.take_persist_snapshot();
+			let payload = local_store::CustomCssSettings {
+				enabled,
+				css,
+				active_theme_file,
+			}
+			.clamped();
+			if self.queue_cache_for(model::Id(0), cache::Operation::SaveCustomCss(payload)) {
+				self.css_saving = true;
+			} else {
+				self.messaging.custom_css.dirty_persist = true;
 			}
 		}
 	}
@@ -5022,6 +5242,42 @@ impl Desktop {
 					self.accept_font(ctx, result);
 					continue;
 				}
+				cache::Outcome::CustomCss(result) => {
+					match result {
+						Ok(settings) => {
+							self.messaging.custom_css.restore(
+								ctx,
+								settings.enabled,
+								settings.css.clone(),
+								settings.active_theme_file.clone(),
+							);
+							if let Some(file_name) = settings.active_theme_file.as_deref() {
+								self.messaging.custom_css.active_theme_file_changed = false;
+								if let Some(bundle) = self
+									.css_watcher
+									.set_active_file(Some(std::path::PathBuf::from(file_name)))
+								{
+									self.messaging
+										.custom_css
+										.receive_file_bundle(ctx, file_name, bundle, false);
+								}
+							}
+						}
+						Err(_) => {
+							self.messaging.custom_css.status =
+								"Could not load saved Custom CSS.".into();
+						}
+					}
+					continue;
+				}
+				cache::Outcome::CustomCssSaved(result) => {
+					self.css_saving = false;
+					if result.is_err() {
+						self.messaging.custom_css.status =
+							"Could not save Custom CSS locally.".into();
+					}
+					continue;
+				}
 				cache::Outcome::AppPreferencesSaved(result) => {
 					self.app_settings.state.saving = false;
 					self.app_settings.state.failed = result.is_err();
@@ -5220,6 +5476,8 @@ impl Desktop {
 				}
 				cache::Outcome::Appearance(..)
 				| cache::Outcome::CustomFont(_)
+				| cache::Outcome::CustomCss(_)
+				| cache::Outcome::CustomCssSaved(_)
 				| cache::Outcome::AppPreferencesSaved(_)
 				| cache::Outcome::MinimizeToTray(_)
 				| cache::Outcome::MinimizeToTraySaved(_)
@@ -6107,6 +6365,7 @@ impl eframe::App for Desktop {
 			.as_ref()
 			.is_some_and(|connection| *connection.afk.borrow());
 		self.sync_fonts(ctx);
+		self.sync_custom_css(ctx);
 		self.hotkeys.sync(&self.messaging.keybinds, &self.runtime);
 		self.messaging.global_keybind_status = self.hotkeys.status();
 		let voice_toggles = self.hotkeys.take_toggle_pending()

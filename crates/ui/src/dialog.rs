@@ -40,12 +40,13 @@ pub enum Tone {
 /// the footer can run the full width.
 pub fn frame(ctx: &egui::Context) -> egui::Frame {
 	let colors = design::palette_for(ctx);
-	egui::Frame::new()
+	let base = egui::Frame::new()
 		.fill(colors.chat.to_opaque())
 		.stroke(Stroke::new(1.0, colors.border))
 		.corner_radius(RADIUS)
 		.shadow(ctx.style_of(ctx.theme()).visuals.window_shadow)
-		.inner_margin(0)
+		.inner_margin(0);
+	design::apply_surface_override_for(ctx, base, crate::css_theme::SurfaceKind::Modal)
 }
 
 /// Backdrop that dims the app behind a dialog.

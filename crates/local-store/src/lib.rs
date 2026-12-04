@@ -215,6 +215,61 @@ impl WindowGeometry {
 	}
 }
 
+/// Maximum stored Custom CSS payload in bytes (256 KiB).
+pub const MAX_CUSTOM_CSS_BYTES: usize = 256 * 1024;
+/// Maximum byte length of a stored `.theme.css` filename.
+pub const MAX_CSS_THEME_FILE_BYTES: usize = 256;
+
+/// Device-local Custom CSS and active `.theme.css` file selection.
+/// Stored in its own bounded SQLite row so large stylesheets never bloat `app_preferences`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomCssSettings {
+	pub enabled: bool,
+	pub css: String,
+	pub active_theme_file: Option<String>,
+}
+
+impl CustomCssSettings {
+	pub fn is_valid_theme_file(name: &str) -> bool {
+		!name.is_empty()
+			&& name.len() <= MAX_CSS_THEME_FILE_BYTES
+			&& !name.contains('\0')
+			&& !name.contains('/')
+			&& !name.contains('\\')
+			&& name != "."
+			&& name != ".."
+			&& !name.contains("..")
+	}
+
+	pub fn is_valid(&self) -> bool {
+		self.css.len() <= MAX_CUSTOM_CSS_BYTES
+			&& self
+				.active_theme_file
+				.as_deref()
+				.is_none_or(Self::is_valid_theme_file)
+	}
+
+	/// Clamp `css` to [`MAX_CUSTOM_CSS_BYTES`] at a UTF-8 character boundary and drop any
+	/// invalid `active_theme_file` name.
+	pub fn clamped(mut self) -> Self {
+		if self.css.len() > MAX_CUSTOM_CSS_BYTES {
+			let mut end = MAX_CUSTOM_CSS_BYTES;
+			while end > 0 && !self.css.is_char_boundary(end) {
+				end -= 1;
+			}
+			self.css.truncate(end);
+		}
+		if self
+			.active_theme_file
+			.as_deref()
+			.is_some_and(|name| !Self::is_valid_theme_file(name))
+		{
+			self.active_theme_file = None;
+		}
+		self
+	}
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Appearance {
 	#[default]
@@ -479,6 +534,11 @@ impl LocalStore {
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             name TEXT NOT NULL CHECK(typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128),
             data BLOB NOT NULL CHECK(typeof(data)='blob' AND length(data) BETWEEN 1 AND 33554432));")?;
+		transaction.execute_batch("CREATE TABLE IF NOT EXISTS custom_css(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            enabled INTEGER NOT NULL CHECK(typeof(enabled)='integer' AND enabled IN (0,1)),
+            css TEXT NOT NULL CHECK(typeof(css)='text' AND length(CAST(css AS BLOB))<=262144),
+            active_theme_file TEXT CHECK(active_theme_file IS NULL OR (typeof(active_theme_file)='text' AND length(CAST(active_theme_file AS BLOB)) BETWEEN 1 AND 256)));")?;
 		if version < 27 {
 			transaction.execute_batch("CREATE TABLE custom_font_v27(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -679,6 +739,80 @@ impl LocalStore {
 		} else {
 			self.0.execute("DELETE FROM custom_font", [])?;
 		}
+		Ok(())
+	}
+	/// Device-local Custom CSS and active `.theme.css` selection; survives account logout.
+	pub fn load_custom_css(&self) -> Result<CustomCssSettings> {
+		use rusqlite::types::ValueRef;
+		let stored = self
+			.0
+			.query_row(
+				"SELECT enabled,css,active_theme_file FROM custom_css WHERE singleton=1",
+				[],
+				|row| {
+					let enabled = match row.get_ref(0)? {
+						ValueRef::Integer(value @ 0..=1) => Some(value == 1),
+						_ => None,
+					};
+					let css = match row.get_ref(1)? {
+						ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+							.ok()
+							.filter(|text| text.len() <= MAX_CUSTOM_CSS_BYTES)
+							.map(str::to_owned),
+						_ => None,
+					};
+					let active_theme_file = match row.get_ref(2)? {
+						ValueRef::Null => Some(None),
+						ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+							.ok()
+							.filter(|name| CustomCssSettings::is_valid_theme_file(name))
+							.map(|name| Some(name.to_owned())),
+						_ => None,
+					};
+					Ok(match (enabled, css, active_theme_file) {
+						(Some(enabled), Some(css), Some(active_theme_file)) => {
+							Some(CustomCssSettings {
+								enabled,
+								css,
+								active_theme_file,
+							})
+						}
+						_ => None,
+					})
+				},
+			)
+			.optional()?;
+		match stored {
+			None => Ok(CustomCssSettings::default()),
+			Some(Some(settings)) => Ok(settings),
+			Some(None) => Err(StoreError::Incompatible),
+		}
+	}
+	pub fn save_custom_css(&self, settings: &CustomCssSettings) -> Result<()> {
+		if settings.css.len() > MAX_CUSTOM_CSS_BYTES {
+			return Err(StoreError::Capacity);
+		}
+		if settings
+			.active_theme_file
+			.as_deref()
+			.is_some_and(|name| !CustomCssSettings::is_valid_theme_file(name))
+		{
+			return Err(StoreError::Incompatible);
+		}
+		if !settings.enabled && settings.css.is_empty() && settings.active_theme_file.is_none() {
+			self.0
+				.execute("DELETE FROM custom_css WHERE singleton=1", [])?;
+			return Ok(());
+		}
+		self.0.execute(
+			"INSERT INTO custom_css(singleton,enabled,css,active_theme_file) VALUES(1,?1,?2,?3)
+             ON CONFLICT(singleton) DO UPDATE SET enabled=excluded.enabled,css=excluded.css,active_theme_file=excluded.active_theme_file",
+			params![
+				i64::from(settings.enabled),
+				settings.css.as_str(),
+				settings.active_theme_file.as_deref()
+			],
+		)?;
 		Ok(())
 	}
 	pub fn save_app_preferences(&self, value: &AppPreferences) -> Result<()> {
@@ -3734,6 +3868,97 @@ mod component_storage_tests {
 			store.save_channel(Id(1), Id(2), &messages, false),
 			Err(StoreError::Capacity)
 		);
+	}
+
+	#[test]
+	fn custom_css_round_trip_size_cap_and_validation() {
+		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		assert_eq!(
+			store.load_custom_css().unwrap(),
+			CustomCssSettings::default()
+		);
+
+		let saved = CustomCssSettings {
+			enabled: true,
+			css: ":root { --brand-experiment: #ff3366; }\n[data-surface=\"chat\"] { background: #101418; }".into(),
+			active_theme_file: Some("midnight.theme.css".into()),
+		};
+		store.save_custom_css(&saved).unwrap();
+		assert_eq!(store.load_custom_css().unwrap(), saved);
+
+		// Re-initializing keeps the saved Custom CSS row intact.
+		let store = LocalStore::initialize(store.0).unwrap();
+		assert_eq!(store.load_custom_css().unwrap(), saved);
+
+		// Exact 256 KiB payload is accepted.
+		let at_cap = CustomCssSettings {
+			enabled: true,
+			css: "a".repeat(MAX_CUSTOM_CSS_BYTES),
+			active_theme_file: Some("cap.theme.css".into()),
+		};
+		store.save_custom_css(&at_cap).unwrap();
+		assert_eq!(
+			store.load_custom_css().unwrap().css.len(),
+			MAX_CUSTOM_CSS_BYTES
+		);
+
+		// Exceeding 256 KiB is rejected without clobbering previously saved state.
+		let over_cap = CustomCssSettings {
+			enabled: true,
+			css: "b".repeat(MAX_CUSTOM_CSS_BYTES + 1),
+			active_theme_file: None,
+		};
+		assert_eq!(store.save_custom_css(&over_cap), Err(StoreError::Capacity));
+		assert_eq!(store.load_custom_css().unwrap(), at_cap);
+
+		// Clamping respects UTF-8 character boundaries (4-byte emoji near boundary).
+		let mut multibyte = "x".repeat(MAX_CUSTOM_CSS_BYTES - 2);
+		multibyte.push('🎨');
+		let clamped = CustomCssSettings {
+			enabled: true,
+			css: multibyte,
+			active_theme_file: Some("../escape.css".into()),
+		}
+		.clamped();
+		assert!(clamped.css.len() <= MAX_CUSTOM_CSS_BYTES);
+		assert_eq!(clamped.css.len(), MAX_CUSTOM_CSS_BYTES - 2);
+		assert_eq!(clamped.active_theme_file, None);
+
+		// Path traversal / invalid theme filenames are rejected.
+		for bad in [
+			"",
+			"../secret.css",
+			"sub/theme.css",
+			"sub\\theme.css",
+			"/etc/passwd",
+			"a\0b.css",
+			&"x".repeat(MAX_CSS_THEME_FILE_BYTES + 1),
+		] {
+			let invalid = CustomCssSettings {
+				enabled: false,
+				css: String::new(),
+				active_theme_file: Some(bad.into()),
+			};
+			assert_eq!(
+				store.save_custom_css(&invalid),
+				Err(StoreError::Incompatible),
+				"expected invalid theme file {bad:?} to be rejected"
+			);
+		}
+
+		// Resetting to defaults deletes the singleton row cleanly.
+		store
+			.save_custom_css(&CustomCssSettings::default())
+			.unwrap();
+		assert_eq!(
+			store.load_custom_css().unwrap(),
+			CustomCssSettings::default()
+		);
+		let count: i64 = store
+			.0
+			.query_row("SELECT count(*) FROM custom_css", [], |row| row.get(0))
+			.unwrap();
+		assert_eq!(count, 0);
 	}
 }
 

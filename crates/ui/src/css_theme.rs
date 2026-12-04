@@ -446,6 +446,25 @@ impl CssThemeOverlay {
 		}
 		(!out.is_empty()).then_some(out)
 	}
+
+	/// Layer `other` on top of `self` (e.g. inline Custom CSS overriding a `.theme.css` file).
+	pub fn merge(&mut self, other: &Self) {
+		self.shared.merge(other.shared);
+		self.dark.merge(other.dark);
+		self.light.merge(other.light);
+		other.apply_to_style(&mut self.style);
+		for (surface, ov) in &other.surfaces_shared {
+			self.surfaces_shared.entry(*surface).or_default().merge(*ov);
+		}
+		for (surface, ov) in &other.surfaces_dark {
+			self.surfaces_dark.entry(*surface).or_default().merge(*ov);
+		}
+		for (surface, ov) in &other.surfaces_light {
+			self.surfaces_light.entry(*surface).or_default().merge(*ov);
+		}
+		self.variable_count = self.variable_count.saturating_add(other.variable_count);
+		self.rule_count = self.rule_count.saturating_add(other.rule_count);
+	}
 }
 
 /// Parsed `.theme.css` bundle including header metadata, compiled overlay, and non-fatal diagnostics.
@@ -463,6 +482,8 @@ pub struct CssThemeBundle {
 // ---------------------------------------------------------------------------
 
 static ACTIVE_CSS: RwLock<Option<Arc<CssThemeOverlay>>> = RwLock::new(None);
+#[cfg(test)]
+pub(crate) static TEST_ACTIVE_CSS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Install or clear the process-wide active CSS overlay atomically.
 pub fn set_active_css(overlay: Option<Arc<CssThemeOverlay>>) {
@@ -770,6 +791,39 @@ impl CssThemeWatcher {
 				.push((imported.clone(), FileStamp::read(imported)));
 		}
 	}
+}
+
+/// Read only the bounded leading JSDoc metadata header (at most 8 KiB) of a `.theme.css` file
+/// inside `themes_root`, without parsing the entire stylesheet.
+pub fn read_theme_header_metadata(path: &Path, themes_root: &Path) -> CssThemeMetadata {
+	const MAX_HEADER_BYTES: usize = 8 * 1024;
+	let Ok(canonical_root) = fs::canonicalize(themes_root) else {
+		return CssThemeMetadata::default();
+	};
+	let candidate = if path.is_absolute() {
+		path.to_path_buf()
+	} else {
+		canonical_root.join(path)
+	};
+	let Ok(canonical_file) = fs::canonicalize(&candidate) else {
+		return CssThemeMetadata::default();
+	};
+	if !canonical_file.starts_with(&canonical_root) {
+		return CssThemeMetadata::default();
+	}
+	let Ok(file) = fs::File::open(&canonical_file) else {
+		return CssThemeMetadata::default();
+	};
+	let mut buf = Vec::new();
+	if file
+		.take(MAX_HEADER_BYTES as u64)
+		.read_to_end(&mut buf)
+		.is_err()
+	{
+		return CssThemeMetadata::default();
+	}
+	let text = String::from_utf8_lossy(&buf);
+	parse_metadata(&text)
 }
 
 /// Load a `.theme.css` file from disk, restricting reads and local `@import` resolution
@@ -3381,6 +3435,9 @@ mod tests {
 
 	#[test]
 	fn active_css_state_recolors_design_palette_and_resets_cleanly() {
+		let _lock = TEST_ACTIVE_CSS_LOCK
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
 		struct ClearGuard;
 		impl Drop for ClearGuard {
 			fn drop(&mut self) {

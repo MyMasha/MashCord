@@ -4,10 +4,18 @@ use crate::{MessagingUi, design, i18n::Language, icons};
 use client_core::State;
 use egui::RichText;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ThemesTab {
+	#[default]
+	Themes,
+	CustomCss,
+}
+
 #[derive(Default)]
 pub(super) struct Settings {
 	pub open: bool,
 	page: Page,
+	themes_tab: ThemesTab,
 	query: String,
 	language_time_format: Option<(model::TimeFormat, Language)>,
 	pub(super) editor: crate::profile_edit::Editor,
@@ -164,7 +172,9 @@ impl Page {
 				"system keybinds keyboard shortcuts custom default formatting navigation"
 			}
 			Self::Extensions => "extensions plugins shop store catalog import community tools",
-			Self::Themes => "themes shop store catalog import community appearance colors",
+			Self::Themes => {
+				"themes shop store catalog import community appearance colors custom css stylesheet theme.css hot reload variables"
+			}
 		};
 		keywords.contains(query)
 			|| self.label(language).to_lowercase().contains(query)
@@ -421,15 +431,41 @@ impl MessagingUi {
 								});
 						}
 						ui.add_space(16.0);
-						if self.settings.page == Page::Themes && self.extensions.editing_theme() {
-							self.extensions.theme_editor_toolbar(ui);
-							ui.add_space(12.0);
+						if self.settings.page == Page::Themes {
+							if self.extensions.editing_theme() {
+								self.extensions.theme_editor_toolbar(ui);
+								ui.add_space(12.0);
+							} else {
+								let custom_css_label = if self.custom_css.is_any_active() {
+									"Custom CSS ●"
+								} else {
+									"Custom CSS"
+								};
+								let selected = match self.settings.themes_tab {
+									ThemesTab::Themes => 0,
+									ThemesTab::CustomCss => 1,
+								};
+								if let Some(next) =
+									design::segmented(ui, &["Themes", custom_css_label], selected)
+								{
+									self.settings.themes_tab = match next {
+										1 => ThemesTab::CustomCss,
+										_ => ThemesTab::Themes,
+									};
+								}
+								ui.add_space(12.0);
+							}
 						}
 						egui::ScrollArea::vertical()
 							.id_salt((
 								"settings-content",
 								self.settings.page as u8,
 								self.extensions.theme_editor_tab_key(),
+								if self.settings.page == Page::Themes {
+									self.settings.themes_tab as u8
+								} else {
+									0
+								},
 							))
 							.auto_shrink([false, false])
 							.show(ui, |ui| {
@@ -496,12 +532,23 @@ impl MessagingUi {
 										&mut self.keybind_capture,
 										self.global_keybind_status,
 									),
-									Page::Extensions | Page::Themes => {
+									Page::Extensions => {
 										self.extensions.skip_link_confirmation =
 											!self.reading_preferences.confirm_external_links;
-										self.extensions
-											.select_themes(self.settings.page == Page::Themes);
+										self.extensions.select_themes(false);
 										self.extensions.settings(ui, state);
+									}
+									Page::Themes => {
+										self.extensions.skip_link_confirmation =
+											!self.reading_preferences.confirm_external_links;
+										self.extensions.select_themes(true);
+										if self.extensions.editing_theme()
+											|| self.settings.themes_tab == ThemesTab::Themes
+										{
+											self.extensions.settings(ui, state);
+										} else {
+											self.custom_css.show(ui);
+										}
 									}
 								}
 								if state.demo {
