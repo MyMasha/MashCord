@@ -74,12 +74,16 @@ pub(crate) fn body_id() -> egui::Id {
 /// Files chosen for the post's first message. The selection itself lives in the messaging
 /// view's upload tray, so a forum never keeps a second copy of anything the user picked.
 pub struct Staged<'a> {
-	pub files: &'a [(String, u64)],
+	pub files: &'a [model::StagedAttachment],
 	pub textures: &'a [Option<egui::TextureHandle>],
 	/// Set to ask the desktop shell for the native file chooser.
 	pub choose: &'a mut bool,
 	/// Set to the index of a card the user removed.
 	pub remove: &'a mut Option<usize>,
+	/// Set to the index of a card whose spoiler flag the user toggled.
+	pub toggle_spoiler: &'a mut Option<usize>,
+	/// Set to the index of a card the user asked to edit.
+	pub edit: &'a mut Option<usize>,
 	/// Set to drop the whole selection, as discarding the draft does.
 	pub clear: &'a mut bool,
 	pub busy: bool,
@@ -829,7 +833,12 @@ impl ForumUi {
 			self.discard_draft(staged);
 			state.posting.error = None;
 		} else if submit {
-			let names: Vec<&str> = staged.files.iter().map(|(name, _)| name.as_str()).collect();
+			let wire_names: Vec<String> = staged
+				.files
+				.iter()
+				.map(model::StagedAttachment::wire_filename)
+				.collect();
+			let names: Vec<&str> = wire_names.iter().map(String::as_str).collect();
 			if let Some(command) = state.create_post_with_attachments(
 				forum,
 				&draft.title,
@@ -929,41 +938,89 @@ fn media_box(
 								egui::Sense::hover(),
 							);
 							media_tile(ui, tile, staged, index);
-							let remove = egui::Rect::from_min_size(
-								tile.right_top() + egui::vec2(-26.0, 4.0),
-								egui::Vec2::splat(22.0),
+							let sense = if staged.busy {
+								egui::Sense::hover()
+							} else {
+								egui::Sense::click()
+							};
+							let spoiler_rect =
+								egui::Rect::from_min_size(tile.left_top(), egui::Vec2::splat(24.0));
+							let edit_rect = egui::Rect::from_min_size(
+								tile.left_top() + egui::vec2(24.0, 0.0),
+								egui::Vec2::splat(24.0),
 							);
-							let button = ui.interact(
-								remove,
-								tray_id.with(("remove", index)),
-								if staged.busy {
-									egui::Sense::hover()
-								} else {
-									egui::Sense::click()
-								},
+							let remove_rect = egui::Rect::from_min_size(
+								tile.left_top() + egui::vec2(48.0, 0.0),
+								egui::Vec2::splat(24.0),
 							);
-							tray_focused |= button.has_focus();
-							if !staged.busy
-								&& (hovered.hovered() || button.hovered() || button.has_focus())
-							{
-								ui.painter().rect_filled(
-									remove,
-									6,
-									egui::Color32::from_black_alpha(if button.hovered() {
-										220
-									} else {
-										170
-									}),
-								);
-								icons::paint(
-									ui.painter(),
-									icons::Icon::Trash,
-									remove.shrink(4.0),
-									colors.danger,
-								);
+							let spoiler_btn =
+								ui.interact(spoiler_rect, tray_id.with(("spoiler", index)), sense);
+							let edit_btn =
+								ui.interact(edit_rect, tray_id.with(("edit", index)), sense);
+							let remove_btn =
+								ui.interact(remove_rect, tray_id.with(("remove", index)), sense);
+							tray_focused |= spoiler_btn.has_focus()
+								|| edit_btn.has_focus() || remove_btn.has_focus();
+							let show_controls = !staged.busy
+								&& (hovered.hovered()
+									|| spoiler_btn.hovered() || spoiler_btn.has_focus()
+									|| edit_btn.hovered() || edit_btn.has_focus()
+									|| remove_btn.hovered() || remove_btn.has_focus());
+							let file = &staged.files[index];
+							if show_controls {
+								for (rect, btn, icon, tint) in [
+									(
+										spoiler_rect,
+										&spoiler_btn,
+										icons::Icon::EyeSlash,
+										if file.spoiler {
+											colors.accent
+										} else {
+											colors.text_strong
+										},
+									),
+									(
+										edit_rect,
+										&edit_btn,
+										icons::Icon::Pencil,
+										colors.text_strong,
+									),
+									(remove_rect, &remove_btn, icons::Icon::Trash, colors.danger),
+								] {
+									ui.painter().rect_filled(
+										rect.shrink(1.0),
+										6,
+										egui::Color32::from_black_alpha(if btn.hovered() {
+											225
+										} else {
+											175
+										}),
+									);
+									icons::paint(ui.painter(), icon, rect.shrink(5.0), tint);
+								}
 							}
-							let name = &staged.files[index].0;
-							button.widget_info(|| {
+							let name = &file.filename;
+							spoiler_btn.widget_info(|| {
+								egui::WidgetInfo::labeled(
+									egui::Role::Button,
+									!staged.busy,
+									crate::i18n::translate(if file.spoiler {
+										"attachments-pending-card-remove-spoiler"
+									} else {
+										"attachments-pending-card-mark-spoiler"
+									}),
+								)
+							});
+							edit_btn.widget_info(|| {
+								egui::WidgetInfo::labeled(
+									egui::Role::Button,
+									!staged.busy,
+									crate::i18n::translate(
+										"attachments-pending-card-edit-attachment",
+									),
+								)
+							});
+							remove_btn.widget_info(|| {
 								egui::WidgetInfo::labeled(
 									egui::Role::Button,
 									!staged.busy,
@@ -973,7 +1030,13 @@ fn media_box(
 									),
 								)
 							});
-							if button.clicked() {
+							if spoiler_btn.clicked() {
+								*staged.toggle_spoiler = Some(index);
+							}
+							if edit_btn.clicked() {
+								*staged.edit = Some(index);
+							}
+							if remove_btn.clicked() {
 								*staged.remove = Some(index);
 							}
 							hovered.on_hover_text(name);
@@ -1048,6 +1111,7 @@ fn add_tile(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
 /// One chosen file: its image, or its file-type icon.
 fn media_tile(ui: &egui::Ui, rect: egui::Rect, staged: &Staged<'_>, index: usize) {
 	let colors = design::palette(ui);
+	let file = &staged.files[index];
 	match staged.textures.get(index).and_then(Option::as_ref) {
 		Some(texture) => {
 			crate::emoji_picker::paint_cover(ui, rect, (texture.id(), texture.resolution()), 10);
@@ -1060,7 +1124,7 @@ fn media_tile(ui: &egui::Ui, rect: egui::Rect, staged: &Staged<'_>, index: usize
 				egui::Stroke::new(1.0, colors.border),
 				egui::StrokeKind::Inside,
 			);
-			let kind = crate::attachments::file_kind(&staged.files[index].0, None);
+			let kind = crate::attachments::file_kind(&file.filename, None);
 			icons::paint(
 				ui.painter(),
 				kind.icon(),
@@ -1068,6 +1132,20 @@ fn media_tile(ui: &egui::Ui, rect: egui::Rect, staged: &Staged<'_>, index: usize
 				colors.text,
 			);
 		}
+	}
+	if file.spoiler {
+		ui.painter().rect_filled(
+			rect,
+			10,
+			egui::Color32::from_rgba_unmultiplied(15, 16, 20, 180),
+		);
+		ui.painter().text(
+			rect.center(),
+			egui::Align2::CENTER_CENTER,
+			crate::i18n::translate("attachments-pending-card-spoiler-pill"),
+			egui::FontId::new(9.5, design::semibold_family(ui.ctx())),
+			egui::Color32::WHITE,
+		);
 	}
 }
 
@@ -2128,6 +2206,8 @@ mod tests {
 	struct Scratch {
 		choose: bool,
 		remove: Option<usize>,
+		toggle_spoiler: Option<usize>,
+		edit: Option<usize>,
 		clear: bool,
 	}
 	fn staged(scratch: &mut Scratch) -> Staged<'_> {
@@ -2136,6 +2216,8 @@ mod tests {
 			textures: &[],
 			choose: &mut scratch.choose,
 			remove: &mut scratch.remove,
+			toggle_spoiler: &mut scratch.toggle_spoiler,
+			edit: &mut scratch.edit,
 			clear: &mut scratch.clear,
 			busy: false,
 		}
@@ -2169,7 +2251,7 @@ mod tests {
 		let mut forum = ForumUi::default();
 		let mut commands = Vec::new();
 		let mut scratch = Scratch::default();
-		let files = [("synthetic.png".to_owned(), 2_048)];
+		let files = [model::StagedAttachment::new("synthetic.png", 2_048)];
 		let textures = [None];
 		let render = |forum: &mut ForumUi,
 		              state: &mut client_core::State,
@@ -2189,6 +2271,8 @@ mod tests {
 						textures: &textures,
 						choose: &mut scratch.choose,
 						remove: &mut scratch.remove,
+						toggle_spoiler: &mut scratch.toggle_spoiler,
+						edit: &mut scratch.edit,
 						clear: &mut scratch.clear,
 						busy: false,
 					};
@@ -2524,7 +2608,7 @@ mod tests {
 		let mut forum = ForumUi::default();
 		let mut commands = Vec::new();
 		let mut scratch = Scratch::default();
-		let files = [("synthetic.png".to_owned(), 2_048)];
+		let files = [model::StagedAttachment::new("synthetic.png", 2_048)];
 		let textures = [None];
 		let run = |events: Vec<egui::Event>, draw: &mut dyn FnMut(&mut egui::Ui)| {
 			let output = ctx.run_ui(
@@ -2552,6 +2636,8 @@ mod tests {
 				textures: &textures,
 				choose: &mut scratch.choose,
 				remove: &mut scratch.remove,
+				toggle_spoiler: &mut scratch.toggle_spoiler,
+				edit: &mut scratch.edit,
 				clear: &mut scratch.clear,
 				busy: false,
 			};

@@ -318,6 +318,22 @@ attachments-media-menu-unavailable-for-synthetic-attachments = 테스트용 첨�
 attachments-open-original-open-original = 원본 열기…
 # Context: pending_card
 attachments-pending-card-remove-attachment = 첨부 파일 제거
+attachments-pending-card-mark-spoiler = 스포일러로 표시
+attachments-pending-card-remove-spoiler = 스포일러 해제
+attachments-pending-card-edit-attachment = 첨부 파일 수정
+attachments-pending-card-spoiler-pill = 스포일러
+attachments-pending-card-alt-badge = ALT
+# Context: attachment_editor
+attachments-editor-title = 첨부 파일 수정
+attachments-editor-filename = 파일 이름
+attachments-editor-filename-invalid = 경로 구분 기호 없이 올바른 파일 이름을 입력하세요.
+attachments-editor-filename-preview = 저장될 파일 이름: { $filename }
+attachments-editor-description = 설명 (ALT)
+attachments-editor-description-hint = 화면 낭독기를 위한 첨부 파일 설명
+attachments-editor-spoiler = 스포일러로 표시
+attachments-editor-spoiler-hint = 업로드 파일 이름 앞에 SPOILER_ 접두사가 붙습니다
+attachments-editor-save = 저장
+attachments-editor-cancel = 취소
 attachments-loading-card-preparing = 준비 중…
 # Context: show_status
 attachments-show-status-cancel-download = 다운로드 취소

@@ -4,6 +4,137 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_ATTACHMENTS: usize = 10;
 pub const MAX_ATTACHMENT_BYTES: usize = 64 * 1024;
+pub const MAX_UPLOAD_FILENAME_BYTES: usize = 256;
+pub const MAX_ATTACHMENT_DESCRIPTION_CHARS: usize = 1024;
+pub const MAX_ATTACHMENT_DESCRIPTION_BYTES: usize = 1024;
+pub const SPOILER_PREFIX: &str = "SPOILER_";
+
+/// Pre-send metadata for one staged file in the composer or forum upload tray.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StagedAttachment {
+	pub filename: String,
+	pub bytes: u64,
+	pub spoiler: bool,
+	pub description: String,
+}
+
+impl StagedAttachment {
+	pub fn new(filename: impl Into<String>, bytes: u64) -> Self {
+		Self {
+			filename: filename.into(),
+			bytes,
+			spoiler: false,
+			description: String::new(),
+		}
+	}
+
+	/// Wire filename sent to Discord, prefixing `SPOILER_` once when marked as spoiler.
+	pub fn wire_filename(&self) -> String {
+		wire_attachment_filename(&self.filename, self.spoiler)
+	}
+}
+
+/// Wire filename sent to Discord: adds `SPOILER_` if `spoiler` is true and the name does not
+/// already start with `SPOILER_`.
+pub fn wire_attachment_filename(filename: &str, spoiler: bool) -> String {
+	if spoiler && !filename.starts_with(SPOILER_PREFIX) {
+		format!("{SPOILER_PREFIX}{filename}")
+	} else {
+		filename.to_owned()
+	}
+}
+
+/// Sanitize alt-text description for Discord's documented 1024-char / 1024-byte limit,
+/// stripping control characters and clamping on a valid UTF-8 codepoint boundary.
+pub fn sanitize_attachment_description(raw: &str) -> String {
+	let mut out = String::new();
+	let mut chars = 0usize;
+	for ch in raw.chars() {
+		if ch.is_control() {
+			continue;
+		}
+		if chars >= MAX_ATTACHMENT_DESCRIPTION_CHARS
+			|| out.len() + ch.len_utf8() > MAX_ATTACHMENT_DESCRIPTION_BYTES
+		{
+			break;
+		}
+		out.push(ch);
+		chars += 1;
+	}
+	out.trim().to_owned()
+}
+
+/// Sanitize a user-edited upload filename, rejecting path separators and control characters,
+/// preserving the original extension when omitted, and clamping to [`MAX_UPLOAD_FILENAME_BYTES`].
+pub fn sanitize_upload_filename(raw: &str, original: &str) -> Option<String> {
+	let cleaned: String = raw
+		.chars()
+		.filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
+		.collect();
+	let trimmed = cleaned.trim();
+	if trimmed.is_empty() || matches!(trimmed, "." | "..") {
+		return None;
+	}
+	let orig_ext = original
+		.rsplit_once('.')
+		.and_then(|(stem, ext)| (!stem.is_empty() && !ext.is_empty()).then_some(ext));
+	let mut candidate = match orig_ext {
+		Some(ext) => {
+			let base = trimmed.trim_end_matches('.');
+			if base.is_empty() || matches!(base, "." | "..") {
+				return None;
+			}
+			let has_ext = base
+				.rsplit_once('.')
+				.is_some_and(|(stem, suffix)| !stem.is_empty() && !suffix.is_empty());
+			if has_ext {
+				base.to_owned()
+			} else {
+				format!("{base}.{ext}")
+			}
+		}
+		None => trimmed.to_owned(),
+	};
+	if matches!(candidate.as_str(), "." | "..") {
+		return None;
+	}
+	if candidate.len() > MAX_UPLOAD_FILENAME_BYTES {
+		if let Some((stem, ext)) = candidate.rsplit_once('.')
+			&& !stem.is_empty()
+			&& !ext.is_empty()
+			&& ext.len() + 1 < MAX_UPLOAD_FILENAME_BYTES
+		{
+			let max_stem = MAX_UPLOAD_FILENAME_BYTES - ext.len() - 1;
+			let mut end = 0;
+			for (idx, ch) in stem.char_indices() {
+				if idx + ch.len_utf8() > max_stem {
+					break;
+				}
+				end = idx + ch.len_utf8();
+			}
+			let truncated_stem = stem[..end].trim_end();
+			if truncated_stem.is_empty() {
+				return None;
+			}
+			candidate = format!("{truncated_stem}.{ext}");
+		} else {
+			let mut end = 0;
+			for (idx, ch) in candidate.char_indices() {
+				if idx + ch.len_utf8() > MAX_UPLOAD_FILENAME_BYTES {
+					break;
+				}
+				end = idx + ch.len_utf8();
+			}
+			let truncated = candidate[..end].trim();
+			if truncated.is_empty() || matches!(truncated, "." | "..") {
+				return None;
+			}
+			candidate = truncated.to_owned();
+		}
+	}
+	Some(candidate)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Attachment {
 	pub id: Id,
@@ -248,6 +379,44 @@ mod audio_tests {
 				assert_eq!(file.is_image(), image);
 			}
 		}
+	}
+
+	#[test]
+	fn staged_upload_sanitization_enforces_bounds_extension_and_spoiler_prefix() {
+		assert_eq!(
+			sanitize_upload_filename("sunset", "photo.png").as_deref(),
+			Some("sunset.png")
+		);
+		assert_eq!(
+			sanitize_upload_filename("sunset.webp", "photo.png").as_deref(),
+			Some("sunset.webp")
+		);
+		assert_eq!(
+			sanitize_upload_filename("  bad/name\\with:ctrl\n\x00  ", "clip.mp4").as_deref(),
+			Some("badnamewithctrl.mp4")
+		);
+		assert_eq!(sanitize_upload_filename("   ", "photo.png"), None);
+		assert_eq!(sanitize_upload_filename("..", "photo.png"), None);
+		assert_eq!(sanitize_upload_filename(".", "photo.png"), None);
+
+		let long_name = format!("{}.png", "é".repeat(200));
+		let clamped = sanitize_upload_filename(&long_name, "photo.png").unwrap();
+		assert!(clamped.len() <= MAX_UPLOAD_FILENAME_BYTES);
+		assert!(clamped.ends_with(".png"));
+
+		let noisy_desc = format!("  hello\x00\nworld\x1b {}  ", "é".repeat(600));
+		let desc = sanitize_attachment_description(&noisy_desc);
+		assert!(!desc.chars().any(char::is_control));
+		assert!(desc.len() <= MAX_ATTACHMENT_DESCRIPTION_BYTES);
+		assert!(desc.chars().count() <= MAX_ATTACHMENT_DESCRIPTION_CHARS);
+		assert!(desc.starts_with("helloworld "));
+
+		assert_eq!(wire_attachment_filename("cat.png", false), "cat.png");
+		assert_eq!(wire_attachment_filename("cat.png", true), "SPOILER_cat.png");
+		assert_eq!(
+			wire_attachment_filename("SPOILER_cat.png", true),
+			"SPOILER_cat.png"
+		);
 	}
 }
 #[derive(Default)]

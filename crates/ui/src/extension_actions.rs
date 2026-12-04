@@ -445,7 +445,7 @@ mod tests {
 	fn explicit_send_preserves_composition_and_rejects_stale_scope_and_limits() {
 		let mut state = test_state();
 		let mut view = MessagingUi {
-			attachment_files: vec![("unsent.png".into(), 12)],
+			attachment_files: vec![model::StagedAttachment::new("unsent.png", 12)],
 			..Default::default()
 		};
 		state.drafts.insert(Id(22), "Unrelated draft".into());
@@ -462,7 +462,10 @@ mod tests {
 		);
 		assert_eq!(state.drafts[&Id(22)], "Unrelated draft");
 		assert_eq!(state.reply, Some(client_core::Reply::to(Id(700))));
-		assert_eq!(view.attachment_files, [("unsent.png".into(), 12)]);
+		assert_eq!(
+			view.attachment_files,
+			[model::StagedAttachment::new("unsent.png", 12)]
+		);
 		assert!(state.pending.last().unwrap().attachments.is_empty());
 		state.selected = Some(Id(20));
 		assert!(

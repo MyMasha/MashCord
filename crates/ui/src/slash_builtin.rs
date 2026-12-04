@@ -262,7 +262,11 @@ impl crate::MessagingUi {
 				}
 				let original = state.drafts.insert(channel, content).expect("source draft");
 				let files = self.selected_files();
-				let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
+				let wire_names: Vec<String> = files
+					.iter()
+					.map(model::StagedAttachment::wire_filename)
+					.collect();
+				let names: Vec<_> = wire_names.iter().map(String::as_str).collect();
 				if let Some(command) = state.prepare_send_with_attachments(&names) {
 					self.stage_pending_upload(ctx, &command);
 					self.clear_draft(state, channel);
@@ -486,7 +490,10 @@ mod tests {
 		state.drafts.insert(origin, "/gif cats".into());
 		assert!(ui.handle_builtin_slash(&mut state, origin, &ctx, &mut commands));
 		assert!(!state.drafts.contains_key(&origin));
-		assert_eq!(ui.selected_files(), vec![("keep.txt".into(), 1)]);
+		assert_eq!(
+			ui.selected_files(),
+			vec![model::StagedAttachment::new("keep.txt", 1)]
+		);
 		assert!(commands.is_empty());
 		ui.attachment = None;
 		ui.attachment_files.clear();

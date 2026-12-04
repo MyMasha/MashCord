@@ -105,6 +105,8 @@ pub struct Source {
 	filename: String,
 	size: u64,
 	modified: SystemTime,
+	spoiler: bool,
+	description: String,
 }
 impl Source {
 	pub async fn inspect(path: PathBuf) -> Result<Self, &'static str> {
@@ -141,6 +143,8 @@ impl Source {
 			modified: metadata
 				.modified()
 				.map_err(|_| "File modification time is unavailable")?,
+			spoiler: false,
+			description: String::new(),
 		})
 	}
 	/// A pasted PNG stays in bounded session memory, never in a temporary file.
@@ -154,6 +158,8 @@ impl Source {
 			size: bytes.len() as u64,
 			modified: SystemTime::UNIX_EPOCH,
 			bytes: Some(bytes.into()),
+			spoiler: false,
+			description: String::new(),
 		})
 	}
 	/// Pasted text too long for one message becomes an in-memory `message.txt`, like Discord.
@@ -167,6 +173,8 @@ impl Source {
 			size: text.len() as u64,
 			modified: SystemTime::UNIX_EPOCH,
 			bytes: Some(text.into_bytes().into()),
+			spoiler: false,
+			description: String::new(),
 		})
 	}
 	/// Public artwork already decoded and validated by the host image worker.
@@ -189,10 +197,51 @@ impl Source {
 			size: bytes.len() as u64,
 			modified: SystemTime::UNIX_EPOCH,
 			bytes: Some(bytes.into()),
+			spoiler: false,
+			description: String::new(),
 		})
 	}
 	pub fn filename(&self) -> &str {
 		&self.filename
+	}
+	/// Wire filename sent to Discord, prefixing `SPOILER_` once when marked as spoiler.
+	pub fn wire_filename(&self) -> String {
+		model::wire_attachment_filename(&self.filename, self.spoiler)
+	}
+	pub fn spoiler(&self) -> bool {
+		self.spoiler
+	}
+	pub fn description(&self) -> &str {
+		&self.description
+	}
+	pub fn set_spoiler(&mut self, spoiler: bool) {
+		self.spoiler = spoiler;
+		if !spoiler
+			&& let Some(stripped) = self.filename.strip_prefix(model::SPOILER_PREFIX)
+			&& !stripped.is_empty()
+		{
+			self.filename = stripped.to_owned();
+		}
+	}
+	pub fn set_description(&mut self, description: &str) {
+		self.description = model::sanitize_attachment_description(description);
+	}
+	pub fn rename(&mut self, filename: &str) -> Result<(), &'static str> {
+		let sanitized = model::sanitize_upload_filename(filename, &self.filename)
+			.ok_or("Unsupported filename")?;
+		self.filename = sanitized;
+		Ok(())
+	}
+	pub fn apply_edit(
+		&mut self,
+		filename: &str,
+		spoiler: bool,
+		description: &str,
+	) -> Result<(), &'static str> {
+		self.rename(filename)?;
+		self.set_spoiler(spoiler);
+		self.set_description(description);
+		Ok(())
 	}
 	pub fn size(&self) -> u64 {
 		self.size
@@ -583,8 +632,9 @@ impl DiscordApi {
 					.map_err(|_| Failure::ProtocolAt(CHANGED))?;
 				(Box::new(file), Some(original))
 			};
-		let mut body = serde_json::json!({"files":[{"id":id.to_string(),"filename":source.filename(),"file_size":source.size(),"is_clip":false}]});
-		if let Some(mime) = mime_type(source.filename()) {
+		let wire_filename = source.wire_filename();
+		let mut body = serde_json::json!({"files":[{"id":id.to_string(),"filename":wire_filename,"file_size":source.size(),"is_clip":false}]});
+		if let Some(mime) = mime_type(&wire_filename) {
 			body["files"][0]["original_content_type"] = mime.into();
 		}
 		let path = format!("/channels/{channel}/attachments");
@@ -739,9 +789,7 @@ impl DiscordApi {
 		if let Some(failure) = self.stop_reason() {
 			return Err(failure);
 		}
-		Ok(
-			serde_json::json!({"id":id.to_string(),"filename":source.filename(),"uploaded_filename":target.upload_filename}),
-		)
+		Ok(attachment_metadata(id, source, &target.upload_filename))
 	}
 
 	fn upload_url(&self, value: &str) -> Result<Url, Failure> {
@@ -766,6 +814,21 @@ impl DiscordApi {
 				}));
 		if allowed { Ok(url) } else { Err(invalid) }
 	}
+}
+
+/// Documented Discord Create Message `attachments[]` object for one staged upload.
+/// Prefixes `SPOILER_` once when marked as spoiler and includes `description` when non-empty.
+fn attachment_metadata(id: usize, source: &Source, uploaded_filename: &str) -> serde_json::Value {
+	let mut entry = serde_json::json!({
+		"id": id.to_string(),
+		"filename": source.wire_filename(),
+		"uploaded_filename": uploaded_filename,
+	});
+	let description = model::sanitize_attachment_description(source.description());
+	if !description.is_empty() {
+		entry["description"] = serde_json::Value::String(description);
+	}
+	entry
 }
 
 /// MIME type declared as `original_content_type` when staging, from the filename extension.
@@ -1331,5 +1394,131 @@ mod tests {
 	            }
 	        }).await.unwrap();
 		}
+	}
+
+	#[tokio::test]
+	async fn spoiler_prefix_and_description_serialize_in_upload_payload() {
+		// Direct metadata checks: no double SPOILER_ prefix, extension preserved, description bounded.
+		let mut first = Source::pasted_png(vec![1, 2, 3]).unwrap();
+		first
+			.apply_edit("secret-shot", true, "  A hidden\x00 screenshot\n ")
+			.unwrap();
+		assert_eq!(first.filename(), "secret-shot.png");
+		assert_eq!(first.wire_filename(), "SPOILER_secret-shot.png");
+		assert_eq!(first.description(), "A hidden screenshot");
+		assert_eq!(
+			attachment_metadata(0, &first, "synthetic-upload/0/secret.png"),
+			serde_json::json!({
+				"id": "0",
+				"filename": "SPOILER_secret-shot.png",
+				"uploaded_filename": "synthetic-upload/0/secret.png",
+				"description": "A hidden screenshot",
+			})
+		);
+
+		let mut second = Source::pasted_text("hello".into()).unwrap();
+		second
+			.apply_edit("SPOILER_already.txt", true, "   ")
+			.unwrap();
+		assert_eq!(second.wire_filename(), "SPOILER_already.txt");
+		assert!(second.description().is_empty());
+		assert_eq!(
+			attachment_metadata(1, &second, "synthetic-upload/1/already.txt"),
+			serde_json::json!({
+				"id": "1",
+				"filename": "SPOILER_already.txt",
+				"uploaded_filename": "synthetic-upload/1/already.txt",
+			})
+		);
+		assert!(
+			attachment_metadata(1, &second, "synthetic-upload/1/already.txt")
+				.get("description")
+				.is_none()
+		);
+
+		// End-to-end wire check against local synthetic HTTP listeners.
+		tokio::time::timeout(Duration::from_secs(10), async {
+			let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let storage = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = api();
+			api.base = format!("http://{}", api_listener.local_addr().unwrap());
+			api.upload_origin = Some(storage.local_addr().unwrap());
+			let upload_url = format!("http://{}/signed", storage.local_addr().unwrap());
+			let server = tokio::spawn(async move {
+				for (id, expected_name, expected_mime, expected_size) in [
+					(0usize, "SPOILER_secret-shot.png", "image/png", 3usize),
+					(1usize, "SPOILER_already.txt", "text/plain", 5usize),
+				] {
+					let (mut socket, _) = api_listener.accept().await.unwrap();
+					let (head, bytes) = request(&mut socket).await;
+					assert!(head.starts_with("POST /channels/1/attachments HTTP/1.1"));
+					assert_eq!(
+						serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+						serde_json::json!({
+							"files": [{
+								"id": id.to_string(),
+								"filename": expected_name,
+								"file_size": expected_size,
+								"is_clip": false,
+								"original_content_type": expected_mime,
+							}]
+						})
+					);
+					respond(
+						&mut socket,
+						"200 OK",
+						&serde_json::json!({
+							"attachments": [{
+								"id": id,
+								"upload_url": upload_url,
+								"upload_filename": format!("synthetic-upload/{id}/{expected_name}"),
+							}]
+						})
+						.to_string(),
+					)
+					.await;
+					let (mut socket, _) = storage.accept().await.unwrap();
+					let (_head, _bytes) = request(&mut socket).await;
+					respond(&mut socket, "200 OK", "").await;
+				}
+				let (mut socket, _) = api_listener.accept().await.unwrap();
+				let (head, bytes) = request(&mut socket).await;
+				assert!(head.starts_with("POST /channels/1/messages HTTP/1.1"));
+				let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+				assert_eq!(
+					body["attachments"],
+					serde_json::json!([
+						{
+							"id": "0",
+							"filename": "SPOILER_secret-shot.png",
+							"uploaded_filename": "synthetic-upload/0/SPOILER_secret-shot.png",
+							"description": "A hidden screenshot",
+						},
+						{
+							"id": "1",
+							"filename": "SPOILER_already.txt",
+							"uploaded_filename": "synthetic-upload/1/SPOILER_already.txt",
+						}
+					])
+				);
+				respond(
+					&mut socket,
+					"200 OK",
+					r#"{"id":"9","channel_id":"1","author":{"id":"4","username":"Synthetic"},"nonce":"synthetic-upload"}"#,
+				)
+				.await;
+			});
+			let (progress, status) = watch::channel(Status::Preparing);
+			let (_cancel, cancelled) = watch::channel(false);
+			assert!(matches!(
+				api.upload_messages(command(), vec![first, second], progress, cancelled, None)
+					.await,
+				Event::SendResult { result: Ok(message), .. } if message.id == model::Id(9)
+			));
+			assert_eq!(*status.borrow(), Status::Finished);
+			server.await.unwrap();
+		})
+		.await
+		.unwrap();
 	}
 }
