@@ -56,6 +56,7 @@ pub(super) struct ChannelMenu {
 	pub browse_requested: Option<Id>,
 	list_requested: Option<(Id, client_core::channel_list::Change)>,
 	pub shortcut_requested: Option<crate::shortcuts::Intent>,
+	pub split_requested: Option<(Id, crate::split_view::SplitKind)>,
 	requested: Option<(Id, Intent)>,
 	dialog: Option<Dialog>,
 	feedback: Option<Id>,
@@ -106,6 +107,9 @@ impl ChannelMenu {
 			if let Some(intent) = self.posts.shortcut_requested.take() {
 				self.shortcut_requested = Some(intent);
 			}
+			if let Some(thread_id) = self.posts.split_requested.take() {
+				self.split_requested = Some((thread_id, crate::split_view::SplitKind::Thread));
+			}
 			self.generation = state.generation;
 			return;
 		}
@@ -143,6 +147,14 @@ impl ChannelMenu {
 			.clicked()
 			{
 				intent = Some(Intent::Read);
+			}
+			if channel.supports_text()
+				&& crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::DualChat)
+				&& row(ui, "Open in Split View", state.can_view(channel.id), false).clicked()
+			{
+				self.split_requested = Some((channel.id, crate::split_view::SplitKind::DualChat));
+				self.generation = state.generation;
+				ui.close();
 			}
 			ui.separator();
 			if channel.kind != 4

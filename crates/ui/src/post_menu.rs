@@ -23,6 +23,7 @@ struct Editor {
 #[derive(Default)]
 pub(super) struct PostMenu {
 	pub shortcut_requested: Option<crate::shortcuts::Intent>,
+	pub split_requested: Option<Id>,
 	requested: Option<(Id, Intent)>,
 	load: Option<Id>,
 	opened: Option<egui::Id>,
@@ -85,6 +86,12 @@ impl PostMenu {
 				.clicked()
 				{
 					intent = Some(Intent::Read);
+				}
+				if post.supports_text()
+					&& row(ui, "Open in Split View", state.can_view(post.id), false).clicked()
+				{
+					self.split_requested = Some(post.id);
+					ui.close();
 				}
 				ui.separator();
 				if row(

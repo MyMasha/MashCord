@@ -24,6 +24,7 @@ pub(super) struct GroupMenu {
 	revision: u64,
 	mute: Option<(Id, bool)>,
 	pub pin_requested: Option<Intent>,
+	pub split_requested: Option<Id>,
 	pub icon_request: Option<IconRequest>,
 }
 impl GroupMenu {
@@ -67,6 +68,12 @@ impl GroupMenu {
 		let enabled = (state.demo || state.gateway_connected)
 			&& !state.group_action_pending()
 			&& !state.user_action_pending();
+		if crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::DualChat)
+			&& row(ui, "Open in Split View", colors.text).clicked()
+		{
+			self.split_requested = Some(channel.id);
+			ui.close();
+		}
 		let pinned = view.contains(Shortcut::Pinned, channel.id);
 		if ui
 			.add_enabled_ui(view.available(), |ui| {

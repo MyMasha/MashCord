@@ -113,6 +113,8 @@ pub struct TimelineView {
 	pub(super) pin_request: Option<(Id, Id, bool)>,
 	/// Requested new thread: parent channel and the message that starts it.
 	pub(super) thread_request: Option<(Id, Id)>,
+	/// Thread requested to open in the right-hand split pane alongside the parent channel.
+	pub(super) thread_split_request: Option<Id>,
 	/// Starter message of the first visible thread card whose latest message is unknown.
 	pub(super) thread_preview_request: Option<Id>,
 	/// Channel whose Threads dialog a system row asked to open.
@@ -2447,9 +2449,9 @@ fn show_system(
 	surface: &mut crate::select::Surface,
 	// A "started a thread" row: the known thread, its channel, and where clicks go.
 	thread: Option<(Option<Id>, Id)>,
-	targets: (&mut Option<Id>, &mut Option<Id>),
+	targets: (&mut Option<Id>, &mut Option<Id>, &mut Option<Id>),
 ) {
-	let (open_thread, open_all) = targets;
+	let (open_thread, open_thread_split, open_all) = targets;
 	{
 		let colors = crate::design::palette(ui);
 		ui.horizontal_wrapped(|ui| {
@@ -2466,7 +2468,8 @@ fn show_system(
 				}
 				let text = crate::design::medium(ui, &segment.text, 15.0).color(colors.text_strong);
 				let Some(user) = &segment.user else {
-					// The thread name in a "started a thread" row opens the thread itself.
+					// The thread name in a "started a thread" row opens the thread itself
+					// (or opens it in Split View on Shift+Click).
 					if let Some((Some(id), _)) = thread {
 						let response = ui
 							.add(egui::Label::new(text).sense(egui::Sense::click()))
@@ -2477,7 +2480,11 @@ fn show_system(
 							));
 						surface.keep(&response);
 						if response.clicked() {
-							*open_thread = Some(id);
+							if ui.input(|i| i.modifiers.shift) {
+								*open_thread_split = Some(id);
+							} else {
+								*open_thread = Some(id);
+							}
 						}
 						continue;
 					}
@@ -4503,6 +4510,7 @@ impl TimelineView {
 											thread,
 											(
 												&mut self.channel_reference,
+												&mut self.thread_split_request,
 												&mut self.threads_request,
 											),
 										);
@@ -5312,8 +5320,27 @@ impl TimelineView {
 										);
 										surface.keep(&card);
 										if card.clicked() {
-											self.channel_reference = Some(thread);
+											if ui.input(|i| i.modifiers.shift) {
+												self.thread_split_request = Some(thread);
+											} else {
+												self.channel_reference = Some(thread);
+											}
 										}
+										crate::user_menu::popup(
+											&card,
+											card.id.with(("thread-card-menu", state.generation)),
+										)
+										.show(|ui| {
+											ui.set_min_width(180.0);
+											if ui.button("Open in Split View").clicked() {
+												self.thread_split_request = Some(thread);
+												ui.close();
+											}
+											if ui.button("Open Thread").clicked() {
+												self.channel_reference = Some(thread);
+												ui.close();
+											}
+										});
 										thread_card_rect = Some(card.rect);
 										if visible && state.thread_preview_needs_read(thread) {
 											self.thread_preview_request.get_or_insert(message.id);

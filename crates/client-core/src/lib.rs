@@ -1940,6 +1940,11 @@ impl State {
 	pub fn prepare_text_send(&mut self, content: &str) -> Option<Command> {
 		self.prepare_message_content(&[], None, true, Some(content), None)
 	}
+	/// Queue explicit text targeting `channel` without changing `selected` or consuming its
+	/// composer draft or reply target. Used by split-view panes.
+	pub fn prepare_channel_text_send(&mut self, channel: Id, content: &str) -> Option<Command> {
+		self.prepare_message_content_for(channel, &[], None, true, Some(content), None)
+	}
 	/// Queue an explicit reply without consuming the composer draft or its reply target.
 	pub fn prepare_reply_send(
 		&mut self,
@@ -1985,7 +1990,25 @@ impl State {
 		explicit_reply: Option<Reply>,
 	) -> Option<Command> {
 		let channel = self.selected?;
-		if !self.can_send(channel) || (!filenames.is_empty() && !self.can_attach(channel)) {
+		self.prepare_message_content_for(
+			channel,
+			filenames,
+			sticker,
+			preserve_draft,
+			explicit_content,
+			explicit_reply,
+		)
+	}
+	fn prepare_message_content_for(
+		&mut self,
+		channel: Id,
+		filenames: &[&str],
+		sticker: Option<&Sticker>,
+		preserve_draft: bool,
+		explicit_content: Option<&str>,
+		explicit_reply: Option<Reply>,
+	) -> Option<Command> {
+		if !self.can_send_to(channel) || (!filenames.is_empty() && !self.can_attach(channel)) {
 			self.status = "Sending is unavailable with the current connection or permissions";
 			return None;
 		}
@@ -2061,7 +2084,9 @@ impl State {
 		if sticker.is_none() && !preserve_draft {
 			self.drafts.remove(&channel);
 		}
-		self.search_target = None;
+		if self.selected == Some(channel) {
+			self.search_target = None;
+		}
 		Some(Command::Send {
 			sticker: sticker.map(|s| s.id),
 			channel,

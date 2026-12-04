@@ -95,6 +95,7 @@ mod profiles;
 mod rtl;
 mod slash_builtin;
 mod slash_commands;
+pub mod split_view;
 mod stickers;
 mod timestamp_picker;
 /// Synthetic global profile used exclusively by the desktop's offline command adapter.
@@ -347,6 +348,8 @@ pub struct MessagingUi {
 	channel_list_view: Option<(egui::Rect, f32)>,
 	channel_move: Option<(Id, client_core::channel_actions::Action)>,
 	search: search::SearchUi,
+	pub(crate) split_view: split_view::SplitViewUi,
+	pending_split_thread: Option<Id>,
 	settings: settings::Settings,
 	server_settings: server_settings::Editor,
 	server_icon_sequence: u64,
@@ -3397,6 +3400,21 @@ impl MessagingUi {
 							}
 						}
 					}
+					if self
+						.power_modules
+						.is_enabled(model::PowerModuleId::DualChat)
+						&& let Some(c) = channel.as_ref().filter(|c| c.supports_text())
+					{
+						let split_active = self.split_view.channel_id() == Some(c.id);
+						let label = if split_active {
+							"Close Split view"
+						} else {
+							"Split view"
+						};
+						if split_view::header_split_button(ui, split_active, label).clicked() {
+							self.split_view.toggle_header(c.id, state.generation);
+						}
+					}
 					if let Some(c) = channel
 						.as_ref()
 						.filter(|c| c.guild.is_some() && matches!(c.kind, 0 | 5 | 15 | 16))
@@ -5319,10 +5337,13 @@ impl MessagingUi {
 		self.dm_profile.calls_blocked = self.calls_unavailable(state);
 		let mut action = None;
 		// The panel shares the conversation surface, so the card floats on the chat itself.
+		let (dm_default, dm_range) =
+			split_view::clamped_pane_bounds(ui.available_width(), 260.0, 420.0, 340.0, 280.0);
 		egui::Panel::right("dm-profile-pane")
-			.resizable(false)
+			.resizable(true)
 			.show_separator_line(false)
-			.exact_size(340.0)
+			.default_size(dm_default)
+			.size_range(dm_range)
 			.frame(
 				egui::Frame::new()
 					.fill(design::section_surface(
@@ -6283,15 +6304,22 @@ impl MessagingUi {
 				true,
 				&mut commands,
 			);
-			let width = if wide_members {
-				search::PANE_WIDTH.min(ui.available_width() * 0.45)
-			} else {
-				(ui.available_width() * 0.6).max(240.0)
-			};
+			let (search_default, search_range) = split_view::clamped_pane_bounds(
+				ui.available_width(),
+				280.0,
+				560.0,
+				if wide_members {
+					search::PANE_WIDTH
+				} else {
+					(ui.available_width() * 0.6).max(280.0)
+				},
+				if wide_members { 280.0 } else { 180.0 },
+			);
 			egui::Panel::right("search-pane")
-				.resizable(false)
+				.resizable(true)
 				.show_separator_line(!design::has_window_background(ui))
-				.exact_size(width)
+				.default_size(search_default)
+				.size_range(search_range)
 				.frame(
 					egui::Frame::new()
 						.fill(design::section_surface(
@@ -6349,12 +6377,20 @@ impl MessagingUi {
 				commands.push(command);
 			}
 			if wide_members {
-				let people_width = if self.minimal_mode { 200.0 } else { 240.0 };
+				let people_default = if self.minimal_mode { 200.0 } else { 240.0 };
 				let people_pad: i8 = if self.minimal_mode { 4 } else { 8 };
+				let (people_width, people_range) = split_view::clamped_pane_bounds(
+					ui.available_width(),
+					180.0,
+					380.0,
+					people_default,
+					280.0,
+				);
 				egui::Panel::right("people-pane")
-					.resizable(false)
+					.resizable(true)
 					.show_separator_line(!design::has_window_background(ui))
-					.exact_size(people_width)
+					.default_size(people_width)
+					.size_range(people_range)
 					.frame(design::apply_surface_override(
 						ui,
 						egui::Frame::new()
@@ -6391,6 +6427,27 @@ impl MessagingUi {
 			}
 		} else if state.members.is_some() {
 			commands.push(state.close_members());
+		}
+		self.split_view.sync(
+			state,
+			self.power_modules
+				.is_enabled(model::PowerModuleId::DualChat),
+		);
+		if !voice_mode_active && self.split_view.is_open() {
+			match self
+				.split_view
+				.show(ui, state, &mut self.avatars, &mut commands, background.chat)
+			{
+				split_view::Action::Promote(target_id) => {
+					if let Some(target) = state.channel(target_id) {
+						self.guild = target.guild;
+						if let Some(command) = state.select(target_id) {
+							commands.push(command);
+						}
+					}
+				}
+				split_view::Action::Closed | split_view::Action::None => {}
+			}
 		}
 		self.reaction_picker.sync(state, state.selected);
 		let chat_frame = if design::has_section_background(ui) {
@@ -6535,10 +6592,12 @@ impl MessagingUi {
 					} else if ui.available_width() >= 720.0 {
 						// Keep the existing conversation renderer beside the stage. On narrow
 						// windows chat takes the body; Hide chat returns to the full stage.
-						let chat_width = (ui.available_width() * 0.4).clamp(320.0, 440.0);
+						let (stage_default, stage_range) =
+							split_view::voice_stage_split_bounds(ui.available_width());
 						egui::Panel::left("voice-stage")
-							.exact_size(ui.available_width() - chat_width)
-							.resizable(false)
+							.default_size(stage_default)
+							.size_range(stage_range)
+							.resizable(true)
 							.frame(egui::Frame::NONE)
 							.show(ui, |ui| {
 								self.voice_channel(ui, state, channel, &mut commands);
@@ -7120,6 +7179,32 @@ impl MessagingUi {
 				self.timeline.pending_channel_reference = None;
 			}
 		}
+		if let Some(id) = self.timeline.thread_split_request.take() {
+			state.clear_channel_action_result(id);
+			self.pending_split_thread = Some(id);
+		}
+		if let Some(id) = self.pending_split_thread {
+			if state
+				.channel(id)
+				.is_some_and(|c| c.supports_text() && state.can_view(c.id))
+			{
+				self.pending_split_thread = None;
+				self.split_view
+					.open(id, split_view::SplitKind::Thread, state.generation);
+			} else if state.channel_action_status(id).is_some() {
+				self.pending_split_thread = None;
+			} else if let Some(guild) = state
+				.selected
+				.and_then(|selected| state.channel(selected))
+				.and_then(|source| source.guild)
+			{
+				if let Some(command) = state.request_channel_reference(guild, id) {
+					commands.push(command);
+				}
+			} else {
+				self.pending_split_thread = None;
+			}
+		}
 		if let Some((channel, message)) = self.timeline.leave_read.take()
 			&& let Some(command) = state.prepare_mark_left_channel_read(channel, message)
 		{
@@ -7217,6 +7302,16 @@ impl MessagingUi {
 		{
 			self.apply_shortcut(state, intent);
 		}
+		if let Some((channel_id, kind)) = self.channel_menu.split_requested.take() {
+			self.split_view.open(channel_id, kind, state.generation);
+		}
+		if let Some(channel_id) = self.group_menu.split_requested.take() {
+			self.split_view.open(
+				channel_id,
+				split_view::SplitKind::DualChat,
+				state.generation,
+			);
+		}
 		if self.menu_role_change && !state.server_admin.pending {
 			self.menu_role_change = false;
 			if let Some(error) = state.server_admin.error {
@@ -7253,6 +7348,14 @@ impl MessagingUi {
 				}
 				user_menu::Action::Shortcut(intent) => {
 					self.apply_shortcut(state, intent);
+					None
+				}
+				user_menu::Action::OpenSplit(channel_id) => {
+					self.split_view.open(
+						channel_id,
+						split_view::SplitKind::DualChat,
+						state.generation,
+					);
 					None
 				}
 				user_menu::Action::Mention(user) => {
@@ -7481,6 +7584,36 @@ impl MessagingUi {
 		}
 		self.record_voice_channel_log(state);
 		self.show_voice_channel_log_dialog(&ctx);
+		if self.split_view.is_open() {
+			let split_escape_blocked = had_modal
+				|| had_popup || egui::Popup::is_any_open(&ctx)
+				|| ctx.memory(|memory| memory.top_modal_layer().is_some())
+				|| settings_open
+				|| self.switcher_frame
+				|| self.switcher.is_open()
+				|| self.ime_active
+				|| self.search.open
+				|| search_open_at_start
+				|| self.pins_anchor.is_some()
+				|| self.profile.open_user().is_some()
+				|| self.profile_image.is_some()
+				|| self.deleting.is_some()
+				|| self.attachment_editor.is_open()
+				|| self.emoji_picker.is_open()
+				|| self.reaction_picker.is_open()
+				|| self.timestamp_picker.is_open()
+				|| self.message_logger_modal.open
+				|| self.inspect_modal.is_some()
+				|| state.archives.is_some()
+				|| self.editing.is_some();
+			if !split_escape_blocked
+				&& ctx
+					.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+			{
+				self.split_view.close();
+				ctx.request_repaint();
+			}
+		}
 		let message_logger_on = self
 			.power_modules
 			.is_enabled(model::PowerModuleId::MessageLogger);
