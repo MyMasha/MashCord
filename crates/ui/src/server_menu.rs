@@ -241,6 +241,43 @@ impl ServerMenu {
 			ui.close();
 		}
 	}
+	/// Inspection actions (`Server Info`, `View Permissions`, `View Raw`) gated by power modules.
+	pub fn inspect_items(&self, ui: &mut egui::Ui, state: &State, guild_id: Id) {
+		let Some(guild) = state.guild(guild_id) else {
+			return;
+		};
+		let show_info = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ServerInfo);
+		let show_perms =
+			crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::PermissionsViewer);
+		let show_raw = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ViewRaw);
+		if !show_info && !show_perms && !show_raw {
+			return;
+		}
+		let text = design::palette(ui).text;
+		if show_info && menu_row(ui, icons::Icon::Servers, "Server Info", text).clicked() {
+			crate::inspect_tools::open_modal(
+				ui.ctx(),
+				crate::inspect_tools::server_info_modal(state, guild),
+			);
+			ui.close();
+		}
+		if show_perms
+			&& menu_row(ui, icons::Icon::ShieldWarning, "View Permissions", text).clicked()
+		{
+			crate::inspect_tools::open_modal(
+				ui.ctx(),
+				crate::inspect_tools::server_permissions_modal(state, guild),
+			);
+			ui.close();
+		}
+		if show_raw && menu_row(ui, icons::Icon::FileCode, "View Raw", text).clicked() {
+			crate::inspect_tools::open_modal(
+				ui.ctx(),
+				crate::inspect_tools::raw_server_modal(guild, state),
+			);
+			ui.close();
+		}
+	}
 	/// Create invite for `guild`, shown only where the account may create one.
 	pub fn invite_item(&mut self, ui: &mut egui::Ui, state: &mut State, guild: Id) -> bool {
 		let Some(channel) = state.invite_channel(guild) else {
@@ -390,6 +427,7 @@ impl ServerMenu {
 					}
 					ui.separator();
 					self.leave_item(ui, state, guild);
+					self.inspect_items(ui, state, guild);
 					self.copy_id_item(ui, guild);
 					if !available {
 						ui.small(crate::i18n::translate_if_key(

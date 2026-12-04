@@ -72,6 +72,7 @@ mod group_menu;
 mod guild_folders;
 mod highlight;
 pub mod icons;
+pub mod inspect_tools;
 mod invites;
 pub mod local_time;
 mod markdown;
@@ -646,6 +647,7 @@ pub struct MessagingUi {
 	composer_edit: Option<(Id, Id)>,
 	edit_sent: Option<SubmittedEdit>,
 	deleting: Option<(Id, Id)>,
+	inspect_modal: Option<inspect_tools::InspectModal>,
 	ime_active: bool,
 	/// A composer picker pick returns focus to the draft next frame, once its click is over.
 	refocus_composer: bool,
@@ -6768,43 +6770,65 @@ impl MessagingUi {
 		}
 		if let Some((channel, message)) = self.deleting {
 			let allowed = state.can_delete(channel, message);
-			let conversation = state
-				.channel(channel)
-				.map_or("this conversation", |c| c.name.as_str());
-			let mut confirm = dialog::Confirm::new(
-				"delete-message",
-				"Delete message?",
-				format!(
-					"This permanently removes the selected message from {conversation} for everyone."
-				),
-			)
-			.danger()
-			.confirm_label("Delete")
-			.cancel_label("Keep Message")
-			.enabled(allowed);
-			if !allowed {
-				confirm = confirm.note(
-					dialog::Level::Warning,
-					"Deleting this message is unavailable.",
-				);
-			}
-			match confirm.show(&ctx) {
-				Some(dialog::Choice::Confirmed) => {
-					if let Some(command) = state.prepare_delete(channel, message) {
-						commands.push(command);
-						// An emptied edit has nothing left to keep once its message goes.
-						if self.editing.as_ref().is_some_and(|(c, id, text)| {
-							*c == channel && *id == message && text.trim().is_empty()
-						}) {
-							self.editing = None;
-							self.edit_sent = None;
-						}
+			if allowed && crate::power_modules::enabled(&ctx, model::PowerModuleId::NoDeleteSafety)
+			{
+				if let Some(command) = state.prepare_delete(channel, message) {
+					commands.push(command);
+					if self.editing.as_ref().is_some_and(|(c, id, text)| {
+						*c == channel && *id == message && text.trim().is_empty()
+					}) {
+						self.editing = None;
+						self.edit_sent = None;
 					}
-					self.deleting = None;
 				}
-				Some(dialog::Choice::Cancelled) => self.deleting = None,
-				None => {}
+				self.deleting = None;
+			} else {
+				let conversation = state
+					.channel(channel)
+					.map_or("this conversation", |c| c.name.as_str());
+				let mut confirm = dialog::Confirm::new(
+					"delete-message",
+					"Delete message?",
+					format!(
+						"This permanently removes the selected message from {conversation} for everyone."
+					),
+				)
+				.danger()
+				.confirm_label("Delete")
+				.cancel_label("Keep Message")
+				.enabled(allowed);
+				if !allowed {
+					confirm = confirm.note(
+						dialog::Level::Warning,
+						"Deleting this message is unavailable.",
+					);
+				}
+				match confirm.show(&ctx) {
+					Some(dialog::Choice::Confirmed) => {
+						if let Some(command) = state.prepare_delete(channel, message) {
+							commands.push(command);
+							// An emptied edit has nothing left to keep once its message goes.
+							if self.editing.as_ref().is_some_and(|(c, id, text)| {
+								*c == channel && *id == message && text.trim().is_empty()
+							}) {
+								self.editing = None;
+								self.edit_sent = None;
+							}
+						}
+						self.deleting = None;
+					}
+					Some(dialog::Choice::Cancelled) => self.deleting = None,
+					None => {}
+				}
 			}
+		}
+		if let Some(modal) = inspect_tools::take_requested(&ctx) {
+			self.inspect_modal = Some(modal);
+		}
+		if let Some(modal) = &mut self.inspect_modal
+			&& !modal.show(&ctx)
+		{
+			self.inspect_modal = None;
 		}
 		if self.upload_busy
 			|| self.remove_attachment_index.is_some()
@@ -6869,6 +6893,7 @@ impl MessagingUi {
 					&& (!selected_voice || self.voice_chat_open)
 					&& self.emoji_picker.is_open())
 				|| self.deleting.is_some()
+				|| self.inspect_modal.is_some()
 				|| self.attachment_editor.is_open();
 			if self
 				.search
@@ -6922,6 +6947,7 @@ impl MessagingUi {
 			|| self.profile.open_user().is_some()
 			|| self.profile_image.is_some()
 			|| self.deleting.is_some()
+			|| self.inspect_modal.is_some()
 			|| self.emoji_picker.is_open()
 			|| self.reaction_picker.is_open()
 			|| self.timestamp_picker.is_open()

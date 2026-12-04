@@ -4451,7 +4451,11 @@ fn card_view(
 											role_chips(ui, &theme, state, data.user.id, guild);
 										}
 									}
-									if !data.private {
+									let show_exact_creation = crate::power_modules::enabled(
+										ui.ctx(),
+										model::PowerModuleId::CreationDate,
+									);
+									if !data.private || (show_exact_creation && user.id.0 != 0) {
 										section(
 											ui,
 											&theme,
@@ -4461,7 +4465,30 @@ fn card_view(
 										);
 										ui.horizontal_wrapped(|ui| {
 											ui.spacing_mut().item_spacing.x = 6.0;
-											if let Some(date) = creation_date(user.id) {
+											if show_exact_creation && user.id.0 != 0 {
+												icons::inline(
+													ui,
+													Icon::Calendar,
+													16.0,
+													theme.muted,
+												);
+												let exact =
+													crate::inspect_tools::format_creation_date_now(
+														user.id.0,
+													);
+												crate::design::LazyHover::on_hover_text_with(
+													ui.label(RichText::new(exact).size(body)),
+													|| {
+														format!(
+															"Snowflake ID: {} · {}",
+															user.id,
+															crate::inspect_tools::format_snowflake_utc(
+																user.id.0
+															)
+														)
+													},
+												);
+											} else if let Some(date) = creation_date(user.id) {
 												icons::inline(
 													ui,
 													Icon::Calendar,
@@ -4470,10 +4497,11 @@ fn card_view(
 												);
 												ui.label(RichText::new(date).size(body));
 											}
-											if let Some(joined) = data
-												.guild
-												.as_ref()
-												.and_then(|g| g.joined_at.as_deref())
+											if !data.private
+												&& let Some(joined) = data
+													.guild
+													.as_ref()
+													.and_then(|g| g.joined_at.as_deref())
 											{
 												let server = data
 													.guild

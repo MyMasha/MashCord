@@ -1764,7 +1764,15 @@ impl Formatted {
 						}
 						render.surface.keep(&response);
 						if response.clicked() {
-							*render.revealed |= 1_u32 << region;
+							if crate::power_modules::enabled(
+								ui.ctx(),
+								model::PowerModuleId::RevealAllSpoilers,
+							) && ui.input(|i| i.modifiers.ctrl || i.modifiers.command)
+							{
+								*render.revealed = u32::MAX;
+							} else {
+								*render.revealed |= 1_u32 << region;
+							}
 						}
 						start += count;
 						continue;
@@ -2502,7 +2510,15 @@ impl Formatted {
 					let hit = ui.put(target, egui::Button::new(&object.text));
 					render.surface.keep(&hit);
 					if hit.clicked() {
-						*render.revealed |= 1_u32 << region;
+						if crate::power_modules::enabled(
+							ui.ctx(),
+							model::PowerModuleId::RevealAllSpoilers,
+						) && ui.input(|i| i.modifiers.ctrl || i.modifiers.command)
+						{
+							*render.revealed = u32::MAX;
+						} else {
+							*render.revealed |= 1_u32 << region;
+						}
 					}
 				} else {
 					let image = object.custom.map_or_else(

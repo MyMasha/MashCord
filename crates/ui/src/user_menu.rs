@@ -247,6 +247,7 @@ pub(super) fn contents(
 		}
 	}
 	if user.webhook || state.user.as_ref().is_some_and(|own| own.id == user.id) {
+		inspect_user_items(ui, state, user, place);
 		copy_user_id_item(ui, user);
 		return;
 	}
@@ -455,7 +456,40 @@ pub(super) fn contents(
 	{
 		moderation_menu(ui, state, guild, user, action);
 	}
+	inspect_user_items(ui, state, user, place);
 	copy_user_id_item(ui, user);
+}
+
+fn inspect_user_items(ui: &mut egui::Ui, state: &State, user: &User, place: Place) {
+	if user.id.0 == 0 {
+		return;
+	}
+	let channel_id = place.channel(state);
+	let guild = channel_id.and_then(|id| state.channel(id).and_then(|channel| channel.guild));
+	let show_perms = guild.is_some()
+		&& crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::PermissionsViewer);
+	let show_raw = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ViewRaw);
+	if !show_perms && !show_raw {
+		return;
+	}
+	ui.separator();
+	if let Some(guild) = guild
+		&& show_perms
+		&& ui.button("View Permissions").clicked()
+	{
+		crate::inspect_tools::open_modal(
+			ui.ctx(),
+			crate::inspect_tools::user_permissions_modal(state, guild, channel_id, user),
+		);
+		ui.close();
+	}
+	if show_raw && ui.button("View Raw").clicked() {
+		crate::inspect_tools::open_modal(
+			ui.ctx(),
+			crate::inspect_tools::raw_user_modal(user, state, guild),
+		);
+		ui.close();
+	}
 }
 
 fn copy_user_id_item(ui: &mut egui::Ui, user: &User) {
