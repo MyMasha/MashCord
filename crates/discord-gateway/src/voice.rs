@@ -65,8 +65,8 @@ pub(super) struct Calls {
 	superseded: Option<(Id, u64, Option<Id>)>,
 	stream: Option<StreamAttempt>,
 	pub(super) stream_departure_deadline: Option<Instant>,
-	watch: Option<WatchAttempt>,
-	stopping_watch: Option<String>,
+	watches: Vec<WatchAttempt>,
+	stopping_watches: Vec<String>,
 	// Optional metadata, retained until READY_SUPPLEMENTAL or reset within the roster budget.
 	// Overflow leaves participants using the existing user-ID fallback.
 	pub(super) users: BTreeMap<Id, User>,
@@ -75,8 +75,8 @@ impl Calls {
 	fn clear_streams(&mut self) {
 		self.stream = None;
 		self.stream_departure_deadline = None;
-		self.watch = None;
-		self.stopping_watch = None;
+		self.watches.clear();
+		self.stopping_watches.clear();
 	}
 	/// The gateway socket dropped. A RESUME keeps Discord's voice state, so the joined call
 	/// and its mute flags survive; only unacknowledged hangups and in-flight stream stops are
@@ -87,7 +87,7 @@ impl Calls {
 		self.departure_deadline = None;
 		self.superseded = None;
 		self.stream_departure_deadline = None;
-		self.stopping_watch = None;
+		self.stopping_watches.clear();
 		if self.stream.as_ref().is_some_and(|stream| stream.departing) {
 			self.stream = None;
 		}
@@ -191,15 +191,14 @@ impl Calls {
 				request,
 				stream_request,
 				..
-			} if self.watch.as_ref().is_some_and(|watch| {
-				(watch.channel, watch.request, watch.stream_request)
-					== (channel, request, stream_request)
-			}) =>
-			{
-				self.watch = None;
+			} => {
+				self.watches.retain(|watch| {
+					(watch.channel, watch.request, watch.stream_request)
+						!= (channel, request, stream_request)
+				});
 			}
 			Command::StopWatching { .. } => {
-				self.stopping_watch = None;
+				self.stopping_watches.clear();
 			}
 			_ => {}
 		}
@@ -603,9 +602,6 @@ impl Calls {
 				stream_request,
 				streamer,
 			} => {
-				// The desktop owns at most one watched stream; replacing any stale watch slot
-				// prevents a dropped StopWatching during a gateway disconnect from blocking
-				// future stream views for the rest of the call.
 				if self.active != Some((channel, request))
 					|| self.allowed.get(&channel) != Some(&self.active_guild)
 					|| streamer.0 == 0
@@ -613,15 +609,24 @@ impl Calls {
 				{
 					return Err(Failure::Forbidden);
 				}
+				// Prune any watch slots left over from an earlier call before enforcing the cap.
+				self.watches.retain(|watch| {
+					self.active == Some((watch.channel, watch.request))
+						&& self.allowed.get(&watch.channel) == Some(&self.active_guild)
+				});
 				let key = self.active_guild.map_or_else(
 					|| format!("call:{channel}:{streamer}"),
 					|guild| format!("guild:{guild}:{channel}:{streamer}"),
 				);
-				let packet = json!({"op":20,"d":{"stream_key":key}});
-				if self.stopping_watch.as_deref() == Some(&key) {
-					self.stopping_watch = None;
+				// Replace any stale slot for this exact streamer so retries never get stuck.
+				self.watches
+					.retain(|watch| watch.streamer != streamer && watch.key != key);
+				if self.watches.len() >= voice::MAX_WATCHED_STREAMS {
+					return Err(Failure::Forbidden);
 				}
-				self.watch = Some(WatchAttempt {
+				let packet = json!({"op":20,"d":{"stream_key":key}});
+				self.stopping_watches.retain(|stopping| stopping != &key);
+				self.watches.push(WatchAttempt {
 					channel,
 					request,
 					stream_request,
@@ -636,19 +641,20 @@ impl Calls {
 				request,
 				stream_request,
 			} => {
-				let Some(watch) = &self.watch else {
+				let Some(index) = self.watches.iter().position(|watch| {
+					(watch.channel, watch.request, watch.stream_request)
+						== (channel, request, stream_request)
+				}) else {
 					return Ok(None);
 				};
-				if (watch.channel, watch.request, watch.stream_request)
-					!= (channel, request, stream_request)
-				{
-					return Ok(None);
-				}
 				// Viewers leave with the same opcode; remember the key so Discord's
 				// user_requested STREAM_DELETE acknowledgement does not mark the remote
 				// streamer as having stopped their share.
-				let key = self.watch.take().map(|watch| watch.key);
-				self.stopping_watch.clone_from(&key);
+				let key = self.watches.remove(index).key;
+				if self.stopping_watches.len() >= voice::MAX_WATCHED_STREAMS * 2 {
+					self.stopping_watches.remove(0);
+				}
+				self.stopping_watches.push(key.clone());
 				Ok(Some(Frame::Text(
 					json!({"op":19,"d":{"stream_key":key}}).to_string().into(),
 				)))
@@ -693,14 +699,16 @@ impl Calls {
 		}
 		Ok(())
 	}
-	/// Emit a watch outcome. A failure also releases the slot so the viewer can retry.
+	/// Emit a watch outcome for one watched slot. A failure also releases that slot so the
+	/// viewer can retry without affecting any other watched streams.
 	fn emit_watch(
 		&mut self,
+		index: usize,
 		event: screen::Event,
 		emit: &impl Fn(Event) -> Result<(), Failure>,
 	) -> Result<(), Failure> {
 		let failed = matches!(event, screen::Event::Failed(_));
-		if let Some(watch) = &self.watch {
+		if let Some(watch) = self.watches.get(index) {
 			emit(Event::Voice(voice::Event::Watch {
 				channel: watch.channel,
 				request: watch.request,
@@ -709,13 +717,14 @@ impl Calls {
 				event,
 			}))?;
 		}
-		if failed {
-			self.watch = None;
+		if failed && index < self.watches.len() {
+			self.watches.remove(index);
 		}
 		Ok(())
 	}
 	fn watch_dispatch(
 		&mut self,
+		index: usize,
 		kind: &str,
 		data: &[u8],
 		emit: &impl Fn(Event) -> Result<(), Failure>,
@@ -724,6 +733,7 @@ impl Calls {
 			"STREAM_CREATE" => {
 				let Ok(created) = decode::<stream::Created>(data) else {
 					return self.emit_watch(
+						index,
 						screen::Event::Failed("Discord sent invalid stream setup"),
 						emit,
 					);
@@ -732,15 +742,19 @@ impl Calls {
 					created.rtc_server_id,
 					created.rtc_channel_id.unwrap_or(created.rtc_server_id),
 				);
-				match self.watch.as_ref().and_then(|watch| watch.created) {
+				match self.watches.get(index).and_then(|watch| watch.created) {
 					Some(previous) if previous != ids => self.emit_watch(
+						index,
 						screen::Event::Failed("Discord changed the stream connection identity"),
 						emit,
 					)?,
 					Some(_) => {}
 					None => {
-						self.watch.as_mut().unwrap().created = Some(ids);
+						if let Some(watch) = self.watches.get_mut(index) {
+							watch.created = Some(ids);
+						}
 						self.emit_watch(
+							index,
 							screen::Event::Created {
 								rtc_server: ids.0,
 								rtc_channel: ids.1,
@@ -753,6 +767,7 @@ impl Calls {
 			"STREAM_SERVER_UPDATE" => {
 				let Ok(mut server) = decode::<stream::ServerUpdate>(data) else {
 					return self.emit_watch(
+						index,
 						screen::Event::Failed("Discord sent invalid stream server data"),
 						emit,
 					);
@@ -764,6 +779,7 @@ impl Calls {
 						.is_some_and(|endpoint| endpoint.len() > 512)
 				{
 					return self.emit_watch(
+						index,
 						screen::Event::Failed("Discord sent oversized stream server data"),
 						emit,
 					);
@@ -771,11 +787,13 @@ impl Calls {
 				let token = Zeroizing::new(std::mem::take(&mut server.token));
 				let Ok(token) = Secret::new(token.to_string()) else {
 					return self.emit_watch(
+						index,
 						screen::Event::Failed("Discord sent invalid stream server data"),
 						emit,
 					);
 				};
 				self.emit_watch(
+					index,
 					screen::Event::Server {
 						token: Some(token),
 						endpoint: server.endpoint,
@@ -787,8 +805,10 @@ impl Calls {
 				let reason = decode::<stream::Deleted>(data)
 					.ok()
 					.and_then(|deleted| deletion_reason(deleted.reason.as_deref()));
-				self.emit_watch(screen::Event::Deleted { reason }, emit)?;
-				self.watch = None;
+				self.emit_watch(index, screen::Event::Deleted { reason }, emit)?;
+				if index < self.watches.len() {
+					self.watches.remove(index);
+				}
 			}
 			_ => {}
 		}
@@ -812,19 +832,20 @@ impl Calls {
 			&& guild.is_none()
 			&& self.allowed.get(&channel) == Some(&None)
 		{
+			let stopping = self
+				.stopping_watches
+				.iter()
+				.any(|item| item == &key.stream_key);
 			let viewer_stopped = kind == "STREAM_DELETE"
-				&& (self.stopping_watch.as_deref() == Some(&key.stream_key)
+				&& (stopping
 					|| (owner != Some(user)
-						&& (self
-							.watch
-							.as_ref()
-							.is_some_and(|watch| watch.key == key.stream_key)
+						&& (self.watches.iter().any(|watch| watch.key == key.stream_key)
 							|| decode::<stream::Deleted>(data)
 								.ok()
 								.and_then(|deleted| deleted.reason)
 								.as_deref() == Some("user_requested"))));
-			if kind == "STREAM_DELETE" && self.stopping_watch.as_deref() == Some(&key.stream_key) {
-				self.stopping_watch = None;
+			if kind == "STREAM_DELETE" && stopping {
+				self.stopping_watches.retain(|item| item != &key.stream_key);
 			}
 			let announce = match kind {
 				"STREAM_CREATE" | "STREAM_UPDATE" => {
@@ -841,19 +862,17 @@ impl Calls {
 				}))?;
 			}
 		}
-		if let Some(watch) = &self.watch
-			&& (self.active != Some((watch.channel, watch.request))
-				|| self.allowed.get(&watch.channel) != Some(&self.active_guild))
-		{
-			self.watch = None;
-		}
+		self.watches.retain(|watch| {
+			self.active == Some((watch.channel, watch.request))
+				&& self.allowed.get(&watch.channel) == Some(&self.active_guild)
+		});
 		if key.stream_key.len() <= 128
-			&& self
-				.watch
-				.as_ref()
-				.is_some_and(|watch| watch.key == key.stream_key)
+			&& let Some(index) = self
+				.watches
+				.iter()
+				.position(|watch| watch.key == key.stream_key)
 		{
-			return self.watch_dispatch(kind, data, emit);
+			return self.watch_dispatch(index, kind, data, emit);
 		}
 		if let Some(stream) = &self.stream
 			&& (self.active != Some((stream.channel, stream.request))
@@ -2961,19 +2980,50 @@ mod tests {
 				.is_ok(),
 			"gateway disconnect must not leave a departing stream stuck"
 		);
-		// A stale watch slot from a lost StopWatching must not block watching another streamer.
+		// Multiple streams can be watched concurrently up to MAX_WATCHED_STREAMS.
+		for index in 0..voice::MAX_WATCHED_STREAMS as u64 {
+			assert!(
+				calls
+					.stream_packet(
+						Command::WatchStream {
+							channel: Id(20),
+							request: 7,
+							stream_request: 10 + index,
+							streamer: Id(2 + index),
+						},
+						Some(Id(1)),
+					)
+					.is_ok(),
+				"watching stream #{index} concurrently must succeed"
+			);
+		}
 		assert!(
 			calls
 				.stream_packet(
 					Command::WatchStream {
 						channel: Id(20),
 						request: 7,
-						stream_request: 10,
-						streamer: Id(2),
+						stream_request: 99,
+						streamer: Id(99),
 					},
 					Some(Id(1)),
 				)
-				.is_ok()
+				.is_err(),
+			"exceeding MAX_WATCHED_STREAMS must be rejected"
+		);
+		assert!(
+			calls
+				.stream_packet(
+					Command::StopWatching {
+						channel: Id(20),
+						request: 7,
+						stream_request: 10,
+					},
+					Some(Id(1)),
+				)
+				.unwrap()
+				.is_some(),
+			"stopping one watched stream leaves the remaining slots active"
 		);
 		assert!(
 			calls
@@ -2981,13 +3031,13 @@ mod tests {
 					Command::WatchStream {
 						channel: Id(20),
 						request: 7,
-						stream_request: 11,
-						streamer: Id(3),
+						stream_request: 100,
+						streamer: Id(99),
 					},
 					Some(Id(1)),
 				)
 				.is_ok(),
-			"switching watched streams must replace stale watch state"
+			"freeing one slot allows watching another stream"
 		);
 	}
 }

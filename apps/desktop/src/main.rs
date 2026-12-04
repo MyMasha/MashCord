@@ -6910,7 +6910,7 @@ impl eframe::App for Desktop {
 					&& (matches!(
 						call.phase,
 						client_core::voice::Phase::Connected | client_core::voice::Phase::Waiting
-					) || call.watching.is_some()
+					) || call.watching_any()
 						|| call.camera || self.messaging.screen.sharing)
 			});
 		match (hold_wake_lock, self.wake_lock.is_some()) {
