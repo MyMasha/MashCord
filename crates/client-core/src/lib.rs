@@ -4343,6 +4343,9 @@ impl State {
 			if !self.can_open_audit_log_settings(guild) {
 				self.server_admin.revoke_audit_access();
 			}
+			if !self.can_open_ban_settings(guild) {
+				self.server_admin.revoke_ban_access();
+			}
 			if !self.can_open_emoji_settings(guild)
 				&& !self.can_open_member_settings(guild)
 				&& !self.can_open_role_settings(guild)

@@ -66,6 +66,13 @@ pub enum Action {
 		user: User,
 		kind: crate::moderation::Kind,
 	},
+	/// Applies a voice moderation change (such as Server Deafen / Undeafen) to a member.
+	VoiceModeration {
+		guild: model::Id,
+		channel: model::Id,
+		user: model::Id,
+		change: model::server_admin::VoiceChange,
+	},
 }
 impl std::fmt::Debug for Action {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -103,6 +110,19 @@ pub(super) fn prepare(action: Action, state: &mut State) -> Option<Command> {
 				user,
 				role,
 				assigned,
+			},
+		),
+		Action::VoiceModeration {
+			guild,
+			channel,
+			user,
+			change,
+		} => state.request_server_admin(
+			guild,
+			model::server_admin::Action::Voice {
+				user,
+				channel,
+				change,
 			},
 		),
 	}
@@ -191,6 +211,34 @@ pub(super) fn contents(
 	profile: &mut crate::profiles::ProfileSession,
 	action: &mut Option<Action>,
 	view: Option<ShortcutView<'_>>,
+) {
+	contents_inner(ui, state, user, place, profile, action, view, true);
+}
+
+/// Variant used by the voice participant popup, which renders Server Deafen alongside
+/// Server Mute / Move / Disconnect at the top of the menu.
+pub(super) fn contents_without_voice_deafen(
+	ui: &mut egui::Ui,
+	state: &State,
+	user: &User,
+	place: Place,
+	profile: &mut crate::profiles::ProfileSession,
+	action: &mut Option<Action>,
+	view: Option<ShortcutView<'_>>,
+) {
+	contents_inner(ui, state, user, place, profile, action, view, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn contents_inner(
+	ui: &mut egui::Ui,
+	state: &State,
+	user: &User,
+	place: Place,
+	profile: &mut crate::profiles::ProfileSession,
+	action: &mut Option<Action>,
+	view: Option<ShortcutView<'_>>,
+	include_voice_deafen: bool,
 ) {
 	let colors = crate::design::palette(ui);
 	ui.set_min_width(200.0);
@@ -462,10 +510,59 @@ pub(super) fn contents(
 		.channel(state)
 		.and_then(|id| state.channel(id).and_then(|channel| channel.guild))
 	{
+		if include_voice_deafen {
+			voice_deafen_menu(ui, state, guild, user.id, action);
+		}
 		moderation_menu(ui, state, guild, user, action);
 	}
 	inspect_user_items(ui, state, user, place);
 	copy_user_id_item(ui, user);
+}
+
+fn voice_deafen_menu(
+	ui: &mut egui::Ui,
+	state: &State,
+	guild: model::Id,
+	user: model::Id,
+	action: &mut Option<Action>,
+) {
+	let Some(entry) = state
+		.voice
+		.roster
+		.iter()
+		.find(|entry| entry.guild == guild && entry.participant.user == user)
+	else {
+		return;
+	};
+	let deafened = entry.participant.server_deafened;
+	let change = model::server_admin::VoiceChange::Deafen(!deafened);
+	if !state.can_moderate_voice(guild, entry.channel, user, change) {
+		return;
+	}
+	let enabled = !state.server_admin.pending
+		&& (state.demo
+			|| (state.gateway_connected
+				&& state.auth == client_core::auth::AuthState::Authenticated));
+	ui.separator();
+	if ui
+		.add_enabled(
+			enabled,
+			egui::Button::new(if deafened {
+				"Server Undeafen"
+			} else {
+				"Server Deafen"
+			}),
+		)
+		.clicked()
+	{
+		*action = Some(Action::VoiceModeration {
+			guild,
+			channel: entry.channel,
+			user,
+			change,
+		});
+		ui.close();
+	}
 }
 
 fn inspect_user_items(ui: &mut egui::Ui, state: &State, user: &User, place: Place) {
@@ -527,7 +624,7 @@ fn moderation_menu(
 	use crate::moderation::Kind;
 	let kinds: Vec<_> = [Kind::Timeout, Kind::Kick, Kind::Ban]
 		.into_iter()
-		.filter(|kind| state.server_admin_action_allowed(guild, &kind.action(user.id, 0)))
+		.filter(|kind| state.server_admin_action_allowed(guild, &kind.action(user.id, 0, None)))
 		.collect();
 	if kinds.is_empty() {
 		return;

@@ -135,6 +135,55 @@ pub fn everyone_can_view(everyone: u128, guild: Id, overwrites: &[Overwrite]) ->
 	}
 	Some(bits & VIEW_CHANNEL != 0)
 }
+
+/// Computes whether a hypothetical member holding only `@everyone` plus `role` can view
+/// a channel with `overwrites`. Used for the local `View as Role` preview without mutating state.
+pub fn role_can_view(
+	roles: &[Role],
+	guild: Id,
+	role: Id,
+	overwrites: Option<&[Overwrite]>,
+) -> Option<bool> {
+	if guild.0 == 0 || role.0 == 0 || roles.len() > MAX_ROLES {
+		return None;
+	}
+	let everyone = roles.iter().find(|entry| entry.id == guild)?;
+	let mut bits = everyone.bits;
+	if role != guild {
+		let target = roles.iter().find(|entry| entry.id == role)?;
+		bits |= target.bits;
+	}
+	if bits & ADMINISTRATOR != 0 {
+		return Some(true);
+	}
+	let overwrites = overwrites?;
+	if overwrites.len() > MAX_OVERWRITES {
+		return None;
+	}
+	let mut seen = BTreeSet::new();
+	let mut everyone_overwrite = None;
+	let mut role_overwrite = None;
+	for overwrite in overwrites {
+		if overwrite.id.0 == 0 || overwrite.kind > 1 || !seen.insert((overwrite.kind, overwrite.id))
+		{
+			return None;
+		}
+		if overwrite.kind == 0 {
+			if overwrite.id == guild {
+				everyone_overwrite = Some(overwrite);
+			} else if overwrite.id == role {
+				role_overwrite = Some(overwrite);
+			}
+		}
+	}
+	if let Some(overwrite) = everyone_overwrite {
+		bits = (bits & !overwrite.deny) | overwrite.allow;
+	}
+	if let Some(overwrite) = role_overwrite {
+		bits = (bits & !overwrite.deny) | overwrite.allow;
+	}
+	Some(bits & VIEW_CHANNEL != 0)
+}
 fn murmur3(bytes: &[u8]) -> u32 {
 	let mix = |n: u32| {
 		n.wrapping_mul(0xcc9e2d51)

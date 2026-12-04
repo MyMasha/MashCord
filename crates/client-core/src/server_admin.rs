@@ -5,7 +5,9 @@ use crate::{
 };
 use model::{
 	Id, permissions as p,
-	server_admin::{Action, Emojis, Members, Query, Result as Outcome, Stickers, VoiceChange},
+	server_admin::{
+		Action, Bans, Emojis, Members, Query, Result as Outcome, Stickers, VoiceChange,
+	},
 };
 
 pub struct Event {
@@ -23,6 +25,7 @@ pub struct View {
 	pub integrations: Option<model::server_integrations::Snapshot>,
 	pub invites: Option<model::server_invites::Snapshot>,
 	pub roles: Option<model::server_roles::Catalog>,
+	pub bans: Option<Bans>,
 	pub selected_role: Option<Id>,
 	pub member_role_filter: Option<Id>,
 	pub guild: Option<Id>,
@@ -48,6 +51,15 @@ impl View {
 		self.audit_query = None;
 		self.audit_limit_reached = false;
 		if matches!(self.action, Some(Action::AuditLog(_))) {
+			self.reset();
+		}
+	}
+	pub(crate) fn revoke_ban_access(&mut self) {
+		self.bans = None;
+		if matches!(
+			self.action,
+			Some(Action::LoadBans | Action::BanById { .. } | Action::Unban { .. })
+		) {
 			self.reset();
 		}
 	}
@@ -110,6 +122,7 @@ impl State {
 		}
 		let permission = match change {
 			VoiceChange::Mute(_) => p::MUTE_MEMBERS,
+			VoiceChange::Deafen(_) => p::DEAFEN_MEMBERS,
 			VoiceChange::Move(_) => p::MOVE_MEMBERS,
 		};
 		self.permission(channel, permission) == Some(true)
@@ -236,6 +249,34 @@ impl State {
 	}
 	pub fn can_open_member_settings(&self, guild: Id) -> bool {
 		self.can_manage_guild(guild)
+	}
+	pub fn can_open_ban_settings(&self, guild: Id) -> bool {
+		self.guild_permission(guild, p::BAN_MEMBERS)
+	}
+	/// Banning by user ID requires `BAN_MEMBERS`, refuses self/owner, and checks role hierarchy
+	/// whenever the target's roles are known locally.
+	pub fn can_ban_by_id(&self, guild: Id, user: Id) -> bool {
+		if user.0 == 0 || !self.guild_permission(guild, p::BAN_MEMBERS) {
+			return false;
+		}
+		if self.user.as_ref().is_none_or(|own| own.id == user) {
+			return false;
+		}
+		if self
+			.permissions
+			.guilds
+			.get(&guild)
+			.is_none_or(|metadata| metadata.owner == Some(user))
+		{
+			return false;
+		}
+		match self.loaded_member_roles(guild, user) {
+			Some(roles) => self.outranks_member(guild, user, roles),
+			None => true,
+		}
+	}
+	pub fn can_unban_guild_member(&self, guild: Id, user: Id) -> bool {
+		user.0 != 0 && self.guild_permission(guild, p::BAN_MEMBERS)
 	}
 	fn admin_member(&self, guild: Id, user: Id) -> Option<&model::server_admin::Member> {
 		(self.server_admin.guild == Some(guild)).then_some(())?;
@@ -465,6 +506,7 @@ impl State {
 			Action::Roles(action) => self.role_action_allowed(guild, action),
 			Action::Invites(action) => self.invite_action_allowed(guild, action),
 			Action::Integrations(action) => self.integration_action_allowed(guild, action),
+			Action::LoadBans => self.can_open_ban_settings(guild),
 			Action::LoadEmojis => self.can_open_emoji_settings(guild),
 			Action::CreateEmoji { .. } => self.can_create_guild_emoji(guild),
 			Action::RenameEmoji { id, .. } | Action::DeleteEmoji { id } => {
@@ -480,6 +522,8 @@ impl State {
 			Action::SetNickname { user, .. } => self.can_edit_guild_nickname(guild, *user),
 			Action::Kick { user } => self.can_kick_guild_member(guild, *user),
 			Action::Ban { user, .. } => self.can_moderate_member(guild, *user, p::BAN_MEMBERS),
+			Action::BanById { user, .. } => self.can_ban_by_id(guild, *user),
+			Action::Unban { user, .. } => self.can_unban_guild_member(guild, *user),
 			Action::Timeout { user, .. } => self.can_timeout_guild_member(guild, *user),
 			Action::Prune { days, execute } => {
 				self.can_prune_guild(guild)
@@ -497,6 +541,19 @@ impl State {
 			Action::Integrations(action) => action.normalize(),
 			Action::LoadMembers(query) => query.search.shrink_to_fit(),
 			Action::SetNickname { nick, .. } => nick.shrink_to_fit(),
+			Action::Ban { reason, .. }
+			| Action::BanById { reason, .. }
+			| Action::Unban { reason, .. } => {
+				if let Some(text) = reason {
+					let trimmed = text.trim();
+					if trimmed.is_empty() {
+						*reason = None;
+					} else {
+						*text = trimmed.to_owned();
+						text.shrink_to_fit();
+					}
+				}
+			}
 			Action::CreateEmoji { name, image } => {
 				name.shrink_to_fit();
 				image.shrink_to_fit();
@@ -812,9 +869,14 @@ impl State {
 				),
 				Outcome::Member(member),
 			) => *user == member.user.id,
-			(Some(Action::Kick { user } | Action::Ban { user, .. }), Outcome::Kicked(id)) => {
-				user == id
-			}
+			(
+				Some(
+					Action::Kick { user } | Action::Ban { user, .. } | Action::BanById { user, .. },
+				),
+				Outcome::Kicked(id),
+			) => user == id,
+			(Some(Action::LoadBans), Outcome::Bans(page)) => page.guild == event.guild,
+			(Some(Action::Unban { user, .. }), Outcome::Unbanned(id)) => user == id,
 			(Some(action), Outcome::Stickers(page)) if action.sticker() => {
 				page.items
 					.iter()
@@ -874,6 +936,12 @@ impl State {
 					self.server_admin.members = Some(page);
 				}
 			},
+			Outcome::Bans(page) => self.server_admin.bans = Some(page),
+			Outcome::Unbanned(user) => {
+				if let Some(page) = &mut self.server_admin.bans {
+					page.items.retain(|row| row.user.id != user);
+				}
+			}
 			Outcome::Emojis(page) => {
 				self.apply(crate::Envelope {
 					generation: self.generation,
@@ -985,7 +1053,10 @@ impl State {
 							VoiceChange::Mute(muted) => *muted,
 							_ => participant.server_muted,
 						},
-						server_deafened: participant.server_deafened,
+						server_deafened: match change {
+							VoiceChange::Deafen(deafened) => *deafened,
+							_ => participant.server_deafened,
+						},
 						muted: participant.muted,
 						deafened: participant.deafened,
 						video: participant.video,
@@ -1027,7 +1098,8 @@ impl State {
 		if matches!(
 			action,
 			Some(
-				Action::LoadEmojis
+				Action::LoadBans
+					| Action::LoadEmojis
 					| Action::LoadStickers
 					| Action::Invites(model::server_invites::Action::Load)
 					| Action::Integrations(model::server_integrations::Action::Load { .. })
@@ -1047,7 +1119,9 @@ impl State {
 fn moderation_permission(action: &Action) -> Option<u128> {
 	match action {
 		Action::Kick { .. } => Some(p::KICK_MEMBERS),
-		Action::Ban { .. } => Some(p::BAN_MEMBERS),
+		Action::LoadBans | Action::Ban { .. } | Action::BanById { .. } | Action::Unban { .. } => {
+			Some(p::BAN_MEMBERS)
+		}
 		Action::Timeout { .. } => Some(p::MODERATE_MEMBERS),
 		_ => None,
 	}
@@ -1458,6 +1532,7 @@ mod moderation_tests {
 			Action::Ban {
 				user,
 				delete_seconds: 0,
+				reason: None,
 			},
 			Action::Timeout {
 				user,
@@ -1489,6 +1564,12 @@ mod moderation_tests {
 			Action::Ban {
 				user: Id(5),
 				delete_seconds: model::server_admin::MAX_BAN_DELETE_SECONDS + 1,
+				reason: None,
+			},
+			Action::Ban {
+				user: Id(5),
+				delete_seconds: 0,
+				reason: Some("x".repeat(model::server_admin::MAX_AUDIT_LOG_REASON_CHARS + 1)),
 			},
 			Action::Timeout {
 				user: Id(5),
@@ -1504,6 +1585,71 @@ mod moderation_tests {
 	}
 
 	#[test]
+	fn bans_tab_permissions_hierarchy_and_unban_reconciliation() {
+		let mut state = moderator(p::BAN_MEMBERS);
+		assert!(state.can_open_ban_settings(Id(2)));
+		assert!(
+			state.can_ban_by_id(Id(2), Id(888)),
+			"unloaded external user ID may be banned by ID"
+		);
+		assert!(state.can_ban_by_id(Id(2), Id(5)), "lower rank member");
+		assert!(!state.can_ban_by_id(Id(2), Id(6)), "higher rank member");
+		assert!(!state.can_ban_by_id(Id(2), Id(99)), "owner refused");
+		assert!(!state.can_ban_by_id(Id(2), Id(1)), "self refused");
+
+		let Command::ServerAdmin { request, .. } =
+			state.request_server_admin(Id(2), Action::LoadBans).unwrap()
+		else {
+			panic!("expected LoadBans command");
+		};
+		state.apply(crate::Envelope {
+			generation: state.generation,
+			event: crate::Event::ServerAdmin(Event {
+				guild: Id(2),
+				request,
+				result: Ok(Outcome::Bans(Bans {
+					guild: Id(2),
+					items: vec![
+						model::server_admin::Ban {
+							user: user(888, "Spammer"),
+							reason: Some("Spam / Scam".into()),
+						},
+						model::server_admin::Ban {
+							user: user(889, "Raider"),
+							reason: None,
+						},
+					],
+				})),
+			}),
+		});
+		assert_eq!(state.server_admin.bans.as_ref().unwrap().items.len(), 2);
+
+		let Command::ServerAdmin { request, .. } = state
+			.request_server_admin(
+				Id(2),
+				Action::Unban {
+					user: Id(888),
+					reason: Some("  Appeal accepted  ".into()),
+				},
+			)
+			.unwrap()
+		else {
+			panic!("expected Unban command");
+		};
+		state.apply(crate::Envelope {
+			generation: state.generation,
+			event: crate::Event::ServerAdmin(Event {
+				guild: Id(2),
+				request,
+				result: Ok(Outcome::Unbanned(Id(888))),
+			}),
+		});
+		let remaining = &state.server_admin.bans.as_ref().unwrap().items;
+		assert_eq!(remaining.len(), 1);
+		assert_eq!(remaining[0].user.id, Id(889));
+	}
+
+	#[test]
 	fn a_refused_ban_keeps_its_failure_without_manage_server() {
 		let mut state = moderator(p::BAN_MEMBERS);
 		let Some(Command::ServerAdmin { request, .. }) = state.request_server_admin(
@@ -1511,6 +1657,7 @@ mod moderation_tests {
 			Action::Ban {
 				user: Id(5),
 				delete_seconds: 3600,
+				reason: Some("Spam / Scam".into()),
 			},
 		) else {
 			panic!("a permitted ban is requested")

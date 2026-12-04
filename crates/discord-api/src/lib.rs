@@ -146,6 +146,8 @@ struct Extras<'a> {
 	context: Option<client_core::fingerprint::MessageContext>,
 	/// Builds the JSON body after cooldown and route admission.
 	prepare: Option<&'a mut (dyn FnMut() -> Result<serde_json::Value, Failure> + Send)>,
+	/// Sent as percent-encoded `X-Audit-Log-Reason` (capped at 512 bytes) on moderation writes.
+	audit_reason: Option<&'a str>,
 	/// A rejected token returns `Expired` without ending the session; the Gateway decides.
 	advisory: bool,
 }
@@ -159,6 +161,43 @@ fn sample_unix_millis() -> i64 {
 	std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
 		.map_or(0, |value| value.as_millis().min(i64::MAX as u128) as i64)
+}
+/// Percent-encodes `X-Audit-Log-Reason` per RFC 3986 unreserved characters, strictly capped at
+/// 512 encoded bytes without splitting a multi-byte UTF-8 character or `%XX` escape sequence.
+pub(crate) fn percent_encode_audit_reason(reason: &str) -> String {
+	const HEX: &[u8; 16] = b"0123456789ABCDEF";
+	let max_bytes = model::server_admin::MAX_AUDIT_LOG_REASON_BYTES;
+	let mut out = String::with_capacity(reason.len().min(max_bytes));
+	let mut buf = [0u8; 4];
+	for ch in reason.trim().chars() {
+		if ch.is_control() {
+			continue;
+		}
+		let utf8 = ch.encode_utf8(&mut buf).as_bytes();
+		let needed: usize = utf8
+			.iter()
+			.map(|&b| {
+				if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+					1
+				} else {
+					3
+				}
+			})
+			.sum();
+		if out.len() + needed > max_bytes {
+			break;
+		}
+		for &b in utf8 {
+			if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+				out.push(char::from(b));
+			} else {
+				out.push('%');
+				out.push(char::from(HEX[(b >> 4) as usize]));
+				out.push(char::from(HEX[(b & 0x0f) as usize]));
+			}
+		}
+	}
+	out
 }
 fn stream_preview_url(bytes: &[u8], key: &str) -> Result<String, Failure> {
 	#[derive(serde::Deserialize)]
@@ -592,6 +631,26 @@ impl DiscordApi {
 		)
 		.await
 	}
+	async fn request_with_audit_reason(
+		&self,
+		method: Method,
+		path: &str,
+		body: Option<serde_json::Value>,
+		max_bytes: usize,
+		audit_reason: Option<&str>,
+	) -> Result<Vec<u8>, Failure> {
+		self.request_with_content(
+			method,
+			path,
+			body.map(RequestContent::Json),
+			max_bytes,
+			Extras {
+				audit_reason,
+				..Extras::default()
+			},
+		)
+		.await
+	}
 	async fn request_multipart_limited(
 		&self,
 		path: &str,
@@ -673,6 +732,7 @@ impl DiscordApi {
 			mut challenge,
 			context,
 			mut prepare,
+			audit_reason,
 			advisory,
 		} = extras;
 		// Only typed adapter methods construct paths. Never accept a URL or route from UI/content.
@@ -752,6 +812,15 @@ impl DiscordApi {
 					HeaderValue::from_str(&client_core::fingerprint::context_properties(context))
 						.map_err(|_| Failure::Protocol)?,
 				);
+			}
+			if let Some(reason) = audit_reason {
+				let encoded = percent_encode_audit_reason(reason);
+				if !encoded.is_empty() {
+					request = request.header(
+						"x-audit-log-reason",
+						HeaderValue::from_str(&encoded).map_err(|_| Failure::Protocol)?,
+					);
+				}
 			}
 			if let Some(retry) = retry {
 				if retry.expired() {

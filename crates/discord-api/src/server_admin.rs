@@ -75,6 +75,7 @@ impl DiscordApi {
 						json!({"channel_id":channel.map(|id| id.to_string())})
 					}
 					VoiceChange::Mute(muted) => json!({"mute":muted}),
+					VoiceChange::Deafen(deafened) => json!({"deaf":deafened}),
 				};
 				let bytes = self
 					.request_limited(
@@ -91,6 +92,7 @@ impl DiscordApi {
 					.as_str()
 					.and_then(|id| id.parse::<u64>().ok())
 					!= Some(user.0) || matches!(change, VoiceChange::Mute(muted) if member["mute"].as_bool() != Some(*muted))
+					|| matches!(change, VoiceChange::Deafen(deafened) if member["deaf"].as_bool() != Some(*deafened))
 				{
 					return Err(Failure::Ambiguous);
 				}
@@ -120,6 +122,20 @@ impl DiscordApi {
 				.server_role_action(guild, action)
 				.await
 				.map(Outcome::Roles),
+			Action::LoadBans => {
+				// Documented Discord Guild Bans endpoint (100 requested, max 200 accepted).
+				let bytes = self
+					.request_limited(
+						Method::GET,
+						&format!("/guilds/{guild}/bans?limit=100"),
+						None,
+						MAX_WIRE,
+					)
+					.await?;
+				wire::bans(&bytes, guild)
+					.map(Outcome::Bans)
+					.map_err(|_| Failure::Protocol)
+			}
 			Action::LoadEmojis => self.admin_emojis(guild).await,
 			Action::CreateEmoji { name, image } => {
 				if !wire::valid_emoji_data_uri(image) {
@@ -330,13 +346,20 @@ impl DiscordApi {
 			Action::Ban {
 				user,
 				delete_seconds,
+				reason,
+			}
+			| Action::BanById {
+				user,
+				delete_seconds,
+				reason,
 			} => {
 				let bytes = self
-					.request_limited(
+					.request_with_audit_reason(
 						Method::PUT,
 						&format!("/guilds/{guild}/bans/{user}"),
 						Some(json!({"delete_message_seconds":delete_seconds})),
 						4096,
+						reason.as_deref(),
 					)
 					.await
 					.map_err(write_failure)?;
@@ -344,6 +367,22 @@ impl DiscordApi {
 					return Err(Failure::Ambiguous);
 				}
 				Ok(Outcome::Kicked(*user))
+			}
+			Action::Unban { user, reason } => {
+				let bytes = self
+					.request_with_audit_reason(
+						Method::DELETE,
+						&format!("/guilds/{guild}/bans/{user}"),
+						None,
+						4096,
+						reason.as_deref(),
+					)
+					.await
+					.map_err(write_failure)?;
+				if !bytes.is_empty() {
+					return Err(Failure::Ambiguous);
+				}
+				Ok(Outcome::Unbanned(*user))
 			}
 			Action::Timeout { user, seconds } => {
 				// The duration starts when the request is admitted, after any shared cooldown.
@@ -733,5 +772,271 @@ mod sticker_tests {
 			assert!(body.contains(expected));
 		}
 		assert!(body.ends_with("--\r\n"));
+	}
+
+	#[tokio::test]
+	async fn guild_bans_list_ban_by_id_with_audit_reason_unban_and_voice_deafen() {
+		use crate::SessionSecret;
+		use std::{sync::Arc, time::Duration};
+		use tokio::{
+			io::{AsyncReadExt, AsyncWriteExt},
+			net::TcpListener,
+		};
+
+		// Bounded ban list parsing: rejects > 200 bans per page.
+		let oversized: Vec<_> = (1..=201u64)
+			.map(|id| json!({"reason": null, "user": {"id": id.to_string(), "username": "u"}}))
+			.collect();
+		assert!(wire::bans(&serde_json::to_vec(&oversized).unwrap(), Id(2)).is_err());
+
+		// Encoded X-Audit-Log-Reason stays <= 512 bytes without splitting percent escapes.
+		let long_reason = "Spam / Scam ".repeat(60);
+		let encoded = crate::percent_encode_audit_reason(&long_reason);
+		assert!(encoded.len() <= model::server_admin::MAX_AUDIT_LOG_REASON_BYTES);
+		assert!(
+			!encoded.ends_with('%') && !encoded[..encoded.len().saturating_sub(1)].ends_with('%')
+		);
+
+		tokio::time::timeout(Duration::from_secs(10), async {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_BAN_MODERATOR".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+
+			let server = tokio::spawn(async move {
+				// 1) GET /guilds/2/bans?limit=100
+				{
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let mut bytes = Vec::new();
+					let end = loop {
+						let mut chunk = [0; 4096];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+						if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+							break end + 4;
+						}
+					};
+					let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+					assert!(headers.starts_with("GET /guilds/2/bans?limit=100 HTTP/1.1\r\n"));
+					let body = json!([
+						{"reason": "Spam / Scam", "user": {"id": "44", "username": "Spammer"}},
+						{"reason": null, "user": {"id": "45", "username": "Raider"}}
+					])
+					.to_string();
+					stream
+						.write_all(
+							format!(
+								"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+								body.len()
+							)
+							.as_bytes(),
+						)
+						.await
+						.unwrap();
+				}
+				// 2) PUT /guilds/2/bans/99 with delete_message_seconds + percent-encoded X-Audit-Log-Reason
+				{
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let mut bytes = Vec::new();
+					let end = loop {
+						let mut chunk = [0; 4096];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+						if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+							break end + 4;
+						}
+					};
+					let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+					assert!(headers.starts_with("PUT /guilds/2/bans/99 HTTP/1.1\r\n"));
+					let reason_header = headers
+						.lines()
+						.find_map(|line| {
+							let (name, value) = line.split_once(':')?;
+							name.eq_ignore_ascii_case("x-audit-log-reason")
+								.then(|| value.trim().to_owned())
+						})
+						.expect("expected X-Audit-Log-Reason header");
+					assert_eq!(reason_header, "Spam%20%2F%20Scam");
+					let length = headers
+						.lines()
+						.find_map(|line| {
+							let (name, value) = line.split_once(':')?;
+							name.eq_ignore_ascii_case("content-length")
+								.then(|| value.trim().parse::<usize>().unwrap())
+						})
+						.unwrap();
+					while bytes.len() < end + length {
+						let mut chunk = [0; 128];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+					}
+					assert_eq!(
+						serde_json::from_slice::<serde_json::Value>(&bytes[end..end + length])
+							.unwrap(),
+						json!({"delete_message_seconds": 3600})
+					);
+					stream
+						.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						.await
+						.unwrap();
+				}
+				// 3) DELETE /guilds/2/bans/44 with X-Audit-Log-Reason
+				{
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let mut bytes = Vec::new();
+					let end = loop {
+						let mut chunk = [0; 4096];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+						if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+							break end + 4;
+						}
+					};
+					let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+					assert!(headers.starts_with("DELETE /guilds/2/bans/44 HTTP/1.1\r\n"));
+					let reason_header = headers
+						.lines()
+						.find_map(|line| {
+							let (name, value) = line.split_once(':')?;
+							name.eq_ignore_ascii_case("x-audit-log-reason")
+								.then(|| value.trim().to_owned())
+						})
+						.expect("expected X-Audit-Log-Reason header on unban");
+					assert_eq!(reason_header, "Appeal%20approved");
+					stream
+						.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						.await
+						.unwrap();
+				}
+				// 4) PATCH /guilds/2/members/7 with VoiceChange::Deafen(true) and mismatch Deafen(false)
+				for (expected, reply) in [
+					(
+						json!({"deaf": true}),
+						json!({"user": {"id": "7"}, "deaf": true}),
+					),
+					(
+						json!({"deaf": false}),
+						json!({"user": {"id": "7"}, "deaf": true}),
+					),
+				] {
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let mut bytes = Vec::new();
+					let end = loop {
+						let mut chunk = [0; 4096];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+						if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+							break end + 4;
+						}
+					};
+					let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+					assert!(headers.starts_with("PATCH /guilds/2/members/7 HTTP/1.1\r\n"));
+					let length = headers
+						.lines()
+						.find_map(|line| {
+							let (name, value) = line.split_once(':')?;
+							name.eq_ignore_ascii_case("content-length")
+								.then(|| value.trim().parse::<usize>().unwrap())
+						})
+						.unwrap();
+					while bytes.len() < end + length {
+						let mut chunk = [0; 128];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+					}
+					assert_eq!(
+						serde_json::from_slice::<serde_json::Value>(&bytes[end..end + length])
+							.unwrap(),
+						expected
+					);
+					let body = reply.to_string();
+					stream
+						.write_all(
+							format!(
+								"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+								body.len()
+							)
+							.as_bytes(),
+						)
+						.await
+						.unwrap();
+				}
+			});
+
+			let Outcome::Bans(bans) = api
+				.server_admin_action(Id(2), &Action::LoadBans)
+				.await
+				.unwrap()
+			else {
+				panic!("expected Bans outcome");
+			};
+			assert_eq!(bans.guild, Id(2));
+			assert_eq!(bans.items.len(), 2);
+			assert_eq!(bans.items[0].user.id, Id(44));
+			assert_eq!(bans.items[0].reason.as_deref(), Some("Spam / Scam"));
+			assert_eq!(bans.items[1].reason, None);
+
+			assert!(matches!(
+				api.server_admin_action(
+					Id(2),
+					&Action::BanById {
+						user: Id(99),
+						delete_seconds: 3600,
+						reason: Some("Spam / Scam".into()),
+					}
+				)
+				.await,
+				Ok(Outcome::Kicked(Id(99)))
+			));
+
+			assert!(matches!(
+				api.server_admin_action(
+					Id(2),
+					&Action::Unban {
+						user: Id(44),
+						reason: Some("Appeal approved".into()),
+					}
+				)
+				.await,
+				Ok(Outcome::Unbanned(Id(44)))
+			));
+
+			assert!(matches!(
+				api.server_admin_action(
+					Id(2),
+					&Action::Voice {
+						user: Id(7),
+						channel: Id(3),
+						change: VoiceChange::Deafen(true),
+					}
+				)
+				.await,
+				Ok(Outcome::VoiceUpdated(Id(7)))
+			));
+			assert!(matches!(
+				api.server_admin_action(
+					Id(2),
+					&Action::Voice {
+						user: Id(7),
+						channel: Id(3),
+						change: VoiceChange::Deafen(false),
+					}
+				)
+				.await,
+				Err(Failure::Ambiguous)
+			));
+
+			server.await.unwrap();
+		})
+		.await
+		.unwrap();
 	}
 }

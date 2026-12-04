@@ -16,12 +16,29 @@ enum Kind {
 	Delete,
 }
 
+const MAX_VOICE_BULK_TARGETS: usize = 100;
+
 enum Intent {
 	Read,
 	Dialog(Kind),
 	Write(Action),
 	/// Add the channel or category to the opt-in channel list, or remove it.
 	List(bool),
+	/// Bulk move (`Some(target)`) or disconnect (`None`) loaded voice participants.
+	VoiceBulk {
+		target: Option<Id>,
+	},
+}
+
+struct VoiceBulkDialog {
+	guild: Id,
+	source: Id,
+	target: Option<Id>,
+	pending_users: std::collections::VecDeque<Id>,
+	total: usize,
+	completed: usize,
+	in_flight: bool,
+	confirmed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -59,6 +76,7 @@ pub(super) struct ChannelMenu {
 	pub split_requested: Option<(Id, crate::split_view::SplitKind)>,
 	requested: Option<(Id, Intent)>,
 	dialog: Option<Dialog>,
+	voice_bulk: Option<VoiceBulkDialog>,
 	feedback: Option<Id>,
 	failure: Option<Id>,
 	preference_error: bool,
@@ -67,7 +85,7 @@ pub(super) struct ChannelMenu {
 
 impl ChannelMenu {
 	pub fn is_open(&self) -> bool {
-		self.dialog.is_some()
+		self.dialog.is_some() || self.voice_bulk.is_some()
 	}
 
 	/// Fixture-only: open the settings dialog for `channel`, as its context menu would.
@@ -313,6 +331,53 @@ impl ChannelMenu {
 					}
 				}
 			}
+			if channel.kind == 2
+				&& state.permission(channel.id, model::permissions::MOVE_MEMBERS) == Some(true)
+			{
+				let bulk_ready = (state.demo
+					|| (state.gateway_connected
+						&& state.auth == client_core::auth::AuthState::Authenticated))
+					&& !state.server_admin.pending
+					&& state.can_view(channel.id);
+				let participant_count = voice_bulk_targets(state, guild, channel.id, None).len();
+				ui.separator();
+				ui.add_enabled_ui(bulk_ready && participant_count > 0, |ui| {
+					ui.menu_button("Move All to...", |ui| {
+						egui::ScrollArea::vertical()
+							.max_height(240.0)
+							.show(ui, |ui| {
+								let mut any_target = false;
+								for target in state.channels.iter().filter(|target| {
+									target.guild == Some(guild)
+										&& target.kind == 2 && target.id != channel.id
+										&& state.can_view(target.id) && state
+										.permission(target.id, model::permissions::CONNECT)
+										== Some(true)
+								}) {
+									any_target = true;
+									if ui.button(&target.name).clicked() {
+										intent = Some(Intent::VoiceBulk {
+											target: Some(target.id),
+										});
+									}
+								}
+								if !any_target {
+									ui.weak("No other reachable voice channels");
+								}
+							});
+					});
+					if row(
+						ui,
+						"Disconnect All",
+						bulk_ready && participant_count > 0,
+						true,
+					)
+					.clicked()
+					{
+						intent = Some(Intent::VoiceBulk { target: None });
+					}
+				});
+			}
 			let show_perms =
 				crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::PermissionsViewer);
 			let show_raw = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ViewRaw);
@@ -527,8 +592,24 @@ impl ChannelMenu {
 						commands.push(command);
 					}
 				}
+				Intent::VoiceBulk { target } => {
+					let users = voice_bulk_targets(state, guild, id, target);
+					if !users.is_empty() {
+						self.voice_bulk = Some(VoiceBulkDialog {
+							guild,
+							source: id,
+							target,
+							total: users.len(),
+							pending_users: users.into(),
+							completed: 0,
+							in_flight: false,
+							confirmed: false,
+						});
+					}
+				}
 			}
 		}
+		self.show_voice_bulk(ctx, state, active, commands);
 		if let Some(id) = self.failure.take() {
 			if state.channel_action_pending() {
 				self.failure = Some(id);
@@ -865,6 +946,131 @@ impl ChannelMenu {
 				self.feedback = Some(dialog.channel);
 			}
 			self.dialog = None;
+		}
+	}
+
+	fn show_voice_bulk(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		active: Option<Id>,
+		commands: &mut Vec<Command>,
+	) {
+		let Some(bulk) = &mut self.voice_bulk else {
+			return;
+		};
+		if active != Some(bulk.guild) || state.channel(bulk.source).is_none() {
+			self.voice_bulk = None;
+			return;
+		}
+		let source_name = state
+			.channel(bulk.source)
+			.map_or_else(|| "voice".to_owned(), |c| c.name.clone());
+		let target_name = bulk
+			.target
+			.and_then(|id| state.channel(id).map(|c| c.name.clone()));
+		if bulk.target.is_some() && target_name.is_none() {
+			self.voice_bulk = None;
+			return;
+		}
+		if bulk.confirmed {
+			if bulk.in_flight && !state.server_admin.pending {
+				bulk.in_flight = false;
+				bulk.completed += 1;
+				if state.server_admin.error.is_some() {
+					// Stop remaining queued commands if the server refused or failed.
+					self.voice_bulk = None;
+					return;
+				}
+			}
+			if !bulk.in_flight && !state.server_admin.pending {
+				let change = model::server_admin::VoiceChange::Move(bulk.target);
+				while let Some(user) = bulk.pending_users.pop_front() {
+					if state.can_moderate_voice(bulk.guild, bulk.source, user, change)
+						&& let Some(command) = state.request_server_admin(
+							bulk.guild,
+							model::server_admin::Action::Voice {
+								user,
+								channel: bulk.source,
+								change,
+							},
+						) {
+						commands.push(command);
+						bulk.in_flight = true;
+						break;
+					}
+				}
+				if !bulk.in_flight && bulk.pending_users.is_empty() {
+					self.voice_bulk = None;
+					return;
+				}
+			}
+			let title = if target_name.is_some() {
+				"Moving participants..."
+			} else {
+				"Disconnecting participants..."
+			};
+			let mut cancel = false;
+			let response = dialog::Dialog::new(("voice-bulk-progress", self.generation), title)
+				.subtitle(format!(
+					"Completed {} of {} participant(s) from #{source_name}.",
+					bulk.completed, bulk.total
+				))
+				.width(420.0)
+				.show(ctx, |d| {
+					d.content(|ui| {
+						ui.horizontal(|ui| {
+							ui.spinner();
+							ui.weak("Running bounded sequential moderation commands...");
+						});
+					});
+					d.footer(|ui| {
+						cancel =
+							dialog::action(ui, "Stop Remaining", dialog::Action::Neutral).clicked();
+					});
+				});
+			if cancel || response.close {
+				self.voice_bulk = None;
+			}
+			return;
+		}
+		let current_targets = voice_bulk_targets(state, bulk.guild, bulk.source, bulk.target);
+		let count = current_targets.len();
+		let title = match &target_name {
+			Some(name) => format!("Move All to #{name}?"),
+			None => "Disconnect All?".to_owned(),
+		};
+		let body = match &target_name {
+			Some(name) => format!(
+				"Move {count} participant(s) from #{source_name} to #{name}? Commands run one by one for the loaded voice roster."
+			),
+			None => format!(
+				"Disconnect {count} participant(s) from #{source_name}? Commands run one by one for the loaded voice roster."
+			),
+		};
+		let confirm_label = if bulk.target.is_some() {
+			"Move All"
+		} else {
+			"Disconnect All"
+		};
+		let mut confirm =
+			dialog::Confirm::new(("voice-bulk-confirm", self.generation), title, body)
+				.confirm_label(confirm_label)
+				.cancel_label("Cancel")
+				.enabled(count > 0 && !state.server_admin.pending);
+		if bulk.target.is_none() {
+			confirm = confirm.danger();
+		}
+		match confirm.show(ctx) {
+			Some(dialog::Choice::Confirmed) => {
+				bulk.total = current_targets.len();
+				bulk.pending_users = current_targets.into();
+				bulk.confirmed = true;
+			}
+			Some(dialog::Choice::Cancelled) => {
+				self.voice_bulk = None;
+			}
+			None => {}
 		}
 	}
 
@@ -1525,6 +1731,19 @@ pub(super) fn toggle_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> eg
 		);
 	}
 	response
+}
+
+fn voice_bulk_targets(state: &State, guild: Id, source: Id, target: Option<Id>) -> Vec<Id> {
+	let change = model::server_admin::VoiceChange::Move(target);
+	state
+		.voice
+		.roster
+		.iter()
+		.filter(|entry| entry.guild == guild && entry.channel == source)
+		.map(|entry| entry.participant.user)
+		.filter(|&user| state.can_moderate_voice(guild, source, user, change))
+		.take(MAX_VOICE_BULK_TARGETS)
+		.collect()
 }
 
 pub(super) fn row(ui: &mut egui::Ui, label: &str, enabled: bool, danger: bool) -> egui::Response {
