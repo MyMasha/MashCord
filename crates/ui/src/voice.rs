@@ -29,6 +29,43 @@ pub(super) struct CallSwitch {
 	open: Option<Id>,
 }
 
+/// Corner placement for the floating in-app Picture-in-Picture voice/stream card.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PipCorner {
+	TopLeft,
+	TopRight,
+	BottomLeft,
+	#[default]
+	BottomRight,
+}
+
+impl PipCorner {
+	const MARGIN: f32 = 16.0;
+
+	fn anchor_pos(self, screen: egui::Rect, size: egui::Vec2, top_inset: f32) -> egui::Pos2 {
+		let min_x = screen.left() + Self::MARGIN;
+		let max_x = (screen.right() - Self::MARGIN - size.x).max(min_x);
+		let min_y = screen.top() + top_inset.max(Self::MARGIN);
+		let max_y = (screen.bottom() - Self::MARGIN - size.y).max(min_y);
+		match self {
+			Self::TopLeft => egui::pos2(min_x, min_y),
+			Self::TopRight => egui::pos2(max_x, min_y),
+			Self::BottomLeft => egui::pos2(min_x, max_y),
+			Self::BottomRight => egui::pos2(max_x, max_y),
+		}
+	}
+
+	fn nearest(screen: egui::Rect, center: egui::Pos2) -> Self {
+		let mid = screen.center();
+		match (center.x >= mid.x, center.y >= mid.y) {
+			(false, false) => Self::TopLeft,
+			(true, false) => Self::TopRight,
+			(false, true) => Self::BottomLeft,
+			(true, true) => Self::BottomRight,
+		}
+	}
+}
+
 impl MessagingUi {
 	pub(super) fn exit_voice_fullscreen(&mut self) {
 		if let Some((_, ctx, previous, focus)) = self.voice_fullscreen.take() {
@@ -40,6 +77,82 @@ impl MessagingUi {
 
 	pub(super) fn is_voice_fullscreen(&self) -> bool {
 		self.voice_fullscreen.is_some()
+	}
+
+	/// Synchronize detached pop-out and in-app PiP state with the active voice call lifecycle.
+	///
+	/// Automatically closes the pop-out window and clears PiP dismissal when the call ends or fails.
+	pub(crate) fn sync_voice_popout_state(&mut self, state: &State) {
+		match state
+			.voice
+			.active
+			.as_ref()
+			.filter(|call| call.phase != Phase::Failed)
+		{
+			Some(call) => {
+				if self
+					.voice_pip_dismissed_call
+					.is_some_and(|key| key != (call.channel, call.request))
+				{
+					self.voice_pip_dismissed_call = None;
+					self.voice_pip_drag_pos = None;
+				}
+			}
+			None => {
+				self.voice_popout_open = false;
+				self.voice_pip_dismissed_call = None;
+				self.voice_pip_drag_pos = None;
+			}
+		}
+	}
+
+	/// Active call channel currently detached into the multi-screen OS pop-out window.
+	pub(crate) fn active_voice_popout_channel(&self, state: &State) -> Option<Id> {
+		if !self.voice_popout_open {
+			return None;
+		}
+		state
+			.voice
+			.active
+			.as_ref()
+			.filter(|call| call.phase != Phase::Failed)
+			.map(|call| call.channel)
+	}
+
+	pub(crate) fn is_voice_popped_out(&self, state: &State, channel: Id) -> bool {
+		self.active_voice_popout_channel(state) == Some(channel)
+	}
+
+	pub(crate) fn open_voice_popout(&mut self) {
+		self.exit_voice_fullscreen();
+		self.voice_popout_open = true;
+		self.voice_pip_drag_pos = None;
+	}
+
+	pub(crate) fn close_voice_popout(&mut self) {
+		self.voice_popout_open = false;
+	}
+
+	/// Whether the compact in-app floating Picture-in-Picture card should appear.
+	pub(crate) fn should_show_voice_pip(&self, state: &State) -> bool {
+		let Some(call) = state
+			.voice
+			.active
+			.as_ref()
+			.filter(|call| call.phase != Phase::Failed)
+		else {
+			return false;
+		};
+		if self.voice_popout_open || self.is_voice_fullscreen() {
+			return false;
+		}
+		if self.voice_pip_dismissed_call == Some((call.channel, call.request)) {
+			return false;
+		}
+		if self.settings.open || self.server_settings.is_open() {
+			return false;
+		}
+		state.selected != Some(call.channel)
 	}
 
 	/// The fullscreen share's call channel, while it is still the tile the stage would show.
@@ -123,6 +236,662 @@ impl MessagingUi {
 			self.exit_voice_fullscreen();
 		}
 		true
+	}
+
+	/// Compact top panel replacing the inline voice stage while detached in the OS pop-out window.
+	pub(super) fn voice_popout_banner_panel(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &State,
+		channel: Id,
+	) {
+		let colors = design::palette(ui);
+		egui::Panel::top("voice-popout-banner")
+			.show_separator_line(false)
+			.frame(
+				egui::Frame::new()
+					.fill(colors.chat)
+					.inner_margin(egui::Margin::symmetric(12, 8)),
+			)
+			.show(ui, |ui| {
+				self.voice_popout_banner(ui, state, channel);
+			});
+	}
+
+	/// Banner shown inside the main window whenever the active voice/stream stage is popped out.
+	pub(super) fn voice_popout_banner(&mut self, ui: &mut egui::Ui, state: &State, channel: Id) {
+		let colors = design::palette(ui);
+		let detail = self.voice_popout_summary(state, channel);
+		let mut bring_back = false;
+		egui::Frame::new()
+			.fill(colors.raised)
+			.stroke(egui::Stroke::new(1.0, colors.border))
+			.corner_radius(10)
+			.inner_margin(egui::Margin::symmetric(12, 8))
+			.show(ui, |ui| {
+				ui.set_width(ui.available_width());
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = 10.0;
+					let (icon_rect, _) =
+						ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::hover());
+					ui.painter().rect_filled(icon_rect, 7, colors.base);
+					crate::icons::paint(
+						ui.painter(),
+						crate::icons::Icon::External,
+						icon_rect.shrink(6.0),
+						colors.positive,
+					);
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						let button = ui.add(
+							egui::Button::new(
+								design::medium(ui, "Bring Back", 13.0).color(colors.accent_text),
+							)
+							.fill(colors.accent)
+							.corner_radius(8)
+							.min_size(egui::vec2(96.0, 28.0)),
+						);
+						button.widget_info(|| {
+							egui::WidgetInfo::labeled(
+								egui::Role::Button,
+								true,
+								"Bring Back voice & stream to main window",
+							)
+						});
+						if button
+							.on_hover_text("Re-attach the voice & stream stage to the main window")
+							.clicked()
+						{
+							bring_back = true;
+						}
+						ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+							ui.vertical(|ui| {
+								ui.spacing_mut().item_spacing.y = 1.0;
+								ui.add(
+									egui::Label::new(
+										design::semibold(
+											ui,
+											"Voice & stream detached in pop-out window",
+											13.0,
+										)
+										.color(colors.text_strong),
+									)
+									.truncate()
+									.selectable(false),
+								);
+								ui.add(
+									egui::Label::new(
+										RichText::new(detail).size(12.0).color(colors.muted),
+									)
+									.truncate()
+									.selectable(false),
+								);
+							});
+						});
+					});
+				});
+			});
+		if bring_back {
+			self.close_voice_popout();
+			ui.ctx().request_repaint();
+		}
+	}
+
+	fn voice_popout_summary(&self, state: &State, channel: Id) -> String {
+		let channel_name = state
+			.channel(channel)
+			.map_or("Voice call", |c| c.name.as_str());
+		if let Some(streamer) = state
+			.voice
+			.active
+			.as_ref()
+			.filter(|call| call.channel == channel)
+			.and_then(|call| call.watching)
+		{
+			let streamer_name = participant_user(state, channel, streamer)
+				.map_or("Participant", |user| user.name.as_str());
+			format!("Watching {streamer_name}'s screen · {channel_name}")
+		} else if let Some(guild_name) = state
+			.voice
+			.active
+			.as_ref()
+			.filter(|call| call.channel == channel)
+			.and_then(|call| call.guild)
+			.and_then(|id| state.guild(id))
+			.map(|guild| guild.name.as_str())
+		{
+			format!("{channel_name} · {guild_name}")
+		} else {
+			channel_name.to_owned()
+		}
+	}
+
+	/// Render the detached multi-screen OS pop-out window while `voice_popout_open` is active.
+	///
+	/// Uses `show_viewport_immediate` so the secondary OS window shares `&mut self` and every
+	/// decoded stream/camera/avatar texture on the same `egui::Context`. Closing the OS window
+	/// cleanly re-attaches back into the main window without hanging up the call.
+	pub(super) fn show_voice_popout(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
+		self.sync_voice_popout_state(state);
+		let Some(channel) = self.active_voice_popout_channel(state) else {
+			return;
+		};
+		let dm = state
+			.voice
+			.active
+			.as_ref()
+			.is_some_and(|call| call.channel == channel && call.guild.is_none());
+		let summary = self.voice_popout_summary(state, channel);
+		let title = format!("MashCord · {summary}");
+		let viewport_id = egui::ViewportId::from_hash_of("mashcord-voice-popout");
+		let level = if self.voice_popout_always_on_top {
+			egui::WindowLevel::AlwaysOnTop
+		} else {
+			egui::WindowLevel::Normal
+		};
+		let builder = egui::ViewportBuilder::default()
+			.with_title(title)
+			.with_inner_size(egui::vec2(960.0, 580.0))
+			.with_min_inner_size(egui::vec2(420.0, 300.0))
+			.with_resizable(true)
+			.with_decorations(true)
+			.with_window_level(level);
+
+		let mut reattach = false;
+		ctx.show_viewport_immediate(viewport_id, builder, |ui, class| {
+			if class != egui::ViewportClass::EmbeddedWindow
+				&& ui.ctx().input(|input| input.viewport().close_requested())
+			{
+				reattach = true;
+			}
+			// Keep the pop-out stage dark so video tiles and stage chrome stay high contrast.
+			ui.visuals_mut().dark_mode = true;
+			let colors = design::palette(ui);
+
+			egui::Panel::top("voice-popout-header")
+				.show_separator_line(false)
+				.frame(
+					egui::Frame::new()
+						.fill(colors.base)
+						.stroke(egui::Stroke::new(1.0, colors.border))
+						.inner_margin(egui::Margin::symmetric(12, 8)),
+				)
+				.show(ui, |ui| {
+					ui.horizontal(|ui| {
+						ui.spacing_mut().item_spacing.x = 8.0;
+						let (dot, _) =
+							ui.allocate_exact_size(egui::Vec2::splat(10.0), egui::Sense::hover());
+						ui.painter()
+							.circle_filled(dot.center(), 4.5, colors.positive);
+						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+							ui.spacing_mut().item_spacing.x = 6.0;
+							let reattach_btn = popout_header_button(
+								ui,
+								crate::icons::Icon::External,
+								"Re-attach",
+								false,
+								"Re-attach voice & stream stage back to the main window",
+							);
+							if reattach_btn.clicked() {
+								reattach = true;
+							}
+							let pin_active = self.voice_popout_always_on_top;
+							let pin_btn = popout_header_button(
+								ui,
+								crate::icons::Icon::Pin,
+								"Always on Top",
+								pin_active,
+								if pin_active {
+									"Unpin pop-out window from staying on top"
+								} else {
+									"Keep pop-out window above other windows"
+								},
+							);
+							if pin_btn.clicked() {
+								self.voice_popout_always_on_top = !pin_active;
+								let next_level = if self.voice_popout_always_on_top {
+									egui::WindowLevel::AlwaysOnTop
+								} else {
+									egui::WindowLevel::Normal
+								};
+								ui.ctx()
+									.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+										next_level,
+									));
+							}
+							ui.with_layout(
+								egui::Layout::left_to_right(egui::Align::Center),
+								|ui| {
+									ui.add(
+										egui::Label::new(
+											design::semibold(ui, &summary, 13.0)
+												.color(colors.text_strong),
+										)
+										.truncate()
+										.selectable(false),
+									);
+								},
+							);
+						});
+					});
+				});
+
+			egui::CentralPanel::default()
+				.frame(egui::Frame::new().fill(colors.base).inner_margin(0))
+				.show(ui, |ui| {
+					let stage = ui.available_rect_before_wrap();
+					let (rect, _) = ui.allocate_exact_size(stage.size(), egui::Sense::hover());
+					let notices = self.stage_notices(state, channel, true);
+					let bottom = CONTROL_HEIGHT + 2.0 * STAGE_MARGIN;
+					let body = egui::Rect::from_min_max(
+						rect.left_top() + egui::vec2(STAGE_MARGIN, STAGE_MARGIN),
+						egui::pos2(
+							rect.right() - STAGE_MARGIN,
+							(rect.bottom() - bottom).max(rect.top() + STAGE_MARGIN),
+						),
+					);
+					let mut body_ui = ui.new_child(
+						egui::UiBuilder::new()
+							.max_rect(body)
+							.layout(egui::Layout::top_down(egui::Align::Min)),
+					);
+					body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
+					stage_notices(&mut body_ui, &notices);
+					call_failure(
+						&mut body_ui,
+						state
+							.voice
+							.active
+							.as_ref()
+							.filter(|c| c.channel == channel)
+							.and_then(|c| c.error),
+						colors.text_strong,
+					);
+					let entries = stage_participants(state, channel);
+					if !entries.is_empty() {
+						self.voice_chrome_hidden = 0.0;
+						self.participant_tiles(&mut body_ui, state, channel, &entries, dm);
+					}
+					self.apply_watch_request(state);
+					let bar = egui::Rect::from_min_max(
+						egui::pos2(rect.left(), rect.bottom() - bottom),
+						rect.right_bottom(),
+					);
+					let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(
+						egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+					));
+					self.call_controls(&mut bar_ui, state, channel, commands, true);
+				});
+		});
+
+		self.apply_watch_request(state);
+		if reattach || state.voice.active.is_none() {
+			self.close_voice_popout();
+			ctx.request_repaint();
+		}
+	}
+
+	/// Floating in-app Picture-in-Picture card when connected to a call and browsing another channel.
+	pub(super) fn show_voice_pip(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
+		if !self.should_show_voice_pip(state) {
+			return;
+		}
+		let Some(call) = state
+			.voice
+			.active
+			.as_ref()
+			.filter(|call| call.phase != Phase::Failed)
+		else {
+			return;
+		};
+		let channel = call.channel;
+		let guild = call.guild;
+		let call_request = call.request;
+		let watching = call.watching;
+		let local_camera = call.camera;
+		let has_video = (watching.is_some() && self.voice_stream_view.is_some())
+			|| (self.screen.context == Some((state.generation, channel, call_request))
+				&& self.screen.busy
+				&& self.screen.preview.is_some())
+			|| !self.voice_remote_video.is_empty()
+			|| (local_camera && self.voice_camera_preview.is_some());
+		let card_size = if has_video {
+			egui::vec2(288.0, 206.0)
+		} else {
+			egui::vec2(268.0, 146.0)
+		};
+		let screen = ctx.content_rect();
+		let top_inset = if self.shows_title_bar() { 68.0 } else { 20.0 };
+		let default_pos = self
+			.voice_pip_corner
+			.anchor_pos(screen, card_size, top_inset);
+		let origin = self.voice_pip_drag_pos.unwrap_or(default_pos);
+		let clamped_origin = egui::pos2(
+			origin.x.clamp(
+				screen.left() + PipCorner::MARGIN,
+				(screen.right() - PipCorner::MARGIN - card_size.x)
+					.max(screen.left() + PipCorner::MARGIN),
+			),
+			origin.y.clamp(
+				screen.top() + top_inset.max(PipCorner::MARGIN),
+				(screen.bottom() - PipCorner::MARGIN - card_size.y)
+					.max(screen.top() + top_inset.max(PipCorner::MARGIN)),
+			),
+		);
+
+		let channel_name = state
+			.channel(channel)
+			.map_or("Voice call", |c| c.name.as_str())
+			.to_owned();
+		let mut dismiss = false;
+		let mut open_popout = false;
+		let mut jump_to_channel = false;
+		let mut mute_clicked = false;
+		let mut leave_clicked = false;
+
+		let area_resp = egui::Area::new(egui::Id::unique("voice-pip-card"))
+			.order(egui::Order::Middle)
+			.constrain(true)
+			.fade_in(false)
+			.default_size(card_size)
+			.fixed_pos(clamped_origin)
+			.show(ctx, |ui| {
+				let colors = design::palette(ui);
+				let frame = egui::Frame::new()
+					.fill(colors.raised)
+					.stroke(egui::Stroke::new(1.0, colors.border))
+					.corner_radius(12)
+					.shadow(ui.visuals().popup_shadow)
+					.inner_margin(egui::Margin::same(8));
+				frame.show(ui, |ui| {
+					ui.set_width(card_size.x - 16.0);
+					ui.spacing_mut().item_spacing.y = 6.0;
+
+					// Header: draggable strip + dismiss button.
+					let header_resp = ui.horizontal(|ui| {
+						ui.spacing_mut().item_spacing.x = 6.0;
+						let (dot, _) =
+							ui.allocate_exact_size(egui::Vec2::splat(8.0), egui::Sense::hover());
+						ui.painter()
+							.circle_filled(dot.center(), 4.0, colors.positive);
+						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+							let close = pip_icon_button(
+								ui,
+								crate::icons::Icon::Close,
+								24.0,
+								true,
+								false,
+								colors.muted,
+								colors.hover,
+								"Dismiss PiP",
+								"Hide Picture-in-Picture for this call",
+							);
+							if close.clicked() {
+								dismiss = true;
+							}
+							ui.with_layout(
+								egui::Layout::left_to_right(egui::Align::Center),
+								|ui| {
+									ui.add(
+										egui::Label::new(
+											design::semibold(ui, &channel_name, 12.0)
+												.color(colors.text_strong),
+										)
+										.truncate()
+										.selectable(false),
+									);
+								},
+							);
+						});
+					});
+					let drag_rect = egui::Rect::from_min_max(
+						header_resp.response.rect.min,
+						egui::pos2(
+							(header_resp.response.rect.right() - 28.0)
+								.max(header_resp.response.rect.left() + 16.0),
+							header_resp.response.rect.bottom(),
+						),
+					);
+					let drag = ui.interact(
+						drag_rect,
+						ui.scope_id().with("voice-pip-drag"),
+						egui::Sense::drag(),
+					);
+					if drag.dragged() {
+						let current = self.voice_pip_drag_pos.unwrap_or(clamped_origin);
+						self.voice_pip_drag_pos = Some(current + drag.drag_delta());
+					}
+					if drag.drag_stopped() {
+						let final_origin = self.voice_pip_drag_pos.take().unwrap_or(clamped_origin);
+						let final_center = final_origin + card_size * 0.5;
+						self.voice_pip_corner = PipCorner::nearest(screen, final_center);
+					}
+					if drag.hovered() || drag.dragged() {
+						ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+					}
+
+					// Preview body: live video/stream or compact active-speaker avatars.
+					let preview_height = if has_video { 118.0 } else { 58.0 };
+					let (preview_rect, preview_resp) = ui.allocate_exact_size(
+						egui::vec2(ui.available_width(), preview_height),
+						egui::Sense::click(),
+					);
+					ui.painter().rect_filled(preview_rect, 8, colors.base);
+					if let Some(tex) = watching.and(self.voice_stream_view.as_ref()) {
+						let content = fit_rect(preview_rect, tex.size);
+						ui.put(
+							content,
+							egui::Image::from_texture((tex.id, content.size())).corner_radius(8),
+						);
+						let badge = egui::Rect::from_min_size(
+							preview_rect.left_top() + egui::vec2(6.0, 6.0),
+							egui::vec2(34.0, 16.0),
+						);
+						ui.painter().rect_filled(badge, 4, colors.badge_fill());
+						ui.painter().text(
+							badge.center(),
+							egui::Align2::CENTER_CENTER,
+							"LIVE",
+							egui::FontId::new(10.0, design::medium_family(ui.ctx())),
+							colors.accent_text,
+						);
+					} else if self.screen.context == Some((state.generation, channel, call_request))
+						&& self.screen.busy
+						&& let Some(tex) = self.screen.preview.as_ref()
+					{
+						let content = fit_rect(preview_rect, tex.resolution_vec2());
+						ui.put(
+							content,
+							egui::Image::from_texture((tex.id(), content.size())).corner_radius(8),
+						);
+					} else if let Some((_, tex)) = self.voice_remote_video.first() {
+						let content = fit_rect(preview_rect, tex.size);
+						ui.put(
+							content,
+							egui::Image::from_texture((tex.id, content.size())).corner_radius(8),
+						);
+					} else if local_camera && let Some(tex) = self.voice_camera_preview.as_ref() {
+						let content = fit_rect(preview_rect, tex.resolution_vec2());
+						ui.put(
+							content,
+							egui::Image::from_texture((tex.id(), content.size())).corner_radius(8),
+						);
+					} else {
+						// Audio-only or connecting stream: show active speaker avatars.
+						let mut entries = stage_participants(state, channel);
+						entries.sort_by_key(|entry| {
+							!self.is_speaking(state, channel, &entry.participant)
+						});
+						let shown = entries.len().min(4);
+						if shown > 0 {
+							let avatar_size = 34.0;
+							let gap = 8.0;
+							let row_w =
+								shown as f32 * avatar_size + (shown.saturating_sub(1)) as f32 * gap;
+							let mut x = preview_rect.center().x - row_w * 0.5;
+							let y = preview_rect.center().y - avatar_size * 0.5;
+							for entry in entries.iter().take(shown) {
+								let (user, name) = resolve_member(state, entry);
+								let a_rect = egui::Rect::from_min_size(
+									egui::pos2(x, y),
+									egui::Vec2::splat(avatar_size),
+								);
+								x += avatar_size + gap;
+								let mut a_ui =
+									ui.new_child(egui::UiBuilder::new().max_rect(a_rect));
+								let avatar = if let Some(user) = user {
+									self.avatars.show(&mut a_ui, user, avatar_size, state.demo)
+								} else {
+									design::avatar(&mut a_ui, name, avatar_size)
+								};
+								if self.is_speaking(state, channel, &entry.participant) {
+									ui.painter().circle_stroke(
+										avatar.rect.center(),
+										avatar_size * 0.5 + 1.5,
+										egui::Stroke::new(2.0, colors.positive),
+									);
+								}
+							}
+						} else {
+							ui.painter().text(
+								preview_rect.center(),
+								egui::Align2::CENTER_CENTER,
+								"Voice connected",
+								egui::FontId::proportional(12.0),
+								colors.muted,
+							);
+						}
+					}
+					if preview_resp
+						.on_hover_cursor(egui::CursorIcon::PointingHand)
+						.on_hover_text("Return to voice channel")
+						.clicked()
+					{
+						jump_to_channel = true;
+					}
+
+					// Quick action row (all hitboxes >= 28px).
+					let can_speak = state.can_speak(channel);
+					let controls = self.controls_enabled(state);
+					let voice_toggles = controls || state.demo;
+					let muted = self.voice_muted || self.voice_deafened || !can_speak;
+					ui.horizontal(|ui| {
+						ui.spacing_mut().item_spacing.x = 6.0;
+						let mute_btn = pip_icon_button(
+							ui,
+							if muted {
+								crate::icons::Icon::MicrophoneSlash
+							} else {
+								crate::icons::Icon::Microphone
+							},
+							28.0,
+							voice_toggles && (can_speak || state.demo),
+							muted,
+							if muted {
+								colors.danger
+							} else {
+								colors.text_strong
+							},
+							colors.hover,
+							if muted { "Unmute" } else { "Mute" },
+							if muted {
+								"Turn on microphone"
+							} else {
+								"Turn off microphone"
+							},
+						);
+						if mute_btn.clicked() {
+							mute_clicked = true;
+						}
+						let popout_btn = pip_icon_button(
+							ui,
+							crate::icons::Icon::External,
+							28.0,
+							true,
+							false,
+							colors.text_strong,
+							colors.hover,
+							"Pop Out",
+							"Detach voice & stream into a separate multi-screen window",
+						);
+						if popout_btn.clicked() {
+							open_popout = true;
+						}
+						let expand_btn = pip_icon_button(
+							ui,
+							crate::icons::Icon::Fullscreen,
+							28.0,
+							true,
+							false,
+							colors.text_strong,
+							colors.hover,
+							"Return to voice channel",
+							"Switch back to the active voice channel",
+						);
+						if expand_btn.clicked() {
+							jump_to_channel = true;
+						}
+						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+							let leave_btn = pip_icon_button(
+								ui,
+								crate::icons::Icon::HangUp,
+								28.0,
+								!state.demo,
+								true,
+								colors.accent_text,
+								colors.danger,
+								"Disconnect",
+								if state.demo {
+									"Leaving is unavailable in the offline preview"
+								} else {
+									"Leave voice call"
+								},
+							);
+							if leave_btn.clicked() {
+								leave_clicked = true;
+							}
+						});
+					});
+				});
+			});
+		let _ = area_resp;
+
+		if dismiss {
+			self.voice_pip_dismissed_call = Some((channel, call_request));
+			self.voice_pip_drag_pos = None;
+			ctx.request_repaint();
+		}
+		if open_popout {
+			self.open_voice_popout();
+			ctx.request_repaint();
+		}
+		if jump_to_channel {
+			self.guild = guild;
+			if state.selected != Some(channel)
+				&& let Some(command) = state.select(channel)
+			{
+				commands.push(command);
+			}
+			self.navigation_channel = Some(channel);
+		}
+		if mute_clicked {
+			let (muted, deafened) = self.toggle_voice(false);
+			if let Some(command) = state.set_call_mute(muted, deafened) {
+				commands.push(command);
+			}
+		}
+		if leave_clicked && let Some(command) = state.leave_call() {
+			commands.push(command);
+		}
 	}
 
 	/// Effective screen-share audio level, independent of participant voice levels.
@@ -1063,7 +1832,11 @@ impl MessagingUi {
 					|| state.watch_stream(user).is_some()
 				{
 					self.voice_focus = Some(StageFocus::Stream(user));
-					open_stage = true;
+					if self.voice_open_streams_in_popout {
+						self.open_voice_popout();
+					} else {
+						open_stage = true;
+					}
 				} else {
 					state.status = "This stream is not available in the connected voice channel";
 				}
@@ -1089,6 +1862,15 @@ impl MessagingUi {
 		channel: Id,
 		commands: &mut Vec<Command>,
 	) {
+		if self.is_voice_popped_out(state, channel) {
+			egui::Frame::new()
+				.fill(design::palette(ui).chat)
+				.inner_margin(egui::Margin::same(16))
+				.show(ui, |ui| {
+					self.voice_popout_banner(ui, state, channel);
+				});
+			return;
+		}
 		let connected = state
 			.voice
 			.active
@@ -1178,7 +1960,7 @@ impl MessagingUi {
 		));
 		if connected {
 			bar_ui.set_opacity(reveal);
-			self.call_controls(&mut bar_ui, state, channel, commands);
+			self.call_controls(&mut bar_ui, state, channel, commands, false);
 		} else {
 			bar_ui.horizontal_centered(|ui| {
 				ui.add_space((ui.available_width() - 160.0).max(0.0) * 0.5);
@@ -1807,6 +2589,9 @@ impl MessagingUi {
 			Some(Some(user)) => {
 				if state.watch_stream(user).is_some() {
 					self.voice_focus = Some(StageFocus::Stream(user));
+					if self.voice_open_streams_in_popout {
+						self.open_voice_popout();
+					}
 				}
 			}
 			Some(None) => {
@@ -2895,6 +3680,18 @@ impl MessagingUi {
 			&crate::i18n::translate("voice-voice-settings-content-camera"),
 			|ui| self.camera_settings_content(ui, demo),
 		);
+		if !compact {
+			design::group(ui, "Pop-out & Streams", |ui| {
+				design::switch(
+					ui,
+					"Open watched streams in pop-out window automatically",
+					Some(
+						"Automatically detach the voice stage into a separate OS window when you start watching a screen share so you can keep messages on another monitor.",
+					),
+					&mut self.voice_open_streams_in_popout,
+				);
+			});
+		}
 		if active && let Some(code) = &self.voice_privacy_code {
 			egui::CollapsingHeader::new(crate::i18n::translate(
 				"voice-voice-settings-content-voice-privacy-code",
@@ -3610,6 +4407,7 @@ impl MessagingUi {
 		state: &mut State,
 		channel: Id,
 		commands: &mut Vec<Command>,
+		in_popout: bool,
 	) {
 		let colors = design::palette(ui);
 		let Some(call) = state.voice.active.as_ref() else {
@@ -3639,13 +4437,15 @@ impl MessagingUi {
 		let bar = ui.max_rect();
 		// A narrow stage sheds secondary controls (view toggles, device chevrons, then
 		// share/more) before anything overlaps; mute, camera and hang-up always stay.
+		let show_fullscreen = screen_focused && !in_popout;
+		let show_popout = !in_popout && phase != Phase::Failed;
 		let actions = 2.0 * 48.0;
 		let essential = 2.0 * 48.0 + BAR_GAP + HANG_UP;
-		let side = [watched.is_some(), focused, screen_focused]
+		let side = [watched.is_some(), focused, show_fullscreen, show_popout]
 			.iter()
 			.filter(|shown| **shown)
 			.count() as f32
-			* 44.0;
+			* 44.0 + if show_fullscreen { 4.0 } else { 0.0 };
 		let side_shown = bar.width() - 2.0 * STAGE_MARGIN >= essential + BAR_GAP + side;
 		let side = if side_shown { side } else { 0.0 };
 		let room = bar.width() - 2.0 * STAGE_MARGIN - if side > 0.0 { side + BAR_GAP } else { 0.0 };
@@ -3670,6 +4470,7 @@ impl MessagingUi {
 		let mut deafen_clicked = false;
 		let mut leave = false;
 		let mut stop_watching = false;
+		let mut popout_toggled = false;
 		let mut row = ui.new_child(
 			egui::UiBuilder::new()
 				.max_rect(egui::Rect::from_min_size(
@@ -3762,31 +4563,58 @@ impl MessagingUi {
 		if actions_shown {
 			pill(&mut row, actions, |ui| {
 				self.screen_share_control(ui, state);
-				let more = control(
-					ui,
-					crate::icons::Icon::More,
-					48.0,
-					true,
-					STAGE_TEXT,
-					"More options",
-					"More call options",
-				);
-				egui::Popup::menu(&more)
-					.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-					.show(|ui| {
-						let label = crate::i18n::translate_if_key(if deafened {
-							"Undeafen"
+				if in_popout {
+					let deafen = control(
+						ui,
+						if deafened {
+							crate::icons::Icon::HeadphonesSlash
 						} else {
-							"Deafen"
+							crate::icons::Icon::Headphones
+						},
+						48.0,
+						voice_toggles,
+						if deafened {
+							colors.danger
+						} else {
+							colors.accent_text
+						},
+						if deafened { "Undeafen" } else { "Deafen" },
+						if deafened {
+							"Turn on call audio"
+						} else {
+							"Mute incoming call audio and microphone"
+						},
+					);
+					if deafen.clicked() {
+						deafen_clicked = true;
+					}
+				} else {
+					let more = control(
+						ui,
+						crate::icons::Icon::More,
+						48.0,
+						true,
+						STAGE_TEXT,
+						"More options",
+						"More call options",
+					);
+					egui::Popup::menu(&more)
+						.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+						.show(|ui| {
+							let label = crate::i18n::translate_if_key(if deafened {
+								"Undeafen"
+							} else {
+								"Deafen"
+							});
+							if ui
+								.add_enabled(voice_toggles, egui::Button::new(label))
+								.clicked()
+							{
+								deafen_clicked = true;
+								ui.close();
+							}
 						});
-						if ui
-							.add_enabled(voice_toggles, egui::Button::new(label))
-							.clicked()
-						{
-							deafen_clicked = true;
-							ui.close();
-						}
-					});
+				}
 			});
 		}
 		// While a watched share is enlarged, the red action stops watching, as in Discord.
@@ -3810,7 +4638,7 @@ impl MessagingUi {
 					crate::icons::Icon::HangUp
 				},
 				egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(22.0)),
-				egui::Color32::WHITE,
+				colors.accent_text,
 			);
 			let label = if watched.is_some() {
 				"Stop watching".to_owned()
@@ -3846,7 +4674,7 @@ impl MessagingUi {
 				.layout(egui::Layout::right_to_left(egui::Align::Center)),
 		);
 		view.spacing_mut().item_spacing.x = 4.0;
-		if screen_focused && side_shown {
+		if show_fullscreen && side_shown {
 			let fullscreen = fullscreen_control(&mut view, STAGE_TEXT);
 			if fullscreen.clicked() {
 				let previous = view.input(|input| input.viewport().fullscreen.unwrap_or(false));
@@ -3854,6 +4682,12 @@ impl MessagingUi {
 					.voice_focus
 					.map(|focus| (focus, view.ctx().clone(), previous, fullscreen.id));
 				self.voice_fullscreen_request = Some(true);
+			}
+		}
+		if show_popout && side_shown {
+			let popout = popout_stage_control(&mut view, self.voice_popout_open);
+			if popout.clicked() {
+				popout_toggled = true;
 			}
 		}
 		if focused && side_shown {
@@ -3897,6 +4731,14 @@ impl MessagingUi {
 			egui::Popup::menu(&volume)
 				.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 				.show(|ui| self.stream_audio_controls(ui));
+		}
+		if popout_toggled {
+			if self.voice_popout_open {
+				self.close_voice_popout();
+			} else {
+				self.open_voice_popout();
+			}
+			ui.ctx().request_repaint();
 		}
 		if stop_watching {
 			self.watch_request = Some(None);
@@ -3990,7 +4832,11 @@ impl MessagingUi {
 			.voice
 			.active
 			.as_ref()
-			.filter(|call| call.guild.is_none() && Some(call.channel) == state.selected)
+			.filter(|call| {
+				call.guild.is_none()
+					&& Some(call.channel) == state.selected
+					&& !self.is_voice_popped_out(state, call.channel)
+			})
 			.map(|call| call.channel)
 	}
 
@@ -4012,191 +4858,196 @@ impl MessagingUi {
 			.filter(|call| call.guild.is_none() && Some(call.channel) == selected)
 			.map(|call| call.channel)
 		{
-			let stage = self.stage_shows_video(state, channel) || state.is_group_dm(channel);
-			let available_h = ui.available_height();
-			// The stage also carries the conversation header when it draws one.
-			let height = if stage {
-				(available_h * 0.74).clamp(320.0, 900.0)
+			if self.is_voice_popped_out(state, channel) {
+				self.voice_popout_banner_panel(ui, state, channel);
 			} else {
-				(available_h * 0.36).clamp(240.0, 320.0) + if header.is_some() { 48.0 } else { 0.0 }
-			};
-			// Dragging the bottom edge resizes the call; video and voice-only keep separate sizes.
-			// When expanded via the bottom-left chevron arrow, the call fills the full panel height.
-			let maximum = (available_h - 160.0).max(180.0);
-			let id = if self.dm_call_expanded {
-				"dm-call-expanded"
-			} else if stage {
-				"dm-call-video"
-			} else {
-				"dm-call-voice"
-			};
-			let panel = if self.dm_call_expanded {
-				egui::Panel::top(id)
-					.resizable(false)
-					.exact_size(available_h.max(180.0))
-			} else {
-				egui::Panel::top(id)
-					.resizable(true)
-					.default_size(height)
-					.size_range(180.0..=maximum)
-			};
-			panel
-				.show_separator_line(false)
-				.frame(egui::Frame::new().fill(STAGE_FILL))
-				.show(ui, |ui| {
-					let rect = ui.max_rect();
-					// The children below do not grow this Ui; claim the whole panel so its
-					// background follows a resize and egui keeps the dragged size.
-					ui.expand_to_include_rect(rect);
-					let reveal = chrome_reveal(ui, rect, "dm-call-chrome");
-					let top = rect.top() + if header.is_some() { 48.0 } else { 0.0 };
-					let notices = self.stage_notices(state, channel, true);
-					let error = state.voice.active.as_ref().and_then(|c| c.error);
-					let bar_top = rect.bottom() - CONTROL_HEIGHT - STAGE_MARGIN - TILE_GAP;
-					let notice_rect = egui::Rect::from_min_max(
-						egui::pos2(rect.left() + STAGE_MARGIN, top + STAGE_MARGIN),
-						egui::pos2(rect.right() - STAGE_MARGIN, bar_top),
-					);
-					let mut notice_ui = ui.new_child(
-						egui::UiBuilder::new()
-							.max_rect(notice_rect)
-							.layout(egui::Layout::top_down(egui::Align::Min)),
-					);
-					notice_ui.set_clip_rect(notice_rect.intersect(ui.clip_rect()));
-					stage_notices(&mut notice_ui, &notices);
-					call_failure(&mut notice_ui, error, STAGE_TEXT);
-					// Without notices the avatars may use the whole height of a shrunken panel.
-					let body_top = if notices.is_empty() && error.is_none() {
-						top + TILE_GAP
-					} else {
-						notice_ui.cursor().top() + TILE_GAP
-					};
-					// An enlarged video fills the whole stage under the hover chrome, like
-					// Discord; the grid keeps clear of the header and the call bar.
-					let body = if self.voice_focus.is_some() {
-						egui::Rect::from_min_max(
-							rect.min,
-							egui::pos2(
-								rect.right(),
-								if self.voice_focus_participants {
-									bar_top
-								} else {
-									rect.bottom()
-								},
-							),
-						)
-					} else {
-						egui::Rect::from_min_max(
-							egui::pos2(rect.left() + STAGE_MARGIN, body_top),
-							egui::pos2(rect.right() - STAGE_MARGIN, bar_top.max(body_top)),
-						)
-					};
-					let mut body_ui = ui.new_child(
-						egui::UiBuilder::new()
-							.max_rect(body)
-							.layout(egui::Layout::top_down(egui::Align::Min)),
-					);
-					body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
-					self.voice_chrome_hidden = 1.0 - reveal;
-					self.participant_tiles(
-						&mut body_ui,
-						state,
-						channel,
-						&stage_participants(state, channel),
-						true,
-					);
-					self.voice_chrome_hidden = 0.0;
-					if self.voice_focus.is_some() {
-						chrome_shade(ui, rect, 72.0, true, reveal);
-						chrome_shade(ui, rect, 96.0, false, reveal);
-					}
-					if let Some((selected_voice, show_members, wide_members)) = header {
-						let mut header_ui = ui.new_child(
+				let stage = self.stage_shows_video(state, channel) || state.is_group_dm(channel);
+				let available_h = ui.available_height();
+				// The stage also carries the conversation header when it draws one.
+				let height = if stage {
+					(available_h * 0.74).clamp(320.0, 900.0)
+				} else {
+					(available_h * 0.36).clamp(240.0, 320.0)
+						+ if header.is_some() { 48.0 } else { 0.0 }
+				};
+				// Dragging the bottom edge resizes the call; video and voice-only keep separate sizes.
+				// When expanded via the bottom-left chevron arrow, the call fills the full panel height.
+				let maximum = (available_h - 160.0).max(180.0);
+				let id = if self.dm_call_expanded {
+					"dm-call-expanded"
+				} else if stage {
+					"dm-call-video"
+				} else {
+					"dm-call-voice"
+				};
+				let panel = if self.dm_call_expanded {
+					egui::Panel::top(id)
+						.resizable(false)
+						.exact_size(available_h.max(180.0))
+				} else {
+					egui::Panel::top(id)
+						.resizable(true)
+						.default_size(height)
+						.size_range(180.0..=maximum)
+				};
+				panel
+					.show_separator_line(false)
+					.frame(egui::Frame::new().fill(STAGE_FILL))
+					.show(ui, |ui| {
+						let rect = ui.max_rect();
+						// The children below do not grow this Ui; claim the whole panel so its
+						// background follows a resize and egui keeps the dragged size.
+						ui.expand_to_include_rect(rect);
+						let reveal = chrome_reveal(ui, rect, "dm-call-chrome");
+						let top = rect.top() + if header.is_some() { 48.0 } else { 0.0 };
+						let notices = self.stage_notices(state, channel, true);
+						let error = state.voice.active.as_ref().and_then(|c| c.error);
+						let bar_top = rect.bottom() - CONTROL_HEIGHT - STAGE_MARGIN - TILE_GAP;
+						let notice_rect = egui::Rect::from_min_max(
+							egui::pos2(rect.left() + STAGE_MARGIN, top + STAGE_MARGIN),
+							egui::pos2(rect.right() - STAGE_MARGIN, bar_top),
+						);
+						let mut notice_ui = ui.new_child(
 							egui::UiBuilder::new()
-								.max_rect(egui::Rect::from_min_max(
-									egui::pos2(rect.left() + 16.0, rect.top()),
-									egui::pos2(rect.right() - 16.0, top),
-								))
+								.max_rect(notice_rect)
+								.layout(egui::Layout::top_down(egui::Align::Min)),
+						);
+						notice_ui.set_clip_rect(notice_rect.intersect(ui.clip_rect()));
+						stage_notices(&mut notice_ui, &notices);
+						call_failure(&mut notice_ui, error, STAGE_TEXT);
+						// Without notices the avatars may use the whole height of a shrunken panel.
+						let body_top = if notices.is_empty() && error.is_none() {
+							top + TILE_GAP
+						} else {
+							notice_ui.cursor().top() + TILE_GAP
+						};
+						// An enlarged video fills the whole stage under the hover chrome, like
+						// Discord; the grid keeps clear of the header and the call bar.
+						let body = if self.voice_focus.is_some() {
+							egui::Rect::from_min_max(
+								rect.min,
+								egui::pos2(
+									rect.right(),
+									if self.voice_focus_participants {
+										bar_top
+									} else {
+										rect.bottom()
+									},
+								),
+							)
+						} else {
+							egui::Rect::from_min_max(
+								egui::pos2(rect.left() + STAGE_MARGIN, body_top),
+								egui::pos2(rect.right() - STAGE_MARGIN, bar_top.max(body_top)),
+							)
+						};
+						let mut body_ui = ui.new_child(
+							egui::UiBuilder::new()
+								.max_rect(body)
+								.layout(egui::Layout::top_down(egui::Align::Min)),
+						);
+						body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
+						self.voice_chrome_hidden = 1.0 - reveal;
+						self.participant_tiles(
+							&mut body_ui,
+							state,
+							channel,
+							&stage_participants(state, channel),
+							true,
+						);
+						self.voice_chrome_hidden = 0.0;
+						if self.voice_focus.is_some() {
+							chrome_shade(ui, rect, 72.0, true, reveal);
+							chrome_shade(ui, rect, 96.0, false, reveal);
+						}
+						if let Some((selected_voice, show_members, wide_members)) = header {
+							let mut header_ui = ui.new_child(
+								egui::UiBuilder::new()
+									.max_rect(egui::Rect::from_min_max(
+										egui::pos2(rect.left() + 16.0, rect.top()),
+										egui::pos2(rect.right() - 16.0, top),
+									))
+									.layout(egui::Layout::left_to_right(egui::Align::Center)),
+							);
+							// The stage stays black in every theme, so its header reads as dark.
+							header_ui.visuals_mut().dark_mode = true;
+							header_ui.set_opacity(reveal);
+							self.channel_header_row(
+								&mut header_ui,
+								state,
+								selected_voice,
+								show_members,
+								wide_members,
+								commands,
+							);
+						}
+						let bar = egui::Rect::from_min_max(
+							egui::pos2(rect.left(), rect.bottom() - CONTROL_HEIGHT - STAGE_MARGIN),
+							egui::pos2(rect.right(), rect.bottom() - STAGE_MARGIN),
+						);
+						let mut bar_ui = ui.new_child(
+							egui::UiBuilder::new()
+								.max_rect(bar)
 								.layout(egui::Layout::left_to_right(egui::Align::Center)),
 						);
-						// The stage stays black in every theme, so its header reads as dark.
-						header_ui.visuals_mut().dark_mode = true;
-						header_ui.set_opacity(reveal);
-						self.channel_header_row(
-							&mut header_ui,
-							state,
-							selected_voice,
-							show_members,
-							wide_members,
-							commands,
+						bar_ui.set_opacity(reveal);
+						self.call_controls(&mut bar_ui, state, channel, commands, false);
+						// Bottom-left chevron arrow to expand the DM call stage to full panel
+						// height or collapse it back to show chat below (Discord DM stage arrow).
+						let expand_rect = egui::Rect::from_min_size(
+							egui::pos2(bar.left() + STAGE_MARGIN, bar.center().y - 20.0),
+							egui::Vec2::splat(40.0),
 						);
-					}
-					let bar = egui::Rect::from_min_max(
-						egui::pos2(rect.left(), rect.bottom() - CONTROL_HEIGHT - STAGE_MARGIN),
-						egui::pos2(rect.right(), rect.bottom() - STAGE_MARGIN),
-					);
-					let mut bar_ui = ui.new_child(
-						egui::UiBuilder::new()
-							.max_rect(bar)
-							.layout(egui::Layout::left_to_right(egui::Align::Center)),
-					);
-					bar_ui.set_opacity(reveal);
-					self.call_controls(&mut bar_ui, state, channel, commands);
-					// Bottom-left chevron arrow to expand the DM call stage to full panel
-					// height or collapse it back to show chat below (Discord DM stage arrow).
-					let expand_rect = egui::Rect::from_min_size(
-						egui::pos2(bar.left() + STAGE_MARGIN, bar.center().y - 20.0),
-						egui::Vec2::splat(40.0),
-					);
-					let mut expand_ui = ui.new_child(
-						egui::UiBuilder::new()
-							.max_rect(expand_rect)
-							.layout(egui::Layout::left_to_right(egui::Align::Center)),
-					);
-					expand_ui.set_opacity(reveal);
-					let (chevron_label, chevron_tip) = if self.dm_call_expanded {
-						("Show chat", "Collapse call to show chat messages")
-					} else {
-						("Expand call", "Expand call to full window height")
-					};
-					let (btn_rect, btn_resp) = expand_ui
-						.allocate_exact_size(egui::Vec2::splat(40.0), egui::Sense::click());
-					if btn_resp.hovered() || btn_resp.has_focus() {
-						expand_ui.painter().rect_filled(
-							btn_rect.shrink(4.0),
-							8,
-							egui::Color32::from_white_alpha(28),
+						let mut expand_ui = ui.new_child(
+							egui::UiBuilder::new()
+								.max_rect(expand_rect)
+								.layout(egui::Layout::left_to_right(egui::Align::Center)),
 						);
-					}
-					let c = btn_rect.center();
-					let stroke = egui::Stroke::new(2.0, STAGE_TEXT);
-					if self.dm_call_expanded {
-						// Upward chevron (^) to collapse call and reveal chat below (image 6).
-						expand_ui.painter().line_segment(
-							[egui::pos2(c.x - 5.5, c.y + 2.5), egui::pos2(c.x, c.y - 3.0)],
-							stroke,
-						);
-						expand_ui.painter().line_segment(
-							[egui::pos2(c.x, c.y - 3.0), egui::pos2(c.x + 5.5, c.y + 2.5)],
-							stroke,
-						);
-					} else {
-						// Downward chevron (v) to expand call to full panel height (image 5).
-						crate::icons::paint(
-							expand_ui.painter(),
-							crate::icons::Icon::ChevronDown,
-							egui::Rect::from_center_size(c, egui::Vec2::splat(20.0)),
-							STAGE_TEXT,
-						);
-					}
-					btn_resp.widget_info(|| {
-						egui::WidgetInfo::labeled(egui::Role::Button, true, chevron_label)
+						expand_ui.set_opacity(reveal);
+						let (chevron_label, chevron_tip) = if self.dm_call_expanded {
+							("Show chat", "Collapse call to show chat messages")
+						} else {
+							("Expand call", "Expand call to full window height")
+						};
+						let (btn_rect, btn_resp) = expand_ui
+							.allocate_exact_size(egui::Vec2::splat(40.0), egui::Sense::click());
+						if btn_resp.hovered() || btn_resp.has_focus() {
+							expand_ui.painter().rect_filled(
+								btn_rect.shrink(4.0),
+								8,
+								egui::Color32::from_white_alpha(28),
+							);
+						}
+						let c = btn_rect.center();
+						let stroke = egui::Stroke::new(2.0, STAGE_TEXT);
+						if self.dm_call_expanded {
+							// Upward chevron (^) to collapse call and reveal chat below (image 6).
+							expand_ui.painter().line_segment(
+								[egui::pos2(c.x - 5.5, c.y + 2.5), egui::pos2(c.x, c.y - 3.0)],
+								stroke,
+							);
+							expand_ui.painter().line_segment(
+								[egui::pos2(c.x, c.y - 3.0), egui::pos2(c.x + 5.5, c.y + 2.5)],
+								stroke,
+							);
+						} else {
+							// Downward chevron (v) to expand call to full panel height (image 5).
+							crate::icons::paint(
+								expand_ui.painter(),
+								crate::icons::Icon::ChevronDown,
+								egui::Rect::from_center_size(c, egui::Vec2::splat(20.0)),
+								STAGE_TEXT,
+							);
+						}
+						btn_resp.widget_info(|| {
+							egui::WidgetInfo::labeled(egui::Role::Button, true, chevron_label)
+						});
+						if btn_resp.on_hover_text(chevron_tip).clicked() {
+							self.dm_call_expanded = !self.dm_call_expanded;
+						}
 					});
-					if btn_resp.on_hover_text(chevron_tip).clicked() {
-						self.dm_call_expanded = !self.dm_call_expanded;
-					}
-				});
-			self.apply_watch_request(state);
+				self.apply_watch_request(state);
+			}
 		}
 		let existing = selected.filter(|channel| {
 			state.voice.has_dm_call(*channel)
@@ -4503,6 +5354,40 @@ impl MessagingUi {
 							&& let Some(command) = state.leave_call()
 						{
 							commands.push(command);
+						}
+						if phase != Phase::Failed {
+							let popped = self.voice_popout_open;
+							let popout = pip_icon_button(
+								ui,
+								crate::icons::Icon::External,
+								32.0,
+								true,
+								popped,
+								if popped {
+									colors.accent
+								} else {
+									colors.text_strong
+								},
+								colors.hover,
+								if popped {
+									"Re-attach voice window"
+								} else {
+									"Pop out voice window"
+								},
+								if popped {
+									"Bring voice & stream back to the main window"
+								} else {
+									"Detach voice & stream into a separate multi-screen window"
+								},
+							);
+							if popout.clicked() {
+								if popped {
+									self.close_voice_popout();
+								} else {
+									self.open_voice_popout();
+								}
+								ui.ctx().request_repaint();
+							}
 						}
 						ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
 							ui.vertical(|ui| {
@@ -5120,6 +6005,149 @@ fn fullscreen_control(ui: &mut egui::Ui, color: egui::Color32) -> egui::Response
 	);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Fullscreen"));
 	response.on_hover_text("View this screen share in fullscreen")
+}
+
+fn popout_stage_control(ui: &mut egui::Ui, popped: bool) -> egui::Response {
+	let colors = design::palette(ui);
+	let (rect, response) =
+		ui.allocate_exact_size(egui::vec2(40.0, CONTROL_HEIGHT), egui::Sense::click());
+	if response.hovered() || response.has_focus() {
+		ui.painter()
+			.rect_filled(rect.shrink(4.0), 8, colors.accent_text.gamma_multiply(0.14));
+	}
+	let color = if popped {
+		colors.accent
+	} else {
+		colors.accent_text
+	};
+	crate::icons::paint(
+		ui.painter(),
+		crate::icons::Icon::External,
+		egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(20.0)),
+		color,
+	);
+	let label = if popped { "Re-attach" } else { "Pop Out" };
+	let hint = if popped {
+		"Bring voice & stream back to the main window"
+	} else {
+		"Detach voice & stream into a separate multi-screen window"
+	};
+	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, popped, label));
+	response.on_hover_text(hint)
+}
+
+fn popout_header_button(
+	ui: &mut egui::Ui,
+	icon: crate::icons::Icon,
+	label: &str,
+	active: bool,
+	hint: &str,
+) -> egui::Response {
+	let colors = design::palette(ui);
+	let font = egui::FontId::new(12.0, design::medium_family(ui.ctx()));
+	let fg = if active {
+		colors.accent_text
+	} else {
+		colors.text_strong
+	};
+	let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+	let width = (galley.size().x + 36.0).max(28.0);
+	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+	let fill = if active {
+		if response.hovered() || response.has_focus() {
+			colors.accent.gamma_multiply(0.88)
+		} else {
+			colors.accent
+		}
+	} else if response.hovered() || response.has_focus() {
+		colors.hover
+	} else {
+		colors.raised
+	};
+	ui.painter().rect(
+		rect,
+		7,
+		fill,
+		egui::Stroke::new(1.0, if active { colors.accent } else { colors.border }),
+		egui::StrokeKind::Inside,
+	);
+	let icon_rect = egui::Rect::from_min_size(
+		egui::pos2(rect.left() + 8.0, rect.center().y - 7.0),
+		egui::Vec2::splat(14.0),
+	);
+	crate::icons::paint(ui.painter(), icon, icon_rect, fg);
+	ui.painter().galley(
+		egui::pos2(
+			icon_rect.right() + 6.0,
+			rect.center().y - galley.size().y * 0.5,
+		),
+		galley,
+		fg,
+	);
+	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+	response
+		.on_hover_cursor(egui::CursorIcon::PointingHand)
+		.on_hover_text(hint)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pip_icon_button(
+	ui: &mut egui::Ui,
+	icon: crate::icons::Icon,
+	size: f32,
+	enabled: bool,
+	active: bool,
+	icon_color: egui::Color32,
+	active_fill: egui::Color32,
+	label: &str,
+	hint: &str,
+) -> egui::Response {
+	let colors = design::palette(ui);
+	let size = size.max(24.0);
+	let (rect, response) = ui.allocate_exact_size(
+		egui::Vec2::splat(size),
+		if enabled {
+			egui::Sense::click()
+		} else {
+			egui::Sense::hover()
+		},
+	);
+	let fill = if !enabled {
+		if active {
+			active_fill.gamma_multiply(0.45)
+		} else {
+			colors.base.gamma_multiply(0.5)
+		}
+	} else if active {
+		if response.hovered() || response.has_focus() {
+			active_fill.gamma_multiply(0.88)
+		} else {
+			active_fill
+		}
+	} else if response.hovered() || response.has_focus() {
+		colors.hover
+	} else {
+		colors.base
+	};
+	ui.painter().rect_filled(rect, 7, fill);
+	let glyph_size = (size * 0.56).clamp(13.0, 18.0);
+	crate::icons::paint(
+		ui.painter(),
+		icon,
+		egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(glyph_size)),
+		if enabled {
+			icon_color
+		} else {
+			colors.muted.gamma_multiply(0.5)
+		},
+	);
+	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, active, label));
+	let response = if enabled {
+		response.on_hover_cursor(egui::CursorIcon::PointingHand)
+	} else {
+		response
+	};
+	response.on_hover_text(hint)
 }
 
 /// Circular filled action (answer/decline) used by the incoming-call banner.
@@ -7428,6 +8456,317 @@ mod tests {
 		assert_eq!(
 			full_view.voice_focus, None,
 			"next Escape exits voice_focus once the profile popout is closed"
+		);
+	}
+
+	#[test]
+	fn voice_popout_lifecycle_reattach_always_on_top_and_call_end() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::voice_demo_state();
+		let channel = Id(25);
+		state.selected = Some(channel);
+		state.voice.active.as_mut().unwrap().watching = Some(Id(3));
+
+		let mut view = MessagingUi {
+			voice_available: true,
+			voice_open_streams_in_popout: true,
+			..Default::default()
+		};
+		let mut commands = Vec::new();
+		let run = |events: Vec<egui::Event>, body: &mut dyn FnMut(&mut egui::Ui)| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1100.0, 720.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				body,
+			);
+			let shapes = output.shapes.clone();
+			output.drop_without_applying_deltas();
+			shapes
+		};
+		let click = |pos: egui::Pos2| {
+			vec![
+				egui::Event::PointerMoved(pos),
+				egui::Event::PointerButton {
+					pos,
+					button: egui::PointerButton::Primary,
+					pressed: true,
+					modifiers: egui::Modifiers::NONE,
+				},
+				egui::Event::PointerButton {
+					pos,
+					button: egui::PointerButton::Primary,
+					pressed: false,
+					modifiers: egui::Modifiers::NONE,
+				},
+			]
+		};
+		fn find_in_shape(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+			match shape {
+				egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+					Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+				}
+				egui::Shape::Vec(children) => children
+					.iter()
+					.find_map(|child| find_in_shape(child, needle)),
+				_ => None,
+			}
+		}
+		let find_text =
+			|shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<egui::Rect> {
+				shapes
+					.iter()
+					.find_map(|clipped| find_in_shape(&clipped.shape, needle))
+			};
+
+		// 1. Detach into pop-out: main window shows the detached banner + Bring Back button.
+		view.open_voice_popout();
+		assert!(view.is_voice_popped_out(&state, channel));
+		let banner_shapes = run(vec![], &mut |ui| {
+			view.voice_channel(ui, &mut state, channel, &mut commands);
+		});
+		assert!(
+			find_text(&banner_shapes, "Voice & stream detached in pop-out window").is_some(),
+			"detached banner must replace the inline voice stage while popped out"
+		);
+		assert!(
+			find_text(&banner_shapes, "Bring Back").is_some(),
+			"Bring Back button must appear in the detached banner"
+		);
+
+		// 2. Render pop-out viewport (embedded fallback in headless egui): Always on Top toggles
+		//    and Re-attach restores inline stage without disconnecting the call.
+		let _ = run(vec![], &mut |ui| {
+			view.show_voice_popout(ui.ctx(), &mut state, &mut commands);
+		});
+		let popout_shapes = run(vec![], &mut |ui| {
+			view.show_voice_popout(ui.ctx(), &mut state, &mut commands);
+		});
+		let pin_rect = find_text(&popout_shapes, "Always on Top")
+			.expect("Always on Top toggle must render in pop-out header");
+		let reattach_rect = find_text(&popout_shapes, "Re-attach")
+			.expect("Re-attach button must render in pop-out header");
+		assert!(!view.voice_popout_always_on_top);
+		run(click(pin_rect.center()), &mut |ui| {
+			view.show_voice_popout(ui.ctx(), &mut state, &mut commands);
+		});
+		assert!(
+			view.voice_popout_always_on_top,
+			"clicking Always on Top must toggle pin state"
+		);
+		run(click(reattach_rect.center()), &mut |ui| {
+			view.show_voice_popout(ui.ctx(), &mut state, &mut commands);
+		});
+		assert!(
+			!view.voice_popout_open,
+			"clicking Re-attach must restore inline stage"
+		);
+		assert!(
+			state.voice.active.is_some() && commands.is_empty(),
+			"re-attaching must never hang up the active call"
+		);
+
+		// 3. Re-open pop-out, then click Bring Back in main window banner.
+		view.open_voice_popout();
+		let banner_shapes = run(vec![], &mut |ui| {
+			view.voice_channel(ui, &mut state, channel, &mut commands);
+		});
+		let bring_back = find_text(&banner_shapes, "Bring Back")
+			.expect("Bring Back button must appear after re-opening pop-out");
+		run(click(bring_back.center()), &mut |ui| {
+			view.voice_channel(ui, &mut state, channel, &mut commands);
+		});
+		assert!(
+			!view.voice_popout_open,
+			"clicking Bring Back in main window banner must re-attach"
+		);
+		assert!(state.voice.active.is_some());
+
+		// 4. Call ending automatically closes the pop-out; logout closes pop-out while preserving
+		//    the device-level OpenStreamsInPopout preference.
+		view.open_voice_popout();
+		state.voice.active = None;
+		view.sync_voice_popout_state(&state);
+		assert!(
+			!view.voice_popout_open,
+			"ending the call must close the pop-out window"
+		);
+
+		view.voice_popout_open = true;
+		view.clear();
+		assert!(
+			!view.voice_popout_open,
+			"logging out must close the pop-out window"
+		);
+		assert!(
+			view.voice_open_streams_in_popout,
+			"device-level OpenStreamsInPopout preference must survive account clear"
+		);
+	}
+
+	#[test]
+	fn voice_pip_visibility_rules_and_corner_snapping() {
+		fn shape_contains_text(shape: &egui::Shape, needle: &str) -> bool {
+			match shape {
+				egui::Shape::Text(text) => text.galley.text().contains(needle),
+				egui::Shape::Vec(children) => children
+					.iter()
+					.any(|child| shape_contains_text(child, needle)),
+				_ => false,
+			}
+		}
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::voice_demo_state();
+		let voice_channel = Id(25);
+		let text_channel = Id(20);
+		let channel_name = state
+			.channel(voice_channel)
+			.map_or("Voice call", |c| c.name.as_str())
+			.to_owned();
+		let mut view = MessagingUi {
+			voice_available: true,
+			..Default::default()
+		};
+
+		// Hidden while viewing the active voice channel itself.
+		state.selected = Some(voice_channel);
+		assert!(!view.should_show_voice_pip(&state));
+
+		// Visible once the user navigates away to a different text channel.
+		state.selected = Some(text_channel);
+		assert!(view.should_show_voice_pip(&state));
+
+		// Hidden while detached into the OS pop-out window.
+		view.open_voice_popout();
+		assert!(!view.should_show_voice_pip(&state));
+		view.close_voice_popout();
+		assert!(view.should_show_voice_pip(&state));
+
+		// Headless render of the PiP card while on another text channel succeeds and stays active.
+		let mut commands = Vec::new();
+		for _ in 0..2 {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1024.0, 680.0),
+					)),
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					view.show_voice_pip(ui.ctx(), &mut state, &mut commands);
+				},
+			);
+			output.drop_without_applying_deltas();
+		}
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(1024.0, 680.0),
+				)),
+				focused: true,
+				..Default::default()
+			},
+			|ui| {
+				view.show_voice_pip(ui.ctx(), &mut state, &mut commands);
+			},
+		);
+		let has_pip_title = output
+			.shapes
+			.iter()
+			.any(|clipped| shape_contains_text(&clipped.shape, &channel_name));
+		output.drop_without_applying_deltas();
+		assert!(
+			has_pip_title,
+			"PiP card should render active voice channel name {channel_name:?}"
+		);
+
+		// Dismissing hides PiP for the current call request, and a new call request clears dismissal.
+		let call = state.voice.active.as_ref().unwrap();
+		view.voice_pip_dismissed_call = Some((call.channel, call.request));
+		assert!(!view.should_show_voice_pip(&state));
+		state.voice.active.as_mut().unwrap().request += 1;
+		view.sync_voice_popout_state(&state);
+		assert!(view.should_show_voice_pip(&state));
+
+		// 4-corner nearest snap math.
+		let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+		assert_eq!(
+			PipCorner::nearest(screen, egui::pos2(100.0, 100.0)),
+			PipCorner::TopLeft
+		);
+		assert_eq!(
+			PipCorner::nearest(screen, egui::pos2(900.0, 100.0)),
+			PipCorner::TopRight
+		);
+		assert_eq!(
+			PipCorner::nearest(screen, egui::pos2(100.0, 700.0)),
+			PipCorner::BottomLeft
+		);
+		assert_eq!(
+			PipCorner::nearest(screen, egui::pos2(900.0, 700.0)),
+			PipCorner::BottomRight
+		);
+	}
+
+	#[test]
+	fn open_streams_in_popout_preference_controls_auto_detach_on_watch() {
+		// Disabled by default: watching a stream keeps stage inline.
+		let mut state = test_support::voice_demo_state();
+		state.voice.active.as_mut().unwrap().phase = Phase::Connected;
+		let mut view = MessagingUi {
+			watch_request: Some(Some(Id(3))),
+			..Default::default()
+		};
+		view.apply_watch_request(&mut state);
+		assert_eq!(state.voice.active.as_ref().unwrap().watching, Some(Id(3)));
+		assert_eq!(view.voice_focus, Some(StageFocus::Stream(Id(3))));
+		assert!(
+			!view.voice_popout_open,
+			"watching must stay inline when OpenStreamsInPopout is disabled"
+		);
+
+		// Enabled: watching via tile request automatically opens the pop-out window.
+		let mut state = test_support::voice_demo_state();
+		state.voice.active.as_mut().unwrap().phase = Phase::Connected;
+		let mut view = MessagingUi {
+			voice_open_streams_in_popout: true,
+			..Default::default()
+		};
+		view.watch_request = Some(Some(Id(3)));
+		view.apply_watch_request(&mut state);
+		assert!(
+			view.voice_popout_open,
+			"watching must auto-open pop-out when OpenStreamsInPopout is enabled"
+		);
+
+		// Enabled: watching via sidebar preview while reading another channel keeps main channel
+		// selected and opens the pop-out window.
+		let mut state = test_support::voice_demo_state();
+		state.selected = Some(Id(20));
+		state.voice.active.as_mut().unwrap().phase = Phase::Connected;
+		let mut view = MessagingUi {
+			voice_open_streams_in_popout: true,
+			stream_preview_watch: Some((Id(25), Id(3))),
+			..Default::default()
+		};
+		let mut commands = Vec::new();
+		view.apply_stream_preview_watch(&mut state, &mut commands);
+		assert!(view.voice_popout_open);
+		assert_eq!(
+			state.selected,
+			Some(Id(20)),
+			"auto-popout from sidebar preview should leave the user on their text channel"
 		);
 	}
 }
