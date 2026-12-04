@@ -5137,8 +5137,8 @@ impl TimelineView {
 				.map(|(id, _)| (*id, inset - height)),
 			row => row.map(|(id, _)| (*id, inset)),
 		};
-		if selected_reply.is_some() {
-			state.reply = selected_reply.map(client_core::Reply::to);
+		if let Some(target) = selected_reply {
+			state.reply = Some(crate::composer_tools::new_reply(ui.ctx(), target));
 			self.reply_started = true;
 		}
 		let distance_from_bottom =

@@ -32,6 +32,7 @@ mod channel_permissions;
 mod channel_welcome_tests;
 mod components;
 mod composer_text;
+pub mod composer_tools;
 #[cfg(any(test, all(debug_assertions, feature = "demo")))]
 mod recovery_demo;
 #[cfg(all(debug_assertions, feature = "demo"))]
@@ -329,6 +330,7 @@ pub struct MessagingUi {
 	folder_ui: guild_folders::FolderUi,
 	rail_cache: notifications::RailCache,
 	composer_layout: composer_text::Layout,
+	composer_tools: composer_tools::ComposerToolsState,
 	channel_cache: categories::Cache,
 	/// Rows the server banner holds at the head of the channel list; zero without one.
 	banner_rows: usize,
@@ -3374,14 +3376,30 @@ impl MessagingUi {
 				Some((state.generation, channel, assets, draft.to_owned()));
 			return;
 		}
-		let original_draft = if self.convert_emoticons {
-			state.drafts.get_mut(&channel).map(|draft| {
-				let converted = emoticons::convert(draft);
-				std::mem::replace(draft, converted)
-			})
+		let modules = power_modules::config(ctx);
+		let silent_toggle_on = modules.is_enabled(model::PowerModuleId::SilentMessageToggle)
+			&& self.composer_tools.silent_mode;
+		let auto_unindent = modules.is_enabled(model::PowerModuleId::AutoUnindent);
+		let text_replace_rules = modules
+			.is_enabled(model::PowerModuleId::TextReplace)
+			.then_some(modules.text_replace_rules.as_slice());
+		let split_large = modules.is_enabled(model::PowerModuleId::SplitLargeMessages);
+		let had_draft = state.drafts.get(&channel).cloned();
+		let chunks = composer_tools::prepare_outgoing_chunks(
+			draft,
+			state.content_limit(),
+			self.convert_emoticons,
+			silent_toggle_on,
+			auto_unindent,
+			text_replace_rules,
+			split_large,
+		);
+		let first_chunk = chunks.first().cloned().unwrap_or_default();
+		if first_chunk.is_empty() {
+			state.drafts.remove(&channel);
 		} else {
-			None
-		};
+			state.drafts.insert(channel, first_chunk);
+		}
 		let wire_names: Vec<String> = self
 			.selected_files()
 			.iter()
@@ -3393,8 +3411,20 @@ impl MessagingUi {
 			self.stage_pending_upload(ctx, &command);
 			self.timeline.follow_latest(state);
 			commands.push(command);
-		} else if let Some(original) = original_draft {
-			state.drafts.insert(channel, original);
+			for extra in chunks.iter().skip(1) {
+				if let Some(next_command) = state.prepare_text_send(extra) {
+					commands.push(next_command);
+				}
+			}
+		} else {
+			match had_draft {
+				Some(original) => {
+					state.drafts.insert(channel, original);
+				}
+				None => {
+					state.drafts.remove(&channel);
+				}
+			}
 		}
 	}
 	/// Submits message drafts or edits after applying the device conversion preference.
@@ -3528,6 +3558,45 @@ impl MessagingUi {
 			self.editing = Some((channel, message.id, message.content.clone()));
 			self.edit_modified = None;
 			self.composer_edit = None;
+		}
+		if keyboard_enabled
+			&& self.editing.is_none()
+			&& !self.ime_active
+			&& !egui::Popup::is_any_open(ctx)
+			&& self.slash_commands.active.is_none()
+			&& state.can_send(channel)
+			&& power_modules::enabled(ctx, model::PowerModuleId::QuickReply)
+			&& ctx.memory(|memory| memory.has_focus(ui.make_persistent_id("message-input")))
+		{
+			let cycle = ctx.input_mut(|input| {
+				if input.events.iter().any(ime_updates_text) {
+					None
+				} else if input.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowUp) {
+					Some(composer_tools::ReplyCycle::Older)
+				} else if input.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowDown) {
+					Some(composer_tools::ReplyCycle::Newer)
+				} else {
+					None
+				}
+			});
+			if let Some(direction) = cycle {
+				let recent: Vec<Id> = state
+					.timeline
+					.iter()
+					.filter(|message| message.channel == channel && !message.ephemeral)
+					.map(|message| message.id)
+					.collect();
+				let next_target =
+					composer_tools::cycle_reply_target(&recent, state.reply_target(), direction);
+				state.reply = next_target.map(|target| match state.reply {
+					Some(existing) => {
+						let mut next = client_core::Reply::to(target);
+						next.mention = existing.mention;
+						next
+					}
+					None => composer_tools::new_reply(ctx, target),
+				});
+			}
 		}
 		let editing_key = self
 			.editing
@@ -3670,6 +3739,54 @@ impl MessagingUi {
 					);
 				});
 			ui.add_space(8.0);
+		}
+		let power_cfg = power_modules::config(ctx);
+		let silent_module =
+			!editing_here && power_cfg.is_enabled(model::PowerModuleId::SilentMessageToggle);
+		let silent_toggle_on = silent_module && self.composer_tools.silent_mode;
+		let permanent_counter = power_cfg.is_enabled(model::PowerModuleId::PermanentCharCounter);
+		let split_module =
+			!editing_here && power_cfg.is_enabled(model::PowerModuleId::SplitLargeMessages);
+		let preview_module =
+			!editing_here && power_cfg.is_enabled(model::PowerModuleId::PreviewMessage);
+		if !preview_module {
+			self.composer_tools.preview_open = false;
+			self.composer_tools.clear_preview_cache();
+		}
+		if preview_module
+			&& self.composer_tools.preview_open
+			&& self.slash_commands.active.is_none()
+		{
+			let raw_draft = state.drafts.get(&channel).map_or("", String::as_str);
+			let (raw_effective, _) = model::message_options::content(raw_draft);
+			let mut preview_text = if self.convert_emoticons {
+				emoticons::convert(raw_effective)
+			} else {
+				raw_effective.to_owned()
+			};
+			if power_cfg.is_enabled(model::PowerModuleId::AutoUnindent) {
+				preview_text = composer_tools::unindent_code_blocks(&preview_text);
+			}
+			if power_cfg.is_enabled(model::PowerModuleId::TextReplace) {
+				preview_text = composer_tools::apply_text_replace(
+					&preview_text,
+					&power_cfg.text_replace_rules,
+				);
+			}
+			let preview_users = mentions::known_users(state, channel);
+			if composer_tools::show_preview_card(
+				ui,
+				&mut self.composer_tools,
+				channel,
+				&preview_text,
+				&preview_users,
+				&state.guilds,
+				&mut self.avatars,
+				state.demo,
+			) {
+				self.composer_tools.preview_open = false;
+				self.composer_tools.clear_preview_cache();
+			}
 		}
 		// Reply/edit context sits flush on top of the input as one rounded block, like Discord.
 		let mut cap_top: Option<f32> = None;
@@ -3919,9 +4036,14 @@ impl MessagingUi {
 		};
 		let count_before = effective.chars().count();
 		let max_content = state.content_limit();
-		emoji_picker::set_content_limit(max_content);
-		let new_content_valid =
-			model::message_options::valid(composer_content, max_content, self.attachment.is_some());
+		let split_limit = split_module.then(|| composer_tools::split_composer_limit(max_content));
+		let composer_max_content = split_limit.unwrap_or(max_content);
+		emoji_picker::set_content_limit(composer_max_content);
+		let new_content_valid = model::message_options::valid(
+			composer_content,
+			composer_max_content,
+			self.attachment.is_some(),
+		);
 		// Discord refuses any file over the account's limit, so such a message is never sent.
 		let upload_limit = state.upload_limit();
 		let oversized = !editing_here
@@ -4180,11 +4302,13 @@ impl MessagingUi {
                             })
                             .inner;
                         let send = enter || send_button.clicked();
-                        if count_before + 200 >= max_content {
-                            ui.label(
-                                RichText::new(format!("{}", max_content.saturating_sub(count_before)))
-                                    .size(11.0)
-                                    .color(if count_before >= max_content { colors.danger } else { colors.muted }),
+                        if !stacked {
+                            composer_tools::char_counter_label(
+                                ui,
+                                count_before,
+                                max_content,
+                                split_limit,
+                                permanent_counter,
                             );
                         }
                         let pick = ui
@@ -4195,6 +4319,29 @@ impl MessagingUi {
                                     .show(ui, state, channel, &mut self.avatars, commands)
                             })
                             .inner;
+                        if preview_module
+                            && !application_command
+                            && composer_tools::preview_toggle_button(
+                                ui,
+                                self.composer_tools.preview_open,
+                            )
+                            .clicked()
+                        {
+                            self.composer_tools.preview_open = !self.composer_tools.preview_open;
+                            if !self.composer_tools.preview_open {
+                                self.composer_tools.clear_preview_cache();
+                            }
+                        }
+                        if silent_module
+                            && !application_command
+                            && composer_tools::silent_toggle_button(
+                                ui,
+                                self.composer_tools.silent_mode,
+                            )
+                            .clicked()
+                        {
+                            self.composer_tools.silent_mode = !self.composer_tools.silent_mode;
+                        }
                         let picked = pick.is_some() && !self.emoji_picker.is_open();
                         // A chosen GIF is its own message; the typed draft stays untouched.
                         if self.emoji_picker.is_open() {
@@ -4254,6 +4401,7 @@ impl MessagingUi {
                         let composer_escape = keyboard_enabled
                             && !self.ime_active
                             && !ime_this_frame
+                            && !egui::Popup::is_any_open(ctx)
                             && ctx.memory(|m| {
                                 m.has_focus(composer_id) || m.had_focus_last_frame(composer_id)
                             });
@@ -4270,6 +4418,8 @@ impl MessagingUi {
                             })
                         {
                             state.reply = None;
+                            ctx.memory_mut(|m| m.request_focus(composer_id));
+                            ctx.request_repaint();
                         }
                         let remaining = if editing_here { max_content * 4 } else { MAX_DRAFT_BYTES.saturating_sub(state.draft_bytes()) };
                         // Temporarily own the buffer so suggestions can borrow the current
@@ -4450,7 +4600,7 @@ impl MessagingUi {
                                         horizontal_arrows: true, vertical_arrows: true, escape: editing_here,
                                         ..Default::default()
                                     })
-                                    .char_limit(max_content + if editing_here { 0 } else { model::message_options::PREFIX_ALLOWANCE })
+                                    .char_limit(composer_max_content + if editing_here { 0 } else { model::message_options::PREFIX_ALLOWANCE })
                                     .desired_rows(1)
                                     .desired_width(f32::INFINITY)
                                     // Horizontal layouts reserve the interaction height, including around icons.
@@ -4613,8 +4763,45 @@ impl MessagingUi {
                         }
                     });
                 });
-                if !editing_here && state.drafts.get(&channel).is_some_and(|draft| model::message_options::content(draft).1) {
+                let draft_after = state.drafts.get(&channel).map_or("", String::as_str);
+                let (effective_after, draft_is_silent) = model::message_options::content(draft_after);
+                let count_after = if editing_here {
+                    count_before
+                } else {
+                    effective_after.chars().count()
+                };
+                let show_silent_pill = !editing_here && (silent_toggle_on || draft_is_silent);
+                let split_chunks = if split_module && count_after > max_content {
+                    composer_tools::split_large_message(effective_after, max_content).len()
+                } else {
+                    0
+                };
+                let show_split_pill = split_chunks > 1;
+                let show_stacked_counter = stacked
+                    && (permanent_counter
+                        || count_after + composer_tools::NEAR_LIMIT_THRESHOLD
+                            >= composer_max_content);
+                if show_silent_pill && !show_split_pill && !show_stacked_counter {
                     timestamp_picker::silent_indicator(ui);
+                } else if show_silent_pill || show_split_pill || show_stacked_counter {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        if show_silent_pill {
+                            timestamp_picker::silent_indicator(ui);
+                        }
+                        if show_split_pill {
+                            composer_tools::split_indicator(ui, split_chunks);
+                        }
+                        if show_stacked_counter {
+                            composer_tools::char_counter_label(
+                                ui,
+                                count_after,
+                                max_content,
+                                split_limit,
+                                permanent_counter,
+                            );
+                        }
+                    });
                 }
                 if let Some((edit_channel, message)) = editing_key {
                     if state.freshness != Freshness::Fresh || !state.can_edit(edit_channel, message) { ui.weak(crate::i18n::translate("lib-ime-updates-text-editing-this-message-is-unavailable-your-text-is-kept-until")); }
@@ -10878,6 +11065,232 @@ mod composer_tests {
 			"clearing at the slot limit must free capacity"
 		);
 		assert_eq!(messaging.draft_changes, [Id(1), Id(1)]);
+	}
+
+	#[test]
+	fn no_reply_mention_quick_reply_and_escape_behave_cleanly() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let channel = state.selected.expect("demo channel selected");
+		let mut view = MessagingUi::default();
+		view.set_power_module_enabled(model::PowerModuleId::QuickReply, true);
+
+		let render = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1000.0, 700.0),
+					)),
+					events,
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					view.show(ui, state);
+				},
+			);
+			output.drop_without_applying_deltas();
+		};
+
+		let recent: Vec<Id> = state
+			.timeline
+			.iter()
+			.filter(|m| m.channel == channel && !m.ephemeral)
+			.map(|m| m.id)
+			.collect();
+		assert!(
+			recent.len() >= 2,
+			"demo timeline must have at least 2 messages"
+		);
+		let newest = *recent.last().unwrap();
+		let second_newest = recent[recent.len() - 2];
+
+		for _ in 0..3 {
+			render(&mut view, &mut state, vec![]);
+		}
+		assert!(
+			ctx.memory(|m| m.focused().is_some()),
+			"composer starts focused"
+		);
+
+		let key_event = |key, modifiers| egui::Event::Key {
+			key,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers,
+		};
+
+		// Default behavior (NoReplyMention off): Ctrl+Up starts reply with mention = true.
+		render(
+			&mut view,
+			&mut state,
+			vec![key_event(egui::Key::ArrowUp, egui::Modifiers::CTRL)],
+		);
+		let reply = state.reply.expect("Ctrl+Up selects newest message");
+		assert_eq!(reply.target(), newest);
+		assert!(reply.mention);
+
+		// Second Ctrl+Up steps to the older message.
+		render(
+			&mut view,
+			&mut state,
+			vec![key_event(egui::Key::ArrowUp, egui::Modifiers::CTRL)],
+		);
+		assert_eq!(state.reply.unwrap().target(), second_newest);
+
+		// Escape cancels the reply cleanly.
+		render(
+			&mut view,
+			&mut state,
+			vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)],
+		);
+		assert!(state.reply.is_none());
+
+		// With NoReplyMention enabled, new reply drafts default to mention = false.
+		view.set_power_module_enabled(model::PowerModuleId::NoReplyMention, true);
+		render(&mut view, &mut state, vec![]);
+		assert!(!composer_tools::new_reply(&ctx, newest).mention);
+
+		render(
+			&mut view,
+			&mut state,
+			vec![key_event(egui::Key::ArrowUp, egui::Modifiers::CTRL)],
+		);
+		let quiet_reply = state.reply.expect("Ctrl+Up starts quiet reply");
+		assert_eq!(quiet_reply.target(), newest);
+		assert!(!quiet_reply.mention);
+
+		// Ctrl+Down past newest clears the reply target cleanly.
+		render(
+			&mut view,
+			&mut state,
+			vec![key_event(egui::Key::ArrowDown, egui::Modifiers::CTRL)],
+		);
+		assert!(state.reply.is_none());
+	}
+
+	#[test]
+	fn permanent_char_counter_preview_silent_and_split_composer_modules() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let channel = state.selected.expect("demo channel selected");
+		let mut view = MessagingUi::default();
+
+		let mut cfg = model::PowerModulesConfig::default();
+		cfg.set_enabled(model::PowerModuleId::PermanentCharCounter, true);
+		cfg.set_enabled(model::PowerModuleId::PreviewMessage, true);
+		cfg.set_enabled(model::PowerModuleId::SilentMessageToggle, true);
+		cfg.set_enabled(model::PowerModuleId::SplitLargeMessages, true);
+		cfg.set_enabled(model::PowerModuleId::AutoUnindent, true);
+		cfg.set_enabled(model::PowerModuleId::TextReplace, true);
+		cfg.text_replace_rules
+			.push(("brb".into(), "be right back".into()));
+		view.set_power_modules(cfg);
+
+		let render = |view: &mut MessagingUi, state: &mut State| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1000.0, 700.0),
+					)),
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					view.show(ui, state);
+				},
+			);
+			let mut texts = Vec::new();
+			fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+				match shape {
+					egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+					egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+					_ => {}
+				}
+			}
+			output
+				.shapes
+				.iter()
+				.for_each(|shape| walk(&shape.shape, &mut texts));
+			output.drop_without_applying_deltas();
+			texts
+		};
+
+		// PermanentCharCounter shows `5 / 2000` even far from the limit.
+		state.drafts.insert(channel, "hello".into());
+		let texts = render(&mut view, &mut state);
+		assert!(
+			texts.iter().any(|t| t == "5 / 2000"),
+			"expected permanent counter '5 / 2000', saw {texts:?}"
+		);
+
+		// PreviewMessage toggles the live Markdown preview card cleanly.
+		view.composer_tools.preview_open = true;
+		state.drafts.insert(channel, "**bold preview**".into());
+		let preview_texts = render(&mut view, &mut state);
+		assert!(
+			preview_texts
+				.iter()
+				.any(|t| t.eq_ignore_ascii_case("Preview")),
+			"expected Preview header in preview card"
+		);
+		assert!(
+			preview_texts.iter().any(|t| t.contains("bold preview")),
+			"expected rendered Markdown preview text"
+		);
+		// Disabling PreviewMessage closes and clears preview state cleanly.
+		view.set_power_module_enabled(model::PowerModuleId::PreviewMessage, false);
+		let _ = render(&mut view, &mut state);
+		assert!(!view.composer_tools.preview_open);
+
+		// SilentMessageToggle + AutoUnindent + TextReplace apply on submit.
+		view.composer_tools.silent_mode = true;
+		state
+			.drafts
+			.insert(channel, "brb\n```rs\n    fn f() {}\n```".into());
+		let _ = render(&mut view, &mut state);
+		let silent_texts = render(&mut view, &mut state);
+		assert!(
+			silent_texts
+				.iter()
+				.any(|t| t == &i18n::translate("message-silent-indicator")),
+			"expected quiet-send pill below composer when SilentMessageToggle is active, saw {silent_texts:?}"
+		);
+
+		let mut commands = Vec::new();
+		view.submit_composer(&mut state, &ctx, &mut commands);
+		assert_eq!(commands.len(), 1);
+		let Command::Send { content, .. } = &commands[0] else {
+			panic!("expected Command::Send");
+		};
+		let (effective, is_silent) = model::message_options::content(content);
+		assert!(is_silent, "expected silent flag prefix on outgoing message");
+		assert_eq!(effective, "be right back\n```rs\nfn f() {}\n```");
+
+		// SplitLargeMessages shows "Will send as 2 messages" and emits 2 bounded Command::Send calls.
+		let long_draft = format!("{}\n\n{}", "word ".repeat(300), "more ".repeat(300));
+		state.drafts.insert(channel, long_draft);
+		let _ = render(&mut view, &mut state);
+		let split_texts = render(&mut view, &mut state);
+		assert!(
+			split_texts.iter().any(|t| t == "Will send as 2 messages"),
+			"expected split indicator, saw {split_texts:?}"
+		);
+
+		commands.clear();
+		view.submit_composer(&mut state, &ctx, &mut commands);
+		assert_eq!(commands.len(), 2);
+		for cmd in &commands {
+			let Command::Send { content, .. } = cmd else {
+				panic!("expected Command::Send");
+			};
+			let (body, silent) = model::message_options::content(content);
+			assert!(silent, "each split chunk preserves silent toggle");
+			assert!(body.chars().count() <= MAX_CONTENT);
+		}
 	}
 }
 
