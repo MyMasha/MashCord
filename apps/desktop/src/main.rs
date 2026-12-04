@@ -1092,6 +1092,7 @@ struct Desktop {
 	window_blur: Option<platform::window_effects::Blur>,
 	window_transparent: bool,
 	reading: reading_settings::ReadingSettings,
+	power_modules_changed_locally: bool,
 	app_settings: app_settings::Settings,
 	font_picker: Option<std::sync::mpsc::Receiver<font_import::Selected>>,
 	font_families: Option<std::sync::mpsc::Receiver<Vec<String>>>,
@@ -1919,6 +1920,13 @@ impl Desktop {
 			} else {
 				reading.restore(Err(local_store::StoreError::Unavailable));
 			}
+			if cache.queue(
+				state.generation,
+				model::Id(0),
+				cache::Operation::LoadPowerModules,
+			) {
+				cache_pending += 1;
+			}
 		}
 		#[cfg(feature = "demo")]
 		let synthetic_id = state
@@ -2632,6 +2640,7 @@ impl Desktop {
 			transparency_available,
 			window_transparent: transparency_available || custom_title_bar,
 			reading,
+			power_modules_changed_locally: false,
 			app_settings,
 			font_picker: None,
 			font_families: None,
@@ -3070,6 +3079,18 @@ impl Desktop {
 			ctx.request_repaint_after(delay);
 		}
 		self.messaging.reading_status = self.reading.status();
+	}
+	fn save_power_modules(&mut self) {
+		if self.fixture_only || self.state.demo {
+			return;
+		}
+		if let Some(config) = self.messaging.take_power_modules_changed() {
+			self.power_modules_changed_locally = true;
+			let _ = self.queue_cache_for(
+				model::Id(0),
+				cache::Operation::SavePowerModules(Box::new(config)),
+			);
+		}
 	}
 	/// Applies mute (bit 1) and deafen (bit 2) toggles from a hotkey or the tray.
 	fn toggle_voice(&mut self, toggles: u8) {
@@ -5061,6 +5082,19 @@ impl Desktop {
 					self.reading.saved(*result);
 					continue;
 				}
+				cache::Outcome::PowerModules(result) => {
+					if let Ok(config) = result
+						&& !self.state.demo
+						&& !self.fixture_only
+						&& !self.power_modules_changed_locally
+					{
+						self.messaging.set_power_modules(config.clone());
+					}
+					continue;
+				}
+				cache::Outcome::PowerModulesSaved(_result) => {
+					continue;
+				}
 				cache::Outcome::Appearance(appearance, variant) => {
 					if !self.state.demo && !self.appearance_changed {
 						self.appearance = match appearance {
@@ -5224,6 +5258,8 @@ impl Desktop {
 				| cache::Outcome::GameActivitySaved(_)
 				| cache::Outcome::ReadingPreferences(_)
 				| cache::Outcome::ReadingPreferencesSaved(_)
+				| cache::Outcome::PowerModules(_)
+				| cache::Outcome::PowerModulesSaved(_)
 				| cache::Outcome::Accounts { .. }
 				| cache::Outcome::HistoryCleared
 				| cache::Outcome::Failed { .. }
@@ -7304,6 +7340,7 @@ impl eframe::App for Desktop {
 		self.save_app_preferences();
 		self.messaging.updates_save_failed = self.app_settings.state.failed;
 		self.save_reading_preferences(&ctx);
+		self.save_power_modules();
 		self.sync_own_presence(&ctx);
 		self.sync_game_activity(&ctx);
 		let offline = self.fixture_only || self.state.demo;

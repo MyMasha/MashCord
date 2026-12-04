@@ -10,12 +10,15 @@ pub(crate) fn publish(ctx: &egui::Context, tweaks: &Arc<BTreeSet<InterfaceTweak>
 	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(KEY), tweaks.clone()));
 }
 
-/// Whether an enabled plugin switched `tweak` on.
+/// Whether an enabled plugin or native module toggle switched `tweak` on.
 pub(crate) fn on(ctx: &egui::Context, tweak: InterfaceTweak) -> bool {
-	ctx.data(|data| {
+	let plugin_on = ctx.data(|data| {
 		data.get_temp::<Arc<BTreeSet<InterfaceTweak>>>(egui::Id::unique(KEY))
 			.is_some_and(|tweaks| tweaks.contains(&tweak))
-	})
+	});
+	plugin_on
+		|| crate::power_modules::native_module_for_tweak(tweak)
+			.is_some_and(|module| crate::power_modules::enabled(ctx, module))
 }
 
 #[cfg(test)]

@@ -61,6 +61,8 @@ pub enum Operation {
 	SaveThemeVariant(Option<String>),
 	LoadReadingPreferences,
 	SaveReadingPreferences(model::ReadingPreferences),
+	LoadPowerModules,
+	SavePowerModules(Box<model::PowerModulesConfig>),
 	LoadGameActivity,
 	SaveGameActivity(bool),
 	LoadMinimizeToTray,
@@ -113,6 +115,8 @@ pub enum Outcome {
 	Appearance(Appearance, Option<String>),
 	ReadingPreferences(Result<model::ReadingPreferences, StoreError>),
 	ReadingPreferencesSaved(Result<(), StoreError>),
+	PowerModules(Result<model::PowerModulesConfig, StoreError>),
+	PowerModulesSaved(Result<(), StoreError>),
 	GameActivity(Result<bool, StoreError>),
 	GameActivitySaved(Result<(), StoreError>),
 	MinimizeToTray(Result<bool, StoreError>),
@@ -283,6 +287,7 @@ impl Cache {
 						.map(|binding| binding.chord.key.capacity())
 						.sum::<usize>()
 			}
+			Operation::SavePowerModules(value) => value.heap_bytes(),
 			Operation::SaveThemeVariant(value) => value.as_ref().map_or(0, String::capacity),
 			Operation::SaveAccount(account) => {
 				if !account.is_valid() {
@@ -520,6 +525,18 @@ fn execute(
 				Err(error) => Err(*error),
 			});
 		}
+		Operation::LoadPowerModules => {
+			return Outcome::PowerModules(match store {
+				Ok(store) => store.load_power_modules(),
+				Err(error) => Err(*error),
+			});
+		}
+		Operation::SavePowerModules(value) => {
+			return Outcome::PowerModulesSaved(match store {
+				Ok(store) => store.save_power_modules(value),
+				Err(error) => Err(*error),
+			});
+		}
 		_ => {}
 	}
 	if matches!(
@@ -573,6 +590,8 @@ fn execute(
 		| Operation::SaveAppPreferences(_)
 		| Operation::LoadReadingPreferences
 		| Operation::SaveReadingPreferences(_)
+		| Operation::LoadPowerModules
+		| Operation::SavePowerModules(_)
 		| Operation::LoadGameActivity
 		| Operation::SaveGameActivity(_)
 		| Operation::LoadMinimizeToTray
@@ -592,6 +611,8 @@ fn execute(
 			| Operation::SaveAppPreferences(_)
 			| Operation::LoadReadingPreferences
 			| Operation::SaveReadingPreferences(_)
+			| Operation::LoadPowerModules
+			| Operation::SavePowerModules(_)
 			| Operation::LoadGameActivity
 			| Operation::SaveGameActivity(_)
 			| Operation::LoadMinimizeToTray
