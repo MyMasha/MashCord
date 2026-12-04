@@ -720,6 +720,31 @@ impl State {
 			.and_then(|c| c.overwrites.as_deref())?;
 		p::everyone_can_view(everyone.bits, guild.id, overwrites)
 	}
+	/// Local preview of whether a member holding only `@everyone` plus `role` can view `channel`.
+	pub fn role_can_view(&self, guild: Id, role: Id, channel: Id) -> bool {
+		let Some(channel_obj) = self.channel(channel) else {
+			return false;
+		};
+		if channel_obj.guild != Some(guild) {
+			return false;
+		}
+		let Some(target) = self.overwrite_target(channel_obj) else {
+			return false;
+		};
+		let Some(guild_meta) = self.permissions.guilds.get(&guild) else {
+			return false;
+		};
+		let Some(roles) = guild_meta.roles.as_deref() else {
+			return false;
+		};
+		let overwrites = self
+			.permissions
+			.channels
+			.get(&target)
+			.filter(|c| c.guild == guild)
+			.and_then(|c| c.overwrites.as_deref());
+		p::role_can_view(roles, guild, role, overwrites) == Some(true)
+	}
 	pub fn channel_access(&self, channel: Id) -> ChannelAccess {
 		let hidden = self.permission(channel, p::VIEW_CHANNEL) != Some(true);
 		let Some(target) = self.channel(channel) else {

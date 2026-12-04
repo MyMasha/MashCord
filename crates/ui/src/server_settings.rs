@@ -20,6 +20,7 @@ enum Page {
 	Roles,
 	Invites,
 	Integrations,
+	Bans,
 	AuditLog,
 }
 impl Page {
@@ -50,6 +51,7 @@ impl Page {
 			Self::Roles => state.can_open_role_settings(guild),
 			Self::Invites => state.can_open_invite_settings(guild),
 			Self::Integrations => state.can_open_integration_settings(guild),
+			Self::Bans => state.can_open_ban_settings(guild),
 			Self::AuditLog => state.can_open_audit_log_settings(guild),
 		}
 	}
@@ -64,6 +66,7 @@ impl Page {
 			Self::Roles => "server-settings-page-roles",
 			Self::Invites => "server-settings-page-invites",
 			Self::Integrations => "server-settings-page-integrations",
+			Self::Bans => "Bans",
 			Self::AuditLog => "server-settings-page-audit-log",
 		}
 	}
@@ -161,6 +164,8 @@ impl MessagingUi {
 		let expand_audit = page == "audit-log-expanded";
 		let page = if matches!(page, "audit-log" | "audit-log-expanded") {
 			Page::AuditLog
+		} else if page == "bans" {
+			Page::Bans
 		} else if matches!(page, "integrations" | "webhooks") {
 			Page::Integrations
 		} else if page == "invites" {
@@ -192,9 +197,12 @@ impl MessagingUi {
 		} else if page == Page::Stickers {
 			self.server_settings.stickers.load(state, guild)
 		} else {
-			self.server_settings
-				.admin
-				.load(state, guild, page == Page::Members)
+			let tab = match page {
+				Page::Members => crate::server_admin::AdminTab::Members,
+				Page::Bans => crate::server_admin::AdminTab::Bans,
+				_ => crate::server_admin::AdminTab::Emoji,
+			};
+			self.server_settings.admin.load(state, guild, tab)
 		}
 	}
 	pub fn accepts_server_emoji_drops(&self) -> bool {
@@ -271,6 +279,9 @@ impl MessagingUi {
 			if state.can_open_integration_settings(guild) {
 				return self.preview_server_admin(state, guild, "integrations");
 			}
+			if state.can_open_ban_settings(guild) {
+				return self.preview_server_admin(state, guild, "bans");
+			}
 			if state.can_open_audit_log_settings(guild) {
 				return self.preview_server_admin(state, guild, "audit-log");
 			}
@@ -339,6 +350,9 @@ impl Editor {
 	pub fn guild(&self) -> Option<Id> {
 		self.scope.map(|(_, guild)| guild)
 	}
+	pub fn take_view_as_role(&mut self) -> Option<(Id, Id, String)> {
+		self.roles.view_as_role_requested.take()
+	}
 	pub fn navigate_away(&mut self, state: &mut State) -> bool {
 		if !self.is_open() {
 			return true;
@@ -392,6 +406,7 @@ impl Editor {
 				|| state.can_open_member_settings(guild)
 				|| state.can_open_role_settings(guild)
 				|| state.can_open_integration_settings(guild)
+				|| state.can_open_ban_settings(guild)
 				|| state.can_open_audit_log_settings(guild))
 			|| !state.guilds.iter().any(|known| known.id == guild)
 		{
@@ -421,6 +436,8 @@ impl Editor {
 				Page::Members
 			} else if state.can_open_integration_settings(guild) {
 				Page::Integrations
+			} else if state.can_open_ban_settings(guild) {
+				Page::Bans
 			} else {
 				Page::AuditLog
 			};
@@ -454,10 +471,15 @@ impl Editor {
 		{
 			commands.push(command);
 		}
-		if matches!(self.page, Page::Emoji | Page::Members)
-			&& let Some(command) = self.admin.load(state, guild, self.page == Page::Members)
-		{
-			commands.push(command);
+		if matches!(self.page, Page::Emoji | Page::Members | Page::Bans) {
+			let tab = match self.page {
+				Page::Members => crate::server_admin::AdminTab::Members,
+				Page::Bans => crate::server_admin::AdminTab::Bans,
+				_ => crate::server_admin::AdminTab::Emoji,
+			};
+			if let Some(command) = self.admin.load(state, guild, tab) {
+				commands.push(command);
+			}
 		}
 		if self.page == Page::Stickers
 			&& let Some(command) = self.stickers.load(state, guild)
@@ -596,7 +618,7 @@ impl Editor {
 		avatars: &mut Avatars,
 		commands: &mut Vec<Command>,
 	) {
-		const PAGES: [Page; 10] = [
+		const PAGES: [Page; 11] = [
 			Page::Profile,
 			Page::Engagement,
 			Page::Safety,
@@ -606,6 +628,7 @@ impl Editor {
 			Page::Roles,
 			Page::Invites,
 			Page::Integrations,
+			Page::Bans,
 			Page::AuditLog,
 		];
 		let colors = design::palette(ui);
@@ -634,23 +657,26 @@ impl Editor {
 				}
 				if page == Page::Emoji
 					|| (page == Page::Stickers && !Page::Emoji.allowed(state, guild))
-					|| matches!(page, Page::Members | Page::Integrations | Page::AuditLog)
+					|| matches!(page, Page::Members | Page::Integrations | Page::Bans)
 					|| (page == Page::Roles && !Page::Members.allowed(state, guild))
+					|| (page == Page::AuditLog && !Page::Bans.allowed(state, guild))
 				{
 					ui.add_space(10.0);
 					ui.separator();
 					ui.add_space(8.0);
 					ui.label(design::eyebrow(
 						ui,
-						crate::i18n::translate_if_key(if page == Page::AuditLog {
-							"server-settings-show-moderation"
-						} else if page == Page::Integrations {
-							"server-settings-show-apps"
-						} else if matches!(page, Page::Emoji | Page::Stickers) {
-							"server-settings-show-expression"
-						} else {
-							"server-settings-show-people"
-						}),
+						crate::i18n::translate_if_key(
+							if matches!(page, Page::Bans | Page::AuditLog) {
+								"server-settings-show-moderation"
+							} else if page == Page::Integrations {
+								"server-settings-show-apps"
+							} else if matches!(page, Page::Emoji | Page::Stickers) {
+								"server-settings-show-expression"
+							} else {
+								"server-settings-show-people"
+							},
+						),
 						colors.muted,
 					));
 				}
@@ -862,16 +888,14 @@ impl Editor {
 				self.stickers.show(ui, state, guild, avatars, commands);
 				return;
 			}
-			Page::Emoji | Page::Members => {
-				self.admin.show(
-					ui,
-					state,
-					guild,
-					self.page == Page::Members,
-					avatars,
-					profile,
-					commands,
-				);
+			Page::Emoji | Page::Members | Page::Bans => {
+				let tab = match self.page {
+					Page::Members => crate::server_admin::AdminTab::Members,
+					Page::Bans => crate::server_admin::AdminTab::Bans,
+					_ => crate::server_admin::AdminTab::Emoji,
+				};
+				self.admin
+					.show(ui, state, guild, tab, avatars, profile, commands);
 				return;
 			}
 			Page::Profile | Page::Engagement | Page::Safety => {}
@@ -1310,6 +1334,7 @@ fn pending_page(ui: &mut egui::Ui, page: Page, guild: Id) {
 		| Page::Roles
 		| Page::Invites
 		| Page::Integrations
+		| Page::Bans
 		| Page::AuditLog => {}
 	}
 }

@@ -420,6 +420,38 @@ pub fn timeout(seconds: Option<u32>, now_millis: i64) -> Result<Value, DecodeErr
 	};
 	Ok(json!({"communication_disabled_until":until}))
 }
+#[derive(Deserialize)]
+struct BanWire {
+	reason: Option<String>,
+	user: UserDto,
+}
+/// Documented Discord Guild Bans list response, bounded to at most 200 entries per page.
+/// https://docs.discord.com/developers/resources/guild#get-guild-bans
+pub fn bans(bytes: &[u8], guild: Id) -> Result<m::Bans, DecodeError> {
+	if guild.0 == 0 {
+		return Err(DecodeError);
+	}
+	let rows: List<BanWire, { m::MAX_BANS_PAGE }> = crate::decode(bytes)?;
+	let mut items = Vec::with_capacity(rows.0.len());
+	let mut seen = std::collections::BTreeSet::new();
+	for row in rows.0 {
+		let user = row.user.into_model();
+		if !seen.insert(user.id) {
+			return Err(DecodeError);
+		}
+		let reason = row.reason.filter(|reason| !reason.trim().is_empty());
+		let ban = m::Ban { user, reason };
+		if !ban.valid() {
+			return Err(DecodeError);
+		}
+		items.push(ban);
+	}
+	let result = m::Bans { guild, items };
+	if !result.valid() {
+		return Err(DecodeError);
+	}
+	Ok(result)
+}
 
 #[cfg(test)]
 mod timeout_tests {

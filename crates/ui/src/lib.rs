@@ -584,6 +584,8 @@ pub struct MessagingUi {
 	watch_request: Option<Option<Id>>,
 	ring_request: Option<(Id, u64, Id, bool)>,
 	voice_moderation: Option<(Id, Id, Id, model::server_admin::VoiceChange)>,
+	/// Local `View as Role` preview scope `(guild, role, role_name)`; cleared on guild switch or logout.
+	pub view_as_role: Option<(Id, Id, String)>,
 	stream_preview_open: Option<((Id, Id, Id), u64)>,
 	stream_preview_hover: Option<((Id, Id, Id), egui::Rect)>,
 	stream_preview_request: Option<(Id, Id, Id)>,
@@ -1517,6 +1519,67 @@ impl MessagingUi {
 	/// Conversation and sidebar header height: `40 px` in Minimal Mode, `48 px` normally.
 	pub fn header_height(&self) -> f32 {
 		if self.minimal_mode { 40.0 } else { 48.0 }
+	}
+
+	/// Local `View as Role` banner: displays the active previewed role with an Exit Preview
+	/// button and clears automatically when switching guilds or logging out.
+	pub(crate) fn show_view_as_role_banner(&mut self, ui: &mut egui::Ui, state: &State) {
+		let Some((preview_guild, _, name)) = self.view_as_role.as_ref() else {
+			return;
+		};
+		if state.user.is_none()
+			|| Some(*preview_guild) != self.guild
+			|| state.guild(*preview_guild).is_none()
+		{
+			self.view_as_role = None;
+			self.channel_cache.invalidate();
+			return;
+		}
+		let colors = design::palette(ui);
+		let display = name.strip_prefix('@').unwrap_or(name);
+		let banner_text = format!("Viewing server as @{display} — Local preview");
+		let mut exit = false;
+		egui::Panel::top("view-as-role-banner")
+			.exact_size(40.0)
+			.show_separator_line(false)
+			.frame(
+				egui::Frame::new()
+					.fill(colors.raised)
+					.inner_margin(egui::Margin::symmetric(14, 6)),
+			)
+			.show(ui, |ui| {
+				let rect = ui.max_rect();
+				ui.painter().hline(
+					rect.x_range().expand(14.0),
+					rect.bottom() - 0.5,
+					egui::Stroke::new(1.5, colors.accent),
+				);
+				ui.horizontal_centered(|ui| {
+					ui.spacing_mut().item_spacing.x = 10.0;
+					icons::inline(ui, icons::Icon::People, 16.0, colors.accent);
+					ui.label(design::semibold(ui, &banner_text, 13.0).color(colors.text_strong));
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						if ui
+							.add(
+								egui::Button::new(
+									egui::RichText::new("Exit Preview")
+										.size(12.0)
+										.color(colors.accent_text),
+								)
+								.fill(colors.accent)
+								.min_size(egui::vec2(0.0, 26.0)),
+							)
+							.clicked()
+						{
+							exit = true;
+						}
+					});
+				});
+			});
+		if exit {
+			self.view_as_role = None;
+			self.channel_cache.invalidate();
+		}
 	}
 
 	/// True when Voice Mode is enabled and the user is currently in an active (non-failed) call.
@@ -6129,8 +6192,18 @@ impl MessagingUi {
 			{
 				commands.push(command);
 			}
-			ui.disable();
+			if let Some((guild, role, name)) = self.server_settings.take_view_as_role()
+				&& self.server_settings.navigate_away(state)
+			{
+				self.guild = Some(guild);
+				self.view_as_role = Some((guild, role, name));
+				self.channel_cache.invalidate();
+			}
+			if self.server_settings.is_open() {
+				ui.disable();
+			}
 		}
+		self.show_view_as_role_banner(ui, state);
 		// Foreground confirmation handles Escape before background search/archive shortcuts.
 		self.confirm_friend_removal(&ctx, state, &mut commands);
 		if let Some(link) = self

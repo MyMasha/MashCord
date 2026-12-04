@@ -11,6 +11,22 @@ pub const MEMBER_CHANNEL_FEATURE: &str = "ENABLED_MODERATION_EXPERIENCE_FOR_NON_
 pub const MAX_TIMEOUT_SECONDS: u32 = 28 * 86_400;
 /// A ban deletes at most the member's last seven days of messages.
 pub const MAX_BAN_DELETE_SECONDS: u32 = 7 * 86_400;
+/// Bounded maximum bans accepted per guild bans response page.
+pub const MAX_BANS_PAGE: usize = 200;
+/// Documented Discord `X-Audit-Log-Reason` character limit.
+pub const MAX_AUDIT_LOG_REASON_CHARS: usize = 512;
+/// Encoded `X-Audit-Log-Reason` header cap in bytes.
+pub const MAX_AUDIT_LOG_REASON_BYTES: usize = 512;
+#[derive(Clone, PartialEq, Eq)]
+pub struct Ban {
+	pub user: User,
+	pub reason: Option<String>,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Bans {
+	pub guild: Id,
+	pub items: Vec<Ban>,
+}
 #[derive(Clone)]
 pub struct Emoji {
 	pub emoji: CustomEmoji,
@@ -95,6 +111,7 @@ impl Query {
 pub enum VoiceChange {
 	Move(Option<Id>),
 	Mute(bool),
+	Deafen(bool),
 }
 #[derive(Clone)]
 pub enum Action {
@@ -107,6 +124,7 @@ pub enum Action {
 	Integrations(crate::server_integrations::Action),
 	Invites(crate::server_invites::Action),
 	Roles(crate::server_roles::Action),
+	LoadBans,
 	LoadEmojis,
 	CreateEmoji {
 		name: String,
@@ -154,6 +172,18 @@ pub enum Action {
 	Ban {
 		user: Id,
 		delete_seconds: u32,
+		reason: Option<String>,
+	},
+	/// Bans any user ID from the Server Bans management tab (may not be a loaded member).
+	BanById {
+		user: Id,
+		delete_seconds: u32,
+		reason: Option<String>,
+	},
+	/// Removes an existing server ban, with an optional audit log reason.
+	Unban {
+		user: Id,
+		reason: Option<String>,
 	},
 	/// Times the member out for `seconds` from request admission; `None` removes it.
 	Timeout {
@@ -182,6 +212,7 @@ impl Action {
 		!matches!(
 			self,
 			Self::AuditLog(_)
+				| Self::LoadBans
 				| Self::LoadEmojis
 				| Self::LoadStickers
 				| Self::LoadMembers(_)
@@ -283,7 +314,20 @@ impl Action {
 			Self::Ban {
 				user,
 				delete_seconds,
-			} => user.0 != 0 && *delete_seconds <= MAX_BAN_DELETE_SECONDS,
+				reason,
+			}
+			| Self::BanById {
+				user,
+				delete_seconds,
+				reason,
+			} => {
+				user.0 != 0
+					&& *delete_seconds <= MAX_BAN_DELETE_SECONDS
+					&& reason.as_deref().is_none_or(valid_audit_reason)
+			}
+			Self::Unban { user, reason } => {
+				user.0 != 0 && reason.as_deref().is_none_or(valid_audit_reason)
+			}
 			Self::Timeout { user, seconds } => {
 				user.0 != 0
 					&& seconds.is_none_or(|seconds| (1..=MAX_TIMEOUT_SECONDS).contains(&seconds))
@@ -300,6 +344,8 @@ pub enum Result {
 	Integrations(crate::server_integrations::Snapshot),
 	Invites(crate::server_invites::Snapshot),
 	Roles(crate::server_roles::Result),
+	Bans(Bans),
+	Unbanned(Id),
 	Emojis(Emojis),
 	Stickers(Stickers),
 	Members(Members),
@@ -308,6 +354,11 @@ pub enum Result {
 	Kicked(Id),
 	Pruned(Option<u64>),
 	ChannelList(bool),
+}
+pub fn valid_audit_reason(reason: &str) -> bool {
+	reason.chars().count() <= MAX_AUDIT_LOG_REASON_CHARS
+		&& reason.len() <= MAX_AUDIT_LOG_REASON_CHARS * 4
+		&& !reason.chars().any(char::is_control)
 }
 pub fn valid_emoji_name(name: &str) -> bool {
 	(2..=32).contains(&name.len())
@@ -322,6 +373,33 @@ pub fn valid_sticker_fields(name: &str, description: &str, tags: &str) -> bool {
 		&& !description.chars().any(char::is_control)
 		&& (1..=200).contains(&tags.chars().count())
 		&& !tags.chars().any(char::is_control)
+}
+impl Ban {
+	pub fn bytes(&self) -> usize {
+		size_of::<Self>()
+			+ self.user.heap_bytes()
+			+ self.reason.as_ref().map_or(0, String::capacity)
+	}
+	pub fn valid(&self) -> bool {
+		self.user.id.0 != 0
+			&& self.user.heap_bytes() <= 1024
+			&& self.reason.as_deref().is_none_or(|reason| {
+				reason.chars().count() <= MAX_AUDIT_LOG_REASON_CHARS
+					&& reason.len() <= MAX_AUDIT_LOG_REASON_CHARS * 4
+			}) && self.bytes() <= 4096
+	}
+}
+impl Bans {
+	pub fn bytes(&self) -> usize {
+		self.items.iter().map(Ban::bytes).sum::<usize>()
+			+ self.items.capacity().saturating_sub(self.items.len()) * size_of::<Ban>()
+	}
+	pub fn valid(&self) -> bool {
+		self.guild.0 != 0
+			&& self.items.len() <= MAX_BANS_PAGE
+			&& self.bytes() <= MAX_BYTES
+			&& self.items.iter().all(Ban::valid)
+	}
 }
 impl Member {
 	pub fn bytes(&self) -> usize {
@@ -356,6 +434,7 @@ impl Result {
 				Self::Integrations(snapshot) => snapshot.bytes(),
 				Self::Roles(result) => result.bytes(),
 				Self::Invites(snapshot) => snapshot.bytes(),
+				Self::Bans(page) => page.bytes(),
 				Self::Emojis(page) => {
 					page.items.capacity() * size_of::<Emoji>()
 						+ page
@@ -390,6 +469,7 @@ impl Result {
 				Self::Integrations(snapshot) => snapshot.valid(),
 				Self::Roles(result) => result.valid(),
 				Self::Invites(snapshot) => snapshot.valid(),
+				Self::Bans(page) => page.valid(),
 				Self::Emojis(page) => {
 					page.items.len() <= crate::MAX_GUILD_EMOJIS
 						&& page.items.capacity() * size_of::<CustomEmoji>()
@@ -432,7 +512,7 @@ impl Result {
 				}
 				Self::Members(page) => page.valid(),
 				Self::Member(member) => member.valid(),
-				Self::Kicked(id) | Self::VoiceUpdated(id) => id.0 != 0,
+				Self::Kicked(id) | Self::Unbanned(id) | Self::VoiceUpdated(id) => id.0 != 0,
 				_ => true,
 			}
 	}

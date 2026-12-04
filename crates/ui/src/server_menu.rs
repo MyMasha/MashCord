@@ -182,6 +182,7 @@ impl ServerMenu {
 			|| state.can_open_role_settings(guild)
 			|| state.can_open_emoji_settings(guild)
 			|| state.can_open_integration_settings(guild)
+			|| state.can_open_ban_settings(guild)
 			|| state.can_open_audit_log_settings(guild)
 			|| state.can_open_member_settings(guild))
 			&& menu_row(

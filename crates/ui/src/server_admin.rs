@@ -13,12 +13,38 @@ struct Upload {
 	animated: bool,
 	texture: egui::TextureHandle,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AdminTab {
+	Emoji,
+	Members,
+	Bans,
+}
 enum Dialog {
-	Rename { id: Id, name: String },
-	Delete { id: Id, name: String },
-	Nickname { user: Id, name: String },
-	Kick { user: Id, name: String },
-	Prune { days: u8, counted: Option<u8> },
+	Rename {
+		id: Id,
+		name: String,
+	},
+	Delete {
+		id: Id,
+		name: String,
+	},
+	Nickname {
+		user: Id,
+		name: String,
+	},
+	Kick {
+		user: Id,
+		name: String,
+	},
+	Unban {
+		user: Id,
+		name: String,
+		reason: String,
+	},
+	Prune {
+		days: u8,
+		counted: Option<u8>,
+	},
 }
 #[derive(Default)]
 pub(super) struct Admin {
@@ -34,6 +60,11 @@ pub(super) struct Admin {
 	query: Query,
 	query_initialized: bool,
 	query_changed: Option<f64>,
+	ban_search: String,
+	ban_user_id: String,
+	ban_delete_choice: usize,
+	ban_reason: String,
+	ban_submitted: bool,
 	pub user_action: Option<user_menu::Action>,
 	pub message: Option<Id>,
 }
@@ -42,7 +73,7 @@ impl Admin {
 		self.preparing || self.uploading
 	}
 	pub fn has_changes(&self) -> bool {
-		self.preparing || !self.uploads.is_empty() || self.dialog_submitted
+		self.preparing || !self.uploads.is_empty() || self.dialog_submitted || self.ban_submitted
 	}
 	pub fn queue_files(&mut self, paths: Vec<std::path::PathBuf>) {
 		if self.preparing() {
@@ -108,8 +139,8 @@ impl Admin {
 			Ok(_) => self.error = Some("The selected images exceed the emoji upload limits."),
 		}
 	}
-	pub fn load(&mut self, state: &mut State, guild: Id, members: bool) -> Option<Command> {
-		if members && !self.query_initialized {
+	pub fn load(&mut self, state: &mut State, guild: Id, tab: AdminTab) -> Option<Command> {
+		if tab == AdminTab::Members && !self.query_initialized {
 			if state.server_admin.guild == Some(guild) {
 				self.query.clone_from(&state.server_admin.query);
 			}
@@ -118,19 +149,19 @@ impl Admin {
 		if state.server_admin.pending
 			|| (state.server_admin.guild == Some(guild)
 				&& (state.server_admin.error.is_some()
-					|| if members {
-						state.server_admin.members.is_some()
-					} else {
-						state.server_admin.emojis.is_some()
+					|| match tab {
+						AdminTab::Members => state.server_admin.members.is_some(),
+						AdminTab::Emoji => state.server_admin.emojis.is_some(),
+						AdminTab::Bans => state.server_admin.bans.is_some(),
 					})) {
 			return None;
 		}
 		state.request_server_admin(
 			guild,
-			if members {
-				Action::LoadMembers(self.query.clone())
-			} else {
-				Action::LoadEmojis
+			match tab {
+				AdminTab::Members => Action::LoadMembers(self.query.clone()),
+				AdminTab::Emoji => Action::LoadEmojis,
+				AdminTab::Bans => Action::LoadBans,
 			},
 		)
 	}
@@ -140,7 +171,7 @@ impl Admin {
 		ui: &mut egui::Ui,
 		state: &mut State,
 		guild: Id,
-		members: bool,
+		tab: AdminTab,
 		avatars: &mut Avatars,
 		profile: &mut crate::profiles::ProfileSession,
 		commands: &mut Vec<Command>,
@@ -162,6 +193,17 @@ impl Admin {
 				&& !matches!(self.dialog, Some(Dialog::Prune { .. }))
 			{
 				self.dialog = None;
+			}
+		}
+		if self.ban_submitted && !state.server_admin.pending {
+			self.ban_submitted = false;
+			if state.server_admin.error.is_none() {
+				self.ban_user_id.clear();
+				self.ban_reason.clear();
+				self.ban_delete_choice = 0;
+				if let Some(command) = state.request_server_admin(guild, Action::LoadBans) {
+					commands.push(command);
+				}
 			}
 		}
 		if !state.can_create_guild_emoji(guild) {
@@ -191,61 +233,91 @@ impl Admin {
 				self.uploading = false;
 			}
 		}
-		if members {
-			design::page_header(
-				ui,
-				"server-admin-members-server-members",
-				Some("server-members-header-subtitle"),
-				|ui| {
-					if state.can_prune_guild(guild)
-						&& ui
-							.add_enabled_ui(
-								!state.server_admin.pending && !state.server_admin.needs_refresh,
-								|ui| {
-									design::button(
-										ui,
-										"server-admin-members-prune",
-										design::ButtonKind::Outline,
-									)
-								},
-							)
+		match tab {
+			AdminTab::Members => {
+				design::page_header(
+					ui,
+					"server-admin-members-server-members",
+					Some("server-members-header-subtitle"),
+					|ui| {
+						if state.can_prune_guild(guild)
+							&& ui
+								.add_enabled_ui(
+									!state.server_admin.pending
+										&& !state.server_admin.needs_refresh,
+									|ui| {
+										design::button(
+											ui,
+											"server-admin-members-prune",
+											design::ButtonKind::Outline,
+										)
+									},
+								)
+								.inner
+								.clicked()
+						{
+							self.dialog = Some(Dialog::Prune {
+								days: 7,
+								counted: None,
+							});
+						}
+					},
+				);
+			}
+			AdminTab::Emoji => {
+				design::page_header(
+					ui,
+					"server-admin-emojis-emoji",
+					Some("server-admin-emojis-add-custom-emoji-that-anyone-can-use-in-this-server"),
+					|ui| {
+						if state.can_create_guild_emoji(guild)
+							&& ui
+								.add_enabled_ui(
+									!self.preparing()
+										&& self.uploads.is_empty() && !state.server_admin.pending
+										&& !state.server_admin.needs_refresh,
+									|ui| {
+										design::button(
+											ui,
+											"server-admin-emojis-upload-emoji",
+											design::ButtonKind::Primary,
+										)
+									},
+								)
+								.inner
+								.clicked()
+						{
+							self.queue_files(Vec::new());
+						}
+					},
+				);
+			}
+			AdminTab::Bans => {
+				design::page_header(
+					ui,
+					"Bans",
+					Some(
+						"Manage banned accounts, inspect reasons, unban users, or ban by Discord User ID.",
+					),
+					|ui| {
+						if ui
+							.add_enabled_ui(!state.server_admin.pending, |ui| {
+								design::button(
+									ui,
+									"server-admin-show-reload",
+									design::ButtonKind::Outline,
+								)
+							})
 							.inner
-							.clicked()
-					{
-						self.dialog = Some(Dialog::Prune {
-							days: 7,
-							counted: None,
-						});
-					}
-				},
-			);
-		} else {
-			design::page_header(
-				ui,
-				"server-admin-emojis-emoji",
-				Some("server-admin-emojis-add-custom-emoji-that-anyone-can-use-in-this-server"),
-				|ui| {
-					if state.can_create_guild_emoji(guild)
-						&& ui
-							.add_enabled_ui(
-								!self.preparing()
-									&& self.uploads.is_empty() && !state.server_admin.pending
-									&& !state.server_admin.needs_refresh,
-								|ui| {
-									design::button(
-										ui,
-										"server-admin-emojis-upload-emoji",
-										design::ButtonKind::Primary,
-									)
-								},
-							)
-							.inner
-							.clicked()
-					{
-						self.queue_files(Vec::new());
-					}
-				},
-			);
+							.clicked() && let Some(command) =
+							state.request_server_admin(guild, Action::LoadBans)
+						{
+							commands.push(command);
+							self.error = None;
+						}
+					},
+				);
+			}
 		}
 		if let Some(error) = state.server_admin.error.or(self.error) {
 			design::notice(ui, design::Level::Error, error);
@@ -256,20 +328,20 @@ impl Admin {
 				)
 				.clicked() && let Some(command) = state.request_server_admin(
 				guild,
-				if members {
-					Action::LoadMembers(self.query.clone())
-				} else {
-					Action::LoadEmojis
+				match tab {
+					AdminTab::Members => Action::LoadMembers(self.query.clone()),
+					AdminTab::Emoji => Action::LoadEmojis,
+					AdminTab::Bans => Action::LoadBans,
 				},
 			) {
 				commands.push(command);
 				self.error = None;
 			}
 		}
-		let loaded = if members {
-			state.server_admin.members.is_some()
-		} else {
-			state.server_admin.emojis.is_some()
+		let loaded = match tab {
+			AdminTab::Members => state.server_admin.members.is_some(),
+			AdminTab::Emoji => state.server_admin.emojis.is_some(),
+			AdminTab::Bans => state.server_admin.bans.is_some(),
 		};
 		// A first load sketches the list where it will appear; saves and reloads keep this line.
 		if state.server_admin.pending && (loaded || state.server_admin.saving) {
@@ -284,14 +356,224 @@ impl Admin {
 				));
 			});
 		}
-		ui.add_enabled_ui(!state.server_admin.needs_refresh, |ui| {
-			if members {
-				self.members(ui, state, guild, avatars, profile, commands);
-			} else {
-				self.emojis(ui, state, guild, avatars, profile);
-			}
+		ui.add_enabled_ui(!state.server_admin.needs_refresh, |ui| match tab {
+			AdminTab::Members => self.members(ui, state, guild, avatars, profile, commands),
+			AdminTab::Emoji => self.emojis(ui, state, guild, avatars, profile),
+			AdminTab::Bans => self.bans(ui, state, guild, avatars, profile, commands),
 		});
 		self.dialog(ui.ctx(), state, guild, commands);
+	}
+	fn bans(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		guild: Id,
+		avatars: &mut Avatars,
+		profile: &mut crate::profiles::ProfileSession,
+		commands: &mut Vec<Command>,
+	) {
+		let colors = design::palette(ui);
+		// Inline Ban User by ID form with BetterBanReasons presets.
+		design::group(ui, "Ban User by ID", |ui| {
+			ui.spacing_mut().item_spacing.y = 8.0;
+			let id_label = crate::dialog::label(ui, "Discord User ID");
+			crate::dialog::input(
+				ui,
+				egui::TextEdit::singleline(&mut self.ban_user_id)
+					.align(egui::Align2::LEFT_CENTER)
+					.hint_text("Enter numeric User ID (e.g. 123456789012345678)")
+					.char_limit(24)
+					.desired_width(f32::INFINITY),
+			)
+			.labelled_by(id_label.id);
+			let parsed_id = self
+				.ban_user_id
+				.trim()
+				.parse::<u64>()
+				.ok()
+				.filter(|&id| id != 0)
+				.map(Id);
+			crate::dialog::label(ui, "moderation-delete-history");
+			let history = &crate::moderation::HISTORY;
+			let selected_history = history
+				.get(self.ban_delete_choice)
+				.copied()
+				.unwrap_or(history[0]);
+			crate::design::Select::from_id_salt("server-bans-delete-history")
+				.selected_text(crate::i18n::translate(selected_history.1))
+				.width(ui.available_width().min(280.0))
+				.show_ui(ui, |ui| {
+					for (index, option) in history.iter().enumerate() {
+						ui.selectable_value(
+							&mut self.ban_delete_choice,
+							index,
+							crate::i18n::translate(option.1),
+						);
+					}
+				});
+			crate::moderation::ban_reason_picker(
+				ui,
+				"server-bans-ban-by-id-reason",
+				&mut self.ban_reason,
+			);
+			let can_submit = parsed_id.is_some_and(|user| state.can_ban_by_id(guild, user))
+				&& !state.server_admin.pending
+				&& !state.server_admin.needs_refresh
+				&& (state.demo
+					|| (state.gateway_connected
+						&& state.auth == client_core::auth::AuthState::Authenticated));
+			ui.horizontal(|ui| {
+				if ui
+					.add_enabled_ui(can_submit, |ui| {
+						design::button(ui, "Ban User", design::ButtonKind::Danger)
+					})
+					.inner
+					.clicked() && let Some(user) = parsed_id
+				{
+					let reason = (!self.ban_reason.trim().is_empty())
+						.then(|| self.ban_reason.trim().to_owned());
+					if let Some(command) = state.request_server_admin(
+						guild,
+						Action::BanById {
+							user,
+							delete_seconds: selected_history.0,
+							reason,
+						},
+					) {
+						commands.push(command);
+						self.ban_submitted = true;
+						self.error = None;
+					}
+				}
+				if !self.ban_user_id.trim().is_empty() && parsed_id.is_none() {
+					ui.label(
+						RichText::new("Enter a valid numeric Discord User ID.")
+							.size(12.0)
+							.color(colors.danger),
+					);
+				}
+			});
+		});
+		ui.add_space(16.0);
+		design::section(ui, "Banned Users", None);
+		let search_width = (ui.available_width() - 44.0).clamp(140.0, 360.0);
+		egui::Frame::new()
+			.stroke(egui::Stroke::new(1.0, colors.border))
+			.corner_radius(7)
+			.inner_margin(egui::Margin::symmetric(8, 5))
+			.show(ui, |ui| {
+				ui.horizontal(|ui| {
+					icons::inline(ui, icons::Icon::Search, 14.0, colors.muted);
+					ui.add(
+						egui::TextEdit::singleline(&mut self.ban_search)
+							.align(egui::Align2::LEFT_CENTER)
+							.frame(egui::Frame::NONE)
+							.font(egui::FontId::proportional(13.0))
+							.hint_text("Search banned users by username, ID, or reason...")
+							.desired_width(search_width)
+							.char_limit(100),
+					);
+				});
+			});
+		ui.add_space(10.0);
+		let Some(bans) = state.server_admin.bans.as_ref() else {
+			if state.server_admin.pending {
+				ui.horizontal(|ui| {
+					ui.spinner();
+					ui.weak("Loading bans...");
+				});
+			}
+			return;
+		};
+		let query = self.ban_search.trim().to_lowercase();
+		let matched: Vec<_> = bans
+			.items
+			.iter()
+			.filter(|entry| {
+				query.is_empty()
+					|| entry.user.name.to_lowercase().contains(&query)
+					|| entry.user.id.to_string().contains(&query)
+					|| entry
+						.reason
+						.as_deref()
+						.is_some_and(|r| r.to_lowercase().contains(&query))
+			})
+			.collect();
+		if matched.is_empty() {
+			design::card(ui, |ui| {
+				design::empty_state(
+					ui,
+					icons::Icon::ShieldWarning,
+					if bans.items.is_empty() {
+						"No banned users"
+					} else {
+						"No matching bans"
+					},
+					if bans.items.is_empty() {
+						"Users banned from this server will appear here."
+					} else {
+						"Try clearing or broadening your search filter."
+					},
+				);
+			});
+			return;
+		}
+		design::card(ui, |ui| {
+			for (index, entry) in matched.iter().enumerate() {
+				if index > 0 {
+					ui.separator();
+				}
+				ui.push_id(entry.user.id, |ui| {
+					ui.horizontal(|ui| {
+						let avatar = avatars.show(ui, &entry.user, 32.0, state.demo);
+						profile.person_click(ui, &avatar, None, &entry.user);
+						ui.vertical(|ui| {
+							ui.spacing_mut().item_spacing.y = 2.0;
+							ui.horizontal(|ui| {
+								ui.label(
+									design::medium(ui, &entry.user.name, 14.0)
+										.color(colors.text_strong),
+								);
+								ui.label(
+									RichText::new(format!("({})", entry.user.id))
+										.size(11.0)
+										.color(colors.muted),
+								);
+							});
+							let reason_text =
+								entry.reason.as_deref().unwrap_or("No reason provided");
+							ui.add(
+								egui::Label::new(RichText::new(reason_text).size(12.0).color(
+									if entry.reason.is_some() {
+										colors.text
+									} else {
+										colors.muted
+									},
+								))
+								.wrap(),
+							);
+						});
+						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+							if ui
+								.add_enabled_ui(
+									!state.server_admin.pending
+										&& state.can_unban_guild_member(guild, entry.user.id),
+									|ui| design::button(ui, "Unban", design::ButtonKind::Outline),
+								)
+								.inner
+								.clicked()
+							{
+								self.dialog = Some(Dialog::Unban {
+									user: entry.user.id,
+									name: entry.user.name.clone(),
+									reason: String::new(),
+								});
+							}
+						});
+					});
+				});
+			}
+		});
 	}
 	fn emojis(
 		&mut self,
@@ -1153,6 +1435,10 @@ impl Admin {
 				format!("Kick {name}?"),
 				"They can rejoin using a new invite.".to_owned(),
 			),
+			Dialog::Unban { name, .. } => (
+				format!("Unban {name}?"),
+				"This user will be able to rejoin the server with a new invite.".to_owned(),
+			),
 			Dialog::Prune { .. } => (
 				"Prune members".to_owned(),
 				"Removes inactive members who hold no additional roles.".to_owned(),
@@ -1183,6 +1469,18 @@ impl Admin {
 						.labelled_by(label.id);
 					}
 					Dialog::Delete { .. } | Dialog::Kick { .. } => {}
+					Dialog::Unban { reason, .. } => {
+						let label = crate::dialog::label(ui, "Audit log reason (optional)");
+						crate::dialog::input(
+							ui,
+							egui::TextEdit::singleline(reason)
+								.align(egui::Align2::LEFT_CENTER)
+								.hint_text("Optional reason for unbanning...")
+								.char_limit(model::server_admin::MAX_AUDIT_LOG_REASON_CHARS),
+						)
+						.labelled_by(label.id);
+						crate::moderation::sanitize_ban_reason(reason);
+					}
 					Dialog::Nickname { name, .. } => {
 						let label = crate::dialog::label(ui, "server-admin-dialog-nickname");
 						crate::dialog::input(
@@ -1298,6 +1596,20 @@ impl Admin {
 								.clicked()
 								{
 									action = Some(Action::Kick { user: *user });
+								}
+							},
+						);
+					}
+					Dialog::Unban { user, reason, .. } => {
+						ui.add_enabled_ui(
+							ready && state.can_unban_guild_member(guild, *user),
+							|ui| {
+								if crate::dialog::action(ui, "Unban", kind).clicked() {
+									action = Some(Action::Unban {
+										user: *user,
+										reason: (!reason.trim().is_empty())
+											.then(|| reason.trim().to_owned()),
+									});
 								}
 							},
 						);

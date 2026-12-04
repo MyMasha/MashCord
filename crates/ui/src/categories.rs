@@ -53,6 +53,7 @@ struct CacheKey {
 	hide_muted: bool,
 	relationships: u64,
 	requests_collapsed: bool,
+	view_as_role: Option<Id>,
 	/// Threads leave the list once their archive window passes, without any event.
 	minute: i64,
 }
@@ -231,6 +232,7 @@ fn rows<'a>(
 		collapsed,
 		show_hidden,
 		requests_collapsed,
+		None,
 		ThreadRules {
 			now: now_ms(),
 			hide_muted: false,
@@ -252,6 +254,7 @@ struct ThreadRules {
 	hide_muted: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rows_at<'a>(
 	state: &'a State,
 	scope: Scope,
@@ -259,6 +262,7 @@ fn rows_at<'a>(
 	collapsed: &BTreeSet<Id>,
 	show_hidden: bool,
 	requests_collapsed: bool,
+	preview_role: Option<(Id, Id)>,
 	rules: ThreadRules,
 ) -> Vec<Row<'a>> {
 	let guild = scope.guild();
@@ -271,10 +275,14 @@ fn rows_at<'a>(
 	let category_ids: BTreeSet<_> = categories.iter().map(|c| c.id).collect();
 	let mut groups: BTreeMap<Option<Id>, Vec<&Channel>> = BTreeMap::new();
 	let admitted = |c: &Channel| {
-		scope.admits(c, state)
-			&& (show_hidden || state.can_view(c.id))
-			&& !roster.lifted(c.id)
-			&& state.channel_listed(c)
+		let visible = if let Some((preview_guild, preview_role_id)) = preview_role
+			&& c.guild == Some(preview_guild)
+		{
+			state.role_can_view(preview_guild, preview_role_id, c.id)
+		} else {
+			show_hidden || state.can_view(c.id)
+		};
+		scope.admits(c, state) && visible && !roster.lifted(c.id) && state.channel_listed(c)
 	};
 	// Threads appear only beneath their parents, following Discord's relevance rules.
 	let mut threads = guild.map_or_else(BTreeMap::new, |guild| {
@@ -602,6 +610,10 @@ impl MessagingUi {
 		let scope = Scope::of(self.guild);
 		let shortcuts_available = self.shortcuts_available(state);
 		let now = now_ms();
+		let preview_role = self
+			.view_as_role
+			.as_ref()
+			.and_then(|(guild, role, _)| (Some(*guild) == self.guild).then_some((*guild, *role)));
 		let key = CacheKey {
 			generation: state.generation,
 			revision: state.channel_list_revision(),
@@ -612,6 +624,7 @@ impl MessagingUi {
 			hide_muted,
 			relationships: state.relationship_view(),
 			requests_collapsed: self.message_requests_collapsed,
+			view_as_role: preview_role.map(|(_, role)| role),
 			minute: now / 60_000,
 		};
 		if self.channel_cache.key != Some(key) {
@@ -646,6 +659,7 @@ impl MessagingUi {
 				&collapsed,
 				self.show_hidden_channels,
 				self.message_requests_collapsed,
+				preview_role,
 				ThreadRules { now, hide_muted },
 			);
 			if hide_muted {

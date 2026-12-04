@@ -357,8 +357,29 @@ pub fn execute_admin(
 			}
 			Outcome::Member(member)
 		}
+		Action::LoadBans => Outcome::Bans(state.server_admin.bans.clone().unwrap_or_else(|| {
+			model::server_admin::Bans {
+				guild,
+				items: vec![model::server_admin::Ban {
+					user: model::User {
+						primary_guild: None,
+						cosmetics: None,
+						id: Id(9501),
+						name: "synthetic-banned".into(),
+						avatar: None,
+						discriminator: 0,
+						kind: Default::default(),
+						webhook: false,
+					},
+					reason: Some("Spam / Scam".into()),
+				}],
+			}
+		})),
 		Action::Voice { user, .. } => Outcome::VoiceUpdated(user),
-		Action::Kick { user } | Action::Ban { user, .. } => Outcome::Kicked(user),
+		Action::Kick { user } | Action::Ban { user, .. } | Action::BanById { user, .. } => {
+			Outcome::Kicked(user)
+		}
+		Action::Unban { user, .. } => Outcome::Unbanned(user),
 		Action::Prune { .. } => Outcome::Pruned(Some(0)),
 		Action::ShowMembers { enabled } => Outcome::ChannelList(enabled),
 	};

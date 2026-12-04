@@ -20,12 +20,75 @@ const TIMEOUTS: [(u32, &str); 7] = [
 	(0, "moderation-remove-timeout"),
 ];
 /// Seconds of the member's recent messages that a ban deletes.
-const HISTORY: [(u32, &str); 4] = [
+pub(crate) const HISTORY: [(u32, &str); 4] = [
 	(0, "moderation-delete-none"),
 	(3600, "moderation-delete-hour"),
 	(86_400, "moderation-delete-day"),
 	(604_800, "moderation-delete-week"),
 ];
+/// Built-in `BetterBanReasons` presets shared by the ban confirmation dialog and Server Bans tab.
+pub(crate) const BAN_REASON_PRESETS: [&str; 4] = [
+	"Spam / Scam",
+	"Harassment",
+	"NSFW / Policy Violation",
+	"Raid / Alt Account",
+];
+
+/// Enforces Discord's 512-character audit log reason limit and strips control characters.
+pub(crate) fn sanitize_ban_reason(reason: &mut String) {
+	if reason.chars().any(char::is_control) {
+		reason.retain(|ch| !ch.is_control());
+	}
+	if reason.chars().count() > model::server_admin::MAX_AUDIT_LOG_REASON_CHARS {
+		*reason = reason
+			.chars()
+			.take(model::server_admin::MAX_AUDIT_LOG_REASON_CHARS)
+			.collect();
+	}
+}
+
+/// Renders `BetterBanReasons` quick-select presets and a custom reason input capped at 512 chars.
+pub(crate) fn ban_reason_picker(ui: &mut egui::Ui, id_salt: &str, reason: &mut String) {
+	let colors = crate::design::palette(ui);
+	ui.push_id(id_salt, |ui| {
+		crate::dialog::label(ui, "Reason (optional)");
+		ui.horizontal_wrapped(|ui| {
+			ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+			for preset in BAN_REASON_PRESETS {
+				let selected = reason == preset;
+				let button =
+					egui::Button::new(egui::RichText::new(preset).size(12.0).color(if selected {
+						colors.text_strong
+					} else {
+						colors.text
+					}))
+					.min_size(egui::vec2(0.0, 26.0))
+					.selected(selected);
+				if ui.add(button).clicked() {
+					*reason = preset.to_owned();
+				}
+			}
+		});
+		crate::dialog::input(
+			ui,
+			egui::TextEdit::singleline(reason)
+				.align(egui::Align2::LEFT_CENTER)
+				.hint_text("Custom ban reason (up to 512 characters)...")
+				.char_limit(model::server_admin::MAX_AUDIT_LOG_REASON_CHARS)
+				.desired_width(f32::INFINITY),
+		);
+		sanitize_ban_reason(reason);
+		let chars = reason.chars().count();
+		ui.label(
+			egui::RichText::new(format!(
+				"{chars}/{}",
+				model::server_admin::MAX_AUDIT_LOG_REASON_CHARS
+			))
+			.size(11.0)
+			.color(colors.muted),
+		);
+	});
+}
 
 impl Kind {
 	fn options(self) -> &'static [(u32, &'static str)] {
@@ -36,7 +99,7 @@ impl Kind {
 		}
 	}
 	/// The request for `user` with the option at `choice` selected.
-	pub(crate) fn action(self, user: Id, choice: usize) -> Action {
+	pub(crate) fn action(self, user: Id, choice: usize, reason: Option<String>) -> Action {
 		let seconds = self.options().get(choice).map_or(0, |option| option.0);
 		match self {
 			Self::Timeout => Action::Timeout {
@@ -47,6 +110,9 @@ impl Kind {
 			Self::Ban => Action::Ban {
 				user,
 				delete_seconds: seconds,
+				reason: reason
+					.map(|value| value.trim().to_owned())
+					.filter(|value| !value.is_empty()),
 			},
 		}
 	}
@@ -65,6 +131,7 @@ struct Target {
 	user: User,
 	kind: Kind,
 	choice: usize,
+	reason: String,
 	generation: u64,
 }
 
@@ -90,6 +157,7 @@ impl Moderation {
 				user,
 				kind,
 				choice: 0,
+				reason: String::new(),
 				generation: state.generation,
 			}),
 			..Self::default()
@@ -123,7 +191,8 @@ impl Moderation {
 			return;
 		}
 		let (guild, kind) = (target.guild, target.kind);
-		let action = kind.action(target.user.id, target.choice);
+		let preview_action =
+			kind.action(target.user.id, target.choice, Some(target.reason.clone()));
 		let ready = !self.submitted
 			&& !self.uncertain
 			&& !state.server_admin.pending
@@ -132,8 +201,8 @@ impl Moderation {
 			&& (state.demo
 				|| (state.gateway_connected
 					&& state.auth == client_core::auth::AuthState::Authenticated))
-			&& state.server_admin_action_allowed(guild, &action);
-		let confirm = match &action {
+			&& state.server_admin_action_allowed(guild, &preview_action);
+		let confirm = match &preview_action {
 			Action::Timeout { seconds: None, .. } => "server-admin-dialog-save",
 			Action::Timeout { .. } => "moderation-confirm-timeout",
 			Action::Ban { .. } => "moderation-confirm-ban",
@@ -147,10 +216,11 @@ impl Moderation {
 		let title = crate::i18n::translate_args(kind.menu_key(), &[("name", &target.user.name)]);
 		let error = self.error;
 		let choice = &mut target.choice;
+		let reason = &mut target.reason;
 		let (mut confirmed, mut cancelled) = (false, false);
 		let response = crate::dialog::Dialog::new("member-moderation", title)
 			.subtitle(crate::i18n::translate(detail))
-			.width(440.0)
+			.width(460.0)
 			.danger()
 			.show(ctx, |d| {
 				d.content(|ui| {
@@ -171,6 +241,9 @@ impl Moderation {
 								}
 							});
 					}
+					if kind == Kind::Ban {
+						ban_reason_picker(ui, "member-moderation-ban-reason", reason);
+					}
 					if let Some(error) = error {
 						crate::dialog::notice(ui, crate::dialog::Level::Error, error);
 					}
@@ -189,6 +262,7 @@ impl Moderation {
 					.clicked();
 				});
 			});
+		let action = kind.action(target.user.id, target.choice, Some(target.reason.clone()));
 		if confirmed && let Some(command) = state.request_server_admin(guild, action) {
 			commands.push(command);
 			self.submitted = true;
@@ -339,7 +413,8 @@ pub(crate) mod tests {
 			action,
 			Action::Ban {
 				user: Id(77),
-				delete_seconds: 0
+				delete_seconds: 0,
+				reason: None,
 			}
 		));
 		h.deliver(request, Err(Failure::Forbidden));
@@ -363,5 +438,53 @@ pub(crate) mod tests {
 		h.deliver(request, Ok(model::server_admin::Result::Kicked(Id(77))));
 		assert!(h.frame(vec![]).is_empty(), "a completed ban closes");
 		assert!(!h.state.server_admin.pending && h.state.server_admin.guild.is_none());
+	}
+
+	#[test]
+	fn better_ban_reasons_preset_selection_and_512_char_bound() {
+		let (state, mika) = owned_server_with_member();
+		let mut h = Harness {
+			ctx: egui::Context::default(),
+			state,
+			view: Moderation::default(),
+			commands: vec![],
+		};
+		h.view.open(Id(10), mika, Kind::Ban, &h.state);
+
+		// Click the "Spam / Scam" BetterBanReasons preset in the ban dialog.
+		let text = h.frame(vec![]);
+		let (_, preset_rect) = text
+			.iter()
+			.find(|(text, _)| text == "Spam / Scam")
+			.expect("expected Spam / Scam preset button");
+		for pressed in [true, false] {
+			h.frame(vec![
+				Event::PointerMoved(preset_rect.center()),
+				Event::PointerButton {
+					pos: preset_rect.center(),
+					button: PointerButton::Primary,
+					pressed,
+					modifiers: Modifiers::NONE,
+				},
+			]);
+		}
+		let (_, _, action) = h.confirm("Ban").unwrap();
+		assert!(matches!(
+			action,
+			Action::Ban {
+				user: Id(77),
+				delete_seconds: 0,
+				reason: Some(ref r),
+			} if r == "Spam / Scam"
+		));
+
+		// Verify 512-char bound and control character stripping.
+		let mut overlong = format!("{}\n\r\t{}", "a".repeat(520), "tail");
+		sanitize_ban_reason(&mut overlong);
+		assert_eq!(
+			overlong.chars().count(),
+			model::server_admin::MAX_AUDIT_LOG_REASON_CHARS
+		);
+		assert!(!overlong.chars().any(char::is_control));
 	}
 }

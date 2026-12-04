@@ -46,6 +46,7 @@ pub(super) struct RolesUi {
 	members_requested: bool,
 	adding_members: bool,
 	preview_tab: Option<Tab>,
+	pub view_as_role_requested: Option<(Id, Id, String)>,
 }
 impl RolesUi {
 	pub fn preview_editor(&mut self, permissions: bool) {
@@ -445,6 +446,8 @@ impl RolesUi {
 		};
 		let query = self.search.to_lowercase();
 		let count = catalog.items.iter().filter(|role| role.id != guild).count();
+		let name_col = (width * 0.36).max(110.0);
+		let count_col = (width - name_col - 260.0).clamp(48.0, 110.0);
 		ui.horizontal(|ui| {
 			fixed_label(
 				ui,
@@ -452,13 +455,13 @@ impl RolesUi {
 					"{} — {count}",
 					crate::i18n::translate("server-roles-list-roles-2")
 				),
-				width * 0.52,
+				name_col,
 				true,
 			);
 			fixed_label(
 				ui,
 				&crate::i18n::translate("server-roles-list-members"),
-				members_heading_width(width),
+				count_col,
 				true,
 			);
 		});
@@ -475,7 +478,7 @@ impl RolesUi {
 						} else {
 							rgb(role.colors.primary)
 						};
-						let name_width = width * 0.52;
+						let name_width = name_col;
 						let (rect, response) = ui.allocate_exact_size(
 							egui::vec2(name_width, ROLE_ROW),
 							egui::Sense::click_and_drag(),
@@ -529,9 +532,19 @@ impl RolesUi {
 								|| crate::i18n::translate("server-roles-list-unknown"),
 								|count| count.to_string(),
 							),
-							member_count_width(width),
+							count_col,
 							false,
 						);
+						if ui
+							.add(
+								egui::Button::new("View Server as Role")
+									.min_size(egui::vec2(0.0, 28.0)),
+							)
+							.on_hover_text("Preview channel visibility locally with this role")
+							.clicked()
+						{
+							self.view_as_role_requested = Some((guild, role.id, role.name.clone()));
+						}
 						if boxed_icon(ui, icons::Icon::Pencil, "server-roles-list-edit-role-2")
 							.clicked()
 						{
@@ -540,6 +553,11 @@ impl RolesUi {
 						let menu =
 							boxed_icon(ui, icons::Icon::More, "server-roles-list-role-actions");
 						egui::Popup::menu(&menu).show(|ui| {
+							if ui.button("View Server as Role").clicked() {
+								self.view_as_role_requested =
+									Some((guild, role.id, role.name.clone()));
+								ui.close();
+							}
 							if ui
 								.button(crate::i18n::translate("server-roles-list-edit-role-2"))
 								.clicked()
@@ -664,6 +682,7 @@ impl RolesUi {
 			return;
 		};
 		let role = draft.id;
+		let role_name = draft.name.clone();
 		let colors = design::palette(ui);
 		let width = ui.available_width();
 		ui.horizontal(|ui| {
@@ -672,11 +691,17 @@ impl RolesUi {
 				&format!(
 					"{} — {}",
 					crate::i18n::translate("server-roles-editor-edit-role"),
-					draft.name
+					role_name
 				),
-				(width - 40.0).max(80.0),
+				(width - 210.0).max(80.0),
 				true,
 			);
+			if ui
+				.add(egui::Button::new("View Server as Role").min_size(egui::vec2(0.0, 28.0)))
+				.clicked()
+			{
+				self.view_as_role_requested = Some((guild, role, role_name.clone()));
+			}
 			if state.can_delete_guild_role(guild, role) {
 				let button = icons::button(
 					ui,
@@ -2013,5 +2038,128 @@ mod tests {
 			assert!(design::contrast(check, fill) >= 4.5);
 			output.drop_without_applying_deltas();
 		}
+	}
+
+	#[test]
+	fn view_as_role_button_banner_visibility_and_cleanup_on_guild_change() {
+		let ctx = egui::Context::default();
+		let mut state = fixture();
+		let guild = state.guilds[0].id;
+		let mut editor = RolesUi::default();
+		let mut commands = Vec::new();
+
+		// 1) Clicking "View Server as Role" in Server Settings > Roles selects the role for local preview.
+		let point = frame(
+			&ctx,
+			&mut editor,
+			&mut state,
+			&mut commands,
+			vec![],
+			false,
+			"View Server as Role",
+		)
+		.expect("View Server as Role button should render on role row");
+		frame(
+			&ctx,
+			&mut editor,
+			&mut state,
+			&mut commands,
+			click(point),
+			false,
+			"View Server as Role",
+		);
+		let preview = editor
+			.view_as_role_requested
+			.take()
+			.expect("clicking View Server as Role must record preview request");
+		assert_eq!(preview, (guild, Id(900), "Manager".to_owned()));
+
+		// 2) Local role visibility calculation respects role bits & channel overwrites without mutating state.
+		let channel_id = state
+			.channels
+			.iter()
+			.find(|c| c.guild == Some(guild) && c.kind == 0)
+			.unwrap()
+			.id;
+		state.permissions.channels.insert(
+			channel_id,
+			p::Channel {
+				id: channel_id,
+				guild,
+				overwrites: Some(vec![]),
+			},
+		);
+		assert!(state.role_can_view(guild, Id(900), channel_id));
+		assert!(!state.role_can_view(guild, Id(901), channel_id));
+
+		// 3) Top banner displays "Viewing server as @Manager — Local preview" and "Exit Preview".
+		let mut messaging = crate::MessagingUi::default();
+		messaging.guild = Some(guild);
+		messaging.view_as_role = Some(preview.clone());
+		let banner_ctx = egui::Context::default();
+		let output = banner_ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(900.0, 200.0),
+				)),
+				..Default::default()
+			},
+			|ui| messaging.show_view_as_role_banner(ui, &state),
+		);
+		assert!(
+			output.shapes.iter().any(|s| find_text(
+				&s.shape,
+				"Viewing server as @Manager — Local preview"
+			)
+			.is_some()),
+			"expected View as Role preview banner text"
+		);
+		let exit_pos = output
+			.shapes
+			.iter()
+			.find_map(|s| find_text(&s.shape, "Exit Preview"))
+			.expect("expected Exit Preview button");
+		output.drop_without_applying_deltas();
+
+		// Clicking Exit Preview clears view_as_role.
+		let output = banner_ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(900.0, 200.0),
+				)),
+				events: click(exit_pos),
+				..Default::default()
+			},
+			|ui| messaging.show_view_as_role_banner(ui, &state),
+		);
+		output.drop_without_applying_deltas();
+		assert!(messaging.view_as_role.is_none());
+
+		// 4) Switching guild automatically clears view_as_role.
+		messaging.view_as_role = Some(preview.clone());
+		messaging.guild = Some(Id(guild.0 + 1));
+		let output = banner_ctx.run_ui(egui::RawInput::default(), |ui| {
+			messaging.show_view_as_role_banner(ui, &state);
+		});
+		output.drop_without_applying_deltas();
+		assert!(
+			messaging.view_as_role.is_none(),
+			"switching guild must clear View as Role preview"
+		);
+
+		// 5) Logging out automatically clears view_as_role.
+		messaging.guild = Some(guild);
+		messaging.view_as_role = Some(preview);
+		state.user = None;
+		let output = banner_ctx.run_ui(egui::RawInput::default(), |ui| {
+			messaging.show_view_as_role_banner(ui, &state);
+		});
+		output.drop_without_applying_deltas();
+		assert!(
+			messaging.view_as_role.is_none(),
+			"logging out must clear View as Role preview"
+		);
 	}
 }
