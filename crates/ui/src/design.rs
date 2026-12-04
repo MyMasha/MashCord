@@ -413,7 +413,9 @@ pub fn default_window_effects() -> (bool, u8, u8) {
 
 /// Relative glyph scale shared by standard icon controls. Custom paint/layout geometry is unchanged.
 pub fn icon_scale() -> f32 {
-	f32::from(EXTENSION_STYLE.get().icon_size.unwrap_or(20)) / 20.0
+	let mut style = EXTENSION_STYLE.get();
+	crate::css_theme::apply_active_style(&mut style);
+	f32::from(style.icon_size.unwrap_or(20)) / 20.0
 }
 
 pub fn window_effects() -> (bool, u8, u8) {
@@ -421,7 +423,8 @@ pub fn window_effects() -> (bool, u8, u8) {
 	if !defaults.0 {
 		return defaults;
 	}
-	let style = EXTENSION_STYLE.get();
+	let mut style = EXTENSION_STYLE.get();
+	crate::css_theme::apply_active_style(&mut style);
 	(
 		defaults.0 && style.transparency_blur.unwrap_or(true),
 		style.transparency.unwrap_or(defaults.1),
@@ -847,6 +850,7 @@ pub fn theme_sets_accent(dark: bool) -> bool {
 	EXTENSION_THEME
 		.get()
 		.is_some_and(|palettes| palettes[usize::from(dark)].colors[ACCENT_FIELD].is_some())
+		|| crate::css_theme::active_sets_accent(dark)
 }
 /// Resolve theme and accent colors before applying desktop opacity.
 fn resolved_colors(dark: bool, variant: Variant) -> Palette {
@@ -857,11 +861,11 @@ fn resolved_colors(dark: bool, variant: Variant) -> Palette {
 		themed_accent = theme.colors[ACCENT_FIELD].is_some();
 		palette = recolor(palette, theme);
 	}
-	if themed_accent {
-		palette
-	} else {
-		customize(palette, primary_color())
+	if !themed_accent {
+		palette = customize(palette, primary_color());
 	}
+	crate::css_theme::apply_active_overlay(&mut palette, dark);
+	palette
 }
 pub fn colors(dark: bool, variant: Variant) -> Palette {
 	let mut palette = resolved_colors(dark, variant);
@@ -889,7 +893,7 @@ pub fn colors(dark: bool, variant: Variant) -> Palette {
 	palette
 }
 
-fn accent_text_for(accent: Color32) -> Color32 {
+pub(crate) fn accent_text_for(accent: Color32) -> Color32 {
 	if contrast(Color32::WHITE, accent) >= 4.5 {
 		Color32::WHITE
 	} else {
@@ -908,7 +912,7 @@ fn customize(mut palette: Palette, primary: Option<[u8; 3]>) -> Palette {
 	palette
 }
 /// Whichever of a light or dark tint of `base` reads better against `background`.
-fn readable_tint(base: Color32, background: Color32) -> Color32 {
+pub(crate) fn readable_tint(base: Color32, background: Color32) -> Color32 {
 	let light = base.lerp_to_gamma(Color32::WHITE, 0.55);
 	let dark = base.lerp_to_gamma(Color32::BLACK, 0.45);
 	if contrast(light, background) >= contrast(dark, background) {
@@ -1131,7 +1135,8 @@ pub fn apply(ctx: &egui::Context) {
 	ctx.add_plugin(ClickableCursor);
 	crate::select::install(ctx);
 	let variant = variant();
-	let metrics = EXTENSION_STYLE.get();
+	let mut metrics = EXTENSION_STYLE.get();
+	crate::css_theme::apply_active_style(&mut metrics);
 	let item_spacing = metrics.item_spacing.unwrap_or([8, 8]);
 	let button_padding = metrics.button_padding.unwrap_or([12, 6]);
 	for theme in [egui::Theme::Dark, egui::Theme::Light] {
@@ -2034,7 +2039,7 @@ pub(crate) fn luminance(c: Color32) -> f32 {
 	};
 	0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
 }
-fn contrast(a: Color32, b: Color32) -> f32 {
+pub(crate) fn contrast(a: Color32, b: Color32) -> f32 {
 	let (l1, l2) = (luminance(a) + 0.05, luminance(b) + 0.05);
 	l1.max(l2) / l1.min(l2)
 }
