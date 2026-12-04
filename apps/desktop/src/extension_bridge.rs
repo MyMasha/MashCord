@@ -1646,13 +1646,15 @@ impl Bridge {
 				continue;
 			};
 			// Bundled starters always take precedence over stale cached catalog metadata so
-			// enabling any built-in plugin or theme uses its embedded package directly.
+			// enabling any built-in plugin or theme uses its embedded package directly,
+			// while retaining any verified catalog preview thumbnail.
+			let catalog_preview = entries.get(id).and_then(|entry| entry.preview.clone());
 			entries.insert(
 				id.clone(),
 				ExtensionEntry {
 					manifest: manifest.clone(),
 					description: starter.description.into(),
-					preview: None,
+					preview: catalog_preview,
 					theme_preview: starter.theme.clone(),
 					cover_image: starter.cover_image.clone(),
 					local_theme: false,
@@ -1681,7 +1683,10 @@ impl Bridge {
 				description: available.map_or_else(String::new, |entry| entry.description.clone()),
 				preview: available.and_then(|entry| entry.preview.clone()),
 				theme_preview: installed.theme.clone(),
-				cover_image: installed.cover_image.clone(),
+				cover_image: installed
+					.cover_image
+					.clone()
+					.or_else(|| available.and_then(|entry| entry.cover_image.clone())),
 				local_theme: installed.local_theme,
 				sha256: available
 					.map_or_else(|| installed.sha256.clone(), |entry| entry.sha256.clone()),
