@@ -252,6 +252,21 @@ impl State {
 			request,
 		})))
 	}
+	/// Fetches `channel`'s recent page into the dormant resident cache without changing `selected`,
+	/// for a split-view pane displaying a thread or second conversation side-by-side.
+	pub fn preload_split_channel(&mut self, channel: Id, now: Instant) -> Option<Command> {
+		if !self.preloadable(channel) {
+			return None;
+		}
+		let version = self.channel(channel)?.last_message;
+		let request = self.preload.conversations.admit(channel, version, now)?;
+		Some(Command::Prefetch(Box::new(Command::History {
+			channel,
+			before: None,
+			after: None,
+			request,
+		})))
+	}
 	/// Call once per frame with the person under the pointer and the one pressed, if any, each
 	/// with the server context their card would open in.
 	pub fn preload_profile(

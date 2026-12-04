@@ -1180,7 +1180,19 @@ impl MessagingUi {
 										self.preload.conversation(&avatar, || Some(channel.id));
 									}
 									if enabled && avatar.clicked() {
-										selected = Some(channel.id);
+										if ui.input(|i| i.modifiers.shift)
+											&& self
+												.power_modules
+												.is_enabled(model::PowerModuleId::DualChat)
+										{
+											self.split_view.open(
+												channel.id,
+												crate::split_view::SplitKind::DualChat,
+												state.generation,
+											);
+										} else {
+											selected = Some(channel.id);
+										}
 									}
 								} else if let Some(user) = channel.recipients.first() {
 									let avatar =
@@ -1230,7 +1242,19 @@ impl MessagingUi {
 										self.preload.conversation(&avatar, || Some(channel.id));
 									}
 									if enabled && avatar.clicked() {
-										selected = Some(channel.id);
+										if ui.input(|i| i.modifiers.shift)
+											&& self
+												.power_modules
+												.is_enabled(model::PowerModuleId::DualChat)
+										{
+											self.split_view.open(
+												channel.id,
+												crate::split_view::SplitKind::DualChat,
+												state.generation,
+											);
+										} else {
+											selected = Some(channel.id);
+										}
 									}
 								} else {
 									design::avatar(&mut inner, &channel.name, 32.0);
@@ -1520,7 +1544,27 @@ impl MessagingUi {
 								self.preload.conversation(&response, || Some(channel.id));
 							}
 							if enabled && response.clicked() {
-								selected = Some(channel.id);
+								if ui.input(|i| i.modifiers.shift)
+									&& matches!(channel.kind, 10..=12)
+								{
+									self.split_view.open(
+										channel.id,
+										crate::split_view::SplitKind::Thread,
+										state.generation,
+									);
+								} else if ui.input(|i| i.modifiers.shift)
+									&& channel.supports_text() && self
+									.power_modules
+									.is_enabled(model::PowerModuleId::DualChat)
+								{
+									self.split_view.open(
+										channel.id,
+										crate::split_view::SplitKind::DualChat,
+										state.generation,
+									);
+								} else {
+									selected = Some(channel.id);
+								}
 							}
 							if !enabled
 								&& response.clicked() && let Some(url) = external

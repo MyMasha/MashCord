@@ -108,6 +108,15 @@ impl State {
 	pub fn resident_window_count(&self) -> usize {
 		self.resident.entries.len()
 	}
+	/// Inspect a conversation's loaded timeline without changing `selected`.
+	/// Returns the active timeline when `channel` is selected, or an eligible dormant resident
+	/// window otherwise.
+	pub fn resident_messages(&self, channel: Id) -> Option<&Timeline> {
+		if self.selected == Some(channel) {
+			return self.can_read_history(channel).then_some(&self.timeline);
+		}
+		self.resident_timeline(channel)
+	}
 	/// Inspect an eligible dormant window without changing the active conversation.
 	pub(crate) fn resident_timeline(&self, channel: Id) -> Option<&Timeline> {
 		let current = self

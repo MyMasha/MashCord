@@ -59,6 +59,7 @@ pub enum Action {
 		assigned: bool,
 	},
 	Shortcut(Intent),
+	OpenSplit(model::Id),
 	/// Opens the timeout, kick or ban confirmation for a server member.
 	Moderate {
 		guild: model::Id,
@@ -77,6 +78,7 @@ pub(super) fn prepare(action: Action, state: &mut State) -> Option<Command> {
 		Action::Note(_)
 		| Action::Nickname(_)
 		| Action::Shortcut(_)
+		| Action::OpenSplit(_)
 		| Action::Mention(_)
 		| Action::Message(_)
 		| Action::StartCall(_)
@@ -353,6 +355,12 @@ pub(super) fn contents(
 	}
 	ui.separator();
 	if let Some(dm) = dm {
+		if crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::DualChat)
+			&& ui.button("Open in Split View").clicked()
+		{
+			*action = Some(Action::OpenSplit(dm.id));
+			ui.close();
+		}
 		if let Some(view) = view {
 			let pinned = view.contains(Shortcut::Pinned, dm.id);
 			if ui

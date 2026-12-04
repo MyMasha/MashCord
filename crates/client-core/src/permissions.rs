@@ -753,6 +753,13 @@ impl State {
 			&& self.freshness != Freshness::Unavailable
 			&& self.can_compose(channel)
 	}
+	/// Whether sending to `channel` is currently allowed, including when `channel` is open in a
+	/// side-by-side split pane while another conversation remains `self.selected`.
+	pub fn can_send_to(&self, channel: Id) -> bool {
+		self.auth == AuthState::Authenticated
+			&& (self.selected != Some(channel) || self.freshness != Freshness::Unavailable)
+			&& self.can_compose(channel)
+	}
 	/// Permission-only composer availability, including while drafting offline.
 	pub fn can_compose(&self, channel: Id) -> bool {
 		self.channel(channel)
