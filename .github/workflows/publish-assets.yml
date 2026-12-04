@@ -153,13 +153,13 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — MashKrisp Dual-AI Studio Noise Suppression
+          NOTES="## MashCord ${TAG} — Official Discord Theme, Modular Custom CSS, Multi-Screen Pop-out & Native Power Modules
 
           ### Nouveautés principales
-          - **Moteur de suppression de bruit IA temps réel Dual-AI (v3)** (\`mashcord-noise-suppressor\`, 100 % Rust pur, zéro télémétrie, lock-free) :
-            - Mode **Équilibré (Faible CPU)** : RNNoise (\`nnnoiseless 0.5.2\`) + passe-haut Butterworth 75 Hz (~0.13 ms/trame).
-            - Mode **Maximum (IA Studio / MashKrisp)** : séparation continue DeepFilterNet3 48 kHz (\`deep-filter-rt 0.2.0\` / \`tract\`) + filet de sécurité consonnes RNNoise aligné en phase (1440 samples) + plafond d'atténuation adaptatif parole/pause (20 dB ↔ 40 dB) pour **0 mot coupé** sur voix masculine/féminine FR & EN.
-          - **Interface Paramètres Vocaux & Vidéo** : interrupteur MashKrisp avec badge d'état actif, sélecteur de mode, curseur de limite d'atténuation (12–100 dB) et **Test Micro en direct (Loopback)** avec doubles vu-mètres brut/traité et réduction de bruit en temps réel.
+          - **Thème Officiel Discord (2025–2026) & Modularité CSS** : Light, Ash, Dark, Onyx (OLED), Blurple \`#5865F2\`, 3 densités UI, rail cercle→squircle, dégradé custom Nitro, parseur natif \`.theme.css\` (variables Discord/BetterDiscord/Vencord), éditeur **Custom CSS live** avec coloration syntaxique, hot-reload, isolation des 7 surfaces et reset d'urgence \`Ctrl+Shift+F12\`.
+          - **Vocal, Vidéo & Multitâche Multi-Écran** : Fenêtre OS détachée **Pop-out** (stream/appel sur un 2ᵉ écran), **Always on Top**, **Picture-in-Picture (PiP)** flottant, **Wake Lock**, *Hide Non-Video*, vidéo \`Fit/Cover/Zoom 1.5x–2x\`, **VolumeBooster 500 %** avec limiteur doux anti-clipping, \`VoiceChatDoubleClick\`, \`VoiceChannelLog\`, \`WhosWatching\`, Popout RTC enrichi (DAVE/jitter/codecs) et paramètres de salon vocal.
+          - **104 Modules Natifs Vencord / BetterDiscord / Equicord** (*Paramètres → Modules & Tweaks*, persistés en SQLite) : \`MessageLogger\` & V2 (historique éditions + Ghost Pings + logs SQLite), Mode Streamer, \`SilentTyping\`, \`ClearUrls\`, \`AnonymiseFileNames\`, \`BlurNsfw\`, \`HideMedia\`, \`ChannelTabs\`, \`DualChat\` / Thread Split-View, Boîte de réception globale **Inbox** & Signets SQLite, \`ViewRaw\`, \`PermissionsViewer\`, \`ServerInfo\`, onglet **Bannissements Serveur** + \`BetterBanReasons\`, *Voir en tant que rôle*, panneau *Active Now*, \`ShikiCodeblocks\`, \`CustomTimestamps\`, mini-barre \`SpotifyControls\`, et export local Markdown/JSON.
+          - **16 correctifs de bugs** : stabilité Gateway (\`GUILD_DELETE\`, \`OP 9\`, saturation files vocal/REST), isolation \`Escape\`/\`Ctrl+K\`, hitboxes \`>= 24 px\`, barre de titre GTK Linux, contrastes WCAG thème Clair/personnalisé et hygiène zéro warning.
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
@@ -169,11 +169,11 @@ jobs:
           - \`SHA256SUMS.txt\` : empreintes SHA-256 vérifiées par l'auto-updater"
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --title "MashCord ${TAG} — MashKrisp Dual-AI Studio" --notes "${NOTES}" --latest
             gh release upload "${TAG}" release-assets/* --clobber
+            gh release edit "${TAG}" --latest
           else
             gh release create "${TAG}" release-assets/* \
-              --title "MashCord ${TAG} — MashKrisp Dual-AI Studio" \
+              --title "MashCord ${TAG} — Official Discord Theme, Custom CSS, Multi-Screen Pop-out & Native Power Modules" \
               --notes "${NOTES}" \
               --latest
           fi
