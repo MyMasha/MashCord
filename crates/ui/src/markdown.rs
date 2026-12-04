@@ -2094,7 +2094,13 @@ impl Formatted {
 		card_surface: crate::design::MessageCardSurface,
 	) -> egui::Rect {
 		let colors = crate::design::palette(ui);
-		let code_colors = crate::design::code_colors(ui);
+		let power_cfg = crate::power_modules::config(ui.ctx());
+		let shiki_on = power_cfg.is_enabled(model::PowerModuleId::ShikiLineNumbers);
+		let code_colors = if shiki_on {
+			crate::design::code_colors_for(ui, &power_cfg.codeblock_theme)
+		} else {
+			crate::design::code_colors(ui)
+		};
 		let width = ui.max_rect().width();
 		let body = egui::TextStyle::Body.resolve(ui.style());
 		let mono = FontId::monospace((body.size * 0.9).round().max(11.0));
@@ -2148,8 +2154,22 @@ impl Formatted {
 						);
 						ui.add_space(2.0);
 					}
+					let gutter_width = if shiki_on {
+						let line_count = display.split('\n').count().max(1);
+						let digits = line_count.to_string().len().max(2);
+						let sample = "0".repeat(digits);
+						let num_width = ui
+							.painter()
+							.layout_no_wrap(sample, mono.clone(), colors.muted)
+							.size()
+							.x;
+						(num_width + 16.0).ceil()
+					} else {
+						0.0
+					};
+					let code_width = (ui.available_width() - gutter_width).max(40.0);
 					let mut job = LayoutJob::default();
-					job.wrap.max_width = ui.available_width();
+					job.wrap.max_width = code_width;
 					for (start, end, token) in segments {
 						job.append(
 							&display[*start as usize..*end as usize],
@@ -2167,10 +2187,50 @@ impl Formatted {
 					}
 					// Selection is registered by the surrounding block in `Surface::finish`,
 					// so a drag through the code selects only what the pointer crossed.
-					let (galley_pos, galley, response) = egui::Label::new(job)
-						.wrap()
-						.selectable(true)
-						.layout_in_ui(ui);
+					let (galley_pos, galley, response) = if shiki_on {
+						ui.horizontal_top(|ui| {
+							ui.spacing_mut().item_spacing.x = 0.0;
+							ui.add_space(gutter_width);
+							egui::Label::new(job)
+								.wrap()
+								.selectable(true)
+								.layout_in_ui(ui)
+						})
+						.inner
+					} else {
+						egui::Label::new(job)
+							.wrap()
+							.selectable(true)
+							.layout_in_ui(ui)
+					};
+					if shiki_on {
+						let divider_x = galley_pos.x - 7.0;
+						let number_x = divider_x - 6.0;
+						let line_color = colors.muted.gamma_multiply(0.75);
+						ui.painter().vline(
+							divider_x,
+							egui::Rangef::new(
+								galley_pos.y,
+								galley_pos.y + galley.size().y.max(1.0),
+							),
+							Stroke::new(1.0, colors.border.gamma_multiply(0.65)),
+						);
+						let mut line_no = 1usize;
+						let mut at_line_start = true;
+						for row in &galley.rows {
+							if at_line_start {
+								ui.painter().text(
+									egui::pos2(number_x, galley_pos.y + row.rect().top()),
+									egui::Align2::RIGHT_TOP,
+									line_no.to_string(),
+									mono.clone(),
+									line_color,
+								);
+								line_no += 1;
+							}
+							at_line_start = row.ends_with_newline;
+						}
+					}
 					surface.embed(&response, galley_pos, galley);
 					response.widget_info(|| {
 						egui::WidgetInfo::labeled(
@@ -7010,4 +7070,212 @@ mod tests {
 		);
 		output.drop_without_applying_deltas();
 	}
+
+	#[test]
+	fn code_colors_for_returns_distinct_palettes_and_falls_back_cleanly() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		ctx.set_visuals(egui::Visuals::dark());
+		let output = ctx.run_ui(Default::default(), |ui| {
+			let base = crate::design::code_colors(ui);
+			assert_eq!(crate::design::code_colors_for(ui, "default"), base);
+			assert_eq!(crate::design::code_colors_for(ui, "auto"), base);
+			assert_eq!(
+				crate::design::code_colors_for(ui, "nonexistent-theme"),
+				base
+			);
+			let named = [
+				"github-dark",
+				"dracula",
+				"catppuccin",
+				"monokai",
+				"nord",
+				"one-dark",
+			];
+			let palettes: Vec<_> = named
+				.iter()
+				.map(|name| crate::design::code_colors_for(ui, name))
+				.collect();
+			for (i, a) in palettes.iter().enumerate() {
+				assert_ne!(*a, base, "{} should differ from default", named[i]);
+				for (j, b) in palettes.iter().enumerate() {
+					if i != j {
+						assert_ne!(a, b, "{} and {} must be distinct", named[i], named[j]);
+					}
+				}
+			}
+			// Case-insensitive and whitespace-tolerant matching.
+			assert_eq!(
+				crate::design::code_colors_for(ui, "  Dracula "),
+				crate::design::code_colors_for(ui, "dracula")
+			);
+		});
+		output.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn shiki_line_numbers_renders_gutter_numbers_without_polluting_selection() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut cfg = model::PowerModulesConfig::default();
+		cfg.set_enabled(model::PowerModuleId::ShikiLineNumbers, true);
+		cfg.codeblock_theme = "dracula".into();
+		crate::power_modules::publish(&ctx, &std::sync::Arc::new(cfg));
+		let parsed = Formatted::parse("```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\n```");
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(480.0, 300.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let mut surface = crate::select::Surface::new(ui, "shiki-lines");
+				let mut images = crate::avatars::Avatars::default();
+				let mut profile = crate::profiles::ProfileSession::default();
+				parsed.show_search(
+					ui,
+					&mut None,
+					&[],
+					None,
+					&mut profile,
+					(&[], &mut None, &[], &[]),
+					(&mut images, true, &mut 0),
+					&mut surface,
+					"",
+					crate::design::MessageCardSurface::Opaque,
+				);
+				surface.finish(ui);
+			},
+		);
+		let mut texts = Vec::new();
+		for shape in &output.shapes {
+			if let egui::Shape::Text(t) = &shape.shape {
+				texts.push(t.galley.text().to_owned());
+			}
+		}
+		output.drop_without_applying_deltas();
+		assert!(texts.iter().any(|t| t == "1"));
+		assert!(texts.iter().any(|t| t == "2"));
+		assert!(texts.iter().any(|t| t == "3"));
+		// The selectable code galley contains pure code without gutter digits mixed in.
+		assert!(
+			texts
+				.iter()
+				.any(|t| t == "let a = 1;\nlet b = 2;\nlet c = 3;")
+		);
+	}
+
+	#[test]
+	fn mass_mention_detection_ignores_code_and_escapes() {
+		assert!(contains_mass_mention("@everyone"));
+		assert!(contains_mass_mention("Hey @here, meeting now!"));
+		assert!(contains_mass_mention("(@everyone)"));
+		assert!(contains_mass_mention("`code` then @everyone"));
+		assert!(contains_mass_mention("```rust\n@everyone\n```\nping @here"));
+		assert!(contains_mass_mention("unclosed `tick @everyone"));
+
+		assert!(!contains_mass_mention("hello world"));
+		assert!(!contains_mass_mention("`@everyone`"));
+		assert!(!contains_mass_mention("``@here``"));
+		assert!(!contains_mass_mention("```\n@everyone\n@here\n```"));
+		assert!(!contains_mass_mention("```js\nconst x = '@everyone';\n```"));
+		assert!(!contains_mass_mention("\\@everyone \\@here"));
+		assert!(!contains_mass_mention("@everyone_else"));
+		assert!(!contains_mass_mention("user@here.com"));
+	}
+}
+
+/// Returns `true` when `text` contains an unescaped `@everyone` or `@here` mention outside
+/// fenced code blocks and inline code spans.
+pub(crate) fn contains_mass_mention(text: &str) -> bool {
+	let bytes = text.as_bytes();
+	let len = bytes.len();
+	let mut i = 0;
+	while i < len {
+		match bytes[i] {
+			b'\\' => {
+				// Skip escaped character (one UTF-8 char after '\').
+				i += 1;
+				if i < len {
+					i += text[i..].chars().next().map_or(1, char::len_utf8);
+				}
+			}
+			b'`' => {
+				let start = i;
+				while i < len && bytes[i] == b'`' {
+					i += 1;
+				}
+				let ticks = i - start;
+				if ticks >= 3 {
+					// Fenced code block: consume until a closing fence of at least 3 backticks.
+					let mut found = false;
+					while i < len {
+						if bytes[i] == b'`' {
+							let close_start = i;
+							while i < len && bytes[i] == b'`' {
+								i += 1;
+							}
+							if i - close_start >= 3 {
+								found = true;
+								break;
+							}
+						} else {
+							i += 1;
+						}
+					}
+					if !found {
+						return false;
+					}
+				} else {
+					// Inline code span: only skip if a matching closing run of `ticks` exists.
+					let mut j = i;
+					let mut matched_end = None;
+					while j < len {
+						if bytes[j] == b'`' {
+							let close_start = j;
+							while j < len && bytes[j] == b'`' {
+								j += 1;
+							}
+							if j - close_start == ticks {
+								matched_end = Some(j);
+								break;
+							}
+						} else {
+							j += 1;
+						}
+					}
+					if let Some(end) = matched_end {
+						i = end;
+					}
+				}
+			}
+			b'@' => {
+				let prev_ok = i == 0 || {
+					let prev = bytes[i - 1];
+					!prev.is_ascii_alphanumeric() && prev != b'_'
+				};
+				if prev_ok {
+					let rest = &text[i + 1..];
+					for token in ["everyone", "here"] {
+						if let Some(after) = rest.strip_prefix(token) {
+							let next_ok = after
+								.as_bytes()
+								.first()
+								.is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+							if next_ok {
+								return true;
+							}
+						}
+					}
+				}
+				i += 1;
+			}
+			_ => {
+				i += 1;
+			}
+		}
+	}
+	false
 }

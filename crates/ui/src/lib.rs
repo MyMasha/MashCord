@@ -290,6 +290,12 @@ struct ProfileImage {
 	floor: attachments::Floor,
 }
 
+struct MentionEveryoneConfirm {
+	generation: u64,
+	channel: Id,
+	channel_name: String,
+}
+
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u32 = 10 * 60;
 
 #[derive(Default)]
@@ -592,6 +598,8 @@ pub struct MessagingUi {
 	voice_user_volumes: Option<Box<[(u64, u16); 64]>>,
 	/// Bounded voice join/leave/switch/mute/deafen log for `PowerModuleId::VoiceChannelLog`.
 	voice_channel_log: voice::VoiceChannelLogState,
+	/// Pending confirmation dialog when `PowerModuleId::MentionEveryoneWarning` intercepts a send.
+	mention_everyone_confirm: Option<MentionEveryoneConfirm>,
 	/// Speakers silenced on this device only; never sent to Discord.
 	voice_user_muted: Vec<u64>,
 	pub voice_refresh_devices: bool,
@@ -1887,6 +1895,167 @@ impl MessagingUi {
 			state.navigate_forward()
 		} {
 			commands.push(command);
+		}
+	}
+
+	fn guild_navigable_channels(state: &State, guild_id: Id) -> Vec<Id> {
+		let mut categories: Vec<&model::Channel> = state
+			.channels
+			.iter()
+			.take(client_core::MAX_NAV)
+			.filter(|c| c.guild == Some(guild_id) && c.kind == 4)
+			.collect();
+		categories.sort_unstable_by_key(|c| (c.position, c.id));
+		let category_ids: std::collections::BTreeSet<Id> =
+			categories.iter().map(|c| c.id).collect();
+		let mut uncategorized: Vec<&model::Channel> = Vec::new();
+		let mut by_category: std::collections::BTreeMap<Id, Vec<&model::Channel>> =
+			std::collections::BTreeMap::new();
+		for channel in state.channels.iter().take(client_core::MAX_NAV) {
+			if channel.guild != Some(guild_id)
+				|| channel.kind == 4
+				|| matches!(channel.kind, 10..=12)
+				|| state.channel_access(channel.id).hidden()
+			{
+				continue;
+			}
+			if let Some(parent) = channel.parent_id.filter(|id| category_ids.contains(id)) {
+				by_category.entry(parent).or_default().push(channel);
+			} else {
+				uncategorized.push(channel);
+			}
+		}
+		let rank = |c: &&model::Channel| (matches!(c.kind, 2 | 13), c.position, c.id);
+		uncategorized.sort_unstable_by_key(rank);
+		let mut ordered: Vec<Id> = uncategorized.into_iter().map(|c| c.id).collect();
+		for cat in categories {
+			if let Some(mut children) = by_category.remove(&cat.id) {
+				children.sort_unstable_by_key(rank);
+				ordered.extend(children.into_iter().map(|c| c.id));
+			}
+		}
+		ordered
+	}
+
+	fn dm_navigable_channels(state: &State) -> Vec<Id> {
+		let mut dms: Vec<&model::Channel> = state
+			.channels
+			.iter()
+			.take(client_core::MAX_NAV)
+			.filter(|c| c.guild.is_none() && !state.channel_access(c.id).hidden())
+			.collect();
+		dms.sort_unstable_by_key(|c| {
+			std::cmp::Reverse((c.last_message.map_or(0, |m| m.0), c.id.0))
+		});
+		dms.into_iter().map(|c| c.id).collect()
+	}
+
+	/// Steps to the previous or next viewable channel in the active guild (or DM list).
+	fn navigate_adjacent_channel(
+		&mut self,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		previous: bool,
+	) {
+		if self.timeline.video.is_fullscreen()
+			|| self.is_voice_fullscreen()
+			|| self.channel_menu.is_open()
+		{
+			return;
+		}
+		let ordered = match self.guild {
+			Some(guild_id) => Self::guild_navigable_channels(state, guild_id),
+			None => Self::dm_navigable_channels(state),
+		};
+		if ordered.is_empty() {
+			return;
+		}
+		let target = match state
+			.selected
+			.and_then(|sel| ordered.iter().position(|&id| id == sel))
+		{
+			Some(idx) => {
+				if previous {
+					ordered[(idx + ordered.len() - 1) % ordered.len()]
+				} else {
+					ordered[(idx + 1) % ordered.len()]
+				}
+			}
+			None => {
+				if previous {
+					*ordered.last().expect("non-empty")
+				} else {
+					ordered[0]
+				}
+			}
+		};
+		if state.selected != Some(target)
+			&& let Some(command) = state.select(target)
+		{
+			commands.push(command);
+		}
+	}
+
+	/// Jumps to the previous or next unread viewable channel across DMs and loaded guilds.
+	fn navigate_unread_channel(
+		&mut self,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		previous: bool,
+	) {
+		if self.timeline.video.is_fullscreen()
+			|| self.is_voice_fullscreen()
+			|| self.channel_menu.is_open()
+		{
+			return;
+		}
+		let mut ordered: Vec<(Option<Id>, Id)> = Vec::new();
+		for id in Self::dm_navigable_channels(state) {
+			ordered.push((None, id));
+		}
+		for guild in &state.guilds {
+			for id in Self::guild_navigable_channels(state, guild.id) {
+				ordered.push((Some(guild.id), id));
+			}
+		}
+		ordered.truncate(client_core::MAX_NAV);
+		if ordered.is_empty() {
+			return;
+		}
+		let is_unread = |channel_id: Id| -> bool {
+			let Some(channel) = state.channel(channel_id) else {
+				return false;
+			};
+			let access = state.channel_access(channel_id);
+			if access.hidden() {
+				return false;
+			}
+			let (unread, count) = notifications::row_activity(state, channel, true);
+			let mentions = state.mention_count(channel_id);
+			if access.muted() && mentions == 0 {
+				return false;
+			}
+			unread || count > 0 || mentions > 0
+		};
+		let len = ordered.len();
+		let start = state
+			.selected
+			.and_then(|sel| ordered.iter().position(|&(_, id)| id == sel))
+			.unwrap_or(0);
+		for step in 1..=len {
+			let idx = if previous {
+				(start + len - (step % len)) % len
+			} else {
+				(start + step) % len
+			};
+			let (guild_id, channel_id) = ordered[idx];
+			if Some(channel_id) != state.selected && is_unread(channel_id) {
+				self.guild = guild_id;
+				if let Some(command) = state.select(channel_id) {
+					commands.push(command);
+				}
+				return;
+			}
 		}
 	}
 	fn member_rows(&mut self, ui: &mut egui::Ui, state: &mut State, commands: &mut Vec<Command>) {
@@ -3663,6 +3832,35 @@ impl MessagingUi {
 			.map_or_else(|| "an earlier message".to_owned(), |(_, name)| name.clone())
 	}
 	fn submit_composer(
+		&mut self,
+		state: &mut State,
+		ctx: &egui::Context,
+		commands: &mut Vec<Command>,
+	) {
+		let Some(channel) = state.selected else {
+			return;
+		};
+		if self.upload_busy || self.image_share_requested.is_some() || !state.can_send(channel) {
+			return;
+		}
+		let modules = power_modules::config(ctx);
+		if modules.is_enabled(model::PowerModuleId::MentionEveryoneWarning)
+			&& let Some(ch) = state.channel(channel)
+			&& ch.guild.is_some()
+			&& let Some(draft) = state.drafts.get(&channel)
+			&& markdown::contains_mass_mention(draft)
+		{
+			self.mention_everyone_confirm = Some(MentionEveryoneConfirm {
+				generation: state.generation,
+				channel,
+				channel_name: ch.name.clone(),
+			});
+			return;
+		}
+		self.submit_composer_confirmed(state, ctx, commands);
+	}
+
+	fn submit_composer_confirmed(
 		&mut self,
 		state: &mut State,
 		ctx: &egui::Context,
@@ -5972,6 +6170,7 @@ impl MessagingUi {
 			&& !had_modal
 			&& !had_popup
 			&& self.deleting.is_none()
+			&& self.mention_everyone_confirm.is_none()
 			&& !self.setup_pending
 			&& ctx.memory(|memory| memory.top_modal_layer().is_none())
 			&& !egui::Popup::is_any_open(&ctx)
@@ -5987,6 +6186,108 @@ impl MessagingUi {
 				.any(|chord| crate::keybinds::pressed(input, chord))
 		}) {
 			self.switcher.open(&ctx);
+		}
+		let nav_shortcuts_ready = !settings_open
+			&& !self.switcher.is_open()
+			&& !self.ime_active
+			&& !had_modal
+			&& !had_popup
+			&& self.deleting.is_none()
+			&& self.mention_everyone_confirm.is_none()
+			&& !self.setup_pending
+			&& !self.timeline.video.is_fullscreen()
+			&& !self.is_voice_fullscreen()
+			&& ctx.memory(|memory| memory.top_modal_layer().is_none())
+			&& !egui::Popup::is_any_open(&ctx)
+			&& ctx.input(|input| {
+				input.focused
+					&& !input
+						.events
+						.iter()
+						.any(|event| matches!(event, egui::Event::Ime(_)))
+			});
+		if nav_shortcuts_ready {
+			let alt_arrows_hijack_text =
+				cfg!(target_os = "macos") && ctx.egui_wants_keyboard_input();
+			let allow_channel_nav = self.editing.is_none();
+			let alt_shift_up =
+				model::KeyChord::new("ArrowUp", model::keybinds::ALT | model::keybinds::SHIFT);
+			let alt_shift_down =
+				model::KeyChord::new("ArrowDown", model::keybinds::ALT | model::keybinds::SHIFT);
+			enum NavAction {
+				Back,
+				Forward,
+				PrevUnread,
+				NextUnread,
+				PrevChannel,
+				NextChannel,
+			}
+			let nav_action = ctx.input_mut(|input| {
+				if !alt_arrows_hijack_text
+					&& self
+						.keybinds
+						.chords(model::KeybindAction::NavigateBack)
+						.any(|chord| crate::keybinds::pressed_exact(input, chord))
+				{
+					Some(NavAction::Back)
+				} else if !alt_arrows_hijack_text
+					&& self
+						.keybinds
+						.chords(model::KeybindAction::NavigateForward)
+						.any(|chord| crate::keybinds::pressed_exact(input, chord))
+				{
+					Some(NavAction::Forward)
+				} else if allow_channel_nav
+					&& (self
+						.keybinds
+						.chords(model::KeybindAction::PreviousUnreadChannel)
+						.any(|chord| crate::keybinds::pressed_exact(input, chord))
+						|| crate::keybinds::pressed_exact(input, &alt_shift_up))
+				{
+					Some(NavAction::PrevUnread)
+				} else if allow_channel_nav
+					&& (self
+						.keybinds
+						.chords(model::KeybindAction::NextUnreadChannel)
+						.any(|chord| crate::keybinds::pressed_exact(input, chord))
+						|| crate::keybinds::pressed_exact(input, &alt_shift_down))
+				{
+					Some(NavAction::NextUnread)
+				} else if allow_channel_nav
+					&& self
+						.keybinds
+						.chords(model::KeybindAction::PreviousChannel)
+						.any(|chord| crate::keybinds::pressed_exact(input, chord))
+				{
+					Some(NavAction::PrevChannel)
+				} else if allow_channel_nav
+					&& self
+						.keybinds
+						.chords(model::KeybindAction::NextChannel)
+						.any(|chord| crate::keybinds::pressed_exact(input, chord))
+				{
+					Some(NavAction::NextChannel)
+				} else {
+					None
+				}
+			});
+			match nav_action {
+				Some(NavAction::Back) => self.navigate_history(state, &mut commands, true),
+				Some(NavAction::Forward) => self.navigate_history(state, &mut commands, false),
+				Some(NavAction::PrevUnread) => {
+					self.navigate_unread_channel(state, &mut commands, true)
+				}
+				Some(NavAction::NextUnread) => {
+					self.navigate_unread_channel(state, &mut commands, false)
+				}
+				Some(NavAction::PrevChannel) => {
+					self.navigate_adjacent_channel(state, &mut commands, true)
+				}
+				Some(NavAction::NextChannel) => {
+					self.navigate_adjacent_channel(state, &mut commands, false)
+				}
+				None => {}
+			}
 		}
 		self.switcher_frame = self.switcher.is_open();
 		let direct_origin = (state.selected, state.request);
@@ -7505,6 +7806,45 @@ impl MessagingUi {
 				}
 			}
 		}
+		if self
+			.mention_everyone_confirm
+			.as_ref()
+			.is_some_and(|confirm| {
+				confirm.generation != state.generation || state.selected != Some(confirm.channel)
+			}) {
+			self.mention_everyone_confirm = None;
+		}
+		if let Some(confirm) = self.mention_everyone_confirm.as_ref() {
+			let title = format!("Mention everyone in #{}?", confirm.channel_name);
+			let mut send_anyway = false;
+			let mut cancel = false;
+			let response = dialog::Dialog::new("mention-everyone-warning", title)
+				.icon(icons::Icon::ShieldWarning)
+				.width(420.0)
+				.show(&ctx, |d| {
+					d.content(|ui| {
+						ui.add(
+							egui::Label::new(
+								"This message contains @everyone or @here and will notify members in this channel.",
+							)
+							.wrap(),
+						);
+					});
+					d.footer(|ui| {
+						send_anyway =
+							dialog::action(ui, "Send anyway", dialog::Action::Danger).clicked();
+						cancel = dialog::action(ui, "Cancel", dialog::Action::Neutral).clicked();
+					});
+				});
+			if send_anyway {
+				self.mention_everyone_confirm = None;
+				self.submit_composer_confirmed(state, &ctx, &mut commands);
+				self.refocus_composer = true;
+			} else if cancel || response.close {
+				self.mention_everyone_confirm = None;
+				self.refocus_composer = true;
+			}
+		}
 		if let Some(modal) = inspect_tools::take_requested(&ctx) {
 			self.inspect_modal = Some(modal);
 		}
@@ -7576,6 +7916,7 @@ impl MessagingUi {
 					&& (!selected_voice || self.voice_chat_open)
 					&& self.emoji_picker.is_open())
 				|| self.deleting.is_some()
+				|| self.mention_everyone_confirm.is_some()
 				|| self.attachment_editor.is_open()
 				|| self.message_logger_modal.open
 				|| self.inspect_modal.is_some()
@@ -7606,6 +7947,7 @@ impl MessagingUi {
 				|| self.profile.open_user().is_some()
 				|| self.profile_image.is_some()
 				|| self.deleting.is_some()
+				|| self.mention_everyone_confirm.is_some()
 				|| self.attachment_editor.is_open()
 				|| self.emoji_picker.is_open()
 				|| self.reaction_picker.is_open()

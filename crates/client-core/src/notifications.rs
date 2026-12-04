@@ -387,9 +387,18 @@ impl State {
 		crate::server_actions::NotificationOptions {
 			level: setting.level.filter(|level| *level <= 3),
 			muted: setting.muted(),
+			mute_duration: None,
 			suppress_everyone: setting.suppress_everyone,
 			suppress_roles: setting.suppress_roles,
 		}
+	}
+	/// Active timed server mute expiration (Unix timestamp in seconds), when muted with an expiry.
+	pub fn server_mute_until(&self, guild: Id) -> Option<i64> {
+		let setting = self.notification_preferences.setting(Some(guild))?;
+		if setting.muted() != Some(true) {
+			return None;
+		}
+		setting.mute_until
 	}
 	pub(crate) fn confirm_server_notifications(
 		&mut self,
@@ -411,7 +420,16 @@ impl State {
 		}
 		if let Some(muted) = options.muted {
 			setting.muted = Some(muted);
-			setting.mute_until = None;
+			setting.mute_until = if muted {
+				options.mute_duration.map(|seconds| {
+					std::time::SystemTime::now()
+						.duration_since(std::time::UNIX_EPOCH)
+						.unwrap_or_default()
+						.as_secs() as i64 + i64::from(seconds)
+				})
+			} else {
+				None
+			};
 		}
 		if let Some(suppress) = options.suppress_everyone {
 			setting.suppress_everyone = Some(suppress);

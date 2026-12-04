@@ -39,12 +39,19 @@ pub enum InviteStatus {
 pub struct NotificationOptions {
 	pub level: Option<u8>,
 	pub muted: Option<bool>,
+	/// Optional timed mute window in seconds (`None` = indefinite when `muted == Some(true)`).
+	pub mute_duration: Option<u32>,
 	pub suppress_everyone: Option<bool>,
 	pub suppress_roles: Option<bool>,
 }
 impl NotificationOptions {
 	pub fn valid(self) -> bool {
-		self.level.is_none_or(|level| level <= 3)
+		let duration_ok = match self.mute_duration {
+			None => true,
+			Some(seconds) => self.muted == Some(true) && (1..=86_400).contains(&seconds),
+		};
+		duration_ok
+			&& self.level.is_none_or(|level| level <= 3)
 			&& (self.level.is_some()
 				|| self.muted.is_some()
 				|| self.suppress_everyone.is_some()
@@ -138,7 +145,12 @@ impl State {
 						.level
 						.is_none_or(|value| setting.level == Some(value))
 						&& options.muted.is_none_or(|value| {
-							setting.muted == Some(value) && setting.mute_until.is_none()
+							setting.muted == Some(value)
+								&& if value && options.mute_duration.is_some() {
+									setting.mute_until.is_some()
+								} else {
+									setting.mute_until.is_none()
+								}
 						}) && options
 						.suppress_everyone
 						.is_none_or(|value| setting.suppress_everyone == Some(value))

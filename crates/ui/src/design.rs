@@ -4581,6 +4581,109 @@ pub fn code_colors(ui: &egui::Ui) -> CodeColors {
 	}
 }
 
+/// Supported fenced-codeblock syntax theme identifiers and display labels.
+pub const CODEBLOCK_THEMES: &[(&str, &str)] = &[
+	("default", "Default"),
+	("github-dark", "GitHub Dark"),
+	("dracula", "Dracula"),
+	("catppuccin", "Catppuccin"),
+	("monokai", "Monokai"),
+	("nord", "Nord"),
+	("one-dark", "One Dark"),
+];
+
+/// Resolves a syntax highlighting palette by name (`"default"`, `"github-dark"`, `"dracula"`,
+/// `"catppuccin"`, `"monokai"`, `"nord"`, `"one-dark"`), falling back cleanly to [`code_colors`].
+pub fn code_colors_for(ui: &egui::Ui, theme_name: &str) -> CodeColors {
+	match theme_name.trim().to_ascii_lowercase().as_str() {
+		"github-dark" => CodeColors {
+			keyword: rgb(0xff7b72),
+			type_name: rgb(0xffa657),
+			function: rgb(0xd2a8ff),
+			string: rgb(0xa5d6ff),
+			comment: rgb(0x8b949e),
+			number: rgb(0x79c0ff),
+			constant: rgb(0x79c0ff),
+			attribute: rgb(0xd2a8ff),
+			tag: rgb(0x7ee787),
+			punctuation: rgb(0xc9d1d9),
+			added: rgb(0x3fb950),
+			removed: rgb(0xf85149),
+		},
+		"dracula" => CodeColors {
+			keyword: rgb(0xff79c6),
+			type_name: rgb(0x8be9fd),
+			function: rgb(0x50fa7b),
+			string: rgb(0xf1fa8c),
+			comment: rgb(0x6272a4),
+			number: rgb(0xbd93f9),
+			constant: rgb(0xbd93f9),
+			attribute: rgb(0x50fa7b),
+			tag: rgb(0xff79c6),
+			punctuation: rgb(0xf8f8f2),
+			added: rgb(0x50fa7b),
+			removed: rgb(0xff5555),
+		},
+		"catppuccin" => CodeColors {
+			keyword: rgb(0xcba6f7),
+			type_name: rgb(0xf9e2af),
+			function: rgb(0x89b4fa),
+			string: rgb(0xa6e3a1),
+			comment: rgb(0x6c7086),
+			number: rgb(0xfab387),
+			constant: rgb(0xfab387),
+			attribute: rgb(0x89dceb),
+			tag: rgb(0xf38ba8),
+			punctuation: rgb(0x9399b2),
+			added: rgb(0xa6e3a1),
+			removed: rgb(0xf38ba8),
+		},
+		"monokai" => CodeColors {
+			keyword: rgb(0xf92672),
+			type_name: rgb(0x66d9ef),
+			function: rgb(0xa6e22e),
+			string: rgb(0xe6db74),
+			comment: rgb(0x75715e),
+			number: rgb(0xae81ff),
+			constant: rgb(0xae81ff),
+			attribute: rgb(0xa6e22e),
+			tag: rgb(0xf92672),
+			punctuation: rgb(0xf8f8f2),
+			added: rgb(0xa6e22e),
+			removed: rgb(0xf92672),
+		},
+		"nord" => CodeColors {
+			keyword: rgb(0x81a1c1),
+			type_name: rgb(0x8fbcbb),
+			function: rgb(0x88c0d0),
+			string: rgb(0xa3be8c),
+			comment: rgb(0x616e88),
+			number: rgb(0xb48ead),
+			constant: rgb(0xb48ead),
+			attribute: rgb(0x8fbcbb),
+			tag: rgb(0x81a1c1),
+			punctuation: rgb(0xd8dee9),
+			added: rgb(0xa3be8c),
+			removed: rgb(0xbf616a),
+		},
+		"one-dark" => CodeColors {
+			keyword: rgb(0xc678dd),
+			type_name: rgb(0xe5c07b),
+			function: rgb(0x61afef),
+			string: rgb(0x98c379),
+			comment: rgb(0x5c6370),
+			number: rgb(0xd19a66),
+			constant: rgb(0xd19a66),
+			attribute: rgb(0x56b6c2),
+			tag: rgb(0xe06c75),
+			punctuation: rgb(0xabb2bf),
+			added: rgb(0x98c379),
+			removed: rgb(0xe06c75),
+		},
+		_ => code_colors(ui),
+	}
+}
+
 /// Linear blend of two colours in premultiplied space; `t` = 0 keeps `a`, 1 gives `b`.
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 	let lerp = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
