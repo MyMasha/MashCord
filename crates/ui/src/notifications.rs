@@ -284,7 +284,8 @@ impl MessagingUi {
 			.resizable(false)
 			.exact_size(RAIL_WIDTH)
 			.show_separator_line(false)
-			.frame(
+			.frame(design::apply_surface_override(
+				ui,
 				egui::Frame::new()
 					.fill(design::section_surface(
 						ui,
@@ -297,7 +298,8 @@ impl MessagingUi {
 						top: 4,
 						bottom: 8,
 					}),
-			)
+				crate::css_theme::SurfaceKind::ServerRail,
+			))
 			.show(ui, |ui| {
 				// Discord stacks rail tiles 8 points apart.
 				ui.spacing_mut().item_spacing.y = 8.0;

@@ -83,6 +83,40 @@ pub fn theme_destination(
 	}
 }
 
+/// Native file picker for importing a `.theme.css` or `.css` stylesheet into Custom CSS.
+pub fn css_theme_source(
+	parent: Arc<winit::window::Window>,
+) -> impl std::future::Future<Output = Option<PathBuf>> + Send + 'static {
+	let dialog = rfd::AsyncFileDialog::new()
+		.set_parent(parent.as_ref())
+		.set_title("Import .theme.css stylesheet")
+		.add_filter("CSS themes", &["css"])
+		.pick_file();
+	async move {
+		let file = dialog.await?;
+		drop(parent);
+		Some(file.path().to_owned())
+	}
+}
+
+/// Native save dialog for exporting Custom CSS as a `.theme.css` stylesheet.
+pub fn css_theme_destination(
+	parent: Arc<winit::window::Window>,
+	filename: &str,
+) -> impl std::future::Future<Output = Option<PathBuf>> + Send + 'static {
+	let dialog = rfd::AsyncFileDialog::new()
+		.set_parent(parent.as_ref())
+		.set_title("Export .theme.css stylesheet")
+		.set_file_name(safe_filename(filename))
+		.add_filter("CSS theme", &["css"])
+		.save_file();
+	async move {
+		let file = dialog.await?;
+		drop(parent);
+		Some(file.path().to_owned())
+	}
+}
+
 pub fn emoji_sources(
 	parent: Arc<winit::window::Window>,
 ) -> impl std::future::Future<Output = Option<Vec<PathBuf>>> + Send + 'static {

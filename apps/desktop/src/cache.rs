@@ -55,6 +55,8 @@ fn message_bytes(messages: &Vec<Message>) -> usize {
 pub enum Operation {
 	LoadCustomFont,
 	SaveCustomFont(Option<ui::fonts::CustomFont>),
+	LoadCustomCss,
+	SaveCustomCss(local_store::CustomCssSettings),
 	SaveAppPreferences(Box<local_store::AppPreferences>),
 	LoadAppearance,
 	SaveAppearance(Appearance),
@@ -110,6 +112,8 @@ pub enum Operation {
 #[allow(clippy::large_enum_variant)]
 pub enum Outcome {
 	CustomFont(Result<Option<ui::fonts::CustomFont>, &'static str>),
+	CustomCss(Result<local_store::CustomCssSettings, StoreError>),
+	CustomCssSaved(Result<(), StoreError>),
 	AppPreferencesSaved(Result<(), StoreError>),
 	/// Saved appearance plus the saved theme preset key, if any.
 	Appearance(Appearance, Option<String>),
@@ -247,6 +251,16 @@ impl Cache {
 			Operation::SaveCustomFont(font) => font
 				.as_ref()
 				.map_or(0, |font| font.bytes().len() + font.name.capacity()),
+			Operation::SaveCustomCss(settings) => {
+				if !settings.is_valid() {
+					return false;
+				}
+				settings.css.capacity()
+					+ settings
+						.active_theme_file
+						.as_ref()
+						.map_or(0, String::capacity)
+			}
 			Operation::SaveChannel { messages, .. } | Operation::SaveChanges { messages, .. } => {
 				if messages.len() > 500
 					|| messages.iter().map(Message::bytes).sum::<usize>() > WINDOW_BYTES
@@ -359,6 +373,13 @@ impl Cache {
 					Outcome::CustomFont(Ok(Some(font))) => {
 						font.bytes().len() + font.name.capacity()
 					}
+					Outcome::CustomCss(Ok(settings)) => {
+						settings.css.capacity()
+							+ settings
+								.active_theme_file
+								.as_ref()
+								.map_or(0, String::capacity)
+					}
 					Outcome::Channel { messages, .. } => message_bytes(messages),
 					Outcome::Drafts(drafts) => drafts.values().map(String::capacity).sum(),
 					Outcome::GifFavorites(favorites) => {
@@ -424,6 +445,18 @@ fn execute(
 					.map_err(|_| "Could not save the font. Try again.")?;
 				Ok(font.clone())
 			})());
+		}
+		Operation::LoadCustomCss => {
+			return Outcome::CustomCss(match store {
+				Ok(store) => store.load_custom_css(),
+				Err(error) => Err(*error),
+			});
+		}
+		Operation::SaveCustomCss(settings) => {
+			return Outcome::CustomCssSaved(match store {
+				Ok(store) => store.save_custom_css(settings),
+				Err(error) => Err(*error),
+			});
 		}
 		Operation::LoadChannelPreferences => {
 			return Outcome::ChannelPreferences(match store {
@@ -582,6 +615,8 @@ fn execute(
 		Operation::LoadChannel { .. } => "Could not read cached history",
 		Operation::LoadCustomFont
 		| Operation::SaveCustomFont(_)
+		| Operation::LoadCustomCss
+		| Operation::SaveCustomCss(_)
 		| Operation::LoadAccounts
 		| Operation::SaveAccount(_)
 		| Operation::SetAccountToken { .. }
@@ -603,6 +638,8 @@ fn execute(
 		Ok(store) => match operation {
 			Operation::LoadCustomFont
 			| Operation::SaveCustomFont(_)
+			| Operation::LoadCustomCss
+			| Operation::SaveCustomCss(_)
 			| Operation::LoadAccounts
 			| Operation::SaveAccount(_)
 			| Operation::SetAccountToken { .. }

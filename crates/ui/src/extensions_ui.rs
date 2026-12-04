@@ -2565,7 +2565,7 @@ impl ExtensionUi {
 			self.consent = Some(consent);
 		}
 	}
-	pub(crate) fn reset_theme_shortcut(&mut self, ctx: &egui::Context) {
+	pub(crate) fn reset_theme_shortcut(&mut self, ctx: &egui::Context) -> bool {
 		if ctx.input_mut(|input| {
 			input.consume_key(
 				egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
@@ -2573,7 +2573,9 @@ impl ExtensionUi {
 			)
 		}) {
 			self.reset_theme(ctx);
+			return true;
 		}
+		false
 	}
 	pub(crate) fn reset_theme(&mut self, ctx: &egui::Context) {
 		self.stop_theme_preview(ctx);
@@ -2593,6 +2595,7 @@ impl ExtensionUi {
 			})
 			.map(|entry| entry.manifest.id.clone())
 			.collect();
+		crate::css_theme::clear_active_css();
 		design::set_extension_theme(None);
 		design::apply(ctx);
 		if self.active_theme.is_some() {

@@ -37,6 +37,7 @@ mod recovery_demo;
 #[cfg(all(debug_assertions, feature = "demo"))]
 pub use recovery_demo::check as debug_resume_send_check;
 pub mod css_theme;
+pub mod custom_css_ui;
 pub mod design;
 mod embeds;
 mod extension_account_actions;
@@ -300,6 +301,7 @@ pub struct MessagingUi {
 	pub verification: VerificationUi,
 	onboarding: onboarding::OnboardingUi,
 	pub extensions: ExtensionUi,
+	pub custom_css: custom_css_ui::CustomCssState,
 	friends: friends::Friends,
 	account_menu: account_menu::AccountMenu,
 	pub own_presence: model::OwnPresence,
@@ -1555,11 +1557,15 @@ impl MessagingUi {
 		egui::Panel::top("title-bar")
 			.exact_size(design::TITLE_BAR_HEIGHT)
 			.show_separator_line(false)
-			.frame(egui::Frame::new().fill(design::section_surface(
+			.frame(design::apply_surface_override(
 				ui,
-				design::window_palette(ui).base,
-				design::ImageSection::TopBar,
-			)))
+				egui::Frame::new().fill(design::section_surface(
+					ui,
+					design::window_palette(ui).base,
+					design::ImageSection::TopBar,
+				)),
+				css_theme::SurfaceKind::TitleBar,
+			))
 			.show(ui, |ui| {
 				// Caption text belongs to the window drag region, not text selection.
 				ui.style_mut().interaction.selectable_labels = false;
@@ -3984,12 +3990,34 @@ impl MessagingUi {
 			// The cap and the input form one block: undo the automatic vertical item gap.
 			ui.add_space(-ui.spacing().item_spacing.y);
 		}
-		design::glass_frame(ui, colors.raised, egui::Margin::symmetric(10, 6))
-            .corner_radius(if cap_top.is_some() {
-                egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }
-            } else {
-                egui::CornerRadius::same(8)
-            })
+		let composer_frame = design::apply_surface_override(
+			ui,
+			design::glass_frame(ui, colors.raised, egui::Margin::symmetric(10, 6)).corner_radius(
+				if cap_top.is_some() {
+					egui::CornerRadius {
+						nw: 0,
+						ne: 0,
+						sw: 8,
+						se: 8,
+					}
+				} else {
+					egui::CornerRadius::same(8)
+				},
+			),
+			css_theme::SurfaceKind::Composer,
+		);
+		let composer_frame = if cap_top.is_some() {
+			let r = composer_frame.corner_radius.sw;
+			composer_frame.corner_radius(egui::CornerRadius {
+				nw: 0,
+				ne: 0,
+				sw: r,
+				se: r,
+			})
+		} else {
+			composer_frame
+		};
+		composer_frame
             .show(ui, |ui| {
                 // Outer frame bounds for the autocomplete popout: undo the inner margin and
                 // include the reply/edit cap so the popout never covers it.
@@ -5154,7 +5182,10 @@ impl MessagingUi {
 		self.popup_frame = had_popup;
 		let search_open_at_start = self.search.open;
 		user_menu::set_voice_available(&ctx, self.voice_available);
-		self.extensions.reset_theme_shortcut(&ctx);
+		self.custom_css.tick(&ctx, std::time::Instant::now());
+		if self.extensions.reset_theme_shortcut(&ctx) {
+			self.custom_css.emergency_reset(&ctx);
+		}
 		self.extensions.context_menus(&ctx, state);
 		if self.extensions.has_result() {
 			self.settings.open = false;
@@ -5394,23 +5425,50 @@ impl MessagingUi {
 				let lists = ui.available_rect_before_wrap();
 				// A window image continues the lists into the card strip, so only it stays square.
 				let rounded = !design::has_window_background(ui);
-				ui.painter().rect_filled(
-					lists,
-					if rounded {
-						egui::CornerRadius {
-							nw: 8,
-							sw: 8,
-							..Default::default()
-						}
-					} else {
-						egui::CornerRadius::ZERO
-					},
+				let channel_ov = css_theme::surface_override(
+					css_theme::SurfaceKind::ChannelList,
+					ui.visuals().dark_mode,
+				);
+				let channel_radius = if let Some(r) = channel_ov.and_then(|ov| ov.border_radius) {
+					egui::CornerRadius {
+						nw: r,
+						sw: r,
+						..Default::default()
+					}
+				} else if rounded {
+					egui::CornerRadius {
+						nw: 8,
+						sw: 8,
+						..Default::default()
+					}
+				} else {
+					egui::CornerRadius::ZERO
+				};
+				let channel_fill = design::apply_surface_color(
+					ui,
 					design::section_surface(
 						ui,
 						background.sidebar,
 						design::ImageSection::ChannelList,
 					),
+					css_theme::SurfaceKind::ChannelList,
 				);
+				ui.painter()
+					.rect_filled(lists, channel_radius, channel_fill);
+				if let Some(ov) = channel_ov
+					&& (ov.border_color.is_some() || ov.border_width.is_some())
+				{
+					let stroke_width = ov.border_width.unwrap_or(1.0);
+					let stroke_color = ov
+						.border_color
+						.unwrap_or_else(|| design::palette(ui).border);
+					ui.painter().rect_stroke(
+						lists,
+						channel_radius,
+						egui::Stroke::new(stroke_width, stroke_color),
+						egui::StrokeKind::Inside,
+					);
+				}
 				if rounded && layered {
 					// No column coat sits under the corners, so the rail's material fills the
 					// notches and the curve still reads from the title bar into the account strip.
@@ -5601,7 +5659,8 @@ impl MessagingUi {
 					.resizable(false)
 					.show_separator_line(!design::has_window_background(ui))
 					.exact_size(240.0)
-					.frame(
+					.frame(design::apply_surface_override(
+						ui,
 						egui::Frame::new()
 							.fill(design::section_surface(
 								ui,
@@ -5614,7 +5673,8 @@ impl MessagingUi {
 								top: 8,
 								bottom: 8,
 							}),
-					)
+						css_theme::SurfaceKind::MemberList,
+					))
 					.show(ui, |ui| {
 						self.member_rows(ui, state, &mut commands);
 					});
@@ -5637,19 +5697,31 @@ impl MessagingUi {
 			commands.push(state.close_members());
 		}
 		self.reaction_picker.sync(state, state.selected);
-		egui::CentralPanel::default()
-			.frame(
+		let chat_frame = if design::has_section_background(ui) {
+			let mut frame = design::apply_surface_override(
+				ui,
 				egui::Frame::new()
-					.fill(if design::has_section_background(ui) {
-						egui::Color32::TRANSPARENT
-					} else {
-						background.chat
-					})
+					.fill(egui::Color32::TRANSPARENT)
 					.inner_margin(0),
+				css_theme::SurfaceKind::Chat,
+			);
+			frame.fill = egui::Color32::TRANSPARENT;
+			frame
+		} else {
+			design::apply_surface_override(
+				ui,
+				egui::Frame::new().fill(background.chat).inner_margin(0),
+				css_theme::SurfaceKind::Chat,
 			)
+		};
+		egui::CentralPanel::default()
+			.frame(chat_frame)
 			.show(ui, |ui| {
-				let message_surface =
-					design::section_surface(ui, background.chat, design::ImageSection::MessageList);
+				let message_surface = design::apply_surface_color(
+					ui,
+					design::section_surface(ui, background.chat, design::ImageSection::MessageList),
+					css_theme::SurfaceKind::Chat,
+				);
 				if design::has_section_background(ui)
 					&& (state.selected.is_none() || selected_voice || selected_forum)
 				{

@@ -834,6 +834,89 @@ pub fn section_surface(ui: &egui::Ui, color: Color32, section: ImageSection) -> 
 	Color32::from_rgba_unmultiplied(r, g, b, (u16::from(opacity) * 255 / 100) as u8)
 }
 
+fn scale_color_opacity(color: Color32, opacity: f32) -> Color32 {
+	let [r, g, b, a] = color.to_srgba_unmultiplied();
+	let scaled = (f32::from(a) * opacity.clamp(0.0, 1.0))
+		.round()
+		.clamp(0.0, 255.0) as u8;
+	Color32::from_rgba_unmultiplied(r, g, b, scaled)
+}
+
+/// Apply an active Custom CSS per-surface fill/opacity override to a single painted surface color,
+/// isolated strictly to `surface`.
+pub fn apply_surface_color(
+	ui: &egui::Ui,
+	base: Color32,
+	surface: crate::css_theme::SurfaceKind,
+) -> Color32 {
+	let Some(ov) = crate::css_theme::surface_override(surface, ui.visuals().dark_mode) else {
+		return base;
+	};
+	let mut color = ov.background.unwrap_or(base);
+	if let Some(opacity) = ov.opacity {
+		color = scale_color_opacity(color, opacity);
+	}
+	color
+}
+
+fn apply_surface_override_raw(
+	dark: bool,
+	border_fallback: Color32,
+	mut frame: egui::Frame,
+	surface: crate::css_theme::SurfaceKind,
+) -> egui::Frame {
+	let Some(ov) = crate::css_theme::surface_override(surface, dark) else {
+		return frame;
+	};
+	if let Some(bg) = ov.background {
+		frame.fill = bg;
+	}
+	if let Some(opacity) = ov.opacity
+		&& frame.fill != Color32::TRANSPARENT
+	{
+		frame.fill = scale_color_opacity(frame.fill, opacity);
+	}
+	if ov.border_color.is_some() || ov.border_width.is_some() {
+		let fallback_width = if frame.stroke.width > 0.0 {
+			frame.stroke.width
+		} else {
+			1.0
+		};
+		let width = ov.border_width.unwrap_or(fallback_width);
+		let fallback_color = if frame.stroke.color != Color32::TRANSPARENT {
+			frame.stroke.color
+		} else {
+			border_fallback
+		};
+		let color = ov.border_color.unwrap_or(fallback_color);
+		frame.stroke = Stroke::new(width, color);
+	}
+	if let Some(radius) = ov.border_radius {
+		frame.corner_radius = egui::CornerRadius::same(radius);
+	}
+	frame
+}
+
+/// Apply an active Custom CSS per-surface override onto `frame` without altering layout margins
+/// or leaking into sibling panels.
+pub fn apply_surface_override(
+	ui: &egui::Ui,
+	frame: egui::Frame,
+	surface: crate::css_theme::SurfaceKind,
+) -> egui::Frame {
+	apply_surface_override_raw(ui.visuals().dark_mode, palette(ui).border, frame, surface)
+}
+
+/// Context-level variant of [`apply_surface_override`] for modals and frames built from `&Context`.
+pub fn apply_surface_override_for(
+	ctx: &egui::Context,
+	frame: egui::Frame,
+	surface: crate::css_theme::SurfaceKind,
+) -> egui::Frame {
+	let dark = ctx.theme() == egui::Theme::Dark;
+	apply_surface_override_raw(dark, palette_for(ctx).border, frame, surface)
+}
+
 /// Opacity of the conversation surface; below 255 the desktop or an image shows through.
 pub fn chat_alpha(ui: &egui::Ui) -> u8 {
 	section_surface(ui, window_palette(ui).chat, ImageSection::MessageList).a()
