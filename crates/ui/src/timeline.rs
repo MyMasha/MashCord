@@ -759,19 +759,23 @@ fn thread_card(
 		// The preview line: the author's avatar and name, then the message's first line.
 		let dot_only = crate::power_modules::role_dot_mode(ui.ctx())
 			== crate::power_modules::RoleDotMode::DotOnly;
+		let irc_colors_on =
+			crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::IrcColors);
 		let last = card.last.map(|message| {
+			let author_colors = state.message_author_colors(message);
 			let color = if dot_only {
 				colors.text_strong
+			} else if let Some(role) = author_colors {
+				crate::design::role_name_color(role.primary, colors.chat, colors.text_strong)
+			} else if irc_colors_on && !message.author.webhook {
+				crate::identity_tools::irc_color_for_surface(
+					message.author.id.0,
+					ui.visuals().dark_mode,
+					colors.chat,
+					colors.text_strong,
+				)
 			} else {
-				state
-					.message_author_colors(message)
-					.map_or(colors.text_strong, |role| {
-						crate::design::role_name_color(
-							role.primary,
-							colors.chat,
-							colors.text_strong,
-						)
-					})
+				colors.text_strong
 			};
 			let author = egui::WidgetText::from(
 				crate::design::medium(ui, state.message_author_name(message), 12.5).color(color),
@@ -915,7 +919,41 @@ fn starter_row(
 			ui.set_min_width((width - 32.0).max(1.0));
 			ui.spacing_mut().item_spacing = egui::vec2(16.0, 4.0);
 			ui.horizontal_top(|ui| {
-				avatars.show_plain(ui, &message.author, 40.0, state.demo);
+				let avatar = avatars.show_plain(ui, &message.author, 40.0, state.demo);
+				let msg_guild = state.channel(message.channel).and_then(|c| c.guild);
+				if !message.author.webhook
+					&& crate::power_modules::enabled(
+						ui.ctx(),
+						model::PowerModuleId::StatusEverywhere,
+					) {
+					let (status, _, _, clients) =
+						crate::profiles::presence(state, message.author.id, msg_guild);
+					if let Some(status) =
+						crate::profiles::shown_status(state, message.author.id, status)
+					{
+						crate::profiles::presence_badge(
+							ui,
+							avatar.rect,
+							status,
+							clients,
+							colors.chat,
+						);
+					}
+				}
+				let author_colors = state.message_author_colors(message);
+				let base_color = if author_colors.is_none()
+					&& !message.author.webhook
+					&& crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::IrcColors)
+				{
+					crate::identity_tools::irc_color_for_surface(
+						message.author.id.0,
+						ui.visuals().dark_mode,
+						colors.chat,
+						colors.text_strong,
+					)
+				} else {
+					colors.text_strong
+				};
 				ui.vertical(|ui| {
 					ui.set_width(ui.available_width());
 					ui.allocate_ui_with_layout(
@@ -928,11 +966,7 @@ fn starter_row(
 								&message.author,
 								state.message_author_name(message),
 								15.5,
-								(
-									colors.text_strong,
-									state.message_author_colors(message),
-									colors.chat,
-								),
+								(base_color, author_colors, colors.chat),
 								egui::Sense::hover(),
 								0.0,
 							);
@@ -3926,19 +3960,58 @@ impl TimelineView {
 								});
 							}
 							let system = message.system_message();
+							let msg_guild = state.channel(message.channel).and_then(|c| c.guild);
 							let author_colors = state.message_author_colors(message);
 							let dot_only = crate::power_modules::role_dot_mode(ui.ctx())
 								== crate::power_modules::RoleDotMode::DotOnly;
-							let name_color = if dot_only {
-								colors.text_strong
+							let irc_colors_on = crate::power_modules::enabled(
+								ui.ctx(),
+								model::PowerModuleId::IrcColors,
+							);
+							let base_name_color = if author_colors.is_none()
+								&& irc_colors_on && !message.author.webhook
+							{
+								crate::identity_tools::irc_color_for_surface(
+									message.author.id.0,
+									ui.visuals().dark_mode,
+									colors.chat,
+									colors.text_strong,
+								)
 							} else {
-								author_colors.map_or(colors.text_strong, |role| {
+								colors.text_strong
+							};
+							let name_color = if dot_only {
+								base_name_color
+							} else {
+								author_colors.map_or(base_name_color, |role| {
 									crate::design::role_name_color(
 										role.primary,
 										colors.chat,
 										colors.text_strong,
 									)
 								})
+							};
+							let status_everywhere_on = !message.author.webhook
+								&& crate::power_modules::enabled(
+									ui.ctx(),
+									model::PowerModuleId::StatusEverywhere,
+								);
+							let platform_indicators_on = !message.author.webhook
+								&& crate::power_modules::enabled(
+									ui.ctx(),
+									model::PowerModuleId::PlatformIndicators,
+								);
+							let (author_status, author_clients) = if (status_everywhere_on
+								|| platform_indicators_on)
+								&& !compact && system.is_none()
+							{
+								let (status, _, _, clients) =
+									crate::profiles::presence(state, message.author.id, msg_guild);
+								let status =
+									crate::profiles::shown_status(state, message.author.id, status);
+								(status, clients)
+							} else {
+								(None, model::ClientPlatforms::default())
 							};
 							let mut body_bottom = f32::NAN;
 							// Hovering the avatar underlines the author, like hovering the name.
@@ -4021,7 +4094,7 @@ impl TimelineView {
 														state.message_author_name(message),
 														15.5,
 														(
-															colors.text_strong,
+															base_name_color,
 															author_colors,
 															colors.chat,
 														),
@@ -4079,6 +4152,15 @@ impl TimelineView {
 									let avatar = avatars
 										.show(ui, &message.author, 40.0, state.demo)
 										.on_hover_cursor(egui::CursorIcon::PointingHand);
+									if status_everywhere_on && let Some(status) = author_status {
+										crate::profiles::presence_badge(
+											ui,
+											avatar.rect,
+											status,
+											author_clients,
+											colors.chat,
+										);
+									}
 									avatar_hot = avatar.hovered();
 									thread_gutter = Some(avatar.rect);
 									crate::user_menu::show(
@@ -4161,17 +4243,19 @@ impl TimelineView {
 											egui::vec2(ui.available_width(), MESSAGE_LINE),
 											egui::Layout::left_to_right(egui::Align::Center),
 											|ui| {
-												ui.spacing_mut().item_spacing.x = 8.0;
+												ui.spacing_mut().item_spacing.x = 6.0;
+												let display_name =
+													state.message_author_name(message);
 												let author = crate::name_styles::in_row(
 													name_hover == Some(message.id),
 													|| {
 														crate::account_badge::name(
 															ui,
 															&message.author,
-															state.message_author_name(message),
+															display_name,
 															15.5,
 															(
-																colors.text_strong,
+																base_name_color,
 																author_colors,
 																colors.chat,
 															),
@@ -4215,6 +4299,110 @@ impl TimelineView {
 													);
 												}
 												surface.keep(&author);
+												if !message.author.webhook
+													&& crate::power_modules::enabled(
+														ui.ctx(),
+														model::PowerModuleId::ShowMeYourName,
+													) && let Some(suffix) =
+													crate::identity_tools::show_me_your_name_suffix(
+														display_name,
+														crate::identity_tools::author_username(
+															state,
+															&message.author,
+														),
+													) {
+													let handle_label = ui.add(
+														egui::Label::new(
+															RichText::new(suffix)
+																.size(12.0)
+																.color(colors.muted),
+														)
+														.selectable(false),
+													);
+													surface.exclude(handle_label.rect);
+												}
+												if crate::power_modules::enabled(
+													ui.ctx(),
+													model::PowerModuleId::ClanTagsInChat,
+												) && !avatars.cosmetics.hide_clan_tags
+													&& let Some(tag) = message
+														.author
+														.primary_guild
+														.as_deref()
+														.or_else(|| {
+															state
+																.known_profile(message.author.id)
+																.and_then(|p| p.clan.as_ref())
+														}) {
+													let tag_resp = crate::profiles::server_tag(
+														ui, tag, avatars, state.demo,
+													);
+													surface.exclude(tag_resp.rect);
+												}
+												if !message.author.webhook
+													&& crate::power_modules::enabled(
+														ui.ctx(),
+														model::PowerModuleId::StaffTag,
+													) && let Some(guild_id) = msg_guild && let Some(
+													tier,
+												) =
+													crate::identity_tools::member_staff_tier(
+														state,
+														guild_id,
+														Some(message.channel),
+														message.author.id,
+														&message.author_roles,
+													) {
+													let badge_resp =
+														crate::identity_tools::staff_badge(
+															ui, tier,
+														);
+													surface.exclude(badge_resp.rect);
+												}
+												if platform_indicators_on && author_clients.any() {
+													crate::identity_tools::platform_indicators(
+														ui,
+														author_clients,
+														author_status,
+													);
+												}
+												if !message.author.webhook
+													&& crate::power_modules::enabled(
+														ui.ctx(),
+														model::PowerModuleId::UserMessagesPronouns,
+													) && let Some(pronouns) =
+													crate::identity_tools::cached_pronouns(
+														state,
+														msg_guild,
+														message.author.id,
+													) {
+													let pron_label = ui.add(
+														egui::Label::new(
+															RichText::new(format!("• {pronouns}"))
+																.size(12.0)
+																.color(colors.muted),
+														)
+														.selectable(false),
+													);
+													surface.exclude(pron_label.rect);
+												}
+												if !message.author.webhook
+													&& crate::power_modules::enabled(
+														ui.ctx(),
+														model::PowerModuleId::ShowTimeoutDuration,
+													) && let Some(remaining) =
+													crate::identity_tools::member_timeout_remaining(
+														state,
+														msg_guild,
+														message.author.id,
+														crate::identity_tools::now_unix_secs(),
+													) {
+													let pill_resp =
+														crate::identity_tools::timeout_pill(
+															ui, &remaining,
+														);
+													surface.exclude(pill_resp.rect);
+												}
 												let time = timestamp(id);
 												let time = ui
 													.label(

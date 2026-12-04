@@ -14,17 +14,21 @@ const TYPING_LIFETIME: Duration = Duration::from_secs(10);
 const TYPING_RESEND: Duration = Duration::from_secs(8);
 /// DM and group DM conversations tracked at once for the conversation list.
 const DIRECT_TYPING: usize = 16;
+/// Guild text channels tracked at once for sidebar typing indicators.
+const GUILD_TYPING: usize = 8;
 /// Recent outgoing channels; a full store suppresses new channels until a slot expires.
 const SENT_TYPING: usize = 16;
 
-/// Selected-conversation typists, plus who is typing in any direct conversation for the
-/// conversation list. Fixed storage with no per-signal allocation.
+/// Selected-conversation typists, plus who is typing in any direct or guild conversation for the
+/// channel list. Fixed storage with no per-signal allocation.
 #[derive(Default)]
 pub struct Typing {
 	channel: Option<Id>,
 	users: [Option<(Id, Instant)>; 8],
 	/// (DM channel, typist, deadline).
 	direct: [Option<(Id, Id, Instant)>; DIRECT_TYPING],
+	/// (guild channel, typist, deadline).
+	guild_channels: [Option<(Id, Id, Instant)>; GUILD_TYPING],
 	/// Recent indicators this account sent, to re-send no more than every `TYPING_RESEND`.
 	sent: [Option<(Id, Instant)>; SENT_TYPING],
 }
@@ -49,6 +53,11 @@ impl Typing {
 				*slot = None;
 			}
 		}
+		for slot in &mut self.guild_channels {
+			if slot.is_some_and(|(at, id, _)| at == channel && id == user) {
+				*slot = None;
+			}
+		}
 	}
 	fn observe_direct(&mut self, channel: Id, user: Id, expires: Instant, now: Instant) {
 		for slot in &mut self.direct {
@@ -64,6 +73,23 @@ impl Typing {
 		{
 			slot.2 = slot.2.max(expires);
 		} else if let Some(slot) = self.direct.iter_mut().find(|slot| slot.is_none()) {
+			*slot = Some((channel, user, expires));
+		}
+	}
+	fn observe_guild(&mut self, channel: Id, user: Id, expires: Instant, now: Instant) {
+		for slot in &mut self.guild_channels {
+			if slot.is_some_and(|(_, _, deadline)| deadline <= now) {
+				*slot = None;
+			}
+		}
+		if let Some(slot) = self
+			.guild_channels
+			.iter_mut()
+			.flatten()
+			.find(|(at, id, _)| *at == channel && *id == user)
+		{
+			slot.2 = slot.2.max(expires);
+		} else if let Some(slot) = self.guild_channels.iter_mut().find(|slot| slot.is_none()) {
 			*slot = Some((channel, user, expires));
 		}
 	}
@@ -90,13 +116,23 @@ impl State {
 				known.guild.is_none() && matches!(known.kind, 1 | 3) && self.can_view(channel)
 			})
 	}
+	/// A guild text channel this account can see, for optional sidebar typing indicators.
+	fn guild_typing_scope(&self, channel: Id) -> bool {
+		self.auth == AuthState::Authenticated
+			&& self.gateway_connected
+			&& self.channel(channel).is_some_and(|known| {
+				known.guild.is_some() && known.supports_text() && self.can_view(channel)
+			})
+	}
 	/// Wall time validates the wire timestamp; monotonic time controls display expiry.
 	/// Explicit clocks support deterministic offline fixtures without a timer task.
 	pub fn observe_typing_at(&mut self, signal: Signal, wall: SystemTime, now: Instant) {
 		let selected = self.typing_scope() == Some(signal.channel);
+		let direct = self.direct_typing_scope(signal.channel);
+		let guild = self.guild_typing_scope(signal.channel);
 		if signal.channel.0 == 0
 			|| signal.user.0 == 0
-			|| !(selected || self.direct_typing_scope(signal.channel))
+			|| !(selected || direct || guild)
 			|| self
 				.user
 				.as_ref()
@@ -123,9 +159,12 @@ impl State {
 		let Some(expires) = now.checked_add(remaining) else {
 			return;
 		};
-		if self.direct_typing_scope(signal.channel) {
+		if direct {
 			self.typing
 				.observe_direct(signal.channel, signal.user, expires, now);
+		} else if guild {
+			self.typing
+				.observe_guild(signal.channel, signal.user, expires, now);
 		}
 		if !selected {
 			return;
@@ -197,6 +236,22 @@ impl State {
 				.flatten()
 				.any(|(at, _, deadline)| *at == channel && *deadline > now)
 	}
+	/// Whether someone other than this account is actively typing in any viewable DM or guild channel.
+	pub fn channel_typing(&self, channel: Id, now: Instant) -> bool {
+		if self.direct_typing(channel, now) {
+			return true;
+		}
+		if self.typing_scope() == Some(channel) && self.typing_users(now).next().is_some() {
+			return true;
+		}
+		self.guild_typing_scope(channel)
+			&& self
+				.typing
+				.guild_channels
+				.iter()
+				.flatten()
+				.any(|(at, _, deadline)| *at == channel && *deadline > now)
+	}
 	/// Earliest expiry of any indicator the conversation list shows, for one repaint.
 	pub fn direct_typing_deadline(&self, now: Instant) -> Option<Instant> {
 		self.typing
@@ -206,6 +261,20 @@ impl State {
 			.filter(|(channel, _, deadline)| *deadline > now && self.direct_typing_scope(*channel))
 			.map(|(_, _, deadline)| *deadline)
 			.min()
+	}
+	/// Earliest expiry of any channel-list typing indicator (DM or guild channel), for one repaint.
+	pub fn channel_typing_deadline(&self, now: Instant) -> Option<Instant> {
+		let direct = self.direct_typing_deadline(now);
+		let selected = self.typing_deadline(now);
+		let guild = self
+			.typing
+			.guild_channels
+			.iter()
+			.flatten()
+			.filter(|(channel, _, deadline)| *deadline > now && self.guild_typing_scope(*channel))
+			.map(|(_, _, deadline)| *deadline)
+			.min();
+		[direct, selected, guild].into_iter().flatten().min()
 	}
 	/// This account's typing indicator for `channel`, at most once per `TYPING_RESEND`, and
 	/// only while it could send a message there.
@@ -257,7 +326,11 @@ impl State {
 		let has_direct = self.typing.direct.iter().any(|slot| {
 			slot.is_some_and(|(at, id, _)| at == message.channel && id == message.author.id)
 		});
-		if !(has_sent || has_user || has_direct) || !session_cache::Timeline::valid_message(message)
+		let has_guild = self.typing.guild_channels.iter().any(|slot| {
+			slot.is_some_and(|(at, id, _)| at == message.channel && id == message.author.id)
+		});
+		if !(has_sent || has_user || has_direct || has_guild)
+			|| !session_cache::Timeline::valid_message(message)
 		{
 			return;
 		}

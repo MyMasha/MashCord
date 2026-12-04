@@ -734,6 +734,7 @@ mod tests {
 		let channel = Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: Id(20),
 			guild: Some(Id(10)),
 			parent_id: None,

@@ -73,6 +73,7 @@ mod group_menu;
 mod guild_folders;
 mod highlight;
 pub mod icons;
+pub mod identity_tools;
 pub mod inspect_tools;
 mod invites;
 pub mod local_time;
@@ -1886,7 +1887,11 @@ impl MessagingUi {
 			return;
 		};
 		let has_entry = list.slots.iter().any(|slot| slot.is_some()) || cached;
-		if list.guild.is_none()
+		if (list.freshness == Freshness::Fresh || has_entry)
+			&& crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::FullMemberCount)
+		{
+			identity_tools::member_count_header(ui, state, list);
+		} else if list.guild.is_none()
 			&& state
 				.channel(list.channel)
 				.is_some_and(|channel| channel.kind == 3)
@@ -2166,6 +2171,45 @@ impl MessagingUi {
 									})
 									.flatten();
 								let text_color = if online { colors.text } else { colors.muted };
+								let show_crown = identity_tools::show_owner_crown(
+									ui.ctx(),
+									state,
+									guild,
+									member.user.id,
+								);
+								let staff_tier = crate::power_modules::enabled(
+									ui.ctx(),
+									model::PowerModuleId::StaffTag,
+								)
+								.then(|| {
+									guild.and_then(|guild_id| {
+										identity_tools::member_staff_tier(
+											state,
+											guild_id,
+											Some(channel),
+											member.user.id,
+											&member.roles,
+										)
+									})
+								})
+								.flatten();
+								let show_platforms = crate::power_modules::enabled(
+									ui.ctx(),
+									model::PowerModuleId::PlatformIndicators,
+								) && clients.any();
+								let timeout_remaining = crate::power_modules::enabled(
+									ui.ctx(),
+									model::PowerModuleId::ShowTimeoutDuration,
+								)
+								.then(|| {
+									identity_tools::member_timeout_remaining(
+										state,
+										guild,
+										member.user.id,
+										identity_tools::now_unix_secs(),
+									)
+								})
+								.flatten();
 								let mut show_name = |ui: &mut egui::Ui| {
 									ui.allocate_ui_with_layout(
 										egui::vec2(ui.available_width(), 18.0),
@@ -2179,7 +2223,21 @@ impl MessagingUi {
 												.filter(|_| !self.cosmetics.hide_clan_tags);
 											let trailing =
 												profiles::server_tag_width(ui, server_tag)
-													+ if server_tag.is_some() { 5.0 } else { 0.0 };
+													+ if server_tag.is_some() { 5.0 } else { 0.0 }
+													+ if show_crown {
+														identity_tools::OWNER_CROWN_WIDTH + 5.0
+													} else {
+														0.0
+													} + identity_tools::staff_badge_width(
+													ui, staff_tier,
+												) + if staff_tier.is_some() { 5.0 } else { 0.0 }
+													+ if show_platforms {
+														identity_tools::platform_indicators_width(
+															clients,
+														) + 5.0
+													} else {
+														0.0
+													};
 											crate::name_styles::in_row(
 												response.contains_pointer() || response.has_focus(),
 												|| {
@@ -2204,6 +2262,17 @@ impl MessagingUi {
 													)
 												},
 											);
+											if show_crown {
+												identity_tools::owner_crown(ui);
+											}
+											if let Some(tier) = staff_tier {
+												identity_tools::staff_badge(ui, tier);
+											}
+											if show_platforms {
+												identity_tools::platform_indicators(
+													ui, clients, status,
+												);
+											}
 											if let Some(tag) = server_tag {
 												profiles::server_tag(
 													ui,
@@ -2215,16 +2284,21 @@ impl MessagingUi {
 										},
 									);
 								};
-								if subtitle.is_some() || in_voice {
+								if subtitle.is_some() || in_voice || timeout_remaining.is_some() {
 									ui.vertical(|ui| {
 										ui.spacing_mut().item_spacing.y = 1.0;
 										ui.spacing_mut().interact_size.y = 0.0;
 										show_name(ui);
 										ui.allocate_ui_with_layout(
-											egui::vec2(ui.available_width(), 14.0),
+											egui::vec2(ui.available_width(), 16.0),
 											egui::Layout::left_to_right(egui::Align::Center),
 											|ui| {
 												ui.spacing_mut().item_spacing.x = 4.0;
+												if let Some(remaining) =
+													timeout_remaining.as_deref()
+												{
+													identity_tools::timeout_pill(ui, remaining);
+												}
 												profiles::voice_badge(
 													ui,
 													in_voice,

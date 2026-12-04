@@ -61,12 +61,12 @@ fn name(state: &State, channel: Id, user: Id) -> Option<&str> {
 		})
 }
 
-/// Text runs for the indicator; `true` marks a typist name rendered in the strong weight.
-fn segments(state: &State, channel: Id, now: Instant) -> Option<Vec<(String, bool)>> {
+/// Text runs for the indicator; `Some(id)` marks a typist name rendered in the strong weight.
+fn segments(state: &State, channel: Id, now: Instant) -> Option<Vec<(String, Option<Id>)>> {
 	if state.selected != Some(channel) {
 		return None;
 	}
-	let mut names = Vec::new();
+	let mut names: Vec<(String, Id)> = Vec::new();
 	let mut count = 0;
 	for user in state.typing_users(now) {
 		count += 1;
@@ -79,7 +79,7 @@ fn segments(state: &State, channel: Id, now: Instant) -> Option<Vec<(String, boo
 				.map(|c| if c.is_control() { ' ' } else { c })
 				.collect();
 			if !name.trim().is_empty() {
-				names.push(name);
+				names.push((name, user));
 			}
 		}
 	}
@@ -98,28 +98,28 @@ fn segments(state: &State, channel: Id, now: Instant) -> Option<Vec<(String, boo
 			} else {
 				format!("{count} people are typing…")
 			},
-			false,
+			None,
 		)]);
 	}
 	let others = count - names.len();
-	let mut out: Vec<(String, bool)> = Vec::with_capacity(names.len() * 2 + 2);
+	let mut out: Vec<(String, Option<Id>)> = Vec::with_capacity(names.len() * 2 + 2);
 	let last_index = names.len() - 1 + usize::from(others > 0);
-	for (index, name) in names.into_iter().enumerate() {
+	for (index, (name, user)) in names.into_iter().enumerate() {
 		if index > 0 {
 			out.push((
 				if index == last_index { " and " } else { ", " }.into(),
-				false,
+				None,
 			));
 		}
-		out.push((name, true));
+		out.push((name, Some(user)));
 	}
 	if others > 0 {
 		out.push((
 			format!(" and {others} other{}", if others == 1 { "" } else { "s" }),
-			false,
+			None,
 		));
 	}
-	out.push((verb.into(), false));
+	out.push((verb.into(), None));
 	Some(out)
 }
 
@@ -192,24 +192,48 @@ pub(super) fn overlay(
 	job.wrap.max_rows = 1;
 	job.wrap.break_anywhere = true;
 	let strong = crate::design::semibold_family(ui.ctx());
-	for (text, is_name) in &segments {
+	let guild = state.channel(channel).and_then(|entry| entry.guild);
+	let colored_typing =
+		crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ColoredTyping);
+	let role_everywhere =
+		crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::RoleColorEverywhere);
+	let irc_colors = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::IrcColors);
+	for (text, typist) in &segments {
+		let color = if let Some(user_id) = *typist {
+			if colored_typing || role_everywhere {
+				if let Some(rgb) =
+					crate::identity_tools::user_role_color_rgb(state, guild, Some(channel), user_id)
+				{
+					crate::design::role_name_color(rgb, colors.chat, colors.text_strong)
+				} else if colored_typing && irc_colors {
+					crate::identity_tools::irc_color_for_surface(
+						user_id.0,
+						ui.visuals().dark_mode,
+						colors.chat,
+						colors.text_strong,
+					)
+				} else {
+					colors.text_strong
+				}
+			} else {
+				colors.text_strong
+			}
+		} else {
+			colors.muted
+		};
 		job.append(
 			text,
 			0.0,
 			egui::TextFormat {
 				font_id: egui::FontId::new(
 					TEXT_SIZE,
-					if *is_name {
+					if typist.is_some() {
 						strong.clone()
 					} else {
 						egui::FontFamily::Proportional
 					},
 				),
-				color: if *is_name {
-					colors.text_strong
-				} else {
-					colors.muted
-				},
+				color,
 				..Default::default()
 			},
 		);
