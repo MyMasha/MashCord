@@ -117,6 +117,29 @@ pub fn css_theme_destination(
 	}
 }
 
+/// Native save dialog for exporting loaded conversation messages as Markdown or JSON.
+pub fn chat_export_destination(
+	parent: Arc<winit::window::Window>,
+	filename: &str,
+	markdown: bool,
+) -> impl std::future::Future<Output = Option<PathBuf>> + Send + 'static {
+	let dialog = rfd::AsyncFileDialog::new()
+		.set_parent(parent.as_ref())
+		.set_title("Export loaded conversation")
+		.set_file_name(safe_filename(filename));
+	let dialog = if markdown {
+		dialog.add_filter("Markdown", &["md"])
+	} else {
+		dialog.add_filter("JSON", &["json"])
+	}
+	.save_file();
+	async move {
+		let file = dialog.await?;
+		drop(parent);
+		Some(file.path().to_owned())
+	}
+}
+
 pub fn emoji_sources(
 	parent: Arc<winit::window::Window>,
 ) -> impl std::future::Future<Output = Option<Vec<PathBuf>>> + Send + 'static {

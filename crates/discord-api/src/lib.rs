@@ -2105,6 +2105,45 @@ impl DiscordApi {
 					result,
 				}
 			}
+			Command::SuppressEmbeds {
+				channel,
+				message,
+				suppress,
+			} => {
+				// Documented Discord API message flag: SUPPRESS_EMBEDS = 1 << 2 (4).
+				let body = serde_json::json!({ "flags": if suppress { 4_u64 } else { 0_u64 } });
+				match self
+					.request(
+						Method::PATCH,
+						&format!("/channels/{channel}/messages/{message}"),
+						Some(body),
+					)
+					.await
+					.and_then(|bytes| {
+						decode::<MessageDto>(&bytes)
+							.map(MessageDto::into_model)
+							.map_err(|_| Failure::Ambiguous)
+					}) {
+					Ok(updated) => Event::Patch(model::MessagePatch {
+						id: updated.id,
+						channel: updated.channel,
+						embeds: model::Patch::Value(updated.embeds),
+						embeds_suppressed: model::Patch::Value(updated.embeds_suppressed),
+						poll: model::Patch::Absent,
+						sticker_items: model::Patch::Absent,
+						flags: model::Patch::Absent,
+						components: model::Patch::Absent,
+						application_id: model::Patch::Absent,
+						extra_content: Default::default(),
+						reactions: model::Patch::Absent,
+						content: model::Patch::Absent,
+						mentions: model::Patch::Absent,
+						edited: model::Patch::Absent,
+						attachments: model::Patch::Absent,
+					}),
+					Err(error) => Event::Failure(error),
+				}
+			}
 		}
 	}
 }
@@ -2278,6 +2317,11 @@ impl DiscordApi {
 			} else if key == "min_id" {
 				let id = value.parse::<u64>().map_err(|_| Failure::Protocol)?;
 				minimum = Some(minimum.map_or(id, |current| current.max(id)));
+			} else if key == "pinned" {
+				match value.as_str() {
+					"true" | "false" => path.push_str(&format!("&pinned={value}")),
+					_ => return Err(Failure::Protocol),
+				}
 			} else {
 				let encoded: String = value.bytes().map(|b| format!("%{b:02X}")).collect();
 				path.push_str(&format!("&{key}={encoded}"));
@@ -3406,6 +3450,87 @@ mod tests {
             assert!(*api.cooldown.lock().await>Instant::now());
             server.await.unwrap();
         }).await.unwrap();
+	}
+	#[tokio::test]
+	async fn search_pinned_and_during_filters_serialize_query_params() {
+		use client_core::search::Outcome;
+		use model::Id;
+		tokio::time::timeout(Duration::from_secs(10), async {
+			let (min_id, max_id) = model::date_day_range("2026-09-10").unwrap();
+			let inside_day = min_id + (12 * 3_600_000_u64 << 22);
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_SEARCH_FILTER_TOKEN".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+			let expected_routes = [
+				(
+					format!(
+						"/channels/1/messages/search?content=%78&limit=25&sort_by=timestamp&sort_order=desc&pinned=true&max_id={max_id}&min_id={min_id}"
+					),
+					format!(
+						r#"{{"messages":[[{{"id":"{inside_day}","channel_id":"1","author":{{"id":"3","username":"Synthetic"}},"content":"pinned day match"}}]], "total_results":1}}"#
+					),
+				),
+				(
+					"/channels/1/messages/search?content=&limit=25&sort_by=timestamp&sort_order=desc&pinned=false".to_owned(),
+					r#"{"messages":[],"total_results":0}"#.to_owned(),
+				),
+			];
+			let server = tokio::spawn(async move {
+				for (route, body) in expected_routes {
+					let (mut socket, _) = listener.accept().await.unwrap();
+					let mut request = Vec::new();
+					loop {
+						let mut buffer = [0; 1024];
+						let n = socket.read(&mut buffer).await.unwrap();
+						assert!(n > 0);
+						request.extend_from_slice(&buffer[..n]);
+						assert!(request.len() < 4096);
+						if request.windows(4).any(|w| w == b"\r\n\r\n") {
+							break;
+						}
+					}
+					let text = std::str::from_utf8(&request).unwrap();
+					assert!(
+						text.starts_with(&format!("GET {route} HTTP/1.1\r\n")),
+						"unexpected request line: {text}"
+					);
+					socket
+						.write_all(
+							format!(
+								"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+								body.len()
+							)
+							.as_bytes(),
+						)
+						.await
+						.unwrap();
+				}
+			});
+			let page = match api
+				.search(Id(1), None, "x pinned:true during:2026-09-10", None, 0, false)
+				.await
+			{
+				Ok(Outcome::Page(page)) => page,
+				_ => panic!("expected search page"),
+			};
+			assert_eq!(page.total, 1);
+			assert_eq!(page.hits[0].id, Id(inside_day));
+			let empty = match api.search(Id(1), None, "pinned:false", None, 0, false).await {
+				Ok(Outcome::Page(page)) => page,
+				_ => panic!("expected empty search page"),
+			};
+			assert_eq!(empty.total, 0);
+			assert!(matches!(
+				api.search(Id(1), None, "during:2026-02-29", None, 0, false).await,
+				Err(Failure::Protocol)
+			));
+			server.await.unwrap();
+		})
+		.await
+		.unwrap();
 	}
 	#[tokio::test]
 	async fn reaction_routes_encode_one_component_and_read_back_scoped_counts() {

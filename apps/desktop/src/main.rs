@@ -1106,6 +1106,7 @@ struct Desktop {
 	css_watcher: ui::css_theme::CssThemeWatcher,
 	css_import_picker: Option<std::sync::mpsc::Receiver<CssImportResult>>,
 	css_export_picker: Option<std::sync::mpsc::Receiver<CssExportResult>>,
+	chat_export_picker: Option<std::sync::mpsc::Receiver<Result<Option<String>, String>>>,
 	css_saving: bool,
 	updater: updater::Updater,
 	game_activity: toggle_setting::Settings,
@@ -2682,6 +2683,7 @@ impl Desktop {
 			css_watcher,
 			css_import_picker: None,
 			css_export_picker: None,
+			chat_export_picker: None,
 			css_saving: false,
 			updater: updater::Updater::new(demo),
 			game_activity,
@@ -3132,6 +3134,58 @@ impl Desktop {
 					Err(err) => self.messaging.custom_css.status = err,
 				}
 			}
+		}
+
+		if let Some(picker) = &self.chat_export_picker {
+			let result = match picker.try_recv() {
+				Ok(result) => Some(result),
+				Err(std::sync::mpsc::TryRecvError::Empty) => None,
+				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+					Some(Err("Conversation export interrupted. Try again.".into()))
+				}
+			};
+			if let Some(result) = result {
+				self.chat_export_picker = None;
+				self.messaging.report_chat_export_result(result);
+			}
+		}
+
+		if self.chat_export_picker.is_none()
+			&& let Some(request) = self.messaging.take_chat_export()
+		{
+			let (send, receive) = std::sync::mpsc::sync_channel(1);
+			let future = platform::save::chat_export_destination(
+				self.window.clone(),
+				&request.suggested_filename,
+				request.format.is_markdown(),
+			);
+			let ctx = ctx.clone();
+			self.runtime.spawn(async move {
+				let outcome = match future.await {
+					None => Ok(None),
+					Some(path) => match std::fs::write(&path, request.content.as_bytes()) {
+						Ok(()) => {
+							let name = path
+								.file_name()
+								.and_then(|n| n.to_str())
+								.unwrap_or(&request.suggested_filename);
+							let note = if request.truncated {
+								" (truncated)"
+							} else {
+								""
+							};
+							Ok(Some(format!(
+								"Exported {} messages to {name}{note}.",
+								request.message_count
+							)))
+						}
+						Err(err) => Err(format!("Could not export conversation: {err}")),
+					},
+				};
+				let _ = send.send(outcome);
+				ctx.request_repaint();
+			});
+			self.chat_export_picker = Some(receive);
 		}
 
 		let actions = std::mem::take(&mut self.messaging.custom_css.actions);
@@ -5145,6 +5199,27 @@ impl Desktop {
 					pinned,
 					result: Ok(()),
 				},
+				Command::SuppressEmbeds {
+					channel,
+					message,
+					suppress,
+				} => Event::Patch(model::MessagePatch {
+					id: message,
+					channel,
+					embeds_suppressed: model::Patch::Value(suppress),
+					embeds: model::Patch::Absent,
+					poll: model::Patch::Absent,
+					sticker_items: model::Patch::Absent,
+					flags: model::Patch::Absent,
+					components: model::Patch::Absent,
+					application_id: model::Patch::Absent,
+					extra_content: Default::default(),
+					reactions: model::Patch::Absent,
+					content: model::Patch::Absent,
+					mentions: model::Patch::Absent,
+					edited: model::Patch::Absent,
+					attachments: model::Patch::Absent,
+				}),
 			};
 			self.state.apply(Envelope {
 				generation: self.state.generation,

@@ -1042,6 +1042,49 @@ impl State {
 		}
 		Some(Command::Delete { channel, message })
 	}
+	/// Suppressing or unsuppressing embeds requires owning the message or Manage Messages.
+	pub fn can_suppress_embeds(&self, channel: Id, message: Id) -> bool {
+		if (!self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected))
+			|| !self.can_view(channel)
+		{
+			return false;
+		}
+		let Some(user) = self.user.as_ref().filter(|user| user.id.0 != 0) else {
+			return false;
+		};
+		let Some(msg) = self
+			.timeline
+			.get(message)
+			.filter(|m| m.channel == channel && m.id.0 != 0 && !m.ephemeral && !m.unsupported)
+		else {
+			return false;
+		};
+		let Some(target) = self
+			.channel(channel)
+			.filter(|target| target.supports_text())
+		else {
+			return false;
+		};
+		msg.author.id == user.id
+			|| (target.guild.is_some()
+				&& self.permission(channel, p::MANAGE_MESSAGES) == Some(true))
+	}
+	pub fn prepare_suppress_embeds(
+		&mut self,
+		channel: Id,
+		message: Id,
+		suppress: bool,
+	) -> Option<Command> {
+		if !self.can_suppress_embeds(channel, message) {
+			self.status = "Embeds on this message cannot be changed with the current access";
+			return None;
+		}
+		Some(Command::SuppressEmbeds {
+			channel,
+			message,
+			suppress,
+		})
+	}
 	pub(crate) fn permission_access(&self) -> Option<(Option<bool>, Option<bool>)> {
 		self.selected.map(|channel| {
 			(

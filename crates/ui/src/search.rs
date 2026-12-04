@@ -487,6 +487,135 @@ impl SearchUi {
 								}
 							} else if let Some((start, key, typed)) =
 								filters::active_token(&self.query)
+								&& key == "pinned"
+							{
+								let typed = typed.to_lowercase();
+								let values: Vec<&str> = filters::PINNED
+									.iter()
+									.copied()
+									.filter(|value| value.starts_with(typed.as_str()))
+									.collect();
+								ui.label(
+									design::semibold(ui, "Pinned messages", 12.0)
+										.color(colors.muted),
+								);
+								let down = ctx.input_mut(|i| {
+									i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+								});
+								let up = ctx.input_mut(|i| {
+									i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+								});
+								if down {
+									self.suggestion_index = self.suggestion_index.saturating_add(1);
+								}
+								if up {
+									self.suggestion_index = self.suggestion_index.saturating_sub(1);
+								}
+								self.suggestion_index =
+									self.suggestion_index.min(values.len().saturating_sub(1));
+								let enter = !self.ime_frame
+									&& ctx.input_mut(|i| {
+										i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+									});
+								let mut chosen = None;
+								for (index, value) in values.iter().enumerate() {
+									let selected = index == self.suggestion_index;
+									let detail = if *value == "true" {
+										"Only pinned messages"
+									} else {
+										"Exclude pinned messages"
+									};
+									let background = ui.painter().add(egui::Shape::Noop);
+									let row = filters::suggestion_row(
+										ui,
+										&format!("pinned-{value}"),
+										value,
+										detail,
+									);
+									if selected && !row.hovered() {
+										ui.painter().set(
+											background,
+											egui::Shape::rect_filled(row.rect, 6, colors.raised),
+										);
+									}
+									if row.clicked() || (enter && selected) {
+										chosen = Some(*value);
+									}
+								}
+								if values.is_empty() {
+									ui.label("Choose true or false.");
+								}
+								if let Some(value) = chosen {
+									let query = format!("{}pinned:{value} ", &self.query[..start]);
+									if model::valid_search_query(&query) {
+										self.query = query;
+										self.filters_open = false;
+										self.focus = true;
+										submit = state.can_search();
+									}
+								}
+							} else if let Some((start, key, typed)) =
+								filters::active_token(&self.query)
+								&& key == "during"
+							{
+								let typed = typed.to_lowercase();
+								let today = time::OffsetDateTime::now_utc().date();
+								let values: Vec<(String, &'static str)> =
+									filters::during_suggestions(today)
+										.into_iter()
+										.filter(|(date, _)| date.starts_with(typed.as_str()))
+										.collect();
+								ui.label(
+									design::semibold(ui, "Sent on date (YYYY-MM-DD UTC)", 12.0)
+										.color(colors.muted),
+								);
+								let down = ctx.input_mut(|i| {
+									i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+								});
+								let up = ctx.input_mut(|i| {
+									i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+								});
+								if down {
+									self.suggestion_index = self.suggestion_index.saturating_add(1);
+								}
+								if up {
+									self.suggestion_index = self.suggestion_index.saturating_sub(1);
+								}
+								self.suggestion_index =
+									self.suggestion_index.min(values.len().saturating_sub(1));
+								let enter = !self.ime_frame
+									&& ctx.input_mut(|i| {
+										i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+									});
+								let mut chosen = None;
+								for (index, (date, label)) in values.iter().enumerate() {
+									let selected = index == self.suggestion_index;
+									let background = ui.painter().add(egui::Shape::Noop);
+									let row = filters::suggestion_row(ui, "during", date, label);
+									if selected && !row.hovered() {
+										ui.painter().set(
+											background,
+											egui::Shape::rect_filled(row.rect, 6, colors.raised),
+										);
+									}
+									if row.clicked() || (enter && selected) {
+										chosen = Some(date.clone());
+									}
+								}
+								if values.is_empty() {
+									ui.label("Type a UTC date as YYYY-MM-DD (after 2015-01-01).");
+								}
+								if let Some(date) = chosen {
+									let query = format!("{}during:{date} ", &self.query[..start]);
+									if model::valid_search_query(&query) {
+										self.query = query;
+										self.filters_open = false;
+										self.focus = true;
+										submit = state.can_search();
+									}
+								}
+							} else if let Some((start, key, typed)) =
+								filters::active_token(&self.query)
 							{
 								let typed = typed.to_lowercase();
 								let users = filters::users(state);
@@ -658,6 +787,8 @@ impl SearchUi {
 										"search-open-filters-mentions-user",
 										"mentions",
 									),
+									("Pinned messages", "pinned:true or pinned:false", "pinned"),
+									("Sent on a specific date", "during:YYYY-MM-DD", "during"),
 									(
 										"search-open-filters-more-filters",
 										"search-open-filters-dates-author-type-and-more",
@@ -674,7 +805,12 @@ impl SearchUi {
 										&crate::i18n::translate_if_key(detail),
 									);
 									if row.clicked() {
-										if matches!(key, "from" | "mentions" | "in" | "has") {
+										if matches!(
+											key,
+											"from"
+												| "mentions" | "in" | "has" | "pinned"
+												| "during"
+										) {
 											let query = format!("{} {key}:", self.query.trim());
 											if query.len() <= 1024 && query.chars().count() <= 256 {
 												self.query = query.trim_start().to_owned();

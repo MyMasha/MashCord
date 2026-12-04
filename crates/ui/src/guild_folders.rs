@@ -419,11 +419,87 @@ fn guild_voice(
 		.filter(move |entry| entry.guild == guild && (!streaming || entry.participant.streaming))
 }
 
+fn detailed_guild_tooltip_summary(state: &State, guild: &model::Guild) -> String {
+	let channels = state
+		.channels
+		.iter()
+		.filter(|c| c.guild == Some(guild.id) && c.kind != 4)
+		.count();
+	let mut parts = vec![format!(
+		"{channels} {}",
+		if channels == 1 { "channel" } else { "channels" }
+	)];
+
+	let settings = state
+		.server_settings
+		.snapshot
+		.as_ref()
+		.filter(|s| s.guild == guild.id);
+	let mut members = settings.and_then(|s| s.member_count);
+	let mut online = settings.and_then(|s| s.online_count);
+	if let Some(list) = state.members.as_ref().filter(|m| m.guild == Some(guild.id)) {
+		if members.is_none() {
+			let loaded = list
+				.slots
+				.iter()
+				.flatten()
+				.filter(|s| matches!(s, model::MemberSlot::Person(_)))
+				.count() as u64;
+			let total = list.total.max(loaded);
+			if total > 0 {
+				members = Some(total);
+			}
+		}
+		if online.is_none() {
+			let group_online: u64 = list
+				.groups
+				.iter()
+				.filter(|(id, _)| id != "offline")
+				.map(|(_, count)| *count)
+				.sum();
+			if group_online > 0 {
+				online = Some(group_online);
+			}
+		}
+	}
+	if let Some(total) = members {
+		if let Some(on) = online {
+			parts.push(format!("{on} online / {total} members"));
+		} else {
+			parts.push(format!("{total} members"));
+		}
+	}
+	if state.server_notification_settings(guild.id).muted == Some(true) {
+		parts.push("Muted".to_owned());
+	}
+	parts.push(format!(
+		"Created {}",
+		crate::inspect_tools::format_snowflake_date(guild.id.0)
+	));
+	parts.join(" · ")
+}
+
 impl MessagingUi {
 	fn guild_rail_name(&mut self, response: &egui::Response, state: &State, guild: &model::Guild) {
+		let detailed = crate::power_modules::enabled(
+			&response.ctx,
+			model::PowerModuleId::DetailedServerTooltips,
+		);
 		let voice = guild_voice(state, guild.id, false);
 		if voice.clone().next().is_none() {
-			if crate::power_modules::enabled(&response.ctx, model::PowerModuleId::CreationDate) {
+			if detailed {
+				design::rail_name(
+					response,
+					format!(
+						"{}\n{}",
+						guild.name,
+						detailed_guild_tooltip_summary(state, guild)
+					),
+				);
+			} else if crate::power_modules::enabled(
+				&response.ctx,
+				model::PowerModuleId::CreationDate,
+			) {
 				design::rail_name(
 					response,
 					format!(
@@ -457,6 +533,13 @@ impl MessagingUi {
 			.show(|ui| {
 				ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
 				ui.label(design::semibold(ui, &guild.name, 14.0));
+				if detailed {
+					ui.label(
+						egui::RichText::new(detailed_guild_tooltip_summary(state, guild))
+							.size(11.0)
+							.color(design::palette(ui).muted),
+					);
+				}
 				for (icon, streaming) in [(Icon::Speaker, false), (Icon::ScreenShare, true)] {
 					let entries = guild_voice(state, guild.id, streaming);
 					if entries.clone().next().is_none() {

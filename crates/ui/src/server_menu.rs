@@ -31,6 +31,10 @@ pub(super) struct ServerMenu {
 	pub browse_requested: Option<Id>,
 	pub channel_list_requested: Option<(Id, client_core::channel_list::Change)>,
 	pub message_logs_requested: Option<Id>,
+	/// "View Server Icon HD" was chosen from a server menu (`PowerModuleId::ViewIcons`).
+	pub view_icon_requested: Option<Id>,
+	/// "View Server Banner HD" was chosen from a server menu (`PowerModuleId::ViewIcons`).
+	pub view_banner_requested: Option<Id>,
 	dialog: Option<Dialog>,
 	generation: u64,
 	/// Where the header's invite shortcut creates its invite, found once per state revision.
@@ -242,19 +246,31 @@ impl ServerMenu {
 			ui.close();
 		}
 	}
-	/// Inspection actions (`Server Info`, `View Permissions`, `View Raw`) gated by power modules.
-	pub fn inspect_items(&self, ui: &mut egui::Ui, state: &State, guild_id: Id) {
+	/// Inspection and HD media actions (`View Server Icon HD`, `Server Info`, `View Permissions`,
+	/// `View Raw`) gated by power modules.
+	pub fn inspect_items(&mut self, ui: &mut egui::Ui, state: &State, guild_id: Id) {
 		let Some(guild) = state.guild(guild_id) else {
 			return;
 		};
+		let show_icons = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ViewIcons);
+		let has_icon = show_icons && guild.icon_key().is_some();
+		let has_banner = show_icons && guild.banner_key().is_some();
 		let show_info = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ServerInfo);
 		let show_perms =
 			crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::PermissionsViewer);
 		let show_raw = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ViewRaw);
-		if !show_info && !show_perms && !show_raw {
+		if !has_icon && !has_banner && !show_info && !show_perms && !show_raw {
 			return;
 		}
 		let text = design::palette(ui).text;
+		if has_icon && menu_row(ui, icons::Icon::Image, "View Server Icon HD", text).clicked() {
+			self.view_icon_requested = Some(guild_id);
+			ui.close();
+		}
+		if has_banner && menu_row(ui, icons::Icon::Image, "View Server Banner HD", text).clicked() {
+			self.view_banner_requested = Some(guild_id);
+			ui.close();
+		}
 		if show_info && menu_row(ui, icons::Icon::Servers, "Server Info", text).clicked() {
 			crate::inspect_tools::open_modal(
 				ui.ctx(),

@@ -85,6 +85,8 @@ pub fn suggestion_row(ui: &mut egui::Ui, key: &str, title: &str, detail: &str) -
 				"has-poll" => icons::Icon::ChartBar,
 				"has-sticker" => icons::Icon::Smile,
 				"has-forward" => icons::Icon::Forward,
+				"pinned" | "pinned-true" | "pinned-false" => icons::Icon::Pin,
+				"during" => icons::Icon::Calendar,
 				"history" => icons::Icon::Search,
 				"in" => icons::channel(0),
 				_ => icons::Icon::Search,
@@ -176,7 +178,7 @@ pub fn channels(state: &State) -> Vec<&Channel> {
 
 /// The filter being typed at the end of the query: its start, key and partial value.
 pub fn active_token(query: &str) -> Option<(usize, &'static str, &str)> {
-	for key in ["from", "mentions", "in", "has"] {
+	for key in ["from", "mentions", "in", "has", "pinned", "during"] {
 		let prefix = format!("{key}:");
 		if let Some(start) = query.rfind(&prefix) {
 			if start > 0 && !query[..start].ends_with(char::is_whitespace) {
@@ -184,7 +186,14 @@ pub fn active_token(query: &str) -> Option<(usize, &'static str, &str)> {
 			}
 			// A trailing space commits the token, like picking a suggestion does.
 			let typed = &query[start + prefix.len()..];
-			if !typed.contains(char::is_whitespace) && typed.parse::<u64>().is_err() {
+			if typed.contains(char::is_whitespace) {
+				continue;
+			}
+			if key == "during" {
+				if model::date_day_range(typed).is_err() {
+					return Some((start, key, typed));
+				}
+			} else if typed.parse::<u64>().is_err() {
 				return Some((start, key, typed));
 			}
 		}
@@ -192,11 +201,12 @@ pub fn active_token(query: &str) -> Option<(usize, &'static str, &str)> {
 	None
 }
 
-/// `query` without a filter still being typed at its end. A finished `has:` value stays: it
-/// needs no suggestion to pick.
+/// `query` without a filter still being typed at its end. A finished `has:` or `pinned:` value
+/// stays: it needs no suggestion to pick.
 pub fn without_partial(query: &str) -> &str {
 	match active_token(query) {
 		Some((_, "has", typed)) if HAS.contains(&typed) => query.trim(),
+		Some((_, "pinned", typed)) if PINNED.contains(&typed) => query.trim(),
 		Some((start, _, _)) => query[..start].trim(),
 		None => query,
 	}
@@ -206,6 +216,25 @@ pub fn without_partial(query: &str) -> &str {
 pub const HAS: [&str; 9] = [
 	"image", "video", "link", "file", "embed", "sound", "poll", "sticker", "forward",
 ];
+
+/// `pinned:` boolean values.
+pub const PINNED: [&str; 2] = ["true", "false"];
+
+/// Quick UTC calendar date suggestions for `during:YYYY-MM-DD` autocomplete.
+pub fn during_suggestions(today: time::Date) -> Vec<(String, &'static str)> {
+	let mut items = Vec::with_capacity(4);
+	items.push((today.to_string(), "Today (UTC)"));
+	if let Some(yesterday) = today.previous_day() {
+		items.push((yesterday.to_string(), "Yesterday (UTC)"));
+	}
+	if let Some(week_ago) = today.checked_sub(time::Duration::days(7)) {
+		items.push((week_ago.to_string(), "7 days ago (UTC)"));
+	}
+	if let Some(month_ago) = today.checked_sub(time::Duration::days(30)) {
+		items.push((month_ago.to_string(), "30 days ago (UTC)"));
+	}
+	items
+}
 
 /// One-word form of a name, so a filter label stays a single query token.
 pub fn label(name: &str) -> String {
@@ -307,6 +336,15 @@ pub fn wire(query: &str, state: &State, labels: &Labels) -> Result<String, &'sta
 				.flatten()
 				.map(|id| format!("{key}_id:{id}"))
 				.ok_or("Enter dates as YYYY-MM-DD, after January 1, 2015.")?,
+			"during" => {
+				let (min_id, max_id) = model::date_day_range(value)?;
+				format!("after_id:{min_id} before_id:{max_id}")
+			}
+			"pinned" => match value.to_ascii_lowercase().as_str() {
+				"true" => "pinned:true".to_owned(),
+				"false" => "pinned:false".to_owned(),
+				_ => return Err("Choose true or false for Pinned."),
+			},
 			_ => token.to_owned(),
 		};
 		changed |= next != token;
@@ -327,11 +365,32 @@ fn snowflake_date(value: &str) -> Option<String> {
 	Some(instant.date().to_string())
 }
 
+fn exact_day_pair(after_value: &str, before_value: &str) -> Option<String> {
+	let after = after_value.parse::<u64>().ok()?;
+	let before = before_value.parse::<u64>().ok()?;
+	let date = snowflake_date(after_value)?;
+	let (min_id, max_id) = model::date_day_range(&date).ok()?;
+	(after == min_id && before == max_id).then_some(date)
+}
+
 /// The query the field shows: IDs and cursors become names and dates.
 pub fn display(query: &str, state: &State, labels: &mut Labels) -> String {
 	let mut changed = false;
-	let mut tokens = Vec::new();
-	for token in query.split_whitespace() {
+	let raw_tokens: Vec<&str> = query.split_whitespace().collect();
+	let mut tokens = Vec::with_capacity(raw_tokens.len());
+	let mut index = 0;
+	while index < raw_tokens.len() {
+		let token = raw_tokens[index];
+		if let Some(("after_id", after_val)) = token.split_once(':')
+			&& let Some(next_token) = raw_tokens.get(index + 1)
+			&& let Some(("before_id", before_val)) = next_token.split_once(':')
+			&& let Some(date) = exact_day_pair(after_val, before_val)
+		{
+			changed = true;
+			tokens.push(format!("during:{date}"));
+			index += 2;
+			continue;
+		}
 		let next = token.split_once(':').and_then(|(key, value)| match key {
 			"from" | "mentions" => {
 				let id = numeric(value)?;
@@ -362,6 +421,7 @@ pub fn display(query: &str, state: &State, labels: &mut Labels) -> String {
 		});
 		changed |= next.is_some();
 		tokens.push(next.unwrap_or_else(|| token.to_owned()));
+		index += 1;
 	}
 	if changed {
 		tokens.join(" ")
@@ -418,6 +478,7 @@ const FILTER_KEYS: &[&str] = &[
 	"has",
 	"before",
 	"after",
+	"during",
 	"before_id",
 	"after_id",
 	"author_type",
@@ -960,5 +1021,64 @@ mod tests {
 		assert_eq!(super::without_partial("cats has:ima"), "cats");
 		assert_eq!(super::without_partial("cats from:Rob"), "cats");
 		assert_eq!(super::Draft::new("has:image").query, "has:image");
+	}
+
+	#[test]
+	fn search_filters_pinned_and_during_day_range_roundtrip() {
+		let state = test_support::demo_state();
+		let mut labels = super::Labels::default();
+
+		assert_eq!(
+			super::wire("hello pinned:true", &state, &labels).unwrap(),
+			"hello pinned:true"
+		);
+		assert_eq!(
+			super::wire("pinned:false", &state, &labels).unwrap(),
+			"pinned:false"
+		);
+		assert!(super::wire("pinned:invalid", &state, &labels).is_err());
+
+		let (min_id, max_id) = model::date_day_range("2026-09-10").unwrap();
+		assert_eq!(
+			super::snowflake_date(&min_id.to_string()).as_deref(),
+			Some("2026-09-10")
+		);
+		assert_eq!(
+			super::snowflake_date(&max_id.to_string()).as_deref(),
+			Some("2026-09-11")
+		);
+		assert_eq!((max_id >> 22) - (min_id >> 22), model::DAY_MILLIS);
+
+		let wired = super::wire("notes during:2026-09-10 pinned:true", &state, &labels).unwrap();
+		assert_eq!(
+			wired,
+			format!("notes after_id:{min_id} before_id:{max_id} pinned:true")
+		);
+		assert_eq!(
+			super::display(&wired, &state, &mut labels),
+			"notes during:2026-09-10 pinned:true"
+		);
+		assert!(super::wire("during:2015-01-01", &state, &labels).is_err());
+		assert!(super::wire("during:2026-02-29", &state, &labels).is_err());
+
+		// Autocomplete tokens: partial pinned:/during: trigger suggestions; completed during: submits.
+		assert_eq!(
+			super::active_token("cats pinned:tr"),
+			Some((5, "pinned", "tr"))
+		);
+		assert_eq!(
+			super::without_partial("cats pinned:true"),
+			"cats pinned:true"
+		);
+		assert_eq!(super::without_partial("cats pinned:tr"), "cats");
+		assert_eq!(
+			super::active_token("cats during:2026-09"),
+			Some((5, "during", "2026-09"))
+		);
+		assert_eq!(super::active_token("cats during:2026-09-10"), None);
+		assert_eq!(
+			super::without_partial("cats during:2026-09-10"),
+			"cats during:2026-09-10"
+		);
 	}
 }

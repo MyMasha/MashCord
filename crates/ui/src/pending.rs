@@ -285,7 +285,9 @@ fn files(ui: &mut egui::Ui, pending: &Pending, upload: Option<&Upload>) {
 		})
 		.collect();
 	if !images.is_empty() {
-		let (columns, size) = attachments::image_layout(images.len(), ui.available_width());
+		let no_mosaic = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::NoMosaic);
+		let (columns, size) =
+			attachments::image_layout_for(images.len(), ui.available_width(), no_mosaic);
 		ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
 		for row in images.chunks(columns) {
 			ui.horizontal_top(|ui| {
@@ -295,7 +297,7 @@ fn files(ui: &mut egui::Ui, pending: &Pending, upload: Option<&Upload>) {
 					let artwork = attachments::artwork_edge(filename);
 					let fitted = if let Some(edge) = artwork {
 						egui::Vec2::splat(edge.min(size.x).min(size.y))
-					} else if images.len() > 1 {
+					} else if !no_mosaic && images.len() > 1 {
 						// Grid tiles share one height so rows stay aligned, like Discord.
 						egui::vec2(size.x, size.y)
 					} else {
