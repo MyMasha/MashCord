@@ -185,6 +185,11 @@ pub struct TimelineView {
 	jump: bool,
 	jump_to_top: bool,
 	unread_boundary: Option<Id>,
+	/// Cached copy of saved bookmark IDs (max 200) for O(log n) timeline badge checks.
+	bookmarked_ids: BTreeSet<Id>,
+	bookmarks_revision: u64,
+	/// Message ID whose bookmark state the user asked to toggle from the context menu or toolbar.
+	pub(super) bookmark_toggle: Option<Id>,
 }
 struct Revealed {
 	/// Fingerprint of the content, embeds and attachments that were revealed.
@@ -1885,6 +1890,7 @@ fn message_actions(
 	editing: (&mut Option<(Id, Id, String)>, &mut bool),
 	deleting: (&mut Option<(Id, Id)>, &mut Option<(Id, Id)>),
 	pin: (bool, bool, &mut Option<(Id, Id, bool)>),
+	bookmark: (bool, &mut Option<Id>),
 	thread: (bool, &mut Option<(Id, Id)>),
 	forward: (bool, &mut Option<Id>),
 	view_reactions: Option<(
@@ -1897,6 +1903,7 @@ fn message_actions(
 	let (deleting, quick_delete) = deleting;
 	let (own, can_reply, can_edit, can_delete) = actions;
 	let (can_pin, pinned, pin_request) = pin;
+	let (bookmarked, bookmark_toggle) = bookmark;
 	let (can_thread, thread_request) = thread;
 	popup.show(|ui| {
 		ui.set_min_width(160.0);
@@ -2038,6 +2045,17 @@ fn message_actions(
 			.clicked()
 		{
 			*pin_request = Some((message.channel, message.id, !pinned));
+			ui.close();
+		}
+		if ui
+			.button(if bookmarked {
+				"Remove Bookmark"
+			} else {
+				"Save Message (Bookmark)"
+			})
+			.clicked()
+		{
+			*bookmark_toggle = Some(message.id);
 			ui.close();
 		}
 		if let Some((is_hidden, toggled)) = hide_media
@@ -2655,6 +2673,16 @@ impl TimelineView {
 		self.present_scroll = None;
 		self.pending_reveal = None;
 		self.mark_read = None;
+	}
+	pub(super) fn sync_bookmarks(&mut self, ids: &BTreeSet<Id>, revision: u64) {
+		if self.bookmarks_revision == revision {
+			return;
+		}
+		for id in self.bookmarked_ids.symmetric_difference(ids) {
+			self.heights.remove(id);
+		}
+		self.bookmarked_ids = ids.clone();
+		self.bookmarks_revision = revision;
 	}
 	pub(super) fn request_reply_target(&mut self, id: Id) {
 		self.present_scroll = None;
@@ -3560,6 +3588,7 @@ impl TimelineView {
 						None
 					};
 					let row_pinned = pin_icon_on && state.is_pinned(message.channel, id);
+					let row_bookmarked = self.bookmarked_ids.contains(&id);
 					let row_latency_ms = if message_latency_on {
 						self.received_at_ms
 							.get(&id)
@@ -4113,6 +4142,18 @@ impl TimelineView {
 													pin_resp.on_hover_text("Pinned message");
 												surface.exclude(pin_resp.rect);
 											}
+											if row_bookmarked {
+												let pill = crate::inspect_tools::compact_pill(
+													ui,
+													"Saved",
+													colors.accent,
+													|| {
+														"Bookmarked message (open Inbox -> Saved)"
+															.to_owned()
+													},
+												);
+												surface.exclude(pill.rect);
+											}
 											if let Some(latency_ms) = row_latency_ms {
 												let tint = match crate::inspect_tools::latency_severity(
 												latency_ms,
@@ -4246,8 +4287,8 @@ impl TimelineView {
 											},
 										);
 									} else if (row_pinned
-										|| row_latency_ms.is_some() || keyword_matched
-										.is_some()) && system.is_none()
+										|| row_bookmarked || row_latency_ms.is_some()
+										|| keyword_matched.is_some()) && system.is_none()
 									{
 										ui.horizontal(|ui| {
 											ui.spacing_mut().item_spacing.x = 6.0;
@@ -5513,6 +5554,23 @@ impl TimelineView {
 								{
 									self.pin_request = Some((message.channel, id, !pinned));
 								}
+								if action_button(
+									&mut toolbar,
+									if row_bookmarked {
+										crate::icons::Icon::StarFill
+									} else {
+										crate::icons::Icon::Star
+									},
+									if row_bookmarked {
+										"Remove Bookmark"
+									} else {
+										"Save Message (Bookmark)"
+									},
+								)
+								.clicked()
+								{
+									self.bookmark_toggle = Some(id);
+								}
 								if toolbar
 									.add_enabled_ui(
 										state.can_send(message.channel) && !message.ephemeral,
@@ -5698,6 +5756,16 @@ impl TimelineView {
 								self.heights.remove(&id);
 								toolbar.ctx().request_repaint();
 							}
+							if !expanded
+								&& row_bookmarked && action_button(
+								&mut toolbar,
+								crate::icons::Icon::StarFill,
+								"Remove Bookmark",
+							)
+							.clicked()
+							{
+								self.bookmark_toggle = Some(id);
+							}
 							let popup_id = egui::Id::unique(("message-menu", state.generation, id));
 							if keyboard_menu {
 								self.keyboard_menu_row = Some(id);
@@ -5766,6 +5834,7 @@ impl TimelineView {
 								(editing, &mut self.edit_started),
 								(deleting, &mut self.quick_delete),
 								(can_pin, pinned, &mut self.pin_request),
+								(row_bookmarked, &mut self.bookmark_toggle),
 								(
 									state.can_create_thread(message.channel)
 										&& state.thread_of(message).is_none(),
@@ -7614,6 +7683,7 @@ mod tests {
 							(&mut editing, &mut edit_started),
 							(&mut deleting, &mut None),
 							(false, false, &mut None),
+							(false, &mut None),
 							(own, &mut thread_request),
 							(false, &mut None),
 							None,

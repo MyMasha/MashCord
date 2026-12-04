@@ -73,6 +73,7 @@ mod group_menu;
 mod guild_folders;
 mod highlight;
 pub mod icons;
+pub mod inbox;
 pub mod inspect_tools;
 mod invites;
 pub mod local_time;
@@ -650,6 +651,10 @@ pub struct MessagingUi {
 	pub open_log_folder_requested: bool,
 	/// Header pin button rect while the pins popout is open.
 	pins_anchor: Option<egui::Rect>,
+	/// Global Inbox popout state and local bounded bookmarks.
+	inbox: inbox::InboxPopout,
+	/// Header inbox button rect while the inbox popout is open.
+	inbox_anchor: Option<egui::Rect>,
 	editing: Option<(Id, Id, String)>,
 	composer_edit: Option<(Id, Id)>,
 	edit_sent: Option<SubmittedEdit>,
@@ -3177,14 +3182,45 @@ impl MessagingUi {
 							)
 						})
 						.inner;
-					if pins.clicked()
-						&& self.search.toggle(true)
-						&& let Some(command) = state.request_pins()
-					{
-						commands.push(command);
+					if pins.clicked() {
+						self.inbox.close();
+						self.inbox_anchor = None;
+						if self.search.toggle(true)
+							&& let Some(command) = state.request_pins()
+						{
+							commands.push(command);
+						}
 					}
 					self.pins_anchor =
 						(self.search.open && self.search.pins()).then_some(pins.rect);
+					let (inbox_unreads, inbox_mentions) = inbox::unread_summary(state);
+					let inbox_label = if inbox_mentions > 0 {
+						format!("Inbox ({inbox_unreads} unread, {inbox_mentions} mentions)")
+					} else if inbox_unreads > 0 {
+						format!("Inbox ({inbox_unreads} unread)")
+					} else {
+						"Inbox".to_owned()
+					};
+					let inbox_btn =
+						icons::toggle(ui, icons::Icon::Inbox, 32.0, self.inbox.open, &inbox_label);
+					if inbox_mentions > 0 || inbox_unreads > 0 {
+						let dot =
+							egui::pos2(inbox_btn.rect.right() - 7.0, inbox_btn.rect.top() + 7.0);
+						let badge_color = if inbox_mentions > 0 {
+							colors.danger
+						} else {
+							colors.accent
+						};
+						ui.painter().circle_filled(dot, 4.0, badge_color);
+					}
+					if inbox_btn.clicked() {
+						if !self.inbox.open && self.search.open && self.search.pins() {
+							self.search.open = false;
+							self.pins_anchor = None;
+						}
+						self.inbox.toggle();
+					}
+					self.inbox_anchor = self.inbox.open.then_some(inbox_btn.rect);
 					if self
 						.power_modules
 						.is_enabled(model::PowerModuleId::MessageLogger)
@@ -5486,6 +5522,20 @@ impl MessagingUi {
 	pub fn take_clear_message_logs_requested(&mut self) -> bool {
 		std::mem::take(&mut self.clear_message_logs_requested)
 	}
+	/// Hydrates locally persisted message bookmarks loaded for the active account.
+	pub fn hydrate_bookmarks(&mut self, bookmarks: Vec<model::MessageBookmark>) {
+		self.inbox.hydrate_bookmarks(bookmarks);
+	}
+	/// Clears all in-memory bookmarks and pending writes on logout or account switch.
+	pub fn clear_bookmarks(&mut self) {
+		self.inbox.clear_bookmarks();
+		self.inbox.close();
+		self.inbox_anchor = None;
+	}
+	/// Drains pending bookmark upserts/removals for async SQLite persistence.
+	pub fn take_bookmark_mutations(&mut self) -> Vec<inbox::BookmarkMutation> {
+		self.inbox.take_mutations()
+	}
 	/// Draws one frame of the signed-in client and returns the commands it produced for the
 	/// service layer.
 	pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State) -> Vec<Command> {
@@ -6390,19 +6440,19 @@ impl MessagingUi {
 						clear: &mut self.remove_attachment_requested,
 						busy: self.upload_busy,
 					};
-					let allow_escape = !had_popup
-						&& !settings_open && !self.switcher_frame
-						&& !self.switcher.is_open()
-						&& !self.ime_active
-						&& !self.search.open
-						&& self.pins_anchor.is_none()
-						&& self.profile.open_user().is_none()
-						&& self.profile_image.is_none()
-						&& self.deleting.is_none()
-						&& !self.attachment_editor.is_open()
-						&& !self.emoji_picker.is_open()
-						&& !self.reaction_picker.is_open()
-						&& !self.timestamp_picker.is_open();
+					let allow_escape =
+						!had_popup
+							&& !settings_open && !self.switcher_frame
+							&& !self.switcher.is_open()
+							&& !self.ime_active && !self.search.open
+							&& self.pins_anchor.is_none()
+							&& !self.inbox.open && self.profile.open_user().is_none()
+							&& self.profile_image.is_none()
+							&& self.deleting.is_none()
+							&& !self.attachment_editor.is_open()
+							&& !self.emoji_picker.is_open()
+							&& !self.reaction_picker.is_open()
+							&& !self.timestamp_picker.is_open();
 					self.forum.show(
 						ui,
 						state,
@@ -6529,6 +6579,10 @@ impl MessagingUi {
 						if let Some(command) = state.request_author_members(&author_lookup) {
 							commands.push(command);
 						}
+						self.timeline.sync_bookmarks(
+							self.inbox.bookmarked_ids(),
+							self.inbox.bookmarks_revision(),
+						);
 						self.timeline.show_with_scroll(
 							ui,
 							state,
@@ -6538,6 +6592,45 @@ impl MessagingUi {
 							self.pending_upload.as_ref(),
 							&mut self.scroll,
 						);
+						if let Some(message_id) = self.timeline.bookmark_toggle.take() {
+							if self.inbox.is_bookmarked(message_id) {
+								self.inbox.remove_bookmark(message_id);
+								self.toasts.push(design::Level::Info, "Removed bookmark");
+							} else if let Some(message) = state.timeline.get(message_id) {
+								let channel_info = state.channel(message.channel);
+								let guild_id = channel_info.and_then(|c| c.guild);
+								let channel_name = channel_info.map_or_else(
+									|| format!("#{}", message.channel),
+									|c| state.conversation_name(c).to_owned(),
+								);
+								let mut excerpt = crate::i18n::message_text(message).into_owned();
+								if excerpt.trim().is_empty() && !message.attachments.is_empty() {
+									excerpt =
+										format!("[{} attachment(s)]", message.attachments.len());
+								}
+								let saved_at_unix_ms = std::time::SystemTime::now()
+									.duration_since(std::time::UNIX_EPOCH)
+									.map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64);
+								let bookmark = model::MessageBookmark {
+									message_id,
+									channel_id: message.channel,
+									guild_id,
+									author_name: state.message_author_name(message).to_owned(),
+									channel_name,
+									excerpt,
+									saved_at_unix_ms,
+									reminder_note: String::new(),
+								};
+								if self.inbox.upsert_bookmark(bookmark) {
+									self.toasts.push(design::Level::Info, "Message bookmarked");
+								}
+							}
+							self.timeline.sync_bookmarks(
+								self.inbox.bookmarked_ids(),
+								self.inbox.bookmarks_revision(),
+							);
+							ui.ctx().request_repaint();
+						}
 						if let Some((id, action)) = self.timeline.poll_action.take()
 							&& let Some(command) = state.prepare_poll(Some(id), action)
 						{
@@ -6758,6 +6851,32 @@ impl MessagingUi {
 			);
 			if !(self.search.open && self.search.pins()) {
 				self.pins_anchor = None;
+			}
+		}
+		if let Some(anchor) = self.inbox_anchor {
+			let inbox_escape_blocked = had_modal
+				|| had_popup || settings_open
+				|| self.switcher_frame
+				|| self.switcher.is_open()
+				|| self.profile.open_user().is_some()
+				|| self.profile_image.is_some()
+				|| self.reaction_picker.is_open()
+				|| (!selected_forum
+					&& (!selected_voice || self.voice_chat_open)
+					&& self.emoji_picker.is_open())
+				|| self.deleting.is_some()
+				|| self.attachment_editor.is_open()
+				|| self.message_logger_modal.open
+				|| self.inspect_modal.is_some()
+				|| self.pins_anchor.is_some();
+			if let Some(nav) =
+				self.inbox
+					.show(&ctx, state, anchor, &mut commands, inbox_escape_blocked)
+			{
+				self.guild = nav.guild_id;
+			}
+			if !self.inbox.open {
+				self.inbox_anchor = None;
 			}
 		}
 		if let Some(link) = self.search.opening.take() {
@@ -7202,7 +7321,8 @@ impl MessagingUi {
 				|| self.deleting.is_some()
 				|| self.attachment_editor.is_open()
 				|| self.message_logger_modal.open
-				|| self.inspect_modal.is_some();
+				|| self.inspect_modal.is_some()
+				|| self.inbox.open;
 			if self
 				.search
 				.handle_escape(&ctx, state, &mut commands, search_escape_blocked)
@@ -7348,6 +7468,7 @@ impl MessagingUi {
 			|| self.ime_active
 			|| self.search.open
 			|| self.pins_anchor.is_some()
+			|| self.inbox.open
 			|| self.profile.open_user().is_some()
 			|| self.profile_image.is_some()
 			|| self.deleting.is_some()

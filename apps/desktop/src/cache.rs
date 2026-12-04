@@ -109,6 +109,9 @@ pub enum Operation {
 	LoadMessageLogs,
 	AppendMessageLogs(Vec<model::LoggedMessageEntry>),
 	ClearMessageLogs,
+	LoadBookmarks,
+	UpsertBookmark(model::MessageBookmark),
+	RemoveBookmark(Id),
 	ClearHistory,
 	Forget,
 }
@@ -131,6 +134,7 @@ pub enum Outcome {
 	Drafts(BTreeMap<Id, String>),
 	GifFavorites(Vec<model::Gif>),
 	MessageLogs(Result<Vec<model::LoggedMessageEntry>, StoreError>),
+	Bookmarks(Result<Vec<model::MessageBookmark>, StoreError>),
 	ChannelPreferences(Result<model::ChannelPreferences, StoreError>),
 	ChannelPreferencesSaved(Result<(), StoreError>),
 	AccountPresences(Result<std::collections::BTreeMap<model::Id, model::OwnPresence>, StoreError>),
@@ -316,6 +320,12 @@ impl Cache {
 				}
 				total
 			}
+			Operation::UpsertBookmark(bookmark) => {
+				if !bookmark.is_valid() {
+					return false;
+				}
+				bookmark.bytes()
+			}
 			Operation::SaveThemeVariant(value) => value.as_ref().map_or(0, String::capacity),
 			Operation::SaveAccount(account) => {
 				if !account.is_valid() {
@@ -400,6 +410,10 @@ impl Cache {
 						favorites.iter().map(model::Gif::bytes).sum::<usize>()
 							+ favorites.capacity() * size_of::<model::Gif>()
 					}
+					Outcome::Bookmarks(Ok(bookmarks)) => bookmarks
+						.iter()
+						.map(model::MessageBookmark::bytes)
+						.sum::<usize>(),
 					Outcome::Accounts { roster, pruned } => {
 						roster.as_ref().map_or(0, |accounts| {
 							accounts
@@ -631,6 +645,11 @@ fn execute(
 			"Could not persist message logs; latest records exist only in memory"
 		}
 		Operation::ClearMessageLogs => "Could not clear persisted message logs from local storage",
+		Operation::LoadBookmarks => "Could not load saved message bookmarks from local storage",
+		Operation::UpsertBookmark(_) => {
+			"Could not save message bookmark; change exists only in this session"
+		}
+		Operation::RemoveBookmark(_) => "Could not remove message bookmark from local storage",
 		Operation::LoadChannel { .. } => "Could not read cached history",
 		Operation::LoadCustomFont
 		| Operation::SaveCustomFont(_)
@@ -700,6 +719,13 @@ fn execute(
 			Operation::ClearMessageLogs => {
 				store.clear_message_logs(account).map(|_| Outcome::Saved)
 			}
+			Operation::LoadBookmarks => Ok(Outcome::Bookmarks(store.load_bookmarks(account))),
+			Operation::UpsertBookmark(bookmark) => store
+				.upsert_bookmark(account, &bookmark)
+				.map(|_| Outcome::Saved),
+			Operation::RemoveBookmark(message_id) => store
+				.remove_bookmark(account, message_id)
+				.map(|_| Outcome::Saved),
 			Operation::LoadChannel { channel, request } => {
 				store.load_channel(account, channel).and_then(|messages| {
 					Ok(Outcome::Channel {

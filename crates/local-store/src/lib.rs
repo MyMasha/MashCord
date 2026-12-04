@@ -588,7 +588,19 @@ impl LocalStore {
             content TEXT NOT NULL CHECK(typeof(content)='text' AND length(CAST(content AS BLOB))<=4096),
             before_content TEXT CHECK(before_content IS NULL OR (typeof(before_content)='text' AND length(CAST(before_content AS BLOB))<=4096)),
             ghost_ping INTEGER NOT NULL DEFAULT 0 CHECK(typeof(ghost_ping)='integer' AND ghost_ping IN (0,1)));
-            CREATE INDEX IF NOT EXISTS idx_message_logs_account_seq ON message_logs(account,seq);")?;
+            CREATE INDEX IF NOT EXISTS idx_message_logs_account_seq ON message_logs(account,seq);
+            CREATE TABLE IF NOT EXISTS message_bookmarks(
+            account TEXT NOT NULL,
+            message_id TEXT NOT NULL CHECK(length(message_id) BETWEEN 1 AND 20),
+            channel_id TEXT NOT NULL CHECK(length(channel_id) BETWEEN 1 AND 20),
+            guild_id TEXT CHECK(guild_id IS NULL OR length(guild_id) BETWEEN 1 AND 20),
+            author_name TEXT NOT NULL CHECK(typeof(author_name)='text' AND length(CAST(author_name AS BLOB))<=128),
+            channel_name TEXT NOT NULL CHECK(typeof(channel_name)='text' AND length(CAST(channel_name AS BLOB))<=128),
+            excerpt TEXT NOT NULL CHECK(typeof(excerpt)='text' AND length(CAST(excerpt AS BLOB))<=512),
+            saved_at_unix_ms INTEGER NOT NULL CHECK(typeof(saved_at_unix_ms)='integer' AND saved_at_unix_ms>=0),
+            reminder_note TEXT NOT NULL CHECK(typeof(reminder_note)='text' AND length(CAST(reminder_note AS BLOB))<=256),
+            PRIMARY KEY(account,message_id));
+            CREATE INDEX IF NOT EXISTS idx_message_bookmarks_account_saved ON message_bookmarks(account,saved_at_unix_ms DESC,message_id DESC);")?;
 		transaction.execute_batch("CREATE TABLE IF NOT EXISTS custom_font(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             name TEXT NOT NULL CHECK(typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128),
@@ -1099,6 +1111,164 @@ impl LocalStore {
 		)?;
 		self.0
 			.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum(64);")?;
+		Ok(())
+	}
+	/// Loads saved message bookmarks for `account`, newest first, bounded by count and bytes.
+	pub fn load_bookmarks(&self, account: Id) -> Result<Vec<model::MessageBookmark>> {
+		if account.0 == 0 {
+			return Ok(Vec::new());
+		}
+		let mut query = self.0.prepare(
+			"SELECT message_id,channel_id,guild_id,author_name,channel_name,excerpt,saved_at_unix_ms,reminder_note
+             FROM message_bookmarks
+             WHERE account=?1
+             ORDER BY saved_at_unix_ms DESC, length(message_id) DESC, message_id DESC
+             LIMIT ?2",
+		)?;
+		let mut rows = query.query(params![
+			account.to_string(),
+			model::bookmarks::MAX_BOOKMARKS as i64
+		])?;
+		let mut bookmarks = Vec::new();
+		let mut total_bytes: usize = 0;
+		while let Some(row) = rows.next()? {
+			let Ok(message_id) = row.get::<_, String>(0)?.parse::<Id>() else {
+				continue;
+			};
+			let Ok(channel_id) = row.get::<_, String>(1)?.parse::<Id>() else {
+				continue;
+			};
+			let guild_id = match row.get::<_, Option<String>>(2)? {
+				Some(raw) => match raw.parse::<Id>() {
+					Ok(id) if id.0 != 0 => Some(id),
+					_ => continue,
+				},
+				None => None,
+			};
+			let author_name: String = row.get(3)?;
+			let channel_name: String = row.get(4)?;
+			let excerpt: String = row.get(5)?;
+			let saved_at_raw: i64 = row.get(6)?;
+			let saved_at_unix_ms = u64::try_from(saved_at_raw.max(0)).unwrap_or(0);
+			let reminder_note: String = row.get(7)?;
+			let mut bookmark = model::MessageBookmark {
+				message_id,
+				channel_id,
+				guild_id,
+				author_name,
+				channel_name,
+				excerpt,
+				saved_at_unix_ms,
+				reminder_note,
+			};
+			bookmark.sanitize();
+			if !bookmark.is_valid() {
+				continue;
+			}
+			let next_bytes = total_bytes.saturating_add(bookmark.bytes());
+			if next_bytes > model::bookmarks::MAX_BOOKMARKS_TOTAL_BYTES {
+				break;
+			}
+			total_bytes = next_bytes;
+			bookmarks.push(bookmark);
+		}
+		Ok(bookmarks)
+	}
+	/// Inserts or updates a bookmark for `account`, pruning oldest rows past 200 items or 256 KiB.
+	pub fn upsert_bookmark(
+		&mut self,
+		account: Id,
+		bookmark: &model::MessageBookmark,
+	) -> Result<()> {
+		if account.0 == 0 {
+			return Err(StoreError::Capacity);
+		}
+		let entry = bookmark.sanitized();
+		if !entry.is_valid() {
+			return Err(StoreError::Capacity);
+		}
+		let account_key = account.to_string();
+		let saved_at = i64::try_from(entry.saved_at_unix_ms).unwrap_or(i64::MAX);
+		let transaction = self.0.transaction()?;
+		transaction.execute(
+			"INSERT INTO message_bookmarks(account,message_id,channel_id,guild_id,author_name,channel_name,excerpt,saved_at_unix_ms,reminder_note)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(account,message_id) DO UPDATE SET
+                 channel_id=excluded.channel_id,
+                 guild_id=excluded.guild_id,
+                 author_name=excluded.author_name,
+                 channel_name=excluded.channel_name,
+                 excerpt=excluded.excerpt,
+                 saved_at_unix_ms=excluded.saved_at_unix_ms,
+                 reminder_note=excluded.reminder_note",
+			params![
+				account_key,
+				entry.message_id.to_string(),
+				entry.channel_id.to_string(),
+				entry.guild_id.map(|id| id.to_string()),
+				entry.author_name,
+				entry.channel_name,
+				entry.excerpt,
+				saved_at,
+				entry.reminder_note,
+			],
+		)?;
+		// Enforce 200-row cap oldest-first per account.
+		transaction.execute(
+			"DELETE FROM message_bookmarks WHERE account=?1 AND message_id NOT IN (
+                SELECT message_id FROM message_bookmarks
+                WHERE account=?1
+                ORDER BY saved_at_unix_ms DESC, length(message_id) DESC, message_id DESC
+                LIMIT ?2
+             )",
+			params![account_key, model::bookmarks::MAX_BOOKMARKS as i64],
+		)?;
+		// Enforce 256 KiB byte cap oldest-first across the remaining rows for this account.
+		let prune_ids: Vec<String> = {
+			let mut query = transaction.prepare(
+				"SELECT message_id,
+                        length(CAST(author_name AS BLOB))
+                        + length(CAST(channel_name AS BLOB))
+                        + length(CAST(excerpt AS BLOB))
+                        + length(CAST(reminder_note AS BLOB))
+                 FROM message_bookmarks
+                 WHERE account=?1
+                 ORDER BY saved_at_unix_ms DESC, length(message_id) DESC, message_id DESC",
+			)?;
+			let mut rows = query.query([&account_key])?;
+			let mut total_bytes: usize = 0;
+			let mut excess = Vec::new();
+			while let Some(row) = rows.next()? {
+				let id: String = row.get(0)?;
+				let payload = usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0);
+				let row_bytes = model::bookmarks::BOOKMARK_OVERHEAD_BYTES.saturating_add(payload);
+				let next = total_bytes.saturating_add(row_bytes);
+				if next > model::bookmarks::MAX_BOOKMARKS_TOTAL_BYTES {
+					excess.push(id);
+				} else {
+					total_bytes = next;
+				}
+			}
+			excess
+		};
+		for id in prune_ids {
+			transaction.execute(
+				"DELETE FROM message_bookmarks WHERE account=?1 AND message_id=?2",
+				params![account_key, id],
+			)?;
+		}
+		transaction.commit()?;
+		Ok(())
+	}
+	/// Removes one saved bookmark for `account`.
+	pub fn remove_bookmark(&mut self, account: Id, message_id: Id) -> Result<()> {
+		if account.0 == 0 || message_id.0 == 0 {
+			return Ok(());
+		}
+		self.0.execute(
+			"DELETE FROM message_bookmarks WHERE account=?1 AND message_id=?2",
+			params![account.to_string(), message_id.to_string()],
+		)?;
 		Ok(())
 	}
 	/// Application-wide opt-in; an absent override never enables activity sharing.
@@ -2071,6 +2241,7 @@ impl LocalStore {
 			"channel_preferences",
 			"account_presence",
 			"message_logs",
+			"message_bookmarks",
 			"accounts",
 		] {
 			transaction.execute(
@@ -4506,6 +4677,86 @@ mod component_storage_tests {
 		assert!(total_bytes <= model::message_log::MAX_LOG_BYTES);
 		assert!(bounded.len() < 320);
 		assert_eq!(bounded.last().unwrap().message_id, Id(320));
+	}
+
+	#[test]
+	fn message_bookmarks_round_trip_cap_isolation_and_forget_cleanup() {
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		let account_a = Id(101);
+		let account_b = Id(202);
+
+		let first = model::MessageBookmark {
+			message_id: Id(5001),
+			channel_id: Id(20),
+			guild_id: Some(Id(10)),
+			author_name: "Alice".into(),
+			channel_name: "general".into(),
+			excerpt: "Important deploy checklist".into(),
+			saved_at_unix_ms: 1_700_000_001_000,
+			reminder_note: "Review before release".into(),
+		};
+		let dm_bookmark = model::MessageBookmark {
+			message_id: Id(5002),
+			channel_id: Id(21),
+			guild_id: None,
+			author_name: "Bob".into(),
+			channel_name: "Bob".into(),
+			excerpt: "Meeting notes".into(),
+			saved_at_unix_ms: 1_700_000_002_000,
+			reminder_note: String::new(),
+		};
+		store.upsert_bookmark(account_a, &first).unwrap();
+		store.upsert_bookmark(account_a, &dm_bookmark).unwrap();
+		store.upsert_bookmark(account_b, &first).unwrap();
+
+		// Newest first ordering & account isolation.
+		let loaded_a = store.load_bookmarks(account_a).unwrap();
+		assert_eq!(loaded_a, vec![dm_bookmark.clone(), first.clone()]);
+		assert_eq!(
+			store.load_bookmarks(account_b).unwrap(),
+			vec![first.clone()]
+		);
+
+		// Upsert updates reminder_note in place without duplicating.
+		let mut updated = first.clone();
+		updated.reminder_note = "Updated note".into();
+		store.upsert_bookmark(account_a, &updated).unwrap();
+		let loaded_a = store.load_bookmarks(account_a).unwrap();
+		assert_eq!(loaded_a.len(), 2);
+		assert_eq!(loaded_a[1].reminder_note, "Updated note");
+
+		// Remove deletes only the targeted message for that account.
+		store.remove_bookmark(account_a, first.message_id).unwrap();
+		assert_eq!(store.load_bookmarks(account_a).unwrap(), vec![dm_bookmark]);
+		assert_eq!(store.load_bookmarks(account_b).unwrap(), vec![first]);
+
+		// forget_account removes all bookmarks for account_b without affecting account_a.
+		store.forget_account(account_b).unwrap();
+		assert!(store.load_bookmarks(account_b).unwrap().is_empty());
+		assert_eq!(store.load_bookmarks(account_a).unwrap().len(), 1);
+
+		// 200-item cap prunes oldest bookmarks per account.
+		store.forget_account(account_a).unwrap();
+		let total_inserted = model::bookmarks::MAX_BOOKMARKS as u64 + 12;
+		for i in 1..=total_inserted {
+			let entry = model::MessageBookmark {
+				message_id: Id(i),
+				channel_id: Id(20),
+				guild_id: Some(Id(10)),
+				author_name: "Alice".into(),
+				channel_name: "general".into(),
+				excerpt: format!("bookmark-{i}"),
+				saved_at_unix_ms: i * 1_000,
+				reminder_note: String::new(),
+			};
+			store.upsert_bookmark(account_a, &entry).unwrap();
+		}
+		let capped = store.load_bookmarks(account_a).unwrap();
+		assert_eq!(capped.len(), model::bookmarks::MAX_BOOKMARKS);
+		assert_eq!(capped.first().unwrap().message_id, Id(total_inserted));
+		assert_eq!(capped.last().unwrap().message_id, Id(13));
+		let total_bytes: usize = capped.iter().map(model::MessageBookmark::bytes).sum();
+		assert!(total_bytes <= model::bookmarks::MAX_BOOKMARKS_TOTAL_BYTES);
 	}
 }
 

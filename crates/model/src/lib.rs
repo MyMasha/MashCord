@@ -29,7 +29,9 @@ pub use appearance::{
 };
 mod time_format;
 pub use time_format::TimeFormat;
+pub mod bookmarks;
 pub mod guild_folders;
+pub use bookmarks::MessageBookmark;
 pub mod message_log;
 pub use message_log::{LoggedMessageEntry, LoggedMessageKind};
 pub mod message_options;

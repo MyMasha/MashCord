@@ -1099,6 +1099,7 @@ struct Desktop {
 	reading: reading_settings::ReadingSettings,
 	power_modules_changed_locally: bool,
 	message_logs_loaded_for: Option<(u64, model::Id)>,
+	bookmarks_loaded_for: Option<(u64, model::Id)>,
 	app_settings: app_settings::Settings,
 	font_picker: Option<std::sync::mpsc::Receiver<font_import::Selected>>,
 	font_families: Option<std::sync::mpsc::Receiver<Vec<String>>>,
@@ -2674,6 +2675,7 @@ impl Desktop {
 			reading,
 			power_modules_changed_locally: false,
 			message_logs_loaded_for: None,
+			bookmarks_loaded_for: None,
 			app_settings,
 			font_picker: None,
 			font_families: None,
@@ -3351,6 +3353,38 @@ impl Desktop {
 			}
 		} else {
 			self.state.message_logger.discard_pending_persist();
+		}
+	}
+	fn sync_bookmarks(&mut self) {
+		let Some(account) = self.state.user.as_ref().map(|u| u.id) else {
+			if self.bookmarks_loaded_for.is_some() {
+				self.bookmarks_loaded_for = None;
+				self.messaging.clear_bookmarks();
+			} else {
+				let _ = self.messaging.take_bookmark_mutations();
+			}
+			return;
+		};
+		let scope = (self.state.generation, account);
+		if self.bookmarks_loaded_for != Some(scope) {
+			self.bookmarks_loaded_for = Some(scope);
+			self.messaging.clear_bookmarks();
+			if !self.fixture_only && !self.state.demo {
+				self.queue_cache(cache::Operation::LoadBookmarks);
+			}
+		}
+		let mutations = self.messaging.take_bookmark_mutations();
+		if !self.fixture_only && !self.state.demo {
+			for mutation in mutations {
+				match mutation {
+					ui::inbox::BookmarkMutation::Upsert(bookmark) => {
+						self.queue_cache(cache::Operation::UpsertBookmark(bookmark));
+					}
+					ui::inbox::BookmarkMutation::Remove(message_id) => {
+						self.queue_cache(cache::Operation::RemoveBookmark(message_id));
+					}
+				}
+			}
 		}
 	}
 	/// Applies mute (bit 1) and deafen (bit 2) toggles from a hotkey or the tray.
@@ -5452,6 +5486,16 @@ impl Desktop {
 					}
 					continue;
 				}
+				cache::Outcome::Bookmarks(result) => {
+					if generation == self.state.generation
+						&& let Ok(bookmarks) = result
+						&& !self.state.demo
+						&& !self.fixture_only
+					{
+						self.messaging.hydrate_bookmarks(bookmarks.clone());
+					}
+					continue;
+				}
 				cache::Outcome::Appearance(appearance, variant) => {
 					if !self.state.demo && !self.appearance_changed {
 						self.appearance = match appearance {
@@ -5620,6 +5664,7 @@ impl Desktop {
 				| cache::Outcome::PowerModules(_)
 				| cache::Outcome::PowerModulesSaved(_)
 				| cache::Outcome::MessageLogs(_)
+				| cache::Outcome::Bookmarks(_)
 				| cache::Outcome::Accounts { .. }
 				| cache::Outcome::HistoryCleared
 				| cache::Outcome::Failed { .. }
@@ -7754,6 +7799,7 @@ impl eframe::App for Desktop {
 		self.save_reading_preferences(&ctx);
 		self.save_power_modules();
 		self.sync_message_logger();
+		self.sync_bookmarks();
 		self.sync_own_presence(&ctx);
 		self.sync_game_activity(&ctx);
 		let offline = self.fixture_only || self.state.demo;

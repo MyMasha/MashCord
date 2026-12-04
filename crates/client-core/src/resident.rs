@@ -122,6 +122,31 @@ impl State {
 			.find(|entry| entry.identity == Identity::from(current))
 			.map(|entry| &entry.timeline)
 	}
+	/// Iterates over loaded messages across the active timeline and eligible dormant windows.
+	pub fn loaded_messages(&self) -> impl Iterator<Item = &Message> {
+		let active = self
+			.timeline
+			.iter()
+			.filter(|m| !self.timeline.is_deleted(m.id));
+		let dormant = self
+			.resident
+			.entries
+			.iter()
+			.filter(|entry| {
+				self.archived_thread != Some(entry.identity.id)
+					&& self.can_read_history(entry.identity.id)
+					&& self.channel(entry.identity.id).is_some_and(|channel| {
+						channel.supports_text() && Identity::from(channel) == entry.identity
+					})
+			})
+			.flat_map(|entry| {
+				entry
+					.timeline
+					.iter()
+					.filter(|m| !entry.timeline.is_deleted(m.id))
+			});
+		active.chain(dormant)
+	}
 	/// Active plus dormant reading rows, including deletion placeholders.
 	pub fn resident_history_rows(&self) -> usize {
 		self.timeline.row_count()
