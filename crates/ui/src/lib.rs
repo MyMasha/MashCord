@@ -551,9 +551,14 @@ pub struct MessagingUi {
 	pub camera_test_texture: Option<egui::TextureHandle>,
 	/// Decoded remote cameras by user; the desktop owns, bounds and replaces the textures.
 	pub voice_remote_video: Vec<(Id, egui::load::SizedTexture)>,
-	/// Latest picture of the screen share this device chose to watch; desktop-owned texture.
+	/// Latest picture of the primary watched screen share; desktop-owned texture.
 	pub voice_stream_view: Option<egui::load::SizedTexture>,
 	pub voice_stream_status: &'static str,
+	/// Multi-stream view: decoded pictures and statuses keyed by streamer ID.
+	pub voice_stream_views: Vec<(Id, egui::load::SizedTexture)>,
+	pub voice_stream_statuses: Vec<(Id, &'static str)>,
+	/// Streamers whose audio is individually muted during multi-stream playback.
+	pub voice_stream_muted_ids: std::collections::BTreeSet<Id>,
 	/// Session-only stream playback level; unset is 100%. Mute preserves the level.
 	voice_stream_volume: Option<u16>,
 	voice_stream_muted: bool,
@@ -583,8 +588,8 @@ pub struct MessagingUi {
 	pub voice_pip_dismissed_call: Option<(Id, u64)>,
 	/// Live dragged origin for the in-app PiP card before snapping to the nearest corner.
 	voice_pip_drag_pos: Option<egui::Pos2>,
-	/// Tile click to start (`Some(user)`) or stop (`None`) watching, applied by the stage.
-	watch_request: Option<Option<Id>>,
+	/// Tile click to start, stop one, or stop all watched streams, applied by the stage.
+	watch_request: Option<voice::WatchRequest>,
 	ring_request: Option<(Id, u64, Id, bool)>,
 	voice_moderation: Option<(Id, Id, Id, model::server_admin::VoiceChange)>,
 	/// Local `View as Role` preview scope `(guild, role, role_name)`; cleared on guild switch or logout.
