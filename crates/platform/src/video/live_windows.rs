@@ -41,6 +41,7 @@ struct OutputFormat {
 	height: u32,
 	stride: u32,
 	crop: (u32, u32, u32, u32),
+	color: Color,
 }
 
 impl H264Decoder {
@@ -201,6 +202,25 @@ impl H264Decoder {
 			if (stride as usize) * (height as usize) * 3 / 2 > MAX_OUTPUT_BYTES {
 				return Err(INVALID);
 			}
+			let full_range = current
+				.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
+				.ok()
+				.is_some_and(|range| range == MFNominalRange_0_255.0 as u32);
+			let color = match current.GetUINT32(&MF_MT_YUV_MATRIX).ok() {
+				Some(v) if v == MFVideoTransferMatrix_BT709.0 as u32 => Color {
+					matrix: super::Matrix::Bt709,
+					full_range,
+				},
+				Some(v) if v == MFVideoTransferMatrix_BT601.0 as u32 => Color {
+					matrix: super::Matrix::Bt601,
+					full_range,
+				},
+				Some(v) if v == MFVideoTransferMatrix_SMPTE240M.0 as u32 => Color {
+					matrix: super::Matrix::Smpte240m,
+					full_range,
+				},
+				_ => Color::untagged(crop.3, full_range),
+			};
 			let info = self
 				.transform
 				.GetOutputStreamInfo(0)
@@ -214,6 +234,7 @@ impl H264Decoder {
 				height,
 				stride,
 				crop,
+				color,
 			});
 			Ok(())
 		}
@@ -373,7 +394,7 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 			width: format.crop.2,
 			height: format.crop.3,
 			layout: Layout::Rgba,
-			color: Color::WEBRTC,
+			color: format.color,
 			rotation: 0,
 			data,
 		};
@@ -406,7 +427,7 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 		width: format.crop.2,
 		height: format.crop.3,
 		layout: Layout::Nv12,
-		color: Color::WEBRTC,
+		color: format.color,
 		rotation: 0,
 		data,
 	};
@@ -423,6 +444,7 @@ mod tests {
 			height: 2,
 			stride: 4,
 			crop: (0, 0, 2, 2),
+			color: Color::WEBRTC,
 		};
 		let mut bytes = vec![235u8; 8];
 		bytes.extend([128u8, 128, 7, 7]);

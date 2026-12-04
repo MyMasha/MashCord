@@ -1844,6 +1844,12 @@ async fn run_stream_inner(
 				if video.is_none() && receivers.has_source(rtp.ssrc) {receive_reports.receive(rtp.ssrc,rtp.sequence,rtp.timestamp,Instant::now().into_std());}
 				let first=receivers.push_timed(rtp.ssrc,rtp.sequence,rtp.timestamp,rtp.marker,&rtp.payload);
 				receive_stream_video(&mut receivers,&mut playout,&mut sync,&mut dave,&mut metrics,first);
+				if announced && !dave.transitioning() && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
+					for (header,body) in receivers.nacks(audio_ssrc,Instant::now().into_std()) {
+						udp_failures.send(socket,&crypto.seal_rtcp(&header,&body)?,"Stream NACK send failed")?;
+						metrics.video(Video::NacksSent,1);
+					}
+				}
 			},
 			event=ws.next()=>{
 				let Some(Ok(event))=event else {return Err("Discord stream socket failed");};

@@ -24,7 +24,7 @@ pub const MAX_SOURCES: usize = 16;
 const MAX_DECODERS: usize = 8;
 const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
-const MAX_DECODE_AGE: Duration = Duration::from_millis(150);
+const MAX_DECODE_AGE: Duration = Duration::from_millis(250);
 
 #[path = "video_reorder.rs"]
 mod reorder;
@@ -696,7 +696,7 @@ impl Receivers {
 /// Dropping the returned sender ends the thread and releases every decoder.
 pub(crate) fn spawn_decoder(sink: VideoSink) -> Result<(DecoderQueue, Lost), &'static str> {
 	// Keep short bursts, but recover from a fresh keyframe instead of replaying stale video.
-	let (send, receive) = sync_channel(16);
+	let (send, receive) = sync_channel(24);
 	let lost: Lost = Arc::new(Mutex::new(Vec::new()));
 	let report = lost.clone();
 	let counters = Arc::new(DecoderCounters::default());

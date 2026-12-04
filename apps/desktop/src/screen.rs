@@ -16,6 +16,9 @@ use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
 use zeroize::Zeroizing;
 
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Slightly above the gateway's 10 s stream-departure deadline so an unacknowledged
+/// StopStream unblocks sharing instead of locking the call permanently.
+const STOP_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Names why a share ended, under the same opt-in variable as the voice reports. A share
 /// that stops by itself otherwise leaves only the latest status, which the stop overwrites.
@@ -67,7 +70,6 @@ struct Live {
 struct Closing {
 	context: Context,
 	started: Instant,
-	timed_out: bool,
 }
 struct SourceScan {
 	generation: u64,
@@ -158,7 +160,6 @@ impl Screen {
 			self.closing = Some(Closing {
 				context,
 				started: Instant::now(),
-				timed_out: false,
 			});
 			self.command = Some(Command::Voice(voice::Command::StopStream {
 				channel: context.channel,
@@ -210,7 +211,8 @@ impl Screen {
 				};
 				let Some(endpoint) = endpoint.take() else {
 					let _ = token.take();
-					self.fail("Discord screen-share server is unavailable");
+					// A null endpoint means Discord is still allocating the stream server.
+					pending.server = None;
 					return;
 				};
 				let Some(token) = token.take() else {
@@ -229,7 +231,15 @@ impl Screen {
 					self.toast = Some((ui::design::Level::Info, (*reason).into()));
 				}
 			}
-			screen::Event::Failed(message) => self.fail(*message),
+			screen::Event::Failed(message) => {
+				if self.closing.is_some() {
+					self.closing = None;
+					self.status = (*message).into();
+					self.toast = Some((ui::design::Level::Warning, self.status.clone()));
+				} else {
+					self.fail(*message);
+				}
+			}
 			screen::Event::Viewers { count, ids } => {
 				// As in Discord: chime when this stream gains a viewer while it had at most 25.
 				let previous = self
@@ -541,14 +551,15 @@ impl Screen {
 			ui.screen.preview_paused = false;
 		}
 
-		if let Some(closing) = &mut self.closing {
-			if !closing.timed_out && closing.started.elapsed() >= SIGNAL_TIMEOUT {
-				closing.timed_out = true;
-				self.status = "Discord did not acknowledge stopping screen share; leave the call before sharing again".into();
+		if let Some(closing) = &self.closing {
+			if closing.started.elapsed() >= STOP_TIMEOUT {
+				self.closing = None;
+				self.status =
+					"Discord did not confirm stopping screen share; you can try sharing again"
+						.into();
 				self.toast = Some((ui::design::Level::Warning, self.status.clone()));
-			}
-			if !closing.timed_out {
-				ctx.request_repaint_after(SIGNAL_TIMEOUT.saturating_sub(closing.started.elapsed()));
+			} else {
+				ctx.request_repaint_after(STOP_TIMEOUT.saturating_sub(closing.started.elapsed()));
 			}
 		}
 		ui.screen.busy = self.pending.is_some()
@@ -805,5 +816,76 @@ mod tests {
 		));
 		assert!(ui.screen.busy);
 		assert!(ui.screen.status.contains("permission"));
+	}
+
+	#[test]
+	fn null_endpoint_waits_and_closing_timeout_unblocks_sharing() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let ctx = egui::Context::default();
+		let context = Context {
+			generation: 0,
+			channel: Id(20),
+			request: 7,
+			stream_request: 8,
+		};
+		let mut screen = Screen {
+			pending: Some(Pending {
+				rtc: None,
+				server: None,
+				..pending(
+					context,
+					Settings {
+						source: screen::SourceId::Display(1),
+						width: 1280,
+						height: 720,
+						fps: 30,
+						cursor: true,
+						audio: false,
+					},
+				)
+			}),
+			..Screen::default()
+		};
+		let state = State::default();
+		let mut server_event = Event::Voice(voice::Event::Stream {
+			channel: Id(20),
+			request: 7,
+			stream_request: 8,
+			event: screen::Event::Server {
+				token: Some(voice::Secret::new("synthetic-token".into()).unwrap()),
+				endpoint: None,
+			},
+		});
+		screen.observe(&state, &mut server_event);
+		assert!(
+			screen.pending.is_some() && screen.closing.is_none(),
+			"null endpoint while allocating must keep pending instead of failing"
+		);
+
+		screen.pending = None;
+		screen.closing = Some(Closing {
+			context,
+			started: Instant::now() - STOP_TIMEOUT - Duration::from_secs(1),
+		});
+		let mut ui = ui::MessagingUi::default();
+		let call = Call {
+			generation: 0,
+			channel: Id(20),
+			request: 7,
+			user: Id(1),
+			peer: None,
+			session: "synthetic-session",
+			identity: Identity::generate(),
+		};
+		assert!(
+			screen
+				.poll(&runtime, &state, &mut ui, &ctx, Some(call))
+				.is_none()
+		);
+		assert!(screen.closing.is_none());
+		assert!(!ui.screen.busy);
 	}
 }

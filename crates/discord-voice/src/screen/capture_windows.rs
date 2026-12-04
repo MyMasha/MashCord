@@ -123,9 +123,8 @@ impl GraphicsCaptureApiHandler for Handler {
 			return Ok(());
 		}
 		let now = Instant::now();
-		if now + Duration::from_millis(2) < self.0.next_frame
-			|| self.0.pending.swap(true, Ordering::AcqRel)
-		{
+		let tolerance = (self.0.interval / 3).min(Duration::from_millis(5));
+		if now + tolerance < self.0.next_frame || self.0.pending.swap(true, Ordering::AcqRel) {
 			return Ok(());
 		}
 		self.0.next_frame = (self.0.next_frame + self.0.interval).max(now + self.0.interval / 2);
@@ -246,7 +245,15 @@ impl Capture {
 					.into_iter()
 					.find(|monitor| monitor_id(monitor) == id)
 					.ok_or("Selected display is no longer available")?;
-				start_item(settings, monitor, frames, recycle, stop.clone(), pending, cancel)
+				start_item(
+					settings,
+					monitor,
+					frames,
+					recycle,
+					stop.clone(),
+					pending,
+					cancel,
+				)
 			}
 			SourceId::Window(id) => {
 				let window = Window::enumerate()
@@ -255,7 +262,15 @@ impl Capture {
 					.find(|window| window_id(window) == id)
 					.ok_or("Selected window is no longer available")?;
 				window_process = window.process_id().ok();
-				start_item(settings, window, frames, recycle, stop.clone(), pending, cancel)
+				start_item(
+					settings,
+					window,
+					frames,
+					recycle,
+					stop.clone(),
+					pending,
+					cancel,
+				)
 			}
 			#[allow(unreachable_patterns)] // Portal may be absent from platform-scoped models.
 			_ => return Err("The desktop screen picker is available only on Linux".into()),
@@ -366,15 +381,11 @@ where
 		} else {
 			CursorCaptureSettings::WithoutCursor
 		};
-	// Pace Windows Graphics Capture at the target stream frame interval instead of 1ms so DWM
-	// does not copy the game's DirectX backbuffer on every 144Hz/240Hz frame and tank in-game FPS.
+	// Pace Windows Graphics Capture below the target frame interval (75%, min 4 ms) so DWM
+	// jitter never skips alternating 60Hz/120Hz VSyncs while still shielding 240Hz+ games.
 	let minimum_update =
 		if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
-			MinimumUpdateIntervalSettings::Custom(
-				interval
-					.saturating_sub(Duration::from_millis(1))
-					.max(Duration::from_millis(8)),
-			)
+			MinimumUpdateIntervalSettings::Custom((interval * 3 / 4).max(Duration::from_millis(4)))
 		} else {
 			MinimumUpdateIntervalSettings::Default
 		};

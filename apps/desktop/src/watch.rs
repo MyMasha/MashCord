@@ -14,6 +14,9 @@ use zeroize::Zeroizing;
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(30);
 // Eight UHD YUV pictures plus the displayed picture fit without increasing the item bound.
 const DECODED_BUDGET: usize = 128 * 1024 * 1024;
+// Half-VSync lead so frames due within a few ms present on the current VSync instead of
+// missing by <1 ms and getting skipped 16 ms later.
+const PRESENT_LEAD: Duration = Duration::from_millis(4);
 
 /// Latest stream picture and whether the UI still has to upload it.
 type Slot = Option<(platform::video::Picture, bool)>;
@@ -44,12 +47,28 @@ fn store_frame(slot: &mut Slot, frame: discord_voice::RemoteFrame<'_>) -> bool {
 #[derive(Default)]
 struct Scheduled {
 	latest: Slot,
+	recycle: Option<Vec<u8>>,
 	pending: std::collections::VecDeque<(platform::video::Picture, discord_voice::Presentation)>,
 	bytes: usize,
 }
 impl Scheduled {
 	fn store(&mut self, frame: discord_voice::RemoteFrame<'_>) -> bool {
 		let Some(presentation) = frame.presentation.clone() else {
+			if self.latest.is_none()
+				&& let Some(buf) = self.recycle.take()
+			{
+				self.latest = Some((
+					platform::video::Picture {
+						width: 0,
+						height: 0,
+						layout: frame.picture.layout,
+						color: frame.picture.color,
+						rotation: 0,
+						data: buf,
+					},
+					false,
+				));
+			}
 			return store_frame(&mut self.latest, frame);
 		};
 		if !presentation.is_current() || !frame.picture.is_valid() {
@@ -59,12 +78,17 @@ impl Scheduled {
 		if length > DECODED_BUDGET {
 			return false;
 		}
-		let old = if self.latest.as_ref().is_some_and(|(_, fresh)| !*fresh) {
-			self.latest.take()
-		} else {
-			None
-		};
-		let mut data = old.map(|(picture, _)| picture.data).unwrap_or_default();
+		let mut data = self
+			.recycle
+			.take()
+			.or_else(|| {
+				if self.latest.as_ref().is_some_and(|(_, fresh)| !*fresh) {
+					self.latest.take().map(|(picture, _)| picture.data)
+				} else {
+					None
+				}
+			})
+			.unwrap_or_default();
 		if data.capacity() > length.saturating_mul(4) {
 			data = Vec::new();
 		}
@@ -98,10 +122,27 @@ impl Scheduled {
 			let (picture, stamp) = self.pending.pop_front().expect("front exists");
 			self.bytes -= picture.data.capacity();
 			if stamp.is_current() {
-				self.latest = Some((picture, true));
+				if let Some((old, _)) = self.latest.replace((picture, true)) {
+					self.recycle_buffer(old.data);
+				}
+			} else {
+				self.recycle_buffer(picture.data);
 			}
 		}
 		None
+	}
+	fn take_fresh(&mut self) -> Option<platform::video::Picture> {
+		if self.latest.as_ref().is_some_and(|(_, fresh)| *fresh) {
+			self.latest.take().map(|(picture, _)| picture)
+		} else {
+			None
+		}
+	}
+	fn recycle_buffer(&mut self, mut data: Vec<u8>) {
+		if data.capacity() <= DECODED_BUDGET / 2 {
+			data.clear();
+			self.recycle = Some(data);
+		}
 	}
 }
 
@@ -360,19 +401,30 @@ impl Watch {
 			if live.task.is_finished() && self.ended.is_none() {
 				self.ended = Some((ui::design::Level::Warning, "The stream connection ended"));
 			}
-			// Uploading copies the planes into GPU staging, so it runs under the slot lock
-			// and the decoder keeps refilling the same allocation.
-			if let Ok(mut slot) = live.frames.try_lock() {
-				if let Some(deadline) = slot.advance(Instant::now()) {
-					ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+			// Extract any ready picture under a brief lock so GPU upload never blocks the
+			// decoder thread, and recycle its allocation back into the slot afterwards.
+			let ready_picture = match live.frames.try_lock() {
+				Ok(mut slot) => {
+					let now = Instant::now();
+					if let Some(deadline) = slot.advance(now + PRESENT_LEAD) {
+						ctx.request_repaint_after(deadline.saturating_duration_since(now));
+					}
+					slot.take_fresh()
 				}
-				if let Some((picture, fresh)) = slot.latest.as_mut()
-					&& std::mem::take(fresh)
-					&& let Some(texture) =
-						self.texture.upload(ctx, "remote-stream", picture.borrow())
-				{
+				Err(_) => {
+					// Decoder is currently writing a picture; retry on the next tick instead
+					// of dropping the scheduled repaint wakeup.
+					ctx.request_repaint();
+					None
+				}
+			};
+			if let Some(picture) = ready_picture {
+				if let Some(texture) = self.texture.upload(ctx, "remote-stream", picture.borrow()) {
 					ui.voice_stream_view = Some(texture);
 					self.status = "Watching the stream";
+				}
+				if let Ok(mut slot) = live.frames.lock() {
+					slot.recycle_buffer(picture.data);
 				}
 			}
 		} else {
