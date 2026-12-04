@@ -1610,6 +1610,7 @@ mod tests {
 			let channel = |id| model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(id),
 				guild: Some(Id(9)),
 				parent_id: None,

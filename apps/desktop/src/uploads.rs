@@ -17,6 +17,21 @@ pub struct UploadRequest {
 	pub cancel: watch::Sender<bool>,
 }
 
+/// Randomizes outgoing attachment wire filenames with OS randomness while preserving
+/// original extensions and `SPOILER_` prefixes.
+pub fn anonymise_sources(sources: &mut [Source]) {
+	for source in sources {
+		let mut random = [0u8; 8];
+		if getrandom::fill(&mut random).is_err() {
+			let fallback = std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.map_or(1u64, |d| d.as_nanos() as u64);
+			random = fallback.to_le_bytes();
+		}
+		source.anonymise_filename(&random);
+	}
+}
+
 type Selected = (Source, Option<egui::ColorImage>);
 struct Choosing {
 	result: mpsc::Receiver<Result<Option<Vec<Selected>>, &'static str>>,

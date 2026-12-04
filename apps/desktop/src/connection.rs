@@ -3210,6 +3210,7 @@ mod tests {
 			event: client_core::Event::ChannelCreated(model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: model::Id(id),
 				guild: Some(model::Id(1)),
 				parent_id: None,
@@ -3519,6 +3520,7 @@ mod tests {
 				.map(|(index, kind)| Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(11 + index as u64),
 					guild: None,
 					parent_id: None,

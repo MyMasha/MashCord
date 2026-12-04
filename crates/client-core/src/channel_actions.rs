@@ -1006,6 +1006,7 @@ impl State {
 							event: crate::Event::ChannelChanged(model::ChannelPatch {
 								user_limit: Patch::Absent,
 								slowmode: Patch::Absent,
+								nsfw: Patch::Absent,
 								id: channel,
 								name: Patch::Value(updated.name.clone()),
 								icon: Patch::Absent,
@@ -1183,6 +1184,7 @@ impl State {
 						event: crate::Event::ChannelChanged(model::ChannelPatch {
 							user_limit: Patch::Absent,
 							slowmode: Patch::Absent,
+							nsfw: Patch::Absent,
 							id: channel,
 							name: Patch::Absent,
 							icon: Patch::Absent,
@@ -1200,6 +1202,7 @@ impl State {
 							event: crate::Event::ChannelChanged(model::ChannelPatch {
 								user_limit: Patch::Absent,
 								slowmode: Patch::Absent,
+								nsfw: Patch::Absent,
 								id: shift_id,
 								name: Patch::Absent,
 								icon: Patch::Absent,
@@ -1279,6 +1282,7 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(3),
 				guild: Some(Id(2)),
 				name: "general".into(),
@@ -1504,6 +1508,7 @@ mod tests {
 		let thread = model::Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: Id(4),
 			guild: Some(Id(2)),
 			parent_id: Some(Id(3)),
@@ -1598,6 +1603,7 @@ mod tests {
 				patch: model::ChannelPatch {
 					user_limit: Patch::Absent,
 					slowmode: Patch::Absent,
+					nsfw: Patch::Absent,
 					id: Id(4),
 					name: Patch::Value(renamed.into()),
 					icon: Patch::Absent,
@@ -1660,6 +1666,7 @@ mod tests {
 			event: CoreEvent::ChannelChanged(model::ChannelPatch {
 				user_limit: Patch::Absent,
 				slowmode: Patch::Absent,
+				nsfw: Patch::Absent,
 				id: Id(4),
 				name: Patch::Value("Later edit".into()),
 				icon: Patch::Absent,
@@ -1705,6 +1712,7 @@ mod tests {
 				channel: Box::new(model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(4),
 					guild: Some(Id(2)),
 					parent_id: Some(Id(3)),
@@ -1744,6 +1752,7 @@ mod tests {
 				channel: Box::new(model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(4),
 					guild: Some(Id(2)),
 					parent_id: Some(Id(99)),
@@ -1876,6 +1885,7 @@ mod tests {
 			state.observe_channel_action(&CoreEvent::ChannelChanged(model::ChannelPatch {
 				user_limit: Patch::Absent,
 				slowmode: Patch::Absent,
+				nsfw: Patch::Absent,
 				id: Id(3),
 				name: Patch::Value("renamed".into()),
 				icon: Patch::Absent,

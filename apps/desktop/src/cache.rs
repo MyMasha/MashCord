@@ -1202,6 +1202,7 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: channel,
 				guild: None,
 				parent_id: None,

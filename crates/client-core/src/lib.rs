@@ -3448,6 +3448,11 @@ impl State {
 					if let Patch::Value(seconds) = patch.slowmode {
 						channel.slowmode = seconds;
 					}
+					match patch.nsfw {
+						Patch::Value(nsfw) => channel.nsfw = nsfw,
+						Patch::Null => channel.nsfw = false,
+						Patch::Absent => {}
+					}
 					match patch.tags {
 						Patch::Value(tags) => channel.tags = Some(tags),
 						Patch::Null => channel.tags = None,
@@ -4897,6 +4902,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -4982,6 +4988,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -5038,6 +5045,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -5168,6 +5176,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -5306,6 +5315,7 @@ mod tests {
 					.map(|(id, guild, kind)| Channel {
 						user_limit: None,
 						slowmode: 0,
+						nsfw: false,
 						id: Id(id),
 						guild: (guild != 0).then_some(Id(guild)),
 						kind,
@@ -5523,6 +5533,7 @@ mod tests {
 			let channel = Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(1),
 				guild: Some(Id(10)),
 				parent_id: None,
@@ -5575,6 +5586,7 @@ mod tests {
 				Event::ChannelChanged(ChannelPatch {
 					user_limit: Patch::Absent,
 					slowmode: Patch::Absent,
+					nsfw: Patch::Absent,
 					icon: model::Patch::Absent,
 					id: Id(1),
 					name: Patch::Value("Renamed".into()),
@@ -5688,6 +5700,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: channel,
 				guild: None,
 				parent_id: None,
@@ -6137,6 +6150,7 @@ mod tests {
 			let channel = Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				last_message: None,
 				id: Id(2),
 				guild: Some(Id(1)),
@@ -6158,6 +6172,7 @@ mod tests {
 				Event::ChannelChanged(ChannelPatch {
 					user_limit: Patch::Absent,
 					slowmode: Patch::Absent,
+					nsfw: Patch::Absent,
 					icon: model::Patch::Absent,
 					last_message: model::Patch::Absent,
 					id: Id(2),
@@ -6180,6 +6195,7 @@ mod tests {
 				Event::ChannelChanged(ChannelPatch {
 					user_limit: Patch::Absent,
 					slowmode: Patch::Absent,
+					nsfw: Patch::Absent,
 					icon: model::Patch::Absent,
 					last_message: model::Patch::Absent,
 					id: Id(2),
@@ -6202,6 +6218,7 @@ mod tests {
 					Event::ChannelCreated(Channel {
 						user_limit: None,
 						slowmode: 0,
+						nsfw: false,
 						last_message: None,
 						id: Id(id as u64),
 						guild: None,
@@ -6229,6 +6246,7 @@ mod tests {
 				channels: vec![Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(1),
 					guild: None,
 					parent_id: None,
@@ -6422,6 +6440,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				last_message: None,
 				id: Id(1),
 				guild: None,
@@ -6564,6 +6583,7 @@ mod tests {
 		let channel = Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: Id(1),
 			guild: Some(Id(10)),
 			parent_id: None,
@@ -6660,6 +6680,7 @@ mod tests {
 			let channel = |kind| Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -6818,6 +6839,7 @@ mod tests {
 					channels: vec![Channel {
 						user_limit: None,
 						slowmode: 0,
+						nsfw: false,
 						last_message: None,
 						id: Id(1),
 						guild: None,

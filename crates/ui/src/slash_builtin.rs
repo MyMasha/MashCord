@@ -252,6 +252,14 @@ impl crate::MessagingUi {
 		}
 		match action {
 			Action::Text(content) => {
+				let content = if self
+					.power_modules
+					.is_enabled(model::PowerModuleId::ClearUrls)
+				{
+					crate::privacy_tools::clear_urls(&content)
+				} else {
+					content
+				};
 				let original_bytes = state.drafts.get(&channel).map_or(0, String::capacity);
 				if state.draft_bytes().saturating_sub(original_bytes) + content.capacity()
 					> MAX_DRAFT_BYTES

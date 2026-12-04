@@ -3709,9 +3709,18 @@ impl Desktop {
 						.iter()
 						.any(|game| game.executable == "osu!.exe" && game.hidden)
 				});
+			let previous_auto_dnd = self.messaging.auto_dnd_active;
+			let game_active =
+				self.messaging.running_game.is_some() || self.messaging.own_game.is_some();
+			self.messaging.auto_dnd_active = self
+				.messaging
+				.power_modules()
+				.is_enabled(model::PowerModuleId::AutoDndWhilePlaying)
+				&& game_active;
 			let changed = self.state.set_local_game_activity(activity);
 			self.messaging.game_activity_status = "settings-activity-status-offline-preview";
 			if changed
+				|| previous_auto_dnd != self.messaging.auto_dnd_active
 				|| previous
 					!= (
 						self.messaging.own_game.clone(),
@@ -3865,8 +3874,17 @@ impl Desktop {
 					.map(|activity| activity.display())
 			});
 		}
+		let previous_auto_dnd = self.messaging.auto_dnd_active;
+		let game_active =
+			self.messaging.running_game.is_some() || self.messaging.own_game.is_some();
+		self.messaging.auto_dnd_active = self
+			.messaging
+			.power_modules()
+			.is_enabled(model::PowerModuleId::AutoDndWhilePlaying)
+			&& game_active;
 		let changed = self.state.set_local_game_activity(own_activity);
 		if changed
+			|| previous_auto_dnd != self.messaging.auto_dnd_active
 			|| previous_sharing
 				!= (
 					self.messaging.discord_activity_sharing,
@@ -3958,8 +3976,15 @@ impl Desktop {
 	}
 	/// Dispatches one queued command to the demo or live transport.
 	fn command(&mut self, command: Command) {
-		// The offline preview has no one to tell.
-		if matches!(command, Command::Typing { .. }) && (self.state.demo || self.fixture_only) {
+		// The offline preview has no one to tell; SilentTyping also suppresses typing broadcasts.
+		if matches!(command, Command::Typing { .. })
+			&& (self.state.demo
+				|| self.fixture_only
+				|| self
+					.messaging
+					.power_modules()
+					.is_enabled(model::PowerModuleId::SilentTyping))
+		{
 			return;
 		}
 		if !self.state.gateway_connected
@@ -4016,8 +4041,15 @@ impl Desktop {
 				&& !self.fixture_only
 				&& self.connection.is_some();
 			if available
-				&& let Some(source) = self.uploads.take_source(self.state.generation, channel)
+				&& let Some(mut source) = self.uploads.take_source(self.state.generation, channel)
 			{
+				if self
+					.messaging
+					.power_modules()
+					.is_enabled(model::PowerModuleId::AnonymiseFileNames)
+				{
+					uploads::anonymise_sources(&mut source);
+				}
 				let (progress, receive) =
 					tokio::sync::watch::channel(discord_api::upload::Status::Preparing);
 				let (cancel, _) = tokio::sync::watch::channel(false);
@@ -4071,8 +4103,15 @@ impl Desktop {
 				&& self.state.selected == Some(parent)
 				&& self.connection.is_some();
 			if available
-				&& let Some(source) = self.uploads.take_source(self.state.generation, parent)
+				&& let Some(mut source) = self.uploads.take_source(self.state.generation, parent)
 			{
+				if self
+					.messaging
+					.power_modules()
+					.is_enabled(model::PowerModuleId::AnonymiseFileNames)
+				{
+					uploads::anonymise_sources(&mut source);
+				}
 				let (progress, receive) =
 					tokio::sync::watch::channel(discord_api::upload::Status::Preparing);
 				let (cancel, _) = tokio::sync::watch::channel(false);
@@ -4351,6 +4390,7 @@ impl Desktop {
 						Action::Edit { name, icon, .. } => Some(model::ChannelPatch {
 							user_limit: Patch::Absent,
 							slowmode: Patch::Absent,
+							nsfw: Patch::Absent,
 							id: channel,
 							name: name.map_or(Patch::Absent, Patch::Value),
 							icon: match icon {
@@ -4535,6 +4575,7 @@ impl Desktop {
 						result: Ok(model::Channel {
 							user_limit: None,
 							slowmode: 0,
+							nsfw: false,
 							id: model::Id(self.synthetic_id),
 							guild: Some(guild),
 							parent_id: Some(parent),
@@ -4589,6 +4630,7 @@ impl Desktop {
 						.map(|id| model::Channel {
 							user_limit: None,
 							slowmode: 0,
+							nsfw: false,
 							id: model::Id(id),
 							guild: Some(guild),
 							parent_id: Some(parent),
@@ -6394,24 +6436,32 @@ impl eframe::App for Desktop {
 			}
 			self.messaging.idle_timeout_status =
 				connection.idle_timeout_error.borrow().unwrap_or_default();
-			// Not during voice calls (a failed call waiting to be dismissed is not one): the
-			// poller treats `None` as off.
-			let in_call = self
-				.state
-				.voice
-				.active
-				.as_ref()
-				.is_some_and(|call| call.phase != client_core::voice::Phase::Failed);
+			// Not during voice calls (a failed call waiting to be dismissed is not one unless
+			// DisableCallIdle is switched on): the poller treats `None` as off.
+			let disable_call_idle = self
+				.messaging
+				.power_modules()
+				.is_enabled(model::PowerModuleId::DisableCallIdle);
+			let in_call = self.state.voice.active.as_ref().is_some_and(|call| {
+				disable_call_idle || call.phase != client_core::voice::Phase::Failed
+			}) || (disable_call_idle && self.state.voice.incoming.is_some());
 			let timeout = (self.messaging.auto_idle && !in_call)
 				.then(|| Duration::from_secs(self.messaging.idle_timeout().into()));
 			connection
 				.auto_idle
 				.send_if_modified(|current| std::mem::replace(current, timeout) != timeout);
 		}
-		self.messaging.auto_idle_active = self
-			.connection
-			.as_ref()
-			.is_some_and(|connection| *connection.afk.borrow());
+		let disable_call_idle = self
+			.messaging
+			.power_modules()
+			.is_enabled(model::PowerModuleId::DisableCallIdle);
+		let suppress_call_idle = disable_call_idle
+			&& (self.state.voice.active.is_some() || self.state.voice.incoming.is_some());
+		self.messaging.auto_idle_active = !suppress_call_idle
+			&& self
+				.connection
+				.as_ref()
+				.is_some_and(|connection| *connection.afk.borrow());
 		self.sync_fonts(ctx);
 		self.sync_custom_css(ctx);
 		self.hotkeys.sync(&self.messaging.keybinds, &self.runtime);

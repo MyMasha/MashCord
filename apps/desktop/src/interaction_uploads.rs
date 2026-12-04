@@ -145,6 +145,13 @@ impl Desktop {
 			self.state.command_rejected(command);
 			return;
 		}
+		if self
+			.messaging
+			.power_modules()
+			.is_enabled(model::PowerModuleId::AnonymiseFileNames)
+		{
+			crate::uploads::anonymise_sources(&mut sources);
+		}
 		let request = crate::uploads::UploadRequest {
 			command,
 			source: sources,

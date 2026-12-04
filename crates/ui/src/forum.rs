@@ -2432,6 +2432,7 @@ mod tests {
 				Ok(Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(1_548_000_000_000_000_000),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -2541,6 +2542,7 @@ mod tests {
 					threads: vec![Channel {
 						user_limit: None,
 						slowmode: 0,
+						nsfw: false,
 						id: Id(1_549_000_000_000_000_000),
 						guild: Some(Id(10)),
 						parent_id: Some(Id(26)),

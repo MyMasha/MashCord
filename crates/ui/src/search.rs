@@ -2471,6 +2471,7 @@ mod tests {
 				channels: vec![model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(1),
 					guild: None,
 					parent_id: None,
@@ -2778,6 +2779,7 @@ mod tests {
 			state.channels.push(model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(1),
 				guild: None,
 				parent_id: None,
@@ -2851,6 +2853,7 @@ mod tests {
 		let channel = model::Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: Id(1),
 			guild: Some(Id(10)),
 			parent_id: None,

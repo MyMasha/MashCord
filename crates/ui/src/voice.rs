@@ -2378,6 +2378,12 @@ impl MessagingUi {
 			Tile::LocalScreen => self.screen.preview.is_some() || self.screen.preview_paused,
 			Tile::Stream(streamer) => self.watching(state, channel, *streamer),
 			Tile::Participant(entry) => {
+				if self
+					.power_modules
+					.is_enabled(model::PowerModuleId::DisableCameras)
+				{
+					return false;
+				}
 				let own = state
 					.user
 					.as_ref()
@@ -2838,8 +2844,15 @@ impl MessagingUi {
 			.as_ref()
 			.filter(|call| call.channel == entry.channel && call.phase != Phase::Failed);
 		let inactive = inactive_recipient(state, entry.channel, entry.participant.user);
+		let cameras_disabled = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::DisableCameras);
+		let camera_suppressed = cameras_disabled
+			&& ((!own && entry.participant.video) || (own && call.is_some_and(|call| call.camera)));
 		// The local preview is mirrored like a webcam; remote cameras fill the tile edge to edge.
-		let video = if own && call.is_some_and(|call| call.camera) {
+		let video = if cameras_disabled {
+			None
+		} else if own && call.is_some_and(|call| call.camera) {
 			self.voice_camera_preview
 				.as_ref()
 				.map(|texture| (texture.id(), texture.resolution_vec2(), true))
@@ -2994,6 +3007,40 @@ impl MessagingUi {
 				{
 					self.watch_request = Some(Some(entry.participant.user));
 				}
+			}
+		}
+		if camera_suppressed && !compact {
+			let label = "Cameras disabled";
+			let font = egui::FontId::new(11.0, design::medium_family(ui.ctx()));
+			let galley = ui
+				.painter()
+				.layout_no_wrap(label.to_owned(), font, STAGE_MUTED);
+			let pill_w = (galley.size().x + 28.0).min((size.x - 16.0).max(28.0));
+			let pill_h = 20.0;
+			let badge_rect = egui::Rect::from_min_size(
+				egui::pos2(rect.right() - 8.0 - pill_w, rect.top() + 8.0),
+				egui::vec2(pill_w, pill_h),
+			);
+			ui.painter().rect_filled(badge_rect, 6, PILL_FILL);
+			let icon_rect = egui::Rect::from_center_size(
+				egui::pos2(badge_rect.left() + 11.0, badge_rect.center().y),
+				egui::Vec2::splat(12.0),
+			);
+			crate::icons::paint(
+				ui.painter(),
+				crate::icons::Icon::VideoSlash,
+				icon_rect,
+				STAGE_MUTED,
+			);
+			if pill_w > 34.0 {
+				ui.painter().galley(
+					egui::pos2(
+						icon_rect.right() + 5.0,
+						badge_rect.center().y - galley.size().y * 0.5,
+					),
+					galley,
+					STAGE_MUTED,
+				);
 			}
 		}
 		if compact {
@@ -4727,6 +4774,9 @@ impl MessagingUi {
 				);
 				self.voice_settings_popup(&settings, state.demo, true, true);
 			}
+			let cameras_disabled = self
+				.power_modules
+				.is_enabled(model::PowerModuleId::DisableCameras);
 			camera_clicked = control(
 				ui,
 				if camera {
@@ -4735,7 +4785,7 @@ impl MessagingUi {
 					crate::icons::Icon::VideoSlash
 				},
 				48.0,
-				controls && (camera || can_camera),
+				controls && (camera || (can_camera && !cameras_disabled)),
 				if camera { colors.positive } else { STAGE_TEXT },
 				if camera {
 					"Turn off camera"
@@ -4744,6 +4794,8 @@ impl MessagingUi {
 				},
 				if camera {
 					"Stop sharing your camera"
+				} else if cameras_disabled {
+					"Cameras disabled in Modules & Tweaks"
 				} else if state.demo {
 					"Camera is off in the offline preview"
 				} else if !cfg!(any(
@@ -5711,7 +5763,11 @@ impl MessagingUi {
 					);
 				}
 				let controls = self.controls_enabled(state);
-				let can_camera = self.voice_camera_available
+				let cameras_disabled = self
+					.power_modules
+					.is_enabled(model::PowerModuleId::DisableCameras);
+				let can_camera = !cameras_disabled
+					&& self.voice_camera_available
 					&& state.can_camera(channel_id)
 					&& matches!(phase, Phase::Connected | Phase::Waiting);
 				let can_share = self.screen.busy
@@ -5741,6 +5797,8 @@ impl MessagingUi {
 						},
 						if camera {
 							"Stop sharing your camera"
+						} else if cameras_disabled {
+							"Cameras disabled in Modules & Tweaks"
 						} else if state.demo {
 							"Camera is off in the offline preview"
 						} else if !self.voice_camera_available {
@@ -8263,6 +8321,7 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				last_message: None,
 				id: Id(1),
 				guild: None,

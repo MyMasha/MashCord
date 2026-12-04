@@ -663,6 +663,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: channel,
 				guild: None,
 				parent_id: None,
@@ -752,6 +753,7 @@ mod tests {
 				channels: vec![Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: channel,
 					guild: None,
 					parent_id: None,
@@ -1019,6 +1021,7 @@ mod tests {
 				channels: vec![Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: channel,
 					guild: None,
 					parent_id: None,
@@ -1311,6 +1314,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(10),
 				guild: Some(Id(1)),
 				kind: 0,

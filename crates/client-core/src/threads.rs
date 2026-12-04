@@ -256,6 +256,7 @@ mod tests {
 		let channel = |id, guild, parent_id: Option<u64>, kind| Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: Id(id),
 			guild: Some(Id(guild)),
 			parent_id: parent_id.map(Id),
@@ -523,6 +524,7 @@ mod tests {
 		let channel = |id, guild, parent_id: Option<u64>, kind| Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: Id(id),
 			guild: Some(Id(guild)),
 			parent_id: parent_id.map(Id),

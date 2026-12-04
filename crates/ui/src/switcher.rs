@@ -711,6 +711,7 @@ mod tests {
 			.map(|id| Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(id),
 				guild: None,
 				parent_id: None,

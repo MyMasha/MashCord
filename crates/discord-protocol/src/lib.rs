@@ -221,6 +221,8 @@ pub struct ChannelDto {
 	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub rate_limit_per_user: u32,
 	#[serde(default, deserialize_with = "lossy::null_default")]
+	pub nsfw: bool,
+	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub is_message_request: bool,
 	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub is_spam: bool,
@@ -316,6 +318,7 @@ impl ChannelDto {
 			message_count: self.message_count,
 			user_limit: user_limit(self.user_limit),
 			slowmode: slowmode(self.rate_limit_per_user),
+			nsfw: self.nsfw,
 		}
 	}
 }
@@ -354,6 +357,8 @@ pub struct ChannelPatchDto {
 	pub user_limit: Patch<u32>,
 	#[serde(default)]
 	pub rate_limit_per_user: Patch<u32>,
+	#[serde(default)]
+	pub nsfw: Patch<bool>,
 	#[serde(default)]
 	pub is_message_request: Patch<bool>,
 	#[serde(default)]
@@ -466,6 +471,7 @@ impl ChannelPatchDto {
 				Patch::Null => Patch::Value(0),
 				Patch::Absent => Patch::Absent,
 			},
+			nsfw: self.nsfw,
 		}
 	}
 }

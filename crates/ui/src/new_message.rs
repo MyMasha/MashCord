@@ -287,6 +287,7 @@ mod tests {
 		state.channels.push(model::Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			last_message: None,
 			id: Id(50),
 			guild: None,

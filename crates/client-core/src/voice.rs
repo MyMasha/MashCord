@@ -1444,6 +1444,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(20),
 				guild: Some(Id(10)),
 				kind: 2,
@@ -1684,6 +1685,7 @@ mod tests {
 					.map(|id| Channel {
 						user_limit: None,
 						slowmode: 0,
+						nsfw: false,
 						id: Id(id),
 						guild: Some(Id(10)),
 						kind: 2,
@@ -1966,6 +1968,7 @@ mod tests {
 					.map(|id| Channel {
 						user_limit: None,
 						slowmode: 0,
+						nsfw: false,
 						id: Id(id),
 						guild: Some(Id(10)),
 						kind: 2,
@@ -2103,6 +2106,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				last_message: None,
 				id: Id(2),
 				name: "DM".into(),
@@ -2396,6 +2400,7 @@ mod tests {
 				channels: vec![Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					last_message: None,
 					id: Id(2),
 					name: "DM".into(),

@@ -603,6 +603,7 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(3),
 				guild: Some(Id(2)),
 				name: "general".into(),

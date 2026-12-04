@@ -190,6 +190,7 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: model::Id(1),
 				guild: None,
 				parent_id: None,

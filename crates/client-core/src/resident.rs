@@ -436,6 +436,7 @@ mod tests {
 				.map(|id| Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(id),
 					guild: None,
 					parent_id: None,
@@ -843,6 +844,7 @@ mod tests {
 				Event::ChannelChanged(model::ChannelPatch {
 					user_limit: Patch::Absent,
 					slowmode: Patch::Absent,
+					nsfw: Patch::Absent,
 					icon: model::Patch::Absent,
 					id: Id(1),
 					parent_id: Patch::Value(Id(99)),

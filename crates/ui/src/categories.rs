@@ -1912,6 +1912,7 @@ mod tests {
 		Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			last_message: None,
 			id: Id(id),
 			guild: Some(Id(100)),

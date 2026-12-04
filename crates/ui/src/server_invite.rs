@@ -419,15 +419,25 @@ impl InviteDialog {
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
 				let link = state.created_invite(guild).map(str::to_owned);
+				let streamer_mode = crate::privacy_tools::is_streamer_mode_active(ui.ctx());
 				let pending = state.server_action_pending();
-				let text = link.clone().unwrap_or_else(|| {
-					if pending {
-						"Creating invite link…"
-					} else {
-						"Create a link to share"
-					}
-					.to_owned()
-				});
+				let text = link
+					.as_deref()
+					.map(|raw| {
+						if streamer_mode {
+							crate::privacy_tools::mask_invite_link(raw)
+						} else {
+							raw.to_owned()
+						}
+					})
+					.unwrap_or_else(|| {
+						if pending {
+							"Creating invite link…"
+						} else {
+							"Create a link to share"
+						}
+						.to_owned()
+					});
 				// Right to left: the action sits at the edge and the link fills the rest.
 				// A fixed row height keeps the centred cross axis from claiming the dialog.
 				ui.allocate_ui_with_layout(

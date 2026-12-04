@@ -500,6 +500,7 @@ mod join_tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: group_id,
 				guild: None,
 				name: "Synthetic group".into(),
@@ -532,6 +533,7 @@ mod join_tests {
 				model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: group_id,
 					guild: None,
 					name: "Synthetic group".into(),
@@ -548,6 +550,7 @@ mod join_tests {
 				model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: other_id,
 					guild: None,
 					name: "Other DM".into(),
