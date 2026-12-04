@@ -1098,6 +1098,7 @@ struct Desktop {
 	window_transparent: bool,
 	reading: reading_settings::ReadingSettings,
 	power_modules_changed_locally: bool,
+	message_logs_loaded_for: Option<(u64, model::Id)>,
 	app_settings: app_settings::Settings,
 	font_picker: Option<std::sync::mpsc::Receiver<font_import::Selected>>,
 	font_families: Option<std::sync::mpsc::Receiver<Vec<String>>>,
@@ -2672,6 +2673,7 @@ impl Desktop {
 			window_transparent: transparency_available || custom_title_bar,
 			reading,
 			power_modules_changed_locally: false,
+			message_logs_loaded_for: None,
 			app_settings,
 			font_picker: None,
 			font_families: None,
@@ -3313,6 +3315,42 @@ impl Desktop {
 				model::Id(0),
 				cache::Operation::SavePowerModules(Box::new(config)),
 			);
+		}
+	}
+	fn sync_message_logger(&mut self) {
+		let logger_on = self.state.user.is_some()
+			&& self
+				.messaging
+				.power_modules()
+				.is_enabled(model::PowerModuleId::MessageLogger);
+		self.state.set_message_logger_enabled(logger_on);
+
+		if self.messaging.take_clear_message_logs_requested() {
+			self.state.clear_message_logs();
+			if !self.fixture_only && !self.state.demo && self.state.user.is_some() {
+				self.queue_cache(cache::Operation::ClearMessageLogs);
+			}
+		}
+
+		let persist_on = logger_on
+			&& !self.fixture_only
+			&& !self.state.demo
+			&& self
+				.messaging
+				.power_modules()
+				.is_enabled(model::PowerModuleId::MessageLoggerPersist);
+		if persist_on && let Some(account) = self.state.user.as_ref().map(|u| u.id) {
+			let scope = (self.state.generation, account);
+			if self.message_logs_loaded_for != Some(scope) {
+				self.message_logs_loaded_for = Some(scope);
+				self.queue_cache(cache::Operation::LoadMessageLogs);
+			}
+			let pending = self.state.message_logger.take_pending_persist();
+			if !pending.is_empty() {
+				self.queue_cache(cache::Operation::AppendMessageLogs(pending));
+			}
+		} else {
+			self.state.message_logger.discard_pending_persist();
 		}
 	}
 	/// Applies mute (bit 1) and deafen (bit 2) toggles from a hotkey or the tray.
@@ -5396,6 +5434,24 @@ impl Desktop {
 				cache::Outcome::PowerModulesSaved(_result) => {
 					continue;
 				}
+				cache::Outcome::MessageLogs(result) => {
+					if generation == self.state.generation
+						&& let Ok(entries) = result
+						&& !self.state.demo
+						&& !self.fixture_only
+						&& self
+							.messaging
+							.power_modules()
+							.is_enabled(model::PowerModuleId::MessageLogger)
+						&& self
+							.messaging
+							.power_modules()
+							.is_enabled(model::PowerModuleId::MessageLoggerPersist)
+					{
+						self.state.message_logger.hydrate_persisted(entries.clone());
+					}
+					continue;
+				}
 				cache::Outcome::Appearance(appearance, variant) => {
 					if !self.state.demo && !self.appearance_changed {
 						self.appearance = match appearance {
@@ -5563,6 +5619,7 @@ impl Desktop {
 				| cache::Outcome::ReadingPreferencesSaved(_)
 				| cache::Outcome::PowerModules(_)
 				| cache::Outcome::PowerModulesSaved(_)
+				| cache::Outcome::MessageLogs(_)
 				| cache::Outcome::Accounts { .. }
 				| cache::Outcome::HistoryCleared
 				| cache::Outcome::Failed { .. }
@@ -7696,6 +7753,7 @@ impl eframe::App for Desktop {
 		self.messaging.updates_save_failed = self.app_settings.state.failed;
 		self.save_reading_preferences(&ctx);
 		self.save_power_modules();
+		self.sync_message_logger();
 		self.sync_own_presence(&ctx);
 		self.sync_game_activity(&ctx);
 		let offline = self.fixture_only || self.state.demo;

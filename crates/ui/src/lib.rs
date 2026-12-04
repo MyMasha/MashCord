@@ -77,6 +77,7 @@ pub mod local_time;
 mod markdown;
 mod member_search;
 mod mentions;
+pub mod message_logger_ui;
 mod messaging_permissions;
 mod notification_settings;
 mod notifications;
@@ -289,6 +290,8 @@ pub struct MessagingUi {
 	/// Native Rust "Modules & Tweaks" configuration published each frame.
 	power_modules: std::sync::Arc<model::PowerModulesConfig>,
 	power_modules_changed: bool,
+	message_logger_modal: message_logger_ui::MessageLoggerModal,
+	clear_message_logs_requested: bool,
 	poll_creator: polls::Creator,
 	pub language: i18n::Language,
 	forwarding: forwarding::ForwardDialog,
@@ -1430,6 +1433,7 @@ impl MessagingUi {
 			graphics_api_env_override: self.graphics_api_env_override,
 			// G-SYNC belongs to the device, and the desktop hands its finding over only once.
 			gsync_detected: self.gsync_detected,
+			power_modules: self.power_modules.clone(),
 			..Self::default()
 		};
 		self.timeline.video.fullscreen_request = video_fullscreen_request;
@@ -3137,6 +3141,36 @@ impl MessagingUi {
 					}
 					self.pins_anchor =
 						(self.search.open && self.search.pins()).then_some(pins.rect);
+					if self
+						.power_modules
+						.is_enabled(model::PowerModuleId::MessageLogger)
+					{
+						let unread_ghosts = state.message_logger.unread_ghost_pings();
+						let label = if unread_ghosts > 0 {
+							format!("Message Logs ({unread_ghosts} ghost ping)")
+						} else {
+							"Message Logs (Ctrl+Shift+L)".to_owned()
+						};
+						let logs_btn = icons::toggle(
+							ui,
+							icons::Icon::FileText,
+							32.0,
+							self.message_logger_modal.open,
+							&label,
+						);
+						if unread_ghosts > 0 {
+							let dot =
+								egui::pos2(logs_btn.rect.right() - 7.0, logs_btn.rect.top() + 7.0);
+							ui.painter().circle_filled(dot, 4.0, colors.danger);
+						}
+						if logs_btn.clicked() {
+							if let Some(channel_id) = state.selected {
+								self.message_logger_modal.open_for_channel(channel_id);
+							} else {
+								self.message_logger_modal.open_all();
+							}
+						}
+					}
 					if let Some(c) = channel
 						.as_ref()
 						.filter(|c| c.guild.is_some() && matches!(c.kind, 0 | 5 | 15 | 16))
@@ -5202,6 +5236,10 @@ impl MessagingUi {
 				});
 			});
 	}
+	/// Returns `true` when the user clicked "Clear All Logs" in the Message Logs modal.
+	pub fn take_clear_message_logs_requested(&mut self) -> bool {
+		std::mem::take(&mut self.clear_message_logs_requested)
+	}
 	/// Draws one frame of the signed-in client and returns the commands it produced for the
 	/// service layer.
 	pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State) -> Vec<Command> {
@@ -5712,6 +5750,9 @@ impl MessagingUi {
 			&& let Some(command) = state.prepare_mark_all_read()
 		{
 			commands.push(command);
+		}
+		if let Some(guild) = self.server_menu.message_logs_requested.take() {
+			self.message_logger_modal.open_for_guild(guild);
 		}
 		if let Some(command) = state.continue_mark_all_read() {
 			commands.push(command);
@@ -6869,7 +6910,8 @@ impl MessagingUi {
 					&& (!selected_voice || self.voice_chat_open)
 					&& self.emoji_picker.is_open())
 				|| self.deleting.is_some()
-				|| self.attachment_editor.is_open();
+				|| self.attachment_editor.is_open()
+				|| self.message_logger_modal.open;
 			if self
 				.search
 				.handle_escape(&ctx, state, &mut commands, search_escape_blocked)
@@ -6878,6 +6920,102 @@ impl MessagingUi {
 					self.pins_anchor = None;
 				}
 				ctx.request_repaint();
+			}
+		}
+		let message_logger_on = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::MessageLogger);
+		let message_logger_persist = message_logger_on
+			&& self
+				.power_modules
+				.is_enabled(model::PowerModuleId::MessageLoggerPersist);
+		if message_logger_on
+			&& self.keybind_capture.is_none()
+			&& ctx.input_mut(|input| {
+				input.consume_key(
+					egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+					egui::Key::L,
+				)
+			}) {
+			if self.message_logger_modal.open {
+				self.message_logger_modal.close();
+			} else {
+				self.message_logger_modal.open_all();
+			}
+			ctx.request_repaint();
+		}
+		if message_logger_on {
+			for notice in state.message_logger.take_ghost_notices() {
+				let channel_hint = state
+					.channel(notice.channel_id)
+					.map(|c| {
+						if c.guild.is_some() {
+							format!(" in #{}", c.name)
+						} else {
+							String::new()
+						}
+					})
+					.unwrap_or_default();
+				let reason = if notice.deleted {
+					"deleted a message mentioning you"
+				} else {
+					"edited out a mention of you"
+				};
+				self.toasts.push(
+					design::Level::Warning,
+					format!("Ghost ping: {} {reason}{channel_hint}", notice.author_name),
+				);
+			}
+		} else {
+			let _ = state.message_logger.take_ghost_notices();
+			if self.message_logger_modal.open {
+				self.message_logger_modal.close();
+			}
+		}
+		if self.message_logger_modal.open {
+			state.message_logger.mark_ghost_pings_seen();
+			if let Some(action) =
+				self.message_logger_modal
+					.show(&ctx, state, message_logger_persist)
+			{
+				match action {
+					message_logger_ui::ModalAction::Copy(text) => {
+						ctx.copy_text(text);
+						self.toasts
+							.push(design::Level::Info, "Copied logged message");
+					}
+					message_logger_ui::ModalAction::Jump {
+						guild_id,
+						channel_id,
+						message_id,
+					} => {
+						self.guild = guild_id;
+						if state.selected == Some(channel_id)
+							&& state.timeline.get_display(message_id).is_some()
+						{
+							state.search_target = Some(message_id);
+							state.restore_scroll = false;
+							state.revision += 1;
+						} else {
+							match state.open_chat_link(guild_id, channel_id, Some(message_id)) {
+								Ok(Some(command)) => commands.push(command),
+								Ok(None) => {}
+								Err(_) => {
+									if let Some(command) = state.select(channel_id) {
+										commands.push(command);
+									}
+								}
+							}
+						}
+						ctx.request_repaint();
+					}
+					message_logger_ui::ModalAction::ClearAll => {
+						state.clear_message_logs();
+						self.clear_message_logs_requested = true;
+						self.toasts
+							.push(design::Level::Info, "Cleared message logs");
+					}
+				}
 			}
 		}
 		self.scroll.clear_if_unbound(&ctx);

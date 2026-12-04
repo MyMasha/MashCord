@@ -574,7 +574,21 @@ impl LocalStore {
             value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=16384));")?;
 		transaction.execute_batch("CREATE TABLE IF NOT EXISTS power_modules(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-            value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=65536));")?;
+            value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=65536));
+            CREATE TABLE IF NOT EXISTS message_logs(
+            account TEXT NOT NULL,
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id TEXT NOT NULL CHECK(length(message_id) BETWEEN 1 AND 20),
+            channel_id TEXT NOT NULL CHECK(length(channel_id) BETWEEN 1 AND 20),
+            guild_id TEXT CHECK(guild_id IS NULL OR length(guild_id) BETWEEN 1 AND 20),
+            author_id TEXT NOT NULL CHECK(length(author_id) BETWEEN 1 AND 20),
+            author_name TEXT NOT NULL CHECK(typeof(author_name)='text' AND length(CAST(author_name AS BLOB))<=128),
+            timestamp INTEGER NOT NULL CHECK(typeof(timestamp)='integer'),
+            kind TEXT NOT NULL CHECK(kind IN ('deleted','edited','ghost_ping')),
+            content TEXT NOT NULL CHECK(typeof(content)='text' AND length(CAST(content AS BLOB))<=4096),
+            before_content TEXT CHECK(before_content IS NULL OR (typeof(before_content)='text' AND length(CAST(before_content AS BLOB))<=4096)),
+            ghost_ping INTEGER NOT NULL DEFAULT 0 CHECK(typeof(ghost_ping)='integer' AND ghost_ping IN (0,1)));
+            CREATE INDEX IF NOT EXISTS idx_message_logs_account_seq ON message_logs(account,seq);")?;
 		transaction.execute_batch("CREATE TABLE IF NOT EXISTS custom_font(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             name TEXT NOT NULL CHECK(typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128),
@@ -905,6 +919,186 @@ impl LocalStore {
             ON CONFLICT(singleton) DO UPDATE SET value=excluded.value",
 			[value],
 		)?;
+		Ok(())
+	}
+	/// Appends opt-in message logger entries for `account`, pruning oldest rows first to enforce
+	/// both the 500-row and 1 MiB per-account caps.
+	pub fn append_message_logs(
+		&mut self,
+		account: Id,
+		entries: &[model::LoggedMessageEntry],
+	) -> Result<()> {
+		if account.0 == 0 {
+			return Err(StoreError::Capacity);
+		}
+		if entries.is_empty() {
+			return Ok(());
+		}
+		let account_key = account.to_string();
+		let transaction = self.0.transaction()?;
+		{
+			let mut insert = transaction.prepare(
+				"INSERT INTO message_logs(account,message_id,channel_id,guild_id,author_id,author_name,timestamp,kind,content,before_content,ghost_ping)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+			)?;
+			for raw in entries {
+				let entry = raw.clamped();
+				if !entry.is_valid() {
+					return Err(StoreError::Capacity);
+				}
+				let (kind, before_content, content) = match &entry.kind {
+					model::LoggedMessageKind::Deleted => ("deleted", None, entry.content.as_str()),
+					model::LoggedMessageKind::GhostPing => {
+						("ghost_ping", None, entry.content.as_str())
+					}
+					model::LoggedMessageKind::Edited { before, after } => {
+						("edited", Some(before.as_str()), after.as_str())
+					}
+				};
+				insert.execute(params![
+					account_key,
+					entry.message_id.to_string(),
+					entry.channel_id.to_string(),
+					entry.guild_id.map(|id| id.to_string()),
+					entry.author_id.to_string(),
+					entry.author_name,
+					entry.timestamp,
+					kind,
+					content,
+					before_content,
+					i64::from(entry.is_ghost_ping()),
+				])?;
+			}
+		}
+		// Enforce row cap oldest-first.
+		transaction.execute(
+			"DELETE FROM message_logs WHERE account=?1 AND seq NOT IN (
+                SELECT seq FROM message_logs WHERE account=?1 ORDER BY seq DESC LIMIT ?2
+             )",
+			params![account_key, model::message_log::MAX_LOG_ENTRIES as i64],
+		)?;
+		// Enforce byte cap oldest-first across the remaining rows for this account.
+		let prune_up_to: Option<i64> = {
+			let mut query = transaction.prepare(
+				"SELECT seq,
+                        length(CAST(author_name AS BLOB))
+                        + length(CAST(content AS BLOB))
+                        + coalesce(length(CAST(before_content AS BLOB)), 0)
+                 FROM message_logs
+                 WHERE account=?1
+                 ORDER BY seq DESC",
+			)?;
+			let mut rows = query.query([&account_key])?;
+			let mut total_bytes: usize = 0;
+			let mut cutoff = None;
+			while let Some(row) = rows.next()? {
+				let seq: i64 = row.get(0)?;
+				let payload_bytes = usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0);
+				let row_bytes =
+					model::message_log::LOG_ENTRY_OVERHEAD_BYTES.saturating_add(payload_bytes);
+				total_bytes = total_bytes.saturating_add(row_bytes);
+				if total_bytes > model::message_log::MAX_LOG_BYTES {
+					cutoff = Some(seq);
+					break;
+				}
+			}
+			cutoff
+		};
+		if let Some(seq) = prune_up_to {
+			transaction.execute(
+				"DELETE FROM message_logs WHERE account=?1 AND seq<=?2",
+				params![account_key, seq],
+			)?;
+		}
+		transaction.commit()?;
+		Ok(())
+	}
+	/// Loads persisted message logger entries for `account`, oldest first, bounded by count and bytes.
+	pub fn load_message_logs(&self, account: Id) -> Result<Vec<model::LoggedMessageEntry>> {
+		if account.0 == 0 {
+			return Ok(Vec::new());
+		}
+		let mut query = self.0.prepare(
+			"SELECT message_id,channel_id,guild_id,author_id,author_name,timestamp,kind,content,before_content,ghost_ping
+             FROM message_logs
+             WHERE account=?1
+             ORDER BY seq DESC
+             LIMIT ?2",
+		)?;
+		let mut rows = query.query(params![
+			account.to_string(),
+			model::message_log::MAX_LOG_ENTRIES as i64
+		])?;
+		let mut entries = Vec::new();
+		let mut total_bytes: usize = 0;
+		while let Some(row) = rows.next()? {
+			let Ok(message_id) = row.get::<_, String>(0)?.parse::<Id>() else {
+				continue;
+			};
+			let Ok(channel_id) = row.get::<_, String>(1)?.parse::<Id>() else {
+				continue;
+			};
+			let guild_id = match row.get::<_, Option<String>>(2)? {
+				Some(raw) => match raw.parse::<Id>() {
+					Ok(id) if id.0 != 0 => Some(id),
+					_ => continue,
+				},
+				None => None,
+			};
+			let Ok(author_id) = row.get::<_, String>(3)?.parse::<Id>() else {
+				continue;
+			};
+			let author_name: String = row.get(4)?;
+			let timestamp: i64 = row.get(5)?;
+			let kind_raw: String = row.get(6)?;
+			let content: String = row.get(7)?;
+			let before_content: Option<String> = row.get(8)?;
+			let ghost_ping: bool = row.get::<_, i64>(9)? != 0;
+			let kind = match kind_raw.as_str() {
+				"deleted" => model::LoggedMessageKind::Deleted,
+				"ghost_ping" => model::LoggedMessageKind::GhostPing,
+				"edited" => model::LoggedMessageKind::Edited {
+					before: before_content.unwrap_or_default(),
+					after: content.clone(),
+				},
+				_ => continue,
+			};
+			let entry = model::LoggedMessageEntry {
+				message_id,
+				channel_id,
+				guild_id,
+				author_id,
+				author_name,
+				timestamp,
+				kind,
+				content,
+				ghost_ping,
+			}
+			.clamped();
+			if !entry.is_valid() {
+				continue;
+			}
+			let next_bytes = total_bytes.saturating_add(entry.bytes());
+			if next_bytes > model::message_log::MAX_LOG_BYTES {
+				break;
+			}
+			total_bytes = next_bytes;
+			entries.push(entry);
+		}
+		entries.reverse();
+		Ok(entries)
+	}
+	/// Removes all persisted message logger entries for `account`.
+	pub fn clear_message_logs(&mut self, account: Id) -> Result<()> {
+		if account.0 == 0 {
+			return Ok(());
+		}
+		self.0.execute(
+			"DELETE FROM message_logs WHERE account=?1",
+			[account.to_string()],
+		)?;
+		self.0
+			.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum(64);")?;
 		Ok(())
 	}
 	/// Application-wide opt-in; an absent override never enables activity sharing.
@@ -1876,6 +2070,7 @@ impl LocalStore {
 			"gif_favorites",
 			"channel_preferences",
 			"account_presence",
+			"message_logs",
 			"accounts",
 		] {
 			transaction.execute(
@@ -4205,6 +4400,112 @@ mod component_storage_tests {
 			.query_row("SELECT count(*) FROM custom_css", [], |row| row.get(0))
 			.unwrap();
 		assert_eq!(count, 0);
+	}
+
+	#[test]
+	fn message_logs_round_trip_cap_eviction_and_clear_on_purge() {
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		let account_a = Id(11);
+		let account_b = Id(22);
+
+		let sample = vec![
+			model::LoggedMessageEntry {
+				message_id: Id(101),
+				channel_id: Id(20),
+				guild_id: Some(Id(10)),
+				author_id: Id(2),
+				author_name: "Alice".into(),
+				timestamp: 1_700_000_001_000,
+				kind: model::LoggedMessageKind::Deleted,
+				content: "deleted hello".into(),
+				ghost_ping: true,
+			},
+			model::LoggedMessageEntry {
+				message_id: Id(102),
+				channel_id: Id(20),
+				guild_id: Some(Id(10)),
+				author_id: Id(3),
+				author_name: "Bob".into(),
+				timestamp: 1_700_000_002_000,
+				kind: model::LoggedMessageKind::Edited {
+					before: "before text".into(),
+					after: "after text".into(),
+				},
+				content: "after text".into(),
+				ghost_ping: false,
+			},
+			model::LoggedMessageEntry {
+				message_id: Id(103),
+				channel_id: Id(21),
+				guild_id: None,
+				author_id: Id(4),
+				author_name: "Cara".into(),
+				timestamp: 1_700_000_003_000,
+				kind: model::LoggedMessageKind::GhostPing,
+				content: "dm ghost ping".into(),
+				ghost_ping: true,
+			},
+		];
+		store.append_message_logs(account_a, &sample).unwrap();
+		store.append_message_logs(account_b, &sample[..1]).unwrap();
+		assert_eq!(store.load_message_logs(account_a).unwrap(), sample);
+		assert_eq!(store.load_message_logs(account_b).unwrap(), &sample[..1]);
+
+		// Explicit clear removes only account_a's logs.
+		store.clear_message_logs(account_a).unwrap();
+		assert!(store.load_message_logs(account_a).unwrap().is_empty());
+		assert_eq!(store.load_message_logs(account_b).unwrap().len(), 1);
+
+		// Logout purge via forget_account clears account_b's logs too.
+		store.forget_account(account_b).unwrap();
+		assert!(store.load_message_logs(account_b).unwrap().is_empty());
+
+		// Row-cap eviction keeps only the newest MAX_LOG_ENTRIES rows oldest-first.
+		let overflow: Vec<model::LoggedMessageEntry> = (1..=(model::message_log::MAX_LOG_ENTRIES
+			as u64 + 25))
+			.map(|i| model::LoggedMessageEntry {
+				message_id: Id(i),
+				channel_id: Id(20),
+				guild_id: Some(Id(10)),
+				author_id: Id(2),
+				author_name: "Alice".into(),
+				timestamp: i as i64,
+				kind: model::LoggedMessageKind::Deleted,
+				content: format!("entry-{i}"),
+				ghost_ping: false,
+			})
+			.collect();
+		store.append_message_logs(account_a, &overflow).unwrap();
+		let loaded = store.load_message_logs(account_a).unwrap();
+		assert_eq!(loaded.len(), model::message_log::MAX_LOG_ENTRIES);
+		assert_eq!(loaded.first().unwrap().message_id, Id(26));
+		assert_eq!(
+			loaded.last().unwrap().message_id,
+			Id(model::message_log::MAX_LOG_ENTRIES as u64 + 25)
+		);
+
+		// Byte-cap eviction prunes oldest rows when cumulative size exceeds 1 MiB.
+		store.clear_message_logs(account_a).unwrap();
+		let big_text = "b".repeat(model::message_log::MAX_LOG_CONTENT_BYTES);
+		let heavy: Vec<model::LoggedMessageEntry> = (1..=320_u64)
+			.map(|i| model::LoggedMessageEntry {
+				message_id: Id(i),
+				channel_id: Id(20),
+				guild_id: Some(Id(10)),
+				author_id: Id(2),
+				author_name: "Alice".into(),
+				timestamp: i as i64,
+				kind: model::LoggedMessageKind::Deleted,
+				content: big_text.clone(),
+				ghost_ping: false,
+			})
+			.collect();
+		store.append_message_logs(account_a, &heavy).unwrap();
+		let bounded = store.load_message_logs(account_a).unwrap();
+		let total_bytes: usize = bounded.iter().map(model::LoggedMessageEntry::bytes).sum();
+		assert!(total_bytes <= model::message_log::MAX_LOG_BYTES);
+		assert!(bounded.len() < 320);
+		assert_eq!(bounded.last().unwrap().message_id, Id(320));
 	}
 }
 

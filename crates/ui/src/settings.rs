@@ -565,6 +565,12 @@ impl MessagingUi {
 												self.sync_power_modules_runtime(ui.ctx());
 											}
 										}
+										if std::mem::take(
+											&mut self.settings.power_modules.open_message_logs,
+										) {
+											self.settings.open = false;
+											self.message_logger_modal.open_all();
+										}
 									}
 									Page::Extensions => {
 										self.extensions.skip_link_confirmation =

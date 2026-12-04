@@ -106,6 +106,9 @@ pub enum Operation {
 		channel: Id,
 		ids: Vec<Id>,
 	},
+	LoadMessageLogs,
+	AppendMessageLogs(Vec<model::LoggedMessageEntry>),
+	ClearMessageLogs,
 	ClearHistory,
 	Forget,
 }
@@ -127,6 +130,7 @@ pub enum Outcome {
 	MinimizeToTraySaved(Result<(), StoreError>),
 	Drafts(BTreeMap<Id, String>),
 	GifFavorites(Vec<model::Gif>),
+	MessageLogs(Result<Vec<model::LoggedMessageEntry>, StoreError>),
 	ChannelPreferences(Result<model::ChannelPreferences, StoreError>),
 	ChannelPreferencesSaved(Result<(), StoreError>),
 	AccountPresences(Result<std::collections::BTreeMap<model::Id, model::OwnPresence>, StoreError>),
@@ -302,6 +306,16 @@ impl Cache {
 						.sum::<usize>()
 			}
 			Operation::SavePowerModules(value) => value.heap_bytes(),
+			Operation::AppendMessageLogs(entries) => {
+				if entries.len() > model::message_log::MAX_LOG_ENTRIES {
+					return false;
+				}
+				let total: usize = entries.iter().map(model::LoggedMessageEntry::bytes).sum();
+				if total > model::message_log::MAX_LOG_BYTES {
+					return false;
+				}
+				total
+			}
 			Operation::SaveThemeVariant(value) => value.as_ref().map_or(0, String::capacity),
 			Operation::SaveAccount(account) => {
 				if !account.is_valid() {
@@ -612,6 +626,11 @@ fn execute(
 		Operation::SaveGifFavorites(_) => {
 			"Could not save GIF favorites; the change exists only in this session"
 		}
+		Operation::LoadMessageLogs => "Could not load saved message logs from local storage",
+		Operation::AppendMessageLogs(_) => {
+			"Could not persist message logs; latest records exist only in memory"
+		}
+		Operation::ClearMessageLogs => "Could not clear persisted message logs from local storage",
 		Operation::LoadChannel { .. } => "Could not read cached history",
 		Operation::LoadCustomFont
 		| Operation::SaveCustomFont(_)
@@ -672,6 +691,15 @@ fn execute(
 			Operation::SaveGifFavorites(favorites) => store
 				.save_gif_favorites(account, &favorites)
 				.map(|_| Outcome::Saved),
+			Operation::LoadMessageLogs => {
+				Ok(Outcome::MessageLogs(store.load_message_logs(account)))
+			}
+			Operation::AppendMessageLogs(entries) => store
+				.append_message_logs(account, &entries)
+				.map(|_| Outcome::Saved),
+			Operation::ClearMessageLogs => {
+				store.clear_message_logs(account).map(|_| Outcome::Saved)
+			}
 			Operation::LoadChannel { channel, request } => {
 				store.load_channel(account, channel).and_then(|messages| {
 					Ok(Outcome::Channel {

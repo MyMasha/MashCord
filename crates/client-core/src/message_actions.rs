@@ -46,6 +46,12 @@ impl MessageActions {
 			edit.observed = true;
 		}
 	}
+	pub(crate) fn pending_edit_before(&self, channel: Id, message: Id) -> Option<&str> {
+		self.edits
+			.get(&(channel, message))
+			.filter(|edit| !edit.observed)
+			.map(|edit| edit.before.as_str())
+	}
 }
 impl State {
 	pub(crate) fn cancel_message_actions(&mut self) {

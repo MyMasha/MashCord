@@ -30,6 +30,8 @@ pub use appearance::{
 mod time_format;
 pub use time_format::TimeFormat;
 pub mod guild_folders;
+pub mod message_log;
+pub use message_log::{LoggedMessageEntry, LoggedMessageKind};
 pub mod message_options;
 pub mod permissions;
 pub mod power_modules;

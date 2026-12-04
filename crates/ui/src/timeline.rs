@@ -124,6 +124,7 @@ pub struct TimelineView {
 	/// Whether a placeholder for the pending older page leads the rows.
 	older_row: bool,
 	suppressed_deleted_highlight: BTreeSet<Id>,
+	expanded_edits: BTreeSet<Id>,
 	pub(super) remove_preserved: Option<Id>,
 	toolbar: Option<(Id, egui::Rect)>,
 	/// The message row the pointer was over last pass; its author's name style shows.
@@ -2828,6 +2829,8 @@ impl TimelineView {
 				.retain(|id, _| row_ids.binary_search(id).is_ok());
 			self.suppressed_deleted_highlight
 				.retain(|id| row_ids.binary_search(id).is_ok());
+			self.expanded_edits
+				.retain(|id| row_ids.binary_search(id).is_ok());
 			self.formatted
 				.retain(|id| display_message(state, id).is_some());
 			self.toolbar = self
@@ -3329,11 +3332,21 @@ impl TimelineView {
 					.checked_sub(1)
 					.and_then(|i| display_message(state, self.rows[i].0));
 				let deleted = state.timeline.is_deleted(id);
+				let message_logger_on =
+					crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::MessageLogger);
+				let is_ghost_ping = message_logger_on && state.message_logger.is_ghost_ping(id);
+				let edit_revisions = if message_logger_on {
+					state.message_edits(id)
+				} else {
+					&[]
+				};
 				// ponytail: reuse only settled ordinary text; dynamic media, references,
 				// spoilers and reactions need explicit layout invalidation before caching.
 				if index < anchor
 					&& reuse_leading
 					&& self.measured_rows.contains(&id)
+					&& !deleted && !is_ghost_ping
+					&& edit_revisions.is_empty()
 					&& message.kind == 0
 					&& !message.unsupported
 					&& !message.extra_content.any()
@@ -3935,6 +3948,20 @@ impl TimelineView {
 														crate::local_time::full(time)
 													});
 												surface.exclude(time.rect);
+												if deleted && message_logger_on {
+													crate::message_logger_ui::status_pill(
+														ui,
+														"Deleted",
+														colors.danger,
+													);
+												}
+												if is_ghost_ping {
+													crate::message_logger_ui::status_pill(
+														ui,
+														"Ghost Ping",
+														colors.danger,
+													);
+												}
 											},
 										);
 									}
@@ -4377,14 +4404,125 @@ impl TimelineView {
 												self.heights.remove(&id);
 												ui.ctx().request_repaint();
 											}
-											if message.edited {
-												ui.label(
-													RichText::new(crate::i18n::translate(
-														"timeline-show-with-scroll-edited",
-													))
-													.small()
-													.color(colors.muted),
-												);
+											if message.edited
+												|| (compact
+													&& ((deleted && message_logger_on)
+														|| is_ghost_ping)) || !edit_revisions.is_empty()
+											{
+												ui.horizontal_wrapped(|ui| {
+													ui.spacing_mut().item_spacing =
+														egui::vec2(6.0, 4.0);
+													if message.edited {
+														ui.label(
+															RichText::new(crate::i18n::translate(
+																"timeline-show-with-scroll-edited",
+															))
+															.small()
+															.color(colors.muted),
+														);
+													}
+													if compact && deleted && message_logger_on {
+														crate::message_logger_ui::status_pill(
+															ui,
+															"Deleted",
+															colors.danger,
+														);
+													}
+													if compact && is_ghost_ping {
+														crate::message_logger_ui::status_pill(
+															ui,
+															"Ghost Ping",
+															colors.danger,
+														);
+													}
+													if !edit_revisions.is_empty() {
+														let expanded =
+															self.expanded_edits.contains(&id);
+														let label = if expanded {
+															format!(
+																"Hide previous edits ({})",
+																edit_revisions.len()
+															)
+														} else {
+															format!(
+																"Show previous edits ({})",
+																edit_revisions.len()
+															)
+														};
+														let toggle = ui
+															.add(
+																egui::Button::new(
+																	RichText::new(label)
+																		.size(12.0)
+																		.color(colors.link),
+																)
+																.min_size(egui::vec2(0.0, 24.0))
+																.frame(false),
+															)
+															.on_hover_cursor(
+																egui::CursorIcon::PointingHand,
+															);
+														surface.keep(&toggle);
+														if toggle.clicked() {
+															if expanded {
+																self.expanded_edits.remove(&id);
+															} else {
+																self.expanded_edits.insert(id);
+															}
+															self.heights.remove(&id);
+															ui.ctx().request_repaint();
+														}
+													}
+												});
+											}
+											if !edit_revisions.is_empty()
+												&& self.expanded_edits.contains(&id)
+											{
+												let history = egui::Frame::new()
+													.fill(colors.raised.gamma_multiply(0.85))
+													.stroke(egui::Stroke::new(1.0, colors.border))
+													.corner_radius(6)
+													.inner_margin(egui::Margin::symmetric(10, 6))
+													.show(ui, |ui| {
+														ui.set_width(ui.available_width());
+														ui.spacing_mut().item_spacing.y = 4.0;
+														for (rev_idx, rev) in
+															edit_revisions.iter().enumerate()
+														{
+															if rev_idx > 0 {
+																ui.separator();
+															}
+															let stamp = time::OffsetDateTime::from_unix_timestamp_nanos(
+																i128::from(rev.timestamp_ms)
+																	* 1_000_000,
+															)
+															.map(crate::local_time::full)
+															.unwrap_or_else(|_| {
+																"Earlier".to_owned()
+															});
+															ui.label(
+																RichText::new(format!(
+																	"Previous edit #{} · {stamp}",
+																	rev_idx + 1
+																))
+																.size(11.0)
+																.color(colors.muted),
+															);
+															ui.label(
+																RichText::new(
+																	if rev.content.is_empty() {
+																		"(empty)"
+																	} else {
+																		rev.content.as_str()
+																	},
+																)
+																.size(13.0)
+																.color(colors.muted)
+																.strikethrough(),
+															);
+														}
+													});
+												surface.exclude(history.response.rect);
 											}
 											if !message.components.is_empty() {
 												let shown = ui.scope(|ui| {
@@ -4772,7 +4910,13 @@ impl TimelineView {
 					let mentioned = mentions_viewer(message, state);
 					// Mentions mark the row in the warning colour; a private command response in
 					// the house accent, as in the official client.
-					let marked = if mentioned {
+					let marked = if (deleted
+						&& message_logger_on
+						&& !self.suppressed_deleted_highlight.contains(&id))
+						|| is_ghost_ping
+					{
+						Some(colors.danger)
+					} else if mentioned {
 						Some(colors.warning)
 					} else if message.ephemeral {
 						Some(colors.accent)

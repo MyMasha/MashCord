@@ -87,6 +87,7 @@ pub(crate) const fn native_module_for_tweak(
 pub(crate) struct PageState {
 	pub query: String,
 	pub category: Option<ModuleCategory>,
+	pub open_message_logs: bool,
 	new_replace_find: String,
 	new_replace_with: String,
 	new_keyword: String,
@@ -654,6 +655,22 @@ fn show_inline_module_options(
 						}
 					});
 				}
+			});
+		}
+		PowerModuleId::MessageLogger => {
+			ui.indent(("module-opt", id.key()), |ui| {
+				ui.horizontal(|ui| {
+					if design::button(ui, "Open Message Logs", design::ButtonKind::Outline)
+						.clicked()
+					{
+						state.open_message_logs = true;
+					}
+					ui.label(
+						RichText::new("Shortcut: Ctrl+Shift+L")
+							.size(12.0)
+							.color(colors.muted),
+					);
+				});
 			});
 		}
 		_ => {}

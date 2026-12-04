@@ -74,15 +74,22 @@ impl Windows {
 	}
 }
 impl State {
-	/// Session-only extension policy. Disabling releases every retained deleted payload.
+	/// Session-only extension policy. Disabling releases retained deleted payloads unless
+	/// the native MessageLogger module is also active.
 	pub fn set_preserve_deleted_messages(&mut self, enabled: bool) {
-		if self.preserve_deleted_messages != enabled {
-			self.preserve_deleted_messages = enabled;
+		self.extension_preserve_deleted = enabled;
+		self.sync_preserve_deleted_messages();
+	}
+
+	pub(crate) fn sync_preserve_deleted_messages(&mut self) {
+		let effective = self.extension_preserve_deleted || self.message_logger.enabled();
+		if self.preserve_deleted_messages != effective {
+			self.preserve_deleted_messages = effective;
 			self.revision += 1;
 		}
-		self.timeline.set_preserve_deleted_messages(enabled);
+		self.timeline.set_preserve_deleted_messages(effective);
 		for entry in &mut self.resident.entries {
-			entry.timeline.set_preserve_deleted_messages(enabled);
+			entry.timeline.set_preserve_deleted_messages(effective);
 		}
 	}
 

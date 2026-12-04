@@ -30,6 +30,7 @@ pub(super) struct ServerMenu {
 	/// Browse Channels was chosen for this server.
 	pub browse_requested: Option<Id>,
 	pub channel_list_requested: Option<(Id, client_core::channel_list::Change)>,
+	pub message_logs_requested: Option<Id>,
 	dialog: Option<Dialog>,
 	generation: u64,
 	/// Where the header's invite shortcut creates its invite, found once per state revision.
@@ -367,6 +368,13 @@ impl ServerMenu {
 					self.settings_item(ui, state, guild);
 					self.notifications_item(ui, state, guild);
 					self.channel_list_items(ui, state, guild);
+					if crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::MessageLogger)
+						&& menu_row(ui, icons::Icon::FileText, "Message Logs", colors.text)
+							.clicked()
+					{
+						self.message_logs_requested = Some(guild);
+						ui.close();
+					}
 					if ui
 						.add_enabled_ui(available, |ui| {
 							menu_row(

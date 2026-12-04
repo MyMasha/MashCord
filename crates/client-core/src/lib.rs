@@ -22,6 +22,7 @@ pub mod interactions;
 pub mod invites;
 pub mod member_search;
 pub mod message_actions;
+pub mod message_logger;
 pub mod messaging_permissions;
 pub mod notifications;
 pub mod polls;
@@ -875,6 +876,9 @@ pub struct State {
 	pub thread_info: BTreeMap<Id, model::threads::Info>,
 	pub timeline: Timeline,
 	pub preserve_deleted_messages: bool,
+	#[doc(hidden)]
+	pub extension_preserve_deleted: bool,
+	pub message_logger: message_logger::MessageLogger,
 	pub resident: resident::Windows,
 	pub preload: preload::Preload,
 	pub freshness: Freshness,
@@ -1102,6 +1106,8 @@ impl Default for State {
 			thread_info: BTreeMap::new(),
 			timeline: Timeline::default(),
 			preserve_deleted_messages: false,
+			extension_preserve_deleted: false,
+			message_logger: message_logger::MessageLogger::default(),
 			resident: resident::Windows::default(),
 			preload: Default::default(),
 			freshness: Freshness::Stale,
@@ -2863,8 +2869,10 @@ impl State {
 		{
 			return;
 		}
-		self.timeline
-			.set_preserve_deleted_messages(self.preserve_deleted_messages);
+		self.timeline.set_preserve_deleted_messages(
+			self.preserve_deleted_messages || self.message_logger.enabled(),
+		);
+		self.observe_message_logger(&envelope.event);
 		self.invalidate_resident_event(&envelope.event);
 		self.observe_channel_action(&envelope.event);
 		if let Event::ChannelCreated(channel) = &envelope.event {
