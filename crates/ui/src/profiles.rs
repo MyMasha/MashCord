@@ -4149,11 +4149,36 @@ fn card_view(
 						} else {
 							identity.push(user.name.clone());
 						}
+						let show_platforms = !user.webhook
+							&& crate::power_modules::enabled(
+								ui.ctx(),
+								model::PowerModuleId::PlatformIndicators,
+							) && clients.any();
+						let timeout_remaining = (!user.webhook
+							&& crate::power_modules::enabled(
+								ui.ctx(),
+								model::PowerModuleId::ShowTimeoutDuration,
+							))
+						.then(|| {
+							crate::identity_tools::member_timeout_remaining(
+								state,
+								guild,
+								user.id,
+								crate::identity_tools::now_unix_secs(),
+							)
+						})
+						.flatten();
 						if full {
 							// Username, pronouns, server tag and badges share one wrapping row.
 							ui.horizontal_wrapped(|ui| {
 								ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
 								ui.label(RichText::new(identity.join(" • ")).size(15.0));
+								if show_platforms {
+									crate::identity_tools::platform_indicators(ui, clients, status);
+								}
+								if let Some(remaining) = timeout_remaining.as_deref() {
+									crate::identity_tools::timeout_pill(ui, remaining);
+								}
 								if let Some(clan) = clan {
 									clan_chip(ui, &theme, avatars, clan, state.demo);
 								}
@@ -4179,14 +4204,32 @@ fn card_view(
 								}
 							});
 						} else {
-							ui.add(
-								egui::Label::new(
-									RichText::new(identity.join(" • "))
-										.size(14.0)
-										.color(theme.muted),
-								)
-								.truncate(),
-							);
+							if show_platforms {
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = 6.0;
+									ui.add(
+										egui::Label::new(
+											RichText::new(identity.join(" • "))
+												.size(14.0)
+												.color(theme.muted),
+										)
+										.truncate(),
+									);
+									crate::identity_tools::platform_indicators(ui, clients, status);
+								});
+							} else {
+								ui.add(
+									egui::Label::new(
+										RichText::new(identity.join(" • "))
+											.size(14.0)
+											.color(theme.muted),
+									)
+									.truncate(),
+								);
+							}
+							if let Some(remaining) = timeout_remaining.as_deref() {
+								crate::identity_tools::timeout_pill(ui, remaining);
+							}
 							if thought.is_some() && (!icon_badges.is_empty() || manage_badges) {
 								ui.horizontal_wrapped(|ui| {
 									ui.spacing_mut().item_spacing = vec2(4.0, 4.0);

@@ -1631,10 +1631,29 @@ impl MessagingUi {
 						crate::design::row_highlight(ui, colors.hover, 1.0),
 					);
 				}
-				let name_color = if hovered {
+				let base_name_color = if hovered {
 					colors.text_strong
 				} else {
 					colors.muted
+				};
+				let name_color = if crate::power_modules::enabled(
+					ui.ctx(),
+					model::PowerModuleId::RoleColorEverywhere,
+				) {
+					let guild = (entry.guild.0 != 0)
+						.then_some(entry.guild)
+						.or_else(|| state.channel(entry.channel).and_then(|c| c.guild));
+					crate::identity_tools::user_role_color_rgb(
+						state,
+						guild,
+						Some(entry.channel),
+						entry.participant.user,
+					)
+					.map_or(base_name_color, |rgb| {
+						design::role_name_color(rgb, colors.sidebar, base_name_color)
+					})
+				} else {
+					base_name_color
 				};
 				// Keep the avatar and LIVE pill clear of the row's rounded hover edge while
 				// the row itself still spans the full width for hit testing.
@@ -3048,12 +3067,29 @@ impl MessagingUi {
 		}
 		// Name label with the mute glyph: a bottom-left badge on plates, centred under the
 		// avatar once the plates are gone.
+		let tile_name_color =
+			if crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::RoleColorEverywhere) {
+				let guild = (entry.guild.0 != 0)
+					.then_some(entry.guild)
+					.or_else(|| state.channel(entry.channel).and_then(|c| c.guild));
+				crate::identity_tools::user_role_color_rgb(
+					state,
+					guild,
+					Some(entry.channel),
+					entry.participant.user,
+				)
+				.map_or(STAGE_TEXT, |rgb| {
+					design::role_name_color(rgb, STAGE_FILL, STAGE_TEXT)
+				})
+			} else {
+				STAGE_TEXT
+			};
 		if frameless {
 			// One truncated line: tight avatar spacing must not wrap long names into the bar.
 			let mut job = egui::text::LayoutJob::simple_singleline(
 				name.to_owned(),
 				egui::FontId::new(13.0, design::medium_family(ui.ctx())),
-				STAGE_TEXT,
+				tile_name_color,
 			);
 			job.wrap = egui::text::TextWrapping::truncate_at_width((size.x - 8.0).max(20.0));
 			let galley = ui.painter().layout_job(job);
@@ -3063,13 +3099,14 @@ impl MessagingUi {
 					avatar_rect.bottom() + 24.0 - galley.size().y * 0.5,
 				),
 				galley,
-				STAGE_TEXT,
+				tile_name_color,
 			);
 		} else {
-			name_badge(
+			name_badge_colored(
 				ui,
 				rect,
 				name,
+				tile_name_color,
 				silenced.filter(|_| video.is_some()),
 				self.badge_opacity(),
 			);
@@ -6103,6 +6140,18 @@ fn name_badge(
 	icon: Option<crate::icons::Icon>,
 	opacity: f32,
 ) {
+	name_badge_colored(ui, rect, name, STAGE_TEXT, icon, opacity);
+}
+
+/// Bottom-left translucent name plate with an explicit foreground color.
+fn name_badge_colored(
+	ui: &mut egui::Ui,
+	rect: egui::Rect,
+	name: &str,
+	color: egui::Color32,
+	icon: Option<crate::icons::Icon>,
+	opacity: f32,
+) {
 	if opacity <= 0.0 {
 		return;
 	}
@@ -6111,7 +6160,7 @@ fn name_badge(
 	let font = egui::FontId::new(13.0, design::medium_family(ui.ctx()));
 	let icon_width = if icon.is_some() { 20.0 } else { 0.0 };
 	// One line, truncated with an ellipsis; the tile hover text carries the full name.
-	let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), font, STAGE_TEXT);
+	let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), font, color);
 	job.wrap.max_width = (rect.width() * 0.6 - icon_width).max(20.0);
 	job.wrap.max_rows = 1;
 	job.wrap.break_anywhere = true;
@@ -6124,7 +6173,7 @@ fn name_badge(
 	painter.galley(
 		egui::pos2(badge.left() + 8.0, badge.center().y - galley.size().y * 0.5),
 		galley,
-		STAGE_TEXT,
+		color,
 	);
 	if let Some(icon) = icon {
 		crate::icons::paint(

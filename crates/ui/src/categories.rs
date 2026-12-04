@@ -1124,12 +1124,23 @@ impl MessagingUi {
 									label.size().x + 12.0
 								});
 							let request = slot == Slot::Request;
+							let guild_channel_typing = channel.guild.is_some()
+								&& crate::power_modules::enabled(
+									ui.ctx(),
+									model::PowerModuleId::TypingIndicatorChannels,
+								) && state
+								.channel_typing(channel.id, std::time::Instant::now());
+							let typing_width = if guild_channel_typing {
+								crate::identity_tools::CHANNEL_TYPING_DOTS_WIDTH + 4.0
+							} else {
+								0.0
+							};
 							let trailing = badge_width
-								+ if external.is_some() || request {
-									30.0
-								} else {
-									0.0
-								} + channel_marks::trailing(access);
+								+ typing_width + if external.is_some() || request {
+								30.0
+							} else {
+								0.0
+							} + channel_marks::trailing(access);
 							let content = egui::Rect::from_min_max(
 								egui::pos2(highlight.left() + 8.0, row.top()),
 								egui::pos2(row.right() - 8.0 - trailing, row.bottom()),
@@ -1424,6 +1435,28 @@ impl MessagingUi {
 									} else {
 										colors.sidebar
 									},
+								);
+							}
+							if guild_channel_typing {
+								let dots_right =
+									row.right()
+										- 8.0 - lane - badge_width - if external.is_some() || request {
+										30.0
+									} else {
+										0.0
+									};
+								let dots_rect = egui::Rect::from_min_max(
+									egui::pos2(
+										dots_right
+											- crate::identity_tools::CHANNEL_TYPING_DOTS_WIDTH,
+										row.top(),
+									),
+									egui::pos2(dots_right, row.bottom()),
+								);
+								crate::identity_tools::paint_channel_typing_dots(
+									ui,
+									dots_rect,
+									colors.muted,
 								);
 							}
 							if let Some(glyph) = glyph {
