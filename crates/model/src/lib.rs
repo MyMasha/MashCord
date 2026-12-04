@@ -20,6 +20,8 @@ pub mod gifs;
 mod graphics;
 pub mod threads;
 pub use graphics::{GpuPreference, GraphicsApi};
+mod appearance;
+pub use appearance::{CustomGradient, UiDensity};
 mod time_format;
 pub use time_format::TimeFormat;
 pub mod guild_folders;

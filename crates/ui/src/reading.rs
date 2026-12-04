@@ -79,6 +79,28 @@ impl MessagingUi {
 			"reading-layout-settings-reset-layout",
 		);
 		design::card(ui, |ui| {
+			design::row(
+				ui,
+				"UI Density",
+				Some("Adjust row heights, list spacing, and control padding across the app."),
+				|ui| {
+					let selected = design::UiDensity::ALL
+						.iter()
+						.position(|density| *density == self.ui_density)
+						.unwrap_or(1);
+					if let Some(choice) =
+						design::segmented(ui, &["Compact", "Default", "Spacious"], selected)
+					{
+						let density = design::UiDensity::ALL[choice];
+						if density != self.ui_density {
+							self.ui_density = density;
+							design::set_ui_density(density);
+							design::apply(ui.ctx());
+						}
+					}
+				},
+			);
+			design::card_divider(ui);
 			self.zoom_row(ui, &mut value);
 			ui.add_space(10.0);
 			design::slider_row(
@@ -110,6 +132,11 @@ impl MessagingUi {
 			value.sidebar_width = defaults.sidebar_width;
 			value.show_members = defaults.show_members;
 			value.show_members_dms = defaults.show_members_dms;
+			if self.ui_density != design::UiDensity::Default {
+				self.ui_density = design::UiDensity::Default;
+				design::set_ui_density(self.ui_density);
+				design::apply(ui.ctx());
+			}
 			self.reading_save_requested = true;
 		}
 		self.reading_save_notice(ui, demo);

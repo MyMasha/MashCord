@@ -3,14 +3,22 @@ use client_core::{Command, State};
 use egui::{Align2, Color32, FontId};
 use model::Id;
 
-/// Fixed width of the server rail column.
-pub(super) const RAIL_WIDTH: f32 = 64.0;
-/// Home, server and folder tiles on the rail.
-pub(super) const RAIL_TILE: f32 = 40.0;
-/// Direct-message avatars, a touch larger than server tiles like Discord's.
-pub(super) const RAIL_AVATAR: f32 = 42.0;
+/// Fixed width of the server rail column (matches Discord's 72 px server rail).
+pub(super) const RAIL_WIDTH: f32 = 72.0;
+/// Home, server and folder tiles on the rail (matches Discord's 48 px circular tiles).
+pub(super) const RAIL_TILE: f32 = 48.0;
+/// Direct-message avatars on the rail, aligned with server tiles.
+pub(super) const RAIL_AVATAR: f32 = 48.0;
 /// Inset from the rail edge; centres a tile in the column.
 const RAIL_MARGIN: i8 = ((RAIL_WIDTH - RAIL_TILE) / 2.0) as i8;
+
+/// Discord server rail silhouette: full circle (`radius = 24 px` on a 48 px tile) at rest,
+/// morphing smoothly to a rounded-square squircle (`radius = 16 px`) when hovered or selected.
+pub(super) fn rail_tile_radius(size: f32, lit: f32) -> u8 {
+	let circle = size * 0.5;
+	let squircle = size / 3.0;
+	egui::lerp(circle..=squircle, lit.clamp(0.0, 1.0)).round() as u8
+}
 
 #[derive(Default)]
 pub(super) struct RailCache {
@@ -187,14 +195,15 @@ pub(super) fn rail_indicator(
 			egui::emath::easing::cubic_out,
 		)
 	};
-	let height = (34.0 * ease("rail-pill-selected", selected))
-		.max(17.0 * ease("rail-pill-hover", hovered))
-		.max(7.0 * ease("rail-pill-unread", unread));
+	// Official Discord left-edge rail pill heights: 8 px unread, 20 px hover, 40 px selected.
+	let height = (40.0 * ease("rail-pill-selected", selected))
+		.max(20.0 * ease("rail-pill-hover", hovered))
+		.max(8.0 * ease("rail-pill-unread", unread));
 	if height < 0.5 {
 		return;
 	}
 	let pill = egui::Rect::from_center_size(
-		egui::pos2(rect.left() - f32::from(RAIL_MARGIN) + 1.0, rect.center().y),
+		egui::pos2(rect.left() - f32::from(RAIL_MARGIN), rect.center().y),
 		egui::vec2(8.0, height),
 	);
 	ui.painter()
@@ -296,14 +305,14 @@ impl MessagingUi {
 				let (rect, response) =
 					ui.allocate_exact_size(egui::Vec2::splat(RAIL_TILE), egui::Sense::click());
 				let hovered = response.hovered() || response.has_focus();
-				// Rests rounder and morphs to the squircle when hovered or selected.
+				// Morphs from full circle (24 px) at rest to squircle (16 px) when hovered or selected.
 				let lit = ui.ctx().animate_bool_with_time_and_easing(
 					response.id.with("rail-morph"),
 					home || hovered,
 					rail_motion(ui),
 					egui::emath::easing::cubic_out,
 				);
-				let radius = egui::lerp(16.0..=11.0, lit).round() as u8;
+				let radius = rail_tile_radius(RAIL_TILE, lit);
 				ui.painter().rect_filled(
 					rect,
 					radius,
@@ -312,7 +321,7 @@ impl MessagingUi {
 				crate::icons::paint(
 					ui.painter(),
 					crate::icons::Icon::MashCord,
-					rect.shrink(9.0),
+					rect.shrink(11.0),
 					colors.text.lerp_to_gamma(colors.accent_text, lit),
 				);
 				rail_indicator(ui, response.id, rect, home, hovered, false);
@@ -446,24 +455,22 @@ impl MessagingUi {
 							egui::Sense::click(),
 						);
 						let hovered = response.hovered() || response.has_focus();
+						let lit = ui.ctx().animate_bool_with_time_and_easing(
+							response.id.with("rail-add-morph"),
+							hovered,
+							rail_motion(ui),
+							egui::emath::easing::cubic_out,
+						);
 						ui.painter().rect_filled(
 							rect,
-							14,
-							if hovered {
-								colors.accent
-							} else {
-								colors.raised
-							},
+							rail_tile_radius(RAIL_TILE, lit),
+							colors.raised.lerp_to_gamma(colors.positive, lit),
 						);
 						crate::icons::paint(
 							ui.painter(),
 							crate::icons::Icon::Plus,
-							rect.shrink(10.0),
-							if hovered {
-								colors.accent_text
-							} else {
-								colors.text
-							},
+							rect.shrink(12.0),
+							colors.positive.lerp_to_gamma(Color32::WHITE, lit),
 						);
 						response.widget_info(|| {
 							egui::WidgetInfo::labeled(

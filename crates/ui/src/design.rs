@@ -76,65 +76,85 @@ pub fn rail_name(response: &egui::Response, name: impl AsRef<str>) {
 	painter.galley(rect.min + margin.left_top(), galley, text_color);
 }
 
+pub use model::{CustomGradient, UiDensity};
+
 /// Recolour preset layered over the light/dark preference.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u8)]
 pub enum Variant {
-	/// The house palette: neutral grey surfaces, following the light/dark preference.
+	/// Official Discord 2025–2026 Refresh palette, following the light/dark preference.
 	#[default]
 	Standard = 0,
-	/// Deep black surfaces for OLED displays.
-	Eclipse = 1,
+	/// Classic Discord Ash charcoal surfaces.
+	Ash = 1,
+	/// Deep OLED black surfaces (Discord Onyx).
+	Onyx = 2,
+	/// MashCord Classic neutral grey surfaces with azure accent.
+	MashCord = 3,
 	/// Lighter blue-grey surfaces.
-	Slate = 2,
-	Nightfall = 3,
-	Ember = 4,
-	Verdant = 5,
-	Afterglow = 6,
+	Slate = 4,
+	Nightfall = 5,
+	Ember = 6,
+	Verdant = 7,
+	Afterglow = 8,
+	/// User-configured Nitro-style multi-stop gradient (2–5 colour stops, angle and blend).
+	CustomGradient = 9,
 }
 impl Variant {
-	pub const ALL: [Variant; 7] = [
+	pub const ALL: [Variant; 10] = [
 		Variant::Standard,
-		Variant::Eclipse,
+		Variant::Ash,
+		Variant::Onyx,
+		Variant::MashCord,
 		Variant::Slate,
 		Variant::Nightfall,
 		Variant::Ember,
 		Variant::Verdant,
 		Variant::Afterglow,
+		Variant::CustomGradient,
 	];
 	pub fn label(self) -> &'static str {
 		match self {
-			Variant::Standard => "MashCord",
-			Variant::Eclipse => "Eclipse",
+			Variant::Standard => "Discord",
+			Variant::Ash => "Ash",
+			Variant::Onyx => "Onyx",
+			Variant::MashCord => "MashCord",
 			Variant::Slate => "Slate",
 			Variant::Nightfall => "Nightfall",
 			Variant::Ember => "Ember",
 			Variant::Verdant => "Verdant",
 			Variant::Afterglow => "Afterglow",
+			Variant::CustomGradient => "Custom",
 		}
 	}
 	/// Stable identifier for persistence.
 	pub fn key(self) -> &'static str {
 		match self {
 			Variant::Standard => "standard",
-			Variant::Eclipse => "eclipse",
+			Variant::Ash => "ash",
+			Variant::Onyx => "onyx",
+			Variant::MashCord => "mashcord",
 			Variant::Slate => "slate",
 			Variant::Nightfall => "nightfall",
 			Variant::Ember => "ember",
 			Variant::Verdant => "verdant",
 			Variant::Afterglow => "afterglow",
+			Variant::CustomGradient => "custom-gradient",
 		}
 	}
-	/// Keys written by builds that shipped the previous theme names.
+	/// Keys written by builds that shipped previous theme names.
 	fn legacy_key(self) -> &'static str {
 		match self {
-			Variant::Standard => "standard",
-			Variant::Eclipse => "onyx",
-			Variant::Slate => "ash",
+			Variant::Standard => "discord",
+			Variant::Ash => "ash",
+			Variant::Onyx => "eclipse",
+			Variant::MashCord => "mashcord",
+			Variant::Slate => "slate",
 			Variant::Nightfall => "midnight-blurple",
 			Variant::Ember => "crimson-moon",
 			Variant::Verdant => "forest",
 			Variant::Afterglow => "sunset",
+			Variant::CustomGradient => "custom",
 		}
 	}
 	pub fn from_key(key: &str) -> Option<Variant> {
@@ -146,7 +166,11 @@ impl Variant {
 	pub fn is_gradient(self) -> bool {
 		matches!(
 			self,
-			Variant::Nightfall | Variant::Ember | Variant::Verdant | Variant::Afterglow
+			Variant::Nightfall
+				| Variant::Ember
+				| Variant::Verdant
+				| Variant::Afterglow
+				| Variant::CustomGradient
 		)
 	}
 	fn from_u8(value: u8) -> Variant {
@@ -158,6 +182,144 @@ impl Variant {
 }
 static VARIANT: AtomicU8 = AtomicU8::new(0);
 static PRIMARY_COLOR: AtomicU32 = AtomicU32::new(0);
+static UI_DENSITY: AtomicU8 = AtomicU8::new(UiDensity::Default as u8);
+static CUSTOM_GRADIENT: std::sync::OnceLock<std::sync::RwLock<CustomGradient>> =
+	std::sync::OnceLock::new();
+
+fn custom_gradient_lock() -> &'static std::sync::RwLock<CustomGradient> {
+	CUSTOM_GRADIENT.get_or_init(|| std::sync::RwLock::new(CustomGradient::default()))
+}
+
+pub fn ui_density() -> UiDensity {
+	UiDensity::from_u8(UI_DENSITY.load(Ordering::Relaxed))
+}
+
+/// Select the global UI spacing density; call [`apply`] afterwards so egui styles update.
+pub fn set_ui_density(density: UiDensity) {
+	UI_DENSITY.store(density as u8, Ordering::Relaxed);
+}
+
+/// Scale a baseline row height (`Default` = 1.0x) according to the active [`UiDensity`].
+pub fn density_row_height(base: f32) -> f32 {
+	let scale = match ui_density() {
+		UiDensity::Compact => 0.85,
+		UiDensity::Default => 1.0,
+		UiDensity::Spacious => 1.18,
+	};
+	(base * scale).round().clamp(20.0, 96.0)
+}
+
+/// Compute bounded `(item_spacing, button_padding, control_height, menu_margin)` for `density`.
+pub fn density_spacing(
+	density: UiDensity,
+	item: [u8; 2],
+	button: [u8; 2],
+	control_height: u8,
+) -> (egui::Vec2, egui::Vec2, f32, i8) {
+	let (space_scale, height_scale, menu_margin) = match density {
+		UiDensity::Compact => (0.75_f32, 0.8125_f32, 6_i8),
+		UiDensity::Default => (1.0_f32, 1.0_f32, 8_i8),
+		UiDensity::Spacious => (1.25_f32, 1.1875_f32, 10_i8),
+	};
+	let item_spacing = egui::vec2(
+		(f32::from(item[0]) * space_scale).clamp(4.0, 24.0),
+		(f32::from(item[1]) * space_scale).clamp(4.0, 24.0),
+	);
+	let button_padding = egui::vec2(
+		(f32::from(button[0]) * space_scale).clamp(4.0, 24.0),
+		(f32::from(button[1]) * space_scale).clamp(3.0, 16.0),
+	);
+	let height = (f32::from(control_height) * height_scale)
+		.round()
+		.clamp(24.0, 48.0);
+	(item_spacing, button_padding, height, menu_margin)
+}
+
+pub fn custom_gradient() -> CustomGradient {
+	custom_gradient_lock()
+		.read()
+		.map_or_else(|_| CustomGradient::default(), |guard| guard.clone())
+}
+
+/// Update the Nitro-style multi-stop gradient preset, clamping stops, angle and blend.
+pub fn set_custom_gradient(gradient: CustomGradient) {
+	let clamped = gradient.clamped();
+	if let Ok(mut guard) = custom_gradient_lock().write() {
+		*guard = clamped;
+	}
+}
+
+/// Resolve the blended sRGB stops for `gradient` (2–5 stops mixed over dark neutral by `blend`).
+pub fn custom_gradient_stops(gradient: &CustomGradient) -> Vec<Color32> {
+	let clamped = gradient.clamped();
+	let strength = f32::from(clamped.blend) / 100.0;
+	let neutral = rgb(0x141418);
+	clamped
+		.stops
+		.into_iter()
+		.map(|[r, g, b]| mix(neutral, Color32::from_rgb(r, g, b), strength))
+		.collect()
+}
+
+/// Sample a multi-stop colour gradient at normalized position `t` in `[0.0, 1.0]`.
+pub fn sample_gradient(stops: &[Color32], t: f32) -> Color32 {
+	match stops {
+		[] => Color32::BLACK,
+		[only] => *only,
+		stops => {
+			let t = t.clamp(0.0, 1.0);
+			let segments = stops.len() - 1;
+			let scaled = t * segments as f32;
+			let index = (scaled.floor() as usize).min(segments - 1);
+			let local = (scaled - index as f32).clamp(0.0, 1.0);
+			mix(stops[index], stops[index + 1], local)
+		}
+	}
+}
+
+/// Unit direction vector for CSS-style gradient degrees (`0°` up, `90°` right, `135°` down-right).
+pub(crate) fn gradient_axis(angle_deg: u16) -> egui::Vec2 {
+	let rad = f32::from(angle_deg % 360).to_radians();
+	egui::vec2(rad.sin(), -rad.cos())
+}
+
+/// Paint a smooth 2–5 stop linear gradient across `rect` at `angle_deg` using a lightweight grid.
+pub(crate) fn paint_gradient_mesh(
+	painter: &egui::Painter,
+	rect: egui::Rect,
+	stops: &[Color32],
+	angle_deg: u16,
+) {
+	const GRID: usize = 8;
+	if !rect.is_positive() || stops.is_empty() {
+		return;
+	}
+	let axis = gradient_axis(angle_deg);
+	let half = 0.5 * (axis.x.abs() + axis.y.abs()).max(0.001);
+	let mut mesh = egui::Mesh::default();
+	let stride = GRID + 1;
+	for row in 0..=GRID {
+		let v = row as f32 / GRID as f32;
+		let y = egui::lerp(rect.top()..=rect.bottom(), v);
+		for col in 0..=GRID {
+			let u = col as f32 / GRID as f32;
+			let x = egui::lerp(rect.left()..=rect.right(), u);
+			let proj = ((u - 0.5) * axis.x + (v - 0.5) * axis.y) / (2.0 * half) + 0.5;
+			mesh.colored_vertex(egui::pos2(x, y), sample_gradient(stops, proj));
+		}
+	}
+	for row in 0..GRID {
+		for col in 0..GRID {
+			let i0 = (row * stride + col) as u32;
+			let i1 = i0 + 1;
+			let i2 = i0 + stride as u32;
+			let i3 = i2 + 1;
+			mesh.add_triangle(i0, i1, i3);
+			mesh.add_triangle(i0, i3, i2);
+		}
+	}
+	painter.add(egui::Shape::mesh(mesh));
+}
 
 pub fn primary_color() -> Option<[u8; 3]> {
 	let value = PRIMARY_COLOR.load(Ordering::Relaxed);
@@ -272,8 +434,8 @@ const fn rgba(value: u32, alpha: u8) -> Color32 {
 		alpha,
 	)
 }
-/// MashCord azure: the house accent, packed for call sites that speak in integer colours.
-pub const DEFAULT_PRIMARY_RGB: u32 = 0x1a72e8;
+/// Official Discord Blurple (`#5865F2`), packed for call sites that speak in integer colours.
+pub const DEFAULT_PRIMARY_RGB: u32 = 0x5865f2;
 pub const DEFAULT_PRIMARY_COLOR: [u8; 3] = [
 	(DEFAULT_PRIMARY_RGB >> 16) as u8,
 	(DEFAULT_PRIMARY_RGB >> 8) as u8,
@@ -285,6 +447,44 @@ const PRIMARY: Color32 = Color32::from_rgb(
 	DEFAULT_PRIMARY_COLOR[2],
 );
 const MENTION_BG: Color32 = rgba(DEFAULT_PRIMARY_RGB, 76);
+/// MashCord Classic azure accent (`#1A72E8`), preserved for the MashCord preset.
+const MASHCORD_PRIMARY_RGB: u32 = 0x1a72e8;
+const MASHCORD_PRIMARY: Color32 = rgb(MASHCORD_PRIMARY_RGB);
+const MASHCORD_MENTION_BG: Color32 = rgba(MASHCORD_PRIMARY_RGB, 76);
+
+fn discord_dark(
+	base: Color32,
+	sidebar: Color32,
+	chat: Color32,
+	raised: Color32,
+	hover: Color32,
+	selected: Color32,
+	border: Color32,
+) -> Palette {
+	Palette {
+		base,
+		sidebar,
+		chat,
+		raised,
+		hover,
+		selected,
+		border,
+		text_strong: rgb(0xf2f3f5),
+		text: rgb(0xdbdee1),
+		muted: rgb(0x949ba4),
+		link: rgb(0x00a8fc),
+		accent: PRIMARY,
+		accent_text: Color32::WHITE,
+		positive: rgb(0x23a55a),
+		warning: rgb(0xf0b232),
+		danger: DARK_DANGER,
+		mention_bg: MENTION_BG,
+		mention_text: rgb(0xc9cdfb),
+		backdrop: None,
+		canvas: chat,
+		surface: sidebar,
+	}
+}
 fn dark_common(
 	base: Color32,
 	sidebar: Color32,
@@ -306,12 +506,12 @@ fn dark_common(
 		text: rgb(0xcfcfd4),
 		muted: rgb(0x94949c),
 		link: rgb(0x54abff),
-		accent: PRIMARY,
+		accent: MASHCORD_PRIMARY,
 		accent_text: Color32::WHITE,
 		positive: rgb(0x2fb87a),
 		warning: rgb(0xe8a33d),
 		danger: DARK_DANGER,
-		mention_bg: MENTION_BG,
+		mention_bg: MASHCORD_MENTION_BG,
 		mention_text: rgb(0xbcd9ff),
 		backdrop: None,
 		canvas: chat,
@@ -320,7 +520,7 @@ fn dark_common(
 }
 /// Gradient preset with an opaque border, like the flat presets, for stable fractional-scale edges.
 fn gradient(stops: [u32; 2], border: u32) -> Palette {
-	let mut p = dark_common(
+	let mut p = discord_dark(
 		Color32::from_black_alpha(140),
 		Color32::from_black_alpha(90),
 		Color32::from_black_alpha(90),
@@ -337,7 +537,57 @@ fn gradient(stops: [u32; 2], border: u32) -> Palette {
 /// Resolve a built-in preset with the current accent, before extension overrides or surface blending.
 pub fn builtin_colors(dark: bool, variant: Variant) -> Palette {
 	let palette = match variant {
-		Variant::Standard if dark => dark_common(
+		Variant::Standard if dark => discord_dark(
+			rgb(0x121214),
+			rgb(0x1a1a1e),
+			rgb(0x202024),
+			rgb(0x27272c),
+			rgb(0x2d2d33),
+			rgb(0x35353c),
+			rgb(0x323238),
+		),
+		Variant::Standard => Palette {
+			base: rgb(0xe3e5e8),
+			sidebar: rgb(0xf2f3f5),
+			chat: Color32::WHITE,
+			raised: rgb(0xebedef),
+			hover: rgb(0xdfe1e5),
+			selected: rgb(0xd4d7dc),
+			border: rgb(0xd8dade),
+			text_strong: rgb(0x060607),
+			text: rgb(0x2e3338),
+			muted: rgb(0x5c5e66),
+			link: rgb(0x006ce7),
+			accent: PRIMARY,
+			accent_text: Color32::WHITE,
+			positive: rgb(0x23a55a),
+			warning: rgb(0xc8860f),
+			danger: rgb(0xda373c),
+			mention_bg: rgba(DEFAULT_PRIMARY_RGB, 56),
+			mention_text: rgb(0x3c45a5),
+			backdrop: None,
+			canvas: Color32::WHITE,
+			surface: rgb(0xf2f3f5),
+		},
+		Variant::Ash => discord_dark(
+			rgb(0x1e1f22),
+			rgb(0x2b2d31),
+			rgb(0x313338),
+			rgb(0x383a40),
+			rgb(0x3c3f45),
+			rgb(0x43464d),
+			rgb(0x3f4147),
+		),
+		Variant::Onyx => discord_dark(
+			Color32::BLACK,
+			rgb(0x070709),
+			rgb(0x0c0c0e),
+			rgb(0x141418),
+			rgb(0x19191e),
+			rgb(0x232329),
+			rgb(0x1e1e24),
+		),
+		Variant::MashCord if dark => dark_common(
 			rgb(0x0e0e10),
 			rgb(0x141416),
 			rgb(0x18181b),
@@ -346,7 +596,7 @@ pub fn builtin_colors(dark: bool, variant: Variant) -> Palette {
 			rgb(0x2e2e32),
 			rgb(0x27272a),
 		),
-		Variant::Standard => Palette {
+		Variant::MashCord => Palette {
 			base: rgb(0xe4e4e7),
 			sidebar: rgb(0xf2f2f4),
 			chat: Color32::WHITE,
@@ -358,26 +608,17 @@ pub fn builtin_colors(dark: bool, variant: Variant) -> Palette {
 			text: rgb(0x2f2f34),
 			muted: rgb(0x62626a),
 			link: rgb(0x0b63d6),
-			accent: PRIMARY,
+			accent: MASHCORD_PRIMARY,
 			accent_text: Color32::WHITE,
 			positive: rgb(0x1c9c63),
 			warning: rgb(0xc8860f),
 			danger: rgb(0xd23742),
-			mention_bg: MENTION_BG,
+			mention_bg: MASHCORD_MENTION_BG,
 			mention_text: rgb(0x14508f),
 			backdrop: None,
 			canvas: Color32::WHITE,
 			surface: rgb(0xf2f2f4),
 		},
-		Variant::Eclipse => dark_common(
-			Color32::BLACK,
-			rgb(0x070708),
-			rgb(0x070708),
-			rgb(0x141416),
-			rgb(0x17171a),
-			rgb(0x222226),
-			rgb(0x1c1c20),
-		),
 		Variant::Slate => dark_common(
 			rgb(0x1b1f2a),
 			rgb(0x262b38),
@@ -391,6 +632,26 @@ pub fn builtin_colors(dark: bool, variant: Variant) -> Palette {
 		Variant::Ember => gradient([0x8c2340, 0x140609], 0x41262e),
 		Variant::Verdant => gradient([0x2b6350, 0x081a15], 0x283934),
 		Variant::Afterglow => gradient([0xd9663c, 0x35205e], 0x5b3b40),
+		Variant::CustomGradient => {
+			let custom = custom_gradient();
+			let stops = custom_gradient_stops(&custom);
+			let first = *stops.first().unwrap_or(&rgb(0x5865f2));
+			let last = *stops.last().unwrap_or(&rgb(0x1b1440));
+			let border = mix(sample_gradient(&stops, 0.5), rgb(0x1c1c22), 0.55);
+			let mut p = discord_dark(
+				Color32::from_black_alpha(140),
+				Color32::from_black_alpha(90),
+				Color32::from_black_alpha(90),
+				Color32::from_black_alpha(120),
+				Color32::from_white_alpha(18),
+				Color32::from_white_alpha(34),
+				border,
+			);
+			p.text = rgb(0xe6eaf2);
+			p.muted = rgb(0xafb6c4);
+			p.backdrop = Some([first, last]);
+			p
+		}
 	};
 	customize(palette, primary_color())
 }
@@ -981,35 +1242,54 @@ fn opaque_surfaces(mut palette: Palette) -> Palette {
 /// Paint the gradient backdrop behind every panel; a no-op for opaque variants.
 pub fn paint_backdrop(ctx: &egui::Context) {
 	let dark = ctx.theme() == egui::Theme::Dark;
-	let palette = colors(dark, variant());
+	let current_variant = variant();
+	let palette = colors(dark, current_variant);
 	let has_image = BACKGROUND_IMAGE.with(|image| image.borrow().is_some());
 	if palette.backdrop.is_none() && !has_image {
 		return;
 	}
-	let [top, bottom] = palette.backdrop.unwrap_or_else(|| {
-		let (enabled, transparency, _) = window_effects();
-		let mut base = resolved_colors(dark, variant()).base.to_opaque();
-		if enabled {
-			base = base.gamma_multiply(f32::from(100 - transparency) / 100.0);
-		}
-		[base; 2]
-	});
 	let rect = ctx.content_rect();
-	let mut mesh = egui::Mesh::default();
-	let mid = Color32::from_rgba_premultiplied(
-		((top.r() as u16 + bottom.r() as u16) / 2) as u8,
-		((top.g() as u16 + bottom.g() as u16) / 2) as u8,
-		((top.b() as u16 + bottom.b() as u16) / 2) as u8,
-		((top.a() as u16 + bottom.a() as u16) / 2) as u8,
-	);
-	mesh.colored_vertex(rect.left_top(), top);
-	mesh.colored_vertex(rect.right_top(), mid);
-	mesh.colored_vertex(rect.right_bottom(), bottom);
-	mesh.colored_vertex(rect.left_bottom(), mid);
-	mesh.add_triangle(0, 1, 2);
-	mesh.add_triangle(0, 2, 3);
-	ctx.layer_painter(egui::LayerId::background())
-		.add(egui::Shape::mesh(mesh));
+	let painter = ctx.layer_painter(egui::LayerId::background());
+	let extension_backdrop = EXTENSION_THEME
+		.get()
+		.is_some_and(|palettes| palettes[usize::from(dark)].backdrop.is_some());
+	if current_variant == Variant::CustomGradient && !extension_backdrop {
+		let custom = custom_gradient();
+		let mut stops = custom_gradient_stops(&custom);
+		let (enabled, transparency, _) = window_effects();
+		if enabled && transparency > 0 {
+			let alpha = 100 - u16::from(transparency);
+			for color in &mut stops {
+				let [r, g, b, a] = color.to_srgba_unmultiplied();
+				*color =
+					Color32::from_rgba_unmultiplied(r, g, b, (u16::from(a) * alpha / 100) as u8);
+			}
+		}
+		paint_gradient_mesh(&painter, rect, &stops, custom.angle_deg);
+	} else {
+		let [top, bottom] = palette.backdrop.unwrap_or_else(|| {
+			let (enabled, transparency, _) = window_effects();
+			let mut base = resolved_colors(dark, current_variant).base.to_opaque();
+			if enabled {
+				base = base.gamma_multiply(f32::from(100 - transparency) / 100.0);
+			}
+			[base; 2]
+		});
+		let mut mesh = egui::Mesh::default();
+		let mid = Color32::from_rgba_premultiplied(
+			((top.r() as u16 + bottom.r() as u16) / 2) as u8,
+			((top.g() as u16 + bottom.g() as u16) / 2) as u8,
+			((top.b() as u16 + bottom.b() as u16) / 2) as u8,
+			((top.a() as u16 + bottom.a() as u16) / 2) as u8,
+		);
+		mesh.colored_vertex(rect.left_top(), top);
+		mesh.colored_vertex(rect.right_top(), mid);
+		mesh.colored_vertex(rect.right_bottom(), bottom);
+		mesh.colored_vertex(rect.left_bottom(), mid);
+		mesh.add_triangle(0, 1, 2);
+		mesh.add_triangle(0, 2, 3);
+		painter.add(egui::Shape::mesh(mesh));
+	}
 	BACKGROUND_IMAGE.with(|image| {
 		if let Some((_, texture)) = image.borrow().as_ref() {
 			let background = EXTENSION_THEME
@@ -1142,10 +1422,15 @@ pub fn apply(ctx: &egui::Context) {
 	ctx.add_plugin(ClickableCursor);
 	crate::select::install(ctx);
 	let variant = variant();
+	let density = ui_density();
 	let mut metrics = EXTENSION_STYLE.get();
 	crate::css_theme::apply_active_style(&mut metrics);
-	let item_spacing = metrics.item_spacing.unwrap_or([8, 8]);
-	let button_padding = metrics.button_padding.unwrap_or([12, 6]);
+	let (item_spacing, button_padding, control_height, menu_margin) = density_spacing(
+		density,
+		metrics.item_spacing.unwrap_or([8, 8]),
+		metrics.button_padding.unwrap_or([12, 6]),
+		metrics.control_height.unwrap_or(32),
+	);
 	for theme in [egui::Theme::Dark, egui::Theme::Light] {
 		let p = control_colors(theme == egui::Theme::Dark, variant);
 		let mut style = (*ctx.style_of(theme)).clone();
@@ -1175,12 +1460,10 @@ pub fn apply(ctx: &egui::Context) {
 			egui::TextStyle::Monospace,
 			FontId::monospace(f32::from(metrics.monospace_size.unwrap_or(14))),
 		);
-		style.spacing.item_spacing =
-			egui::vec2(f32::from(item_spacing[0]), f32::from(item_spacing[1]));
-		style.spacing.button_padding =
-			egui::vec2(f32::from(button_padding[0]), f32::from(button_padding[1]));
-		style.spacing.interact_size.y = f32::from(metrics.control_height.unwrap_or(32));
-		style.spacing.menu_margin = egui::Margin::same(8);
+		style.spacing.item_spacing = item_spacing;
+		style.spacing.button_padding = button_padding;
+		style.spacing.interact_size.y = control_height;
+		style.spacing.menu_margin = egui::Margin::same(menu_margin);
 		style.visuals.panel_fill = p.chat;
 		style.visuals.text_options.font_hinting = false;
 		style.visuals.text_options.subpixel_binning = true;
@@ -2287,14 +2570,20 @@ mod tests {
 				assert_eq!(p.canvas, p.chat);
 				assert_eq!(p.surface, p.sidebar);
 				if p.backdrop.is_none() {
-					assert!(contrast(p.text, p.chat) >= 7.0, "{variant:?} body text");
+					assert!(
+						contrast(p.text, p.chat) >= 7.0,
+						"{variant:?} dark={dark} body text contrast {:.2}",
+						contrast(p.text, p.chat)
+					);
 					assert!(
 						contrast(p.muted, p.sidebar) >= 4.5,
-						"{variant:?} muted text"
+						"{variant:?} dark={dark} muted text contrast {:.2}",
+						contrast(p.muted, p.sidebar)
 					);
 					assert!(
 						contrast(p.accent_text, p.accent) >= 4.5,
-						"{variant:?} accent text"
+						"{variant:?} dark={dark} accent text contrast {:.2}",
+						contrast(p.accent_text, p.accent)
 					);
 				} else {
 					assert!(variant.is_gradient());
@@ -2323,6 +2612,145 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[test]
+	fn discord_default_theme_uses_blurple_and_migrates_legacy_keys() {
+		assert_eq!(Variant::default(), Variant::Standard);
+		assert_eq!(DEFAULT_PRIMARY_RGB, 0x5865f2);
+		let blurple = rgb(0x5865f2);
+		for (dark, variant) in [
+			(true, Variant::Standard),
+			(false, Variant::Standard),
+			(true, Variant::Ash),
+			(true, Variant::Onyx),
+		] {
+			let p = builtin_colors(dark, variant);
+			assert_eq!(p.accent, blurple, "{variant:?} dark={dark}");
+			assert_eq!(p.accent_text, Color32::WHITE);
+			assert!(contrast(p.accent_text, p.accent) >= 4.5);
+			assert!(contrast(p.text, p.chat) >= 7.0);
+			assert!(contrast(p.muted, p.sidebar) >= 4.5);
+		}
+		// MashCord Classic remains available with its azure accent in both dark and light modes.
+		for dark in [true, false] {
+			let classic = builtin_colors(dark, Variant::MashCord);
+			assert_eq!(classic.accent, MASHCORD_PRIMARY);
+			assert!(contrast(classic.text, classic.chat) >= 7.0);
+			assert!(contrast(classic.muted, classic.sidebar) >= 4.5);
+			assert!(contrast(classic.accent_text, classic.accent) >= 4.5);
+		}
+		// All current and legacy persisted preset keys resolve cleanly.
+		for (key, expected) in [
+			("standard", Variant::Standard),
+			("discord", Variant::Standard),
+			("ash", Variant::Ash),
+			("onyx", Variant::Onyx),
+			("eclipse", Variant::Onyx),
+			("mashcord", Variant::MashCord),
+			("slate", Variant::Slate),
+			("nightfall", Variant::Nightfall),
+			("midnight-blurple", Variant::Nightfall),
+			("ember", Variant::Ember),
+			("crimson-moon", Variant::Ember),
+			("verdant", Variant::Verdant),
+			("forest", Variant::Verdant),
+			("afterglow", Variant::Afterglow),
+			("sunset", Variant::Afterglow),
+			("custom-gradient", Variant::CustomGradient),
+			("custom", Variant::CustomGradient),
+		] {
+			assert_eq!(Variant::from_key(key), Some(expected), "key={key}");
+		}
+	}
+
+	#[test]
+	fn ui_density_scaling_is_monotonic_and_bounded() {
+		let compact = density_spacing(UiDensity::Compact, [8, 8], [12, 6], 32);
+		let default = density_spacing(UiDensity::Default, [8, 8], [12, 6], 32);
+		let spacious = density_spacing(UiDensity::Spacious, [8, 8], [12, 6], 32);
+		assert!(compact.0.y < default.0.y && default.0.y < spacious.0.y);
+		assert!(compact.1.x < default.1.x && default.1.x < spacious.1.x);
+		assert!(compact.2 < default.2 && default.2 < spacious.2);
+		assert!(compact.3 < default.3 && default.3 < spacious.3);
+		// Extreme extension inputs stay within safe bounds.
+		let tiny = density_spacing(UiDensity::Compact, [0, 0], [0, 0], 1);
+		assert!(tiny.0.x >= 4.0 && tiny.1.y >= 3.0 && tiny.2 >= 24.0);
+		let huge = density_spacing(UiDensity::Spacious, [255, 255], [255, 255], 255);
+		assert!(huge.0.x <= 24.0 && huge.1.x <= 24.0 && huge.1.y <= 16.0 && huge.2 <= 48.0);
+	}
+
+	#[test]
+	fn custom_gradient_clamping_sampling_and_mesh_rendering() {
+		let empty = CustomGradient {
+			stops: vec![],
+			angle_deg: 900,
+			blend: 250,
+		}
+		.clamped();
+		assert!(empty.is_valid());
+		assert_eq!(empty.stops.len(), CustomGradient::DEFAULT_STOPS.len());
+		assert_eq!(empty.angle_deg, 360);
+		assert_eq!(empty.blend, 100);
+
+		let single = CustomGradient {
+			stops: vec![[0x58, 0x65, 0xF2]],
+			angle_deg: 45,
+			blend: 50,
+		}
+		.clamped();
+		assert!(single.is_valid());
+		assert_eq!(single.stops.len(), CustomGradient::MIN_STOPS);
+
+		let oversized = CustomGradient {
+			stops: vec![[1, 2, 3]; 8],
+			angle_deg: 180,
+			blend: 100,
+		}
+		.clamped();
+		assert!(oversized.is_valid());
+		assert_eq!(oversized.stops.len(), CustomGradient::MAX_STOPS);
+
+		// Five-stop gradient sampling hits endpoints and intermediate stops cleanly.
+		let five = CustomGradient {
+			stops: vec![
+				[0xFF, 0x00, 0x00],
+				[0xFF, 0xFF, 0x00],
+				[0x00, 0xFF, 0x00],
+				[0x00, 0xFF, 0xFF],
+				[0x00, 0x00, 0xFF],
+			],
+			angle_deg: 90,
+			blend: 100,
+		};
+		let stops = custom_gradient_stops(&five);
+		assert_eq!(stops.len(), 5);
+		assert_eq!(sample_gradient(&stops, -1.0), stops[0]);
+		assert_eq!(sample_gradient(&stops, 0.5), stops[2]);
+		assert_eq!(sample_gradient(&stops, 2.0), stops[4]);
+
+		// Rendering a multi-stop mesh into a headless context emits a valid 9x9 vertex grid.
+		let ctx = egui::Context::default();
+		let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+		let mut output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(rect),
+				..Default::default()
+			},
+			|ui| {
+				paint_gradient_mesh(ui.painter(), rect, &stops, five.angle_deg);
+			},
+		);
+		let mesh_vertices: usize = output
+			.shapes
+			.iter()
+			.filter_map(|clipped| match &clipped.shape {
+				egui::Shape::Mesh(mesh) => Some(mesh.vertices.len()),
+				_ => None,
+			})
+			.sum();
+		output.textures_delta.clear();
+		assert_eq!(mesh_vertices, 81);
 	}
 
 	#[cfg(target_os = "linux")]
@@ -2676,9 +3104,14 @@ pub fn switch(
 			text_width,
 		)
 	});
+	let pad_y = match ui_density() {
+		UiDensity::Compact => 5.0,
+		UiDensity::Default => 8.0,
+		UiDensity::Spacious => 11.0,
+	};
 	let text_height = title.size().y + detail.as_ref().map_or(0.0, |d| d.size().y + 4.0);
 	let (rect, mut response) = ui.allocate_exact_size(
-		egui::vec2(width, text_height.max(24.0) + 16.0),
+		egui::vec2(width, text_height.max(24.0) + pad_y * 2.0),
 		egui::Sense::click(),
 	);
 	if response.clicked() {
@@ -2689,14 +3122,17 @@ pub fn switch(
 		egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *enabled, &label)
 	});
 	let painter = ui.painter();
-	let mut y = rect.top() + 8.0;
+	let mut y = rect.top() + pad_y;
 	painter.galley(egui::pos2(rect.left(), y), title.clone(), p.text_strong);
 	y += title.size().y + 4.0;
 	if let Some(detail) = detail {
 		painter.galley(egui::pos2(rect.left(), y), detail, p.muted);
 	}
 	let pill = egui::Rect::from_center_size(
-		egui::pos2(rect.right() - 20.0, rect.top() + 8.0 + title.size().y / 2.0),
+		egui::pos2(
+			rect.right() - 20.0,
+			rect.top() + pad_y + title.size().y / 2.0,
+		),
 		egui::vec2(40.0, 24.0),
 	);
 	// The knob slides and the track tints over `animation_time`; settled switches are static.
@@ -2977,11 +3413,16 @@ pub fn list_height(ui: &egui::Ui, reserved: f32) -> f32 {
 /// Rounded settings card that groups related rows on the raised surface.
 pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 	let p = palette(ui);
+	let margin = match ui_density() {
+		UiDensity::Compact => egui::Margin::symmetric(12, 8),
+		UiDensity::Default => egui::Margin::symmetric(16, 12),
+		UiDensity::Spacious => egui::Margin::symmetric(20, 16),
+	};
 	egui::Frame::new()
 		.fill(p.raised)
 		.stroke(Stroke::new(1.0, p.border))
 		.corner_radius(8)
-		.inner_margin(egui::Margin::symmetric(16, 12))
+		.inner_margin(margin)
 		.show(ui, |ui| {
 			ui.set_width(ui.available_width());
 			add(ui)

@@ -730,7 +730,7 @@ impl MessagingUi {
 			ui.label(RichText::new(language.text("no-conversations")).color(colors.muted));
 		}
 		let dm_list = self.guild.is_none();
-		let row_height = if dm_list { 44.0 } else { CHANNEL_ROW };
+		let row_height = design::density_row_height(if dm_list { 44.0 } else { CHANNEL_ROW });
 		// An empty DM remainder still gets its "no conversations" line under the heading.
 		let empty_dms = dm_list
 			&& matches!(

@@ -66,6 +66,10 @@ pub struct AppPreferences {
 	/// On by default, including for saved preferences from before the setting existed.
 	pub custom_title_bar: bool,
 	pub primary_color: Option<[u8; 3]>,
+	/// UI spacing density: Compact, Default, or Spacious.
+	pub ui_density: model::UiDensity,
+	/// Custom Nitro-style multi-stop gradient preset (2–5 stops, angle and blend).
+	pub custom_gradient: model::CustomGradient,
 	pub transparency_blur: bool,
 	pub transparency: u8,
 	pub blur: u8,
@@ -134,6 +138,8 @@ impl Default for AppPreferences {
 			hide_window_decorations: false,
 			custom_title_bar: true,
 			primary_color: None,
+			ui_density: Default::default(),
+			custom_gradient: Default::default(),
 			transparency_blur: false,
 			transparency: 15,
 			blur: 50,
@@ -172,7 +178,8 @@ impl AppPreferences {
 					&& language
 						.bytes()
 						.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-			}) && self.transparency <= 100
+			}) && self.custom_gradient.is_valid()
+			&& self.transparency <= 100
 			&& self.blur <= 100
 			&& self.input_percent <= 200
 			&& self.output_percent <= 200
@@ -2256,6 +2263,12 @@ mod tests {
 			notifications_enabled: true,
 			hide_title_bar: true,
 			primary_color: Some([80, 120, 220]),
+			ui_density: model::UiDensity::Compact,
+			custom_gradient: model::CustomGradient {
+				stops: vec![[0x58, 0x65, 0xF2], [0xEB, 0x45, 0x9E], [0x12, 0x12, 0x14]],
+				angle_deg: 210,
+				blend: 70,
+			},
 			transparency_blur: true,
 			transparency: 30,
 			blur: 60,
@@ -2281,6 +2294,20 @@ mod tests {
 		};
 		store.save_app_preferences(&value).unwrap();
 		assert_eq!(store.app_preferences().unwrap(), value);
+		let mut bad_gradient = value.clone();
+		bad_gradient.custom_gradient.stops = vec![[0x58, 0x65, 0xF2]];
+		assert!(store.save_app_preferences(&bad_gradient).is_err());
+		bad_gradient.custom_gradient.stops = vec![[0; 3]; 6];
+		assert!(store.save_app_preferences(&bad_gradient).is_err());
+		bad_gradient.custom_gradient = model::CustomGradient {
+			stops: vec![[0; 3], [255; 3]],
+			angle_deg: 361,
+			blend: 50,
+		};
+		assert!(store.save_app_preferences(&bad_gradient).is_err());
+		bad_gradient.custom_gradient.angle_deg = 135;
+		bad_gradient.custom_gradient.blend = 101;
+		assert!(store.save_app_preferences(&bad_gradient).is_err());
 		value
 			.voice_processing
 			.as_mut()
