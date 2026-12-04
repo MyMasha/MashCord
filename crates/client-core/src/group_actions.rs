@@ -279,6 +279,7 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(10),
 				guild: None,
 				kind: 3,
@@ -299,6 +300,7 @@ mod tests {
 		ChannelPatch {
 			user_limit: Patch::Absent,
 			slowmode: Patch::Absent,
+			nsfw: Patch::Absent,
 			id: Id(10),
 			name: Patch::Value(name.into()),
 			icon: Patch::Null,

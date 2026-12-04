@@ -257,6 +257,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(10),
 				guild: None,
 				parent_id: None,
@@ -531,6 +532,7 @@ mod tests {
 		state.channels.push(Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: channel,
 			guild: Some(Id(50)),
 			parent_id: None,

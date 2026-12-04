@@ -295,6 +295,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(2),
 				guild: None,
 				name: "Synthetic bot DM".into(),

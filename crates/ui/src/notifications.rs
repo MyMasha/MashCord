@@ -708,6 +708,7 @@ mod tests {
 			Event::ChannelCreated(model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(44),
 				guild: None,
 				parent_id: None,
@@ -738,6 +739,7 @@ mod tests {
 			Event::ChannelCreated(model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(45),
 				guild: None,
 				parent_id: None,

@@ -993,6 +993,7 @@ mod tests {
 		state.channels.push(Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: Id(111),
 			guild: Some(Id(11)),
 			parent_id: None,

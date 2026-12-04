@@ -575,6 +575,7 @@ mod tests {
 					.map(|index| ChannelDto {
 						user_limit: 0,
 						rate_limit_per_user: 0,
+						nsfw: false,
 						id: Id(index as u64 + 100),
 						guild_id: Some(Id(1)),
 						name: None,

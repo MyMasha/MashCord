@@ -330,20 +330,23 @@ impl InvitesUi {
 														&& ui.input(|input| input.time) < *until
 												},
 											);
+											let streamer_mode =
+												crate::privacy_tools::is_streamer_mode_active(
+													ui.ctx(),
+												);
+											let shown_code = if copied {
+												crate::i18n::translate("server-invites-show-copied")
+											} else if streamer_mode {
+												crate::privacy_tools::mask_invite_code(&invite.code)
+											} else {
+												invite.code.clone()
+											};
 											if ui
 												.add(
 													egui::Label::new(
-														RichText::new(
-															crate::i18n::translate_if_key(
-																if copied {
-																	"server-invites-show-copied"
-																} else {
-																	&invite.code
-																},
-															),
-														)
-														.monospace()
-														.size(13.0),
+														RichText::new(shown_code)
+															.monospace()
+															.size(13.0),
 													)
 													.truncate()
 													.sense(egui::Sense::click()),

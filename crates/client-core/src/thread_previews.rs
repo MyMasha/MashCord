@@ -313,6 +313,7 @@ mod tests {
 		Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id,
 			guild: Some(Id(1)),
 			parent_id: parent,

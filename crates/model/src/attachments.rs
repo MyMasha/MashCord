@@ -44,6 +44,33 @@ pub fn wire_attachment_filename(filename: &str, spoiler: bool) -> String {
 	}
 }
 
+/// Generates a randomized lowercase alphanumeric upload filename from 8 random bytes,
+/// preserving any safe ASCII alphanumeric extension and the `SPOILER_` prefix.
+pub fn anonymise_upload_filename(filename: &str, spoiler: bool, random: &[u8; 8]) -> String {
+	const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+	const STEM_LEN: usize = 12;
+	let is_spoiler = spoiler || filename.starts_with(SPOILER_PREFIX);
+	let bare = filename.strip_prefix(SPOILER_PREFIX).unwrap_or(filename);
+	let ext = bare.rsplit_once('.').and_then(|(stem, ext)| {
+		(!stem.is_empty()
+			&& !ext.is_empty()
+			&& ext.len() <= 32
+			&& ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+		.then_some(ext)
+	});
+	let mut value = u64::from_le_bytes(*random);
+	let mut stem = String::with_capacity(STEM_LEN);
+	for _ in 0..STEM_LEN {
+		stem.push(char::from(ALPHABET[(value % 36) as usize]));
+		value /= 36;
+	}
+	let prefix = if is_spoiler { SPOILER_PREFIX } else { "" };
+	match ext {
+		Some(ext) => format!("{prefix}{stem}.{ext}"),
+		None => format!("{prefix}{stem}"),
+	}
+}
+
 /// Sanitize alt-text description for Discord's documented 1024-char / 1024-byte limit,
 /// stripping control characters and clamping on a valid UTF-8 codepoint boundary.
 pub fn sanitize_attachment_description(raw: &str) -> String {

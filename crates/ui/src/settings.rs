@@ -803,23 +803,38 @@ impl MessagingUi {
 					})
 					.show(ui, |ui| {
 						ui.set_width(ui.available_width());
+						let streamer_mode = crate::privacy_tools::is_streamer_mode_active(ui.ctx());
+						let shown_name = if streamer_mode {
+							crate::privacy_tools::mask_sensitive_hint(&name)
+						} else {
+							name.as_str()
+						};
+						let shown_security = if streamer_mode {
+							"Hidden in Streamer Mode"
+						} else {
+							"Managed in Discord"
+						};
 						ui.horizontal(|ui| {
 							ui.add_space(96.0);
 							ui.vertical(|ui| {
 								ui.spacing_mut().item_spacing.y = 2.0;
 								ui.add(
 									egui::Label::new(
-										design::semibold(ui, name.clone(), 20.0)
+										design::semibold(ui, shown_name, 20.0)
 											.color(colors.text_strong),
 									)
 									.truncate(),
 								);
 								ui.label(
-									RichText::new(crate::i18n::translate_if_key(if state.demo {
-										"settings-account-page-offline-preview-synthetic-account"
+									RichText::new(if streamer_mode {
+										"Personal details hidden in Streamer Mode".to_owned()
 									} else {
-										"settings-account-page-signed-in-with-your-discord-account"
-									}))
+										crate::i18n::translate_if_key(if state.demo {
+											"settings-account-page-offline-preview-synthetic-account"
+										} else {
+											"settings-account-page-signed-in-with-your-discord-account"
+										})
+									})
 									.size(13.0)
 									.color(colors.muted),
 								);
@@ -833,12 +848,12 @@ impl MessagingUi {
 							.show(ui, |ui| {
 								ui.set_width(ui.available_width());
 								ui.spacing_mut().item_spacing.y = 10.0;
-								account_row(ui, "settings-account-page-display-name", &name);
+								account_row(ui, "settings-account-page-display-name", shown_name);
 								ui.separator();
 								account_row(
 									ui,
 									"settings-account-page-email-password-and-security",
-									"Managed in Discord",
+									shown_security,
 								);
 							});
 						ui.add_space(12.0);

@@ -283,6 +283,7 @@ mod tests {
 		Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: Id(id),
 			guild: Some(Id(1)),
 			parent_id: parent,
@@ -573,6 +574,7 @@ mod tests {
 							patch: model::ChannelPatch {
 								user_limit: model::Patch::Absent,
 								slowmode: model::Patch::Absent,
+								nsfw: model::Patch::Absent,
 								icon: model::Patch::Absent,
 								id: Id(id),
 								name: model::Patch::Value("Updated archive metadata".into()),

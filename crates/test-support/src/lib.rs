@@ -355,6 +355,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					last_message: None,
 					id: Id(20),
 					guild: Some(Id(10)),
@@ -371,6 +372,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					last_message: None,
 					id: Id(21),
 					guild: Some(Id(10)),
@@ -387,6 +389,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					last_message: None,
 					id: Id(22),
 					guild: None,
@@ -403,6 +406,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					last_message: None,
 					id: Id(23),
 					guild: Some(Id(10)),
@@ -419,6 +423,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(40),
 					guild: None,
 					parent_id: None,
@@ -444,6 +449,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(43),
 					guild: None,
 					parent_id: None,
@@ -469,6 +475,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(29),
 					guild: None,
 					parent_id: None,
@@ -497,6 +504,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					last_message: None,
 					id: Id(24),
 					guild: Some(Id(10)),
@@ -513,6 +521,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					last_message: None,
 					id: Id(25),
 					guild: Some(Id(10)),
@@ -529,6 +538,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(26),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(24)),
@@ -545,6 +555,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(27),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -564,6 +575,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(41),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -583,6 +595,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(42),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(26)),
@@ -602,6 +615,7 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(28),
 					guild: Some(Id(10)),
 					parent_id: Some(Id(20)),
@@ -792,6 +806,7 @@ pub fn voice_demo_state() -> State {
 	state.channels.push(Channel {
 		user_limit: Some(2),
 		slowmode: 0,
+		nsfw: false,
 		id: Id(26),
 		guild: Some(Id(10)),
 		parent_id: Some(Id(24)),
@@ -1018,6 +1033,7 @@ pub fn seed_access_marks(state: &mut State) {
 	let channel = |id, kind, parent, position, name: &str| Channel {
 		user_limit: None,
 		slowmode: 0,
+		nsfw: false,
 		last_message: None,
 		id: Id(id),
 		guild: Some(GUILD),

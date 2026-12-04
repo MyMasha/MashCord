@@ -152,6 +152,10 @@ pub struct TimelineView {
 	// A fingerprint of the revealed content prevents a reload that resets model revisions from
 	// revealing edits, without cloning payloads. Pruned with the active window: at most 500 records.
 	revealed: BTreeMap<Id, Revealed>,
+	/// Messages whose inline media was collapsed via `PowerModuleId::HideMedia` (capped at 512).
+	hidden_media: BTreeSet<Id>,
+	/// Messages in NSFW channels explicitly clicked to stay revealed for `PowerModuleId::BlurNsfw` (capped at 512).
+	nsfw_revealed: BTreeSet<Id>,
 	pub(super) viewing: Option<(Id, Id)>,
 	embed_viewing: Option<(Id, u64, model::Attachment)>,
 	/// Fixture-only: viewer to open once its message has arrived in the timeline.
@@ -1789,12 +1793,39 @@ fn starts_rtl(text: &str) -> bool {
 		.is_some_and(|class| matches!(class, R | AL))
 }
 
+const MAX_HIDDEN_MEDIA: usize = 512;
+
+fn message_has_media(message: &Message) -> bool {
+	!message.attachments.is_empty() || !message.embeds.is_empty()
+}
+
+fn toggle_bounded_id(set: &mut BTreeSet<Id>, id: Id) -> bool {
+	if set.remove(&id) {
+		false
+	} else {
+		while set.len() >= MAX_HIDDEN_MEDIA {
+			let _ = set.pop_first();
+		}
+		set.insert(id);
+		true
+	}
+}
+
+fn insert_bounded_id(set: &mut BTreeSet<Id>, id: Id) {
+	if !set.contains(&id) {
+		while set.len() >= MAX_HIDDEN_MEDIA {
+			let _ = set.pop_first();
+		}
+		set.insert(id);
+	}
+}
+
 /// Fills a message's action menu, including plugin message actions, and records the chosen
 /// plugin action with the message it applies to.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn message_actions(
 	popup: egui::Popup<'_>,
-	(message, link, extension_actions, extension_request): (
+	(message, link, extension_actions, extension_request, hide_media): (
 		&Message,
 		Option<&str>,
 		&[crate::extensions_ui::MenuAction],
@@ -1803,6 +1834,7 @@ fn message_actions(
 			String,
 			crate::extensions_ui::MessageTarget,
 		)>,
+		Option<(bool, &mut bool)>,
 	),
 	actions: (bool, bool, bool, bool),
 	selection: (
@@ -1964,6 +1996,18 @@ fn message_actions(
 			.clicked()
 		{
 			*pin_request = Some((message.channel, message.id, !pinned));
+			ui.close();
+		}
+		if let Some((is_hidden, toggled)) = hide_media
+			&& ui
+				.button(if is_hidden {
+					"Show Media"
+				} else {
+					"Hide Media"
+				})
+				.clicked()
+		{
+			*toggled = true;
 			ui.close();
 		}
 		if own || can_delete {
@@ -4003,102 +4047,293 @@ impl TimelineView {
 													.color(colors.muted),
 												);
 											}
+											let has_media = message_has_media(message);
+											let hide_media_on = crate::power_modules::enabled(
+												ui.ctx(),
+												model::PowerModuleId::HideMedia,
+											);
+											let media_hidden =
+												hide_media_on
+													&& has_media && self.hidden_media.contains(&id);
 											let concealed =
 												crate::embeds::has_media_spoilers(message)
 													&& !media;
-											if !message.extra_content.components_v2 {
-												let previous_view = self.viewing;
-												// Unmarked attachments stay visible; only spoilered ones wait for the reveal.
-												for run in message
-													.attachments
-													.split(|a| {
-														concealed
-															&& crate::embeds::attachment_spoiler(a)
-													})
-													.filter(|run| !run.is_empty())
-												{
-													crate::attachments::show_subset(
-														ui,
-														message,
-														run,
-														avatars,
-														&mut self.viewing,
-														&mut self.opening,
-														&mut self.download,
-														&mut self.audio,
-														&mut self.video,
-														state.demo,
-														&mut surface,
-														crate::design::MessageCardSurface::Conversation,
-													);
-												}
-												if self.viewing != previous_view {
-													self.component_viewing = None;
-													self.embed_viewing = None;
-												}
-											}
-											if concealed {
-												let reveal = ui.button(crate::i18n::translate(
-													"timeline-show-with-scroll-reveal-spoiler-media",
-												));
-												surface.keep(&reveal);
-												if reveal.clicked() {
-													media = true;
-												}
-											}
-											if !concealed
-												|| !crate::embeds::has_embed_spoilers(message)
-											{
-												let invite_top = ui.cursor().top();
-												crate::invites::show(
-													ui,
-													message,
-													state,
-													avatars,
-													&mut self.invite_requests,
-													&mut self.invite_action,
+											if media_hidden {
+												let reveal_hidden = ui.add(
+													egui::Button::new(
+														RichText::new(
+															"Media hidden — Click to reveal",
+														)
+														.size(12.5)
+														.color(colors.muted),
+													)
+													.fill(colors.raised)
+													.stroke(egui::Stroke::new(1.0, colors.border))
+													.corner_radius(6),
 												);
-												surface.exclude(egui::Rect::from_min_max(
-													egui::pos2(ui.max_rect().left(), invite_top),
-													egui::pos2(
-														ui.max_rect().right(),
-														ui.min_rect().bottom(),
-													),
-												));
-												let embed_top = ui.cursor().top();
-												let poll =
-													message.reply_to.filter(|_| message.kind == 46);
-												if crate::embeds::poll_result(
-													ui,
-													message,
-													poll.is_some_and(|id| {
-														state.can_open_reply_target(id)
-													}),
-												) && let Some(poll) = poll
-												{
-													self.request_reply_target(poll);
+												surface.keep(&reveal_hidden);
+												if reveal_hidden.clicked() {
+													self.hidden_media.remove(&id);
+													self.heights.remove(&id);
+													ui.ctx().request_repaint();
 												}
-												if let Some(gif) = crate::embeds::show(
-													ui,
-													message,
-													&mut self.formatted,
-													avatars,
-													&mut self.opening,
-													&mut self.download,
-													profile,
-													state,
-													crate::design::MessageCardSurface::Conversation,
-													self.hide_media_links,
-												) {
-													self.gif_favorite = Some(gif);
-												}
-												surface.exclude(egui::Rect::from_min_max(
-													egui::pos2(ui.max_rect().left(), embed_top),
-													egui::pos2(
-														ui.max_rect().right(),
-														ui.min_rect().bottom(),
-													),
+											} else {
+												let blur_nsfw = crate::power_modules::enabled(
+													ui.ctx(),
+													model::PowerModuleId::BlurNsfw,
+												) && has_media && state
+													.channel(message.channel)
+													.is_some_and(|c| c.nsfw) && !self
+													.nsfw_revealed
+													.contains(&id);
+												let nsfw_hover_id = egui::Id::unique((
+													"nsfw-media-hover",
+													state.generation,
+													id,
 												));
+												let nsfw_hovered_prev = blur_nsfw
+													&& ui.ctx().data(|d| {
+														d.get_temp::<bool>(nsfw_hover_id)
+															.unwrap_or(false)
+													});
+												let media_top = ui.cursor().top();
+												let media_scope = ui.add_enabled_ui(
+													!blur_nsfw || nsfw_hovered_prev,
+													|ui| {
+														if !message.extra_content.components_v2 {
+															let previous_view = self.viewing;
+															// Unmarked attachments stay visible; only spoilered ones wait for the reveal.
+															for run in message
+																.attachments
+																.split(|a| {
+																	concealed
+																		&& crate::embeds::attachment_spoiler(a)
+																})
+																.filter(|run| !run.is_empty())
+															{
+																crate::attachments::show_subset(
+																	ui,
+																	message,
+																	run,
+																	avatars,
+																	&mut self.viewing,
+																	&mut self.opening,
+																	&mut self.download,
+																	&mut self.audio,
+																	&mut self.video,
+																	state.demo,
+																	&mut surface,
+																	crate::design::MessageCardSurface::Conversation,
+																);
+															}
+															if self.viewing != previous_view {
+																self.component_viewing = None;
+																self.embed_viewing = None;
+															}
+														}
+														if concealed {
+															let reveal =
+																ui.button(crate::i18n::translate(
+																	"timeline-show-with-scroll-reveal-spoiler-media",
+																));
+															surface.keep(&reveal);
+															if reveal.clicked() {
+																media = true;
+															}
+														}
+														if !concealed
+															|| !crate::embeds::has_embed_spoilers(
+																message,
+															) {
+															let invite_top = ui.cursor().top();
+															crate::invites::show(
+																ui,
+																message,
+																state,
+																avatars,
+																&mut self.invite_requests,
+																&mut self.invite_action,
+															);
+															surface.exclude(
+																egui::Rect::from_min_max(
+																	egui::pos2(
+																		ui.max_rect().left(),
+																		invite_top,
+																	),
+																	egui::pos2(
+																		ui.max_rect().right(),
+																		ui.min_rect().bottom(),
+																	),
+																),
+															);
+															let embed_top = ui.cursor().top();
+															let poll = message
+																.reply_to
+																.filter(|_| message.kind == 46);
+															if crate::embeds::poll_result(
+																ui,
+																message,
+																poll.is_some_and(|id| {
+																	state.can_open_reply_target(id)
+																}),
+															) && let Some(poll) = poll
+															{
+																self.request_reply_target(poll);
+															}
+															if let Some(gif) = crate::embeds::show(
+																ui,
+																message,
+																&mut self.formatted,
+																avatars,
+																&mut self.opening,
+																&mut self.download,
+																profile,
+																state,
+																crate::design::MessageCardSurface::Conversation,
+																self.hide_media_links,
+															) {
+																self.gif_favorite = Some(gif);
+															}
+															surface.exclude(
+																egui::Rect::from_min_max(
+																	egui::pos2(
+																		ui.max_rect().left(),
+																		embed_top,
+																	),
+																	egui::pos2(
+																		ui.max_rect().right(),
+																		ui.min_rect().bottom(),
+																	),
+																),
+															);
+														}
+													},
+												);
+												if blur_nsfw {
+													let media_rect = egui::Rect::from_min_max(
+														egui::pos2(
+															media_scope.response.rect.left(),
+															media_top,
+														),
+														media_scope.response.rect.max,
+													);
+													if media_rect.height() >= 8.0
+														&& media_rect.width() >= 24.0
+													{
+														let hovered =
+															ui.rect_contains_pointer(media_rect);
+														ui.ctx().data_mut(|d| {
+															d.insert_temp(nsfw_hover_id, hovered);
+														});
+														if hovered != nsfw_hovered_prev {
+															ui.ctx().request_repaint();
+														}
+														if !hovered {
+															let cover = egui::Color32::from_rgba_unmultiplied(
+																colors.raised.r(),
+																colors.raised.g(),
+																colors.raised.b(),
+																246,
+															);
+															ui.painter().rect_filled(
+																media_rect, 8.0, cover,
+															);
+															ui.painter().rect_stroke(
+																media_rect,
+																8.0,
+																egui::Stroke::new(
+																	1.0,
+																	colors.border,
+																),
+																egui::StrokeKind::Inside,
+															);
+															let label =
+																"NSFW — Click or hover to reveal";
+															let font = egui::FontId::new(
+																12.5,
+																crate::design::medium_family(
+																	ui.ctx(),
+																),
+															);
+															let galley =
+																ui.painter().layout_no_wrap(
+																	label.to_owned(),
+																	font,
+																	colors.text_strong,
+																);
+															let pill_size = egui::vec2(
+																(galley.size().x + 36.0)
+																	.min(media_rect.width() - 8.0)
+																	.max(28.0),
+																28.0,
+															);
+															let pill = egui::Rect::from_center_size(
+																media_rect.center(),
+																pill_size,
+															);
+															ui.painter().rect_filled(
+																pill,
+																14.0,
+																colors.base,
+															);
+															ui.painter().rect_stroke(
+																pill,
+																14.0,
+																egui::Stroke::new(
+																	1.0,
+																	colors.border,
+																),
+																egui::StrokeKind::Inside,
+															);
+															let icon_rect =
+																egui::Rect::from_center_size(
+																	egui::pos2(
+																		pill.left() + 14.0,
+																		pill.center().y,
+																	),
+																	egui::Vec2::splat(14.0),
+																);
+															crate::icons::paint(
+																ui.painter(),
+																crate::icons::Icon::EyeSlash,
+																icon_rect,
+																colors.muted,
+															);
+															if pill_size.x > 40.0 {
+																ui.painter().galley(
+																	egui::pos2(
+																		icon_rect.right() + 6.0,
+																		pill.center().y
+																			- galley.size().y * 0.5,
+																	),
+																	galley,
+																	colors.text_strong,
+																);
+															}
+															let overlay = ui
+																.interact(
+																	media_rect,
+																	egui::Id::unique((
+																		"nsfw-media-cover",
+																		state.generation,
+																		id,
+																	)),
+																	egui::Sense::click(),
+																)
+																.on_hover_cursor(
+																	egui::CursorIcon::PointingHand,
+																);
+															surface.keep(&overlay);
+															if overlay.clicked() {
+																insert_bounded_id(
+																	&mut self.nsfw_revealed,
+																	id,
+																);
+																ui.ctx().request_repaint();
+															}
+														}
+													}
+												}
 											}
 											if before != (text, media) {
 												if text == 0 && !media {
@@ -4706,16 +4941,21 @@ impl TimelineView {
 								.channel(message.channel)
 								.and_then(|channel| discord_url(channel, Some(id)));
 							let translate = translatable(message);
-							let buttons = if shift {
-								4 + usize::from(link.is_some())
-									+ usize::from(can_mark_unread)
-									+ usize::from(can_pin) + usize::from(translate)
-									+ usize::from(own) + usize::from(can_delete)
-							} else {
-								(if react { 4 } else { 1 })
-									+ 2 + usize::from(translate)
-									+ usize::from(own)
-							};
+							let hide_media_action = crate::power_modules::enabled(
+								ui.ctx(),
+								model::PowerModuleId::HideMedia,
+							) && message_has_media(message);
+							let buttons =
+								if shift {
+									4 + usize::from(link.is_some())
+										+ usize::from(can_mark_unread) + usize::from(can_pin)
+										+ usize::from(translate) + usize::from(hide_media_action)
+										+ usize::from(own) + usize::from(can_delete)
+								} else {
+									(if react { 4 } else { 1 })
+										+ 2 + usize::from(translate) + usize::from(hide_media_action)
+										+ usize::from(own)
+								};
 							let width = buttons as f32 * 30.0;
 							let toolbar_rect = egui::Rect::from_min_size(
 								egui::pos2(
@@ -4925,6 +5165,22 @@ impl TimelineView {
 							{
 								self.quick_delete = Some((message.channel, id));
 							}
+							if hide_media_action
+								&& action_button(
+									&mut toolbar,
+									crate::icons::Icon::EyeSlash,
+									if self.hidden_media.contains(&id) {
+										"Show Media"
+									} else {
+										"Hide Media"
+									},
+								)
+								.clicked()
+							{
+								toggle_bounded_id(&mut self.hidden_media, id);
+								self.heights.remove(&id);
+								toolbar.ctx().request_repaint();
+							}
 							let popup_id = egui::Id::unique(("message-menu", state.generation, id));
 							if keyboard_menu {
 								self.keyboard_menu_row = Some(id);
@@ -4971,6 +5227,8 @@ impl TimelineView {
 							{
 								popup = popup.at_pointer_fixed();
 							}
+							let mut toggle_hide_media = false;
+							let is_media_hidden = self.hidden_media.contains(&id);
 							message_actions(
 								popup,
 								(
@@ -4978,6 +5236,8 @@ impl TimelineView {
 									link.as_deref(),
 									&self.extension_actions,
 									&mut self.extension_request,
+									hide_media_action
+										.then_some((is_media_hidden, &mut toggle_hide_media)),
 								),
 								(own, can_reply, can_edit, can_delete),
 								(
@@ -5007,6 +5267,11 @@ impl TimelineView {
 										(reaction.emoji.clone(), &mut self.reaction_users)
 									}),
 							);
+							if toggle_hide_media {
+								toggle_bounded_id(&mut self.hidden_media, id);
+								self.heights.remove(&id);
+								toolbar.ctx().request_repaint();
+							}
 							self.toolbar = Some((id, toolbar_rect));
 						}
 					}
@@ -6151,6 +6416,7 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -6422,6 +6688,7 @@ mod tests {
 			state.channels = vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -6789,7 +7056,7 @@ mod tests {
 						let menu = action_button(ui, crate::icons::Icon::More, "More");
 						message_actions(
 							egui::Popup::menu(&menu),
-							(&message, None, &[], &mut None),
+							(&message, None, &[], &mut None, None),
 							(own, true, true, can_delete),
 							(None, None, &mut reply),
 							(&mut editing, &mut edit_started),
@@ -7483,6 +7750,7 @@ mod tests {
 					channel: Some(model::Channel {
 						user_limit: None,
 						slowmode: 0,
+						nsfw: false,
 						id: thread,
 						guild: Some(Id(10)),
 						parent_id: Some(parent),
@@ -8225,6 +8493,7 @@ mod tests {
 				channels: vec![model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(20),
 					guild: None,
 					parent_id: None,
@@ -8360,6 +8629,7 @@ mod tests {
 			.map(|(id, guild)| model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(id),
 				guild: Some(Id(guild)),
 				parent_id: None,
@@ -8640,6 +8910,7 @@ mod tests {
 				channels: vec![model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(20),
 					guild: None,
 					parent_id: None,
@@ -8742,6 +9013,7 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -8848,6 +9120,7 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -9090,6 +9363,7 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(20),
 				guild: None,
 				parent_id: None,
@@ -10316,6 +10590,7 @@ mod tests {
 		state.channels.push(model::Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: Id(4),
 			guild: Some(Id(5)),
 			name: "a".into(),
@@ -10409,6 +10684,7 @@ mod tests {
 			event: client_core::Event::ChannelChanged(model::ChannelPatch {
 				user_limit: model::Patch::Absent,
 				slowmode: model::Patch::Absent,
+				nsfw: model::Patch::Absent,
 				id: Id(4),
 				name: model::Patch::Value("a-much-longer-channel-reference".into()),
 				last_message: model::Patch::Absent,
@@ -11020,6 +11296,7 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(channel),
 				guild: None,
 				parent_id: None,

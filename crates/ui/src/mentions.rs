@@ -1685,6 +1685,7 @@ mod tests {
 			state.channels.push(model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				last_message: None,
 				id: Id(1),
 				guild,
@@ -1984,6 +1985,7 @@ mod tests {
 		Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: Id(id),
 			guild,
 			kind,

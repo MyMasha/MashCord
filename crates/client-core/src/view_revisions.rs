@@ -97,6 +97,7 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(1),
 				guild: Some(Id(10)),
 				parent_id: None,

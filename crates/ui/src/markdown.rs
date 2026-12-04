@@ -4051,6 +4051,7 @@ mod tests {
 			let mut channel = model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(10),
 				guild: Some(Id(20)),
 				kind: 0,
@@ -5001,6 +5002,7 @@ mod tests {
 		.map(|(id, kind, guild)| model::Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: Id(id),
 			kind,
 			guild,
@@ -6399,6 +6401,7 @@ mod tests {
 				let channels = [model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					id: Id(2),
 					kind: 2,
 					guild: Some(Id(1)),
@@ -6796,6 +6799,7 @@ mod tests {
 		let channels = [model::Channel {
 			user_limit: None,
 			slowmode: 0,
+			nsfw: false,
 			id: Id(2),
 			kind: 0,
 			guild: Some(Id(1)),

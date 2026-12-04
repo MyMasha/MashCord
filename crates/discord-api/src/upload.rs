@@ -208,6 +208,17 @@ impl Source {
 	pub fn wire_filename(&self) -> String {
 		model::wire_attachment_filename(&self.filename, self.spoiler)
 	}
+	/// Replaces the outgoing filename with a randomized alphanumeric name while preserving
+	/// the original extension and spoiler state.
+	pub fn anonymise_filename(&mut self, random: &[u8; 8]) {
+		if self.filename.starts_with(model::SPOILER_PREFIX) {
+			self.spoiler = true;
+		}
+		self.filename = model::anonymise_upload_filename(&self.filename, false, random);
+		if let Some(stripped) = self.filename.strip_prefix(model::SPOILER_PREFIX) {
+			self.filename = stripped.to_owned();
+		}
+	}
 	pub fn spoiler(&self) -> bool {
 		self.spoiler
 	}
@@ -1173,6 +1184,7 @@ mod tests {
 						message_count: None,
 						user_limit: None,
 						slowmode: 0,
+						nsfw: false,
 					}],
 					selected: Some(model::Id(1)),
 					auth: client_core::auth::AuthState::Authenticated,

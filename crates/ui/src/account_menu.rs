@@ -137,9 +137,12 @@ impl MessagingUi {
 		self.own_presence.custom_status = presence.custom_status;
 	}
 
-	/// The status to show the owner: Idle while inactivity applies to an Online choice.
+	/// The status to show the owner: Do Not Disturb while AutoDndWhilePlaying is active,
+	/// or Idle while inactivity applies to an Online choice.
 	pub fn shown_presence_status(&self) -> PresenceStatus {
-		if self.auto_idle_active && self.own_presence.status == PresenceStatus::Online {
+		if self.auto_dnd_active && self.own_presence.status != PresenceStatus::Invisible {
+			PresenceStatus::DoNotDisturb
+		} else if self.auto_idle_active && self.own_presence.status == PresenceStatus::Online {
 			PresenceStatus::Idle
 		} else {
 			self.own_presence.status

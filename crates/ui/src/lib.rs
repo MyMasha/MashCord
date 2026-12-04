@@ -84,6 +84,7 @@ mod pending;
 mod post_menu;
 pub mod power_modules;
 mod preload;
+pub mod privacy_tools;
 mod profiles;
 mod rtl;
 mod slash_builtin;
@@ -609,6 +610,11 @@ pub struct MessagingUi {
 	pub idle_timeout_status: &'static str,
 	/// Set while system inactivity shows this session as Idle; display only, never saved.
 	pub auto_idle_active: bool,
+	/// Set while AutoDndWhilePlaying suppresses alerts during a detected game session.
+	pub auto_dnd_active: bool,
+	/// Session-only override when the user clicks Disable on the Streamer Mode banner
+	/// while screen sharing with `StreamerModeOnStream` active.
+	streamer_mode_stream_dismissed: bool,
 	pub notification_options: model::notification_preferences::Device,
 	pub notification_preview: Option<model::notification_preferences::Sound>,
 	pub notification_sound_status: &'static str,
@@ -3305,10 +3311,20 @@ impl MessagingUi {
 				Some((state.generation, channel, assets, draft.to_owned()));
 			return;
 		}
-		let original_draft = if self.convert_emoticons {
+		let clear_urls = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::ClearUrls);
+		let original_draft = if self.convert_emoticons || clear_urls {
 			state.drafts.get_mut(&channel).map(|draft| {
-				let converted = emoticons::convert(draft);
-				std::mem::replace(draft, converted)
+				let mut transformed = if self.convert_emoticons {
+					emoticons::convert(draft)
+				} else {
+					draft.clone()
+				};
+				if clear_urls {
+					transformed = privacy_tools::clear_urls(&transformed);
+				}
+				std::mem::replace(draft, transformed)
 			})
 		} else {
 			None
@@ -4146,6 +4162,14 @@ impl MessagingUi {
                                 } else if self.upload_busy || !state.can_send(channel) {
                                     state.status = "Sending is unavailable with the current connection or permissions";
                                 } else {
+                                    let url = if self
+                                        .power_modules
+                                        .is_enabled(model::PowerModuleId::ClearUrls)
+                                    {
+                                        privacy_tools::clear_urls(&url)
+                                    } else {
+                                        url
+                                    };
                                     let saved = state.drafts.insert(channel, url);
                                     let command = state.prepare_send();
                                     match saved {
@@ -4462,8 +4486,11 @@ impl MessagingUi {
                                 self.clear_draft(state, channel);
                             } else {
                                 self.draft_changes.push(channel);
-                                // Tell the conversation, as the official client does.
+                                // Tell the conversation, as the official client does, unless SilentTyping is on.
                                 if edit.changed()
+                                    && !self
+                                        .power_modules
+                                        .is_enabled(model::PowerModuleId::SilentTyping)
                                     && let Some(command) =
                                         state.prepare_typing(channel, std::time::Instant::now())
                                 {
@@ -5033,11 +5060,74 @@ impl MessagingUi {
 	pub fn take_power_modules_changed(&mut self) -> Option<model::PowerModulesConfig> {
 		std::mem::take(&mut self.power_modules_changed).then(|| (*self.power_modules).clone())
 	}
+	/// Returns whether Streamer Mode is active right now (either explicitly switched on or
+	/// automatically activated by `StreamerModeOnStream` while screen sharing).
+	pub fn streamer_mode_active(&self) -> bool {
+		self.power_modules
+			.is_enabled(model::PowerModuleId::StreamerMode)
+			|| (self.screen.sharing
+				&& !self.streamer_mode_stream_dismissed
+				&& self
+					.power_modules
+					.is_enabled(model::PowerModuleId::StreamerModeOnStream))
+	}
+	fn streamer_mode_banner(&mut self, ui: &mut egui::Ui) {
+		let colors = design::palette(ui);
+		let banner_fill = design::mix(colors.accent, colors.base, 0.25);
+		egui::Panel::top("streamer-mode-banner")
+			.show_separator_line(false)
+			.frame(
+				egui::Frame::new()
+					.fill(banner_fill)
+					.inner_margin(egui::Margin::symmetric(14, 6)),
+			)
+			.show(ui, |ui| {
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = 8.0;
+					icons::inline(ui, icons::Icon::ShieldWarning, 16.0, colors.accent_text);
+					ui.label(
+						design::semibold(ui, "Streamer Mode Enabled", 13.0)
+							.color(colors.accent_text),
+					);
+					ui.label(
+						RichText::new("Invites, personal details and notifications are hidden.")
+							.size(12.0)
+							.color(colors.accent_text.gamma_multiply(0.86)),
+					);
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						let disable = ui.add(
+							egui::Button::new(
+								design::medium(ui, "Disable", 12.0).color(colors.accent_text),
+							)
+							.fill(colors.accent_text.gamma_multiply(0.18))
+							.stroke(egui::Stroke::new(
+								1.0,
+								colors.accent_text.gamma_multiply(0.35),
+							))
+							.corner_radius(6),
+						);
+						if disable.clicked() {
+							self.set_power_module_enabled(
+								model::PowerModuleId::StreamerMode,
+								false,
+							);
+							if self.screen.sharing {
+								self.streamer_mode_stream_dismissed = true;
+							}
+						}
+					});
+				});
+			});
+	}
 	/// Draws one frame of the signed-in client and returns the commands it produced for the
 	/// service layer.
 	pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State) -> Vec<Command> {
 		interface_tweaks::publish(ui.ctx(), &self.interface_tweaks);
 		power_modules::publish(ui.ctx(), &self.power_modules);
+		if !self.screen.sharing {
+			self.streamer_mode_stream_dismissed = false;
+		}
+		privacy_tools::publish_streamer_mode(ui.ctx(), self.streamer_mode_active());
 		rtl::scope(
 			ui.ctx(),
 			state.generation,
@@ -5368,6 +5458,9 @@ impl MessagingUi {
 			.map_or_else(|| language.text("direct-messages"), |g| g.name.clone());
 		if self.shows_title_bar() {
 			self.title_bar(ui, state, &mut commands, &title);
+		}
+		if self.streamer_mode_active() && !self.is_voice_fullscreen() {
+			self.streamer_mode_banner(ui);
 		}
 		// Server rail and channel list share one resizable column so the account card can
 		// span both, like Discord's bottom-left user pill.
@@ -7508,6 +7601,7 @@ mod composer_tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(10),
 				guild: None,
 				parent_id: None,
@@ -9567,6 +9661,7 @@ mod composer_tests {
 			state.channels.push(model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				id: Id(11),
 				guild: None,
 				kind: 1,
@@ -9642,6 +9737,7 @@ mod composer_tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				last_message: None,
 				id: Id(1),
 				guild: Some(Id(2)),
@@ -9837,6 +9933,7 @@ mod composer_tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				last_message: None,
 				id: Id(1),
 				guild: None,
@@ -10240,6 +10337,7 @@ mod composer_tests {
 				channels: vec![model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					nsfw: false,
 					last_message: None,
 					id: Id(1),
 					guild,
@@ -10732,6 +10830,7 @@ mod composer_tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				nsfw: false,
 				last_message: None,
 				id: Id(1),
 				guild: None,

@@ -382,6 +382,8 @@ pub struct Channel {
 	pub user_limit: Option<u16>,
 	/// Seconds a member waits between messages here; zero when slowmode is off.
 	pub slowmode: u16,
+	/// Age-restricted (NSFW) channel flag reported by Discord.
+	pub nsfw: bool,
 	/// Forum tags offered by a forum or media channel, or applied to one of its posts.
 	pub tags: Option<Box<forum::Tags>>,
 }
@@ -413,6 +415,8 @@ pub struct ChannelPatch {
 	pub user_limit: Patch<u16>,
 	/// Null arrives as a zero value.
 	pub slowmode: Patch<u16>,
+	/// Age-restricted (NSFW) channel flag update.
+	pub nsfw: Patch<bool>,
 	/// Channel updates carry whole objects, so present tags replace the known ones.
 	pub tags: Patch<Box<forum::Tags>>,
 }
