@@ -88,8 +88,8 @@ pub(super) struct Screen {
 	status: Cow<'static, str>,
 	/// Outcome to state once as a toast on the next poll; the stage keeps no status line.
 	toast: Option<(ui::design::Level, Cow<'static, str>)>,
-	/// Last viewer count Discord reported for the own stream, and a cue waiting for `poll`.
-	viewers: Option<(Context, u16)>,
+	/// Last viewer count and bounded viewer IDs Discord reported for the own stream.
+	viewers: Option<(Context, u16, Vec<Id>)>,
 	viewer_cue: bool,
 	share_cued: bool,
 }
@@ -230,14 +230,15 @@ impl Screen {
 				}
 			}
 			screen::Event::Failed(message) => self.fail(*message),
-			screen::Event::Viewers(count) => {
+			screen::Event::Viewers { count, ids } => {
 				// As in Discord: chime when this stream gains a viewer while it had at most 25.
 				let previous = self
 					.viewers
-					.filter(|(context, _)| *context == incoming)
-					.map_or(0, |(_, count)| count);
+					.as_ref()
+					.filter(|(context, _, _)| *context == incoming)
+					.map_or(0, |(_, count, _)| *count);
 				self.viewer_cue |= self.live.is_some() && *count > previous && previous <= 25;
-				self.viewers = Some((incoming, *count));
+				self.viewers = Some((incoming, *count, ids.clone()));
 			}
 		}
 	}
@@ -265,6 +266,8 @@ impl Screen {
 			ui.screen.request = None;
 			ui.screen.busy = false;
 			ui.screen.sharing = false;
+			ui.screen.viewers = 0;
+			ui.screen.viewer_ids.clear();
 			ui.screen.supported = false;
 			ui.screen.preview = None;
 			ui.screen.preview_paused = false;
@@ -482,6 +485,18 @@ impl Screen {
 			.live
 			.as_ref()
 			.is_some_and(|live| live.worker.captured());
+		if let Some(live) = &self.live
+			&& let Some((context, count, ids)) = &self.viewers
+			&& *context == live.context
+		{
+			ui.screen.viewers = *count;
+			if ui.screen.viewer_ids != *ids {
+				ui.screen.viewer_ids.clone_from(ids);
+			}
+		} else {
+			ui.screen.viewers = 0;
+			ui.screen.viewer_ids.clear();
+		}
 		// The worker is live while the Linux system picker is still open.
 		if self
 			.live

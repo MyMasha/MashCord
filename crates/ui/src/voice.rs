@@ -16,6 +16,84 @@ use model::{
 /// Local mutes share the 64 per-user volume slots sent to the mixer.
 const MAX_USER_MUTES: usize = 64;
 
+/// Maximum number of retained voice join/leave/switch/mute/deafen events in [`VoiceChannelLogState`].
+pub(crate) const MAX_VOICE_LOG_ENTRIES: usize = 200;
+
+/// Voice state transition recorded by `PowerModuleId::VoiceChannelLog`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VoiceLogKind {
+	Joined,
+	Left,
+	Switched,
+	Muted,
+	Unmuted,
+	Deafened,
+	Undeafened,
+}
+
+impl VoiceLogKind {
+	pub(crate) const fn label(self) -> &'static str {
+		match self {
+			Self::Joined => "Joined",
+			Self::Left => "Left",
+			Self::Switched => "Switched",
+			Self::Muted => "Muted",
+			Self::Unmuted => "Unmuted",
+			Self::Deafened => "Deafened",
+			Self::Undeafened => "Undeafened",
+		}
+	}
+}
+
+/// One timestamped voice event stored in the bounded ring buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VoiceLogEntry {
+	pub timestamp: String,
+	pub user_name: String,
+	pub channel_name: String,
+	pub kind: VoiceLogKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VoiceParticipantSnapshot {
+	name: String,
+	muted: bool,
+	deafened: bool,
+}
+
+/// Bounded in-memory voice event log (`VecDeque` capped at [`MAX_VOICE_LOG_ENTRIES`]).
+#[derive(Default)]
+pub(crate) struct VoiceChannelLogState {
+	pub open: bool,
+	pub entries: std::collections::VecDeque<VoiceLogEntry>,
+	tracked_channel: Option<Id>,
+	snapshot: std::collections::BTreeMap<Id, VoiceParticipantSnapshot>,
+}
+
+impl VoiceChannelLogState {
+	/// Appends an entry while strictly enforcing the [`MAX_VOICE_LOG_ENTRIES`] ring buffer cap.
+	pub(crate) fn push_entry(&mut self, entry: VoiceLogEntry) {
+		while self.entries.len() >= MAX_VOICE_LOG_ENTRIES {
+			self.entries.pop_front();
+		}
+		self.entries.push_back(entry);
+	}
+
+	pub(crate) fn clear(&mut self) {
+		self.entries.clear();
+	}
+
+	pub(crate) fn reset_tracking(&mut self) {
+		self.tracked_channel = None;
+		self.snapshot.clear();
+	}
+}
+
+fn current_voice_log_timestamp() -> String {
+	let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+	format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second())
+}
+
 pub(super) struct VoiceDrag(pub Id, pub Id, pub Id);
 
 pub(super) struct CallSwitch {
@@ -1109,14 +1187,36 @@ impl MessagingUi {
 		}
 	}
 
+	/// Effective per-user volume ceiling: up to `config.volume_booster_max_percent` (200..=500%)
+	/// when `PowerModuleId::VolumeBooster` is enabled, or Discord's standard 200% when disabled.
+	pub(crate) fn user_volume_max_percent(&self) -> u16 {
+		if self
+			.power_modules
+			.is_enabled(model::PowerModuleId::VolumeBooster)
+		{
+			self.power_modules.volume_booster_max_percent.clamp(
+				model::power_modules::DEFAULT_VOLUME_BOOSTER_PERCENT,
+				model::power_modules::MAX_VOLUME_BOOSTER_PERCENT,
+			)
+		} else {
+			200
+		}
+	}
+
 	/// Fixed session overrides; zero IDs are unused slots. A locally muted speaker is mixed at
 	/// zero gain, so unmuting restores the volume chosen for them.
 	pub fn voice_user_volumes(&self) -> [(u64, u16); 64] {
+		let max_volume = self.user_volume_max_percent();
 		let mut values = self
 			.voice_user_volumes
 			.as_deref()
 			.copied()
 			.unwrap_or([(0, 100); 64]);
+		for (id, volume) in &mut values {
+			if *id != 0 {
+				*volume = (*volume).min(max_volume);
+			}
+		}
 		for user in self.voice_user_muted.iter().copied() {
 			if let Some(slot) = values.iter_mut().find(|(id, _)| *id == user) {
 				slot.1 = 0;
@@ -1175,13 +1275,17 @@ impl MessagingUi {
 			return;
 		}
 		let mut array = [(0u64, 100u16); 64];
-		for (slot, value) in array.iter_mut().zip(values.iter().take(64)) {
-			*slot = *value;
+		for (slot, (user, volume)) in array.iter_mut().zip(values.iter().take(64)) {
+			*slot = (
+				*user,
+				(*volume).min(model::power_modules::MAX_VOLUME_BOOSTER_PERCENT),
+			);
 		}
 		self.voice_user_volumes = Some(Box::new(array));
 	}
 
 	pub(super) fn set_voice_user_volume(&mut self, user: Id, volume: u16) {
+		let volume = volume.min(model::power_modules::MAX_VOLUME_BOOSTER_PERCENT);
 		if volume == 100 {
 			if let Some(slot) = self
 				.voice_user_volumes
@@ -1268,14 +1372,19 @@ impl MessagingUi {
 					{
 						self.set_voice_user_locally_muted(entry.participant.user, !muted);
 					}
+					let max_volume = self.user_volume_max_percent();
 					let mut volume = self
 						.voice_user_volumes
 						.as_deref()
 						.and_then(|values| values.iter().find(|(user, _)| *user == id))
-						.map_or(100, |(_, volume)| *volume);
-					let changed =
-						gain_slider(ui, &mut volume, "voice-voice-participant-menu-user-volume")
-							.changed();
+						.map_or(100, |(_, volume)| (*volume).min(max_volume));
+					let changed = gain_slider_with_max(
+						ui,
+						&mut volume,
+						max_volume,
+						"voice-voice-participant-menu-user-volume",
+					)
+					.changed();
 					let reset = ui
 						.add_enabled(
 							volume != 100,
@@ -1566,10 +1675,18 @@ impl MessagingUi {
 				),
 			)
 		});
+		let double_click_voice = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::VoiceChatDoubleClick);
 		response.on_hover_text_with(|| {
 			format!(
-				"{} · View voice channel{}{}{}{}",
+				"{} · {}{}{}{}{}",
 				channel.name,
+				if double_click_voice {
+					"Open text chat · Double-click to join voice"
+				} else {
+					"View voice channel"
+				},
 				occupancy.map_or(String::new(), |(people, limit)| format!(
 					" · {people} of {limit} people"
 				)),
@@ -2887,6 +3004,14 @@ impl MessagingUi {
 		if let Some((id, image, mirror)) = video {
 			cover_image(ui, rect, id, image, mirror);
 		}
+		let full_vc_pfp = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::FullVcPfp)
+			&& video.is_none()
+			&& !frameless;
+		let full_pfp_painted = full_vc_pfp
+			&& user
+				.is_some_and(|user| self.avatars.paint_user_cover(ui, user, rect, 8, state.demo));
 		let speaking = self.is_speaking(state, entry.channel, &entry.participant);
 		let avatar_size = tile_avatar(size, frameless);
 		let ringing = inactive
@@ -2894,6 +3019,14 @@ impl MessagingUi {
 				.voice
 				.ringing(entry.channel)
 				.contains(&entry.participant.user);
+		if full_pfp_painted {
+			// Subtle dark vignette at the bottom of the tile keeps the name badge legible.
+			chrome_shade(ui, rect, (size.y * 0.48).clamp(28.0, 72.0), true, 0.85);
+			if ringing {
+				ui.painter()
+					.rect_filled(rect, 8, egui::Color32::from_black_alpha(120));
+			}
+		}
 		let offset = if compact {
 			0.0
 		} else if frameless {
@@ -2905,21 +3038,30 @@ impl MessagingUi {
 			rect.center() - egui::vec2(0.0, offset),
 			egui::Vec2::splat(avatar_size),
 		);
-		let mut avatar_ui = ui.new_child(egui::UiBuilder::new().max_rect(avatar_rect));
-		if video.is_some() {
-			avatar_ui.set_opacity(0.0);
-		} else if ringing {
-			// Only a ringing recipient keeps a faded seat before joining.
-			avatar_ui.set_opacity(0.45);
-		}
-		if ringing && video.is_none() {
-			ringing_pulse(ui, avatar_rect);
-		}
-		let avatar = if let Some(user) = user {
-			self.avatars
-				.show(&mut avatar_ui, user, avatar_size, state.demo)
+		let avatar = if full_pfp_painted {
+			ui.interact(
+				rect,
+				ui.scope_id()
+					.with(("voice-tile-full-pfp", entry.participant.user)),
+				egui::Sense::click(),
+			)
 		} else {
-			design::avatar(&mut avatar_ui, name, avatar_size)
+			let mut avatar_ui = ui.new_child(egui::UiBuilder::new().max_rect(avatar_rect));
+			if video.is_some() {
+				avatar_ui.set_opacity(0.0);
+			} else if ringing {
+				// Only a ringing recipient keeps a faded seat before joining.
+				avatar_ui.set_opacity(0.45);
+			}
+			if ringing && video.is_none() {
+				ringing_pulse(ui, avatar_rect);
+			}
+			if let Some(user) = user {
+				self.avatars
+					.show(&mut avatar_ui, user, avatar_size, state.demo)
+			} else {
+				design::avatar(&mut avatar_ui, name, avatar_size)
+			}
 		};
 		// Mute state reads as Discord's red ring plus the matching slashed glyph.
 		let shown = shown_participant(state, entry);
@@ -2938,23 +3080,37 @@ impl MessagingUi {
 		if let Some(icon) = silenced
 			&& video.is_none()
 		{
-			ui.painter().circle_stroke(
-				avatar.rect.center(),
-				avatar.rect.width() * 0.5 + 2.0,
-				egui::Stroke::new(2.0, colors.danger),
-			);
-			// The badge scales down with small avatars so it never hides the face.
-			let radius = (avatar_size * 0.2).clamp(7.0, 12.0);
-			let badge = avatar.rect.right_bottom() - egui::Vec2::splat(avatar_size * 0.14);
-			ui.painter().circle_filled(badge, radius, STAGE_FILL);
-			ui.painter()
-				.circle_filled(badge, radius - 2.0, colors.badge_fill());
-			crate::icons::paint(
-				ui.painter(),
-				icon,
-				egui::Rect::from_center_size(badge, egui::Vec2::splat(radius)),
-				egui::Color32::WHITE,
-			);
+			if full_pfp_painted {
+				if compact {
+					let badge = rect.right_bottom() - egui::Vec2::splat(11.0);
+					ui.painter().circle_filled(badge, 9.0, STAGE_FILL);
+					ui.painter().circle_filled(badge, 7.0, colors.badge_fill());
+					crate::icons::paint(
+						ui.painter(),
+						icon,
+						egui::Rect::from_center_size(badge, egui::Vec2::splat(9.0)),
+						egui::Color32::WHITE,
+					);
+				}
+			} else {
+				ui.painter().circle_stroke(
+					avatar.rect.center(),
+					avatar.rect.width() * 0.5 + 2.0,
+					egui::Stroke::new(2.0, colors.danger),
+				);
+				// The badge scales down with small avatars so it never hides the face.
+				let radius = (avatar_size * 0.2).clamp(7.0, 12.0);
+				let badge = avatar.rect.right_bottom() - egui::Vec2::splat(avatar_size * 0.14);
+				ui.painter().circle_filled(badge, radius, STAGE_FILL);
+				ui.painter()
+					.circle_filled(badge, radius - 2.0, colors.badge_fill());
+				crate::icons::paint(
+					ui.painter(),
+					icon,
+					egui::Rect::from_center_size(badge, egui::Vec2::splat(radius)),
+					egui::Color32::WHITE,
+				);
+			}
 		}
 		if silenced.is_none() && speaking {
 			if video.is_none() && frameless {
@@ -5523,6 +5679,12 @@ impl MessagingUi {
 		let colors = design::palette(ui);
 		let title = share.title.as_deref().unwrap_or("Your screen");
 		let quality = format!("{}p {}FPS", share.height, share.fps);
+		let whos_watching = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::WhosWatching);
+		let channel_id = call.channel;
+		let viewers = self.screen.viewers;
+		let viewer_ids = self.screen.viewer_ids.clone();
 		let mut stop = false;
 		egui::Frame::new()
 			.inner_margin(egui::Margin::same(8))
@@ -5549,7 +5711,7 @@ impl MessagingUi {
 						.clicked();
 						ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
 							ui.vertical(|ui| {
-								ui.spacing_mut().item_spacing.y = 0.0;
+								ui.spacing_mut().item_spacing.y = 2.0;
 								ui.add(
 									egui::Label::new(
 										design::semibold(ui, title, 15.0).color(colors.text_strong),
@@ -5557,13 +5719,25 @@ impl MessagingUi {
 									.truncate()
 									.selectable(false),
 								);
-								ui.add(
-									egui::Label::new(
-										RichText::new(quality).size(12.0).color(colors.accent),
-									)
-									.truncate()
-									.selectable(false),
-								);
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = 6.0;
+									ui.add(
+										egui::Label::new(
+											RichText::new(quality).size(12.0).color(colors.accent),
+										)
+										.truncate()
+										.selectable(false),
+									);
+									if whos_watching {
+										whos_watching_pill(
+											ui,
+											state,
+											channel_id,
+											viewers,
+											&viewer_ids,
+										);
+									}
+								});
 							});
 						});
 					});
@@ -5626,6 +5800,15 @@ impl MessagingUi {
 		} else {
 			colors.warning
 		};
+		let voice_log_enabled = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::VoiceChannelLog);
+		let whos_watching_bar = self.screen.sharing
+			&& self
+				.power_modules
+				.is_enabled(model::PowerModuleId::WhosWatching);
+		let bar_viewers = self.screen.viewers;
+		let bar_viewer_ids = self.screen.viewer_ids.clone();
 		egui::Frame::new()
 			.inner_margin(egui::Margin {
 				left: 8,
@@ -5748,6 +5931,28 @@ impl MessagingUi {
 								self.voice_mode = !voice_mode;
 								ui.ctx().request_repaint();
 							}
+							if voice_log_enabled {
+								let log_open = self.voice_channel_log.open;
+								let log_btn = pip_icon_button(
+									ui,
+									crate::icons::Icon::FileText,
+									28.0,
+									true,
+									log_open,
+									if log_open {
+										colors.accent
+									} else {
+										colors.text_strong
+									},
+									colors.hover,
+									"Voice Log",
+									"Open bounded Voice Channel Log (joins, leaves, mute & deafen events)",
+								);
+								if log_btn.clicked() {
+									self.voice_channel_log.open = !log_open;
+									ui.ctx().request_repaint();
+								}
+							}
 						}
 						ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
 							ui.vertical(|ui| {
@@ -5787,6 +5992,11 @@ impl MessagingUi {
 						});
 					});
 				});
+				if whos_watching_bar {
+					ui.horizontal(|ui| {
+						whos_watching_pill(ui, state, channel_id, bar_viewers, &bar_viewer_ids);
+					});
+				}
 				call_failure(ui, error, colors.text_strong);
 				if let Some((attempt, reason)) = reconnecting {
 					ui.add(
@@ -5944,6 +6154,261 @@ impl MessagingUi {
 		);
 		self.voice_settings_popup(&chevron, state.demo, state.voice.active.is_some(), !deafen);
 		self.mute_toggle(ui, state, commands, deafen, 32.0);
+	}
+
+	/// Observes voice state transitions in the active call/channel and appends bounded events
+	/// into `self.voice_channel_log` (capped at [`MAX_VOICE_LOG_ENTRIES`]).
+	pub(crate) fn record_voice_channel_log(&mut self, state: &State) {
+		if !self
+			.power_modules
+			.is_enabled(model::PowerModuleId::VoiceChannelLog)
+		{
+			self.voice_channel_log.open = false;
+			self.voice_channel_log.reset_tracking();
+			return;
+		}
+		let active_channel = state
+			.voice
+			.active
+			.as_ref()
+			.filter(|call| call.phase != Phase::Failed)
+			.map(|call| call.channel);
+		let Some(channel) = active_channel else {
+			if let Some(prev_channel) = self.voice_channel_log.tracked_channel.take() {
+				let channel_name = state
+					.channel(prev_channel)
+					.map_or_else(|| "Voice channel".to_owned(), |c| c.name.clone());
+				let own_name = state
+					.user
+					.as_ref()
+					.map_or_else(|| "You".to_owned(), |u| u.name.clone());
+				self.voice_channel_log.push_entry(VoiceLogEntry {
+					timestamp: current_voice_log_timestamp(),
+					user_name: own_name,
+					channel_name,
+					kind: VoiceLogKind::Left,
+				});
+				self.voice_channel_log.snapshot.clear();
+			}
+			return;
+		};
+		let channel_name = state
+			.channel(channel)
+			.map_or_else(|| "Voice channel".to_owned(), |c| c.name.clone());
+		let mut current = std::collections::BTreeMap::new();
+		for entry in stage_participants(state, channel) {
+			if inactive_recipient(state, channel, entry.participant.user) {
+				continue;
+			}
+			let (_, name) = resolve_member(state, &entry);
+			let shown = shown_participant(state, &entry);
+			current.insert(
+				entry.participant.user,
+				VoiceParticipantSnapshot {
+					name: name.to_owned(),
+					muted: shown.muted || shown.server_muted,
+					deafened: shown.deafened || shown.server_deafened,
+				},
+			);
+		}
+		let timestamp = current_voice_log_timestamp();
+		if self.voice_channel_log.tracked_channel != Some(channel) {
+			let switched = self.voice_channel_log.tracked_channel.is_some();
+			self.voice_channel_log.tracked_channel = Some(channel);
+			self.voice_channel_log.snapshot = current;
+			let own_name = state
+				.user
+				.as_ref()
+				.map_or_else(|| "You".to_owned(), |u| u.name.clone());
+			self.voice_channel_log.push_entry(VoiceLogEntry {
+				timestamp,
+				user_name: own_name,
+				channel_name,
+				kind: if switched {
+					VoiceLogKind::Switched
+				} else {
+					VoiceLogKind::Joined
+				},
+			});
+			return;
+		}
+		let previous = std::mem::replace(&mut self.voice_channel_log.snapshot, current);
+		let mut events = Vec::new();
+		for (user_id, next) in &self.voice_channel_log.snapshot {
+			match previous.get(user_id) {
+				None => {
+					events.push(VoiceLogEntry {
+						timestamp: timestamp.clone(),
+						user_name: next.name.clone(),
+						channel_name: channel_name.clone(),
+						kind: VoiceLogKind::Joined,
+					});
+				}
+				Some(prev) => {
+					if prev.muted != next.muted {
+						events.push(VoiceLogEntry {
+							timestamp: timestamp.clone(),
+							user_name: next.name.clone(),
+							channel_name: channel_name.clone(),
+							kind: if next.muted {
+								VoiceLogKind::Muted
+							} else {
+								VoiceLogKind::Unmuted
+							},
+						});
+					}
+					if prev.deafened != next.deafened {
+						events.push(VoiceLogEntry {
+							timestamp: timestamp.clone(),
+							user_name: next.name.clone(),
+							channel_name: channel_name.clone(),
+							kind: if next.deafened {
+								VoiceLogKind::Deafened
+							} else {
+								VoiceLogKind::Undeafened
+							},
+						});
+					}
+				}
+			}
+		}
+		for (user_id, prev) in &previous {
+			if !self.voice_channel_log.snapshot.contains_key(user_id) {
+				let moved_to = state
+					.voice
+					.roster
+					.iter()
+					.find(|e| e.participant.user == *user_id && e.channel != channel)
+					.and_then(|e| state.channel(e.channel))
+					.map(|c| c.name.clone());
+				let (kind, target_channel) = match moved_to {
+					Some(dest) => (VoiceLogKind::Switched, dest),
+					None => (VoiceLogKind::Left, channel_name.clone()),
+				};
+				events.push(VoiceLogEntry {
+					timestamp: timestamp.clone(),
+					user_name: prev.name.clone(),
+					channel_name: target_channel,
+					kind,
+				});
+			}
+		}
+		for event in events {
+			self.voice_channel_log.push_entry(event);
+		}
+	}
+
+	/// Renders the compact `dialog::Dialog` listing timestamped voice join/leave/mute events.
+	pub(crate) fn show_voice_channel_log_dialog(&mut self, ctx: &egui::Context) {
+		if !self.voice_channel_log.open
+			|| !self
+				.power_modules
+				.is_enabled(model::PowerModuleId::VoiceChannelLog)
+		{
+			self.voice_channel_log.open = false;
+			return;
+		}
+		let count = self.voice_channel_log.entries.len();
+		let subtitle = format!(
+			"{count} / {MAX_VOICE_LOG_ENTRIES} voice {} · session memory",
+			if count == 1 { "event" } else { "events" }
+		);
+		let mut clear_clicked = false;
+		let mut close_clicked = false;
+		let response = crate::dialog::Dialog::new("voice-channel-log-modal", "Voice Channel Log")
+			.icon(crate::icons::Icon::FileText)
+			.subtitle(subtitle)
+			.width(520.0)
+			.show(ctx, |d| {
+				d.content(|ui| {
+					let colors = design::palette(ui);
+					if self.voice_channel_log.entries.is_empty() {
+						design::empty_state(
+							ui,
+							crate::icons::Icon::Speaker,
+							"No voice events yet",
+							"Joins, leaves, channel switches, mutes and deafens appear here.",
+						);
+						return;
+					}
+					egui::ScrollArea::vertical()
+						.max_height(340.0)
+						.auto_shrink([false, false])
+						.show(ui, |ui| {
+							ui.spacing_mut().item_spacing.y = 4.0;
+							for entry in self.voice_channel_log.entries.iter().rev() {
+								let badge_color = match entry.kind {
+									VoiceLogKind::Joined => colors.positive,
+									VoiceLogKind::Left => colors.danger,
+									VoiceLogKind::Switched => colors.accent,
+									VoiceLogKind::Muted | VoiceLogKind::Deafened => colors.warning,
+									VoiceLogKind::Unmuted | VoiceLogKind::Undeafened => {
+										colors.muted
+									}
+								};
+								egui::Frame::new()
+									.fill(colors.raised)
+									.stroke(egui::Stroke::new(1.0, colors.border))
+									.corner_radius(6)
+									.inner_margin(egui::Margin::symmetric(10, 6))
+									.show(ui, |ui| {
+										ui.set_width(ui.available_width());
+										ui.horizontal(|ui| {
+											ui.spacing_mut().item_spacing.x = 8.0;
+											ui.label(
+												RichText::new(&entry.timestamp)
+													.monospace()
+													.size(11.5)
+													.color(colors.muted),
+											);
+											ui.label(
+												design::semibold(ui, entry.kind.label(), 11.5)
+													.color(badge_color),
+											);
+											ui.add(
+												egui::Label::new(
+													design::semibold(ui, &entry.user_name, 12.5)
+														.color(colors.text_strong),
+												)
+												.truncate(),
+											);
+											ui.add(
+												egui::Label::new(
+													RichText::new(format!(
+														"· {}",
+														entry.channel_name
+													))
+													.size(12.0)
+													.color(colors.muted),
+												)
+												.truncate(),
+											);
+										});
+									});
+							}
+						});
+				});
+				d.footer(|ui| {
+					if design::button(ui, "Close", design::ButtonKind::Primary).clicked() {
+						close_clicked = true;
+					}
+					if ui
+						.add_enabled_ui(!self.voice_channel_log.entries.is_empty(), |ui| {
+							design::button(ui, "Clear", design::ButtonKind::Outline)
+						})
+						.inner
+						.clicked()
+					{
+						clear_clicked = true;
+					}
+				});
+			});
+		if clear_clicked {
+			self.voice_channel_log.clear();
+		}
+		if close_clicked || response.close {
+			self.voice_channel_log.open = false;
+		}
 	}
 }
 
@@ -6740,16 +7205,102 @@ pub(super) fn participant_user(state: &State, channel: Id, user: Id) -> Option<&
 		})
 }
 
-/// Labelled percentage slider shared by the voice popout and the settings page.
-fn gain_slider(ui: &mut egui::Ui, value: &mut u16, title: &str) -> egui::Response {
+/// Crisp viewer-count pill shown while screen-sharing when `PowerModuleId::WhosWatching` is enabled.
+fn whos_watching_pill(
+	ui: &mut egui::Ui,
+	state: &State,
+	channel: Id,
+	count: u16,
+	viewer_ids: &[Id],
+) {
+	let colors = design::palette(ui);
+	let label = format!("👁 {count} watching");
+	let text_color = if count > 0 {
+		colors.text_strong
+	} else {
+		colors.muted
+	};
+	let galley = ui.painter().layout_no_wrap(
+		label.clone(),
+		egui::FontId::new(11.0, design::medium_family(ui.ctx())),
+		text_color,
+	);
+	let size = egui::vec2(galley.size().x + 12.0, 18.0);
+	let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+	let fill = if count > 0 {
+		colors.accent.gamma_multiply(0.22)
+	} else {
+		colors.base
+	};
+	let border = if count > 0 {
+		colors.accent.gamma_multiply(0.55)
+	} else {
+		colors.border
+	};
+	ui.painter().rect_filled(rect, 9, fill);
+	ui.painter().rect_stroke(
+		rect,
+		9,
+		egui::Stroke::new(1.0, border),
+		egui::StrokeKind::Inside,
+	);
+	ui.painter()
+		.galley(rect.center() - galley.size() * 0.5, galley, text_color);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
+	response.on_hover_text_with(|| {
+		if count == 0 {
+			return "No one is watching your stream yet".to_owned();
+		}
+		let mut names = Vec::new();
+		for id in viewer_ids {
+			if let Some(user) = participant_user(state, channel, *id) {
+				names.push(user.name.clone());
+			} else if let Some(entry) = state
+				.voice
+				.roster
+				.iter()
+				.find(|e| e.participant.user == *id)
+			{
+				let (_, name) = resolve_member(state, entry);
+				names.push(name.to_owned());
+			}
+		}
+		if names.is_empty() {
+			format!(
+				"{count} {} watching your stream",
+				if count == 1 { "viewer" } else { "viewers" }
+			)
+		} else {
+			let extra = usize::from(count).saturating_sub(names.len());
+			if extra > 0 {
+				format!("Watching: {} (+{extra} more)", names.join(", "))
+			} else {
+				format!("Watching: {}", names.join(", "))
+			}
+		}
+	});
+}
+
+/// Labelled percentage slider with configurable ceiling (up to 500% when `VolumeBooster` is on).
+fn gain_slider_with_max(
+	ui: &mut egui::Ui,
+	value: &mut u16,
+	max_percent: u16,
+	title: &str,
+) -> egui::Response {
 	let title = crate::i18n::translate_if_key(title);
 	ui.scope(|ui| {
 		let colors = design::palette(ui);
 		ui.spacing_mut().item_spacing.y = 4.0;
 		let label = ui.label(RichText::new(title).size(13.0).color(colors.muted));
-		design::slider(ui, value, 0..=200, "%").labelled_by(label.id)
+		design::slider(ui, value, 0..=max_percent.max(100), "%").labelled_by(label.id)
 	})
 	.inner
+}
+
+/// Labelled percentage slider shared by the voice popout and the settings page.
+fn gain_slider(ui: &mut egui::Ui, value: &mut u16, title: &str) -> egui::Response {
+	gain_slider_with_max(ui, value, 200, title)
 }
 
 fn gain_controls(ui: &mut egui::Ui, gain: &mut crate::VoiceGain) -> [egui::Response; 2] {
@@ -9147,5 +9698,112 @@ mod tests {
 			Some(Id(20)),
 			"auto-popout from sidebar preview should leave the user on their text channel"
 		);
+	}
+
+	#[test]
+	fn voice_channel_log_ring_buffer_cap_and_state_tracking() {
+		let mut log = VoiceChannelLogState::default();
+		for i in 0..250 {
+			log.push_entry(VoiceLogEntry {
+				timestamp: format!("12:00:{:02}", i % 60),
+				user_name: format!("User{i}"),
+				channel_name: "General".into(),
+				kind: VoiceLogKind::Joined,
+			});
+		}
+		assert_eq!(log.entries.len(), MAX_VOICE_LOG_ENTRIES);
+		assert_eq!(log.entries.front().unwrap().user_name, "User50");
+		assert_eq!(log.entries.back().unwrap().user_name, "User249");
+		log.clear();
+		assert!(log.entries.is_empty());
+
+		// Live state diffing: join, mute toggle, participant leave.
+		let mut state = test_support::voice_demo_state();
+		state.voice.active.as_mut().unwrap().phase = Phase::Connected;
+		let mut view = MessagingUi::default();
+		let mut cfg = model::PowerModulesConfig::default();
+		cfg.set_enabled(model::PowerModuleId::VoiceChannelLog, true);
+		view.set_power_modules(cfg);
+
+		view.record_voice_channel_log(&state);
+		assert_eq!(view.voice_channel_log.entries.len(), 1);
+		assert_eq!(view.voice_channel_log.entries[0].kind, VoiceLogKind::Joined);
+
+		// Toggle mute on an existing remote participant in the active call.
+		let active_channel = state.voice.active.as_ref().unwrap().channel;
+		let target_id = state
+			.voice
+			.roster
+			.iter()
+			.find(|e| {
+				e.channel == active_channel
+					&& state
+						.user
+						.as_ref()
+						.is_none_or(|u| u.id != e.participant.user)
+			})
+			.map(|e| e.participant.user)
+			.expect("remote participant in demo call");
+		let before_muted = state
+			.voice
+			.roster
+			.iter()
+			.find(|e| e.channel == active_channel && e.participant.user == target_id)
+			.unwrap()
+			.participant
+			.muted;
+		for entry in &mut state.voice.roster {
+			if entry.channel == active_channel && entry.participant.user == target_id {
+				entry.participant.muted = !before_muted;
+			}
+		}
+		view.record_voice_channel_log(&state);
+		assert_eq!(
+			view.voice_channel_log.entries.back().unwrap().kind,
+			if before_muted {
+				VoiceLogKind::Unmuted
+			} else {
+				VoiceLogKind::Muted
+			}
+		);
+
+		// Remove that participant from the call roster -> Left event.
+		state
+			.voice
+			.roster
+			.retain(|e| !(e.channel == active_channel && e.participant.user == target_id));
+		if let Some(call) = state.voice.active.as_mut() {
+			call.participants.retain(|p| p.user != target_id);
+		}
+		view.record_voice_channel_log(&state);
+		assert_eq!(
+			view.voice_channel_log.entries.back().unwrap().kind,
+			VoiceLogKind::Left
+		);
+	}
+
+	#[test]
+	fn volume_booster_respects_config_ceiling_and_200_default() {
+		let mut view = MessagingUi::default();
+		// Disabled by default: ceiling is 200%, and stored 400% clamps to 200% for the mixer.
+		assert_eq!(view.user_volume_max_percent(), 200);
+		view.set_voice_user_volume(Id(7), 400);
+		assert!(view.voice_user_volumes().contains(&(7, 200)));
+
+		// Enable VolumeBooster with 350% ceiling: mixer receives 350%.
+		let mut cfg = model::PowerModulesConfig::default();
+		cfg.set_enabled(model::PowerModuleId::VolumeBooster, true);
+		cfg.volume_booster_max_percent = 350;
+		view.set_power_modules(cfg.clone());
+		assert_eq!(view.user_volume_max_percent(), 350);
+		assert!(view.voice_user_volumes().contains(&(7, 350)));
+
+		// Raise ceiling to 500%: full 400% boost reaches mixer, and >500% clamps at 500%.
+		cfg.volume_booster_max_percent = 500;
+		view.set_power_modules(cfg);
+		assert_eq!(view.user_volume_max_percent(), 500);
+		assert!(view.voice_user_volumes().contains(&(7, 400)));
+		view.set_voice_user_volume(Id(9), 999);
+		assert!(view.voice_user_volumes().contains(&(9, 500)));
 	}
 }

@@ -1772,6 +1772,100 @@ impl Avatars {
 		)
 		.response
 	}
+	fn resolve_user_avatar_key(
+		&mut self,
+		ctx: &egui::Context,
+		user: &User,
+		demo: bool,
+	) -> Arc<str> {
+		self.clock += 1;
+		let avatar = user
+			.avatar
+			.as_deref()
+			.filter(|hash| model::valid_avatar_hash(hash));
+		let valid = self.avatar_keys.get(&user.id).is_some_and(|entry| {
+			entry.avatar.as_deref() == avatar
+				&& entry.discriminator == user.discriminator
+				&& entry.demo == demo
+		});
+		if !valid {
+			if self.avatar_keys.len() >= TEXTURES {
+				let oldest = *self
+					.avatar_keys
+					.iter()
+					.min_by_key(|(_, entry)| entry.used)
+					.expect("avatar key cache")
+					.0;
+				self.avatar_keys.remove(&oldest);
+			}
+			let key = if demo {
+				format!("preview-{}", user.id)
+			} else {
+				user.avatar_key()
+			};
+			self.avatar_keys.insert(
+				user.id,
+				AvatarKey {
+					avatar: avatar.map(str::to_owned),
+					discriminator: user.discriminator,
+					demo,
+					key: key.into(),
+					used: self.clock,
+				},
+			);
+		}
+		let entry = self.avatar_keys.get_mut(&user.id).expect("avatar key");
+		entry.used = self.clock;
+		let key = entry.key.clone();
+		#[cfg(any(test, feature = "demo"))]
+		if demo && !self.hold_demo_images && !self.textures.contains_key(key.as_ref()) {
+			// Original, synthetic silhouettes exercise the image path without network or assets.
+			let background = if user.id.0.is_multiple_of(2) {
+				egui::Color32::from_rgb(63, 99, 111)
+			} else {
+				egui::Color32::from_rgb(103, 86, 124)
+			};
+			let foreground = egui::Color32::from_rgb(224, 237, 227);
+			let mut image = ColorImage::filled([32, 32], background);
+			for y in 0..32_i32 {
+				for x in 0..32_i32 {
+					if (x - 16).pow(2) + (y - 11).pow(2) < 36
+						|| (x - 16).pow(2) + (y - 31).pow(2) < 121
+					{
+						image.pixels_mut()[(y * 32 + x) as usize] = foreground;
+					}
+				}
+			}
+			self.attempts
+				.insert(key.to_string(), (Instant::now(), false));
+			self.accept(ctx, key.to_string(), Some(image));
+		}
+		#[cfg(not(any(test, feature = "demo")))]
+		let _ = ctx;
+		key
+	}
+	/// Paints the user's avatar center-cropped to fill `rect` edge to edge (for `FullVcPfp`).
+	/// Returns `true` when the avatar texture was painted; `false` when still loading/unavailable.
+	pub(crate) fn paint_user_cover(
+		&mut self,
+		ui: &mut egui::Ui,
+		user: &User,
+		rect: egui::Rect,
+		radius: u8,
+		demo: bool,
+	) -> bool {
+		if !ui.is_rect_visible(rect) {
+			return false;
+		}
+		let key = self.resolve_user_avatar_key(ui.ctx(), user, demo);
+		if self.paint_fitted(ui, &key, rect, radius, true) {
+			return true;
+		}
+		if !demo {
+			self.request(key.to_string());
+		}
+		false
+	}
 	pub(crate) fn paint_user(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -1781,68 +1875,7 @@ impl Avatars {
 		demo: bool,
 	) {
 		if ui.is_rect_visible(rect) {
-			self.clock += 1;
-			let avatar = user
-				.avatar
-				.as_deref()
-				.filter(|hash| model::valid_avatar_hash(hash));
-			let valid = self.avatar_keys.get(&user.id).is_some_and(|entry| {
-				entry.avatar.as_deref() == avatar
-					&& entry.discriminator == user.discriminator
-					&& entry.demo == demo
-			});
-			if !valid {
-				if self.avatar_keys.len() >= TEXTURES {
-					let oldest = *self
-						.avatar_keys
-						.iter()
-						.min_by_key(|(_, entry)| entry.used)
-						.expect("avatar key cache")
-						.0;
-					self.avatar_keys.remove(&oldest);
-				}
-				let key = if demo {
-					format!("preview-{}", user.id)
-				} else {
-					user.avatar_key()
-				};
-				self.avatar_keys.insert(
-					user.id,
-					AvatarKey {
-						avatar: avatar.map(str::to_owned),
-						discriminator: user.discriminator,
-						demo,
-						key: key.into(),
-						used: self.clock,
-					},
-				);
-			}
-			let entry = self.avatar_keys.get_mut(&user.id).expect("avatar key");
-			entry.used = self.clock;
-			let key = entry.key.clone();
-			#[cfg(any(test, feature = "demo"))]
-			if demo && !self.hold_demo_images && !self.textures.contains_key(key.as_ref()) {
-				// Original, synthetic silhouettes exercise the image path without network or assets.
-				let background = if user.id.0.is_multiple_of(2) {
-					egui::Color32::from_rgb(63, 99, 111)
-				} else {
-					egui::Color32::from_rgb(103, 86, 124)
-				};
-				let foreground = egui::Color32::from_rgb(224, 237, 227);
-				let mut image = ColorImage::filled([32, 32], background);
-				for y in 0..32_i32 {
-					for x in 0..32_i32 {
-						if (x - 16).pow(2) + (y - 11).pow(2) < 36
-							|| (x - 16).pow(2) + (y - 31).pow(2) < 121
-						{
-							image.pixels_mut()[(y * 32 + x) as usize] = foreground;
-						}
-					}
-				}
-				self.attempts
-					.insert(key.to_string(), (Instant::now(), false));
-				self.accept(ui.ctx(), key.to_string(), Some(image));
-			}
+			let key = self.resolve_user_avatar_key(ui.ctx(), user, demo);
 			if !self.paint(ui, &key, rect, (size * 0.5) as u8) {
 				// Initials stand in only once the picture (custom or default) failed or stalled.
 				if !self.paint_loading(ui, &key, demo, rect, size * 0.5) {

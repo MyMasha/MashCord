@@ -46,7 +46,7 @@ pub struct Controls {
 	pub camera: u64,
 	pub camera_rate: model::voice_settings::CameraFrameRate,
 	pub deafened: bool,
-	/// Session-only playback percentages (0–200); zero user IDs are unused.
+	/// Session-only playback percentages (0–500); zero user IDs are unused.
 	pub user_volumes: [(u64, u16); 64],
 	/// Watched stream playback percentage, independently muted with zero.
 	pub stream_volume: u16,

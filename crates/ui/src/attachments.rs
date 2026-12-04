@@ -1169,6 +1169,176 @@ fn toolbar_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response 
 	response.on_hover_text(label)
 }
 
+fn toolbar_custom_button(
+	ui: &mut egui::Ui,
+	active: bool,
+	label: &str,
+	paint_glyph: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> egui::Response {
+	let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(32.0), Sense::click());
+	let hot = response.hovered() || response.has_focus();
+	if active {
+		ui.painter()
+			.rect_filled(rect, 6, design::palette(ui).accent.gamma_multiply(0.85));
+	} else if hot {
+		ui.painter()
+			.rect_filled(rect, 6, Color32::from_white_alpha(20));
+	}
+	let color = if active || hot {
+		Color32::WHITE
+	} else {
+		Color32::from_gray(200)
+	};
+	paint_glyph(
+		ui.painter(),
+		Rect::from_center_size(rect.center(), egui::Vec2::splat(18.0)),
+		color,
+	);
+	response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+	response.on_hover_text(label)
+}
+
+fn paint_flip_h_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
+	let c = rect.center();
+	let stroke = Stroke::new(1.5, color);
+	// Vertical mirror axis
+	painter.line_segment(
+		[
+			egui::pos2(c.x, rect.top() + 1.0),
+			egui::pos2(c.x, rect.bottom() - 1.0),
+		],
+		stroke,
+	);
+	// Left filled triangle
+	painter.add(egui::Shape::convex_polygon(
+		vec![
+			egui::pos2(rect.left() + 1.0, rect.bottom() - 3.0),
+			egui::pos2(c.x - 2.5, rect.top() + 3.0),
+			egui::pos2(c.x - 2.5, rect.bottom() - 3.0),
+		],
+		color,
+		Stroke::NONE,
+	));
+	// Right outlined triangle
+	painter.add(egui::Shape::closed_line(
+		vec![
+			egui::pos2(rect.right() - 1.0, rect.bottom() - 3.0),
+			egui::pos2(c.x + 2.5, rect.top() + 3.0),
+			egui::pos2(c.x + 2.5, rect.bottom() - 3.0),
+		],
+		stroke,
+	));
+}
+
+fn paint_flip_v_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
+	let c = rect.center();
+	let stroke = Stroke::new(1.5, color);
+	// Horizontal mirror axis
+	painter.line_segment(
+		[
+			egui::pos2(rect.left() + 1.0, c.y),
+			egui::pos2(rect.right() - 1.0, c.y),
+		],
+		stroke,
+	);
+	// Top filled triangle
+	painter.add(egui::Shape::convex_polygon(
+		vec![
+			egui::pos2(rect.left() + 3.0, c.y - 2.5),
+			egui::pos2(rect.right() - 3.0, c.y - 2.5),
+			egui::pos2(c.x, rect.top() + 1.0),
+		],
+		color,
+		Stroke::NONE,
+	));
+	// Bottom outlined triangle
+	painter.add(egui::Shape::closed_line(
+		vec![
+			egui::pos2(rect.left() + 3.0, c.y + 2.5),
+			egui::pos2(rect.right() - 3.0, c.y + 2.5),
+			egui::pos2(c.x, rect.bottom() - 1.0),
+		],
+		stroke,
+	));
+}
+
+/// Magnification factor for the `ImageZoom` hover loupe.
+const LOUPE_MAGNIFICATION: f32 = 2.5;
+/// Radius of the circular magnifying loupe in logical points.
+const LOUPE_RADIUS: f32 = 84.0;
+
+/// Paints a crisp circular 2.5x magnifying loupe centered at `pointer` sampling `texture`
+/// with the active [`crate::avatars::media::ImageTransform`].
+fn paint_magnifying_loupe(
+	ui: &egui::Ui,
+	texture: egui::TextureId,
+	image_rect: Rect,
+	bounds: Rect,
+	pointer: egui::Pos2,
+	transform: crate::avatars::media::ImageTransform,
+) {
+	if image_rect.width() <= 1.0 || image_rect.height() <= 1.0 {
+		return;
+	}
+	let radius = LOUPE_RADIUS.min(bounds.width().min(bounds.height()) * 0.35);
+	if radius < 24.0 {
+		return;
+	}
+	let cx = ((pointer.x - image_rect.left()) / image_rect.width()).clamp(0.0, 1.0);
+	let cy = ((pointer.y - image_rect.top()) / image_rect.height()).clamp(0.0, 1.0);
+	let half_w = (radius / LOUPE_MAGNIFICATION) / image_rect.width();
+	let half_h = (radius / LOUPE_MAGNIFICATION) / image_rect.height();
+
+	let painter = ui.painter().with_clip_rect(bounds);
+	// Soft backdrop ring for visual separation.
+	painter.circle_filled(pointer, radius + 3.0, Color32::from_black_alpha(180));
+
+	const SEGMENTS: usize = 36;
+	let mut mesh = egui::Mesh::with_texture(texture);
+	mesh.vertices.push(egui::epaint::Vertex {
+		pos: pointer,
+		uv: transform.sample_uv(cx, cy),
+		color: Color32::WHITE,
+	});
+	for i in 0..=SEGMENTS {
+		let angle = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+		let (sin, cos) = angle.sin_cos();
+		let pos = pointer + egui::vec2(cos * radius, sin * radius);
+		let sx = (cx + cos * half_w).clamp(0.0, 1.0);
+		let sy = (cy + sin * half_h).clamp(0.0, 1.0);
+		mesh.vertices.push(egui::epaint::Vertex {
+			pos,
+			uv: transform.sample_uv(sx, sy),
+			color: Color32::WHITE,
+		});
+		if i > 0 {
+			mesh.indices
+				.extend_from_slice(&[0, i as u32, (i + 1) as u32]);
+		}
+	}
+	painter.add(egui::Shape::mesh(mesh));
+	painter.circle_stroke(
+		pointer,
+		radius,
+		Stroke::new(2.0, Color32::from_white_alpha(230)),
+	);
+	// Subtle center crosshair dot.
+	painter.circle_filled(pointer, 2.0, Color32::from_white_alpha(180));
+	// Crisp 2.5x magnification pill pinned near the bottom edge of the loupe.
+	let tag_rect = Rect::from_center_size(
+		egui::pos2(pointer.x, pointer.y + radius - 14.0),
+		egui::vec2(38.0, 18.0),
+	);
+	painter.rect_filled(tag_rect, 9, Color32::from_black_alpha(195));
+	painter.text(
+		tag_rect.center(),
+		egui::Align2::CENTER_CENTER,
+		"2.5x",
+		egui::FontId::proportional(11.0),
+		Color32::WHITE,
+	);
+}
+
 fn toolbar_menu_item(ui: &mut egui::Ui, icon: Icon, key: &str) -> egui::Response {
 	let icon_color = design::palette(ui).text;
 	ui.add(
@@ -1452,17 +1622,46 @@ pub fn viewer(
 	let attachment = gallery[index];
 	let count = gallery.len();
 	let zoom_id = egui::Id::unique("attachment-viewer-zoom");
-	let (previous, mut zoom, mut pan) = ui.ctx().data_mut(|data| {
-		data.get_temp::<(Id, Zoom, egui::Vec2)>(zoom_id).unwrap_or((
-			current,
-			Zoom::At(Stop::Fit),
-			egui::Vec2::ZERO,
-		))
-	});
+	let (previous, mut zoom, mut pan, mut transform, mut loupe_pinned) =
+		ui.ctx().data_mut(|data| {
+			data.get_temp::<(
+				Id,
+				Zoom,
+				egui::Vec2,
+				crate::avatars::media::ImageTransform,
+				bool,
+			)>(zoom_id)
+				.unwrap_or((
+					current,
+					Zoom::At(Stop::Fit),
+					egui::Vec2::ZERO,
+					crate::avatars::media::ImageTransform::default(),
+					false,
+				))
+		});
 	if previous != current {
 		zoom = Zoom::At(Stop::Fit);
 		pan = egui::Vec2::ZERO;
+		transform = crate::avatars::media::ImageTransform::default();
+		loupe_pinned = false;
 	}
+	let image_zoom_enabled =
+		crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ImageZoom);
+	if !image_zoom_enabled {
+		loupe_pinned = false;
+	}
+	// Keyboard shortcuts for non-destructive rotation and flips (R / H / V).
+	ui.ctx().input_mut(|i| {
+		if i.consume_key(egui::Modifiers::NONE, egui::Key::R) {
+			transform.rotate_cw();
+		}
+		if i.consume_key(egui::Modifiers::NONE, egui::Key::H) {
+			transform.toggle_flip_h();
+		}
+		if i.consume_key(egui::Modifiers::NONE, egui::Key::V) {
+			transform.toggle_flip_v();
+		}
+	});
 	let size = ui.ctx().content_rect().size().max(egui::vec2(1.0, 1.0));
 	let mut close = false;
 	// Modal input capture prevents clicks and keys reaching the conversation. No dialog frame.
@@ -1492,7 +1691,13 @@ pub fn viewer(
 			} else {
 				Rect::from_center_size(full.center(), egui::vec2(1.0, 1.0))
 			};
-			let dimensions = images.media_dimensions(&attachment.media);
+			let dimensions = images.media_dimensions(&attachment.media).map(|[w, h]| {
+				if transform.swaps_axes() {
+					[h, w]
+				} else {
+					[w, h]
+				}
+			});
 			let declared = attachment.media.width > 0 && attachment.media.height > 0;
 			let pixel_edge = if let Floor::Thumbnail(Thumbnail {
 				grid: PixelGrid::Decoded,
@@ -1542,18 +1747,27 @@ pub fn viewer(
 			pan = pan.clamp(-limit, limit);
 			let zoomed = Rect::from_center_size(shown_in.center() + pan, drawn);
 			let pannable = drawn.x > shown_in.width() + 0.5 || drawn.y > shown_in.height() + 0.5;
-			let show_hint = !pannable;
-			let quality = {
+			let show_hint = !pannable && !loupe_pinned;
+			let (quality, image_rect, image_texture) = {
 				// Zoomed geometry must not enlarge and recenter the modal or its controls.
 				let mut image_ui = ui.new_child(egui::UiBuilder::new().max_rect(zoomed).layout(
 					egui::Layout::centered_and_justified(egui::Direction::TopDown),
 				));
 				let ui = &mut image_ui;
 				ui.set_clip_rect(shown_in.intersect(ui.clip_rect()));
-				let shown = images.show_media(ui, &attachment.media, drawn, demo, Surface::Viewer);
+				let shown = images.show_media_transformed(
+					ui,
+					&attachment.media,
+					drawn,
+					demo,
+					Surface::Viewer,
+					transform,
+				);
 				let image = shown.response;
 				let next_scale = framing.scale(framing.click(zoom));
-				let cursor = if pannable {
+				let cursor = if loupe_pinned {
+					egui::CursorIcon::Crosshair
+				} else if pannable {
 					egui::CursorIcon::Grab
 				} else if next_scale < framing.scale(zoom) {
 					egui::CursorIcon::ZoomOut
@@ -1581,6 +1795,7 @@ pub fn viewer(
 				if response.double_clicked() {
 					zoom = Zoom::At(Stop::Fit);
 					pan = egui::Vec2::ZERO;
+					transform = crate::avatars::media::ImageTransform::default();
 				} else if response.clicked_by(egui::PointerButton::Primary) {
 					let next = framing.click(zoom);
 					if let Some(pointer) = response.interact_pointer_pos() {
@@ -1591,14 +1806,27 @@ pub fn viewer(
 						((framing.size(zoom) - view(zoom).size()) * 0.5).max(egui::Vec2::ZERO);
 					pan = pan.clamp(-limit, limit);
 				}
-				// Zero-ID images are local viewer metadata, not service attachments.
-				if attachment.id == Id(0) {
-					embed_context_menu(&response, &attachment.media, download, demo);
-				} else {
-					media_context_menu(&response, attachment, download, opening, demo);
+				// When ImageZoom is enabled, holding right-click activates the 2.5x loupe instead
+				// of popping up the context menu.
+				if !image_zoom_enabled {
+					// Zero-ID images are local viewer metadata, not service attachments.
+					if attachment.id == Id(0) {
+						embed_context_menu(&response, &attachment.media, download, demo);
+					} else {
+						media_context_menu(&response, attachment, download, opening, demo);
+					}
 				}
-				shown.quality
+				(shown.quality, image.rect, shown.texture)
 			};
+			if image_zoom_enabled
+				&& let Some(texture) = image_texture
+				&& let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
+				&& image_rect.contains(pointer)
+				&& (loupe_pinned
+					|| ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary)))
+			{
+				paint_magnifying_loupe(ui, texture, image_rect, full, pointer, transform);
+			}
 			quality_pill(ui, shown_in, quality);
 			let link = attachment.media.url.as_deref().and_then(external_url);
 			let details = {
@@ -1644,7 +1872,9 @@ pub fn viewer(
 					if immersed {
 						return;
 					}
-					let buttons = if link.is_some() { 4.0 } else { 3.0 };
+					let buttons = 6.0
+						+ if link.is_some() { 1.0 } else { 0.0 }
+						+ if image_zoom_enabled { 1.0 } else { 0.0 };
 					let (group, _) = ui.allocate_exact_size(
 						egui::vec2(buttons * 32.0 + 8.0, 40.0),
 						Sense::hover(),
@@ -1662,6 +1892,62 @@ pub fn viewer(
 								&crate::i18n::translate("attachments-viewer-zoom-in"),
 							)
 							.clicked();
+							if image_zoom_enabled
+								&& toolbar_custom_button(
+									ui,
+									loupe_pinned,
+									"Magnifying loupe 2.5x (or hold Right-Click)",
+									|painter, rect, color| {
+										let c = rect.center() - egui::vec2(1.5, 1.5);
+										let r = 5.5;
+										painter.circle_stroke(c, r, Stroke::new(1.8, color));
+										painter.line_segment(
+											[
+												c + egui::vec2(4.0, 4.0),
+												rect.right_bottom() - egui::vec2(1.0, 1.0),
+											],
+											Stroke::new(2.0, color),
+										);
+										// Small '+' inside the lens to distinguish loupe from zoom.
+										painter.line_segment(
+											[c - egui::vec2(2.5, 0.0), c + egui::vec2(2.5, 0.0)],
+											Stroke::new(1.3, color),
+										);
+										painter.line_segment(
+											[c - egui::vec2(0.0, 2.5), c + egui::vec2(0.0, 2.5)],
+											Stroke::new(1.3, color),
+										);
+									},
+								)
+								.clicked()
+							{
+								loupe_pinned = !loupe_pinned;
+							}
+							if toolbar_button(ui, Icon::Reload, "Rotate 90° clockwise (R)")
+								.clicked()
+							{
+								transform.rotate_cw();
+							}
+							if toolbar_custom_button(
+								ui,
+								transform.flip_h,
+								"Flip horizontal (H)",
+								paint_flip_h_glyph,
+							)
+							.clicked()
+							{
+								transform.toggle_flip_h();
+							}
+							if toolbar_custom_button(
+								ui,
+								transform.flip_v,
+								"Flip vertical (V)",
+								paint_flip_v_glyph,
+							)
+							.clicked()
+							{
+								transform.toggle_flip_v();
+							}
 							let idle = !demo && !download.busy();
 							if ui
 								.add_enabled_ui(idle, |ui| {
@@ -1890,9 +2176,15 @@ pub fn viewer(
 	let result = (!close && !overlay.should_close()).then_some(current);
 	ui.ctx().data_mut(|data| {
 		if result == Some(attachment.id) {
-			data.insert_temp(zoom_id, (current, zoom, pan));
+			data.insert_temp(zoom_id, (current, zoom, pan, transform, loupe_pinned));
 		} else {
-			data.remove::<(Id, Zoom, egui::Vec2)>(zoom_id);
+			data.remove::<(
+				Id,
+				Zoom,
+				egui::Vec2,
+				crate::avatars::media::ImageTransform,
+				bool,
+			)>(zoom_id);
 		}
 	});
 	result
@@ -2673,5 +2965,55 @@ mod tests {
 		);
 		assert!(!texts.iter().any(|t| t == "SPOILER"));
 		output.drop_without_applying_deltas();
+	}
+
+	#[test]
+	fn image_viewer_transform_rotation_and_flips_preserve_uv_mapping() {
+		use crate::avatars::media::ImageTransform;
+		let mut t = ImageTransform::default();
+		assert!(t.is_identity());
+		assert!(!t.swaps_axes());
+		assert_eq!(
+			t.uv_corners(),
+			[
+				egui::pos2(0.0, 0.0),
+				egui::pos2(1.0, 0.0),
+				egui::pos2(1.0, 1.0),
+				egui::pos2(0.0, 1.0),
+			]
+		);
+
+		// 90 deg CW: swaps axes; original top-left (0,0) moves to screen top-right.
+		t.rotate_cw();
+		assert!(t.swaps_axes());
+		assert!(!t.is_identity());
+		assert_eq!(t.sample_uv(1.0, 0.0), egui::pos2(0.0, 0.0));
+		assert_eq!(t.sample_uv(0.0, 0.0), egui::pos2(0.0, 1.0));
+
+		// 180 deg CW: axes unswapped; corners inverted.
+		t.rotate_cw();
+		assert!(!t.swaps_axes());
+		assert_eq!(t.sample_uv(0.0, 0.0), egui::pos2(1.0, 1.0));
+		assert_eq!(t.sample_uv(1.0, 1.0), egui::pos2(0.0, 0.0));
+
+		// 270 deg CW -> 360 deg CW returns to identity.
+		t.rotate_cw();
+		assert!(t.swaps_axes());
+		t.rotate_cw();
+		assert!(t.is_identity());
+
+		// Horizontal flip swaps left/right UVs; vertical flip swaps top/bottom UVs.
+		t.toggle_flip_h();
+		assert_eq!(t.sample_uv(0.0, 0.0), egui::pos2(1.0, 0.0));
+		assert_eq!(t.sample_uv(1.0, 0.0), egui::pos2(0.0, 0.0));
+		t.toggle_flip_v();
+		assert_eq!(t.sample_uv(0.0, 0.0), egui::pos2(1.0, 1.0));
+		assert_eq!(t.sample_uv(1.0, 1.0), egui::pos2(0.0, 0.0));
+		// Center point (0.5, 0.5) is invariant under any rotation/flip combination.
+		assert_eq!(t.sample_uv(0.5, 0.5), egui::pos2(0.5, 0.5));
+		// Toggling both flips back returns to identity.
+		t.toggle_flip_h();
+		t.toggle_flip_v();
+		assert!(t.is_identity());
 	}
 }

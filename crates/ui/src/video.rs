@@ -41,6 +41,7 @@ pub enum VideoCommand {
 	Pause(bool),
 	Seek(f64),
 	Volume(f32),
+	Speed(f32),
 	Stop,
 }
 pub struct VideoUi {
@@ -51,6 +52,7 @@ pub struct VideoUi {
 	pub command: Option<VideoCommand>,
 	pub seen: bool,
 	pub volume: f32,
+	pub playback_speed: f32,
 	/// Latest frame; usually the desktop's GPU-converted texture, else [`Self::managed`].
 	texture: Option<egui::load::SizedTexture>,
 	/// CPU fallback texture behind [`VideoUi::accept_frame`].
@@ -93,6 +95,7 @@ impl Default for VideoUi {
 			command: None,
 			seen: false,
 			volume: 1.0,
+			playback_speed: 1.0,
 			texture: None,
 			managed: None,
 			frame: None,
@@ -110,6 +113,11 @@ impl Default for VideoUi {
 	}
 }
 impl VideoUi {
+	pub fn set_playback_speed(&mut self, speed: f32) {
+		let clamped = crate::audio::clamp_playback_speed(speed);
+		self.playback_speed = clamped;
+		self.command = Some(VideoCommand::Speed(clamped));
+	}
 	pub fn stop(&mut self) {
 		self.exit_fullscreen();
 		self.active = None;
@@ -748,6 +756,65 @@ impl VideoUi {
 				}
 			}
 			response |= screen;
+			let speed_enabled =
+				crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::MediaPlaybackSpeed);
+			if !speed_enabled && (self.playback_speed - 1.0).abs() > 0.005 {
+				self.set_playback_speed(1.0);
+			}
+			let right_edge = if speed_enabled {
+				let speed_label = crate::audio::format_playback_speed(self.playback_speed);
+				let speed_rect = egui::Rect::from_center_size(
+					egui::pos2(screen_rect.left() - 26.0, row),
+					egui::vec2(44.0, 24.0),
+				);
+				let speed_resp = ui.interact(speed_rect, id.with("speed"), egui::Sense::click());
+				let boosted = (self.playback_speed - 1.0).abs() > 0.005;
+				let fill = if boosted {
+					colors.accent.gamma_multiply(0.9)
+				} else if speed_resp.hovered() || speed_resp.has_focus() {
+					egui::Color32::from_white_alpha(44)
+				} else {
+					egui::Color32::from_white_alpha(24)
+				};
+				ui.painter().rect_filled(speed_rect, 12, fill);
+				if speed_resp.has_focus() {
+					ui.painter().rect_stroke(
+						speed_rect.expand(2.0),
+						14,
+						egui::Stroke::new(2.0, colors.accent),
+						egui::StrokeKind::Outside,
+					);
+				}
+				ui.painter().text(
+					speed_rect.center(),
+					egui::Align2::CENTER_CENTER,
+					&speed_label,
+					egui::FontId::new(11.5, crate::design::medium_family(ui.ctx())),
+					white,
+				);
+				speed_resp.widget_info(|| {
+					egui::WidgetInfo::labeled(
+						egui::Role::Button,
+						ui.is_enabled(),
+						format!("Playback speed {speed_label}"),
+					)
+				});
+				controls_focused |= speed_resp.has_focus();
+				let speed_resp = speed_resp
+					.on_hover_cursor(egui::CursorIcon::PointingHand)
+					.on_hover_text(format!(
+						"Playback speed: {speed_label} (click to cycle, right-click to reset)"
+					));
+				if speed_resp.clicked() && !context_click {
+					self.set_playback_speed(crate::audio::next_playback_speed(self.playback_speed));
+				} else if speed_resp.secondary_clicked() {
+					self.set_playback_speed(1.0);
+				}
+				response |= speed_resp;
+				speed_rect.left()
+			} else {
+				screen_rect.left()
+			};
 			// Elapsed and total time between the volume and fullscreen controls; the total
 			// is dropped first when the bar is narrow.
 			let position = seek.preview.unwrap_or(self.position);
@@ -756,7 +823,7 @@ impl VideoUi {
 			} else {
 				"--:--".into()
 			};
-			let room = screen_rect.left() - volume_rect.right() - 20.0;
+			let room = right_edge - volume_rect.right() - 20.0;
 			let font = egui::FontId::proportional(12.0);
 			let full = ui.painter().layout_no_wrap(
 				format!("{} / {total}", timestamp(position)),
@@ -1317,5 +1384,20 @@ mod tests {
 		assert!(!video.posters.contains_key(&Id(4)));
 		assert!(!video.poster_seen.contains(&Id(3)));
 		assert!(video.poster_bytes <= POSTER_BUDGET);
+	}
+
+	#[test]
+	fn video_playback_speed_clamps_and_emits_command() {
+		let mut video = VideoUi::default();
+		assert_eq!(video.playback_speed, 1.0);
+		video.set_playback_speed(2.0);
+		assert_eq!(video.playback_speed, 2.0);
+		assert!(matches!(video.command.take(), Some(VideoCommand::Speed(s)) if s == 2.0));
+		video.set_playback_speed(10.0);
+		assert_eq!(video.playback_speed, 3.0);
+		assert!(matches!(video.command.take(), Some(VideoCommand::Speed(s)) if s == 3.0));
+		video.set_playback_speed(f32::NAN);
+		assert_eq!(video.playback_speed, 1.0);
+		assert!(matches!(video.command.take(), Some(VideoCommand::Speed(s)) if s == 1.0));
 	}
 }
