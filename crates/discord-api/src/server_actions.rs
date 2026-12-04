@@ -126,10 +126,27 @@ impl DiscordApi {
 						body.insert(name.into(), value.into());
 					}
 				}
-				if options.muted.is_some() {
+				let mut requested_until = None;
+				if let Some(muted) = options.muted {
+					let seconds = if muted { options.mute_duration } else { None };
+					requested_until = seconds.map(|seconds| {
+						std::time::SystemTime::now()
+							.duration_since(std::time::UNIX_EPOCH)
+							.unwrap_or_default()
+							.as_secs() as i64 + i64::from(seconds)
+					});
+					let end = requested_until
+						.map(|until| {
+							discord_protocol::pins::format_cursor(i128::from(until) * 1_000_000_000)
+						})
+						.transpose()
+						.map_err(|_| Failure::Protocol)?;
 					body.insert(
 						"mute_config".into(),
-						serde_json::json!({"end_time":null,"selected_time_window":-1}),
+						serde_json::json!({
+							"end_time": end,
+							"selected_time_window": seconds.map_or(-1, i64::from)
+						}),
 					);
 				}
 				let bytes = self
@@ -161,7 +178,7 @@ impl DiscordApi {
 							.mute_config
 							.as_ref()
 							.and_then(|config| config.until())
-							.is_some())
+							!= requested_until)
 				{
 					return Err(Failure::Ambiguous);
 				}

@@ -82,6 +82,7 @@ impl MessagingUi {
 	/// Zoom, sidebar width, member list and visual modes: the Layout group of the Appearance page.
 	pub fn layout_settings(&mut self, ui: &mut egui::Ui, demo: bool) {
 		let mut value = self.reading_preferences;
+		let mut power_next = (*self.power_modules).clone();
 		let reset = Self::header_with_reset(
 			ui,
 			"reading-layout-settings-layout",
@@ -118,6 +119,15 @@ impl MessagingUi {
 				Some("reading-layout-settings-channel-and-conversation-list-width-in-wide-windows"),
 				&mut value.sidebar_width,
 				190..=360,
+				" px",
+			);
+			ui.add_space(10.0);
+			design::slider_row(
+				ui,
+				"Message group spacing",
+				Some("Vertical gap between message groups in logical pixels (0–24px)."),
+				&mut power_next.message_group_spacing_px,
+				0..=model::power_modules::MAX_MESSAGE_GROUP_SPACING_PX,
 				" px",
 			);
 			design::card_divider(ui);
@@ -199,6 +209,8 @@ impl MessagingUi {
 			value.sidebar_width = defaults.sidebar_width;
 			value.show_members = defaults.show_members;
 			value.show_members_dms = defaults.show_members_dms;
+			power_next.message_group_spacing_px =
+				model::power_modules::DEFAULT_MESSAGE_GROUP_SPACING_PX;
 			if self.ui_density != design::UiDensity::Default {
 				self.ui_density = design::UiDensity::Default;
 				design::set_ui_density(self.ui_density);
@@ -210,6 +222,12 @@ impl MessagingUi {
 			self.server_columns = model::DEFAULT_SERVER_COLUMNS;
 			self.custom_folder_icons.clear();
 			self.reading_save_requested = true;
+		}
+		power_next.sanitize();
+		if power_next != *self.power_modules {
+			self.power_modules = std::sync::Arc::new(power_next);
+			self.power_modules_changed = true;
+			self.sync_power_modules_runtime(ui.ctx());
 		}
 		self.reading_save_notice(ui, demo);
 		if value != self.reading_preferences {

@@ -148,6 +148,71 @@ fn format_clock(at: time::OffsetDateTime, seconds: bool, twelve: bool) -> String
 	}
 }
 
+/// Hard byte ceiling for [`format_custom`] output so arbitrary user patterns stay bounded.
+pub const MAX_CUSTOM_TIMESTAMP_BYTES: usize = 64;
+
+/// Formats `at` with a bounded strftime-style subset (`%H`, `%I`, `%M`, `%S`, `%p`, `%Y`, `%m`,
+/// `%d`, `%%`). Unknown `%` tokens are copied literally without panicking, empty patterns fall
+/// back to `%H:%M`, and output is clamped to [`MAX_CUSTOM_TIMESTAMP_BYTES`] UTF-8 bytes.
+pub fn format_custom(at: time::OffsetDateTime, format_str: &str) -> String {
+	let pattern = if format_str.trim().is_empty() {
+		model::power_modules::DEFAULT_TIMESTAMP_FORMAT
+	} else {
+		format_str
+	};
+	let mut out = String::with_capacity(pattern.len().min(MAX_CUSTOM_TIMESTAMP_BYTES));
+	let push_str_bounded = |out: &mut String, piece: &str| {
+		for ch in piece.chars() {
+			if out.len() + ch.len_utf8() > MAX_CUSTOM_TIMESTAMP_BYTES {
+				break;
+			}
+			out.push(ch);
+		}
+	};
+	let date = at.date();
+	let hour24 = at.hour();
+	let hour12 = match hour24 % 12 {
+		0 => 12,
+		h => h,
+	};
+	let mut chars = pattern.chars();
+	while let Some(ch) = chars.next() {
+		if out.len() >= MAX_CUSTOM_TIMESTAMP_BYTES {
+			break;
+		}
+		if ch != '%' {
+			if out.len() + ch.len_utf8() <= MAX_CUSTOM_TIMESTAMP_BYTES {
+				out.push(ch);
+			} else {
+				break;
+			}
+			continue;
+		}
+		let Some(spec) = chars.next() else {
+			push_str_bounded(&mut out, "%");
+			break;
+		};
+		match spec {
+			'H' => push_str_bounded(&mut out, &format!("{hour24:02}")),
+			'I' => push_str_bounded(&mut out, &format!("{hour12:02}")),
+			'M' => push_str_bounded(&mut out, &format!("{:02}", at.minute())),
+			'S' => push_str_bounded(&mut out, &format!("{:02}", at.second())),
+			'p' => push_str_bounded(&mut out, if hour24 < 12 { "AM" } else { "PM" }),
+			'Y' => push_str_bounded(&mut out, &format!("{:04}", date.year())),
+			'm' => push_str_bounded(&mut out, &format!("{:02}", u8::from(date.month()))),
+			'd' => push_str_bounded(&mut out, &format!("{:02}", date.day())),
+			'%' => push_str_bounded(&mut out, "%"),
+			other => {
+				push_str_bounded(&mut out, "%");
+				if out.len() + other.len_utf8() <= MAX_CUSTOM_TIMESTAMP_BYTES {
+					out.push(other);
+				}
+			}
+		}
+	}
+	out
+}
+
 /// Shifts `instant` to the local offset in effect at that moment; falls back to UTC.
 pub fn local(instant: time::OffsetDateTime) -> time::OffsetDateTime {
 	// Tests pin UTC so date-boundary assertions hold on every machine.
@@ -567,5 +632,32 @@ mod tests {
 			);
 		}
 		assert_eq!(super::discord_timestamp(i64::MAX, b'f'), None);
+	}
+
+	#[test]
+	fn format_custom_handles_specifiers_unknown_tokens_fallback_and_byte_cap() {
+		let pm = local_at("2026-10-14T15:04:09Z");
+		let midnight = local_at("2026-01-05T00:07:03Z");
+		assert_eq!(super::format_custom(pm, "%H:%M:%S"), "15:04:09");
+		assert_eq!(super::format_custom(pm, "%I:%M %p"), "03:04 PM");
+		assert_eq!(
+			super::format_custom(midnight, "%Y-%m-%d %I:%M:%S %p"),
+			"2026-01-05 12:07:03 AM"
+		);
+		assert_eq!(super::format_custom(pm, "%% %H:%M"), "% 15:04");
+		assert_eq!(super::format_custom(pm, "%H:%Q %Z %"), "15:%Q %Z %");
+		assert_eq!(super::format_custom(pm, ""), "15:04");
+		assert_eq!(super::format_custom(pm, "   "), "15:04");
+
+		let huge = "%Y-%m-%d %H:%M:%S ".repeat(20);
+		let capped = super::format_custom(pm, &huge);
+		assert!(capped.len() <= super::MAX_CUSTOM_TIMESTAMP_BYTES);
+		assert!(capped.starts_with("2026-10-14 15:04:09 "));
+
+		// Multi-byte UTF-8 characters must never split a code point at the 64-byte cap.
+		let utf8_long = "é".repeat(50);
+		let utf8_capped = super::format_custom(pm, &utf8_long);
+		assert_eq!(utf8_capped.len(), super::MAX_CUSTOM_TIMESTAMP_BYTES);
+		assert!(std::str::from_utf8(utf8_capped.as_bytes()).is_ok());
 	}
 }

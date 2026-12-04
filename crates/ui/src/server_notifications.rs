@@ -1,11 +1,29 @@
 //! One session-only draft; saving changes only the controls the user touched.
-use crate::{design, dialog, i18n::translate, icons};
+use crate::{design, dialog, i18n::translate, icons, local_time};
 use client_core::{Command, State, server_actions::NotificationOptions};
 use model::Id;
+
+/// Discord server mute duration presets (seconds, or `None` for indefinite).
+pub(crate) const MUTE_DURATIONS: &[(Option<u32>, &str)] = &[
+	(Some(15 * 60), "For 15 Minutes"),
+	(Some(60 * 60), "For 1 Hour"),
+	(Some(3 * 60 * 60), "For 3 Hours"),
+	(Some(8 * 60 * 60), "For 8 Hours"),
+	(Some(24 * 60 * 60), "For 24 Hours"),
+	(None, "Until I turn it back on"),
+];
+
+fn duration_label(seconds: Option<u32>) -> &'static str {
+	MUTE_DURATIONS
+		.iter()
+		.find(|(preset, _)| *preset == seconds)
+		.map_or("Until I turn it back on", |(_, label)| *label)
+}
 
 #[derive(Default)]
 pub(super) struct Editor {
 	edits: NotificationOptions,
+	mute_duration: Option<u32>,
 	submitted: bool,
 }
 impl Editor {
@@ -24,6 +42,7 @@ impl Editor {
 			// Gateway update. Errors remain visible; another write needs a new choice.
 			self.submitted = false;
 			self.edits = NotificationOptions::default();
+			self.mute_duration = None;
 		}
 		let available = state.can_update_server_notifications(guild);
 		let mut save = false;
@@ -69,12 +88,59 @@ impl Editor {
 								}
 							}
 							design::card_divider(ui);
+							let mut muted_value =
+								self.edits.muted.or(current.muted).unwrap_or(false);
+							if design::switch(
+								ui,
+								"server-notifications-mute",
+								None,
+								&mut muted_value,
+							)
+							.changed()
+							{
+								self.edits.muted = Some(muted_value);
+								if muted_value {
+									self.edits.mute_duration = self.mute_duration;
+								} else {
+									self.edits.mute_duration = None;
+									self.mute_duration = None;
+								}
+							}
+							if muted_value {
+								let selected_duration =
+									self.edits.mute_duration.or(self.mute_duration);
+								design::row(ui, "Mute duration", None, |ui| {
+									design::Select::from_id_salt("server-mute-duration")
+										.width(196.0)
+										.selected_text(duration_label(selected_duration))
+										.show_ui(ui, |ui| {
+											for &(preset, label) in MUTE_DURATIONS {
+												if ui
+													.selectable_label(
+														selected_duration == preset,
+														label,
+													)
+													.clicked()
+												{
+													self.mute_duration = preset;
+													self.edits.muted = Some(true);
+													self.edits.mute_duration = preset;
+												}
+											}
+										});
+								});
+								if self.edits.muted.is_none()
+									&& let Some(until) = state.server_mute_until(guild)
+									&& let Ok(instant) =
+										time::OffsetDateTime::from_unix_timestamp(until)
+								{
+									dialog::hint(
+										ui,
+										&format!("Muted until {}", local_time::calendar(instant)),
+									);
+								}
+							}
 							for (label, original, edit) in [
-								(
-									"server-notifications-mute",
-									current.muted,
-									&mut self.edits.muted,
-								),
 								(
 									"server-notifications-everyone",
 									current.suppress_everyone,

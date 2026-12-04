@@ -15,6 +15,12 @@ const NAVIGATION: &[KeybindAction] = &[
 	KeybindAction::SwitchConversation,
 	KeybindAction::SearchConversation,
 	KeybindAction::CloseOverlay,
+	KeybindAction::NavigateBack,
+	KeybindAction::NavigateForward,
+	KeybindAction::PreviousChannel,
+	KeybindAction::NextChannel,
+	KeybindAction::PreviousUnreadChannel,
+	KeybindAction::NextUnreadChannel,
 ];
 const MESSAGES: &[KeybindAction] = &[
 	KeybindAction::SendMessage,

@@ -540,17 +540,27 @@ fn show_inline_module_options(
 							.size(13.0)
 							.color(colors.muted),
 					);
-					if design::input(
-						ui,
-						egui::TextEdit::singleline(&mut config.codeblock_theme)
-							.char_limit(model::power_modules::MAX_CODEBLOCK_THEME_BYTES)
-							.hint_text(model::power_modules::DEFAULT_CODEBLOCK_THEME)
-							.desired_width(180.0),
-					)
-					.changed()
-					{
-						changed = true;
-					}
+					let current_label = design::CODEBLOCK_THEMES
+						.iter()
+						.find(|(key, _)| key.eq_ignore_ascii_case(&config.codeblock_theme))
+						.map_or("Default", |(_, label)| *label);
+					design::Select::from_id_salt("shiki-codeblock-theme")
+						.width(160.0)
+						.selected_text(current_label)
+						.show_ui(ui, |ui| {
+							for &(key, label) in design::CODEBLOCK_THEMES {
+								let selected = if key == "default" {
+									config.codeblock_theme.eq_ignore_ascii_case("default")
+										|| config.codeblock_theme.eq_ignore_ascii_case("auto")
+								} else {
+									config.codeblock_theme.eq_ignore_ascii_case(key)
+								};
+								if ui.selectable_label(selected, label).clicked() && !selected {
+									config.codeblock_theme = key.to_owned();
+									changed = true;
+								}
+							}
+						});
 				});
 			});
 		}

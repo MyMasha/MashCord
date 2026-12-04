@@ -62,6 +62,7 @@ pub struct TimelineView {
 	applied_compact_messages: bool,
 	pub(super) minimal_mode: bool,
 	applied_minimal_mode: bool,
+	applied_group_spacing_px: u8,
 	pub(super) gif_favorite: Option<model::Gif>,
 	pub(super) invite_requests: Vec<String>,
 	pub(super) invite_action: Option<crate::invites::Action>,
@@ -487,9 +488,31 @@ pub(crate) fn compact_header(
 }
 const GROUPED_ROW_SAVINGS: f32 = 52.0;
 
-/// Space above a new message group: cozy by default, tighter when compact spacing is on.
-pub(crate) fn group_gap(compact_messages: bool) -> i8 {
-	if compact_messages { 4 } else { 16 }
+/// Space above a new message group driven by `PowerModulesConfig::message_group_spacing_px`
+/// (`0..=24`, default `16`).
+pub(crate) fn group_gap_for(compact_messages: bool, spacing_px: u8) -> i8 {
+	let clamped = spacing_px.min(model::power_modules::MAX_MESSAGE_GROUP_SPACING_PX);
+	if compact_messages {
+		(clamped / 4) as i8
+	} else {
+		clamped as i8
+	}
+}
+
+/// Formats a message timestamp using `CustomTimestamps` when enabled, else the default header or
+/// compact clock format.
+fn message_timestamp(
+	at: time::OffsetDateTime,
+	header: bool,
+	power_cfg: &model::PowerModulesConfig,
+) -> String {
+	if power_cfg.is_enabled(model::PowerModuleId::CustomTimestamps) {
+		crate::local_time::format_custom(at, &power_cfg.custom_timestamp_format)
+	} else if header {
+		crate::local_time::header(at)
+	} else {
+		crate::local_time::clock(at)
+	}
 }
 
 fn reserved_chrome(ui: &egui::Ui, message: &Message, width: f32) -> f32 {
@@ -915,11 +938,12 @@ fn starter_row(
 	width: f32,
 ) {
 	let colors = crate::design::palette(ui);
+	let power_cfg = crate::power_modules::config(ui.ctx());
 	egui::Frame::NONE
 		.inner_margin(egui::Margin {
 			left: 16,
 			right: 16,
-			top: group_gap(false),
+			top: group_gap_for(false, power_cfg.message_group_spacing_px),
 			bottom: 6,
 		})
 		.show(ui, |ui| {
@@ -979,7 +1003,7 @@ fn starter_row(
 							);
 							let time = timestamp(message.id);
 							ui.label(
-								RichText::new(crate::local_time::header(time))
+								RichText::new(message_timestamp(time, true, &power_cfg))
 									.size(12.0)
 									.color(colors.muted),
 							)
@@ -2904,6 +2928,9 @@ impl TimelineView {
 		let text_size = egui::TextStyle::Body.resolve(ui.style()).size;
 		let font_revision = crate::fonts::revision(ui.ctx());
 		let scale = ui.ctx().pixels_per_point();
+		let group_spacing_px = crate::power_modules::config(ui.ctx())
+			.message_group_spacing_px
+			.min(model::power_modules::MAX_MESSAGE_GROUP_SPACING_PX);
 		let width_changed = (self.width - width).abs() > 1.0;
 		let content_dimensions_changed = self.text_size != text_size
 			|| self.font_revision != font_revision
@@ -2912,13 +2939,15 @@ impl TimelineView {
 			|| self.hide_blocked_messages != self.applied_hide_blocked_messages
 			|| self.hide_ignored_messages != self.applied_hide_ignored_messages
 			|| self.compact_messages != self.applied_compact_messages
-			|| self.minimal_mode != self.applied_minimal_mode;
+			|| self.minimal_mode != self.applied_minimal_mode
+			|| group_spacing_px != self.applied_group_spacing_px;
 		let dimensions_changed = width_changed || content_dimensions_changed;
 		self.applied_hide_media_links = self.hide_media_links;
 		self.applied_hide_blocked_messages = self.hide_blocked_messages;
 		self.applied_hide_ignored_messages = self.hide_ignored_messages;
 		self.applied_compact_messages = self.compact_messages;
 		self.applied_minimal_mode = self.minimal_mode;
+		self.applied_group_spacing_px = group_spacing_px;
 		// The extension tweak and the device preference are alternatives for the same filter; a
 		// plugin can only turn blocked rows off, and only the preference widens it to ignored
 		// authors.
@@ -3610,12 +3639,13 @@ impl TimelineView {
 					}
 					// Like Discord, the gap above a group sits outside the row highlight;
 					// a divider already separates the group.
+					let spacing_px = power_cfg.message_group_spacing_px;
 					let group_lift = if compact || new_day || unread_boundary {
 						0
 					} else if self.minimal_mode {
-						6
+						group_gap_for(false, spacing_px).min(6)
 					} else {
-						group_gap(false) - 2
+						group_gap_for(false, spacing_px).saturating_sub(2).max(0)
 					};
 					ui.add_space(f32::from(group_lift));
 					let colors = crate::design::palette(ui);
@@ -4077,9 +4107,10 @@ impl TimelineView {
 									let body_spacing = ui.spacing().item_spacing.x;
 									ui.spacing_mut().item_spacing.x = 8.0;
 									let time = timestamp(id);
+									let time_text = message_timestamp(time, false, &power_cfg);
 									// The time column is as wide as the widest clock, so authors
 									// line up whatever the minutes are.
-									let column = crate::local_time::widest_clocks()
+									let base_column = crate::local_time::widest_clocks()
 										.into_iter()
 										.map(|clock| {
 											ui.painter()
@@ -4091,8 +4122,23 @@ impl TimelineView {
 												.size()
 												.x
 										})
-										.fold(0.0, f32::max)
-										.ceil();
+										.fold(0.0, f32::max);
+									let column = if power_cfg
+										.is_enabled(model::PowerModuleId::CustomTimestamps)
+									{
+										ui.painter()
+											.layout_no_wrap(
+												time_text.clone(),
+												egui::FontId::proportional(12.0),
+												colors.muted,
+											)
+											.size()
+											.x
+											.max(base_column)
+											.ceil()
+									} else {
+										base_column.ceil()
+									};
 									compact_header(
 										ui,
 										ui.available_width(),
@@ -4101,7 +4147,7 @@ impl TimelineView {
 											ui.set_min_width(column);
 											let time = ui
 												.label(
-													RichText::new(crate::local_time::clock(time))
+													RichText::new(time_text)
 														.size(12.0)
 														.color(colors.muted),
 												)
@@ -4454,8 +4500,8 @@ impl TimelineView {
 												let time = timestamp(id);
 												let time = ui
 													.label(
-														RichText::new(crate::local_time::header(
-															time,
+														RichText::new(message_timestamp(
+															time, true, &power_cfg,
 														))
 														.size(12.0)
 														.color(colors.muted),
@@ -5572,7 +5618,7 @@ impl TimelineView {
 							ui.painter().text(
 								rect.center(),
 								egui::Align2::CENTER_CENTER,
-								crate::local_time::clock(time),
+								message_timestamp(time, false, &power_cfg),
 								egui::FontId::proportional(11.0),
 								colors.muted,
 							);
@@ -6152,7 +6198,10 @@ impl TimelineView {
 						pending,
 						(
 							compact,
-							group_gap(self.compact_messages),
+							group_gap_for(
+								self.compact_messages,
+								power_cfg.message_group_spacing_px,
+							),
 							self.compact_messages,
 						),
 						state,

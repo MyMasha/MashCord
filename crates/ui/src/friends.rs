@@ -462,6 +462,61 @@ impl MessagingUi {
 				});
 			});
 		ui.separator();
+		let show_active_now = ui.ctx().viewport_rect().width() >= ACTIVE_NOW_MIN_VIEWPORT
+			&& ui.available_width() >= 580.0;
+		let mut selected = None;
+		let mut join_voice = None;
+		if show_active_now {
+			let (default_w, range) = crate::split_view::clamped_pane_bounds(
+				ui.available_width(),
+				ACTIVE_NOW_MIN_WIDTH,
+				ACTIVE_NOW_MAX_WIDTH,
+				ACTIVE_NOW_DEFAULT_WIDTH,
+				320.0,
+			);
+			egui::Panel::right("friends-active-now")
+				.resizable(true)
+				.show_separator_line(!design::has_window_background(ui))
+				.default_size(default_w)
+				.size_range(range)
+				.frame(
+					egui::Frame::new()
+						.fill(colors.sidebar)
+						.inner_margin(egui::Margin::symmetric(16, 16)),
+				)
+				.show(ui, |ui| {
+					self.active_now_panel(ui, state, &mut selected, &mut join_voice);
+				});
+			egui::CentralPanel::default()
+				.frame(egui::Frame::NONE)
+				.show(ui, |ui| {
+					self.friends_body(ui, state, commands, &mut selected, &mut join_voice);
+				});
+		} else {
+			self.friends_body(ui, state, commands, &mut selected, &mut join_voice);
+		}
+		if let Some((guild_id, channel_id)) = join_voice
+			&& let Err(reason) = self.join_from_profile(state, guild_id, channel_id, commands)
+		{
+			self.toasts.push(design::Level::Error, reason);
+		}
+		if let Some(user) = selected
+			&& let Some(command) = state.open_friend_dm(user)
+		{
+			commands.push(command);
+		}
+	}
+
+	fn friends_body(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		selected: &mut Option<model::Id>,
+		join_voice: &mut Option<(model::Id, model::Id)>,
+	) {
+		let colors = design::palette(ui);
+		let language = self.language;
 		if matches!(self.friends.tab, Tab::Online | Tab::All)
 			&& state.gateway_connected
 			&& state.startup_warnings.presence
@@ -502,7 +557,7 @@ impl MessagingUi {
 			return;
 		}
 		let voice_users = profiles::voice_users(state);
-		let mut selected = None;
+		let calls_blocked = self.calls_unavailable(state);
 		egui::Frame::new()
 			.inner_margin(egui::Margin::symmetric(24, 16))
 			.show(ui, |ui| {
@@ -613,6 +668,13 @@ impl MessagingUi {
 										clients,
 									)
 								};
+								let voice_spot = restricted
+									.is_none()
+									.then(|| profiles::voice_spot(state, user.id, calls_blocked))
+									.flatten();
+								let voice_target = voice_spot.as_ref().map(|spot| {
+									(spot.guild.id, spot.channel.id, spot.blocked.clone())
+								});
 								let dm = restricted
 									.is_none()
 									.then(|| {
@@ -647,7 +709,7 @@ impl MessagingUi {
 									)
 								});
 								if can_message && response.clicked() {
-									selected = Some(user.id);
+									*selected = Some(user.id);
 								}
 								user_menu::show(
 									&response,
@@ -657,8 +719,16 @@ impl MessagingUi {
 									&mut self.profile,
 									&mut self.user_action,
 								);
-								let layout =
-									RowLayout::new(rect, if restricted.is_none() { 2 } else { 1 });
+								let extra_action_width = if voice_target.is_some() {
+									JOIN_VOICE_ROW_WIDTH + ACTION_GAP
+								} else {
+									0.0
+								};
+								let layout = RowLayout::with_extra(
+									rect,
+									if restricted.is_none() { 2 } else { 1 },
+									extra_action_width,
+								);
 								let avatar = self.avatars.show_plain(
 									&mut ui
 										.new_child(egui::UiBuilder::new().max_rect(layout.avatar)),
@@ -760,6 +830,16 @@ impl MessagingUi {
 										.layout(egui::Layout::left_to_right(egui::Align::Center)),
 								);
 								actions.spacing_mut().item_spacing.x = ACTION_GAP;
+								if let Some((guild_id, channel_id, blocked)) = voice_target {
+									let join_btn = compact_join_voice_button(
+										&mut actions,
+										blocked.as_deref(),
+										JOIN_VOICE_ROW_WIDTH,
+									);
+									if join_btn.clicked() {
+										*join_voice = Some((guild_id, channel_id));
+									}
+								}
 								if restricted.is_none() {
 									let message = actions
 										.add_enabled_ui(can_message, |ui| {
@@ -772,7 +852,7 @@ impl MessagingUi {
 										})
 										.inner;
 									if message.clicked() {
-										selected = Some(user.id);
+										*selected = Some(user.id);
 									}
 								}
 								let more = round_action(
@@ -796,12 +876,446 @@ impl MessagingUi {
 						}
 					});
 			});
-		if let Some(user) = selected
-			&& let Some(command) = state.open_friend_dm(user)
-		{
-			commands.push(command);
-		}
 	}
+
+	fn active_now_panel(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &State,
+		selected: &mut Option<model::Id>,
+		join_voice: &mut Option<(model::Id, model::Id)>,
+	) {
+		let colors = design::palette(ui);
+		let calls_blocked = self.calls_unavailable(state);
+		let entries = active_now_entries(state, calls_blocked);
+		ui.label(design::semibold(ui, "Active Now", 18.0).color(colors.text_strong));
+		ui.add_space(12.0);
+		if entries.is_empty() {
+			egui::Frame::new()
+				.fill(colors.raised)
+				.stroke(egui::Stroke::new(1.0, colors.border))
+				.corner_radius(8)
+				.inner_margin(16)
+				.show(ui, |ui| {
+					ui.set_width(ui.available_width());
+					ui.vertical_centered(|ui| {
+						ui.label(
+							design::semibold(ui, "It's quiet for now…", 15.0)
+								.color(colors.text_strong),
+						);
+						ui.add_space(6.0);
+						ui.add(
+							egui::Label::new(
+								RichText::new(
+									"When a friend starts an activity—like playing a game, listening to Spotify, or hanging out in voice—we'll show it here!",
+								)
+								.size(13.0)
+								.color(colors.muted),
+							)
+							.wrap(),
+						);
+					});
+				});
+			return;
+		}
+		egui::ScrollArea::vertical()
+			.id_salt("friends-active-now-scroll")
+			.auto_shrink([false, false])
+			.show(ui, |ui| {
+				ui.spacing_mut().item_spacing.y = 10.0;
+				for entry in &entries {
+					let Some(user) = state.friend(entry.user_id) else {
+						continue;
+					};
+					let dm = state.channels.iter().find(|c| {
+						c.guild.is_none()
+							&& c.kind == 1 && c.recipients.iter().any(|u| u.id == user.id)
+					});
+					let can_message = dm.is_some()
+						|| (!state.user_action_pending()
+							&& (state.demo
+								|| (state.gateway_connected
+									&& state.auth == client_core::auth::AuthState::Authenticated)));
+					ui.push_id(("active-now", user.id.0), |ui| {
+						egui::Frame::new()
+							.fill(colors.raised)
+							.stroke(egui::Stroke::new(1.0, colors.border))
+							.corner_radius(8)
+							.inner_margin(12)
+							.show(ui, |ui| {
+								ui.set_width(ui.available_width());
+								ui.spacing_mut().item_spacing.y = 8.0;
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = 10.0;
+									let avatar =
+										self.avatars.show_plain(ui, user, 32.0, state.demo);
+									if let Some(status) = entry.status.as_deref() {
+										profiles::presence_badge(
+											ui,
+											avatar.rect,
+											status,
+											entry.clients,
+											colors.raised,
+										);
+									}
+									ui.vertical(|ui| {
+										ui.spacing_mut().item_spacing.y = 1.0;
+										ui.add(
+											egui::Label::new(
+												design::semibold(
+													ui,
+													state.user_display_name(user),
+													14.5,
+												)
+												.color(colors.text_strong),
+											)
+											.truncate(),
+										);
+										let summary = if let Some(voice) = &entry.voice {
+											format!("In voice · {}", voice.guild_name)
+										} else if let Some(act) = &entry.activity {
+											if act.kind == 2 {
+												format!("Listening to {}", act.name)
+											} else {
+												format!("Playing {}", act.name)
+											}
+										} else {
+											String::new()
+										};
+										if !summary.is_empty() {
+											ui.add(
+												egui::Label::new(
+													RichText::new(summary)
+														.size(12.5)
+														.color(colors.muted),
+												)
+												.truncate(),
+											);
+										}
+									});
+								});
+								if let Some(voice) = &entry.voice {
+									egui::Frame::new()
+										.fill(colors.base)
+										.corner_radius(6)
+										.inner_margin(egui::Margin::symmetric(10, 8))
+										.show(ui, |ui| {
+											ui.set_width(ui.available_width());
+											ui.horizontal(|ui| {
+												ui.spacing_mut().item_spacing.x = 6.0;
+												icons::inline(
+													ui,
+													Icon::Speaker,
+													15.0,
+													colors.positive,
+												);
+												ui.add(
+													egui::Label::new(
+														design::medium(
+															ui,
+															&voice.channel_name,
+															13.5,
+														)
+														.color(colors.text_strong),
+													)
+													.truncate(),
+												);
+												ui.with_layout(
+													egui::Layout::right_to_left(
+														egui::Align::Center,
+													),
+													|ui| {
+														ui.label(
+															RichText::new(format!(
+																"{} in voice",
+																voice.participant_count
+															))
+															.size(11.5)
+															.color(colors.muted),
+														);
+													},
+												);
+											});
+										});
+								}
+								if let Some(act) = &entry.activity {
+									egui::Frame::new()
+										.fill(colors.base)
+										.corner_radius(6)
+										.inner_margin(egui::Margin::symmetric(10, 8))
+										.show(ui, |ui| {
+											ui.set_width(ui.available_width());
+											ui.horizontal(|ui| {
+												ui.spacing_mut().item_spacing.x = 6.0;
+												icons::inline(
+													ui,
+													if act.kind == 2 {
+														Icon::Spotify
+													} else {
+														Icon::GameController
+													},
+													15.0,
+													colors.positive,
+												);
+												ui.vertical(|ui| {
+													ui.spacing_mut().item_spacing.y = 1.0;
+													ui.add(
+														egui::Label::new(
+															design::medium(ui, &act.name, 13.5)
+																.color(colors.text_strong),
+														)
+														.truncate(),
+													);
+													let detail = act
+														.details
+														.as_deref()
+														.filter(|s| !s.is_empty())
+														.or_else(|| {
+															act.state
+																.as_deref()
+																.filter(|s| !s.is_empty())
+														});
+													if let Some(detail) = detail {
+														ui.add(
+															egui::Label::new(
+																RichText::new(detail)
+																	.size(12.0)
+																	.color(colors.muted),
+															)
+															.truncate(),
+														);
+													}
+												});
+											});
+										});
+								}
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = 8.0;
+									if let Some(voice) = &entry.voice {
+										let btn = compact_join_voice_button(
+											ui,
+											voice.blocked.as_deref(),
+											JOIN_VOICE_ROW_WIDTH,
+										);
+										if btn.clicked() {
+											*join_voice = Some((voice.guild_id, voice.channel_id));
+										}
+									}
+									let msg_btn = ui
+										.add_enabled_ui(can_message, |ui| {
+											active_now_action_button(
+												ui,
+												Icon::Threads,
+												"Message",
+												colors.base,
+												colors.text_strong,
+											)
+										})
+										.inner;
+									if msg_btn.clicked() {
+										*selected = Some(user.id);
+									}
+								});
+							});
+					});
+				}
+			});
+	}
+}
+
+/// Hard cap on Active Now cards built from loaded friend presence and voice state.
+const MAX_ACTIVE_NOW: usize = 64;
+const ACTIVE_NOW_MIN_VIEWPORT: f32 = 960.0;
+const ACTIVE_NOW_MIN_WIDTH: f32 = 260.0;
+const ACTIVE_NOW_MAX_WIDTH: f32 = 380.0;
+const ACTIVE_NOW_DEFAULT_WIDTH: f32 = 310.0;
+const JOIN_VOICE_ROW_WIDTH: f32 = 98.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveVoiceInfo {
+	pub guild_id: model::Id,
+	pub channel_id: model::Id,
+	pub guild_name: String,
+	pub channel_name: String,
+	pub participant_count: usize,
+	pub blocked: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveNowEntry {
+	pub user_id: model::Id,
+	pub voice: Option<ActiveVoiceInfo>,
+	pub activity: Option<model::RichActivity>,
+	pub status: Option<String>,
+	pub clients: model::ClientPlatforms,
+}
+
+/// Collects friends currently playing a game, listening to Spotify, or active in a viewable
+/// guild voice channel from already-loaded presence and voice state, bounded to [`MAX_ACTIVE_NOW`].
+pub(crate) fn active_now_entries(
+	state: &State,
+	calls_blocked: Option<&'static str>,
+) -> Vec<ActiveNowEntry> {
+	let mut entries: Vec<(String, ActiveNowEntry)> = state
+		.friends()
+		.filter_map(|user| {
+			let voice =
+				profiles::voice_spot(state, user.id, calls_blocked).map(|spot| ActiveVoiceInfo {
+					guild_id: spot.guild.id,
+					channel_id: spot.channel.id,
+					guild_name: spot.guild.name.clone(),
+					channel_name: spot.channel.name.clone(),
+					participant_count: spot.count,
+					blocked: spot.blocked,
+				});
+			let (status, _, activities, clients) = profiles::presence(state, user.id, None);
+			let shown_status = profiles::shown_status(state, user.id, status).map(str::to_owned);
+			let activity = activities.first().cloned();
+			if voice.is_none() && activity.is_none() {
+				return None;
+			}
+			Some((
+				state.user_display_name(user).to_owned(),
+				ActiveNowEntry {
+					user_id: user.id,
+					voice,
+					activity,
+					status: shown_status,
+					clients,
+				},
+			))
+		})
+		.collect();
+	entries.sort_unstable_by(|(name_a, a), (name_b, b)| {
+		b.voice
+			.is_some()
+			.cmp(&a.voice.is_some())
+			.then_with(|| name_a.cmp(name_b))
+			.then_with(|| a.user_id.cmp(&b.user_id))
+	});
+	entries.truncate(MAX_ACTIVE_NOW);
+	entries.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// Compact `>= 24px` "Join Voice" action button used in Active Now cards and friend rows.
+fn compact_join_voice_button(
+	ui: &mut egui::Ui,
+	blocked: Option<&str>,
+	width: f32,
+) -> egui::Response {
+	let colors = design::palette(ui);
+	let enabled = blocked.is_none();
+	let response = ui
+		.add_enabled_ui(enabled, |ui| {
+			let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), egui::Sense::click());
+			let hot = enabled && (response.hovered() || response.has_focus());
+			let fill = if !enabled {
+				colors.base
+			} else if hot {
+				colors.positive.linear_multiply(1.08)
+			} else {
+				colors.positive
+			};
+			let fg = if enabled {
+				colors.accent_text
+			} else {
+				colors.muted
+			};
+			let painter = ui.painter();
+			painter.rect_filled(rect, 6, fill);
+			if response.has_focus() {
+				painter.rect_stroke(
+					rect.expand(1.0),
+					7,
+					egui::Stroke::new(2.0, colors.accent),
+					egui::StrokeKind::Outside,
+				);
+			}
+			let galley = painter.layout_no_wrap(
+				"Join Voice".to_owned(),
+				egui::FontId::new(12.5, design::semibold_family(ui.ctx())),
+				fg,
+			);
+			let content_w = 14.0 + 5.0 + galley.size().x;
+			let start_x = rect.center().x - content_w * 0.5;
+			icons::paint(
+				painter,
+				Icon::Speaker,
+				egui::Rect::from_center_size(
+					egui::pos2(start_x + 7.0, rect.center().y),
+					egui::Vec2::splat(14.0),
+				),
+				fg,
+			);
+			painter.galley_with_override_text_color(
+				egui::pos2(start_x + 19.0, rect.center().y - galley.size().y * 0.5),
+				galley,
+				fg,
+			);
+			response.widget_info(|| {
+				egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Join Voice")
+			});
+			response
+		})
+		.inner;
+	if let Some(reason) = blocked {
+		response.on_disabled_hover_text(reason)
+	} else {
+		response.on_hover_text("Join Voice")
+	}
+}
+
+/// Secondary `28px` pill button used beside Join Voice inside Active Now cards.
+fn active_now_action_button(
+	ui: &mut egui::Ui,
+	icon: Icon,
+	label: &str,
+	base_fill: Color32,
+	fg: Color32,
+) -> egui::Response {
+	let colors = design::palette(ui);
+	let enabled = ui.is_enabled();
+	let font = egui::FontId::new(12.5, design::medium_family(ui.ctx()));
+	let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+	let width = (14.0 + 6.0 + galley.size().x + 20.0).max(80.0);
+	let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), egui::Sense::click());
+	let hot = enabled && (response.hovered() || response.has_focus());
+	let fill = if hot {
+		design::mix(base_fill, colors.text, 0.08)
+	} else {
+		base_fill
+	};
+	let painter = ui.painter();
+	painter.rect_filled(rect, 6, fill);
+	painter.rect_stroke(
+		rect,
+		6,
+		egui::Stroke::new(1.0, colors.border),
+		egui::StrokeKind::Inside,
+	);
+	let ink = if enabled {
+		fg
+	} else {
+		colors.muted.gamma_multiply(0.5)
+	};
+	let content_w = 14.0 + 6.0 + galley.size().x;
+	let start_x = rect.center().x - content_w * 0.5;
+	icons::paint(
+		painter,
+		icon,
+		egui::Rect::from_center_size(
+			egui::pos2(start_x + 7.0, rect.center().y),
+			egui::Vec2::splat(14.0),
+		),
+		ink,
+	);
+	painter.galley_with_override_text_color(
+		egui::pos2(start_x + 20.0, rect.center().y - galley.size().y * 0.5),
+		galley,
+		ink,
+	);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+	response
 }
 
 /// List heading aligned with the row content inset.
@@ -826,8 +1340,12 @@ struct RowLayout {
 }
 impl RowLayout {
 	fn new(rect: egui::Rect, actions: usize) -> Self {
+		Self::with_extra(rect, actions, 0.0)
+	}
+	fn with_extra(rect: egui::Rect, actions: usize, extra_width: f32) -> Self {
 		let inner = rect.shrink2(vec2(10.0, 0.0));
-		let width = actions as f32 * ACTION + actions.saturating_sub(1) as f32 * ACTION_GAP;
+		let width =
+			actions as f32 * ACTION + actions.saturating_sub(1) as f32 * ACTION_GAP + extra_width;
 		let actions = egui::Rect::from_min_max(
 			egui::pos2(inner.right() - width, rect.center().y - ACTION / 2.0),
 			egui::pos2(inner.right(), rect.center().y + ACTION / 2.0),
@@ -1303,5 +1821,145 @@ mod tests {
 			assert_eq!(friends.list, restored);
 			check_cache(&mut friends, &state);
 		}
+	}
+
+	#[test]
+	fn active_now_filters_active_friends_and_shows_only_on_wide_layout() {
+		let mut state = test_support::friends_demo_state();
+		// Pick an existing viewable guild voice channel from the demo state.
+		let (guild_id, voice_channel_id) = state
+			.channels
+			.iter()
+			.find_map(|c| {
+				c.guild
+					.filter(|_| c.kind == 2 && state.can_view(c.id))
+					.map(|g| (g, c.id))
+			})
+			.expect("demo state includes a viewable guild voice channel");
+		let friend_ids: Vec<Id> = state.friends().map(|u| u.id).collect();
+		assert!(friend_ids.len() >= 3);
+		let active_game_user = friend_ids[0];
+		let active_voice_user = friend_ids[1];
+		let quiet_user = friend_ids[2];
+
+		// Clear all friend activities first so assertions are exact.
+		let clear_updates: Vec<_> = friend_ids
+			.iter()
+			.map(|&id| client_core::presence::Update {
+				user: id,
+				avatar: Patch::Absent,
+				status: Patch::Value("online".into()),
+				custom_status: Patch::Null,
+				activities: Patch::Null,
+				clients: Patch::Absent,
+			})
+			.collect();
+		apply(&mut state, Event::DirectPresence(clear_updates));
+		state.voice.roster.clear();
+		assert!(active_now_entries(&state, None).is_empty());
+
+		// Give one friend a game activity and put another friend in the viewable voice channel.
+		apply(
+			&mut state,
+			Event::DirectPresence(vec![client_core::presence::Update {
+				user: active_game_user,
+				avatar: Patch::Absent,
+				status: Patch::Value("online".into()),
+				custom_status: Patch::Null,
+				activities: Patch::Value(vec![model::RichActivity {
+					kind: 0,
+					name: "Celeste".into(),
+					details: Some("Chapter 9".into()),
+					state: None,
+					image: None,
+					small_image: None,
+					ends_at: None,
+					started_at: None,
+				}]),
+				clients: Patch::Absent,
+			}]),
+		);
+		state.voice.roster.push(client_core::voice::RosterEntry {
+			guild: guild_id,
+			channel: voice_channel_id,
+			participant: client_core::voice::Participant {
+				user: active_voice_user,
+				muted: false,
+				deafened: false,
+				server_muted: false,
+				server_deafened: false,
+				video: false,
+				streaming: false,
+			},
+			member: None,
+		});
+
+		let entries = active_now_entries(&state, None);
+		assert_eq!(entries.len(), 2);
+		// Friends in voice sort ahead of activity-only friends; quiet friends are omitted.
+		assert_eq!(entries[0].user_id, active_voice_user);
+		assert!(entries[0].voice.is_some());
+		assert_eq!(entries[1].user_id, active_game_user);
+		assert_eq!(
+			entries[1].activity.as_ref().map(|a| a.name.as_str()),
+			Some("Celeste")
+		);
+		assert!(entries.iter().all(|e| e.user_id != quiet_user));
+
+		// Render on wide layout (>= 960px): "Active Now" and "Join Voice" appear.
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut view = MessagingUi::default();
+		let mut commands = Vec::new();
+		let collect_text = |output: &egui::FullOutput| -> Vec<String> {
+			fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+				match shape {
+					egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+					egui::Shape::Vec(shapes) => {
+						for s in shapes {
+							walk(s, out);
+						}
+					}
+					_ => {}
+				}
+			}
+			let mut out = Vec::new();
+			for s in &output.shapes {
+				walk(&s.shape, &mut out);
+			}
+			out
+		};
+		let wide_out = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					vec2(1200.0, 720.0),
+				)),
+				..Default::default()
+			},
+			|ui| view.friends_page(ui, &mut state, &mut commands),
+		);
+		let wide_texts = collect_text(&wide_out);
+		wide_out.drop_without_applying_deltas();
+		assert!(wide_texts.iter().any(|t| t == "Active Now"));
+		assert!(wide_texts.iter().any(|t| t == "Join Voice"));
+		assert!(wide_texts.iter().any(|t| t == "Message"));
+
+		// Render on narrow layout (< 960px): "Active Now" panel is omitted.
+		let narrow_out = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					vec2(820.0, 720.0),
+				)),
+				..Default::default()
+			},
+			|ui| view.friends_page(ui, &mut state, &mut commands),
+		);
+		let narrow_texts = collect_text(&narrow_out);
+		narrow_out.drop_without_applying_deltas();
+		assert!(!narrow_texts.iter().any(|t| t == "Active Now"));
+		// Compact Join Voice button on the friend row itself still renders!
+		assert!(narrow_texts.iter().any(|t| t == "Join Voice"));
 	}
 }

@@ -235,3 +235,42 @@ fn closing_or_changing_context_discards_unsaved_notification_edits() {
 		}
 	}
 }
+
+#[test]
+fn timed_server_mute_submits_selected_duration_and_sets_expiry() {
+	let mut h = Harness::new(900.0, 900.0, false);
+	h.open();
+	h.click("Mute server");
+	h.click("Until I turn it back on");
+	h.click("For 1 Hour");
+	h.click("Save changes");
+	assert_eq!(h.commands.len(), 1);
+	let Command::ServerAction { action, request } = h.commands[0] else {
+		panic!("expected server notification write");
+	};
+	assert_eq!(
+		action,
+		Action::Notifications {
+			guild: Id(10),
+			options: NotificationOptions {
+				muted: Some(true),
+				mute_duration: Some(3600),
+				..Default::default()
+			},
+		}
+	);
+	h.state.apply(Envelope {
+		generation: h.state.generation,
+		event: Event::ServerAction(client_core::server_actions::Event::Written {
+			action,
+			request,
+			result: Ok(None),
+		}),
+	});
+	h.settle();
+	assert_eq!(
+		h.state.server_notification_settings(Id(10)).muted,
+		Some(true)
+	);
+	assert!(h.state.server_mute_until(Id(10)).is_some());
+}
