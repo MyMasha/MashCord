@@ -73,6 +73,13 @@ pub enum Action {
 		user: model::Id,
 		change: model::server_admin::VoiceChange,
 	},
+	/// Opens the user's high-resolution avatar in the full-resolution media viewer.
+	ViewAvatar(User),
+	/// Opens the user's high-resolution banner in the full-resolution media viewer.
+	ViewBanner {
+		user_name: String,
+		url: String,
+	},
 }
 impl std::fmt::Debug for Action {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -89,7 +96,9 @@ pub(super) fn prepare(action: Action, state: &mut State) -> Option<Command> {
 		| Action::Mention(_)
 		| Action::Message(_)
 		| Action::StartCall(_)
-		| Action::Moderate { .. } => None,
+		| Action::Moderate { .. }
+		| Action::ViewAvatar(_)
+		| Action::ViewBanner { .. } => None,
 		Action::AddFriend(user) => state.add_profile_friend(user.id),
 		Action::AcceptFriend(user) => state.resolve_friend_request(user, true),
 		Action::CloseDm(channel) => state.close_dm(channel),
@@ -264,7 +273,13 @@ fn contents_inner(
 		.button(crate::i18n::translate("user-menu-contents-profile"))
 		.clicked()
 	{
-		profile.command_open(user.clone());
+		if !user.webhook
+			&& crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::AlwaysExpandProfiles)
+		{
+			profile.open_full(user.clone());
+		} else {
+			profile.command_open(user.clone());
+		}
 		ui.close();
 	}
 	if !user.webhook
@@ -297,7 +312,9 @@ fn contents_inner(
 		}
 	}
 	if user.webhook || state.user.as_ref().is_some_and(|own| own.id == user.id) {
+		view_icon_items(ui, state, user, action);
 		inspect_user_items(ui, state, user, place);
+		copy_user_url_item(ui, user);
 		copy_user_id_item(ui, user);
 		return;
 	}
@@ -515,7 +532,9 @@ fn contents_inner(
 		}
 		moderation_menu(ui, state, guild, user, action);
 	}
+	view_icon_items(ui, state, user, action);
 	inspect_user_items(ui, state, user, place);
+	copy_user_url_item(ui, user);
 	copy_user_id_item(ui, user);
 }
 
@@ -565,6 +584,39 @@ fn voice_deafen_menu(
 	}
 }
 
+fn view_icon_items(ui: &mut egui::Ui, state: &State, user: &User, action: &mut Option<Action>) {
+	if user.id.0 == 0 || !crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ViewIcons) {
+		return;
+	}
+	ui.separator();
+	if ui.button("View Avatar HD").clicked() {
+		*action = Some(Action::ViewAvatar(user.clone()));
+		ui.close();
+	}
+	if let Some(url) = state
+		.known_profile(user.id)
+		.and_then(|profile| profile.banner_url())
+		&& ui.button("View Banner HD").clicked()
+	{
+		*action = Some(Action::ViewBanner {
+			user_name: user.name.clone(),
+			url,
+		});
+		ui.close();
+	}
+}
+
+fn copy_user_url_item(ui: &mut egui::Ui, user: &User) {
+	if user.id.0 == 0 || user.webhook {
+		return;
+	}
+	ui.separator();
+	if ui.button("Copy User Profile Link").clicked() {
+		ui.ctx()
+			.copy_text(format!("https://discord.com/users/{}", user.id));
+		ui.close();
+	}
+}
 fn inspect_user_items(ui: &mut egui::Ui, state: &State, user: &User, place: Place) {
 	if user.id.0 == 0 {
 		return;

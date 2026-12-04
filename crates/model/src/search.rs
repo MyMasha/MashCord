@@ -16,6 +16,72 @@ pub fn valid_search_query(query: &str) -> bool {
 /// Bounded query tokens shared by the UI, offline demo and HTTP adapter.
 pub type SearchTerms = (String, Vec<(&'static str, String)>);
 
+/// Discord epoch (`2015-01-01T00:00:00.000Z`) in Unix milliseconds.
+const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
+/// Milliseconds in one UTC calendar day.
+pub const DAY_MILLIS: u64 = 86_400_000;
+
+fn is_leap_year(year: i32) -> bool {
+	(year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i32, month: u8) -> u8 {
+	match month {
+		1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+		4 | 6 | 9 | 11 => 30,
+		2 => {
+			if is_leap_year(year) {
+				29
+			} else {
+				28
+			}
+		}
+		_ => 0,
+	}
+}
+
+/// Days since `1970-01-01` for a validated proleptic Gregorian date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+	let y = i64::from(year) - i64::from(month <= 2);
+	let era = if y >= 0 { y } else { y - 399 } / 400;
+	let yoe = y - era * 400;
+	let m = i64::from(month);
+	let d = i64::from(day);
+	let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+	let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+	era * 146_097 + doe - 719_468
+}
+
+/// Converts a `YYYY-MM-DD` UTC calendar date (after `2015-01-01`) into `[min_id, max_id]`
+/// Snowflake bounds spanning `[YYYY-MM-DD 00:00:00.000Z, next-day 00:00:00.000Z)`.
+pub fn date_day_range(value: &str) -> Result<(u64, u64), &'static str> {
+	const ERR: &str = "Enter dates as YYYY-MM-DD, after January 1, 2015.";
+	let bytes = value.as_bytes();
+	if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+		return Err(ERR);
+	}
+	let year: i32 = value[0..4].parse().map_err(|_| ERR)?;
+	let month: u8 = value[5..7].parse().map_err(|_| ERR)?;
+	let day: u8 = value[8..10].parse().map_err(|_| ERR)?;
+	let max_day = days_in_month(year, month);
+	if max_day == 0 || day == 0 || day > max_day {
+		return Err(ERR);
+	}
+	let start_ms = days_from_civil(year, month, day)
+		.checked_mul(DAY_MILLIS as i64)
+		.ok_or(ERR)?;
+	let start_delta = u64::try_from(start_ms - DISCORD_EPOCH_MS).map_err(|_| ERR)?;
+	let max_delta = u64::MAX >> 22;
+	if start_delta == 0 || start_delta > max_delta {
+		return Err(ERR);
+	}
+	let end_delta = start_delta.checked_add(DAY_MILLIS).ok_or(ERR)?;
+	if end_delta > max_delta {
+		return Err(ERR);
+	}
+	Ok((start_delta << 22, end_delta << 22))
+}
+
 pub fn search_terms(query: &str) -> Result<SearchTerms, &'static str> {
 	if !valid_search_query(query) {
 		return Err("Enter a search of at most 256 characters.");
@@ -27,6 +93,15 @@ pub fn search_terms(query: &str) -> Result<SearchTerms, &'static str> {
 			content.push(token);
 			continue;
 		};
+		if key == "during" {
+			let (min_id, max_id) = date_day_range(value)?;
+			if filters.len() + 2 > 16 {
+				return Err("Use at most 16 search filters.");
+			}
+			filters.push(("min_id", min_id.to_string()));
+			filters.push(("max_id", max_id.to_string()));
+			continue;
+		}
 		let parameter = match key {
 			"from" | "mentions" | "in" | "before_id" | "after_id" => {
 				if value.parse::<u64>().ok().is_none_or(|id| id == 0) {
@@ -187,5 +262,29 @@ mod tests {
 			]
 		);
 		assert!(super::search_terms("has:nothing").is_err());
+	}
+
+	#[test]
+	fn pinned_and_during_filters_parse_into_bounded_wire_params() {
+		let (content, filters) =
+			super::search_terms("hello pinned:true during:2026-09-10").unwrap();
+		assert_eq!(content, "hello");
+		let (min_id, max_id) = super::date_day_range("2026-09-10").unwrap();
+		assert_eq!((max_id >> 22) - (min_id >> 22), super::DAY_MILLIS);
+		assert_eq!(
+			filters,
+			[
+				("pinned", "true".to_owned()),
+				("min_id", min_id.to_string()),
+				("max_id", max_id.to_string()),
+			]
+		);
+		let (_, pinned_false) = super::search_terms("pinned:false").unwrap();
+		assert_eq!(pinned_false, [("pinned", "false".to_owned())]);
+		assert!(super::search_terms("pinned:maybe").is_err());
+		assert!(super::date_day_range("2015-01-01").is_err());
+		assert!(super::date_day_range("2026-02-29").is_err());
+		assert!(super::date_day_range("2024-02-29").is_ok());
+		assert!(super::date_day_range("not-a-date").is_err());
 	}
 }

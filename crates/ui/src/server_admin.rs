@@ -1287,7 +1287,15 @@ impl Admin {
 			.button(crate::i18n::translate("server-admin-member-menu-profile"))
 			.clicked()
 		{
-			profile.command_open(member.user.clone());
+			if !member.user.webhook
+				&& crate::power_modules::enabled(
+					ui.ctx(),
+					model::PowerModuleId::AlwaysExpandProfiles,
+				) {
+				profile.open_full(member.user.clone());
+			} else {
+				profile.command_open(member.user.clone());
+			}
 			ui.close();
 		}
 		if let Some(dm) = state.channels.iter().find(|channel| {

@@ -709,9 +709,10 @@ pub(crate) fn show_subset(
 	surface: &mut crate::select::Surface,
 	card_surface: design::MessageCardSurface,
 ) {
+	let no_mosaic = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::NoMosaic);
 	for group in attachments.chunk_by(|a, b| a.is_image() == b.is_image()) {
 		if group[0].is_image() {
-			let (columns, size) = image_layout(group.len(), ui.available_width());
+			let (columns, size) = image_layout_for(group.len(), ui.available_width(), no_mosaic);
 			ui.scope(|ui| {
 				ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
 				for row in group.chunks(columns) {
@@ -844,7 +845,14 @@ fn artwork_size(attachment: &Attachment, gallery: egui::Vec2) -> egui::Vec2 {
 	egui::Vec2::splat(edge.min(gallery.x).min(gallery.y))
 }
 
-pub(crate) fn image_layout(count: usize, width: f32) -> (usize, egui::Vec2) {
+pub(crate) fn image_layout_for(count: usize, width: f32, no_mosaic: bool) -> (usize, egui::Vec2) {
+	if no_mosaic {
+		let max_w = width.clamp(1.0, crate::avatars::media::MEDIA_MAX_WIDTH);
+		return (
+			1,
+			egui::vec2(max_w, crate::avatars::media::MEDIA_MAX_HEIGHT),
+		);
+	}
 	let columns = if count >= 5 && width >= 420.0 {
 		3
 	} else if count > 1 && width >= 280.0 {
@@ -2189,12 +2197,12 @@ pub fn viewer(
 	});
 	result
 }
-pub fn estimated_height(attachments: &[Attachment], width: f32) -> f32 {
+pub fn estimated_height_for(attachments: &[Attachment], width: f32, no_mosaic: bool) -> f32 {
 	attachments
 		.chunk_by(|a, b| a.is_image() == b.is_image())
 		.map(|group| {
 			if group[0].is_image() {
-				let (columns, size) = image_layout(group.len(), width);
+				let (columns, size) = image_layout_for(group.len(), width, no_mosaic);
 				group
 					.chunks(columns)
 					.map(|row| {
@@ -2367,8 +2375,12 @@ mod tests {
 			assert!(images.take_requests().is_empty());
 		}
 		assert!(
-			estimated_height(&message.attachments, 420.0)
-				< estimated_height(&message.attachments, 240.0)
+			estimated_height_for(&message.attachments, 420.0, false)
+				< estimated_height_for(&message.attachments, 240.0, false)
+		);
+		assert!(
+			estimated_height_for(&message.attachments, 420.0, true)
+				> estimated_height_for(&message.attachments, 420.0, false)
 		);
 	}
 

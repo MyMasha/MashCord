@@ -295,6 +295,8 @@ pub enum Action {
 	Profile(User),
 	/// Open a mutual server picked from the card.
 	Server(Id),
+	/// Open a mutual Group DM picked from the card (`PowerModuleId::MutualGroupDms`).
+	GroupDm(Id),
 	/// Join the server voice channel shown in the card's "In voice" section.
 	JoinVoice {
 		guild: Id,
@@ -417,10 +419,14 @@ pub(crate) fn activity_card(
 						.duration_since(std::time::UNIX_EPOCH)
 						.unwrap_or_default()
 						.as_millis() as u64;
+					let all_time_bars = crate::power_modules::enabled(
+						ui.ctx(),
+						model::PowerModuleId::SpotifyControls,
+					);
 					let playback = activity
 						.started_at
 						.zip(activity.ends_at)
-						.filter(|(start, end)| spotify && end > start);
+						.filter(|(start, end)| (spotify || all_time_bars) && end > start);
 					if let Some((start, end)) = playback {
 						let elapsed = now.saturating_sub(start).min(end - start);
 						ui.horizontal(|ui| {
@@ -1931,11 +1937,29 @@ fn divider(ui: &mut egui::Ui, theme: &Theme) {
 	);
 	ui.add_space(4.0);
 }
+/// Loaded Group DMs (`kind == 3`) shared with `user_id` from already-loaded `state.channels`.
+pub(crate) fn mutual_group_dms(state: &State, user_id: Id) -> Vec<&model::Channel> {
+	if user_id.0 == 0 || state.user.as_ref().is_some_and(|own| own.id == user_id) {
+		return Vec::new();
+	}
+	state
+		.channels
+		.iter()
+		.filter(|channel| {
+			channel.guild.is_none()
+				&& channel.kind == 3
+				&& channel.recipients.iter().any(|r| r.id == user_id)
+		})
+		.take(64)
+		.collect()
+}
+
 /// Which mutual list the side panel beside the card shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mutuals {
 	Servers,
 	Friends,
+	GroupDms,
 }
 const MUTUALS_WIDTH: f32 = 300.0;
 
@@ -2012,11 +2036,12 @@ fn mutual_row(
 	response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Clickable mutual server or friend rows, shared by the side panel and the full profile.
+/// Clickable mutual server, friend, or Group DM rows, shared by the side panel and full profile.
 fn mutual_rows(
 	ui: &mut egui::Ui,
 	kind: Mutuals,
-	data: &model::UserProfile,
+	data: Option<&model::UserProfile>,
+	user: Id,
 	state: &State,
 	avatars: &mut Avatars,
 	theme: &Theme,
@@ -2024,39 +2049,55 @@ fn mutual_rows(
 	let mut action = None;
 	match kind {
 		Mutuals::Servers => {
-			for mutual in &data.mutual_guilds {
-				let guild = state.guilds.iter().find(|g| g.id == mutual.id);
-				let name = guild.map_or_else(
-					|| {
-						format!(
-							"{} {}",
-							crate::i18n::translate("profiles-show-server-2"),
-							mutual.id
-						)
-					},
-					|guild| guild.name.clone(),
-				);
-				let row = mutual_row(ui, theme, &name, |ui, rect| {
-					if let Some(guild) = guild {
-						avatars.paint_guild(ui, guild, rect, state.demo, 16);
-					} else {
-						ui.painter().circle_filled(rect.center(), 16.0, theme.chip);
+			if let Some(data) = data {
+				for mutual in &data.mutual_guilds {
+					let guild = state.guilds.iter().find(|g| g.id == mutual.id);
+					let name = guild.map_or_else(
+						|| {
+							format!(
+								"{} {}",
+								crate::i18n::translate("profiles-show-server-2"),
+								mutual.id
+							)
+						},
+						|guild| guild.name.clone(),
+					);
+					let row = mutual_row(ui, theme, &name, |ui, rect| {
+						if let Some(guild) = guild {
+							avatars.paint_guild(ui, guild, rect, state.demo, 16);
+						} else {
+							ui.painter().circle_filled(rect.center(), 16.0, theme.chip);
+						}
+					});
+					if row.clicked() && guild.is_some() {
+						action = Some(Action::Server(mutual.id));
 					}
-				});
-				if row.clicked() && guild.is_some() {
-					action = Some(Action::Server(mutual.id));
 				}
 			}
 		}
 		Mutuals::Friends => {
-			for friend in &data.mutual_friends {
-				let row = mutual_row(ui, theme, state.user_display_name(friend), |ui, rect| {
-					ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-						avatars.show_plain(ui, friend, 32.0, state.demo);
+			if let Some(data) = data {
+				for friend in &data.mutual_friends {
+					let row = mutual_row(ui, theme, state.user_display_name(friend), |ui, rect| {
+						ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+							avatars.show_plain(ui, friend, 32.0, state.demo);
+						});
 					});
+					if row.clicked() {
+						action = Some(Action::Profile(friend.clone()));
+					}
+				}
+			}
+		}
+		Mutuals::GroupDms => {
+			for group in mutual_group_dms(state, user) {
+				let name = state.conversation_name(group);
+				let row = mutual_row(ui, theme, name, |ui, rect| {
+					ui.painter().circle_filled(rect.center(), 16.0, theme.chip);
+					icons::paint(ui.painter(), Icon::People, rect.shrink(7.0), theme.text);
 				});
 				if row.clicked() {
-					action = Some(Action::Profile(friend.clone()));
+					action = Some(Action::GroupDm(group.id));
 				}
 			}
 		}
@@ -2064,12 +2105,12 @@ fn mutual_rows(
 	action
 }
 
-/// Side panel listing mutual servers or friends, pointing at the link that opened it.
+/// Side panel listing mutual servers, friends, or Group DMs, pointing at the link that opened it.
 #[allow(clippy::too_many_arguments)]
 fn mutuals_panel(
 	ctx: &egui::Context,
 	kind: Mutuals,
-	data: &model::UserProfile,
+	data: Option<&model::UserProfile>,
 	state: &State,
 	avatars: &mut Avatars,
 	theme: &Theme,
@@ -2081,8 +2122,15 @@ fn mutuals_panel(
 	let on_left = left >= bounds.left();
 	let x = if on_left { left } else { card.right() + 12.0 };
 	let (title, count) = match kind {
-		Mutuals::Servers => ("profiles-show-mutual-servers", data.mutual_guilds.len()),
-		Mutuals::Friends => ("profiles-show-mutual-friends", data.mutual_friends.len()),
+		Mutuals::Servers => (
+			"profiles-show-mutual-servers",
+			data.map_or(0, |d| d.mutual_guilds.len()),
+		),
+		Mutuals::Friends => (
+			"profiles-show-mutual-friends",
+			data.map_or(0, |d| d.mutual_friends.len()),
+		),
+		Mutuals::GroupDms => ("Mutual Group DMs", mutual_group_dms(state, user).len()),
 	};
 	let area = egui::Area::new(egui::Id::unique(("profile-mutuals-panel", user)))
 		.kind(egui::UiKind::Popup)
@@ -2118,7 +2166,7 @@ fn mutuals_panel(
 						.show(ui, |ui| {
 							ui.horizontal(|ui| {
 								ui.label(
-									RichText::new(crate::i18n::translate(title))
+									RichText::new(crate::i18n::translate_if_key(title))
 										.size(15.0)
 										.strong(),
 								);
@@ -2148,7 +2196,7 @@ fn mutuals_panel(
 							.max_height((bounds.height() - 80.0).clamp(88.0, 360.0))
 							.min_scrolled_height((bounds.height() - 80.0).clamp(88.0, 360.0))
 							.show(ui, |ui| {
-								action = mutual_rows(ui, kind, data, state, avatars, theme);
+								action = mutual_rows(ui, kind, data, user, state, avatars, theme);
 							});
 					});
 				});
@@ -2659,6 +2707,7 @@ pub(crate) fn debug_activity_panel(state: &State) {
 			full_panel(
 				ui,
 				&mut FullTab::Activity,
+				Id(0),
 				None,
 				None,
 				state,
@@ -2726,12 +2775,14 @@ enum FullTab {
 	Activity,
 	Friends,
 	Servers,
+	GroupDms,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn full_panel(
 	ui: &mut egui::Ui,
 	tab: &mut FullTab,
+	user_id: Id,
 	data: Option<&model::UserProfile>,
 	view: Option<&ProfileView>,
 	state: &State,
@@ -2741,10 +2792,22 @@ fn full_panel(
 	theme: &Theme,
 ) -> Option<Action> {
 	let mut action = None;
+	let show_group_dms =
+		crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::MutualGroupDms)
+			&& user_id.0 != 0
+			&& state.user.as_ref().is_none_or(|own| own.id != user_id);
+	let shared_group_dms = if show_group_dms {
+		mutual_group_dms(state, user_id)
+	} else {
+		Vec::new()
+	};
+	if !show_group_dms && *tab == FullTab::GroupDms {
+		*tab = FullTab::Board;
+	}
 	// Text tabs with an underline, sharing one baseline rule, rather than filled pills.
 	let tabs = ui.horizontal_wrapped(|ui| {
 		ui.spacing_mut().item_spacing = vec2(28.0, 8.0);
-		for (value, label) in [
+		let mut tab_items = vec![
 			(FullTab::Board, crate::i18n::translate("profiles-board")),
 			(
 				FullTab::Activity,
@@ -2766,7 +2829,14 @@ fn full_panel(
 					crate::i18n::translate("profiles-show-mutual-servers")
 				),
 			),
-		] {
+		];
+		if show_group_dms {
+			tab_items.push((
+				FullTab::GroupDms,
+				format!("{} Mutual Group DMs", shared_group_dms.len()),
+			));
+		}
+		for (value, label) in tab_items {
 			let selected = *tab == value;
 			let galley = ui.painter().layout_no_wrap(
 				label.clone(),
@@ -2809,7 +2879,10 @@ fn full_panel(
 	ui.add_space(20.0);
 	ui.push_id(("full-profile-tab", *tab as u8), |ui| {
 		ui.spacing_mut().item_spacing.y = 12.0;
-		if *tab != FullTab::Activity && view.is_none_or(|view| view.loading) && data.is_none() {
+		if !matches!(*tab, FullTab::Activity | FullTab::GroupDms)
+			&& view.is_none_or(|view| view.loading)
+			&& data.is_none()
+		{
 			let label = crate::i18n::translate("profiles-show-loading-profile");
 			if *tab == FullTab::Board {
 				pending_board(ui, &label);
@@ -2929,11 +3002,20 @@ fn full_panel(
 						} else {
 							Mutuals::Servers
 						},
-						data,
+						Some(data),
+						user_id,
 						state,
 						avatars,
 						theme,
 					);
+				}
+			}
+			FullTab::GroupDms => {
+				if shared_group_dms.is_empty() {
+					ui.label(RichText::new("No shared Group DMs loaded.").color(theme.muted));
+				} else {
+					action =
+						mutual_rows(ui, Mutuals::GroupDms, data, user_id, state, avatars, theme);
 				}
 			}
 		}
@@ -3113,7 +3195,8 @@ impl ProfileSession {
 			self.pending.push(ProfileEffect::ClearCore);
 		}
 		self.reset_card_input();
-		self.full = false;
+		self.full = !user.webhook
+			&& crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::AlwaysExpandProfiles);
 		self.open = Some(user.clone());
 	}
 
@@ -4310,11 +4393,21 @@ fn card_view(
 								}
 							});
 						}
-						if let Some(data) = data.filter(|data| {
-							!full
-								&& !own && (!data.mutual_guilds.is_empty()
-								|| !data.mutual_friends.is_empty())
-						}) {
+						let shared_group_dms = if !full
+							&& !own && crate::power_modules::enabled(
+							ui.ctx(),
+							model::PowerModuleId::MutualGroupDms,
+						) {
+							mutual_group_dms(state, user.id).len()
+						} else {
+							0
+						};
+						let mutual_servers = data.map_or(0, |d| d.mutual_guilds.len());
+						let mutual_friends = data.map_or(0, |d| d.mutual_friends.len());
+						if !full
+							&& !own && (mutual_servers > 0
+							|| mutual_friends > 0 || shared_group_dms > 0)
+						{
 							ui.add_space(4.0);
 							// Wrap: translated labels (e.g. Czech) can outgrow the fixed card width.
 							ui.horizontal_wrapped(|ui| {
@@ -4322,17 +4415,24 @@ fn card_view(
 								for (kind, count, icon, one, many) in [
 									(
 										Mutuals::Servers,
-										data.mutual_guilds.len(),
+										mutual_servers,
 										Icon::Servers,
 										"profiles-show-mutual-server",
 										"profiles-show-mutual-servers",
 									),
 									(
 										Mutuals::Friends,
-										data.mutual_friends.len(),
+										mutual_friends,
 										Icon::People,
 										"profiles-show-mutual-friend",
 										"profiles-show-mutual-friends",
+									),
+									(
+										Mutuals::GroupDms,
+										shared_group_dms,
+										Icon::People,
+										"Mutual Group DM",
+										"Mutual Group DMs",
 									),
 								] {
 									if count == 0 {
@@ -4343,7 +4443,7 @@ fn card_view(
 										ui,
 										&theme,
 										icon,
-										format!("{count} {}", crate::i18n::translate(key)),
+										format!("{count} {}", crate::i18n::translate_if_key(key)),
 									);
 									if link.clicked() {
 										mutuals = (mutuals != Some(kind)).then_some(kind);
@@ -4797,6 +4897,7 @@ fn card_view(
 										panel_action = full_panel(
 											ui,
 											&mut full_tab,
+											user.id,
 											data,
 											view,
 											state,
@@ -4819,6 +4920,7 @@ fn card_view(
 							panel_action = full_panel(
 								ui,
 								&mut full_tab,
+								user.id,
 								data,
 								view,
 								state,
@@ -4938,7 +5040,9 @@ fn card_view(
 		mutual_anchor = None;
 	}
 	let mut panel = None;
-	if let (Some(kind), Some(link), Some(data)) = (mutuals, mutual_anchor, data) {
+	if let (Some(kind), Some(link)) = (mutuals, mutual_anchor)
+		&& (kind == Mutuals::GroupDms || data.is_some())
+	{
 		let (panel_rect, panel_action) = mutuals_panel(
 			ui.ctx(),
 			kind,
@@ -6428,5 +6532,68 @@ mod tests {
 			assert_ne!(icon_color, Color32::from_rgb(24, 27, 31));
 			output.drop_without_applying_deltas();
 		}
+	}
+
+	#[test]
+	fn mutual_group_dms_filters_loaded_group_channels_only() {
+		let mut state = test_support::demo_state();
+		let own_id = state.user.as_ref().unwrap().id;
+		let target = User {
+			id: Id(424242),
+			name: "TargetUser".into(),
+			avatar: None,
+			discriminator: 0,
+			webhook: false,
+			kind: model::AccountKind::Human,
+			primary_guild: None,
+			cosmetics: None,
+		};
+		let other = User {
+			id: Id(999999),
+			name: "OtherUser".into(),
+			avatar: None,
+			discriminator: 0,
+			webhook: false,
+			kind: model::AccountKind::Human,
+			primary_guild: None,
+			cosmetics: None,
+		};
+		let template = state.channels[0].clone();
+		let make_channel = |id: u64, kind: u8, guild: Option<Id>, recipients: Vec<User>| {
+			let mut ch = template.clone();
+			ch.id = Id(id);
+			ch.guild = guild;
+			ch.parent_id = None;
+			ch.name = format!("chan-{id}");
+			ch.kind = kind;
+			ch.recipients = recipients;
+			ch
+		};
+		state.channels.push(make_channel(
+			8001,
+			3,
+			None,
+			vec![target.clone(), other.clone()],
+		));
+		state
+			.channels
+			.push(make_channel(8002, 3, None, vec![other.clone()]));
+		state
+			.channels
+			.push(make_channel(8003, 1, None, vec![target.clone()]));
+		state
+			.channels
+			.push(make_channel(8004, 3, Some(Id(1)), vec![target.clone()]));
+		state
+			.channels
+			.push(make_channel(8005, 3, None, vec![target.clone()]));
+
+		let found: Vec<Id> = super::mutual_group_dms(&state, target.id)
+			.into_iter()
+			.map(|ch| ch.id)
+			.collect();
+		assert_eq!(found, vec![Id(8001), Id(8005)]);
+		assert!(super::mutual_group_dms(&state, own_id).is_empty());
+		assert!(super::mutual_group_dms(&state, Id(0)).is_empty());
 	}
 }

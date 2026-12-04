@@ -25,6 +25,7 @@ pub(super) struct GroupMenu {
 	mute: Option<(Id, bool)>,
 	pub pin_requested: Option<Intent>,
 	pub split_requested: Option<Id>,
+	pub export_requested: Option<(Id, crate::export_chat::ExportFormat)>,
 	pub icon_request: Option<IconRequest>,
 }
 impl GroupMenu {
@@ -95,6 +96,28 @@ impl GroupMenu {
 		{
 			self.pin_requested = Some(view.toggle(Shortcut::Pinned, channel.id));
 			ui.close();
+		}
+		ui.separator();
+		let exportable = state.selected == Some(channel.id);
+		for (label, format) in [
+			(
+				"Export Loaded Chat (Markdown)",
+				crate::export_chat::ExportFormat::Markdown,
+			),
+			(
+				"Export Loaded Chat (JSON)",
+				crate::export_chat::ExportFormat::Json,
+			),
+		] {
+			if ui
+				.add_enabled_ui(exportable, |ui| row(ui, label, colors.text))
+				.inner
+				.on_disabled_hover_text("Open this conversation to export its loaded messages")
+				.clicked()
+			{
+				self.export_requested = Some((channel.id, format));
+				ui.close();
+			}
 		}
 		ui.separator();
 		ui.add_enabled_ui(enabled, |ui| {

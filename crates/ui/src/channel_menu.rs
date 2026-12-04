@@ -74,6 +74,7 @@ pub(super) struct ChannelMenu {
 	list_requested: Option<(Id, client_core::channel_list::Change)>,
 	pub shortcut_requested: Option<crate::shortcuts::Intent>,
 	pub split_requested: Option<(Id, crate::split_view::SplitKind)>,
+	pub export_requested: Option<(Id, crate::export_chat::ExportFormat)>,
 	requested: Option<(Id, Intent)>,
 	dialog: Option<Dialog>,
 	voice_bulk: Option<VoiceBulkDialog>,
@@ -232,6 +233,28 @@ impl ChannelMenu {
 					channel.id
 				));
 				ui.close();
+			}
+			if channel.supports_text() {
+				let exportable = state.selected == Some(channel.id);
+				for (label, format) in [
+					(
+						"Export Loaded Chat (Markdown)",
+						crate::export_chat::ExportFormat::Markdown,
+					),
+					(
+						"Export Loaded Chat (JSON)",
+						crate::export_chat::ExportFormat::Json,
+					),
+				] {
+					if row(ui, label, exportable, false)
+						.on_disabled_hover_text("Open this channel to export its loaded messages")
+						.clicked()
+					{
+						self.export_requested = Some((channel.id, format));
+						self.generation = state.generation;
+						ui.close();
+					}
+				}
 			}
 			ui.separator();
 			ui.add_enabled_ui(available, |ui| {

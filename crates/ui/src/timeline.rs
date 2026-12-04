@@ -112,6 +112,7 @@ pub struct TimelineView {
 	pub(super) quick_reaction_used: Option<&'static str>,
 	/// Requested pin change: channel, message, pinned.
 	pub(super) pin_request: Option<(Id, Id, bool)>,
+	pub(super) suppress_embeds_request: Option<(Id, Id, bool)>,
 	/// Requested new thread: parent channel and the message that starts it.
 	pub(super) thread_request: Option<(Id, Id)>,
 	/// Thread requested to open in the right-hand split pane alongside the parent channel.
@@ -1949,7 +1950,10 @@ fn message_actions(
 	),
 	editing: (&mut Option<(Id, Id, String)>, &mut bool),
 	deleting: (&mut Option<(Id, Id)>, &mut Option<(Id, Id)>),
-	pin: (bool, bool, &mut Option<(Id, Id, bool)>),
+	pin: (
+		(bool, bool, &mut Option<(Id, Id, bool)>),
+		(bool, &mut Option<(Id, Id, bool)>),
+	),
 	bookmark: (bool, &mut Option<Id>),
 	thread: (bool, &mut Option<(Id, Id)>),
 	forward: (bool, &mut Option<Id>),
@@ -1962,7 +1966,7 @@ fn message_actions(
 	let (editing, edit_started) = editing;
 	let (deleting, quick_delete) = deleting;
 	let (own, can_reply, can_edit, can_delete) = actions;
-	let (can_pin, pinned, pin_request) = pin;
+	let ((can_pin, pinned, pin_request), (can_suppress, suppress_embeds_request)) = pin;
 	let (bookmarked, bookmark_toggle) = bookmark;
 	let (can_thread, thread_request) = thread;
 	popup.show(|ui| {
@@ -2105,6 +2109,24 @@ fn message_actions(
 			.clicked()
 		{
 			*pin_request = Some((message.channel, message.id, !pinned));
+			ui.close();
+		}
+		let unsuppress_enabled =
+			crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::UnsuppressEmbeds);
+		let show_suppress =
+			can_suppress && !message.embeds_suppressed && !message.embeds.is_empty();
+		let show_unsuppress = can_suppress && message.embeds_suppressed && unsuppress_enabled;
+		if (show_suppress || show_unsuppress)
+			&& ui
+				.button(if message.embeds_suppressed {
+					"Unsuppress Embeds"
+				} else {
+					"Suppress Embeds"
+				})
+				.clicked()
+		{
+			*suppress_embeds_request =
+				Some((message.channel, message.id, !message.embeds_suppressed));
 			ui.close();
 		}
 		if ui
@@ -3085,14 +3107,17 @@ impl TimelineView {
 								.max(1.0)
 						})
 						.sum::<f32>();
+					let no_mosaic =
+						crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::NoMosaic);
 					let mut estimate = (if m.embeds_suppressed {
 						0.0
 					} else {
 						crate::embeds::estimated_height(&m.embeds)
 							+ crate::invites::estimated_height(m)
-					}) + crate::attachments::estimated_height(
+					}) + crate::attachments::estimated_height_for(
 						&m.attachments,
 						(width - 88.0).max(1.0),
+						no_mosaic,
 					) + 58.0 + 18.0 * lines.min(128.0);
 					if self.compact_messages || grouped(prior, m, self.unread_boundary) {
 						estimate = (estimate - GROUPED_ROW_SAVINGS).max(24.0);
@@ -6094,7 +6119,13 @@ impl TimelineView {
 								),
 								(editing, &mut self.edit_started),
 								(deleting, &mut self.quick_delete),
-								(can_pin, pinned, &mut self.pin_request),
+								(
+									(can_pin, pinned, &mut self.pin_request),
+									(
+										state.can_suppress_embeds(message.channel, id),
+										&mut self.suppress_embeds_request,
+									),
+								),
 								(row_bookmarked, &mut self.bookmark_toggle),
 								(
 									state.can_create_thread(message.channel)
@@ -7946,7 +7977,7 @@ mod tests {
 							(None, None, &mut reply),
 							(&mut editing, &mut edit_started),
 							(&mut deleting, &mut None),
-							(false, false, &mut None),
+							((false, false, &mut None), (false, &mut None)),
 							(false, &mut None),
 							(own, &mut thread_request),
 							(false, &mut None),

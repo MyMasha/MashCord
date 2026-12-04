@@ -105,6 +105,7 @@ pub fn synthetic_own_profile(user: &model::User) -> model::UserProfile {
 }
 mod contact_editor;
 pub mod dialog;
+pub mod export_chat;
 mod join_server;
 mod keybinds;
 mod name_styles;
@@ -137,6 +138,7 @@ mod setup;
 mod shortcuts;
 mod skeleton;
 mod slowmode;
+mod spotify_bar;
 mod switcher;
 mod text_menu;
 mod thumbhash;
@@ -386,6 +388,7 @@ pub struct MessagingUi {
 	avatars: avatars::Avatars,
 	profile: profiles::ProfileSession,
 	profile_image: Option<ProfileImage>,
+	pending_chat_export: Option<export_chat::ChatExportRequest>,
 	user_action: Option<user_menu::Action>,
 	/// A context menu role change is in flight; its failure becomes a toast.
 	menu_role_change: bool,
@@ -930,6 +933,96 @@ impl MessagingUi {
 		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
 	) {
 		self.group_menu.accept_icon(ctx, request, result);
+	}
+	/// Pending local conversation export waiting for the desktop native save dialog.
+	pub fn take_chat_export(&mut self) -> Option<export_chat::ChatExportRequest> {
+		self.pending_chat_export.take()
+	}
+	/// Surfaces the outcome of a local conversation export file save as a toast.
+	pub fn report_chat_export_result(&mut self, result: Result<Option<String>, String>) {
+		match result {
+			Ok(Some(message)) => self.toasts.push(design::Level::Info, message),
+			Ok(None) => {}
+			Err(error) => self.toasts.push(design::Level::Error, error),
+		}
+	}
+	#[allow(clippy::too_many_arguments)]
+	fn open_hd_image(
+		&mut self,
+		generation: u64,
+		filename: String,
+		description: String,
+		url: String,
+		width: u32,
+		height: u32,
+		floor: attachments::Floor,
+	) {
+		let ext = url
+			.split('?')
+			.next()
+			.and_then(|base| base.rsplit_once('.').map(|(_, ext)| ext))
+			.unwrap_or("png");
+		self.profile_image = Some(ProfileImage {
+			generation,
+			attachment: model::Attachment {
+				id: Id(0),
+				filename: format!("{filename}.{ext}"),
+				description: Some(description),
+				content_type: Some(format!("image/{ext}")),
+				size: 0,
+				media: model::EmbedMedia {
+					url: Some(url),
+					width,
+					height,
+					..Default::default()
+				},
+				spoiler: false,
+				duration_ms: None,
+				waveform: Vec::new(),
+			},
+			floor,
+		});
+		self.profile.close();
+	}
+	fn queue_chat_export(
+		&mut self,
+		state: &State,
+		channel_id: Id,
+		format: export_chat::ExportFormat,
+	) {
+		if state.selected != Some(channel_id) {
+			self.toasts.push(
+				design::Level::Info,
+				"Open this channel to export its loaded messages",
+			);
+			return;
+		}
+		let channel_name = state
+			.channel(channel_id)
+			.map(|ch| state.conversation_name(ch).to_owned())
+			.unwrap_or_else(|| format!("channel-{channel_id}"));
+		let messages: Vec<model::Message> = state
+			.timeline
+			.iter()
+			.filter(|m| m.channel == channel_id)
+			.take(export_chat::MAX_EXPORT_MESSAGES + 1)
+			.cloned()
+			.collect();
+		let output = match format {
+			export_chat::ExportFormat::Markdown => {
+				export_chat::export_messages_markdown(&channel_name, channel_id, &messages)
+			}
+			export_chat::ExportFormat::Json => {
+				export_chat::export_messages_json(&channel_name, channel_id, &messages)
+			}
+		};
+		self.pending_chat_export = Some(export_chat::ChatExportRequest {
+			suggested_filename: export_chat::suggested_filename(&channel_name, channel_id, format),
+			format,
+			content: output.content,
+			message_count: output.exported_count,
+			truncated: output.truncated,
+		});
 	}
 	pub fn take_create_server_icon_request(&mut self) -> Option<(u64, Id, u64)> {
 		self.join_server.take_icon_request()
@@ -5754,6 +5847,20 @@ impl MessagingUi {
 					commands.push(command);
 				}
 			}
+			profiles::Action::GroupDm(channel_id) => {
+				self.profile.close();
+				if state
+					.channel(channel_id)
+					.is_some_and(|ch| ch.guild.is_none() && ch.kind == 3)
+					&& self.server_settings.navigate_away(state)
+				{
+					self.guild = None;
+					self.search.open = false;
+					if let Some(command) = state.select(channel_id) {
+						commands.push(command);
+					}
+				}
+			}
 			profiles::Action::JoinVoice { guild, channel } => {
 				match self.join_from_profile(state, guild, channel, commands) {
 					Ok(()) => self.profile.close(),
@@ -6483,7 +6590,13 @@ impl MessagingUi {
 									bottom: footer_pad,
 								}),
 						)
-						.show(ui, |ui| self.account_card(ui, state, &mut commands));
+						.show(ui, |ui| {
+							if spotify_bar::show(ui, state, &mut self.avatars).is_some() {
+								self.toasts
+									.push(design::Level::Info, "Copied track to clipboard");
+							}
+							self.account_card(ui, state, &mut commands);
+						});
 					self.notification_rail(ui, state, &mut commands);
 					// The lists sit on their own rounded surface beside the rail, above the card.
 					let lists = ui.available_rect_before_wrap();
@@ -6598,6 +6711,60 @@ impl MessagingUi {
 		}
 		if let Some(guild) = self.server_menu.message_logs_requested.take() {
 			self.message_logger_modal.open_for_guild(guild);
+		}
+		if let Some(guild_id) = self.server_menu.view_icon_requested.take()
+			&& let Some(guild) = state.guild(guild_id)
+			&& let Some(hash) = guild
+				.icon
+				.as_deref()
+				.filter(|hash| model::valid_avatar_hash(hash))
+		{
+			let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+			let url = format!(
+				"https://cdn.discordapp.com/icons/{}/{hash}.{ext}?size=2048",
+				guild.id
+			);
+			let name = guild.name.clone();
+			self.open_hd_image(
+				state.generation,
+				format!("server-icon-{}", guild.id),
+				format!("{name}’s server icon"),
+				url,
+				2048,
+				2048,
+				attachments::Floor::Fit,
+			);
+		}
+		if let Some(guild_id) = self.server_menu.view_banner_requested.take()
+			&& let Some(guild) = state.guild(guild_id)
+			&& let Some(hash) = guild
+				.banner
+				.as_deref()
+				.filter(|hash| model::valid_avatar_hash(hash))
+		{
+			let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+			let url = format!(
+				"https://cdn.discordapp.com/banners/{}/{hash}.{ext}?size=2048",
+				guild.id
+			);
+			let name = guild.name.clone();
+			self.open_hd_image(
+				state.generation,
+				format!("server-banner-{}", guild.id),
+				format!("{name}’s server banner"),
+				url,
+				2048,
+				1024,
+				attachments::Floor::Fit,
+			);
+		}
+		if let Some((channel_id, format)) = self
+			.channel_menu
+			.export_requested
+			.take()
+			.or_else(|| self.group_menu.export_requested.take())
+		{
+			self.queue_chat_export(state, channel_id, format);
 		}
 		if let Some(command) = state.continue_mark_all_read() {
 			commands.push(command);
@@ -7401,6 +7568,11 @@ impl MessagingUi {
 		{
 			commands.push(command);
 		}
+		if let Some((channel, message, suppress)) = self.timeline.suppress_embeds_request.take()
+			&& let Some(command) = state.prepare_suppress_embeds(channel, message, suppress)
+		{
+			commands.push(command);
+		}
 		if let Some(channel) = state.pins_changed.take()
 			&& self.search.open
 			&& self.search.pins()
@@ -7745,6 +7917,40 @@ impl MessagingUi {
 						self.pending_mention = Some(user.id);
 						ctx.request_repaint();
 					}
+					None
+				}
+				user_menu::Action::ViewAvatar(user) => {
+					let mut url = user.avatar_url();
+					let grid = if url.contains("size=128") {
+						url = url.replace("size=128", "size=2048");
+						attachments::PixelGrid::Declared
+					} else {
+						attachments::PixelGrid::Decoded
+					};
+					self.open_hd_image(
+						state.generation,
+						format!("avatar-{}", user.id),
+						format!("{}’s profile picture", user.name),
+						url,
+						2048,
+						2048,
+						attachments::Floor::Thumbnail(attachments::Thumbnail {
+							longest_side_points: 120.0,
+							grid,
+						}),
+					);
+					None
+				}
+				user_menu::Action::ViewBanner { user_name, url } => {
+					self.open_hd_image(
+						state.generation,
+						"banner".to_owned(),
+						format!("{user_name}’s banner"),
+						url,
+						2048,
+						1024,
+						attachments::Floor::Fit,
+					);
 					None
 				}
 				action => user_menu::prepare(action, state),

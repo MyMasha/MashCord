@@ -342,6 +342,12 @@ pub enum Command {
 		message: Id,
 		pinned: bool,
 	},
+	/// Documented Discord message flags PATCH toggling `SUPPRESS_EMBEDS` (`1 << 2`).
+	SuppressEmbeds {
+		channel: Id,
+		message: Id,
+		suppress: bool,
+	},
 }
 pub struct Startup {
 	/// Discord's `premium_type`: 0 none, 1 Nitro Classic, 2 Nitro, 3 Nitro Basic.
