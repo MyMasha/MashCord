@@ -67,6 +67,8 @@ impl Settings {
 			steady_refresh_rate: ui.steady_refresh_rate,
 			steady_refresh_prompted: ui.steady_refresh_prompted,
 			primary_color: ui.primary_color,
+			ui_density: ui.ui_density,
+			custom_gradient: ui.custom_gradient.clamped(),
 			transparency_blur: ui.transparency_blur,
 			transparency: ui.transparency,
 			blur: ui.blur,
@@ -125,6 +127,8 @@ impl Settings {
 		// Like setup below: unreadable preferences must not ask again on every launch.
 		ui.steady_refresh_prompted = !self.loaded || value.steady_refresh_prompted;
 		ui.primary_color = value.primary_color;
+		ui.ui_density = value.ui_density;
+		ui.custom_gradient = value.custom_gradient.clamped();
 		ui.transparency_blur = value.transparency_blur;
 		ui.transparency = value.transparency;
 		ui.blur = value.blur;

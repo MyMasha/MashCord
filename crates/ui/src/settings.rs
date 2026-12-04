@@ -1057,12 +1057,18 @@ impl MessagingUi {
 			colors.muted,
 		));
 		let current = design::variant();
+		let custom_stops = design::custom_gradient_stops(&self.custom_gradient);
+		let custom_angle = self.custom_gradient.angle_deg;
 		ui.horizontal_wrapped(|ui| {
 			ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
 			for variant in design::Variant::ALL {
 				let swatch = design::builtin_colors(ui.visuals().dark_mode, variant);
 				let selected = variant == current;
-				if preset_swatch(ui, variant.label(), &swatch, selected).clicked() && !selected {
+				let custom = (variant == design::Variant::CustomGradient)
+					.then_some((custom_stops.as_slice(), custom_angle));
+				if preset_swatch(ui, variant.label(), &swatch, custom, selected).clicked()
+					&& !selected
+				{
 					design::set_variant(variant);
 					design::apply(ui.ctx());
 					self.theme_variant_changed = Some(variant);
@@ -1230,9 +1236,12 @@ impl MessagingUi {
 		);
 	}
 
-	/// Built-in presets plus enabled community themes, one swatch each.
+	/// Built-in presets plus enabled community themes, one swatch each, followed by the compact
+	/// Nitro-style multi-stop custom gradient editor.
 	pub(crate) fn colour_preset_settings(&mut self, ui: &mut egui::Ui) {
 		let current = design::variant();
+		let custom_stops = design::custom_gradient_stops(&self.custom_gradient);
+		let custom_angle = self.custom_gradient.angle_deg;
 		let mut presets: Vec<_> = design::Variant::ALL
 			.into_iter()
 			.map(|variant| {
@@ -1267,7 +1276,9 @@ impl MessagingUi {
 						} else {
 							variant == Some(current)
 						};
-						let response = preset_swatch(ui, &label, &swatch, selected);
+						let custom = (variant == Some(design::Variant::CustomGradient))
+							.then_some((custom_stops.as_slice(), custom_angle));
+						let response = preset_swatch(ui, &label, &swatch, custom, selected);
 						if response.on_hover_text(&label).clicked()
 							&& !selected && !self.extensions.busy
 						{
@@ -1281,8 +1292,122 @@ impl MessagingUi {
 						}
 					}
 				});
+				design::card_divider(ui);
+				self.custom_gradient_editor(ui, current);
 			},
 		);
+	}
+
+	fn custom_gradient_editor(&mut self, ui: &mut egui::Ui, current: design::Variant) {
+		let active =
+			self.extensions.active_theme.is_none() && current == design::Variant::CustomGradient;
+		let colors = design::palette(ui);
+		let mut gradient = self.custom_gradient.clamped();
+		let mut changed = false;
+		if !active {
+			design::row(
+				ui,
+				"Custom Gradient",
+				Some("Create a 2–5 stop Nitro-style backdrop gradient with angle and blend."),
+				|ui| {
+					let (bar, _) =
+						ui.allocate_exact_size(egui::vec2(84.0, 20.0), egui::Sense::hover());
+					let stops = design::custom_gradient_stops(&gradient);
+					design::paint_gradient_mesh(ui.painter(), bar, &stops, gradient.angle_deg);
+					ui.painter().rect_stroke(
+						bar,
+						4,
+						egui::Stroke::new(1.0, colors.border),
+						egui::StrokeKind::Inside,
+					);
+					if design::button(ui, "Customize", design::ButtonKind::Outline).clicked()
+						&& !self.extensions.busy
+					{
+						design::set_variant(design::Variant::CustomGradient);
+						design::apply(ui.ctx());
+						self.theme_variant_changed = Some(design::Variant::CustomGradient);
+						self.extensions
+							.queue(ui.ctx(), crate::ExtensionRequest::SelectTheme { id: None });
+					}
+				},
+			);
+			return;
+		}
+		ui.horizontal(|ui| {
+			ui.label(design::medium(ui, "Custom Gradient", 15.0).color(colors.text_strong));
+			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+				if gradient != design::CustomGradient::default()
+					&& design::text_action(ui, "Reset").clicked()
+				{
+					gradient = design::CustomGradient::default();
+					changed = true;
+				}
+				if gradient.stops.len() < design::CustomGradient::MAX_STOPS
+					&& design::text_action(ui, "+ Add stop").clicked()
+				{
+					let next = gradient
+						.stops
+						.last()
+						.copied()
+						.unwrap_or(design::DEFAULT_PRIMARY_COLOR);
+					gradient.stops.push(next);
+					changed = true;
+				}
+			});
+		});
+		ui.add_space(6.0);
+		let (preview_rect, _) =
+			ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::hover());
+		let stops = design::custom_gradient_stops(&gradient);
+		design::paint_gradient_mesh(ui.painter(), preview_rect, &stops, gradient.angle_deg);
+		ui.painter().rect_stroke(
+			preview_rect,
+			6,
+			egui::Stroke::new(1.0, colors.border),
+			egui::StrokeKind::Inside,
+		);
+		ui.add_space(8.0);
+		let mut remove_index = None;
+		let can_remove = gradient.stops.len() > design::CustomGradient::MIN_STOPS;
+		ui.horizontal_wrapped(|ui| {
+			ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
+			for (index, stop) in gradient.stops.iter_mut().enumerate() {
+				ui.push_id(("custom-gradient-stop", index), |ui| {
+					ui.horizontal(|ui| {
+						ui.spacing_mut().item_spacing.x = 4.0;
+						if design::color_edit(ui, stop).changed() {
+							changed = true;
+						}
+						if can_remove
+							&& ui
+								.small_button("×")
+								.on_hover_text("Remove colour stop")
+								.clicked()
+						{
+							remove_index = Some(index);
+						}
+					});
+				});
+			}
+		});
+		if let Some(index) = remove_index {
+			gradient.stops.remove(index);
+			changed = true;
+		}
+		ui.add_space(8.0);
+		if design::slider_row(ui, "Angle", None, &mut gradient.angle_deg, 0..=360, "°").changed() {
+			changed = true;
+		}
+		ui.add_space(6.0);
+		if design::slider_row(ui, "Blend", None, &mut gradient.blend, 0..=100, "%").changed() {
+			changed = true;
+		}
+		if changed {
+			let clamped = gradient.clamped();
+			self.custom_gradient = clamped.clone();
+			design::set_custom_gradient(clamped);
+			design::apply(ui.ctx());
+		}
 	}
 
 	fn activity_settings(&mut self, ui: &mut egui::Ui, state: &State) {
@@ -1534,8 +1659,10 @@ fn account_row(ui: &mut egui::Ui, label: &str, value: &str) {
 pub(super) fn nav_item(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
 	let colors = design::palette(ui);
-	let (rect, response) =
-		ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+	let (rect, response) = ui.allocate_exact_size(
+		egui::vec2(ui.available_width(), design::density_row_height(34.0)),
+		egui::Sense::click(),
+	);
 	response.widget_info(|| {
 		egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &label)
 	});
@@ -1654,6 +1781,7 @@ fn preset_swatch(
 	ui: &mut egui::Ui,
 	label: &str,
 	swatch: &design::Palette,
+	custom_gradient: Option<(&[egui::Color32], u16)>,
 	selected: bool,
 ) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
@@ -1667,13 +1795,17 @@ fn preset_swatch(
 		painter.rect_filled(rect, 6, colors.hover);
 	}
 	let center = egui::pos2(rect.center().x, rect.top() + 24.0);
-	let [top, bottom] = swatch.backdrop.unwrap_or_else(|| {
-		// Opaque presets run from their lightest surface to their darkest one.
-		let mut surfaces = [swatch.chat, swatch.selected, swatch.base];
-		surfaces.sort_by(|a, b| design::luminance(*b).total_cmp(&design::luminance(*a)));
-		[surfaces[0], surfaces[2]]
-	});
-	gradient_circle(painter, center, 20.0, top, bottom);
+	if let Some((stops, angle_deg)) = custom_gradient {
+		gradient_circle(painter, center, 20.0, stops, angle_deg);
+	} else {
+		let fallback = swatch.backdrop.unwrap_or_else(|| {
+			// Opaque presets run from their lightest surface to their darkest one.
+			let mut surfaces = [swatch.chat, swatch.selected, swatch.base];
+			surfaces.sort_by(|a, b| design::luminance(*b).total_cmp(&design::luminance(*a)));
+			[surfaces[0], surfaces[2]]
+		});
+		gradient_circle(painter, center, 20.0, &fallback, 135);
+	}
 	painter.circle_stroke(
 		center,
 		20.0,
@@ -1709,18 +1841,19 @@ fn preset_swatch(
 	response
 }
 
-/// Diagonal gradient from `top` (top-left) to `bottom` (bottom-right), like the window backdrop.
+/// Multi-stop circular gradient swatch along `angle_deg` (`135°` runs top-left to bottom-right).
 fn gradient_circle(
 	painter: &egui::Painter,
 	center: egui::Pos2,
 	radius: f32,
-	top: egui::Color32,
-	bottom: egui::Color32,
+	stops: &[egui::Color32],
+	angle_deg: u16,
 ) {
 	const SEGMENTS: u32 = 48;
+	let axis = design::gradient_axis(angle_deg);
 	let color_at = |offset: egui::Vec2| {
-		let t = (offset.x + offset.y) / (2.0 * std::f32::consts::SQRT_2 * radius) + 0.5;
-		top.lerp_to_gamma(bottom, t)
+		let t = ((offset.x * axis.x + offset.y * axis.y) / (2.0 * radius) + 0.5).clamp(0.0, 1.0);
+		design::sample_gradient(stops, t)
 	};
 	let mut mesh = egui::Mesh::default();
 	mesh.colored_vertex(center, color_at(egui::Vec2::ZERO));

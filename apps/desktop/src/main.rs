@@ -5780,10 +5780,19 @@ impl Desktop {
 }
 impl Desktop {
 	fn sync_customization(&mut self, ctx: &egui::Context) {
+		let mut reapply = false;
 		if self.messaging.primary_color != ui::design::primary_color() {
 			ui::design::set_primary_color(self.messaging.primary_color);
-			ui::design::apply(ctx);
-			ctx.request_repaint();
+			reapply = true;
+		}
+		if self.messaging.ui_density != ui::design::ui_density() {
+			ui::design::set_ui_density(self.messaging.ui_density);
+			reapply = true;
+		}
+		let gradient = self.messaging.custom_gradient.clamped();
+		if gradient != ui::design::custom_gradient() {
+			ui::design::set_custom_gradient(gradient);
+			reapply = true;
 		}
 		let effects = (
 			self.transparency_available,
@@ -5792,6 +5801,9 @@ impl Desktop {
 		);
 		if effects != ui::design::default_window_effects() {
 			ui::design::set_window_effects(effects.0, effects.1, effects.2);
+			reapply = true;
+		}
+		if reapply {
 			ui::design::apply(ctx);
 			ctx.request_repaint();
 		}

@@ -236,8 +236,8 @@ fn finish_reveal(ui: &mut egui::Ui, (_, _, height, open): (u64, egui::Ui, f32, f
 }
 
 const MOSAIC: usize = 4;
-const MOSAIC_PREVIEW: f32 = 32.0;
-const MOSAIC_ICON: f32 = 15.0;
+const MOSAIC_PREVIEW: f32 = 36.0;
+const MOSAIC_ICON: f32 = 17.0;
 const MOSAIC_GAP: f32 = 2.0;
 
 fn folder_mosaic<'a>(folder: &Folder, state: &'a State) -> [Option<&'a model::Guild>; MOSAIC] {
@@ -273,8 +273,9 @@ fn paint_folder_tile(
 	fill: Color32,
 	mosaic: [Option<&model::Guild>; MOSAIC],
 	demo: bool,
+	hover: f32,
 ) {
-	let plate = (rect.width().min(rect.height()) * 0.29) as u8;
+	let plate = crate::notifications::rail_tile_radius(rect.width().min(rect.height()), hover);
 	ui.painter().rect_filled(rect, plate, fill);
 	let circle = (MOSAIC_ICON * 0.5).ceil() as u8;
 	for (index, guild) in mosaic.into_iter().enumerate() {
@@ -554,6 +555,7 @@ impl MessagingUi {
 									fill,
 									folder_mosaic(folder, state),
 									state.demo,
+									hover,
 								);
 								ui.set_opacity(opacity);
 							}
@@ -862,6 +864,7 @@ impl MessagingUi {
 									tint,
 									folder_mosaic(folder, state),
 									state.demo,
+									1.0,
 								);
 							}
 						}
