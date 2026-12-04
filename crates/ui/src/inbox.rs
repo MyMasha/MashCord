@@ -1228,9 +1228,9 @@ mod tests {
 			},
 			read_state: read_state::Event::Snapshot {
 				entries: Some(vec![
-					(Id(20), Some(200).map(Id), 0), // read
-					(Id(21), Some(150).map(Id), 2), // unread + 2 mentions
-					(Id(22), Some(350).map(Id), 1), // unread DM + 1 mention
+					(Id(20), Some(Id(200)), 0), // read
+					(Id(21), Some(Id(150)), 2), // unread + 2 mentions
+					(Id(22), Some(Id(350)), 1), // unread DM + 1 mention
 				]),
 				version: Some(1),
 				partial: false,
@@ -1319,8 +1319,10 @@ mod tests {
 		crate::design::apply(&ctx);
 
 		let mut state = sample_inbox_state();
-		let mut inbox = InboxPopout::default();
-		inbox.open = true;
+		let mut inbox = InboxPopout {
+			open: true,
+			..Default::default()
+		};
 
 		let anchor = egui::Rect::from_min_size(egui::pos2(900.0, 12.0), egui::vec2(32.0, 32.0));
 		let base = egui::RawInput {

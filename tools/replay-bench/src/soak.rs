@@ -38,6 +38,7 @@ fn ready(state: &mut State) {
 					tags: None,
 					message_count: None,
 					icon: None,
+					nsfw: false,
 				})
 				.collect(),
 		},

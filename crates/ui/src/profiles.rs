@@ -6477,9 +6477,12 @@ mod tests {
 			assert_eq!(presence_color(palette, "dnd"), palette.danger);
 			assert_eq!(presence_color(palette, "offline"), palette.muted);
 		}
+		let mut custom = dark;
+		custom.positive = Color32::from_rgb(0x12, 0x34, 0x56);
+		assert_eq!(presence_color(&custom, "online"), custom.positive);
 		assert_ne!(
-			presence_color(&dark, "online"),
-			presence_color(&light, "online")
+			presence_color(&dark, "offline"),
+			presence_color(&light, "offline")
 		);
 
 		let ctx = egui::Context::default();

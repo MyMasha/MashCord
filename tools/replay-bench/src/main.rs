@@ -105,6 +105,7 @@ fn navigation() {
 			tags: None,
 			message_count: None,
 			icon: None,
+			nsfw: false,
 		})
 		.collect();
 	state.selected = None;
@@ -207,6 +208,7 @@ fn hover_navigation() {
 			tags: None,
 			message_count: None,
 			icon: None,
+			nsfw: false,
 		})
 		.collect();
 	state.invalidate_navigation();

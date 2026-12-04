@@ -2093,9 +2093,11 @@ mod tests {
 		assert!(!state.role_can_view(guild, Id(901), channel_id));
 
 		// 3) Top banner displays "Viewing server as @Manager — Local preview" and "Exit Preview".
-		let mut messaging = crate::MessagingUi::default();
-		messaging.guild = Some(guild);
-		messaging.view_as_role = Some(preview.clone());
+		let mut messaging = crate::MessagingUi {
+			guild: Some(guild),
+			view_as_role: Some(preview.clone()),
+			..Default::default()
+		};
 		let banner_ctx = egui::Context::default();
 		let output = banner_ctx.run_ui(
 			egui::RawInput {

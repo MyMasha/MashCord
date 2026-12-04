@@ -3123,6 +3123,7 @@ mod tests {
 			task,
 			devices: Devices::default(),
 			device_deadline: None,
+			endpoint: None,
 			camera_frames,
 			camera_negotiated: false,
 			camera_clock: Instant::now(),

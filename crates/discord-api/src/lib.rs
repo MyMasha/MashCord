@@ -3526,7 +3526,7 @@ mod tests {
 		use model::Id;
 		tokio::time::timeout(Duration::from_secs(10), async {
 			let (min_id, max_id) = model::date_day_range("2026-09-10").unwrap();
-			let inside_day = min_id + (12 * 3_600_000_u64 << 22);
+			let inside_day = min_id + ((12 * 3_600_000_u64) << 22);
 			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 			let mut api = DiscordApi::new(Arc::new(
 				SessionSecret::from_owner_input("SYNTHETIC_SEARCH_FILTER_TOKEN".into()).unwrap(),

@@ -300,7 +300,7 @@ mod tests {
 			Some(280),
 		);
 
-		assert!(select_activity(&[untimed.clone()]).is_none());
+		assert!(select_activity(std::slice::from_ref(&untimed)).is_none());
 		assert_eq!(
 			select_activity(&[untimed.clone(), timed_game.clone()]),
 			Some(&timed_game)
