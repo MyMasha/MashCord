@@ -14,6 +14,7 @@ pub(super) struct Settings {
 	pub(super) notifications: crate::notification_settings::Navigation,
 	pub(super) messaging_permissions: crate::messaging_permissions::Navigation,
 	pub(super) games: crate::registered_games::Page,
+	pub(super) power_modules: crate::power_modules::PageState,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -34,12 +35,13 @@ enum Page {
 	LanguageTime,
 	Storage,
 	Updates,
+	PowerModules,
 	Extensions,
 	Themes,
 }
 impl Page {
 	/// Every page in sidebar order; the narrow-window page picker lists them the same way.
-	const ALL: [Self; 15] = [
+	const ALL: [Self; 16] = [
 		Self::Account,
 		Self::Profile,
 		Self::MessagingPermissions,
@@ -53,6 +55,7 @@ impl Page {
 		Self::LanguageTime,
 		Self::General,
 		Self::Updates,
+		Self::PowerModules,
 		Self::Themes,
 		Self::Extensions,
 	];
@@ -82,7 +85,10 @@ impl Page {
 				Self::Updates,
 			],
 		),
-		("section-customization", &[Self::Themes, Self::Extensions]),
+		(
+			"section-customization",
+			&[Self::PowerModules, Self::Themes, Self::Extensions],
+		),
 	];
 	fn label_key(self) -> &'static str {
 		match self {
@@ -99,6 +105,7 @@ impl Page {
 			Self::Keybinds => "page-keybinds",
 			Self::Storage => "page-storage",
 			Self::Updates => "page-updates",
+			Self::PowerModules => "page-power-modules",
 			Self::Extensions => "page-extensions",
 			Self::Themes => "page-themes",
 		}
@@ -121,6 +128,7 @@ impl Page {
 			Self::Keybinds => "description-keybinds",
 			Self::Storage => "description-storage",
 			Self::Updates => "description-updates",
+			Self::PowerModules => "description-power-modules",
 			Self::Extensions => "description-extensions",
 			Self::Themes => "description-themes",
 		}
@@ -129,6 +137,14 @@ impl Page {
 		language.text(self.description_key())
 	}
 	fn matches(self, query: &str, language: Language) -> bool {
+		if self == Page::PowerModules
+			&& !query.is_empty()
+			&& model::PowerModuleId::ALL
+				.iter()
+				.any(|&id| crate::power_modules::matches_module(id, query))
+		{
+			return true;
+		}
 		let keywords = match self {
 			Self::Account => "my account profile logout",
 			Self::Profile => "profile edit display name about me bio pronouns color colour",
@@ -162,6 +178,9 @@ impl Page {
 			}
 			Self::Keybinds => {
 				"system keybinds keyboard shortcuts custom default formatting navigation"
+			}
+			Self::PowerModules => {
+				"modules tweaks vencord betterdiscord equicord native plugins silent typing clear urls message logger volume booster channel tabs view raw"
 			}
 			Self::Extensions => "extensions plugins shop store catalog import community tools",
 			Self::Themes => "themes shop store catalog import community appearance colors",
@@ -496,6 +515,24 @@ impl MessagingUi {
 										&mut self.keybind_capture,
 										self.global_keybind_status,
 									),
+									Page::PowerModules => {
+										let mut next = (*self.power_modules).clone();
+										if crate::power_modules::show_settings_page(
+											ui,
+											&mut self.settings.power_modules,
+											&mut next,
+										) {
+											next.sanitize();
+											if *self.power_modules != next {
+												self.power_modules = std::sync::Arc::new(next);
+												self.power_modules_changed = true;
+												crate::power_modules::publish(
+													ui.ctx(),
+													&self.power_modules,
+												);
+											}
+										}
+									}
 									Page::Extensions | Page::Themes => {
 										self.extensions.skip_link_confirmation =
 											!self.reading_preferences.confirm_external_links;

@@ -27,6 +27,8 @@ pub use time_format::TimeFormat;
 pub mod guild_folders;
 pub mod message_options;
 pub mod permissions;
+pub mod power_modules;
+pub use power_modules::{ModuleCategory, ModuleOrigin, PowerModuleId, PowerModulesConfig};
 mod reading_preferences;
 pub mod server_admin;
 pub mod server_audit_log;

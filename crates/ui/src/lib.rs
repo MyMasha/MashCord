@@ -81,6 +81,7 @@ mod notification_settings;
 mod notifications;
 mod pending;
 mod post_menu;
+pub mod power_modules;
 mod preload;
 mod profiles;
 mod rtl;
@@ -283,6 +284,9 @@ pub const DEFAULT_IDLE_TIMEOUT_SECS: u32 = 10 * 60;
 pub struct MessagingUi {
 	/// Interface tweaks switched on by enabled plugins.
 	interface_tweaks: std::sync::Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>,
+	/// Native Rust "Modules & Tweaks" configuration published each frame.
+	power_modules: std::sync::Arc<model::PowerModulesConfig>,
+	power_modules_changed: bool,
 	poll_creator: polls::Creator,
 	pub language: i18n::Language,
 	forwarding: forwarding::ForwardDialog,
@@ -4880,9 +4884,11 @@ impl MessagingUi {
 		}
 	}
 
-	/// Whether an enabled plugin switched `tweak` on.
+	/// Whether an enabled plugin or native module toggle switched `tweak` on.
 	pub fn interface_tweak_on(&self, tweak: extensions::InterfaceTweak) -> bool {
 		self.interface_tweaks.contains(&tweak)
+			|| power_modules::native_module_for_tweak(tweak)
+				.is_some_and(|module| self.power_modules.is_enabled(module))
 	}
 	/// Replaces the interface tweaks that enabled plugins switched on.
 	pub fn set_interface_tweaks(
@@ -4893,10 +4899,35 @@ impl MessagingUi {
 			self.interface_tweaks = std::sync::Arc::new(tweaks);
 		}
 	}
+	/// Returns the active native Modules & Tweaks configuration.
+	pub fn power_modules(&self) -> &model::PowerModulesConfig {
+		&self.power_modules
+	}
+	/// Applies a persisted native Modules & Tweaks configuration without marking it dirty.
+	pub fn set_power_modules(&mut self, mut config: model::PowerModulesConfig) {
+		config.sanitize();
+		if *self.power_modules != config {
+			self.power_modules = std::sync::Arc::new(config);
+		}
+	}
+	/// Toggles a single native module and marks the configuration dirty for persistence.
+	pub fn set_power_module_enabled(&mut self, id: model::PowerModuleId, enabled: bool) {
+		if self.power_modules.is_enabled(id) != enabled {
+			let mut next = (*self.power_modules).clone();
+			next.set_enabled(id, enabled);
+			self.power_modules = std::sync::Arc::new(next);
+			self.power_modules_changed = true;
+		}
+	}
+	/// Takes the latest user-modified Modules & Tweaks configuration if it needs persistence.
+	pub fn take_power_modules_changed(&mut self) -> Option<model::PowerModulesConfig> {
+		std::mem::take(&mut self.power_modules_changed).then(|| (*self.power_modules).clone())
+	}
 	/// Draws one frame of the signed-in client and returns the commands it produced for the
 	/// service layer.
 	pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State) -> Vec<Command> {
 		interface_tweaks::publish(ui.ctx(), &self.interface_tweaks);
+		power_modules::publish(ui.ctx(), &self.power_modules);
 		rtl::scope(
 			ui.ctx(),
 			state.generation,

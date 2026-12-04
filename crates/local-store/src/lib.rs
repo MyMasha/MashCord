@@ -482,6 +482,9 @@ impl LocalStore {
 		transaction.execute_batch("CREATE TABLE IF NOT EXISTS app_preferences(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=16384));")?;
+		transaction.execute_batch("CREATE TABLE IF NOT EXISTS power_modules(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=65536));")?;
 		transaction.execute_batch("CREATE TABLE IF NOT EXISTS custom_font(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             name TEXT NOT NULL CHECK(typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128),
@@ -695,6 +698,41 @@ impl LocalStore {
 		let value = serde_json::to_string(value).map_err(|_| StoreError::Incompatible)?;
 		self.0.execute(
 			"INSERT INTO app_preferences VALUES(1,?1)
+            ON CONFLICT(singleton) DO UPDATE SET value=excluded.value",
+			[value],
+		)?;
+		Ok(())
+	}
+	/// Loads native Modules & Tweaks configuration, defaulting gracefully if absent or corrupt.
+	pub fn load_power_modules(&self) -> Result<model::PowerModulesConfig> {
+		let raw: Option<String> = self
+			.0
+			.query_row(
+				"SELECT CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=65536 THEN value ELSE NULL END FROM power_modules WHERE singleton=1",
+				[],
+				|row| row.get::<_, Option<String>>(0),
+			)
+			.optional()?
+			.flatten();
+		let Some(raw) = raw else {
+			return Ok(model::PowerModulesConfig::default());
+		};
+		let Ok(mut config) = serde_json::from_str::<model::PowerModulesConfig>(&raw) else {
+			return Ok(model::PowerModulesConfig::default());
+		};
+		config.sanitize();
+		Ok(config)
+	}
+	/// Saves native Modules & Tweaks configuration, rejecting payloads above 64 KiB.
+	pub fn save_power_modules(&self, config: &model::PowerModulesConfig) -> Result<()> {
+		let mut sanitized = config.clone();
+		sanitized.sanitize();
+		let value = serde_json::to_string(&sanitized).map_err(|_| StoreError::Incompatible)?;
+		if value.len() > model::power_modules::MAX_SERIALIZED_BYTES {
+			return Err(StoreError::Capacity);
+		}
+		self.0.execute(
+			"INSERT INTO power_modules(singleton,value) VALUES(1,?1)
             ON CONFLICT(singleton) DO UPDATE SET value=excluded.value",
 			[value],
 		)?;
@@ -3760,6 +3798,76 @@ mod component_storage_tests {
 		assert_eq!(
 			store.save_channel(Id(1), Id(2), &messages, false),
 			Err(StoreError::Capacity)
+		);
+	}
+	#[test]
+	fn power_modules_round_trip_corrupt_fallback_and_size_cap() {
+		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		assert_eq!(
+			store.load_power_modules().unwrap(),
+			model::PowerModulesConfig::default()
+		);
+
+		let mut config = model::PowerModulesConfig::default();
+		config.set_enabled(model::PowerModuleId::AlwaysExpandRoles, true);
+		config.set_enabled(model::PowerModuleId::OnePingPerDM, true);
+		config.set_enabled(model::PowerModuleId::VolumeBooster, true);
+		config.volume_booster_max_percent = 350;
+		config.server_columns = 3;
+		config.message_group_spacing_px = 12;
+		config.saturation_percent = 80;
+		config.custom_timestamp_format = "%H:%M:%S".into();
+		config.codeblock_theme = "github-dark".into();
+		config
+			.text_replace_rules
+			.push(("shrug".into(), "¯\\_(ツ)_/¯".into()));
+		config.keyword_notify_patterns.push("release".into());
+
+		store.save_power_modules(&config).unwrap();
+		let loaded = store.load_power_modules().unwrap();
+		assert_eq!(loaded, config);
+
+		// Oversized serialized payload (> 64 KiB via JSON escaping expansion) is rejected
+		// with StoreError::Capacity without overwriting the last valid saved row.
+		let mut oversized = config.clone();
+		let escaped = "\u{0001}".repeat(model::power_modules::MAX_TEXT_REPLACE_BYTES);
+		oversized.text_replace_rules = (0..model::power_modules::MAX_TEXT_REPLACE_RULES)
+			.map(|_| (escaped.clone(), escaped.clone()))
+			.collect();
+		assert_eq!(
+			store.save_power_modules(&oversized),
+			Err(StoreError::Capacity)
+		);
+		assert_eq!(store.load_power_modules().unwrap(), config);
+
+		// Unknown module keys from a newer build are ignored while known toggles survive.
+		store
+			.0
+			.execute(
+				"UPDATE power_modules SET value=?1 WHERE singleton=1",
+				[
+					r#"{"toggles":{"always_expand_roles":true,"future_unknown_mod":true},"server_columns":9}"#,
+				],
+			)
+			.unwrap();
+		let forward = store.load_power_modules().unwrap();
+		assert!(forward.is_enabled(model::PowerModuleId::AlwaysExpandRoles));
+		assert_eq!(
+			forward.server_columns,
+			model::power_modules::MAX_SERVER_COLUMNS
+		);
+
+		// Corrupt JSON gracefully falls back to defaults.
+		store
+			.0
+			.execute(
+				"UPDATE power_modules SET value='{not valid json' WHERE singleton=1",
+				[],
+			)
+			.unwrap();
+		assert_eq!(
+			store.load_power_modules().unwrap(),
+			model::PowerModulesConfig::default()
 		);
 	}
 }
