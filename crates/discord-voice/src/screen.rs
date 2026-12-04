@@ -153,7 +153,7 @@ impl Worker {
 		let captured = Arc::new(AtomicBool::new(false));
 		let worker_captured = captured.clone();
 		// A few frames of slack absorbs send jitter without forcing keyframes on every hiccup.
-		let (send, frames) = tokio::sync::mpsc::channel(3);
+		let (send, frames) = tokio::sync::mpsc::channel(4);
 		let (complete, done) = mpsc::sync_channel(1);
 		let (audio_send, audio) = if settings.audio && audio_supported() {
 			let (send, receive) = tokio::sync::mpsc::channel(4);
@@ -428,7 +428,8 @@ fn encode_loop(
 		// Pace on an accumulating schedule with a little tolerance: capture timing jitter must
 		// not skip every other frame, and a stalled encoder resumes from now instead of bursting.
 		let interval = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
-		if now + Duration::from_millis(2) < next_frame {
+		let tolerance = (interval / 3).min(Duration::from_millis(6));
+		if now + tolerance < next_frame {
 			continue;
 		}
 		next_frame = (next_frame + interval).max(now + interval / 2);
@@ -670,13 +671,9 @@ pub(super) fn encoder(settings: Settings, bitrate: u32) -> Result<Encoder, &'sta
 		.max_frame_rate(FrameRate::from_hz(settings.fps as f32))
 		.usage_type(UsageType::ScreenContentRealTime)
 		.rate_control_mode(RateControlMode::Bitrate)
-		.complexity(if cfg!(target_os = "windows") {
-			Complexity::Low
-		} else {
-			Complexity::Medium
-		})
+		.complexity(Complexity::Medium)
 		.num_threads(encoder_threads())
-		.intra_frame_period(IntraFramePeriod::from_num_frames(settings.fps * 2));
+		.intra_frame_period(IntraFramePeriod::from_num_frames(settings.fps * 4));
 	Encoder::with_api_config(OpenH264API::from_source(), config)
 		.map_err(|_| "Screen video encoder is unavailable")
 }
@@ -778,13 +775,30 @@ fn preview_frame_scaled(frame: &RawFrame) -> Result<image::RgbaImage, &'static s
 	let dst_w = (frame.width / step).max(1);
 	let dst_h = (frame.height / step).max(1);
 	let step_usize = step as usize;
+	let area = (step_usize * step_usize) as u32;
+	let half = area / 2;
 	let mut image = image::RgbaImage::new(dst_w, dst_h);
 	for (dy, row) in image.chunks_mut(dst_w as usize * 4).enumerate() {
-		let src_row = &frame.data[(dy * step_usize) * frame.stride..];
+		let y_base = dy * step_usize;
 		let (dst_pixels, _) = row.as_chunks_mut::<4>();
 		for (dx, dst) in dst_pixels.iter_mut().enumerate() {
-			let offset = dx * step_usize * 4;
-			*dst = [src_row[offset + 2], src_row[offset + 1], src_row[offset], 255];
+			let x_base = dx * step_usize * 4;
+			let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+			for sy in 0..step_usize {
+				let src_row = &frame.data[(y_base + sy) * frame.stride + x_base..];
+				for sx in 0..step_usize {
+					let o = sx * 4;
+					b += u32::from(src_row[o]);
+					g += u32::from(src_row[o + 1]);
+					r += u32::from(src_row[o + 2]);
+				}
+			}
+			*dst = [
+				((r + half) / area) as u8,
+				((g + half) / area) as u8,
+				((b + half) / area) as u8,
+				255,
+			];
 		}
 	}
 	Ok(image)

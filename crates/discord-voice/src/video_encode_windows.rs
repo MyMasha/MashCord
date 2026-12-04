@@ -96,15 +96,27 @@ impl Encoder {
 				&CODECAPI_AVEncCommonRateControlMode,
 				&VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
 			);
+			let _ = codec.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(70_u32));
 			let _ = codec.SetValue(
 				&CODECAPI_AVEncCommonMeanBitRate,
 				&VARIANT::from(config.bit_rate),
 			);
 			let _ = codec.SetValue(
+				&CODECAPI_AVEncCommonMaxBitRate,
+				&VARIANT::from(config.bit_rate.saturating_mul(5) / 4),
+			);
+			let _ = codec.SetValue(
+				&CODECAPI_AVEncCommonBufferSize,
+				&VARIANT::from((config.bit_rate / 2).max(250_000)),
+			);
+			if config.profile == Profile::Main {
+				let _ = codec.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
+			}
+			let _ = codec.SetValue(
 				&CODECAPI_AVEncMPVDefaultBPictureCount,
 				&VARIANT::from(0_u32),
 			);
-			let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(config.fps * 2));
+			let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(config.fps * 4));
 
 			let output = video_type(config, MFVideoFormat_H264)?;
 			output
@@ -176,7 +188,16 @@ impl Encoder {
 		unsafe {
 			self.codec
 				.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate))
-				.map_err(|_| FAILED)
+				.map_err(|_| FAILED)?;
+			let _ = self.codec.SetValue(
+				&CODECAPI_AVEncCommonMaxBitRate,
+				&VARIANT::from(bitrate.saturating_mul(5) / 4),
+			);
+			let _ = self.codec.SetValue(
+				&CODECAPI_AVEncCommonBufferSize,
+				&VARIANT::from((bitrate / 2).max(250_000)),
+			);
+			Ok(())
 		}
 	}
 
@@ -266,7 +287,9 @@ impl Encoder {
 	}
 
 	fn wait_until(&mut self, ready: impl Fn(&Self) -> bool) -> Result<(), &'static str> {
-		let deadline = Instant::now() + Duration::from_millis(250);
+		let started = Instant::now();
+		let deadline = started + Duration::from_millis(250);
+		let yield_until = started + Duration::from_micros(500);
 		while !ready(self) {
 			// SAFETY: Event polling stays on the worker that owns this MFT.
 			let event = unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) };
@@ -283,10 +306,15 @@ impl Encoder {
 					}
 				},
 				Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => {
-					if Instant::now() >= deadline {
+					let now = Instant::now();
+					if now >= deadline {
 						return Err(FAILED);
 					}
-					std::thread::sleep(Duration::from_millis(1));
+					if now < yield_until {
+						std::thread::yield_now();
+					} else {
+						std::thread::sleep(Duration::from_millis(1));
+					}
 				}
 				Err(_) => return Err(FAILED),
 			}
@@ -418,6 +446,8 @@ unsafe fn video_type(
 		media_type
 			.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
 			.map_err(|_| UNAVAILABLE)?;
+		let _ = media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32);
+		let _ = media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
 		Ok(media_type)
 	}
 }

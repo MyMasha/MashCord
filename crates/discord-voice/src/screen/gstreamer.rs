@@ -176,25 +176,30 @@ impl Capture {
 			Mode::Va | Mode::VaCopy => format!(
 				"vah264enc name=encoder rate-control=cbr bitrate={} key-int-max={} b-frames=0",
 				bitrate / 1000,
-				settings.fps * 2
+				settings.fps * 4
 			),
 			Mode::VaLegacy => format!(
 				"vaapih264enc name=encoder rate-control=cbr bitrate={} keyframe-period={} max-bframes=0 cabac=false dct8x8=false",
 				bitrate / 1000,
-				settings.fps * 2
+				settings.fps * 4
 			),
 			Mode::Nvidia | Mode::NvidiaCopy => format!(
 				"nvh264enc name=encoder rc-mode=cbr bitrate={} gop-size={} bframes=0 rc-lookahead=0 zerolatency=true",
 				bitrate / 1000,
-				settings.fps * 2
+				settings.fps * 4
 			),
 			Mode::Software => String::new(),
+		};
+		let profile = if mode == Mode::VaLegacy {
+			"constrained-baseline"
+		} else {
+			"main"
 		};
 		let encode = if mode == Mode::Software {
 			String::new()
 		} else {
 			format!(
-				"{encoder} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au,profile=constrained-baseline !"
+				"{encoder} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au,profile={profile} !"
 			)
 		};
 		// Raw queues discard stale pictures. The encoded sink blocks upstream instead of

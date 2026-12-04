@@ -145,8 +145,8 @@ impl Rate {
 			self.loss = Some(self.loss.map_or(loss, |old| old.max(loss)));
 		}
 		if let Some(estimate) = estimate {
-			// REMB describes the wire rate; leave room for RTP/AEAD and bounded repairs.
-			let estimate = (u64::from(estimate) * 4 / 5) as u32;
+			// REMB describes the wire rate; leave 10% room for RTP/AEAD and bounded repairs.
+			let estimate = (u64::from(estimate) * 9 / 10) as u32;
 			self.estimate = Some(self.estimate.map_or(estimate, |old| old.min(estimate)));
 		}
 	}
@@ -166,7 +166,7 @@ impl Rate {
 			.map_or(self.maximum, |(limit, _)| limit.min(self.maximum))
 			.max(250_000.min(self.maximum));
 		let mut target = self.target.min(ceiling);
-		// Fraction lost is /256. Reduce at >=5%, recover only below 2% for two seconds.
+		// Fraction lost is /256. Reduce at >=5%, recover smoothly below 2% for two seconds.
 		if loss.is_some_and(|loss| loss >= 13) {
 			target = target.saturating_mul(4) / 5;
 			self.last_congestion = now;
@@ -176,7 +176,7 @@ impl Rate {
 			&& now.duration_since(self.last_congestion) >= Duration::from_secs(2)
 		{
 			target = target
-				.saturating_add((target / 20).max(25_000))
+				.saturating_add((target / 10).max(100_000))
 				.min(ceiling);
 		}
 		target = target.clamp(250_000.min(self.maximum), self.maximum);

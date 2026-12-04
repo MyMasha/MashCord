@@ -64,6 +64,7 @@ pub(super) struct Calls {
 	/// late acknowledgement ends the old call and never the new one.
 	superseded: Option<(Id, u64, Option<Id>)>,
 	stream: Option<StreamAttempt>,
+	pub(super) stream_departure_deadline: Option<Instant>,
 	watch: Option<WatchAttempt>,
 	stopping_watch: Option<String>,
 	// Optional metadata, retained until READY_SUPPLEMENTAL or reset within the roster budget.
@@ -71,13 +72,25 @@ pub(super) struct Calls {
 	pub(super) users: BTreeMap<Id, User>,
 }
 impl Calls {
+	fn clear_streams(&mut self) {
+		self.stream = None;
+		self.stream_departure_deadline = None;
+		self.watch = None;
+		self.stopping_watch = None;
+	}
 	/// The gateway socket dropped. A RESUME keeps Discord's voice state, so the joined call
-	/// and its mute flags survive; only an unacknowledged hangup is abandoned.
+	/// and its mute flags survive; only unacknowledged hangups and in-flight stream stops are
+	/// abandoned so they never deadlock retries after resume.
 	pub(super) fn disconnected(&mut self) {
 		self.departing = None;
 		self.departing_session = None;
 		self.departure_deadline = None;
 		self.superseded = None;
+		self.stream_departure_deadline = None;
+		self.stopping_watch = None;
+		if self.stream.as_ref().is_some_and(|stream| stream.departing) {
+			self.stream = None;
+		}
 		self.users.clear();
 	}
 	/// A fresh READY: Discord dropped every voice state bound to the previous session.
@@ -96,9 +109,7 @@ impl Calls {
 		self.departing_session = None;
 		self.departure_deadline = None;
 		self.superseded = None;
-		self.stream = None;
-		self.watch = None;
-		self.stopping_watch = None;
+		self.clear_streams();
 		self.users.clear();
 	}
 	pub(super) fn invalidate(&mut self, channel: Id) {
@@ -109,14 +120,18 @@ impl Calls {
 			self.active_session = None;
 			self.negotiation_server = None;
 			self.session_confirmed = false;
-			self.stream = None;
-			self.watch = None;
-			self.stopping_watch = None;
+			self.clear_streams();
 			self.camera = false;
 		}
 	}
 	pub(super) fn has_call(&self) -> bool {
 		self.active.is_some() || self.departing.is_some()
+	}
+	pub(super) fn has_stream(&self, channel: Id, request: u64, stream_request: u64) -> bool {
+		self.stream.as_ref().is_some_and(|stream| {
+			(stream.channel, stream.request, stream.stream_request)
+				== (channel, request, stream_request)
+		})
 	}
 
 	pub(super) fn departure_expired(&mut self) -> Option<Event> {
@@ -128,6 +143,66 @@ impl Calls {
 				message: "Discord did not acknowledge hangup",
 			})
 		})
+	}
+
+	/// Releases a departing screen share if Discord never acknowledges `op 19` with
+	/// `STREAM_DELETE`, so the user can share again without leaving the call.
+	pub(super) fn stream_departure_expired(&mut self) -> Option<Event> {
+		self.stream_departure_deadline = None;
+		let stream = self.stream.take_if(|stream| stream.departing)?;
+		Some(Event::Voice(voice::Event::Stream {
+			channel: stream.channel,
+			request: stream.request,
+			stream_request: stream.stream_request,
+			event: screen::Event::Deleted { reason: None },
+		}))
+	}
+
+	/// Rolls back a stream signaling state transition whose WebSocket send failed.
+	pub(super) fn stream_send_failed(&mut self, command: Command) {
+		match command {
+			Command::StartStream {
+				channel,
+				request,
+				stream_request,
+			} if self.stream.as_ref().is_some_and(|stream| {
+				(stream.channel, stream.request, stream.stream_request)
+					== (channel, request, stream_request)
+					&& stream.created.is_none()
+			}) =>
+			{
+				self.stream = None;
+				self.stream_departure_deadline = None;
+			}
+			Command::StopStream {
+				channel,
+				request,
+				stream_request,
+			} if self.stream.as_ref().is_some_and(|stream| {
+				(stream.channel, stream.request, stream.stream_request)
+					== (channel, request, stream_request)
+			}) =>
+			{
+				self.stream = None;
+				self.stream_departure_deadline = None;
+			}
+			Command::WatchStream {
+				channel,
+				request,
+				stream_request,
+				..
+			} if self.watch.as_ref().is_some_and(|watch| {
+				(watch.channel, watch.request, watch.stream_request)
+					== (channel, request, stream_request)
+			}) =>
+			{
+				self.watch = None;
+			}
+			Command::StopWatching { .. } => {
+				self.stopping_watch = None;
+			}
+			_ => {}
+		}
 	}
 	pub(super) fn remember_users(&mut self, users: Vec<UserDto>) {
 		self.users.clear();
@@ -330,8 +405,7 @@ impl Calls {
 				}
 				self.departing_session = None;
 				self.active = Some((channel, request));
-				self.stream = None;
-				self.watch = None;
+				self.clear_streams();
 				self.active_guild = guild;
 				self.active_session = None;
 				self.negotiation_server = None;
@@ -348,8 +422,7 @@ impl Calls {
 					self.active_session = None;
 					self.negotiation_server = None;
 					self.session_confirmed = false;
-					self.stream = None;
-					self.watch = None;
+					self.clear_streams();
 					self.camera = false;
 				}
 				return Ok(None);
@@ -374,8 +447,7 @@ impl Calls {
 				self.negotiation_server = None;
 				self.departing_guild = self.active_guild;
 				self.departure_deadline = Some(Instant::now() + Duration::from_secs(10));
-				self.stream = None;
-				self.watch = None;
+				self.clear_streams();
 				self.muted = true;
 				self.deafened = true;
 				self.camera = false;
@@ -531,13 +603,10 @@ impl Calls {
 				stream_request,
 				streamer,
 			} => {
-				// Re-requesting the same stream replaces a stale attempt; a different one
-				// requires stopping first, which the viewer always sends.
-				if self
-					.watch
-					.as_ref()
-					.is_some_and(|watch| watch.streamer != streamer)
-					|| self.active != Some((channel, request))
+				// The desktop owns at most one watched stream; replacing any stale watch slot
+				// prevents a dropped StopWatching during a gateway disconnect from blocking
+				// future stream views for the rest of the call.
+				if self.active != Some((channel, request))
 					|| self.allowed.get(&channel) != Some(&self.active_guild)
 					|| streamer.0 == 0
 					|| owner == Some(streamer)
@@ -599,6 +668,7 @@ impl Calls {
 					return Ok(None);
 				}
 				stream.departing = true;
+				self.stream_departure_deadline = Some(Instant::now() + Duration::from_secs(10));
 				Ok(Some(Frame::Text(
 					json!({"op":19,"d":{"stream_key":stream.key}})
 						.to_string()
@@ -789,8 +859,7 @@ impl Calls {
 			&& (self.active != Some((stream.channel, stream.request))
 				|| self.allowed.get(&stream.channel) != Some(&self.active_guild))
 		{
-			self.stream = None;
-			self.watch = None;
+			self.clear_streams();
 			return Ok(());
 		}
 		if key.stream_key.len() > 128
@@ -891,6 +960,7 @@ impl Calls {
 				};
 				let reason = deletion_reason(deleted.reason.as_deref());
 				let stream = self.stream.take().unwrap();
+				self.stream_departure_deadline = None;
 				emit(Event::Voice(voice::Event::Stream {
 					channel: stream.channel,
 					request: stream.request,
@@ -971,8 +1041,7 @@ impl Calls {
 					.is_some_and(|active| active.expose() == session.as_str())
 			}) {
 			self.active = Some((channel, request));
-			self.stream = None;
-			self.watch = None;
+			self.clear_streams();
 			self.camera = false;
 			matches_active = true;
 			emit(Event::Voice(voice::Event::Moved {
@@ -1015,8 +1084,7 @@ impl Calls {
 			self.active_session = None;
 			self.negotiation_server = None;
 			self.session_confirmed = false;
-			self.stream = None;
-			self.watch = None;
+			self.clear_streams();
 			self.camera = false;
 			emit(Event::Voice(voice::Event::TakenOver { channel, request }))?;
 		} else if let Some(session) = &secret
@@ -1058,8 +1126,7 @@ impl Calls {
 			self.active_session = None;
 			self.negotiation_server = None;
 			self.session_confirmed = false;
-			self.stream = None;
-			self.watch = None;
+			self.clear_streams();
 			self.camera = false;
 		}
 		Ok(())
@@ -1099,8 +1166,7 @@ impl Calls {
 						self.active_session = None;
 						self.negotiation_server = None;
 						self.session_confirmed = false;
-						self.stream = None;
-						self.watch = None;
+						self.clear_streams();
 						self.camera = false;
 					}
 					emit(Event::Voice(voice::Event::Deleted {
@@ -2811,6 +2877,117 @@ mod tests {
 		assert!(
 			events.lock().unwrap().is_empty(),
 			"a creation needs the joined call"
+		);
+	}
+
+	#[test]
+	fn stream_departure_timeout_and_watch_switch_do_not_deadlock() {
+		let mut calls = Calls::default();
+		calls.allowed.insert(Id(20), Some(Id(10)));
+		calls
+			.packet(Command::Join {
+				channel: Id(20),
+				request: 7,
+				ring: false,
+				mute: false,
+				deaf: false,
+			})
+			.unwrap();
+		calls
+			.stream_packet(
+				Command::StartStream {
+					channel: Id(20),
+					request: 7,
+					stream_request: 1,
+				},
+				Some(Id(1)),
+			)
+			.unwrap();
+		calls
+			.stream_packet(
+				Command::StopStream {
+					channel: Id(20),
+					request: 7,
+					stream_request: 1,
+				},
+				Some(Id(1)),
+			)
+			.unwrap();
+		assert!(calls.stream_departure_deadline.is_some());
+		// Expiring an unacknowledged StopStream clears the departing slot and unblocks StartStream.
+		assert!(matches!(
+			calls.stream_departure_expired(),
+			Some(Event::Voice(voice::Event::Stream {
+				channel: Id(20),
+				request: 7,
+				stream_request: 1,
+				event: screen::Event::Deleted { reason: None },
+			}))
+		));
+		assert!(calls.stream_departure_deadline.is_none());
+		assert!(
+			calls
+				.stream_packet(
+					Command::StartStream {
+						channel: Id(20),
+						request: 7,
+						stream_request: 2,
+					},
+					Some(Id(1)),
+				)
+				.is_ok()
+		);
+		calls
+			.stream_packet(
+				Command::StopStream {
+					channel: Id(20),
+					request: 7,
+					stream_request: 2,
+				},
+				Some(Id(1)),
+			)
+			.unwrap();
+		calls.disconnected();
+		assert!(
+			calls
+				.stream_packet(
+					Command::StartStream {
+						channel: Id(20),
+						request: 7,
+						stream_request: 3,
+					},
+					Some(Id(1)),
+				)
+				.is_ok(),
+			"gateway disconnect must not leave a departing stream stuck"
+		);
+		// A stale watch slot from a lost StopWatching must not block watching another streamer.
+		assert!(
+			calls
+				.stream_packet(
+					Command::WatchStream {
+						channel: Id(20),
+						request: 7,
+						stream_request: 10,
+						streamer: Id(2),
+					},
+					Some(Id(1)),
+				)
+				.is_ok()
+		);
+		assert!(
+			calls
+				.stream_packet(
+					Command::WatchStream {
+						channel: Id(20),
+						request: 7,
+						stream_request: 11,
+						streamer: Id(3),
+					},
+					Some(Id(1)),
+				)
+				.is_ok(),
+			"switching watched streams must replace stale watch state"
 		);
 	}
 }

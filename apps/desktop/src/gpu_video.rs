@@ -88,6 +88,58 @@ fn fs_i420(in: Varyings) -> @location(0) vec4<f32> {
 }
 ";
 
+const MIP_SHADER: &str = r"
+@group(0) @binding(0) var mip_sampler: sampler;
+@group(0) @binding(1) var mip_source: texture_2d<f32>;
+
+struct Varyings {
+	@builtin(position) position: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_mip(@builtin(vertex_index) index: u32) -> Varyings {
+	let corner = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+	var out: Varyings;
+	out.position = vec4<f32>(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+	out.uv = corner;
+	return out;
+}
+
+// 4-tap rotated/box tent filter over the source mip level for crisp text and UI downscaling.
+@fragment
+fn fs_mip(in: Varyings) -> @location(0) vec4<f32> {
+	let dims = vec2<f32>(textureDimensions(mip_source, 0));
+	let texel = vec2<f32>(0.5) / max(dims, vec2<f32>(1.0));
+	let a = textureSampleLevel(mip_source, mip_sampler, in.uv + vec2<f32>(-texel.x, -texel.y), 0.0);
+	let b = textureSampleLevel(mip_source, mip_sampler, in.uv + vec2<f32>( texel.x, -texel.y), 0.0);
+	let c = textureSampleLevel(mip_source, mip_sampler, in.uv + vec2<f32>(-texel.x,  texel.y), 0.0);
+	let d = textureSampleLevel(mip_source, mip_sampler, in.uv + vec2<f32>( texel.x,  texel.y), 0.0);
+	return (a + b + c + d) * 0.25;
+}
+";
+
+const MAX_VIDEO_MIPS: u32 = 4;
+
+fn video_mip_count(size: (u32, u32)) -> u32 {
+	let min_edge = size.0.min(size.1).max(1);
+	let levels = u32::BITS - min_edge.leading_zeros();
+	levels.clamp(1, MAX_VIDEO_MIPS)
+}
+
+fn trilinear_sampler_descriptor() -> wgpu::SamplerDescriptor<'static> {
+	wgpu::SamplerDescriptor {
+		label: Some("video-trilinear"),
+		address_mode_u: wgpu::AddressMode::ClampToEdge,
+		address_mode_v: wgpu::AddressMode::ClampToEdge,
+		address_mode_w: wgpu::AddressMode::ClampToEdge,
+		mag_filter: wgpu::FilterMode::Linear,
+		min_filter: wgpu::FilterMode::Linear,
+		mipmap_filter: wgpu::MipmapFilterMode::Linear,
+		..Default::default()
+	}
+}
+
 /// Shared pipelines plus the renderer handles every [`VideoTexture`] uploads through.
 pub struct Converter {
 	device: wgpu::Device,
@@ -96,6 +148,8 @@ pub struct Converter {
 	layout: wgpu::BindGroupLayout,
 	nv12: wgpu::RenderPipeline,
 	i420: wgpu::RenderPipeline,
+	mip_layout: wgpu::BindGroupLayout,
+	mip_pipeline: wgpu::RenderPipeline,
 	sampler: wgpu::Sampler,
 	/// Dropped textures awaiting [`collect`]; at most one frame's worth.
 	retired: egui::mutex::Mutex<Vec<egui::TextureId>>,
@@ -174,6 +228,52 @@ impl Converter {
 				cache: None,
 			})
 		};
+		let mip_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+			label: Some("video-mip"),
+			source: wgpu::ShaderSource::Wgsl(MIP_SHADER.into()),
+		});
+		let mip_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+			label: Some("video-mip"),
+			entries: &[
+				wgpu::BindGroupLayoutEntry {
+					binding: 0,
+					visibility: wgpu::ShaderStages::FRAGMENT,
+					ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+					count: None,
+				},
+				texture(1),
+			],
+		});
+		let mip_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+			label: Some("video-mip"),
+			bind_group_layouts: &[Some(&mip_layout)],
+			immediate_size: 0,
+		});
+		let mip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+			label: Some("video-mip"),
+			layout: Some(&mip_pipeline_layout),
+			vertex: wgpu::VertexState {
+				module: &mip_module,
+				entry_point: Some("vs_mip"),
+				compilation_options: Default::default(),
+				buffers: &[],
+			},
+			primitive: wgpu::PrimitiveState::default(),
+			depth_stencil: None,
+			multisample: wgpu::MultisampleState::default(),
+			fragment: Some(wgpu::FragmentState {
+				module: &mip_module,
+				entry_point: Some("fs_mip"),
+				compilation_options: Default::default(),
+				targets: &[Some(wgpu::ColorTargetState {
+					format: wgpu::TextureFormat::Rgba8Unorm,
+					blend: None,
+					write_mask: wgpu::ColorWrites::ALL,
+				})],
+			}),
+			multiview_mask: None,
+			cache: None,
+		});
 		let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
 			label: Some("video-yuv"),
 			mag_filter: wgpu::FilterMode::Linear,
@@ -187,6 +287,8 @@ impl Converter {
 			nv12: pipeline("fs_nv12"),
 			i420: pipeline("fs_i420"),
 			layout,
+			mip_layout,
+			mip_pipeline,
 			sampler,
 			retired: Default::default(),
 		})
@@ -201,12 +303,18 @@ impl Converter {
 	) -> wgpu::Texture {
 		// Output bytes stay gamma-encoded in plain `Rgba8Unorm`, exactly like egui's own
 		// textures, which its shader samples without sRGB decoding.
-		let usage = if output {
-			wgpu::TextureUsages::TEXTURE_BINDING
-				| wgpu::TextureUsages::RENDER_ATTACHMENT
-				| wgpu::TextureUsages::COPY_DST
+		let (usage, mip_level_count) = if output {
+			(
+				wgpu::TextureUsages::TEXTURE_BINDING
+					| wgpu::TextureUsages::RENDER_ATTACHMENT
+					| wgpu::TextureUsages::COPY_DST,
+				video_mip_count(size),
+			)
 		} else {
-			wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+			(
+				wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+				1,
+			)
 		};
 		self.device.create_texture(&wgpu::TextureDescriptor {
 			label: Some(label),
@@ -215,7 +323,7 @@ impl Converter {
 				height: size.1,
 				depth_or_array_layers: 1,
 			},
-			mip_level_count: 1,
+			mip_level_count,
 			sample_count: 1,
 			dimension: wgpu::TextureDimension::D2,
 			format,
@@ -242,6 +350,30 @@ impl Converter {
 			size,
 		);
 	}
+
+	fn encode_mipmaps(&self, encoder: &mut wgpu::CommandEncoder, gpu: &Gpu) {
+		for (bind_group, target) in gpu.mip_bind_groups.iter().zip(gpu.mip_views.iter().skip(1)) {
+			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+				label: Some("video-mip"),
+				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+					view: target,
+					depth_slice: None,
+					resolve_target: None,
+					ops: wgpu::Operations {
+						load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+						store: wgpu::StoreOp::Store,
+					},
+				})],
+				depth_stencil_attachment: None,
+				timestamp_writes: None,
+				occlusion_query_set: None,
+				multiview_mask: None,
+			});
+			pass.set_pipeline(&self.mip_pipeline);
+			pass.set_bind_group(0, bind_group, &[]);
+			pass.draw(0..3, 0..1);
+		}
+	}
 }
 
 /// GPU planes for one picture size and layout, reused while the stream keeps them.
@@ -258,7 +390,8 @@ struct Gpu {
 	converter: Arc<Converter>,
 	id: egui::TextureId,
 	output: wgpu::Texture,
-	view: wgpu::TextureView,
+	mip_views: Vec<wgpu::TextureView>,
+	mip_bind_groups: Vec<wgpu::BindGroup>,
 	planes: Option<Planes>,
 }
 
@@ -267,6 +400,46 @@ impl Drop for Gpu {
 		// egui's bind group keeps the wgpu texture alive until `collect` frees the id.
 		self.converter.retired.lock().push(self.id);
 	}
+}
+
+fn mip_chain(
+	converter: &Converter,
+	output: &wgpu::Texture,
+) -> (Vec<wgpu::TextureView>, Vec<wgpu::BindGroup>) {
+	let levels = output.mip_level_count();
+	let mip_views: Vec<_> = (0..levels)
+		.map(|level| {
+			output.create_view(&wgpu::TextureViewDescriptor {
+				label: Some("video-mip-view"),
+				base_mip_level: level,
+				mip_level_count: Some(1),
+				..Default::default()
+			})
+		})
+		.collect();
+	let mip_bind_groups: Vec<_> = mip_views
+		.iter()
+		.take(mip_views.len().saturating_sub(1))
+		.map(|src_view| {
+			converter
+				.device
+				.create_bind_group(&wgpu::BindGroupDescriptor {
+					label: Some("video-mip-bg"),
+					layout: &converter.mip_layout,
+					entries: &[
+						wgpu::BindGroupEntry {
+							binding: 0,
+							resource: wgpu::BindingResource::Sampler(&converter.sampler),
+						},
+						wgpu::BindGroupEntry {
+							binding: 1,
+							resource: wgpu::BindingResource::TextureView(src_view),
+						},
+					],
+				})
+		})
+		.collect();
+	(mip_views, mip_bind_groups)
 }
 
 /// One on-screen video picture: the latest frame as an egui texture.
@@ -326,30 +499,34 @@ impl VideoTexture {
 			.is_none_or(|gpu| (gpu.output.width(), gpu.output.height()) != display);
 		if resized {
 			let output = converter.texture(name, display, wgpu::TextureFormat::Rgba8Unorm, true);
-			let view = output.create_view(&wgpu::TextureViewDescriptor::default());
+			let full_view = output.create_view(&wgpu::TextureViewDescriptor::default());
+			let (mip_views, mip_bind_groups) = mip_chain(converter, &output);
+			let sampler = trilinear_sampler_descriptor();
 			let mut renderer = converter.renderer.write();
 			match &mut self.gpu {
 				Some(gpu) => {
-					renderer.update_egui_texture_from_wgpu_texture(
+					renderer.update_egui_texture_from_wgpu_texture_with_sampler_options(
 						&converter.device,
-						&view,
-						wgpu::FilterMode::Linear,
+						&full_view,
+						sampler,
 						gpu.id,
 					);
 					gpu.output = output;
-					gpu.view = view;
+					gpu.mip_views = mip_views;
+					gpu.mip_bind_groups = mip_bind_groups;
 				}
 				None => {
-					let id = renderer.register_native_texture(
+					let id = renderer.register_native_texture_with_sampler_options(
 						&converter.device,
-						&view,
-						wgpu::FilterMode::Linear,
+						&full_view,
+						sampler,
 					);
 					self.gpu = Some(Gpu {
 						converter: converter.clone(),
 						id,
 						output,
-						view,
+						mip_views,
+						mip_bind_groups,
 						planes: None,
 					});
 				}
@@ -363,6 +540,13 @@ impl VideoTexture {
 				converter.write(&gpu.output, picture.data, picture.width * 4);
 			} else if let Some((width, _, rgba)) = picture.to_rgba() {
 				converter.write(&gpu.output, &rgba, width * 4);
+			}
+			if !gpu.mip_bind_groups.is_empty() {
+				let mut encoder = converter
+					.device
+					.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(name) });
+				converter.encode_mipmaps(&mut encoder, gpu);
+				converter.queue.submit([encoder.finish()]);
 			}
 			return;
 		}
@@ -404,7 +588,7 @@ impl VideoTexture {
 			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 				label: Some(name),
 				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-					view: &gpu.view,
+					view: &gpu.mip_views[0],
 					depth_slice: None,
 					resolve_target: None,
 					ops: wgpu::Operations {
@@ -424,6 +608,7 @@ impl VideoTexture {
 			pass.set_bind_group(0, &planes.bind_group, &[]);
 			pass.draw(0..3, 0..1);
 		}
+		converter.encode_mipmaps(&mut encoder, gpu);
 		converter.queue.submit([encoder.finish()]);
 	}
 }

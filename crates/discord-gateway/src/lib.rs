@@ -1928,11 +1928,17 @@ async fn run_session(
 						&& packet.is_none() && !calls.has_call() {
 						emit(Event::Voice(client_core::voice::Event::Departed { channel, request }))?;
 					}
+					if let client_core::voice::Command::StopStream { channel, request, stream_request } = command
+						&& packet.is_none() && !calls.has_stream(channel, request, stream_request) {
+						emit(Event::Voice(client_core::voice::Event::Stream { channel, request, stream_request, event: client_core::screen::Event::Deleted { reason: None } }))?;
+					}
 					if let Some(channel)=connect && let Some(packet)=calls.packet(client_core::voice::Command::Sync { channel })?
 						&& !matches!(timeout(Duration::from_secs(5),socket.send(packet)).await,Ok(Ok(()))) {break;}
 					if let Some(packet)=packet && !matches!(timeout(Duration::from_secs(5),socket.send(packet)).await,Ok(Ok(()))) {
 						if matches!(command,client_core::voice::Command::SetMute{..}|client_core::voice::Command::SetCamera{..}) {
 							calls.state_send_failed();
+						} else if stream {
+							calls.stream_send_failed(command);
 						}
 						break;
 					}
@@ -1948,6 +1954,9 @@ async fn run_session(
 				}
 				_=tokio::time::sleep_until(calls.departure_deadline.unwrap_or(ready_deadline)), if calls.departure_deadline.is_some() => {
 					if let Some(event)=calls.departure_expired() {emit(event)?;}
+				}
+				_=tokio::time::sleep_until(calls.stream_departure_deadline.unwrap_or(ready_deadline)), if calls.stream_departure_deadline.is_some() => {
+					if let Some(event)=calls.stream_departure_expired() {emit(event)?;}
 				}
 				changed = member_queries.changed(), if queries_open && ready_at.is_some() => {
 					queries_open = changed.is_ok();

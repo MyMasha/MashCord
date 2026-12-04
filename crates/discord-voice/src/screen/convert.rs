@@ -25,8 +25,12 @@ struct Tap {
 }
 
 /// Destination axis mapping into a source axis, with letterbox bounds.
+/// Uses bilinear taps when 1:1 or upscaling, and exact box/area pixel spans when downscaling
+/// so desktop text and thin UI lines stay crisp without aliasing shimmer.
 struct Axis {
 	taps: Vec<Tap>,
+	spans: Vec<(usize, usize)>,
+	downscaling: bool,
 	start: usize,
 	end: usize,
 }
@@ -34,6 +38,7 @@ struct Axis {
 impl Axis {
 	fn new(source: usize, scaled: usize, destination: usize, step: usize) -> Self {
 		let start = (destination - scaled) / 2;
+		let downscaling = scaled < source;
 		let taps = (0..scaled)
 			.map(|index| {
 				let position = ((index as f64 + 0.5) * source as f64 / scaled as f64 - 0.5)
@@ -46,8 +51,21 @@ impl Axis {
 				}
 			})
 			.collect();
+		let spans = if downscaling {
+			(0..scaled)
+				.map(|index| {
+					let first = index * source / scaled;
+					let last = ((index + 1) * source).div_ceil(scaled).min(source);
+					(first * step, last.max(first + 1) * step)
+				})
+				.collect()
+		} else {
+			Vec::new()
+		};
 		Self {
 			taps,
+			spans,
+			downscaling,
 			start,
 			end: start + scaled,
 		}
@@ -57,6 +75,12 @@ impl Axis {
 		(self.start..self.end)
 			.contains(&index)
 			.then(|| self.taps[index - self.start])
+	}
+
+	fn span(&self, index: usize) -> Option<(usize, usize)> {
+		(self.start..self.end)
+			.contains(&index)
+			.then(|| self.spans[index - self.start])
 	}
 }
 
@@ -78,18 +102,32 @@ pub(crate) fn bgra_to_yuv420(
 		return Err("Invalid screen encoder picture size");
 	}
 	let (source_width, source_height) = (frame.width as usize, frame.height as usize);
-	let scale = (width as f64 / source_width as f64).min(height as f64 / source_height as f64);
-	let scaled_width = ((source_width as f64 * scale).round() as usize).clamp(1, width);
-	let scaled_height = ((source_height as f64 * scale).round() as usize).clamp(1, height);
-	let columns = Axis::new(source_width, scaled_width, width, 4);
-	let rows = Axis::new(source_height, scaled_height, height, frame.stride);
+	let identity = source_width == width && source_height == height;
+	let (columns, rows) = if identity {
+		(None, None)
+	} else {
+		let scale = (width as f64 / source_width as f64).min(height as f64 / source_height as f64);
+		let scaled_width = ((source_width as f64 * scale).round() as usize).clamp(1, width);
+		let scaled_height = ((source_height as f64 * scale).round() as usize).clamp(1, height);
+		(
+			Some(Axis::new(source_width, scaled_width, width, 4)),
+			Some(Axis::new(
+				source_height,
+				scaled_height,
+				height,
+				frame.stride,
+			)),
+		)
+	};
 
 	let (luma, chroma_planes) = output.split_at_mut(width * height);
-	let bands = std::thread::available_parallelism()
-		.map_or(1, |count| count.get())
-		.clamp(1, 2)
-		.min(height / 64)
-		.max(1);
+	let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
+	let target_bands = if cores >= 4 {
+		(cores / 2).clamp(2, 6)
+	} else {
+		cores.clamp(1, 2)
+	};
+	let bands = target_bands.min(height / 64).max(1);
 	// Even row counts keep every chroma row inside one band.
 	let band_rows = height.div_ceil(bands).next_multiple_of(2);
 	let (mut u, mut v): (&mut [u8], &mut [u8]) = match chroma {
@@ -117,19 +155,36 @@ pub(crate) fn bgra_to_yuv420(
 					Out::Planar(band_u, band_v)
 				}
 			};
-			let job = Band {
-				source: &frame.data,
-				columns: &columns,
-				rows: &rows,
-				width,
-				first,
-				luma: band_luma,
-				chroma: band_chroma,
-			};
-			if first + count >= height {
-				job.run();
+			if identity {
+				let job = FastBand {
+					source: &frame.data,
+					stride: frame.stride,
+					width,
+					first,
+					luma: band_luma,
+					chroma: band_chroma,
+				};
+				if first + count >= height {
+					job.run();
+				} else {
+					scope.spawn(move || job.run());
+				}
 			} else {
-				scope.spawn(move || job.run());
+				let job = Band {
+					source: &frame.data,
+					stride: frame.stride,
+					columns: columns.as_ref().expect("scaled columns"),
+					rows: rows.as_ref().expect("scaled rows"),
+					width,
+					first,
+					luma: band_luma,
+					chroma: band_chroma,
+				};
+				if first + count >= height {
+					job.run();
+				} else {
+					scope.spawn(move || job.run());
+				}
 			}
 			first += count;
 		}
@@ -142,8 +197,77 @@ enum Out<'a> {
 	Planar(&'a mut [u8], &'a mut [u8]),
 }
 
+/// Zero-allocation 1:1 native-size BGRA -> NV12/I420 fast-path.
+struct FastBand<'a> {
+	source: &'a [u8],
+	stride: usize,
+	width: usize,
+	first: usize,
+	luma: &'a mut [u8],
+	chroma: Out<'a>,
+}
+
+impl FastBand<'_> {
+	fn run(mut self) {
+		let width = self.width;
+		let pairs = self.luma.len() / width / 2;
+		for pair in 0..pairs {
+			let y0 = (self.first + pair * 2) * self.stride;
+			let y1 = y0 + self.stride;
+			let row0 = &self.source[y0..y0 + width * 4];
+			let row1 = &self.source[y1..y1 + width * 4];
+			let offset = pair * 2 * width;
+			let chroma_row = pair * width / 2;
+			for x in 0..width / 2 {
+				let p = x * 8;
+				let rgb00 = [
+					u32::from(row0[p + 2]),
+					u32::from(row0[p + 1]),
+					u32::from(row0[p]),
+				];
+				let rgb01 = [
+					u32::from(row0[p + 6]),
+					u32::from(row0[p + 5]),
+					u32::from(row0[p + 4]),
+				];
+				let rgb10 = [
+					u32::from(row1[p + 2]),
+					u32::from(row1[p + 1]),
+					u32::from(row1[p]),
+				];
+				let rgb11 = [
+					u32::from(row1[p + 6]),
+					u32::from(row1[p + 5]),
+					u32::from(row1[p + 4]),
+				];
+				self.luma[offset + 2 * x] = luma(rgb00);
+				self.luma[offset + 2 * x + 1] = luma(rgb01);
+				self.luma[offset + width + 2 * x] = luma(rgb10);
+				self.luma[offset + width + 2 * x + 1] = luma(rgb11);
+				let avg = [
+					(rgb00[0] + rgb01[0] + rgb10[0] + rgb11[0] + 2) >> 2,
+					(rgb00[1] + rgb01[1] + rgb10[1] + rgb11[1] + 2) >> 2,
+					(rgb00[2] + rgb01[2] + rgb10[2] + rgb11[2] + 2) >> 2,
+				];
+				let (u, v) = chroma(avg);
+				match &mut self.chroma {
+					Out::Interleaved(uv) => {
+						uv[2 * (chroma_row + x)] = u;
+						uv[2 * (chroma_row + x) + 1] = v;
+					}
+					Out::Planar(plane_u, plane_v) => {
+						plane_u[chroma_row + x] = u;
+						plane_v[chroma_row + x] = v;
+					}
+				}
+			}
+		}
+	}
+}
+
 struct Band<'a> {
 	source: &'a [u8],
+	stride: usize,
 	columns: &'a Axis,
 	rows: &'a Axis,
 	width: usize,
@@ -193,6 +317,46 @@ impl Band<'_> {
 
 	/// One destination row as RGB, black outside the letterboxed picture.
 	fn sample(&self, row: usize, out: &mut [[u32; 3]]) {
+		if self.rows.downscaling || self.columns.downscaling {
+			let Some((y_start, y_end)) = (if self.rows.downscaling {
+				self.rows.span(row)
+			} else {
+				self.rows
+					.tap(row)
+					.map(|tap| (tap.near, tap.near + self.stride))
+			}) else {
+				out.fill([0; 3]);
+				return;
+			};
+			let row_step = self.stride.max(1);
+			for (column, rgb) in out.iter_mut().enumerate() {
+				let Some((x_start, x_end)) = (if self.columns.downscaling {
+					self.columns.span(column)
+				} else {
+					self.columns.tap(column).map(|tap| (tap.near, tap.near + 4))
+				}) else {
+					*rgb = [0; 3];
+					continue;
+				};
+				let (mut r, mut g, mut b, mut count) = (0u32, 0u32, 0u32, 0u32);
+				let mut y_off = y_start;
+				while y_off < y_end {
+					let line = &self.source[y_off..];
+					let mut x_off = x_start;
+					while x_off < x_end {
+						b += u32::from(line[x_off]);
+						g += u32::from(line[x_off + 1]);
+						r += u32::from(line[x_off + 2]);
+						count += 1;
+						x_off += 4;
+					}
+					y_off += row_step;
+				}
+				let half = count / 2;
+				*rgb = [(r + half) / count, (g + half) / count, (b + half) / count];
+			}
+			return;
+		}
 		let Some(y) = self.rows.tap(row) else {
 			out.fill([0; 3]);
 			return;
@@ -322,6 +486,7 @@ mod tests {
 			let (luma, uv) = single.split_at_mut(width * height);
 			Band {
 				source: &frame.data,
+				stride: frame.stride,
 				columns: &columns,
 				rows: &rows,
 				width,
@@ -331,6 +496,27 @@ mod tests {
 			}
 			.run();
 			assert!(banded == single);
+		}
+
+		// 2x downscale of an alternating black/white checkerboard averages to mid-grey instead
+		// of aliasing to solid black or solid white.
+		{
+			let mut checker = solid(8, 8, 32, [0, 0, 0, 255]);
+			for y in 0..8 {
+				for x in 0..8 {
+					if (x + y) % 2 == 1 {
+						let o = y * 32 + x * 4;
+						checker.data[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+					}
+				}
+			}
+			let mut out = vec![0; 4 * 4 * 3 / 2];
+			bgra_to_yuv420(&checker, 4, 4, Chroma::Interleaved, &mut out).unwrap();
+			assert!(
+				out[..16].iter().all(|&y| (120..=132).contains(&y)),
+				"expected area-averaged mid-grey luma, got {:?}",
+				&out[..16]
+			);
 		}
 	}
 }
