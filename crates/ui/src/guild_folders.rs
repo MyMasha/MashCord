@@ -1,7 +1,9 @@
 use crate::{
 	MessagingUi, design,
 	icons::{self, Icon},
-	notifications::{RAIL_TILE, rail_badge, rail_indicator, rail_motion, voice_badge},
+	notifications::{
+		RAIL_COL_GAP, RAIL_TILE, rail_badge, rail_indicator_columns, rail_motion, voice_badge,
+	},
 };
 use client_core::{Command, State};
 use egui::{Color32, Sense};
@@ -11,12 +13,19 @@ use model::{
 };
 use std::collections::BTreeSet;
 
+struct FolderEditor {
+	id: u64,
+	name: String,
+	color: [u8; 3],
+	custom_icon: String,
+}
+
 #[derive(Default)]
 pub(super) struct FolderUi {
 	expanded: BTreeSet<u64>,
 	/// Collapsed folders whose servers stay listed until the close animation finishes.
 	closing: BTreeSet<u64>,
-	editor: Option<(u64, String, [u8; 3])>,
+	editor: Option<FolderEditor>,
 	generation: u64,
 	key: Option<(u64, u64)>,
 	rows: Box<[Row]>,
@@ -226,6 +235,36 @@ fn drop_target(
 	Some((item, rect, placement))
 }
 
+fn drop_target_2d(
+	rows: &[(Item, egui::Rect)],
+	source: Item,
+	pos: egui::Pos2,
+	columns: u8,
+) -> Option<(Item, egui::Rect, Placement)> {
+	if columns <= 1 {
+		return drop_target(rows, source, pos.y);
+	}
+	let &(item, rect) = rows.iter().min_by(|a, b| {
+		a.1.center()
+			.distance_sq(pos)
+			.total_cmp(&b.1.center().distance_sq(pos))
+	})?;
+	let placement = if pos.x < rect.left() + rect.width() / 3.0 {
+		Placement::Before
+	} else if pos.x > rect.right() - rect.width() / 3.0 {
+		Placement::After
+	} else if matches!(source, Item::Folder(_)) {
+		if pos.x < rect.center().x {
+			Placement::Before
+		} else {
+			Placement::After
+		}
+	} else {
+		Placement::Inside
+	};
+	Some((item, rect, placement))
+}
+
 fn open_id(folder: u64) -> egui::Id {
 	egui::Id::unique(("rail-folder-open", folder))
 }
@@ -266,17 +305,53 @@ fn mosaic_cell(tile: egui::Rect, index: usize) -> egui::Rect {
 	)
 }
 
+fn contrasting_glyph_color(fill: Color32) -> Color32 {
+	let luma =
+		0.299 * f32::from(fill.r()) + 0.587 * f32::from(fill.g()) + 0.114 * f32::from(fill.b());
+	if luma > 170.0 {
+		Color32::from_rgb(24, 26, 30)
+	} else {
+		Color32::WHITE
+	}
+}
+
+fn paint_folder_glyph(ui: &egui::Ui, rect: egui::Rect, fill: Color32, icon: &str) {
+	let count = icon.chars().count();
+	let scale = (rect.width().min(rect.height()) / RAIL_TILE).clamp(0.6, 1.0);
+	let size = match count {
+		0..=1 => 22.0,
+		2 => 19.0,
+		3 => 15.0,
+		_ => 12.5,
+	} * scale;
+	let font = egui::FontId::new(size, design::semibold_family(ui.ctx()));
+	let color = contrasting_glyph_color(fill);
+	ui.painter().with_clip_rect(rect.shrink(2.0)).text(
+		rect.center(),
+		egui::Align2::CENTER_CENTER,
+		icon,
+		font,
+		color,
+	);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_folder_tile(
 	ui: &mut egui::Ui,
 	avatars: &mut crate::avatars::Avatars,
 	rect: egui::Rect,
 	fill: Color32,
 	mosaic: [Option<&model::Guild>; MOSAIC],
+	custom_icon: Option<&str>,
 	demo: bool,
 	hover: f32,
 ) {
 	let plate = crate::notifications::rail_tile_radius(rect.width().min(rect.height()), hover);
 	ui.painter().rect_filled(rect, plate, fill);
+	if let Some(icon) = custom_icon.filter(|s| !s.is_empty()) {
+		paint_folder_glyph(ui, rect, fill, icon);
+		return;
+	}
 	let circle = (MOSAIC_ICON * 0.5).ceil() as u8;
 	for (index, guild) in mosaic.into_iter().enumerate() {
 		if let Some(guild) = guild {
@@ -355,6 +430,308 @@ impl MessagingUi {
 			});
 	}
 
+	fn custom_folder_icon(&self, id: u64) -> Option<String> {
+		self.custom_folder_icons
+			.get(&id.to_string())
+			.map(|raw| model::sanitize_custom_folder_icon(raw))
+			.filter(|icon| !icon.is_empty())
+	}
+
+	/// Renders a single server or folder tile inside the rail (shared by 1-col and multi-col grids).
+	#[allow(clippy::too_many_arguments)]
+	fn render_rail_item(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		item: Item,
+		shown: f32,
+		columns: u8,
+		enabled: bool,
+		call_guild: Option<Id>,
+		colors: &design::Palette,
+		change: &mut Option<Edit>,
+		refresh: &mut bool,
+	) -> egui::Rect {
+		let row = ui.push_id(
+			match item {
+				Item::Server(id) => (0, id.0),
+				Item::Folder(id) => (1, id),
+			},
+			|ui| {
+				if egui::DragAndDrop::payload::<Item>(ui.ctx())
+					.is_some_and(|dragged| *dragged == item)
+				{
+					ui.set_opacity(0.0);
+				}
+				let response = match item {
+					Item::Server(id) => {
+						let Some(guild) = state.guild(id) else {
+							return;
+						};
+						let response = self.avatars.show_guild_rail(
+							ui,
+							guild,
+							self.guild == Some(id),
+							state.demo,
+						);
+						let (unread, count) = self.rail_cache.guild_badge(id);
+						rail_indicator_columns(
+							ui,
+							response.id,
+							response.rect,
+							self.guild == Some(id),
+							response.hovered() || response.has_focus(),
+							unread,
+							columns,
+						);
+						if call_guild == Some(id) || self.rail_cache.guild_voice(id) {
+							voice_badge(ui, response.rect, call_guild == Some(id));
+						}
+						rail_badge(ui, response.id, response.rect, count, colors.base);
+						self.guild_rail_name(&response, state, guild);
+						self.preload.guild(&response, state, id);
+						if response.clicked() {
+							self.guild = Some(id);
+							if let Some(command) = state.select_guild(id) {
+								commands.push(command);
+							}
+						}
+						response
+					}
+					Item::Folder(id) => {
+						let folder = state
+							.guild_folders
+							.as_ref()
+							.unwrap()
+							.folders
+							.iter()
+							.find(|f| f.id == Some(id))
+							.unwrap();
+						let rgb = folder.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
+						let tint =
+							Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+						let (rect, response) = ui.allocate_exact_size(
+							egui::Vec2::splat(RAIL_TILE),
+							Sense::click_and_drag(),
+						);
+						let open = self.folder_ui.expanded.contains(&id);
+						let custom_icon = self.custom_folder_icon(id);
+						if shown > 0.0 {
+							icons::paint(
+								ui.painter(),
+								Icon::FolderOpen,
+								rect.shrink(7.5 + 3.5 * (1.0 - shown)),
+								tint.gamma_multiply(shown),
+							);
+						}
+						if shown < 1.0 {
+							let hover = if ui.is_rect_visible(rect) {
+								ui.ctx().animate_bool_with_time(
+									response.id.with("rail-hover"),
+									response.hovered() || response.has_focus(),
+									rail_motion(ui),
+								)
+							} else {
+								0.0
+							};
+							let fill = tint.lerp_to_gamma(Color32::WHITE, 0.1 * hover);
+							let opacity = ui.opacity();
+							ui.multiply_opacity(1.0 - shown);
+							paint_folder_tile(
+								ui,
+								&mut self.avatars,
+								rect.shrink(3.5 * shown),
+								fill,
+								folder_mosaic(folder, state),
+								custom_icon.as_deref(),
+								state.demo,
+								hover,
+							);
+							ui.set_opacity(opacity);
+						}
+
+						let unread = folder
+							.guild_ids
+							.iter()
+							.any(|g| self.rail_cache.guild_badge(*g).0);
+						let count = folder.guild_ids.iter().fold(0u32, |sum, g| {
+							sum.saturating_add(self.rail_cache.guild_badge(*g).1)
+						});
+						// Always tracked so the pill shrinks away when the folder opens.
+						rail_indicator_columns(
+							ui,
+							response.id,
+							rect,
+							false,
+							!open && (response.hovered() || response.has_focus()),
+							!open && unread,
+							columns,
+						);
+						if !open {
+							let own = call_guild.is_some_and(|g| folder.guild_ids.contains(&g));
+							if own {
+								voice_badge(ui, rect, true);
+							}
+						}
+						rail_badge(
+							ui,
+							response.id,
+							rect,
+							if open { 0 } else { count },
+							colors.base,
+						);
+						let name = folder.name.as_deref().unwrap_or("Server folder");
+						response.widget_info(|| {
+							egui::WidgetInfo::labeled(
+								egui::Role::Button,
+								true,
+								format!(
+									"{name}, {} {}, {}",
+									folder.guild_ids.len(),
+									crate::i18n::translate("guild-folders-server-folders-servers"),
+									crate::i18n::translate_if_key(if open {
+										"guild-folders-server-folders-expanded"
+									} else {
+										"guild-folders-server-folders-collapsed"
+									})
+								),
+							)
+						});
+						if response.clicked() {
+							self.folder_ui.toggle(id);
+							self.expanded_folders =
+								self.folder_ui.expanded.iter().copied().take(256).collect();
+						}
+						design::rail_name(
+							&response,
+							format!("{name} · {} servers", folder.guild_ids.len()),
+						);
+						response
+					}
+				};
+				response.context_menu(|ui| {
+					if let Item::Server(id) = item {
+						ui.set_width(232.0);
+						crate::extensions_ui::context_menu_items(
+							ui,
+							extensions::MenuTarget::Server {
+								guild_id: id.to_string(),
+							},
+						);
+						// The invite dialog belongs to the active server, so choosing it
+						// from the rail also opens that server, like settings do.
+						let invite = self.server_menu.invite_item(ui, state, id);
+						if invite {
+							self.guild = Some(id);
+						}
+						self.server_menu.read_item(ui, state, id);
+						ui.separator();
+						let settings = self.server_menu.settings_item(ui, state, id);
+						let notifications = self.server_menu.notifications_item(ui, state, id);
+						let leave = self.server_menu.leave_item(ui, state, id);
+						if settings || notifications || leave {
+							self.guild = Some(id);
+						}
+						ui.separator();
+					}
+					if let Item::Folder(id) = item {
+						ui.set_width(232.0);
+						let guilds = state
+							.guild_folders
+							.as_ref()
+							.and_then(|settings| {
+								settings.folders.iter().find(|folder| folder.id == Some(id))
+							})
+							.map_or(&[][..], |folder| folder.guild_ids.as_slice());
+						self.server_menu.folder_read_item(ui, state, guilds);
+						ui.separator();
+					}
+					if ui
+						.add_enabled(
+							!state.folders_pending,
+							egui::Button::new(crate::i18n::translate(
+								"guild-folders-server-folders-refresh-folders-from-discord",
+							)),
+						)
+						.clicked()
+					{
+						*refresh = true;
+						ui.close();
+					}
+					ui.add_enabled_ui(enabled, |ui| match item {
+						Item::Folder(id) => {
+							if ui
+								.button(crate::i18n::translate(
+									"guild-folders-server-folders-folder-name-and-color",
+								))
+								.clicked()
+							{
+								let f = state
+									.guild_folders
+									.as_ref()
+									.unwrap()
+									.folders
+									.iter()
+									.find(|f| f.id == Some(id))
+									.unwrap();
+								let color = f.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
+								self.folder_ui.editor = Some(FolderEditor {
+									id,
+									name: f.name.clone().unwrap_or_default(),
+									color: [(color >> 16) as u8, (color >> 8) as u8, color as u8],
+									custom_icon: self.custom_folder_icon(id).unwrap_or_default(),
+								});
+								ui.close();
+							}
+							if ui
+								.button(crate::i18n::translate(
+									"guild-folders-server-folders-ungroup-servers",
+								))
+								.clicked()
+							{
+								*change = Some(Edit::Dissolve(id));
+								ui.close();
+							}
+						}
+						Item::Server(id) => {
+							if ui
+								.button(crate::i18n::translate(
+									"guild-folders-server-folders-move-outside-folders",
+								))
+								.clicked()
+							{
+								*change = Some(Edit::Outside(id));
+								ui.close();
+							}
+							ui.menu_button(
+								crate::i18n::translate(
+									"guild-folders-server-folders-group-with-server",
+								),
+								|ui| {
+									for guild in state.guilds.iter().filter(|g| g.id != id) {
+										if ui.button(&guild.name).clicked() {
+											*change = Some(Edit::Drop(
+												item,
+												Item::Server(guild.id),
+												Placement::Inside,
+											));
+											ui.close();
+										}
+									}
+								},
+							);
+						}
+					});
+				});
+				if enabled && response.drag_started_by(egui::PointerButton::Primary) {
+					response.dnd_set_drag_payload(item);
+				}
+			},
+		);
+		row.response.rect
+	}
+
 	/// Draws the server rail with its folders, drag-and-drop ordering and each server's context
 	/// menu, including plugin server actions.
 	pub(super) fn server_folders(
@@ -378,6 +755,7 @@ impl MessagingUi {
 		{
 			commands.push(command);
 		}
+		let columns = self.effective_server_columns();
 		// Quicker than the rail hover easing so opening a folder never feels sluggish.
 		let motion = rail_motion(ui) * 0.6;
 		let closing = self.folder_ui.closing.len();
@@ -395,7 +773,6 @@ impl MessagingUi {
 		let mut change = None;
 		let mut refresh = false;
 		let mut drop_rows = Vec::new();
-		let mut background: Option<(u64, egui::layers::ShapeIdx, egui::Rect, Color32)> = None;
 		let call_guild = state.voice.active.as_ref().and_then(|call| {
 			if call.phase == client_core::voice::Phase::Failed {
 				None
@@ -403,366 +780,178 @@ impl MessagingUi {
 				call.guild
 			}
 		});
-		// The latest folder row's openness, and the clipped child `Ui` its servers slide out of.
-		let mut openness = (0, 1.0);
-		let mut reveal: Option<(u64, egui::Ui, f32, f32)> = None;
-		for index in 0..self.folder_ui.rows.len() {
-			let (item, group) = self.folder_ui.rows[index];
-			if let Item::Folder(id) = item {
-				let open = self.folder_ui.expanded.contains(&id);
-				openness = (
-					id,
-					ui.ctx().animate_bool_with_time(open_id(id), open, motion),
-				);
-			}
-			let parent = match item {
-				Item::Server(_) => group.map(|g| g.0),
-				Item::Folder(_) => None,
-			};
-			if reveal.as_ref().is_some_and(|r| Some(r.0) != parent) {
-				finish_reveal(ui, reveal.take().unwrap());
-			}
-			if reveal.is_none()
-				&& let Some(folder) = parent
-				&& openness.0 == folder
-				&& openness.1 < 1.0
-			{
-				let count = self.folder_ui.rows[index..]
-					.iter()
-					.take_while(|(item, group)| {
-						matches!(item, Item::Server(_)) && group.is_some_and(|g| g.0 == folder)
-					})
-					.count() as f32;
-				let spacing = ui.spacing().item_spacing.y;
-				let height = count * (RAIL_TILE + spacing) - spacing;
-				let mut child = ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id()));
-				let top = child.max_rect().top();
-				let mut clip = child.clip_rect();
-				clip.max.y = clip
-					.max
-					.y
-					.min(top + openness.1 * (height + spacing) - spacing)
-					.max(top);
-				child.set_clip_rect(clip);
-				reveal = Some((folder, child, height, openness.1));
-			}
-			if group.map(|g| g.0) != background.as_ref().map(|b| b.0) {
-				background = group.map(|(id, rgb)| {
-					let tint = Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
-					(
-						id,
-						ui.painter().add(egui::Shape::Noop),
-						egui::Rect::NOTHING,
-						colors
-							.raised
-							.lerp_to_gamma(tint, 0.18)
-							.gamma_multiply(openness.1),
-					)
-				});
-			}
-			let target = match &mut reveal {
-				Some((_, child, _, _)) => child,
-				None => &mut *ui,
-			};
-			let row = target.push_id(
-				match item {
-					Item::Server(id) => (0, id.0),
-					Item::Folder(id) => (1, id),
-				},
-				|ui| {
-					if egui::DragAndDrop::payload::<Item>(ui.ctx())
-						.is_some_and(|dragged| *dragged == item)
-					{
-						ui.set_opacity(0.0);
-					}
-					let response = match item {
-						Item::Server(id) => {
-							let Some(guild) = state.guild(id) else {
-								return;
-							};
-							let response = self.avatars.show_guild_rail(
-								ui,
-								guild,
-								self.guild == Some(id),
-								state.demo,
-							);
-							let (unread, count) = self.rail_cache.guild_badge(id);
-							rail_indicator(
-								ui,
-								response.id,
-								response.rect,
-								self.guild == Some(id),
-								response.hovered() || response.has_focus(),
-								unread,
-							);
-							if call_guild == Some(id) || self.rail_cache.guild_voice(id) {
-								voice_badge(ui, response.rect, call_guild == Some(id));
+		if columns > 1 {
+			let cols = usize::from(columns);
+			let total = self.folder_ui.rows.len();
+			let mut row_start = 0;
+			while row_start < total {
+				let row_end = (row_start + cols).min(total);
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = RAIL_COL_GAP;
+					let mut run_bg: Option<(u64, egui::layers::ShapeIdx, egui::Rect, Color32)> =
+						None;
+					for index in row_start..row_end {
+						let (item, group) = self.folder_ui.rows[index];
+						let shown = match item {
+							Item::Folder(id) => {
+								let open = self.folder_ui.expanded.contains(&id);
+								ui.ctx().animate_bool_with_time(open_id(id), open, motion)
 							}
-							rail_badge(ui, response.id, response.rect, count, colors.base);
-							self.guild_rail_name(&response, state, guild);
-							self.preload.guild(&response, state, id);
-							if response.clicked() {
-								self.guild = Some(id);
-								if let Some(command) = state.select_guild(id) {
-									commands.push(command);
-								}
-							}
-							response
-						}
-						Item::Folder(id) => {
-							let folder = state
-								.guild_folders
-								.as_ref()
-								.unwrap()
-								.folders
-								.iter()
-								.find(|f| f.id == Some(id))
-								.unwrap();
-							let rgb = folder.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
-							let tint =
-								Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
-							let (rect, response) = ui.allocate_exact_size(
-								egui::Vec2::splat(RAIL_TILE),
-								Sense::click_and_drag(),
-							);
-							let open = self.folder_ui.expanded.contains(&id);
-							let shown = openness.1;
-							if shown > 0.0 {
-								icons::paint(
-									ui.painter(),
-									Icon::FolderOpen,
-									rect.shrink(7.5 + 3.5 * (1.0 - shown)),
-									tint.gamma_multiply(shown),
+							Item::Server(_) => 1.0,
+						};
+						if group.map(|g| g.0) != run_bg.as_ref().map(|b| b.0) {
+							run_bg = group.map(|(id, rgb)| {
+								let tint = Color32::from_rgb(
+									(rgb >> 16) as u8,
+									(rgb >> 8) as u8,
+									rgb as u8,
 								);
-							}
-							if shown < 1.0 {
-								let hover = if ui.is_rect_visible(rect) {
-									ui.ctx().animate_bool_with_time(
-										response.id.with("rail-hover"),
-										response.hovered() || response.has_focus(),
-										rail_motion(ui),
-									)
-								} else {
-									0.0
-								};
-								let fill = tint.lerp_to_gamma(Color32::WHITE, 0.1 * hover);
-								let opacity = ui.opacity();
-								ui.multiply_opacity(1.0 - shown);
-								paint_folder_tile(
-									ui,
-									&mut self.avatars,
-									rect.shrink(3.5 * shown),
-									fill,
-									folder_mosaic(folder, state),
-									state.demo,
-									hover,
+								let open_alpha = ui.ctx().animate_bool_with_time(
+									open_id(id),
+									self.folder_ui.expanded.contains(&id),
+									motion,
 								);
-								ui.set_opacity(opacity);
-							}
-
-							let unread = folder
-								.guild_ids
-								.iter()
-								.any(|g| self.rail_cache.guild_badge(*g).0);
-							let count = folder.guild_ids.iter().fold(0u32, |sum, g| {
-								sum.saturating_add(self.rail_cache.guild_badge(*g).1)
-							});
-							// Always tracked so the pill shrinks away when the folder opens.
-							rail_indicator(
-								ui,
-								response.id,
-								rect,
-								false,
-								!open && (response.hovered() || response.has_focus()),
-								!open && unread,
-							);
-							if !open {
-								let own = call_guild.is_some_and(|g| folder.guild_ids.contains(&g));
-								if own {
-									voice_badge(ui, rect, true);
-								}
-							}
-							rail_badge(
-								ui,
-								response.id,
-								rect,
-								if open { 0 } else { count },
-								colors.base,
-							);
-							let name = folder.name.as_deref().unwrap_or("Server folder");
-							response.widget_info(|| {
-								egui::WidgetInfo::labeled(
-									egui::Role::Button,
-									true,
-									format!(
-										"{name}, {} {}, {}",
-										folder.guild_ids.len(),
-										crate::i18n::translate(
-											"guild-folders-server-folders-servers"
-										),
-										crate::i18n::translate_if_key(if open {
-											"guild-folders-server-folders-expanded"
-										} else {
-											"guild-folders-server-folders-collapsed"
-										})
-									),
+								(
+									id,
+									ui.painter().add(egui::Shape::Noop),
+									egui::Rect::NOTHING,
+									colors
+										.raised
+										.lerp_to_gamma(tint, 0.18)
+										.gamma_multiply(open_alpha),
 								)
 							});
-							if response.clicked() {
-								self.folder_ui.toggle(id);
-								self.expanded_folders =
-									self.folder_ui.expanded.iter().copied().take(256).collect();
-							}
-							design::rail_name(
-								&response,
-								format!("{name} · {} servers", folder.guild_ids.len()),
-							);
-							response
 						}
-					};
-					response.context_menu(|ui| {
-						if let Item::Server(id) = item {
-							ui.set_width(232.0);
-							crate::extensions_ui::context_menu_items(
-								ui,
-								extensions::MenuTarget::Server {
-									guild_id: id.to_string(),
-								},
-							);
-							// The invite dialog belongs to the active server, so choosing it
-							// from the rail also opens that server, like settings do.
-							let invite = self.server_menu.invite_item(ui, state, id);
-							if invite {
-								self.guild = Some(id);
-							}
-							self.server_menu.read_item(ui, state, id);
-							ui.separator();
-							let settings = self.server_menu.settings_item(ui, state, id);
-							let notifications = self.server_menu.notifications_item(ui, state, id);
-							let leave = self.server_menu.leave_item(ui, state, id);
-							if settings || notifications || leave {
-								self.guild = Some(id);
-							}
-							ui.separator();
-						}
-						if let Item::Folder(id) = item {
-							ui.set_width(232.0);
-							let guilds = state
-								.guild_folders
-								.as_ref()
-								.and_then(|settings| {
-									settings.folders.iter().find(|folder| folder.id == Some(id))
-								})
-								.map_or(&[][..], |folder| folder.guild_ids.as_slice());
-							self.server_menu.folder_read_item(ui, state, guilds);
-							ui.separator();
-						}
-						if ui
-							.add_enabled(
-								!state.folders_pending,
-								egui::Button::new(crate::i18n::translate(
-									"guild-folders-server-folders-refresh-folders-from-discord",
-								)),
-							)
-							.clicked()
+						let tile_rect = self.render_rail_item(
+							ui,
+							state,
+							commands,
+							item,
+							shown,
+							columns,
+							enabled,
+							call_guild,
+							&colors,
+							&mut change,
+							&mut refresh,
+						);
+						drop_rows.push((item, tile_rect));
+						if let Some((_, shape, rect, fill)) = &mut run_bg
+							&& tile_rect.is_positive()
 						{
-							refresh = true;
-							ui.close();
+							*rect = rect.union(tile_rect);
+							ui.painter().set(
+								*shape,
+								egui::Shape::rect_filled(rect.expand(3.0), 14, *fill),
+							);
 						}
-						ui.add_enabled_ui(enabled, |ui| match item {
-							Item::Folder(id) => {
-								if ui
-									.button(crate::i18n::translate(
-										"guild-folders-server-folders-folder-name-and-color",
-									))
-									.clicked()
-								{
-									let f = state
-										.guild_folders
-										.as_ref()
-										.unwrap()
-										.folders
-										.iter()
-										.find(|f| f.id == Some(id))
-										.unwrap();
-									let color = f.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
-									self.folder_ui.editor = Some((
-										id,
-										f.name.clone().unwrap_or_default(),
-										[(color >> 16) as u8, (color >> 8) as u8, color as u8],
-									));
-									ui.close();
-								}
-								if ui
-									.button(crate::i18n::translate(
-										"guild-folders-server-folders-ungroup-servers",
-									))
-									.clicked()
-								{
-									change = Some(Edit::Dissolve(id));
-									ui.close();
-								}
-							}
-							Item::Server(id) => {
-								if ui
-									.button(crate::i18n::translate(
-										"guild-folders-server-folders-move-outside-folders",
-									))
-									.clicked()
-								{
-									change = Some(Edit::Outside(id));
-									ui.close();
-								}
-								ui.menu_button(
-									crate::i18n::translate(
-										"guild-folders-server-folders-group-with-server",
-									),
-									|ui| {
-										for guild in state.guilds.iter().filter(|g| g.id != id) {
-											if ui.button(&guild.name).clicked() {
-												change = Some(Edit::Drop(
-													item,
-													Item::Server(guild.id),
-													Placement::Inside,
-												));
-												ui.close();
-											}
-										}
-									},
-								);
-							}
-						});
-					});
-					if enabled && response.drag_started_by(egui::PointerButton::Primary) {
-						response.dnd_set_drag_payload(item);
 					}
-				},
-			);
-			let mut row_rect = row.response.rect;
-			if let Some((_, child, _, _)) = &reveal {
-				row_rect.max.y = row_rect.max.y.min(child.clip_rect().max.y);
-			} else {
-				drop_rows.push((item, row_rect));
+				});
+				row_start = row_end;
 			}
-			if let Some((_, shape, rect, fill)) = &mut background
-				&& row_rect.is_positive()
-			{
-				*rect = rect.union(row_rect);
-				ui.painter().set(
-					*shape,
-					egui::Shape::rect_filled(rect.expand(3.5), 14, *fill),
+		} else {
+			let mut background: Option<(u64, egui::layers::ShapeIdx, egui::Rect, Color32)> = None;
+			// The latest folder row's openness, and the clipped child `Ui` its servers slide out of.
+			let mut openness = (0, 1.0);
+			let mut reveal: Option<(u64, egui::Ui, f32, f32)> = None;
+			for index in 0..self.folder_ui.rows.len() {
+				let (item, group) = self.folder_ui.rows[index];
+				if let Item::Folder(id) = item {
+					let open = self.folder_ui.expanded.contains(&id);
+					openness = (
+						id,
+						ui.ctx().animate_bool_with_time(open_id(id), open, motion),
+					);
+				}
+				let parent = match item {
+					Item::Server(_) => group.map(|g| g.0),
+					Item::Folder(_) => None,
+				};
+				if reveal.as_ref().is_some_and(|r| Some(r.0) != parent) {
+					finish_reveal(ui, reveal.take().unwrap());
+				}
+				if reveal.is_none()
+					&& let Some(folder) = parent
+					&& openness.0 == folder
+					&& openness.1 < 1.0
+				{
+					let count = self.folder_ui.rows[index..]
+						.iter()
+						.take_while(|(item, group)| {
+							matches!(item, Item::Server(_)) && group.is_some_and(|g| g.0 == folder)
+						})
+						.count() as f32;
+					let spacing = ui.spacing().item_spacing.y;
+					let height = count * (RAIL_TILE + spacing) - spacing;
+					let mut child = ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id()));
+					let top = child.max_rect().top();
+					let mut clip = child.clip_rect();
+					clip.max.y = clip
+						.max
+						.y
+						.min(top + openness.1 * (height + spacing) - spacing)
+						.max(top);
+					child.set_clip_rect(clip);
+					reveal = Some((folder, child, height, openness.1));
+				}
+				if group.map(|g| g.0) != background.as_ref().map(|b| b.0) {
+					background = group.map(|(id, rgb)| {
+						let tint =
+							Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+						(
+							id,
+							ui.painter().add(egui::Shape::Noop),
+							egui::Rect::NOTHING,
+							colors
+								.raised
+								.lerp_to_gamma(tint, 0.18)
+								.gamma_multiply(openness.1),
+						)
+					});
+				}
+				let target = match &mut reveal {
+					Some((_, child, _, _)) => child,
+					None => &mut *ui,
+				};
+				let mut row_rect = self.render_rail_item(
+					target,
+					state,
+					commands,
+					item,
+					openness.1,
+					columns,
+					enabled,
+					call_guild,
+					&colors,
+					&mut change,
+					&mut refresh,
 				);
+				if let Some((_, child, _, _)) = &reveal {
+					row_rect.max.y = row_rect.max.y.min(child.clip_rect().max.y);
+				} else {
+					drop_rows.push((item, row_rect));
+				}
+				if let Some((_, shape, rect, fill)) = &mut background
+					&& row_rect.is_positive()
+				{
+					*rect = rect.union(row_rect);
+					ui.painter().set(
+						*shape,
+						egui::Shape::rect_filled(rect.expand(3.5), 14, *fill),
+					);
+				}
 			}
-		}
-		if let Some(reveal) = reveal {
-			finish_reveal(ui, reveal);
+			if let Some(reveal) = reveal {
+				finish_reveal(ui, reveal);
+			}
 		}
 		if enabled
 			&& let Some(source) = egui::DragAndDrop::payload::<Item>(ui.ctx())
 			&& let Some(pointer) = ui.ctx().pointer_hover_pos()
 			&& ui.clip_rect().contains(pointer)
 		{
-			if let Some((target, rect, placement)) = drop_target(&drop_rows, *source, pointer.y)
+			if let Some((target, rect, placement)) =
+				drop_target_2d(&drop_rows, *source, pointer, columns)
 				&& target != *source
 			{
 				if placement == Placement::Inside {
@@ -771,6 +960,18 @@ impl MessagingUi {
 						12,
 						(2.0, colors.accent),
 						egui::StrokeKind::Outside,
+					);
+				} else if columns > 1 {
+					let x = if placement == Placement::Before {
+						rect.left() - 4.0
+					} else {
+						rect.right() + 4.0
+					};
+					ui.painter().vline(
+						x.max(ui.clip_rect().left() + 2.0)
+							.min(ui.clip_rect().right() - 2.0),
+						rect.y_range(),
+						(3.0, colors.accent),
 					);
 				} else {
 					let mut rect = rect;
@@ -823,10 +1024,14 @@ impl MessagingUi {
 			let clip = ui.clip_rect();
 			let top = clip.top();
 			let bottom = (clip.bottom() - RAIL_TILE).max(top);
-			let position = egui::pos2(
-				ui.max_rect().left(),
-				(pointer.y - RAIL_TILE / 2.0).clamp(top, bottom),
-			);
+			let x = if columns > 1 {
+				let left = clip.left();
+				let right = (clip.right() - RAIL_TILE).max(left);
+				(pointer.x - RAIL_TILE / 2.0).clamp(left, right)
+			} else {
+				ui.max_rect().left()
+			};
+			let position = egui::pos2(x, (pointer.y - RAIL_TILE / 2.0).clamp(top, bottom));
 			ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
 			egui::Area::new(egui::Id::unique("server-drag-preview"))
 				.order(egui::Order::Tooltip)
@@ -857,12 +1062,14 @@ impl MessagingUi {
 									egui::Vec2::splat(RAIL_TILE),
 									Sense::hover(),
 								);
+								let custom_icon = self.custom_folder_icon(id);
 								paint_folder_tile(
 									ui,
 									&mut self.avatars,
 									rect,
 									tint,
 									folder_mosaic(folder, state),
+									custom_icon.as_deref(),
 									state.demo,
 									1.0,
 								);
@@ -890,7 +1097,8 @@ impl MessagingUi {
 			commands.push(command);
 		}
 		let mut close = false;
-		if let Some((id, name, color)) = &mut self.folder_ui.editor {
+		let mut custom_icon_save: Option<(u64, String)> = None;
+		if let Some(editor) = &mut self.folder_ui.editor {
 			let response = crate::dialog::Dialog::new(
 				"folder-settings",
 				crate::i18n::translate("guild-folders-server-folders-folder-settings"),
@@ -905,7 +1113,7 @@ impl MessagingUi {
 						crate::dialog::label(ui, "guild-folders-server-folders-folder-name");
 					crate::dialog::input(
 						ui,
-						egui::TextEdit::singleline(name)
+						egui::TextEdit::singleline(&mut editor.name)
 							.align(egui::Align2::LEFT_CENTER)
 							.hint_text(crate::i18n::translate(
 								"guild-folders-server-folders-folder-name",
@@ -915,7 +1123,59 @@ impl MessagingUi {
 					.labelled_by(label.id);
 					ui.add_space(14.0);
 					crate::dialog::label(ui, "guild-folders-server-folders-colour");
-					design::color_edit(ui, color);
+					design::color_edit(ui, &mut editor.color);
+					ui.add_space(14.0);
+					let icon_label = crate::dialog::label(ui, "Custom folder icon");
+					ui.horizontal(|ui| {
+						ui.spacing_mut().item_spacing.x = 8.0;
+						let preview_fill =
+							Color32::from_rgb(editor.color[0], editor.color[1], editor.color[2]);
+						let (preview_rect, _) =
+							ui.allocate_exact_size(egui::Vec2::splat(36.0), Sense::hover());
+						ui.painter().rect_filled(preview_rect, 12, preview_fill);
+						let preview_glyph = model::sanitize_custom_folder_icon(&editor.custom_icon);
+						if !preview_glyph.is_empty() {
+							paint_folder_glyph(ui, preview_rect, preview_fill, &preview_glyph);
+						} else {
+							icons::paint(
+								ui.painter(),
+								Icon::Folder,
+								preview_rect.shrink(8.0),
+								contrasting_glyph_color(preview_fill),
+							);
+						}
+						let input_width = (ui.available_width() - 78.0).max(120.0);
+						let edit_resp = ui
+							.add_sized(
+								egui::vec2(input_width, 32.0),
+								egui::TextEdit::singleline(&mut editor.custom_icon)
+									.align(egui::Align2::LEFT_CENTER)
+									.hint_text("Emoji or symbol (e.g. ★)")
+									.char_limit(model::MAX_CUSTOM_FOLDER_ICON_BYTES),
+							)
+							.labelled_by(icon_label.id);
+						if edit_resp.changed() {
+							editor.custom_icon =
+								model::sanitize_custom_folder_icon(&editor.custom_icon);
+						}
+						let reset_btn = ui.add_enabled(
+							!editor.custom_icon.is_empty(),
+							egui::Button::new("Reset")
+								.min_size(egui::vec2(64.0, 32.0))
+								.corner_radius(6),
+						);
+						if reset_btn.clicked() {
+							editor.custom_icon.clear();
+						}
+					});
+					ui.add_space(4.0);
+					ui.label(
+						egui::RichText::new(
+							"Shown inside the collapsed folder tile instead of the 2×2 server grid (up to 16 bytes).",
+						)
+						.size(12.0)
+						.color(colors.muted),
+					);
 				});
 				d.footer(|ui| {
 					ui.add_enabled_ui(enabled, |ui| {
@@ -927,11 +1187,13 @@ impl MessagingUi {
 						.clicked()
 						{
 							change = Some(Edit::Customize(
-								*id,
-								name.clone(),
-								((color[0] as u32) << 16)
-									| ((color[1] as u32) << 8) | color[2] as u32,
+								editor.id,
+								editor.name.clone(),
+								((editor.color[0] as u32) << 16)
+									| ((editor.color[1] as u32) << 8)
+									| editor.color[2] as u32,
 							));
+							custom_icon_save = Some((editor.id, editor.custom_icon.clone()));
 							close = true;
 						}
 					});
@@ -945,6 +1207,9 @@ impl MessagingUi {
 			});
 			close |= response.close;
 		}
+		if let Some((folder_id, raw_icon)) = custom_icon_save {
+			self.set_custom_folder_icon(folder_id, &raw_icon);
+		}
 		if close {
 			self.folder_ui.editor = None;
 		}
@@ -954,6 +1219,9 @@ impl MessagingUi {
 		if let Some(change) = change
 			&& let Some(mut settings) = state.guild_folders.clone()
 		{
+			if let Edit::Dissolve(id) = change {
+				self.custom_folder_icons.remove(&id.to_string());
+			}
 			// Include newly joined servers without deleting unknown remote memberships;
 			// keep them at the front so they stay put once seen by `sync_rows` above.
 			let new_folders: Vec<_> = state
@@ -1541,6 +1809,144 @@ mod tests {
 		assert!(
 			!has_voice_badge_failed,
 			"Collapsed folder must not render a voice badge when call phase is Failed"
+		);
+	}
+
+	#[test]
+	fn server_columns_widens_rail_and_lays_out_grid_cleanly() {
+		let mut view = MessagingUi::default();
+		// Clamping & exact widths for 1..=4 columns.
+		for (cols, expected_width) in [
+			(0, 72.0),
+			(1, 72.0),
+			(2, 128.0),
+			(3, 184.0),
+			(4, 240.0),
+			(99, 240.0),
+		] {
+			view.server_columns = cols;
+			assert_eq!(view.server_rail_width(), expected_width);
+		}
+
+		// Render a 2-column grid of 4 servers and confirm tiles sit across two columns.
+		let mut state = test_support::demo_state();
+		state.guilds = (1..=4)
+			.map(|id| model::Guild {
+				id: Id(id),
+				name: format!("Col{id} Server"),
+				icon: None,
+				banner: None,
+				default_message_notifications: None,
+				emojis: None,
+				stickers: None,
+			})
+			.collect();
+		state.guild_folders = Some(Settings {
+			folders: (1..=4).map(|id| standalone(Id(id))).collect(),
+			..Default::default()
+		});
+		state.invalidate_navigation();
+
+		let ctx = egui::Context::default();
+		view.server_columns = 2;
+		let mut commands = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(260.0, 500.0),
+				)),
+				..Default::default()
+			},
+			|ui| view.notification_rail(ui, &mut state, &mut commands),
+		);
+		let mut centers = Vec::new();
+		for clipped in &output.shapes {
+			if let egui::Shape::Text(text) = &clipped.shape
+				&& matches!(text.galley.text(), "CS")
+			{
+				centers.push(text.pos + text.galley.rect.center().to_vec2());
+			}
+		}
+		output.drop_without_applying_deltas();
+		assert_eq!(centers.len(), 4, "all 4 server tiles must render");
+		let min_x = centers.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+		let max_x = centers
+			.iter()
+			.map(|p| p.x)
+			.fold(f32::NEG_INFINITY, f32::max);
+		assert!(
+			max_x - min_x >= 48.0,
+			"2-column grid must place tiles in distinct horizontal columns (min_x={min_x}, max_x={max_x})"
+		);
+	}
+
+	#[test]
+	fn custom_folder_icon_renders_in_collapsed_tile_and_clamps_bounds() {
+		let mut state = test_support::demo_state();
+		state.guilds[0].name = "Alpha Guild".into();
+		state.guilds[0].icon = None;
+		state.guild_folders = Some(Settings {
+			folders: vec![Folder {
+				id: Some(77),
+				name: Some("Favorites".into()),
+				guild_ids: vec![Id(10)],
+				color: Some(0x5865F2),
+			}],
+			..Default::default()
+		});
+		state.invalidate_navigation();
+
+		let mut view = MessagingUi::default();
+		// Overlong icon with control characters is sanitized & clamped <= 16 bytes.
+		view.set_custom_folder_icon(77, " \n★\t ");
+		assert_eq!(
+			view.custom_folder_icons.get("77").map(String::as_str),
+			Some("★")
+		);
+		view.set_custom_folder_icon(78, "🎮🎮🎮🎮🎮");
+		let clamped = view.custom_folder_icons.get("78").unwrap();
+		assert!(clamped.len() <= model::MAX_CUSTOM_FOLDER_ICON_BYTES);
+		assert_eq!(clamped, "🎮🎮🎮🎮");
+
+		// Enforce max 64 custom folder icon entries.
+		for id in 100..200 {
+			view.set_custom_folder_icon(id, "★");
+		}
+		assert_eq!(
+			view.custom_folder_icons.len(),
+			model::MAX_CUSTOM_FOLDER_ICONS
+		);
+
+		// Render collapsed folder tile with custom icon "★" and confirm glyph paints cleanly.
+		let ctx = egui::Context::default();
+		let mut commands = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(200.0, 400.0),
+				)),
+				..Default::default()
+			},
+			|ui| view.server_folders(ui, &mut state, &mut commands),
+		);
+		let painted_custom_glyph = output.shapes.iter().any(|shape| match &shape.shape {
+			egui::Shape::Text(text) => text.galley.text() == "★",
+			_ => false,
+		});
+		let painted_mosaic_initials = output.shapes.iter().any(|shape| match &shape.shape {
+			egui::Shape::Text(text) => text.galley.text() == "AG",
+			_ => false,
+		});
+		output.drop_without_applying_deltas();
+		assert!(
+			painted_custom_glyph,
+			"collapsed folder must paint custom folder icon glyph when set"
+		);
+		assert!(
+			!painted_mosaic_initials,
+			"custom folder icon must replace the default 2x2 mosaic in collapsed folder tile"
 		);
 	}
 }

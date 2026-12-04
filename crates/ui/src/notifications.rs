@@ -3,14 +3,22 @@ use client_core::{Command, State};
 use egui::{Align2, Color32, FontId};
 use model::Id;
 
-/// Fixed width of the server rail column (matches Discord's 72 px server rail).
+/// Fixed width of the single-column server rail (matches Discord's 72 px server rail).
 pub(super) const RAIL_WIDTH: f32 = 72.0;
 /// Home, server and folder tiles on the rail (matches Discord's 48 px circular tiles).
 pub(super) const RAIL_TILE: f32 = 48.0;
+/// Horizontal gap between tiles when ServerColumns > 1.
+pub(super) const RAIL_COL_GAP: f32 = 8.0;
 /// Direct-message avatars on the rail, aligned with server tiles.
 pub(super) const RAIL_AVATAR: f32 = 48.0;
 /// Inset from the rail edge; centres a tile in the column.
 const RAIL_MARGIN: i8 = ((RAIL_WIDTH - RAIL_TILE) / 2.0) as i8;
+
+/// Width of the server rail for `columns` clamped to `1..=4` (72, 128, 184, 240 px).
+pub(crate) fn rail_width(columns: u8) -> f32 {
+	let cols = f32::from(model::clamp_server_columns(columns));
+	f32::from(RAIL_MARGIN) * 2.0 + cols * RAIL_TILE + (cols - 1.0) * RAIL_COL_GAP
+}
 
 /// Discord server rail silhouette: full circle (`radius = 24 px` on a 48 px tile) at rest,
 /// morphing smoothly to a rounded-square squircle (`radius = 16 px`) when hovered or selected.
@@ -170,17 +178,16 @@ fn badge_scaled(ui: &egui::Ui, center: egui::Pos2, count: u32, ring: Color32, sc
 pub(super) fn rail_motion(ui: &egui::Ui) -> f32 {
 	ui.style().animation_time
 }
-/// Rail pill on the window edge: short for unread, taller on hover, full when selected.
-/// Each state eases on wall-clock time under `id`, so slow frames never stretch the motion
-/// (egui's `animate_value` advances at most one frame step per frame); idle frames only
-/// read the stored values.
-pub(super) fn rail_indicator(
+/// Rail pill on the window edge (or tile left edge when `columns > 1`): short for unread,
+/// taller on hover, full when selected.
+pub(super) fn rail_indicator_columns(
 	ui: &egui::Ui,
 	id: egui::Id,
 	rect: egui::Rect,
 	selected: bool,
 	hovered: bool,
 	unread: bool,
+	columns: u8,
 ) {
 	// The rail is not virtualized; scrolled-out rows skip the animation lookup too.
 	if !ui.is_rect_visible(rect.expand2(egui::vec2(16.0, 0.0))) {
@@ -202,12 +209,26 @@ pub(super) fn rail_indicator(
 	if height < 0.5 {
 		return;
 	}
-	let pill = egui::Rect::from_center_size(
-		egui::pos2(rect.left() - f32::from(RAIL_MARGIN), rect.center().y),
-		egui::vec2(8.0, height),
-	);
+	let (pill, radius) = if columns > 1 {
+		// Compact 4 px pill hugging the tile's left gap so multi-column neighbors never overlap.
+		(
+			egui::Rect::from_center_size(
+				egui::pos2(rect.left() - 4.0, rect.center().y),
+				egui::vec2(4.0, height.min(36.0)),
+			),
+			2,
+		)
+	} else {
+		(
+			egui::Rect::from_center_size(
+				egui::pos2(rect.left() - f32::from(RAIL_MARGIN), rect.center().y),
+				egui::vec2(8.0, height),
+			),
+			4,
+		)
+	};
 	ui.painter()
-		.rect_filled(pill, 4, design::palette(ui).text_strong);
+		.rect_filled(pill, radius, design::palette(ui).text_strong);
 }
 /// Mention badge that pops in when `count` first becomes non-zero.
 pub(super) fn rail_badge(ui: &egui::Ui, id: egui::Id, rect: egui::Rect, count: u32, ring: Color32) {
@@ -260,14 +281,91 @@ fn speaker_badge(ui: &egui::Ui, rect: egui::Rect, fill: Color32, glyph: Color32)
 		glyph,
 	);
 }
-fn indicator(ui: &egui::Ui, id: egui::Id, response: &egui::Response, unread: bool, count: u32) {
+fn indicator(
+	ui: &egui::Ui,
+	id: egui::Id,
+	response: &egui::Response,
+	unread: bool,
+	count: u32,
+	columns: u8,
+) {
 	let hovered = response.hovered() || response.has_focus();
-	rail_indicator(ui, id, response.rect, false, hovered, unread);
+	rail_indicator_columns(ui, id, response.rect, false, hovered, unread, columns);
 	rail_badge(ui, id, response.rect, count, design::palette(ui).base);
 }
 impl MessagingUi {
 	pub fn viewing_latest(&self, channel: Id) -> bool {
 		self.timeline.viewing_latest(channel)
+	}
+	fn rail_direct_tile(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &State,
+		channel_id: Id,
+		call: Option<Id>,
+		columns: u8,
+		selected: &mut Option<Id>,
+	) {
+		let Some(channel) = state.channel(channel_id) else {
+			return;
+		};
+		let in_call = Some(channel.id) == call;
+		let response = if channel.kind == 3 {
+			self.avatars
+				.show_group_rail(ui, channel, RAIL_AVATAR, state.demo)
+		} else if let Some(user) = channel.recipients.first() {
+			self.avatars.show_rail(ui, user, RAIL_AVATAR, state.demo)
+		} else {
+			let (rect, response) =
+				ui.allocate_exact_size(egui::Vec2::splat(RAIL_AVATAR), egui::Sense::click());
+			design::paint_avatar(ui, &channel.name, RAIL_AVATAR, rect);
+			response
+		};
+		if channel.kind == 1
+			&& let Some(user) = channel.recipients.first()
+		{
+			crate::user_menu::show(
+				&response,
+				state,
+				user,
+				crate::user_menu::Place::Conversation(channel.id),
+				&mut self.profile,
+				&mut self.user_action,
+			);
+		}
+		let (unread, count) = row_activity(state, channel, true);
+		// Keyed by channel: auto ids shift as unread conversations come and go.
+		let id = ui.scope_id().with(("rail-direct", channel.id));
+		indicator(ui, id, &response, unread, count, columns);
+		if in_call {
+			call_badge(ui, response.rect);
+		}
+		response.widget_info(|| {
+			egui::WidgetInfo::labeled(
+				egui::Role::Button,
+				true,
+				format!(
+					"{} {}{}, {} {}",
+					crate::i18n::translate("notifications-notification-rail-open"),
+					channel.name,
+					if in_call {
+						crate::i18n::translate("notifications-notification-rail-in-a-call")
+					} else if unread {
+						crate::i18n::translate("notifications-notification-rail-unread")
+					} else {
+						String::new()
+					},
+					count,
+					crate::i18n::translate("notifications-notification-rail-notifications")
+				),
+			)
+		});
+		design::rail_name(&response, &channel.name);
+		self.preload.conversation(&response, || Some(channel.id));
+		if response.clicked() {
+			self.guild = None;
+			*selected = Some(channel.id);
+		}
 	}
 	/// Draws the server rail: the Home button with its request badge, direct conversations with
 	/// unread messages, and servers and folders with their badges.
@@ -280,9 +378,12 @@ impl MessagingUi {
 		let colors = design::palette(ui);
 		let mut selected = None;
 		self.rail_cache.sync(state);
+		let columns = self.effective_server_columns();
+		let width = rail_width(columns);
+		let inner_width = width - 2.0 * f32::from(RAIL_MARGIN);
 		egui::Panel::left("guilds")
 			.resizable(false)
-			.exact_size(RAIL_WIDTH)
+			.exact_size(width)
 			.show_separator_line(false)
 			.frame(design::apply_surface_override(
 				ui,
@@ -304,8 +405,16 @@ impl MessagingUi {
 				// Discord stacks rail tiles 8 points apart.
 				ui.spacing_mut().item_spacing.y = 8.0;
 				let home = self.guild.is_none();
-				let (rect, response) =
-					ui.allocate_exact_size(egui::Vec2::splat(RAIL_TILE), egui::Sense::click());
+				let (rect, response) = if columns > 1 {
+					ui.horizontal(|ui| {
+						ui.spacing_mut().item_spacing.x = 0.0;
+						ui.add_space(((inner_width - RAIL_TILE) * 0.5).max(0.0));
+						ui.allocate_exact_size(egui::Vec2::splat(RAIL_TILE), egui::Sense::click())
+					})
+					.inner
+				} else {
+					ui.allocate_exact_size(egui::Vec2::splat(RAIL_TILE), egui::Sense::click())
+				};
 				let hovered = response.hovered() || response.has_focus();
 				// Morphs from full circle (24 px) at rest to squircle (16 px) when hovered or selected.
 				let lit = ui.ctx().animate_bool_with_time_and_easing(
@@ -326,7 +435,7 @@ impl MessagingUi {
 					rect.shrink(11.0),
 					colors.text.lerp_to_gamma(colors.accent_text, lit),
 				);
-				rail_indicator(ui, response.id, rect, home, hovered, false);
+				rail_indicator_columns(ui, response.id, rect, home, hovered, false, columns);
 				let (friends, messages) = if crate::interface_tweaks::on(
 					ui.ctx(),
 					extensions::InterfaceTweak::HiddenRequestCounts,
@@ -372,90 +481,72 @@ impl MessagingUi {
 						// Your own call keeps its conversation on the rail, like Discord's.
 						let call = direct_call(state);
 						// Copy one ID at a time so row actions can borrow the UI without cloning the cache.
-						for index in 0..self.rail_cache.direct.len() {
-							let Some(channel) = state.channel(self.rail_cache.direct[index]) else {
-								continue;
-							};
-							let in_call = Some(channel.id) == call;
-							let response = if channel.kind == 3 {
-								self.avatars
-									.show_group_rail(ui, channel, RAIL_AVATAR, state.demo)
-							} else if let Some(user) = channel.recipients.first() {
-								self.avatars.show_rail(ui, user, RAIL_AVATAR, state.demo)
-							} else {
-								let (rect, response) = ui.allocate_exact_size(
-									egui::Vec2::splat(RAIL_AVATAR),
-									egui::Sense::click(),
-								);
-								design::paint_avatar(ui, &channel.name, RAIL_AVATAR, rect);
-								response
-							};
-							if channel.kind == 1
-								&& let Some(user) = channel.recipients.first()
-							{
-								crate::user_menu::show(
-									&response,
+						if columns > 1 {
+							let cols = usize::from(columns);
+							let count = self.rail_cache.direct.len();
+							let mut row_start = 0;
+							while row_start < count {
+								let row_end = (row_start + cols).min(count);
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = RAIL_COL_GAP;
+									for index in row_start..row_end {
+										let channel_id = self.rail_cache.direct[index];
+										self.rail_direct_tile(
+											ui,
+											state,
+											channel_id,
+											call,
+											columns,
+											&mut selected,
+										);
+									}
+								});
+								row_start = row_end;
+							}
+						} else {
+							for index in 0..self.rail_cache.direct.len() {
+								let channel_id = self.rail_cache.direct[index];
+								self.rail_direct_tile(
+									ui,
 									state,
-									user,
-									crate::user_menu::Place::Conversation(channel.id),
-									&mut self.profile,
-									&mut self.user_action,
+									channel_id,
+									call,
+									columns,
+									&mut selected,
 								);
-							}
-							let (unread, count) = row_activity(state, channel, true);
-							// Keyed by channel: auto ids shift as unread conversations come and go.
-							let id = ui.scope_id().with(("rail-direct", channel.id));
-							indicator(ui, id, &response, unread, count);
-							if in_call {
-								call_badge(ui, response.rect);
-							}
-							response.widget_info(|| {
-								egui::WidgetInfo::labeled(
-									egui::Role::Button,
-									true,
-									format!(
-										"{} {}{}, {} {}",
-										crate::i18n::translate(
-											"notifications-notification-rail-open"
-										),
-										channel.name,
-										if in_call {
-											crate::i18n::translate(
-												"notifications-notification-rail-in-a-call",
-											)
-										} else if unread {
-											crate::i18n::translate(
-												"notifications-notification-rail-unread",
-											)
-										} else {
-											String::new()
-										},
-										count,
-										crate::i18n::translate(
-											"notifications-notification-rail-notifications"
-										)
-									),
-								)
-							});
-							design::rail_name(&response, &channel.name);
-							self.preload.conversation(&response, || Some(channel.id));
-							if response.clicked() {
-								self.guild = None;
-								selected = Some(channel.id);
 							}
 						}
-						let (line, _) = ui
-							.allocate_exact_size(egui::vec2(RAIL_TILE, 2.0), egui::Sense::hover());
+						let sep_width = if columns > 1 {
+							(inner_width - 16.0).max(27.0)
+						} else {
+							27.0
+						};
+						let (line, _) = ui.allocate_exact_size(
+							egui::vec2(inner_width, 2.0),
+							egui::Sense::hover(),
+						);
 						ui.painter().rect_filled(
-							egui::Rect::from_center_size(line.center(), egui::vec2(27.0, 2.0)),
+							egui::Rect::from_center_size(line.center(), egui::vec2(sep_width, 2.0)),
 							1,
 							colors.raised,
 						);
 						self.server_folders(ui, state, commands);
-						let (rect, response) = ui.allocate_exact_size(
-							egui::Vec2::splat(RAIL_TILE),
-							egui::Sense::click(),
-						);
+						let (rect, response) = if columns > 1 {
+							ui.horizontal(|ui| {
+								ui.spacing_mut().item_spacing.x = 0.0;
+								ui.add_space(((inner_width - RAIL_TILE) * 0.5).max(0.0));
+								ui.allocate_exact_size(
+									egui::Vec2::splat(RAIL_TILE),
+									egui::Sense::click(),
+								)
+							})
+							.inner
+						} else {
+							ui.allocate_exact_size(
+								egui::Vec2::splat(RAIL_TILE),
+								egui::Sense::click(),
+							)
+						};
 						let hovered = response.hovered() || response.has_focus();
 						let lit = ui.ctx().animate_bool_with_time_and_easing(
 							response.id.with("rail-add-morph"),

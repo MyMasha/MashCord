@@ -258,6 +258,212 @@ impl MessagingUi {
 			});
 	}
 
+	/// Streamlined Voice Mode top bar shown while Voice Mode is active during a call.
+	/// Keeps mic/deafen/leave accessible and provides a clear one-click "Exit Voice Mode" pill.
+	pub(super) fn voice_mode_bar(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
+		let Some(call) = state
+			.voice
+			.active
+			.as_ref()
+			.filter(|call| call.phase != Phase::Failed)
+		else {
+			return;
+		};
+		let channel_id = call.channel;
+		let guild_id = call.guild;
+		let colors = design::palette(ui);
+		let channel_name = state
+			.channel(channel_id)
+			.map_or("Voice call", |c| c.name.as_str())
+			.to_owned();
+		let guild_name = guild_id
+			.and_then(|id| state.guild(id))
+			.map(|g| g.name.clone());
+		let heading = match guild_name {
+			Some(guild) => format!("Voice Mode · {channel_name} / {guild}"),
+			None => format!("Voice Mode · {channel_name}"),
+		};
+		let can_speak = state.can_speak(channel_id);
+		let deafened = self.voice_deafened;
+		let muted = self.voice_muted || deafened || !can_speak;
+		let voice_toggles = self.controls_enabled(state) || state.demo;
+		let mut mute_clicked = false;
+		let mut deafen_clicked = false;
+		let mut leave_clicked = false;
+		let mut open_stage = false;
+		let mut exit_voice_mode = false;
+		let bar_height = if self.minimal_mode { 40.0 } else { 44.0 };
+		egui::Panel::top("voice-mode-bar")
+			.exact_size(bar_height)
+			.show_separator_line(false)
+			.frame(
+				egui::Frame::new()
+					.fill(colors.sidebar)
+					.inner_margin(egui::Margin::symmetric(12, 0)),
+			)
+			.show(ui, |ui| {
+				let rect = ui.max_rect();
+				ui.painter().hline(
+					rect.x_range().expand(12.0),
+					rect.bottom(),
+					egui::Stroke::new(1.0, colors.border),
+				);
+				ui.horizontal_centered(|ui| {
+					ui.spacing_mut().item_spacing.x = 8.0;
+					let (icon_rect, _) =
+						ui.allocate_exact_size(egui::Vec2::splat(24.0), egui::Sense::hover());
+					ui.painter().rect_filled(icon_rect, 6, colors.raised);
+					crate::icons::paint(
+						ui.painter(),
+						crate::icons::Icon::InCall,
+						icon_rect.shrink(5.0),
+						colors.positive,
+					);
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						ui.spacing_mut().item_spacing.x = 6.0;
+						let exit_btn = ui.add(
+							egui::Button::new(
+								design::medium(ui, "Exit Voice Mode", 13.0)
+									.color(colors.accent_text),
+							)
+							.fill(colors.accent)
+							.corner_radius(14)
+							.min_size(egui::vec2(124.0, 28.0)),
+						);
+						exit_btn.widget_info(|| {
+							egui::WidgetInfo::labeled(egui::Role::Button, true, "Exit Voice Mode")
+						});
+						if exit_btn
+							.on_hover_text("Restore server rail, channel sidebar, and member list")
+							.clicked()
+						{
+							exit_voice_mode = true;
+						}
+						if state.selected != Some(channel_id) {
+							let stage_btn = ui.add(
+								egui::Button::new(
+									design::medium(ui, "Open Stage", 12.5)
+										.color(colors.text_strong),
+								)
+								.fill(colors.raised)
+								.corner_radius(14)
+								.min_size(egui::vec2(92.0, 28.0)),
+							);
+							if stage_btn
+								.on_hover_text("Switch to the active voice channel stage")
+								.clicked()
+							{
+								open_stage = true;
+							}
+						}
+						let leave = ui
+							.add_enabled_ui(!state.demo, |ui| {
+								crate::icons::button(
+									ui,
+									crate::icons::Icon::HangUp,
+									28.0,
+									&crate::i18n::translate("voice-voice-card-section-disconnect"),
+								)
+							})
+							.inner;
+						if leave.clicked() {
+							leave_clicked = true;
+						}
+						let deafen = pip_icon_button(
+							ui,
+							if deafened {
+								crate::icons::Icon::HeadphonesSlash
+							} else {
+								crate::icons::Icon::Headphones
+							},
+							28.0,
+							voice_toggles,
+							deafened,
+							if deafened {
+								colors.danger
+							} else {
+								colors.text_strong
+							},
+							colors.hover,
+							if deafened { "Undeafen" } else { "Deafen" },
+							if deafened {
+								"Turn on call audio"
+							} else {
+								"Mute incoming call audio and microphone"
+							},
+						);
+						if deafen.clicked() {
+							deafen_clicked = true;
+						}
+						let mic = pip_icon_button(
+							ui,
+							if muted {
+								crate::icons::Icon::MicrophoneSlash
+							} else {
+								crate::icons::Icon::Microphone
+							},
+							28.0,
+							voice_toggles && (can_speak || state.demo),
+							muted,
+							if muted {
+								colors.danger
+							} else {
+								colors.text_strong
+							},
+							colors.hover,
+							if muted { "Unmute" } else { "Mute" },
+							if muted {
+								"Turn on microphone"
+							} else {
+								"Turn off microphone"
+							},
+						);
+						if mic.clicked() {
+							mute_clicked = true;
+						}
+						ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+							ui.add(
+								egui::Label::new(
+									design::semibold(ui, &heading, 13.5).color(colors.text_strong),
+								)
+								.truncate()
+								.selectable(false),
+							);
+						});
+					});
+				});
+			});
+		if exit_voice_mode {
+			self.voice_mode = false;
+			ui.ctx().request_repaint();
+		}
+		if open_stage {
+			self.guild = guild_id;
+			if state.selected != Some(channel_id)
+				&& let Some(command) = state.select(channel_id)
+			{
+				commands.push(command);
+			}
+			self.navigation_channel = Some(channel_id);
+		}
+		for (clicked, deafen) in [(mute_clicked, false), (deafen_clicked, true)] {
+			if clicked {
+				let (muted, deafened) = self.toggle_voice(deafen);
+				if let Some(command) = state.set_call_mute(muted, deafened) {
+					commands.push(command);
+				}
+			}
+		}
+		if leave_clicked && let Some(command) = state.leave_call() {
+			commands.push(command);
+		}
+	}
+
 	/// Banner shown inside the main window whenever the active voice/stream stage is popped out.
 	pub(super) fn voice_popout_banner(&mut self, ui: &mut egui::Ui, state: &State, channel: Id) {
 		let colors = design::palette(ui);
@@ -4439,12 +4645,19 @@ impl MessagingUi {
 		// share/more) before anything overlaps; mute, camera and hang-up always stay.
 		let show_fullscreen = screen_focused && !in_popout;
 		let show_popout = !in_popout && phase != Phase::Failed;
+		let show_voice_mode = !in_popout && phase != Phase::Failed;
 		let actions = 2.0 * 48.0;
 		let essential = 2.0 * 48.0 + BAR_GAP + HANG_UP;
-		let side = [watched.is_some(), focused, show_fullscreen, show_popout]
-			.iter()
-			.filter(|shown| **shown)
-			.count() as f32
+		let side = [
+			watched.is_some(),
+			focused,
+			show_fullscreen,
+			show_popout,
+			show_voice_mode,
+		]
+		.iter()
+		.filter(|shown| **shown)
+		.count() as f32
 			* 44.0 + if show_fullscreen { 4.0 } else { 0.0 };
 		let side_shown = bar.width() - 2.0 * STAGE_MARGIN >= essential + BAR_GAP + side;
 		let side = if side_shown { side } else { 0.0 };
@@ -4471,6 +4684,7 @@ impl MessagingUi {
 		let mut leave = false;
 		let mut stop_watching = false;
 		let mut popout_toggled = false;
+		let mut voice_mode_toggled = false;
 		let mut row = ui.new_child(
 			egui::UiBuilder::new()
 				.max_rect(egui::Rect::from_min_size(
@@ -4690,6 +4904,30 @@ impl MessagingUi {
 				popout_toggled = true;
 			}
 		}
+		if show_voice_mode && side_shown {
+			let active = self.voice_mode;
+			if control(
+				&mut view,
+				crate::icons::Icon::Television,
+				40.0,
+				true,
+				if active { colors.accent } else { STAGE_TEXT },
+				if active {
+					"Exit Voice Mode"
+				} else {
+					"Voice Mode"
+				},
+				if active {
+					"Exit Voice Mode and restore sidebars"
+				} else {
+					"Collapse sidebars to maximize the voice and stream stage"
+				},
+			)
+			.clicked()
+			{
+				voice_mode_toggled = true;
+			}
+		}
 		if focused && side_shown {
 			let shown = self.voice_focus_participants;
 			if control(
@@ -4738,6 +4976,10 @@ impl MessagingUi {
 			} else {
 				self.open_voice_popout();
 			}
+			ui.ctx().request_repaint();
+		}
+		if voice_mode_toggled {
+			self.voice_mode = !self.voice_mode;
 			ui.ctx().request_repaint();
 		}
 		if stop_watching {
@@ -4863,12 +5105,13 @@ impl MessagingUi {
 			} else {
 				let stage = self.stage_shows_video(state, channel) || state.is_group_dm(channel);
 				let available_h = ui.available_height();
+				let header_height = self.header_height();
 				// The stage also carries the conversation header when it draws one.
 				let height = if stage {
 					(available_h * 0.74).clamp(320.0, 900.0)
 				} else {
 					(available_h * 0.36).clamp(240.0, 320.0)
-						+ if header.is_some() { 48.0 } else { 0.0 }
+						+ if header.is_some() { header_height } else { 0.0 }
 				};
 				// Dragging the bottom edge resizes the call; video and voice-only keep separate sizes.
 				// When expanded via the bottom-left chevron arrow, the call fills the full panel height.
@@ -4899,7 +5142,7 @@ impl MessagingUi {
 						// background follows a resize and egui keeps the dragged size.
 						ui.expand_to_include_rect(rect);
 						let reveal = chrome_reveal(ui, rect, "dm-call-chrome");
-						let top = rect.top() + if header.is_some() { 48.0 } else { 0.0 };
+						let top = rect.top() + if header.is_some() { header_height } else { 0.0 };
 						let notices = self.stage_notices(state, channel, true);
 						let error = state.voice.active.as_ref().and_then(|c| c.error);
 						let bar_top = rect.bottom() - CONTROL_HEIGHT - STAGE_MARGIN - TILE_GAP;
@@ -5386,6 +5629,34 @@ impl MessagingUi {
 								} else {
 									self.open_voice_popout();
 								}
+								ui.ctx().request_repaint();
+							}
+							let voice_mode = self.voice_mode;
+							let voice_mode_btn = pip_icon_button(
+								ui,
+								crate::icons::Icon::Television,
+								32.0,
+								true,
+								voice_mode,
+								if voice_mode {
+									colors.accent
+								} else {
+									colors.text_strong
+								},
+								colors.hover,
+								if voice_mode {
+									"Exit Voice Mode"
+								} else {
+									"Voice Mode"
+								},
+								if voice_mode {
+									"Restore sidebars and exit Voice Mode"
+								} else {
+									"Collapse sidebars to maximize the voice and stream stage"
+								},
+							);
+							if voice_mode_btn.clicked() {
+								self.voice_mode = !voice_mode;
 								ui.ctx().request_repaint();
 							}
 						}

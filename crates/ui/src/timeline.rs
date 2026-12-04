@@ -60,6 +60,8 @@ pub struct TimelineView {
 	applied_hide_ignored_messages: bool,
 	pub(super) compact_messages: bool,
 	applied_compact_messages: bool,
+	pub(super) minimal_mode: bool,
+	applied_minimal_mode: bool,
 	pub(super) gif_favorite: Option<model::Gif>,
 	pub(super) invite_requests: Vec<String>,
 	pub(super) invite_action: Option<crate::invites::Action>,
@@ -2669,12 +2671,14 @@ impl TimelineView {
 			|| self.hide_media_links != self.applied_hide_media_links
 			|| self.hide_blocked_messages != self.applied_hide_blocked_messages
 			|| self.hide_ignored_messages != self.applied_hide_ignored_messages
-			|| self.compact_messages != self.applied_compact_messages;
+			|| self.compact_messages != self.applied_compact_messages
+			|| self.minimal_mode != self.applied_minimal_mode;
 		let dimensions_changed = width_changed || content_dimensions_changed;
 		self.applied_hide_media_links = self.hide_media_links;
 		self.applied_hide_blocked_messages = self.hide_blocked_messages;
 		self.applied_hide_ignored_messages = self.hide_ignored_messages;
 		self.applied_compact_messages = self.compact_messages;
+		self.applied_minimal_mode = self.minimal_mode;
 		// The extension tweak and the device preference are alternatives for the same filter; a
 		// plugin can only turn blocked rows off, and only the preference widens it to ignored
 		// authors.
@@ -3325,6 +3329,8 @@ impl TimelineView {
 					// a divider already separates the group.
 					let group_lift = if compact || new_day || unread_boundary {
 						0
+					} else if self.minimal_mode {
+						6
 					} else {
 						group_gap(false) - 2
 					};
@@ -3336,10 +3342,11 @@ impl TimelineView {
 					let mut reaction_menu = false;
 					// A double-click away from text, links and media uses the selected reaction preset.
 					let mut double_click = None;
+					let gutter_x = if self.minimal_mode { 8 } else { 16 };
 					let row = egui::Frame::NONE
 						.inner_margin(egui::Margin {
-							left: 16,
-							right: 16,
+							left: gutter_x,
+							right: gutter_x,
 							top: if self.compact_messages {
 								3
 							} else if compact {
@@ -3351,8 +3358,14 @@ impl TimelineView {
 						})
 						.show(ui, |ui| {
 							let mut surface = crate::select::Surface::new(ui, "row");
-							ui.spacing_mut().item_spacing =
-								egui::vec2(16.0, if self.compact_messages { 2.0 } else { 4.0 });
+							ui.spacing_mut().item_spacing = egui::vec2(
+								if self.minimal_mode { 10.0 } else { 16.0 },
+								if self.compact_messages || self.minimal_mode {
+									2.0
+								} else {
+									4.0
+								},
+							);
 							if let Some(interaction) = message
 								.interaction
 								.as_deref()

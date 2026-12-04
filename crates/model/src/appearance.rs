@@ -107,3 +107,74 @@ impl Default for CustomGradient {
 		}
 	}
 }
+
+/// Minimum supported ServerColumns count.
+pub const MIN_SERVER_COLUMNS: u8 = 1;
+/// Maximum supported ServerColumns count.
+pub const MAX_SERVER_COLUMNS: u8 = 4;
+/// Default single-column Discord server rail.
+pub const DEFAULT_SERVER_COLUMNS: u8 = 1;
+/// Maximum number of folder IDs that may store a custom folder icon locally.
+pub const MAX_CUSTOM_FOLDER_ICONS: usize = 64;
+/// Maximum UTF-8 byte length of a single custom folder icon string (emoji or short glyph).
+pub const MAX_CUSTOM_FOLDER_ICON_BYTES: usize = 16;
+/// Maximum UTF-8 byte length of a serialized folder ID key in the custom icon map.
+pub const MAX_CUSTOM_FOLDER_ID_BYTES: usize = 32;
+
+/// Clamp `ServerColumns` to the supported `1..=4` column grid range.
+pub fn clamp_server_columns(columns: u8) -> u8 {
+	columns.clamp(MIN_SERVER_COLUMNS, MAX_SERVER_COLUMNS)
+}
+
+/// Trim, strip control characters, and truncate a custom folder icon on a UTF-8 char boundary
+/// to at most [`MAX_CUSTOM_FOLDER_ICON_BYTES`] bytes.
+pub fn sanitize_custom_folder_icon(raw: &str) -> String {
+	let mut out = String::new();
+	for ch in raw.trim().chars() {
+		if ch.is_control() {
+			continue;
+		}
+		if out.len() + ch.len_utf8() > MAX_CUSTOM_FOLDER_ICON_BYTES {
+			break;
+		}
+		out.push(ch);
+	}
+	out
+}
+
+/// Return whether a custom folder icon map satisfies entry-count, key-length, and icon-byte limits.
+pub fn custom_folder_icons_valid(icons: &std::collections::BTreeMap<String, String>) -> bool {
+	icons.len() <= MAX_CUSTOM_FOLDER_ICONS
+		&& icons.iter().all(|(folder_id, icon)| {
+			!folder_id.is_empty()
+				&& folder_id.len() <= MAX_CUSTOM_FOLDER_ID_BYTES
+				&& !folder_id.chars().any(char::is_control)
+				&& !icon.is_empty()
+				&& icon.len() <= MAX_CUSTOM_FOLDER_ICON_BYTES
+				&& !icon.chars().any(char::is_control)
+		})
+}
+
+/// Return a bounded, sanitized copy of a custom folder icon map (at most 64 folders, 16 bytes/icon).
+pub fn sanitize_custom_folder_icons(
+	icons: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+	let mut cleaned = std::collections::BTreeMap::new();
+	for (folder_id, icon) in icons {
+		if cleaned.len() >= MAX_CUSTOM_FOLDER_ICONS {
+			break;
+		}
+		let id = folder_id.trim();
+		if id.is_empty()
+			|| id.len() > MAX_CUSTOM_FOLDER_ID_BYTES
+			|| id.chars().any(char::is_control)
+		{
+			continue;
+		}
+		let icon = sanitize_custom_folder_icon(icon);
+		if !icon.is_empty() {
+			cleaned.insert(id.to_owned(), icon);
+		}
+	}
+	cleaned
+}
