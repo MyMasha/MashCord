@@ -367,7 +367,11 @@ pub(crate) fn starters() -> Result<Vec<Starter>, String> {
 		.copied()
 		.filter_map(|(bytes, description)| {
 			let package = extensions::parse_package(bytes).ok()?;
-			let cover_image = package_cover(&package).ok().flatten();
+			let cover_image = package_cover(&package).ok().flatten().or_else(|| {
+				starter_preview_png(&package.manifest.id)
+					.and_then(|png| decode_cover(png).ok())
+					.map(Arc::new)
+			});
 			Some(Starter {
 				source: InstallSource::Bundled {
 					bytes,
@@ -381,6 +385,19 @@ pub(crate) fn starters() -> Result<Vec<Starter>, String> {
 			})
 		})
 		.collect())
+}
+
+fn starter_preview_png(id: &str) -> Option<&'static [u8]> {
+	match id {
+		"api-proxy" => Some(include_bytes!("../../../extensions/previews/api-proxy.png")),
+		"custom-rpc" => Some(include_bytes!(
+			"../../../extensions/previews/custom-rpc.png"
+		)),
+		"message-delete-protector" => Some(include_bytes!(
+			"../../../extensions/previews/message-delete-protector.png"
+		)),
+		_ => None,
+	}
 }
 
 /// Offline debug smoke check of the exact starter packages embedded in the app.
@@ -986,7 +1003,7 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 				.filter(|bytes| {
 					!std::str::from_utf8(bytes)
 						.unwrap_or_default()
-						.contains("ViceVerse-cz")
+						.contains("raw.githubusercontent.com/ViceVerse-cz/")
 				})
 				.and_then(|bytes| extensions::parse_catalog(&bytes).ok()),
 			starters: starters()?,
@@ -1001,7 +1018,7 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 						.filter(|bytes| {
 							!std::str::from_utf8(bytes)
 								.unwrap_or_default()
-								.contains("ViceVerse-cz")
+								.contains("raw.githubusercontent.com/ViceVerse-cz/")
 						})
 						.and_then(|bytes| extensions::parse_catalog(&bytes).ok())
 						.unwrap_or(Catalog {
@@ -2743,5 +2760,43 @@ mod tests {
 			)
 			.is_err()
 		);
+	}
+
+	#[test]
+	fn starter_plugins_embed_previews_and_catalog_targets_current_repo() {
+		let starters = starters().expect("bundled starters must load");
+		for id in ["api-proxy", "custom-rpc", "message-delete-protector"] {
+			let starter = starters
+				.iter()
+				.find(
+					|entry| matches!(&entry.source, InstallSource::Bundled { manifest, .. } if manifest.id == id),
+				)
+				.unwrap_or_else(|| panic!("missing starter {id}"));
+			assert!(
+				starter.cover_image.is_some(),
+				"bundled starter {id} must embed its cover preview"
+			);
+		}
+		let raw = include_str!("../../../extensions/catalog.json");
+		assert!(
+			!raw.contains("raw.githubusercontent.com/ViceVerse-cz/"),
+			"catalog.json must not point raw assets at the upstream fork"
+		);
+		let catalog = extensions::parse_catalog(raw.as_bytes()).expect("catalog.json must parse");
+		assert!(!catalog.entries.is_empty());
+		for entry in &catalog.entries {
+			assert!(
+				entry.release_url.contains("/MyMasha/MashCord/"),
+				"release_url for {} must target MyMasha/MashCord",
+				entry.manifest.id
+			);
+			if let Some(preview) = &entry.preview {
+				assert!(
+					preview.url.contains("/MyMasha/MashCord/"),
+					"preview url for {} must target MyMasha/MashCord",
+					entry.manifest.id
+				);
+			}
+		}
 	}
 }

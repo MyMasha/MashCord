@@ -784,11 +784,12 @@ impl ExtensionUi {
 		if !ui.is_rect_visible(rect) {
 			return;
 		}
-		if entry.cover_image.is_none()
+		let use_native_now = entry.cover_image.is_none()
 			&& (entry.theme_preview.is_some()
 				|| entry.manifest.capabilities.iter().any(|cap| {
 					matches!(cap, Capability::DeletedMessages | Capability::ImageSharing)
-				})) {
+				}) || (entry.manifest.kind == ExtensionKind::Plugin && entry.preview.is_none()));
+		if use_native_now {
 			draw_native_preview(ui, rect, entry, radius);
 			let response = ui.interact(
 				rect,
@@ -912,6 +913,27 @@ impl ExtensionUi {
 				.rect_filled(rect, radius, crate::skeleton::fill(ui));
 			return;
 		}
+		if entry.manifest.kind == ExtensionKind::Plugin {
+			// Remote preview download failed or was unavailable: fall back to a crisp native
+			// preview instead of an empty placeholder.
+			draw_native_preview(ui, rect, entry, radius);
+			let response = ui.interact(
+				rect,
+				ui.scope_id().with("enlarge-preview"),
+				egui::Sense::click(),
+			);
+			if response
+				.on_hover_text(format!(
+					"{} {}",
+					crate::i18n::translate("extensions-ui-preview-image-preview"),
+					entry.manifest.name
+				))
+				.clicked()
+			{
+				self.open_preview(ui.ctx(), entry);
+			}
+			return;
+		}
 		ui.painter().rect_filled(rect, radius, colors.sidebar);
 		let inset = rect.shrink(18.0);
 		let icon = egui::Rect::from_center_size(
@@ -946,11 +968,8 @@ impl ExtensionUi {
 			return;
 		};
 		let texture = self.previews.get(&id).and_then(|p| p.texture.as_ref());
-		let native = entry.cover_image.is_none()
-			&& (entry.theme_preview.is_some()
-				|| entry.manifest.capabilities.iter().any(|cap| {
-					matches!(cap, Capability::DeletedMessages | Capability::ImageSharing)
-				}));
+		let native = texture.is_none()
+			&& (entry.theme_preview.is_some() || entry.manifest.kind == ExtensionKind::Plugin);
 		if texture.is_none() && !native {
 			self.enlarged = None;
 			return;
@@ -980,18 +999,27 @@ impl ExtensionUi {
 						let (rect, _) = ui.allocate_exact_size(artwork, egui::Sense::hover());
 						draw_native_preview(ui, rect, entry, egui::CornerRadius::same(8));
 						if entry.manifest.kind != ExtensionKind::Theme {
-							crate::dialog::hint(
-								ui,
-								if entry
-									.manifest
-									.capabilities
-									.contains(&Capability::ImageSharing)
-								{
-									"extensions-ui-preview-modal-unavailable-artwork-falls-back-to-images"
-								} else {
-									"extensions-ui-preview-modal-example-deleted-message-appearance"
-								},
-							);
+							if entry
+								.manifest
+								.capabilities
+								.contains(&Capability::ImageSharing)
+							{
+								crate::dialog::hint(
+									ui,
+									"extensions-ui-preview-modal-unavailable-artwork-falls-back-to-images",
+								);
+							} else if entry
+								.manifest
+								.capabilities
+								.contains(&Capability::DeletedMessages)
+							{
+								crate::dialog::hint(
+									ui,
+									"extensions-ui-preview-modal-example-deleted-message-appearance",
+								);
+							} else if !entry.description.is_empty() {
+								crate::dialog::hint(ui, &entry.description);
+							}
 						}
 					} else if let Some(texture) = texture {
 						ui.add(
@@ -2875,7 +2903,7 @@ fn request_bytes(request: &ExtensionRequest) -> usize {
 		}
 }
 
-/// Draw a small native conversation using the package's real palette, without image IO.
+/// Draw a small native preview using the package's real palette, without image IO.
 fn draw_native_preview(
 	ui: &egui::Ui,
 	rect: egui::Rect,
@@ -2888,25 +2916,19 @@ fn draw_native_preview(
 	);
 	let painter = ui.painter().with_clip_rect(rect);
 	let at = |x: f32, y: f32| rect.min + egui::vec2(rect.width() * x, rect.height() * y);
+	let box_rect =
+		|x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_max(at(x, y), at(x + w, y + h));
 	let panel = |x, y, w, h, color| {
-		painter.rect_filled(
-			egui::Rect::from_min_max(at(x, y), at(x + w, y + h)),
-			3,
-			color,
-		);
+		painter.rect_filled(box_rect(x, y, w, h), 3, color);
 	};
 	let plate = |x: f32, y: f32, w: f32, h: f32, color, radius: egui::CornerRadius| {
-		painter.rect_filled(
-			egui::Rect::from_min_max(at(x, y), at(x + w, y + h)),
-			radius,
-			color,
-		);
+		painter.rect_filled(box_rect(x, y, w, h), radius, color);
 	};
-	if entry
-		.manifest
-		.capabilities
-		.contains(&Capability::ImageSharing)
-	{
+	let labelled = rect.width() >= 150.0;
+	let font = egui::FontId::proportional((rect.width() / 29.0).clamp(9.0, 20.0));
+	let small_font = egui::FontId::proportional((rect.width() / 34.0).clamp(8.5, 16.0));
+	let caps = &entry.manifest.capabilities;
+	if caps.contains(&Capability::ImageSharing) {
 		plate(0.0, 0.0, 1.0, 1.0, colors.chat, radius);
 		panel(0.08, 0.12, 0.84, 0.68, colors.raised);
 		let center = at(0.5, 0.40);
@@ -2922,7 +2944,7 @@ fn draw_native_preview(
 			],
 			egui::Stroke::new((r * 0.08).max(1.0), colors.chat),
 		);
-		if rect.width() >= 150.0 {
+		if labelled {
 			painter.text(
 				at(0.5, 0.68),
 				egui::Align2::CENTER_CENTER,
@@ -2934,6 +2956,332 @@ fn draw_native_preview(
 		panel(0.08, 0.86, 0.69, 0.07, colors.raised);
 		panel(0.81, 0.86, 0.11, 0.07, colors.accent);
 		return;
+	}
+	if entry.theme_preview.is_none()
+		&& entry.manifest.kind == ExtensionKind::Plugin
+		&& !caps.contains(&Capability::DeletedMessages)
+	{
+		let hint_text = format!(
+			"{} {} {}",
+			entry.manifest.id, entry.manifest.name, entry.description
+		)
+		.to_ascii_lowercase();
+		let has_any = |needles: &[&str]| needles.iter().any(|needle| hint_text.contains(needle));
+
+		if caps.contains(&Capability::ApiProxy) {
+			plate(0.0, 0.0, 1.0, 1.0, colors.base, radius);
+			panel(0.06, 0.12, 0.88, 0.76, colors.chat);
+			let line_stroke = egui::Stroke::new((rect.height() * 0.015).max(1.5), colors.accent);
+			painter.line_segment([at(0.28, 0.48), at(0.42, 0.48)], line_stroke);
+			painter.line_segment([at(0.58, 0.48), at(0.72, 0.48)], line_stroke);
+			for (x, label, fill) in [
+				(0.12, "App", colors.raised),
+				(0.42, "Proxy", colors.accent),
+				(0.72, "API", colors.raised),
+			] {
+				let node = box_rect(x, 0.35, 0.16, 0.26);
+				painter.rect_filled(node, 6, fill);
+				if labelled {
+					painter.text(
+						node.center(),
+						egui::Align2::CENTER_CENTER,
+						label,
+						small_font.clone(),
+						if fill == colors.accent {
+							colors.accent_text
+						} else {
+							colors.text_strong
+						},
+					);
+				}
+			}
+			painter.circle_filled(at(0.14, 0.76), rect.height() * 0.025, colors.positive);
+			panel(0.19, 0.74, 0.48, 0.04, colors.muted);
+			return;
+		}
+
+		if caps.contains(&Capability::RichPresence) {
+			plate(0.0, 0.0, 1.0, 1.0, colors.base, radius);
+			let card = box_rect(0.10, 0.14, 0.80, 0.72);
+			painter.rect_filled(card, 8, colors.raised);
+			painter.rect_stroke(
+				card,
+				8,
+				egui::Stroke::new(1.0, colors.border),
+				egui::StrokeKind::Inside,
+			);
+			let art = box_rect(0.15, 0.24, 0.24, 0.44);
+			painter.rect_filled(art, 6, colors.accent);
+			painter.circle_filled(at(0.38, 0.66), rect.height() * 0.045, colors.positive);
+			if labelled {
+				painter.text(
+					at(0.44, 0.30),
+					egui::Align2::LEFT_CENTER,
+					"Playing",
+					small_font.clone(),
+					colors.muted,
+				);
+			}
+			panel(0.44, 0.39, 0.36, 0.055, colors.text_strong);
+			panel(0.44, 0.49, 0.28, 0.04, colors.muted);
+			panel(0.44, 0.58, 0.22, 0.04, colors.muted);
+			let button = box_rect(0.44, 0.69, 0.40, 0.10);
+			painter.rect_filled(button, 4, colors.sidebar);
+			return;
+		}
+
+		if has_any(&["stream", "animate", "call", "voice"]) {
+			plate(0.0, 0.0, 1.0, 1.0, colors.base, radius);
+			let stage = box_rect(0.07, 0.10, 0.86, 0.64);
+			painter.rect_filled(stage, 7, colors.chat);
+			painter.rect_stroke(
+				stage,
+				7,
+				egui::Stroke::new(1.0, colors.border),
+				egui::StrokeKind::Inside,
+			);
+			// Live indicator pill
+			let live_pill = box_rect(0.11, 0.16, 0.17, 0.11);
+			painter.rect_filled(live_pill, 4, colors.danger);
+			if labelled {
+				painter.text(
+					live_pill.center(),
+					egui::Align2::CENTER_CENTER,
+					"LIVE",
+					small_font.clone(),
+					colors.accent_text,
+				);
+			}
+			// Stylized video preview window + accent highlight ring
+			let center = at(0.50, 0.44);
+			let r = rect.height() * 0.13;
+			painter.circle_filled(center, r, colors.accent.gamma_multiply(0.22));
+			painter.circle_stroke(center, r, egui::Stroke::new(1.5, colors.accent));
+			painter.add(egui::Shape::convex_polygon(
+				vec![
+					center + egui::vec2(-r * 0.26, -r * 0.34),
+					center + egui::vec2(r * 0.42, 0.0),
+					center + egui::vec2(-r * 0.26, r * 0.34),
+				],
+				colors.text_strong,
+				egui::Stroke::NONE,
+			));
+			// Footer bar: streamer avatar + resolution / timer bars
+			painter.circle_filled(at(0.12, 0.84), rect.height() * 0.055, colors.accent);
+			painter.circle_filled(at(0.15, 0.88), rect.height() * 0.022, colors.positive);
+			panel(0.19, 0.80, 0.28, 0.04, colors.text_strong);
+			panel(0.19, 0.87, 0.20, 0.03, colors.muted);
+			let badge = box_rect(0.71, 0.79, 0.22, 0.10);
+			painter.rect_filled(badge, 4, colors.raised);
+			if labelled {
+				painter.text(
+					badge.center(),
+					egui::Align2::CENTER_CENTER,
+					if hint_text.contains("call") {
+						"04:12"
+					} else {
+						"HD · 60"
+					},
+					small_font.clone(),
+					colors.text_strong,
+				);
+			}
+			return;
+		}
+
+		if has_any(&[
+			"role",
+			"profile",
+			"member",
+			"permission",
+			"friend",
+			"platform",
+			"name",
+			"guild",
+			"hiddenchannel",
+		]) {
+			plate(0.0, 0.0, 1.0, 1.0, colors.base, radius);
+			let card = box_rect(0.12, 0.08, 0.76, 0.84);
+			painter.rect_filled(card, 8, colors.chat);
+			painter.rect_stroke(
+				card,
+				8,
+				egui::Stroke::new(1.0, colors.border),
+				egui::StrokeKind::Inside,
+			);
+			// Profile banner
+			painter.rect_filled(
+				box_rect(0.12, 0.08, 0.76, 0.24),
+				egui::CornerRadius {
+					nw: 8,
+					ne: 8,
+					sw: 0,
+					se: 0,
+				},
+				colors.accent.gamma_multiply(0.35),
+			);
+			// Avatar + online indicator
+			let avatar = at(0.24, 0.32);
+			let ar = rect.height() * 0.11;
+			painter.circle_filled(avatar, ar + 2.0, colors.chat);
+			painter.circle_filled(avatar, ar, colors.accent);
+			painter.circle_filled(
+				avatar + egui::vec2(ar * 0.68, ar * 0.68),
+				ar * 0.30,
+				colors.positive,
+			);
+			// Username & status bars
+			panel(0.36, 0.37, 0.30, 0.05, colors.text_strong);
+			panel(0.36, 0.45, 0.20, 0.035, colors.muted);
+			// Expanded role pills
+			for (x, y, w, dot) in [
+				(0.17, 0.57, 0.21, colors.accent),
+				(0.40, 0.57, 0.23, colors.positive),
+				(0.65, 0.57, 0.18, colors.warning),
+				(0.17, 0.71, 0.26, colors.link),
+				(0.45, 0.71, 0.21, colors.danger),
+			] {
+				let pill = box_rect(x, y, w, 0.10);
+				painter.rect_filled(pill, 4, colors.raised);
+				painter.circle_filled(at(x + 0.035, y + 0.05), rect.height() * 0.022, dot);
+				panel(x + 0.065, y + 0.035, w - 0.09, 0.03, colors.text);
+			}
+			return;
+		}
+
+		if caps.contains(&Capability::Composer)
+			|| caps.contains(&Capability::ContextMenus)
+			|| caps.contains(&Capability::SelectedMessage)
+			|| has_any(&["typing", "reply", "composer", "command", "search", "macro"])
+		{
+			plate(0.0, 0.0, 1.0, 1.0, colors.base, radius);
+			panel(0.06, 0.08, 0.88, 0.84, colors.chat);
+			// Two compact messages
+			for (idx, y) in [0.20, 0.39].into_iter().enumerate() {
+				painter.circle_filled(at(0.13, y), rect.height() * 0.04, colors.accent);
+				panel(
+					0.19,
+					y - 0.025,
+					if idx == 0 { 0.22 } else { 0.18 },
+					0.035,
+					colors.text_strong,
+				);
+				panel(
+					0.19,
+					y + 0.035,
+					if idx == 0 { 0.46 } else { 0.34 },
+					0.025,
+					colors.muted,
+				);
+			}
+			if hint_text.contains("typing") {
+				// Crisp static typing indicator row above composer
+				for step in 0..3 {
+					painter.circle_filled(
+						at(0.13 + step as f32 * 0.035, 0.65),
+						rect.height() * 0.022,
+						if step == 1 {
+							colors.accent
+						} else {
+							colors.muted
+						},
+					);
+				}
+				panel(0.25, 0.635, 0.30, 0.03, colors.muted);
+			} else {
+				// Floating slash-command / quick-action popover
+				let popover = box_rect(0.14, 0.50, 0.54, 0.22);
+				painter.rect_filled(popover, 6, colors.raised);
+				painter.rect_stroke(
+					popover,
+					6,
+					egui::Stroke::new(1.0, colors.accent.gamma_multiply(0.6)),
+					egui::StrokeKind::Inside,
+				);
+				panel(0.17, 0.54, 0.48, 0.065, colors.accent.gamma_multiply(0.25));
+				if labelled {
+					painter.text(
+						at(0.19, 0.575),
+						egui::Align2::LEFT_CENTER,
+						if hint_text.contains("reply") {
+							"Quick Reply"
+						} else if hint_text.contains("search") {
+							"Search..."
+						} else {
+							"/command"
+						},
+						small_font.clone(),
+						colors.text_strong,
+					);
+				}
+				panel(0.19, 0.645, 0.32, 0.03, colors.muted);
+			}
+			// Highlighted composer bar
+			let composer = box_rect(0.10, 0.76, 0.80, 0.11);
+			painter.rect_filled(composer, 5, colors.raised);
+			panel(0.14, 0.80, 0.52, 0.035, colors.text);
+			panel(0.81, 0.785, 0.06, 0.06, colors.accent);
+			return;
+		}
+
+		if caps.contains(&Capability::Appearance) || hint_text.contains("rgb") {
+			plate(0.0, 0.0, 1.0, 1.0, colors.base, radius);
+			panel(0.08, 0.12, 0.84, 0.76, colors.chat);
+			for (idx, color) in [
+				colors.accent,
+				colors.positive,
+				colors.warning,
+				colors.danger,
+				colors.link,
+			]
+			.into_iter()
+			.enumerate()
+			{
+				let x = 0.14 + idx as f32 * 0.15;
+				let swatch = box_rect(x, 0.24, 0.12, 0.36);
+				painter.rect_filled(swatch, 6, color);
+			}
+			panel(0.14, 0.69, 0.44, 0.045, colors.text_strong);
+			panel(0.14, 0.76, 0.28, 0.03, colors.muted);
+			return;
+		}
+
+		if has_any(&["counter", "inspector", "toolbox", "actions"]) {
+			plate(0.0, 0.0, 1.0, 1.0, colors.base, radius);
+			panel(0.06, 0.08, 0.54, 0.84, colors.chat);
+			let side = box_rect(0.63, 0.08, 0.31, 0.84);
+			painter.rect_filled(side, 6, colors.raised);
+			painter.rect_stroke(
+				side,
+				6,
+				egui::Stroke::new(1.0, colors.border),
+				egui::StrokeKind::Inside,
+			);
+			for i in 0..3 {
+				let y = 0.20 + i as f32 * 0.22;
+				painter.circle_filled(at(0.13, y), rect.height() * 0.035, colors.accent);
+				panel(0.19, y - 0.02, 0.24, 0.035, colors.text_strong);
+				panel(0.19, y + 0.04, 0.34, 0.025, colors.muted);
+			}
+			// Bar chart / inspector rows
+			for (idx, height) in [0.22, 0.36, 0.28, 0.44].into_iter().enumerate() {
+				let bx = 0.67 + idx as f32 * 0.06;
+				panel(
+					bx,
+					0.62 - height,
+					0.04,
+					height,
+					if idx == 3 {
+						colors.accent
+					} else {
+						colors.positive
+					},
+				);
+			}
+			panel(0.67, 0.70, 0.22, 0.04, colors.text_strong);
+			panel(0.67, 0.78, 0.16, 0.03, colors.muted);
+			return;
+		}
 	}
 	// Only the outer plates carry the card's rounding so the preview can sit flush.
 	plate(0.0, 0.0, 1.0, 1.0, colors.base, radius);
@@ -2952,8 +3300,6 @@ fn draw_native_preview(
 		},
 	);
 	// Below thumbnail width the glyphs would collide, so the layout reads as bars alone.
-	let labelled = rect.width() >= 150.0;
-	let font = egui::FontId::proportional((rect.width() / 29.0).clamp(9.0, 20.0));
 	if labelled {
 		painter.text(
 			at(0.35, 0.09),
@@ -2967,11 +3313,7 @@ fn draw_native_preview(
 	}
 	for i in 0..3 {
 		let y = 0.25 + i as f32 * 0.20;
-		let deleted = i == 1
-			&& entry
-				.manifest
-				.capabilities
-				.contains(&Capability::DeletedMessages);
+		let deleted = i == 1 && caps.contains(&Capability::DeletedMessages);
 		if deleted {
 			panel(
 				0.31,
