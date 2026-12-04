@@ -2689,6 +2689,10 @@ mod tests {
 		assert_eq!(themed_explicit.mention_text, rgb(0xF3D899));
 
 		// End-to-end resolved_colors with an installed extension theme.
+		let _css_guard = crate::css_theme::TEST_ACTIVE_CSS_LOCK
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		crate::css_theme::clear_active_css();
 		let mut theme = extensions::Theme::default();
 		theme.dark.colors.insert("accent".into(), "#F5E042".into());
 		set_extension_theme(Some(&theme));

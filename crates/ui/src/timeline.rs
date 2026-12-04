@@ -5756,8 +5756,8 @@ impl TimelineView {
 								if expanded {
 									3 + usize::from(dev_mode)
 										+ usize::from(link.is_some()) + usize::from(can_mark_unread)
-										+ usize::from(can_pin) + usize::from(translate)
-										+ usize::from(can_quick_mention)
+										+ usize::from(can_pin) + usize::from(row_bookmarked)
+										+ usize::from(translate) + usize::from(can_quick_mention)
 										+ usize::from(view_raw_on) + usize::from(hide_media_action)
 										+ usize::from(own) + usize::from(can_delete)
 										+ usize::from(!shift)
@@ -5840,20 +5840,13 @@ impl TimelineView {
 								{
 									self.pin_request = Some((message.channel, id, !pinned));
 								}
-								if action_button(
-									&mut toolbar,
-									if row_bookmarked {
-										crate::icons::Icon::StarFill
-									} else {
-										crate::icons::Icon::Star
-									},
-									if row_bookmarked {
-										"Remove Bookmark"
-									} else {
-										"Save Message (Bookmark)"
-									},
-								)
-								.clicked()
+								if row_bookmarked
+									&& action_button(
+										&mut toolbar,
+										crate::icons::Icon::StarFill,
+										"Remove Bookmark",
+									)
+									.clicked()
 								{
 									self.bookmark_toggle = Some(id);
 								}
