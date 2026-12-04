@@ -28,13 +28,20 @@ pub(super) fn rail_tile_radius(size: f32, lit: f32) -> u8 {
 	egui::lerp(circle..=squircle, lit.clamp(0.0, 1.0)).round() as u8
 }
 
+#[derive(Clone, Copy, Default)]
+struct GuildRailCount {
+	unread: bool,
+	mentions: u32,
+	unread_count: u32,
+}
+
 #[derive(Default)]
 pub(super) struct RailCache {
 	key: Option<(u64, u64, bool, Option<Id>)>,
-	// Fixed-size records only: at most MAX_NAV * size_of::<(Id, (bool, u32))>() bytes
+	// Fixed-size records only: at most MAX_NAV * size_of::<(Id, GuildRailCount)>() bytes
 	// for badges, 15 * size_of::<Id>() bytes for direct-message rows and at most
 	// voice::MAX_ROSTER * size_of::<Id>() bytes for servers with someone in voice.
-	guild_badges: Box<[(Id, (bool, u32))]>,
+	guild_badges: Box<[(Id, GuildRailCount)]>,
 	direct: Box<[Id]>,
 	voice_guilds: Box<[Id]>,
 }
@@ -50,15 +57,21 @@ impl RailCache {
 		if self.key == Some(key) {
 			return false;
 		}
-		let mut badges = std::collections::BTreeMap::<Id, (bool, u32)>::new();
+		let mut badges = std::collections::BTreeMap::<Id, GuildRailCount>::new();
 		let now = std::time::SystemTime::now()
 			.duration_since(std::time::UNIX_EPOCH)
 			.map_or(0, |elapsed| elapsed.as_millis() as i64);
 		for channel in state.channels.iter().take(client_core::MAX_NAV) {
 			if let Some(guild) = channel.guild {
 				let entry = badges.entry(guild).or_default();
-				entry.0 |= state.lights_guild_rail(channel, now);
-				entry.1 = entry.1.saturating_add(state.mention_count(channel.id));
+				let lights = state.lights_guild_rail(channel, now);
+				let mentions = state.mention_count(channel.id);
+				entry.unread |= lights;
+				entry.mentions = entry.mentions.saturating_add(mentions);
+				if lights {
+					let unreads = state.unread_count(channel.id).max(1);
+					entry.unread_count = entry.unread_count.saturating_add(unreads);
+				}
 			}
 		}
 		self.guild_badges = badges.into_iter().collect();
@@ -81,8 +94,17 @@ impl RailCache {
 	pub(super) fn guild_badge(&self, guild: Id) -> (bool, u32) {
 		self.guild_badges
 			.binary_search_by_key(&guild, |(id, _)| *id)
-			.map(|index| self.guild_badges[index].1)
+			.map(|index| {
+				let entry = self.guild_badges[index].1;
+				(entry.unread, entry.mentions)
+			})
 			.unwrap_or_default()
+	}
+	pub(super) fn guild_unread_count(&self, guild: Id) -> u32 {
+		self.guild_badges
+			.binary_search_by_key(&guild, |(id, _)| *id)
+			.map(|index| self.guild_badges[index].1.unread_count)
+			.unwrap_or(0)
 	}
 	pub(super) fn guild_voice(&self, guild: Id) -> bool {
 		self.voice_guilds.binary_search(&guild).is_ok()
@@ -140,9 +162,34 @@ pub(super) fn row_activity(state: &State, channel: &model::Channel, visible: boo
 }
 
 pub(super) fn badge(ui: &egui::Ui, center: egui::Pos2, count: u32, ring: Color32) {
-	badge_scaled(ui, center, count, ring, 1.0);
+	let fill = design::palette(ui).badge_fill();
+	badge_scaled_with_fill(ui, center, count, ring, fill, Color32::WHITE, 1.0);
+}
+pub(super) fn unread_badge(ui: &egui::Ui, center: egui::Pos2, count: u32, ring: Color32) {
+	let colors = design::palette(ui);
+	badge_scaled_with_fill(
+		ui,
+		center,
+		count,
+		ring,
+		colors.accent,
+		colors.accent_text,
+		1.0,
+	);
 }
 fn badge_scaled(ui: &egui::Ui, center: egui::Pos2, count: u32, ring: Color32, scale: f32) {
+	let fill = design::palette(ui).badge_fill();
+	badge_scaled_with_fill(ui, center, count, ring, fill, Color32::WHITE, scale);
+}
+fn badge_scaled_with_fill(
+	ui: &egui::Ui,
+	center: egui::Pos2,
+	count: u32,
+	ring: Color32,
+	fill: Color32,
+	fg: Color32,
+	scale: f32,
+) {
 	let label = if count > 99 {
 		"99+".into()
 	} else {
@@ -156,11 +203,9 @@ fn badge_scaled(ui: &egui::Ui, center: egui::Pos2, count: u32, ring: Color32, sc
 		18.0
 	};
 	let rect = egui::Rect::from_center_size(center, egui::vec2(width, 18.0) * scale);
-	let colors = design::palette(ui);
 	ui.painter()
 		.rect_filled(rect.expand(2.0 * scale), (11.0 * scale) as u8, ring);
-	ui.painter()
-		.rect_filled(rect, (9.0 * scale) as u8, colors.badge_fill());
+	ui.painter().rect_filled(rect, (9.0 * scale) as u8, fill);
 	// A fixed text size keeps the pop-in from laying out glyphs at every intermediate size.
 	if scale < 0.8 {
 		return;
@@ -170,7 +215,7 @@ fn badge_scaled(ui: &egui::Ui, center: egui::Pos2, count: u32, ring: Color32, sc
 		Align2::CENTER_CENTER,
 		label,
 		FontId::new(11.5, crate::design::semibold_family(ui.ctx())),
-		Color32::WHITE,
+		fg,
 	);
 }
 /// Duration of rail hover/selection motion: egui's `animation_time` (1/12 s by default),
@@ -249,6 +294,37 @@ pub(super) fn rail_badge(ui: &egui::Ui, id: egui::Id, rect: egui::Rect, count: u
 		rect.right_bottom() - egui::vec2(8.0, 8.0),
 		count,
 		ring,
+		shown,
+	);
+}
+/// Accent-colored numeric unread badge rendered on rail tiles when `UnreadBadgesRedux` is enabled.
+pub(super) fn rail_unread_badge(
+	ui: &egui::Ui,
+	id: egui::Id,
+	rect: egui::Rect,
+	count: u32,
+	ring: Color32,
+) {
+	if !ui.is_rect_visible(rect) {
+		return;
+	}
+	let shown = ui.ctx().animate_bool_with_time_and_easing(
+		id.with("rail-unread-badge"),
+		count > 0,
+		rail_motion(ui) * 1.5,
+		egui::emath::easing::back_out,
+	);
+	if count == 0 || shown <= 0.0 {
+		return;
+	}
+	let colors = design::palette(ui);
+	badge_scaled_with_fill(
+		ui,
+		rect.right_bottom() - egui::vec2(8.0, 8.0),
+		count,
+		ring,
+		colors.accent,
+		colors.accent_text,
 		shown,
 	);
 }
@@ -468,6 +544,34 @@ impl MessagingUi {
 					}
 					self.search.open = false;
 				}
+				if self
+					.power_modules
+					.is_enabled(model::PowerModuleId::ServerListIndicators)
+				{
+					crate::nav_tools::show_server_list_indicators(ui, state, inner_width);
+				}
+				if self
+					.power_modules
+					.is_enabled(model::PowerModuleId::ServerSearch)
+				{
+					let total_guilds = state.guilds.len();
+					let matched_guilds = state
+						.guilds
+						.iter()
+						.filter(|g| self.nav_tools.server_search.matches_guild(&g.name))
+						.count();
+					crate::nav_tools::show_server_search_control(
+						ui,
+						&mut self.nav_tools.server_search,
+						inner_width,
+						total_guilds,
+						matched_guilds,
+					);
+				} else if self.nav_tools.server_search.open
+					|| !self.nav_tools.server_search.query.is_empty()
+				{
+					self.nav_tools.server_search.close();
+				}
 				self.scroll
 					.attach(
 						ui,
@@ -515,6 +619,14 @@ impl MessagingUi {
 									&mut selected,
 								);
 							}
+						}
+						if self
+							.power_modules
+							.is_enabled(model::PowerModuleId::ReadAllNotificationsButton)
+							&& crate::nav_tools::show_read_all_button(ui, state, inner_width)
+							&& let Some(command) = state.prepare_mark_all_read()
+						{
+							commands.push(command);
 						}
 						let sep_width = if columns > 1 {
 							(inner_width - 16.0).max(27.0)

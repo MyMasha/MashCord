@@ -1118,11 +1118,24 @@ impl MessagingUi {
 									colors.muted,
 								)
 							});
-							let badge_width = new_label
-								.as_ref()
-								.map_or(if count > 0 { 34.0 } else { 0.0 }, |label| {
-									label.size().x + 12.0
-								});
+							let unread_redux_count = if count == 0
+								&& new_label.is_none() && unread
+								&& !access.muted() && self
+								.power_modules
+								.is_enabled(model::PowerModuleId::UnreadBadgesRedux)
+							{
+								state.unread_count(channel.id).max(1)
+							} else {
+								0
+							};
+							let badge_width = new_label.as_ref().map_or(
+								if count > 0 || unread_redux_count > 0 {
+									34.0
+								} else {
+									0.0
+								},
+								|label| label.size().x + 12.0,
+							);
 							let request = slot == Slot::Request;
 							let trailing = badge_width
 								+ if external.is_some() || request {
@@ -1403,28 +1416,34 @@ impl MessagingUi {
 									- egui::vec2(8.0 + lane + label.size().x, label.size().y * 0.5);
 								ui.painter().galley(pos, label, colors.muted);
 							}
-							if count > 0 {
-								crate::notifications::badge(
-									ui,
-									row.right_center()
-										- egui::vec2(
-											20.0 + lane
-												+ if external.is_some() || request {
-													30.0
-												} else {
-													0.0
-												},
-											0.0,
-										),
-									count,
-									if active {
-										colors.selected
-									} else if hovered {
-										colors.hover
-									} else {
-										colors.sidebar
-									},
-								);
+							if count > 0 || unread_redux_count > 0 {
+								let badge_pos = row.right_center()
+									- egui::vec2(
+										20.0 + lane
+											+ if external.is_some() || request {
+												30.0
+											} else {
+												0.0
+											},
+										0.0,
+									);
+								let badge_ring = if active {
+									colors.selected
+								} else if hovered {
+									colors.hover
+								} else {
+									colors.sidebar
+								};
+								if count > 0 {
+									crate::notifications::badge(ui, badge_pos, count, badge_ring);
+								} else {
+									crate::notifications::unread_badge(
+										ui,
+										badge_pos,
+										unread_redux_count,
+										badge_ring,
+									);
+								}
 							}
 							if let Some(glyph) = glyph {
 								channel_marks::paint(
