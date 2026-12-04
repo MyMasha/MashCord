@@ -65,6 +65,7 @@ pub struct Gate {
 	/// Whether this call ever opened audio, so the startup deadline stops applying to it.
 	opened: AtomicBool,
 	input_callbacks: AtomicU64,
+	output_callbacks: AtomicU64,
 	revision: AtomicU64,
 	acknowledged_revision: AtomicU64,
 	/// Bumped when the microphone gate changes; only capture drops partial PCM.
@@ -98,6 +99,7 @@ impl Default for Gate {
 			devices_missing: AtomicBool::new(false),
 			opened: AtomicBool::new(false),
 			input_callbacks: AtomicU64::new(0),
+			output_callbacks: AtomicU64::new(0),
 			revision: AtomicU64::new(1),
 			acknowledged_revision: AtomicU64::new(0),
 			capture_generation: AtomicU64::new(0),
@@ -346,6 +348,19 @@ impl Audio {
 					let Some((_, active)) = &mut streams else {
 						continue;
 					};
+					let out_callbacks = worker_gate.output_callbacks.load(Ordering::Acquire);
+					if out_callbacks != active.output_callbacks {
+						active.output_callbacks = out_callbacks;
+						active.output_activity = Instant::now();
+					}
+					if active.output_activity.elapsed() >= Duration::from_secs(5) {
+						// Speaker stream silently stalled (e.g. WASAPI/USB/Bluetooth hiccup):
+						// trigger standard device recovery to reopen audio cleanly.
+						worker_gate
+							.failed_revision
+							.fetch_max(revision, Ordering::AcqRel);
+						continue;
+					}
 					let callbacks = worker_gate.input_callbacks.load(Ordering::Acquire);
 					if callbacks != active.input_callbacks {
 						active.input_callbacks = callbacks;
@@ -377,13 +392,23 @@ impl Audio {
 							emit(Ok(()));
 						}
 					}
-					let reset = worker_gate.echo_reset.swap(false, Ordering::AcqRel);
 					let mut drops = 0;
+					// Feed speaker playback BEFORE heavy microphone DSP (AEC + DeepFilterNet3)
+					// so denoiser CPU spikes never starve outgoing speaker audio.
+					for _ in 0..RING_FRAMES {
+						let Ok(frame) = playback.try_recv() else {
+							break;
+						};
+						if worker_gate.playback() {
+							drops += u64::from(active.output.push(frame).is_err());
+						}
+					}
+					let reset = worker_gate.echo_reset.swap(false, Ordering::AcqRel);
 					let mut noise_frames = 0;
 					if reset {
 						echo.reset();
 						active.input_gate = crate::activity::InputGate::default();
-						for _ in 0..8 {
+						for _ in 0..RING_FRAMES {
 							let _ = active.input.pop();
 							let _ = active.reference.pop();
 						}
@@ -409,7 +434,7 @@ impl Audio {
 					}
 					drop(latest_processing);
 					let noise = processing.suppression != NoiseSuppression::Off;
-					for _ in 0..8 {
+					for _ in 0..RING_FRAMES {
 						let Ok(frame) = active.reference.pop() else {
 							break;
 						};
@@ -423,7 +448,7 @@ impl Audio {
 							}
 						}
 					}
-					for _ in 0..8 {
+					for _ in 0..RING_FRAMES {
 						let Ok(mut frame) = active.input.pop() else {
 							break;
 						};
@@ -482,7 +507,7 @@ impl Audio {
 							}
 						}
 					}
-					for _ in 0..8 {
+					for _ in 0..RING_FRAMES {
 						let Ok(frame) = playback.try_recv() else {
 							break;
 						};
@@ -499,7 +524,7 @@ impl Audio {
 						);
 					}
 					metrics.poll(reset, drops, false, noise_frames);
-					std::thread::park_timeout(Duration::from_millis(5));
+					std::thread::park_timeout(Duration::from_millis(4));
 				}
 				worker_gate.stopped.store(true, Ordering::Release);
 				drop(streams);
@@ -629,6 +654,8 @@ const MAX_RECOVERY_ATTEMPTS: u8 = 24;
 const RECOVERY_DELAY: Duration = Duration::from_millis(250);
 /// How long a live call waits between attempts while its devices stay away.
 const RECOVERY_PATIENCE: Duration = Duration::from_secs(5);
+/// Bounded lock-free audio ring capacity (16 × 20 ms = 320 ms, ~61 KiB per ring).
+const RING_FRAMES: usize = 16;
 
 struct Streams {
 	// Reuse the connection that owns these streams for polling and microphone retries.
@@ -638,6 +665,8 @@ struct Streams {
 	input_gate: crate::activity::InputGate,
 	input_callbacks: u64,
 	input_activity: Instant,
+	output_callbacks: u64,
+	output_activity: Instant,
 	_input: Option<cpal::Stream>,
 	_output: cpal::Stream,
 	input: rtrb::Consumer<Frame>,
@@ -722,8 +751,8 @@ impl Streams {
 			}
 			config
 		};
-		let (output_write, output_read) = rtrb::RingBuffer::new(8);
-		let (reference_write, reference_read) = rtrb::RingBuffer::new(8);
+		let (output_write, output_read) = rtrb::RingBuffer::new(RING_FRAMES);
+		let (reference_write, reference_read) = rtrb::RingBuffer::new(RING_FRAMES);
 		let render = Playback::new(output_config.sample_rate(), output_read, reference_write);
 		let (input_stream, input_read, input_id) = if gate.input_enabled.load(Ordering::Acquire) {
 			match open_input_stream(&host, settings, &gate, revision) {
@@ -731,11 +760,11 @@ impl Streams {
 				Err(_) => {
 					gate.input_failed_revision
 						.fetch_max(revision, Ordering::AcqRel);
-					(None, rtrb::RingBuffer::new(8).1, None)
+					(None, rtrb::RingBuffer::new(RING_FRAMES).1, None)
 				}
 			}
 		} else {
-			(None, rtrb::RingBuffer::new(8).1, None)
+			(None, rtrb::RingBuffer::new(RING_FRAMES).1, None)
 		};
 		let output_stream = match output_config.sample_format() {
 			cpal::SampleFormat::F32 => {
@@ -761,10 +790,13 @@ impl Streams {
 		output_stream
 			.play()
 			.map_err(|_| "Could not start speaker playback")?;
+		let now = Instant::now();
 		Ok(Self {
 			host,
 			input_callbacks: gate.input_callbacks.load(Ordering::Acquire),
-			input_activity: Instant::now(),
+			input_activity: now,
+			output_callbacks: gate.output_callbacks.load(Ordering::Acquire),
+			output_activity: now,
 			_input: input_stream,
 			_output: output_stream,
 			input: input_read,
@@ -819,13 +851,13 @@ fn open_input_stream(
 	let stream_config = {
 		let mut config = stream_config;
 		if host.id() == cpal::HostId::PulseAudio {
-			// Server-default record fragments can exceed our 160 ms ring. An
-			// overrun resets and drains it, repeatedly discarding captured speech.
+			// Server-default record fragments can exceed our ring. An overrun
+			// resets and drains it, repeatedly discarding captured speech.
 			config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 50);
 		}
 		config
 	};
-	let (input_write, input_read) = rtrb::RingBuffer::new(8);
+	let (input_write, input_read) = rtrb::RingBuffer::new(RING_FRAMES);
 	let capture = Capture::new(input_config.sample_rate(), input_write);
 	let stream = match input_config.sample_format() {
 		cpal::SampleFormat::F32 => {
@@ -956,6 +988,9 @@ where
 		.build_output_stream(
 			*config,
 			move |data: &mut [T], info| {
+				if !data.is_empty() {
+					gate.output_callbacks.fetch_add(1, Ordering::Release);
+				}
 				let timestamp = info.timestamp();
 				let latency = timestamp
 					.playback
@@ -1005,6 +1040,7 @@ struct Capture {
 	index: usize,
 	output: rtrb::Producer<Frame>,
 	overrun: bool,
+	overrun_streak: u8,
 }
 impl Capture {
 	fn process<T: cpal::SizedSample>(&mut self, data: &[T], channels: usize, gate: &Gate)
@@ -1025,8 +1061,19 @@ impl Capture {
 			// Keep microphone gain after AEC to avoid clipping the echo before cancellation.
 			self.sample(amplify(sample, 1.0));
 		}
+		self.note_overrun(gate);
+	}
+	fn note_overrun(&mut self, gate: &Gate) {
 		if std::mem::take(&mut self.overrun) {
-			gate.echo_reset.store(true, Ordering::Release);
+			self.overrun_streak = self.overrun_streak.saturating_add(1);
+			// Require sustained overruns (>= 3 callbacks) so a single OS scheduling blip
+			// never wipes active speech and MashKrisp calibration.
+			if self.overrun_streak >= 3 {
+				self.overrun_streak = 0;
+				gate.echo_reset.store(true, Ordering::Release);
+			}
+		} else {
+			self.overrun_streak = 0;
 		}
 	}
 	fn new(rate: u32, output: rtrb::Producer<Frame>) -> Self {
@@ -1039,6 +1086,7 @@ impl Capture {
 			index: 0,
 			output,
 			overrun: false,
+			overrun_streak: 0,
 		}
 	}
 	fn reset(&mut self) {
@@ -1046,6 +1094,8 @@ impl Capture {
 		self.phase = 0.0;
 		self.index = 0;
 		self.frame.fill(0.0);
+		self.overrun = false;
+		self.overrun_streak = 0;
 	}
 	fn sample(&mut self, sample: f32) {
 		if let Some(previous) = self.previous {
@@ -1121,9 +1171,7 @@ impl Playback {
 				}
 			}
 		}
-		if std::mem::take(&mut self.reference.overrun) {
-			gate.echo_reset.store(true, Ordering::Release);
-		}
+		self.reference.note_overrun(gate);
 	}
 	fn new(
 		rate: u32,
@@ -1145,7 +1193,7 @@ impl Playback {
 		}
 	}
 	fn reset(&mut self) {
-		for _ in 0..8 {
+		for _ in 0..RING_FRAMES {
 			if self.input.pop().is_err() {
 				break;
 			}
@@ -1160,7 +1208,12 @@ impl Playback {
 	fn pull(&mut self, at: Option<Instant>) -> f32 {
 		if self.index == 960 {
 			self.frame = [0.0; 960];
-			for _ in 0..8 {
+			// Trim one excess frame if clock drift accumulates > 200 ms in the 16-slot ring,
+			// preventing permanent latency buildup and buffer-full stuttering over long calls.
+			if self.input.slots() > 10 {
+				let _ = self.input.pop();
+			}
+			for _ in 0..RING_FRAMES {
 				let Ok(frame) = self.input.pop() else {
 					self.gaps[0] += 1;
 					break;
