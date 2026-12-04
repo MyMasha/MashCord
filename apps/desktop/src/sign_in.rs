@@ -127,6 +127,7 @@ impl Desktop {
 		let old_account = self.state.user.as_ref().filter(|_| !was_demo).map(|u| u.id);
 		self.switching = None;
 		self.roster_pending = false;
+		self.message_logs_loaded_for = None;
 		self.state.logout();
 		if intent.forgets()
 			&& let (Some(cache), Some(account)) = (&self.cache, old_account)

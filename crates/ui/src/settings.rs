@@ -532,6 +532,12 @@ impl MessagingUi {
 												);
 											}
 										}
+										if std::mem::take(
+											&mut self.settings.power_modules.open_message_logs,
+										) {
+											self.settings.open = false;
+											self.message_logger_modal.open_all();
+										}
 									}
 									Page::Extensions | Page::Themes => {
 										self.extensions.skip_link_confirmation =
