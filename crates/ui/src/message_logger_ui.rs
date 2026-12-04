@@ -670,7 +670,6 @@ mod tests {
 			member_list_id: None,
 			tags: None,
 			message_count: None,
-			nsfw: false,
 		});
 		state.selected = Some(Id(20));
 

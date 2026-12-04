@@ -2,7 +2,7 @@
 use client_core::{
 	Event, State,
 	auth::Failure,
-	channel_actions::{Action, Edit, ForumEdit, Mute, Outcome, PostDetails},
+	channel_actions::{Action, Edit, ForumEdit, Mute, Outcome, PostDetails, VoiceEdit},
 };
 use model::{Channel, Id};
 
@@ -21,6 +21,17 @@ fn forum_settings(source: &Channel) -> Option<Box<ForumEdit>> {
 		match_all: tags.match_all,
 		hide_after: 4320,
 		..ForumEdit::default()
+	}))
+}
+
+/// The voice channel settings a fixture voice channel carries, as the service would report them.
+fn voice_settings(source: &Channel) -> Option<Box<VoiceEdit>> {
+	if source.kind != 2 {
+		return None;
+	}
+	Some(Box::new(VoiceEdit {
+		user_limit: source.user_limit.unwrap_or(0),
+		..VoiceEdit::default()
 	}))
 }
 
@@ -48,6 +59,7 @@ pub fn execute(
 							.and_then(|p| p.overwrites.clone())
 							.unwrap_or_default(),
 						forum: forum_settings(source),
+						voice: voice_settings(source),
 						..Edit::default()
 					}
 				}))
@@ -173,6 +185,9 @@ pub fn execute(
 							tags.sort = forum.sort;
 							tags.match_all = forum.match_all;
 							updated.tags = (!tags.is_empty()).then_some(tags);
+						}
+						if let Some(voice) = after.voice {
+							updated.user_limit = (voice.user_limit > 0).then_some(voice.user_limit);
 						}
 					}
 					Action::Duplicate { name }

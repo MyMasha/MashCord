@@ -496,6 +496,7 @@ impl ChannelMenu {
 							nsfw: false,
 							overwrites: vec![],
 							forum: None,
+							voice: None,
 						},
 						loaded: kind != Kind::Edit,
 						before: Edit::default(),
@@ -997,6 +998,133 @@ impl Dialog {
 				Some("channel-menu-overview-members-must-confirm-they-are-of-age-before-viewing"),
 				&mut self.draft.nsfw,
 			);
+		} else if self.kind == Kind::Edit
+			&& channel.kind == 2
+			&& let Some(voice) = self.draft.voice.as_deref_mut()
+		{
+			let colors = design::palette(ui);
+			ui.add_space(14.0);
+			let mut kbps = (voice.bitrate / 1000).clamp(
+				model::voice_channel::MIN_BITRATE_BPS / 1000,
+				model::voice_channel::MAX_BITRATE_BPS / 1000,
+			);
+			ui.horizontal(|ui| {
+				dialog::label(ui, "Bitrate");
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					ui.label(
+						egui::RichText::new(format!("{kbps} kbps"))
+							.size(13.0)
+							.color(colors.text_strong),
+					);
+				});
+			});
+			let bitrate_slider = ui.add(
+				egui::Slider::new(
+					&mut kbps,
+					(model::voice_channel::MIN_BITRATE_BPS / 1000)
+						..=(model::voice_channel::MAX_BITRATE_BPS / 1000),
+				)
+				.show_value(false)
+				.step_by(1.0),
+			);
+			if bitrate_slider.changed() {
+				voice.bitrate = kbps * 1000;
+			}
+			dialog::hint(
+				ui,
+				"Standard servers support 8–96 kbps; boosted servers allow up to 384 kbps.",
+			);
+
+			ui.add_space(14.0);
+			let mut limit = voice.user_limit.min(model::voice_channel::MAX_USER_LIMIT);
+			let limit_text = if limit == 0 {
+				"Unlimited".to_owned()
+			} else if limit == 1 {
+				"1 user".to_owned()
+			} else {
+				format!("{limit} users")
+			};
+			ui.horizontal(|ui| {
+				dialog::label(ui, "User Limit");
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					ui.label(
+						egui::RichText::new(&limit_text)
+							.size(13.0)
+							.color(colors.text_strong),
+					);
+				});
+			});
+			let limit_slider = ui.add(
+				egui::Slider::new(&mut limit, 0..=model::voice_channel::MAX_USER_LIMIT)
+					.show_value(false)
+					.step_by(1.0),
+			);
+			if limit_slider.changed() {
+				voice.user_limit = limit;
+			}
+			dialog::hint(
+				ui,
+				"Limit the number of users that can connect to this voice channel (0 for unlimited).",
+			);
+
+			ui.add_space(14.0);
+			dialog::label(ui, "Region Override");
+			let selected_region = voice
+				.rtc_region
+				.as_deref()
+				.map_or("Automatic", model::voice_channel::region_label);
+			design::Select::from_id_salt("voice-rtc-region")
+				.width(ui.available_width().min(560.0))
+				.selected_text(selected_region)
+				.show_ui(ui, |ui| {
+					ui.selectable_value(&mut voice.rtc_region, None, "Automatic");
+					for (slug, label) in model::voice_channel::RTC_REGIONS {
+						let chosen = voice.rtc_region.as_deref() == Some(slug);
+						if ui.selectable_label(chosen, label).clicked() {
+							voice.rtc_region = Some(slug.to_owned());
+						}
+					}
+					if let Some(custom) = voice.rtc_region.as_deref()
+						&& !model::voice_channel::RTC_REGIONS
+							.iter()
+							.any(|(slug, _)| *slug == custom)
+					{
+						let _ = ui.selectable_label(true, custom);
+					}
+				});
+			dialog::hint(
+				ui,
+				"Automatic picks the closest voice server region for participants.",
+			);
+
+			ui.add_space(14.0);
+			dialog::label(ui, "Video Quality");
+			design::card(ui, |ui| {
+				ui.spacing_mut().item_spacing.y = 2.0;
+				for (mode, label, description) in [
+					(
+						model::voice_channel::VideoQualityMode::Auto,
+						"Auto",
+						"Discord chooses camera quality for optimal performance.",
+					),
+					(
+						model::voice_channel::VideoQualityMode::Full,
+						"720p Full",
+						"Prioritize crisp 720p camera video quality.",
+					),
+				] {
+					if design::radio_row(
+						ui,
+						voice.video_quality_mode == mode,
+						label,
+						Some(description),
+					)
+					.clicked()
+					{
+						voice.video_quality_mode = mode;
+					}
+				}
+			});
 		}
 	}
 	/// Sidebar of settings pages, or inline tabs when `compact`. Returns whether the
@@ -1167,6 +1295,20 @@ impl Dialog {
 							"channel-menu-overview-members-must-confirm-they-are-of-age-before-viewing",
 						),
 					);
+				} else if kind == Some(2) {
+					let width = ui.available_width().min(560.0);
+					ui.add_space(14.0);
+					dialog::label(ui, "Bitrate");
+					pending::controls(ui, "", &[width], 24.0);
+					ui.add_space(14.0);
+					dialog::label(ui, "User Limit");
+					pending::controls(ui, "", &[width], 24.0);
+					ui.add_space(14.0);
+					dialog::label(ui, "Region Override");
+					pending::controls(ui, "", &[width], design::SELECT_HEIGHT);
+					ui.add_space(14.0);
+					dialog::label(ui, "Video Quality");
+					pending::controls(ui, "", &[width], 44.0);
 				}
 			}
 			Page::Permissions => {
@@ -2433,5 +2575,103 @@ mod tests {
 				}
 			}
 		}
+	}
+
+	#[test]
+	fn voice_channel_settings_renders_controls_and_submits_voice_edit() {
+		use client_core::channel_actions::{Event as ChannelEvent, Outcome, VoiceEdit};
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::chat_demo_state();
+		state
+			.channels
+			.iter_mut()
+			.find(|c| c.id == Id(20))
+			.unwrap()
+			.kind = 2;
+		let mut permissions = test_support::permission_snapshot(&state);
+		for guild in &mut permissions.guilds {
+			guild.owner = state.user.as_ref().map(|u| u.id);
+		}
+		state.permissions.replace(permissions).unwrap();
+		let mut h = Harness {
+			state,
+			menu: ChannelMenu::default(),
+			prefs: Default::default(),
+			commands: vec![],
+			copied: vec![],
+			width: 1120.0,
+		};
+		h.menu.generation = h.state.generation;
+		h.menu.requested = Some((Id(20), Intent::Dialog(Kind::Edit)));
+		h.frame(&ctx, vec![]);
+		let Command::ChannelAction {
+			guild,
+			channel,
+			request,
+			action: Action::Load,
+		} = h.commands.pop().unwrap()
+		else {
+			panic!("open must load fresh settings");
+		};
+		let before = Edit {
+			name: "Lounge".into(),
+			voice: Some(Box::new(VoiceEdit::default())),
+			..Default::default()
+		};
+		h.state.apply(client_core::Envelope {
+			generation: h.state.generation,
+			event: client_core::Event::ChannelAction(ChannelEvent::Finished {
+				guild,
+				channel,
+				request,
+				result: Ok(Outcome::Details(before.clone())),
+			}),
+		});
+
+		let (_, text) = h.frame(&ctx, vec![]);
+		for expected in [
+			"BITRATE",
+			"64 kbps",
+			"USER LIMIT",
+			"Unlimited",
+			"REGION OVERRIDE",
+			"Automatic",
+			"VIDEO QUALITY",
+			"720p Full",
+		] {
+			assert!(
+				text.iter().any(|(s, _)| s == expected),
+				"missing voice channel setting label {expected:?} in {text:?}"
+			);
+		}
+
+		// Click "720p Full" radio row and save changes.
+		let full_rect = text.iter().find(|(s, _)| s == "720p Full").unwrap().1;
+		h.click(&ctx, full_rect.center(), PointerButton::Primary);
+		h.frame(&ctx, vec![]);
+		let (_, text) = h.frame(&ctx, vec![]);
+		let save = text
+			.iter()
+			.find(|(s, _)| s == &crate::i18n::translate("design-save-bar-save-changes"))
+			.unwrap()
+			.1;
+		h.click(&ctx, save.center(), PointerButton::Primary);
+
+		let Command::ChannelAction {
+			action: Action::Edit {
+				before: sent_before,
+				after,
+			},
+			..
+		} = h.commands.pop().unwrap()
+		else {
+			panic!("save must issue Action::Edit");
+		};
+		assert_eq!(sent_before, before);
+		assert_eq!(
+			after.voice.as_deref().unwrap().video_quality_mode,
+			model::voice_channel::VideoQualityMode::Full
+		);
 	}
 }
