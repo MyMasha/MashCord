@@ -301,10 +301,12 @@ impl ChannelMenu {
 					}
 				}
 			}
-			ui.separator();
-			if row(ui, "channel-menu-context-copy-channel-id", true, false).clicked() {
-				ui.ctx().copy_text(channel.id.to_string());
-				ui.close();
+			if crate::power_modules::developer_mode(ui.ctx()) {
+				ui.separator();
+				if row(ui, "channel-menu-context-copy-channel-id", true, false).clicked() {
+					ui.ctx().copy_text(channel.id.to_string());
+					ui.close();
+				}
 			}
 			if let Some(intent) = intent {
 				self.requested = Some((channel.id, intent));

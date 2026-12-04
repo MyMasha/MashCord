@@ -224,6 +224,23 @@ impl ServerMenu {
 		}
 		false
 	}
+	/// Copy Server ID action shown in server menus when Developer Mode is enabled.
+	pub fn copy_id_item(&self, ui: &mut egui::Ui, guild: Id) {
+		if !crate::power_modules::developer_mode(ui.ctx()) {
+			return;
+		}
+		if menu_row(
+			ui,
+			icons::Icon::Copy,
+			"Copy Server ID",
+			design::palette(ui).text,
+		)
+		.clicked()
+		{
+			ui.ctx().copy_text(guild.to_string());
+			ui.close();
+		}
+	}
 	/// Create invite for `guild`, shown only where the account may create one.
 	pub fn invite_item(&mut self, ui: &mut egui::Ui, state: &mut State, guild: Id) -> bool {
 		let Some(channel) = state.invite_channel(guild) else {
@@ -373,6 +390,7 @@ impl ServerMenu {
 					}
 					ui.separator();
 					self.leave_item(ui, state, guild);
+					self.copy_id_item(ui, guild);
 					if !available {
 						ui.small(crate::i18n::translate_if_key(
 							if state.server_action_pending() {

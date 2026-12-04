@@ -643,6 +643,7 @@ impl MessagingUi {
 							if settings || notifications || leave {
 								self.guild = Some(id);
 							}
+							self.server_menu.copy_id_item(ui, id);
 							ui.separator();
 						}
 						if let Item::Folder(id) = item {

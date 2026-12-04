@@ -1110,15 +1110,17 @@ impl Admin {
 			});
 			ui.close();
 		}
-		ui.separator();
-		if ui
-			.button(crate::i18n::translate(
-				"server-admin-member-menu-copy-user-id",
-			))
-			.clicked()
-		{
-			ui.ctx().copy_text(member.user.id.to_string());
-			ui.close();
+		if crate::power_modules::developer_mode(ui.ctx()) {
+			ui.separator();
+			if ui
+				.button(crate::i18n::translate(
+					"server-admin-member-menu-copy-user-id",
+				))
+				.clicked()
+			{
+				ui.ctx().copy_text(member.user.id.to_string());
+				ui.close();
+			}
 		}
 	}
 	fn dialog(

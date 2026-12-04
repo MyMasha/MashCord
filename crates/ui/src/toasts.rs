@@ -48,7 +48,35 @@ pub struct Toasts {
 	next_id: u64,
 }
 
+const PENDING_TOASTS_KEY: &str = "pending-toasts";
+
+/// Queues a brief toast from any widget holding `&egui::Context` (bounded to `MAX` per frame).
+pub(crate) fn enqueue(ctx: &egui::Context, level: design::Level, text: impl Into<String>) {
+	let text = text.into();
+	ctx.data_mut(|data| {
+		let queue = data.get_temp_mut_or_default::<Vec<(design::Level, String)>>(egui::Id::unique(
+			PENDING_TOASTS_KEY,
+		));
+		if queue.len() < MAX {
+			queue.push((level, text));
+		}
+	});
+}
+
 impl Toasts {
+	/// Drains widget-queued toasts into `self`.
+	pub(crate) fn drain_queued(&mut self, ctx: &egui::Context) {
+		let queued = ctx.data_mut(|data| {
+			std::mem::take(
+				data.get_temp_mut_or_default::<Vec<(design::Level, String)>>(egui::Id::unique(
+					PENDING_TOASTS_KEY,
+				)),
+			)
+		});
+		for (level, text) in queued {
+			self.push(level, text);
+		}
+	}
 	/// States `text` briefly. Repeating a notice that is still on screen restarts its
 	/// deadline rather than stacking a copy, so a repeated failure reads as one event.
 	pub fn push(&mut self, level: design::Level, text: impl Into<String>) {
@@ -80,6 +108,7 @@ impl Toasts {
 			return;
 		}
 		let now = ctx.input(|input| input.time);
+		let reduced_motion = crate::power_modules::reduced_motion(ctx);
 		let colors = design::palette_for(ctx);
 		let shadow = ctx.style_of(ctx.theme()).visuals.window_shadow;
 		let mut offset = top;
@@ -92,10 +121,14 @@ impl Toasts {
 			if remaining <= 0.0 {
 				continue;
 			}
-			let appear = ((now - *toast.shown.get_or_insert(now)) / APPEAR).clamp(0.0, 1.0);
-			appearing |= appear < 1.0;
-			// Ease out: quick start, soft landing.
-			let appear = 1.0 - (1.0 - appear as f32).powi(3);
+			let appear = if reduced_motion {
+				1.0_f32
+			} else {
+				let linear = ((now - *toast.shown.get_or_insert(now)) / APPEAR).clamp(0.0, 1.0);
+				appearing |= linear < 1.0;
+				// Ease out: quick start, soft landing.
+				1.0 - (1.0 - linear as f32).powi(3)
+			};
 			let (tint, icon) = match toast.level {
 				design::Level::Info => (colors.accent, icons::Icon::Bell),
 				design::Level::Success => (colors.positive, icons::Icon::Check),
@@ -110,7 +143,12 @@ impl Toasts {
 				)
 				.order(egui::Order::Foreground)
 				.show(ctx, |ui| {
-					ui.set_opacity((remaining / FADE).clamp(0.0, 1.0) as f32 * appear);
+					let fade = if reduced_motion {
+						1.0
+					} else {
+						(remaining / FADE).clamp(0.0, 1.0) as f32
+					};
+					ui.set_opacity(fade * appear);
 					// Severity lives in the badge alone; the card stays the same neutral
 					// surface as every other popover, sized to what it says.
 					egui::Frame::new()

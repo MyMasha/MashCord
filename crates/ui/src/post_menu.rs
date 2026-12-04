@@ -305,10 +305,12 @@ impl PostMenu {
 						intent = Some(Intent::Delete);
 					}
 				}
-				ui.separator();
-				if row(ui, "post-menu-context-copy-thread-id", true, false).clicked() {
-					ui.ctx().copy_text(post.id.to_string());
-					ui.close();
+				if crate::power_modules::developer_mode(ui.ctx()) {
+					ui.separator();
+					if row(ui, "post-menu-context-copy-thread-id", true, false).clicked() {
+						ui.ctx().copy_text(post.id.to_string());
+						ui.close();
+					}
 				}
 				if self.load.is_some() || state.channel_action_pending() {
 					ui.label(format!(

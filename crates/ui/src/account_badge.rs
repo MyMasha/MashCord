@@ -1,7 +1,20 @@
 //! One compact, theme-aware account name/badge row for chat and people.
-use crate::{design, icons};
-use egui::{Color32, Response, Sense, Ui, vec2};
+use crate::{
+	design::{self, LazyHover},
+	icons,
+	power_modules::{RoleDotMode, role_dot_mode},
+};
+use egui::{Color32, Response, Sense, Stroke, Ui, vec2};
 use model::User;
+
+/// Diameter of the official RoleDot / BetterRoleDot swatch in logical pixels.
+pub(crate) const ROLE_DOT_DIAMETER: f32 = 8.0;
+const ROLE_DOT_RADIUS: f32 = ROLE_DOT_DIAMETER * 0.5;
+const ROLE_DOT_SLOT: f32 = 10.0;
+
+pub(crate) fn format_role_hex(rgb: u32) -> String {
+	format!("#{:06X}", rgb & 0x00FF_FFFF)
+}
 
 pub(super) fn name(
 	ui: &mut Ui,
@@ -13,6 +26,12 @@ pub(super) fn name(
 	trailing: f32,
 ) -> Response {
 	let colors = design::palette(ui);
+	let dot_mode = role_dot_mode(ui.ctx());
+	let dot_rgb = color
+		.1
+		.map(|role| role.primary)
+		.filter(|&rgb| rgb != 0)
+		.filter(|_| matches!(dot_mode, RoleDotMode::DotOnly | RoleDotMode::DotAndName));
 	let account_label = user.account_label();
 	let verified = user.kind == model::AccountKind::VerifiedBot;
 	let badge = account_label.map(|text| {
@@ -30,6 +49,72 @@ pub(super) fn name(
 	let reserve = badge.as_ref().map_or(0.0, |text| {
 		text.size().x + 8.0 + if verified { 10.0 } else { 0.0 } + ui.spacing().item_spacing.x
 	});
+	if let Some(rgb) = dot_rgb {
+		let clickable = dot_mode == RoleDotMode::DotAndName;
+		let (dot_rect, dot_response) = ui.allocate_exact_size(
+			vec2(ROLE_DOT_SLOT, 16.0),
+			if clickable {
+				Sense::click()
+			} else {
+				Sense::hover()
+			},
+		);
+		let raw = Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+		let dot_color = design::apply_saturation(raw);
+		let painter = ui.painter();
+		painter.circle_filled(dot_rect.center(), ROLE_DOT_RADIUS, dot_color);
+		if design::contrast(dot_color, color.2) < 1.8 {
+			painter.circle_stroke(
+				dot_rect.center(),
+				ROLE_DOT_RADIUS,
+				Stroke::new(1.0, colors.border),
+			);
+		}
+		if clickable {
+			if dot_response.hovered() || dot_response.has_focus() {
+				painter.circle_stroke(
+					dot_rect.center(),
+					ROLE_DOT_RADIUS + 1.5,
+					Stroke::new(1.0, colors.text_strong.gamma_multiply(0.5)),
+				);
+			}
+			let dot_response = dot_response
+				.on_hover_cursor(egui::CursorIcon::PointingHand)
+				.on_hover_text_with(|| {
+					format!("Role color {} — click to copy", format_role_hex(rgb))
+				});
+			dot_response.widget_info(|| {
+				egui::WidgetInfo::labeled(
+					egui::Role::Button,
+					ui.is_enabled(),
+					format!("Copy role color {}", format_role_hex(rgb)),
+				)
+			});
+			if dot_response.clicked() {
+				let hex = format_role_hex(rgb);
+				ui.ctx().copy_text(hex.clone());
+				crate::toasts::enqueue(
+					ui.ctx(),
+					design::Level::Info,
+					format!("Copied role color {hex}"),
+				);
+			}
+		} else {
+			dot_response.widget_info(|| {
+				egui::WidgetInfo::labeled(
+					egui::Role::Label,
+					ui.is_enabled(),
+					format!("Role color {}", format_role_hex(rgb)),
+				)
+			});
+			dot_response.on_hover_text_with(|| format!("Role color {}", format_role_hex(rgb)));
+		}
+	}
+	let name_role_colors = if dot_mode == RoleDotMode::DotOnly {
+		None
+	} else {
+		color.1
+	};
 	let width = (ui.available_width() - reserve - trailing).max(0.0);
 	// A Nitro name style, when switched on, replaces the role colour like Discord's.
 	let response = ui
@@ -40,7 +125,7 @@ pub(super) fn name(
 				crate::name_styles::style(user),
 				name,
 				egui::FontId::new(size, design::medium_family(ui.ctx())),
-				color.1,
+				name_role_colors,
 				color.2,
 				color.0,
 				sense,

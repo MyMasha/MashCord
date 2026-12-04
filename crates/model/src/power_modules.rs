@@ -347,7 +347,7 @@ define_power_modules! {
 		category: Inspection,
 		name: "Developer Mode",
 		description: "Show Copy ID actions and technical metadata in user, channel and message menus.",
-		default: false,
+		default: true,
 	},
 
 	// Messaging & Composer
@@ -1364,11 +1364,13 @@ mod tests {
 				.iter()
 				.all(|p| p.len() <= MAX_KEYWORD_PATTERN_BYTES)
 		);
+		let default_on = PowerModulesConfig::default().enabled_count();
+		assert!(PowerModulesConfig::default().is_enabled(PowerModuleId::DeveloperMode));
 		// Default-valued `false` entry was pruned; `true` entry remains.
 		assert_eq!(config.toggles.len(), 1);
 		assert!(config.is_enabled(PowerModuleId::AlwaysExpandRoles));
 		assert!(!config.is_enabled(PowerModuleId::NoProfileThemes));
-		assert_eq!(config.enabled_count(), 1);
+		assert_eq!(config.enabled_count(), default_on + 1);
 
 		// Lower-bound clamping as well.
 		config.volume_booster_max_percent = 0;
@@ -1384,6 +1386,9 @@ mod tests {
 
 		config.reset_all();
 		assert_eq!(config, PowerModulesConfig::default());
-		assert_eq!(config.enabled_count(), 0);
+		assert_eq!(config.enabled_count(), default_on);
+		config.set_enabled(PowerModuleId::DeveloperMode, false);
+		assert!(!config.is_enabled(PowerModuleId::DeveloperMode));
+		assert_eq!(config.enabled_count(), default_on - 1);
 	}
 }

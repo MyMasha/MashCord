@@ -747,12 +747,22 @@ fn thread_card(
 			)
 		});
 		// The preview line: the author's avatar and name, then the message's first line.
+		let dot_only = crate::power_modules::role_dot_mode(ui.ctx())
+			== crate::power_modules::RoleDotMode::DotOnly;
 		let last = card.last.map(|message| {
-			let color = state
-				.message_author_colors(message)
-				.map_or(colors.text_strong, |role| {
-					crate::design::role_name_color(role.primary, colors.chat, colors.text_strong)
-				});
+			let color = if dot_only {
+				colors.text_strong
+			} else {
+				state
+					.message_author_colors(message)
+					.map_or(colors.text_strong, |role| {
+						crate::design::role_name_color(
+							role.primary,
+							colors.chat,
+							colors.text_strong,
+						)
+					})
+			};
 			let author = egui::WidgetText::from(
 				crate::design::medium(ui, state.message_author_name(message), 12.5).color(color),
 			)
@@ -1875,11 +1885,12 @@ fn message_actions(
 			ui.ctx().copy_text(link.to_owned());
 			ui.close();
 		}
-		if ui
-			.button(crate::i18n::translate(
-				"timeline-message-actions-copy-message-id",
-			))
-			.clicked()
+		if crate::power_modules::developer_mode(ui.ctx())
+			&& ui
+				.button(crate::i18n::translate(
+					"timeline-message-actions-copy-message-id",
+				))
+				.clicked()
 		{
 			ui.ctx().copy_text(message.id.to_string());
 			ui.close();
@@ -3649,13 +3660,19 @@ impl TimelineView {
 							}
 							let system = message.system_message();
 							let author_colors = state.message_author_colors(message);
-							let name_color = author_colors.map_or(colors.text_strong, |role| {
-								crate::design::role_name_color(
-									role.primary,
-									colors.chat,
-									colors.text_strong,
-								)
-							});
+							let dot_only = crate::power_modules::role_dot_mode(ui.ctx())
+								== crate::power_modules::RoleDotMode::DotOnly;
+							let name_color = if dot_only {
+								colors.text_strong
+							} else {
+								author_colors.map_or(colors.text_strong, |role| {
+									crate::design::role_name_color(
+										role.primary,
+										colors.chat,
+										colors.text_strong,
+									)
+								})
+							};
 							let mut body_bottom = f32::NAN;
 							// Hovering the avatar underlines the author, like hovering the name.
 							let mut avatar_hot = false;
@@ -4706,16 +4723,17 @@ impl TimelineView {
 								.channel(message.channel)
 								.and_then(|channel| discord_url(channel, Some(id)));
 							let translate = translatable(message);
-							let buttons = if shift {
-								4 + usize::from(link.is_some())
-									+ usize::from(can_mark_unread)
-									+ usize::from(can_pin) + usize::from(translate)
-									+ usize::from(own) + usize::from(can_delete)
-							} else {
-								(if react { 4 } else { 1 })
-									+ 2 + usize::from(translate)
-									+ usize::from(own)
-							};
+							let dev_mode = crate::power_modules::developer_mode(ui.ctx());
+							let buttons =
+								if shift {
+									3 + usize::from(dev_mode)
+										+ usize::from(link.is_some()) + usize::from(can_mark_unread)
+										+ usize::from(can_pin) + usize::from(translate)
+										+ usize::from(own) + usize::from(can_delete)
+								} else {
+									(if react { 4 } else { 1 })
+										+ 2 + usize::from(translate) + usize::from(own)
+								};
 							let width = buttons as f32 * 30.0;
 							let toolbar_rect = egui::Rect::from_min_size(
 								egui::pos2(
@@ -4744,14 +4762,16 @@ impl TimelineView {
 								egui::StrokeKind::Inside,
 							);
 							if shift {
-								copy_action_button(
-									&mut toolbar,
-									crate::icons::Icon::Hash,
-									"timeline-message-actions-copy-message-id",
-									egui::Id::unique(("copy-id", state.generation, id)),
-									&mut self.copy_feedback,
-									|| id.to_string(),
-								);
+								if dev_mode {
+									copy_action_button(
+										&mut toolbar,
+										crate::icons::Icon::Hash,
+										"timeline-message-actions-copy-message-id",
+										egui::Id::unique(("copy-id", state.generation, id)),
+										&mut self.copy_feedback,
+										|| id.to_string(),
+									);
+								}
 								if let Some(link) = &link {
 									copy_action_button(
 										&mut toolbar,

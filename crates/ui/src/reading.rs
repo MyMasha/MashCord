@@ -3,12 +3,22 @@ use egui::containers::panel::PanelState;
 use model::ReadingPreferences;
 
 impl MessagingUi {
+	/// Updates avatar/GIF playback state from `ReadingPreferences::animate_gifs` and `ReducedMotion`
+	/// without destroying the user's saved GIF preference.
+	pub(crate) fn sync_avatar_animation(&mut self) {
+		let allow_motion = self.reading_preferences.animate_gifs
+			&& !self
+				.power_modules
+				.is_enabled(model::PowerModuleId::ReducedMotion);
+		self.avatars.set_animation(allow_motion);
+	}
+
 	pub fn apply_reading_preferences(&mut self, ctx: &egui::Context, value: ReadingPreferences) {
 		if !value.is_valid() {
 			return;
 		}
 		self.reading_preferences = value;
-		self.avatars.set_animation(value.animate_gifs);
+		self.sync_avatar_animation();
 		self.reading_sidebar_applied = None;
 		let zoom = f32::from(value.zoom_percent) / 100.0;
 		if (ctx.zoom_factor() - zoom).abs() > 0.001 {
@@ -21,8 +31,7 @@ impl MessagingUi {
 
 	/// Called once per desktop frame, before loading preferences, including on sign-in.
 	pub fn sync_reading_zoom(&mut self, ctx: &egui::Context) {
-		self.avatars
-			.set_animation(self.reading_preferences.animate_gifs);
+		self.sync_avatar_animation();
 		if std::mem::take(&mut self.reading_zoom_pending) {
 			return;
 		}
@@ -142,6 +151,119 @@ impl MessagingUi {
 		self.reading_save_notice(ui, demo);
 		if value != self.reading_preferences {
 			self.apply_reading_preferences(ui.ctx(), value);
+		}
+	}
+
+	/// Official Accessibility & Developer Mode controls shown in Settings > Appearance,
+	/// backed directly by [`model::PowerModulesConfig`].
+	pub fn accessibility_settings(&mut self, ui: &mut egui::Ui) {
+		use model::PowerModuleId;
+		let mut next = (*self.power_modules).clone();
+		let reset = Self::header_with_reset(ui, "Accessibility", "Reset accessibility");
+		design::card(ui, |ui| {
+			design::slider_row(
+				ui,
+				"Color saturation",
+				Some("Adjust chromatic intensity of accents, roles, links, and badges."),
+				&mut next.saturation_percent,
+				0..=model::power_modules::MAX_SATURATION_PERCENT,
+				"%",
+			);
+			design::card_divider(ui);
+			let mut reduced_motion = next.is_enabled(PowerModuleId::ReducedMotion);
+			if design::switch(
+				ui,
+				"Reduced motion",
+				Some(
+					"Freeze animated GIFs, avatars, cosmetics, typing dots, smooth scrolling, and UI transitions.",
+				),
+				&mut reduced_motion,
+			)
+			.changed()
+			{
+				next.set_enabled(PowerModuleId::ReducedMotion, reduced_motion);
+			}
+			design::card_divider(ui);
+			let colors = design::palette(ui);
+			ui.label(design::medium(ui, "Role color display", 16.0).color(colors.text_strong));
+			ui.label(
+				egui::RichText::new(
+					"Choose how member role colors appear in chat and member lists.",
+				)
+				.size(13.0)
+				.color(colors.muted),
+			);
+			ui.add_space(4.0);
+			let better_dot = next.is_enabled(PowerModuleId::BetterRoleDot);
+			let role_dot = next.is_enabled(PowerModuleId::RoleDot);
+			let color_name_selected = !role_dot && !better_dot;
+			let role_dot_selected = role_dot && !better_dot;
+			if design::radio_row(
+				ui,
+				color_name_selected,
+				"Color Name",
+				Some("Tint usernames directly using each member's top role color."),
+			)
+			.clicked()
+			{
+				next.set_enabled(PowerModuleId::RoleDot, false);
+				next.set_enabled(PowerModuleId::BetterRoleDot, false);
+			}
+			if design::radio_row(
+				ui,
+				role_dot_selected,
+				"Role Dot",
+				Some("Show a colored dot beside default-colored usernames for high legibility."),
+			)
+			.clicked()
+			{
+				next.set_enabled(PowerModuleId::RoleDot, true);
+				next.set_enabled(PowerModuleId::BetterRoleDot, false);
+			}
+			if design::radio_row(
+				ui,
+				better_dot,
+				"Better Role Dot (Dot + Color + Copy HEX)",
+				Some(
+					"Show both the colored dot and tinted username; click the dot to copy its #RRGGBB hex.",
+				),
+			)
+			.clicked()
+			{
+				next.set_enabled(PowerModuleId::RoleDot, false);
+				next.set_enabled(PowerModuleId::BetterRoleDot, true);
+			}
+			design::card_divider(ui);
+			let mut dev_mode = next.is_enabled(PowerModuleId::DeveloperMode);
+			if design::switch(
+				ui,
+				"Developer Mode",
+				Some(
+					"Show Copy ID actions in user, channel, server, thread, and message context menus.",
+				),
+				&mut dev_mode,
+			)
+			.changed()
+			{
+				next.set_enabled(PowerModuleId::DeveloperMode, dev_mode);
+			}
+		});
+		if reset {
+			next.saturation_percent = model::power_modules::MAX_SATURATION_PERCENT;
+			for id in [
+				PowerModuleId::ReducedMotion,
+				PowerModuleId::RoleDot,
+				PowerModuleId::BetterRoleDot,
+				PowerModuleId::DeveloperMode,
+			] {
+				next.set_enabled(id, id.default_enabled());
+			}
+		}
+		next.sanitize();
+		if next != *self.power_modules {
+			self.power_modules = std::sync::Arc::new(next);
+			self.power_modules_changed = true;
+			self.sync_power_modules_runtime(ui.ctx());
 		}
 	}
 
