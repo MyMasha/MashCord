@@ -312,6 +312,22 @@ attachments-media-menu-unavailable-for-synthetic-attachments = Indisponible pour
 attachments-open-original-open-original = Ouvrir l'original…
 # Context: pending_card
 attachments-pending-card-remove-attachment = Supprimer la pièce jointe
+attachments-pending-card-mark-spoiler = Marquer comme spoiler
+attachments-pending-card-remove-spoiler = Retirer le spoiler
+attachments-pending-card-edit-attachment = Modifier la pièce jointe
+attachments-pending-card-spoiler-pill = SPOILER
+attachments-pending-card-alt-badge = ALT
+# Context: attachment_editor
+attachments-editor-title = Modifier la pièce jointe
+attachments-editor-filename = Nom du fichier
+attachments-editor-filename-invalid = Saisissez un nom de fichier valide sans séparateurs de chemin.
+attachments-editor-filename-preview = Sera enregistré sous { $filename }
+attachments-editor-description = Description (ALT)
+attachments-editor-description-hint = Décrivez cette pièce jointe pour les lecteurs d'écran
+attachments-editor-spoiler = Marquer comme spoiler
+attachments-editor-spoiler-hint = Ajoute le préfixe SPOILER_ au nom du fichier envoyé
+attachments-editor-save = Enregistrer
+attachments-editor-cancel = Annuler
 attachments-loading-card-preparing = Préparation…
 # Context: show_status
 attachments-show-status-cancel-download = Annuler le téléchargement

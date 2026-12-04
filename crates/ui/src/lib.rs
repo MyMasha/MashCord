@@ -464,8 +464,10 @@ pub struct MessagingUi {
 	/// The reply target's author, kept while that message leaves the loaded window.
 	reply_author: Option<(Id, String)>,
 	pub attachment: Option<(String, u64)>,
-	pub attachment_files: Vec<(String, u64)>,
+	pub attachment_files: Vec<model::StagedAttachment>,
 	pub remove_attachment_index: Option<usize>,
+	pub attachment_edit_request: Option<attachments::StagedEditRequest>,
+	attachment_editor: attachments::AttachmentEditor,
 	/// Downscaled pixels per selected file (`None` for non-images), produced off the render thread.
 	pub attachment_previews: Vec<Option<std::sync::Arc<egui::ColorImage>>>,
 	/// GPU copies of `attachment_previews`, keyed by the pixel buffer they were uploaded from.
@@ -956,19 +958,73 @@ impl MessagingUi {
 		if self.attachment.is_none() {
 			self.attachment = Some((filename.to_owned(), bytes));
 		}
-		self.attachment_files.push((filename.to_owned(), bytes));
+		self.attachment_files
+			.push(model::StagedAttachment::new(filename, bytes));
 		self.attachment_previews
 			.resize(self.attachment_files.len() - 1, None);
 		self.attachment_previews
 			.push(preview.map(std::sync::Arc::new));
 	}
 	/// Every selected file; older callers and tests may stage only the first one.
-	fn selected_files(&self) -> Vec<(String, u64)> {
+	fn selected_files(&self) -> Vec<model::StagedAttachment> {
 		if self.attachment_files.is_empty() {
-			self.attachment.iter().cloned().collect()
+			self.attachment
+				.iter()
+				.map(|(name, bytes)| model::StagedAttachment::new(name.clone(), *bytes))
+				.collect()
 		} else {
 			self.attachment_files.clone()
 		}
+	}
+	fn ensure_attachment_files(&mut self) {
+		if self.attachment_files.is_empty()
+			&& let Some((name, bytes)) = self.attachment.clone()
+		{
+			self.attachment_files
+				.push(model::StagedAttachment::new(name, bytes));
+		}
+	}
+	fn apply_staged_attachment_edit(&mut self, edit: attachments::StagedEditRequest) {
+		self.ensure_attachment_files();
+		let Some(file) = self.attachment_files.get_mut(edit.index) else {
+			return;
+		};
+		let Some(mut filename) = model::sanitize_upload_filename(&edit.filename, &file.filename)
+		else {
+			return;
+		};
+		if !edit.spoiler
+			&& let Some(stripped) = filename.strip_prefix(model::SPOILER_PREFIX)
+			&& !stripped.is_empty()
+		{
+			filename = stripped.to_owned();
+		}
+		let description = model::sanitize_attachment_description(&edit.description);
+		file.filename = filename.clone();
+		file.spoiler = edit.spoiler;
+		file.description = description.clone();
+		if edit.index == 0 {
+			self.attachment = Some((file.filename.clone(), file.bytes));
+		}
+		self.attachment_edit_request = Some(attachments::StagedEditRequest {
+			index: edit.index,
+			filename,
+			spoiler: edit.spoiler,
+			description,
+		});
+	}
+	fn toggle_staged_attachment_spoiler(&mut self, index: usize) {
+		self.ensure_attachment_files();
+		let Some(file) = self.attachment_files.get(index) else {
+			return;
+		};
+		let edit = attachments::StagedEditRequest {
+			index,
+			filename: file.filename.clone(),
+			spoiler: !file.spoiler,
+			description: file.description.clone(),
+		};
+		self.apply_staged_attachment_edit(edit);
 	}
 	/// Textures for `attachment_previews`, uploaded once per pixel buffer and reused per frame.
 	fn attachment_textures(&mut self, ctx: &egui::Context) -> Vec<Option<egui::TextureHandle>> {
@@ -1011,7 +1067,10 @@ impl MessagingUi {
 				files: files
 					.into_iter()
 					.zip(textures)
-					.map(|((_, bytes), preview)| pending::UploadFile { bytes, preview })
+					.map(|(file, preview)| pending::UploadFile {
+						bytes: file.bytes,
+						preview,
+					})
 					.collect(),
 				progress: None,
 			});
@@ -1019,6 +1078,7 @@ impl MessagingUi {
 			self.attachment_files.clear();
 			self.attachment_previews.clear();
 			self.attachment_textures.clear();
+			self.attachment_editor.close();
 			self.upload_busy = true;
 		}
 	}
@@ -1035,7 +1095,11 @@ impl MessagingUi {
 			.drafts
 			.insert(channel, "Here’s the attachment — sending it now.".into());
 		let files = self.selected_files();
-		let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+		let wire_names: Vec<String> = files
+			.iter()
+			.map(model::StagedAttachment::wire_filename)
+			.collect();
+		let names: Vec<&str> = wire_names.iter().map(String::as_str).collect();
 		if let Some(command) = state.prepare_send_with_attachments(&names) {
 			self.stage_pending_upload(ctx, &command);
 			if let Some(upload) = &mut self.pending_upload {
@@ -3236,13 +3300,13 @@ impl MessagingUi {
 		} else {
 			None
 		};
-		if let Some(command) = state.prepare_send_with_attachments(
-			&self
-				.selected_files()
-				.iter()
-				.map(|(name, _)| name.as_str())
-				.collect::<Vec<_>>(),
-		) {
+		let wire_names: Vec<String> = self
+			.selected_files()
+			.iter()
+			.map(model::StagedAttachment::wire_filename)
+			.collect();
+		let names: Vec<&str> = wire_names.iter().map(String::as_str).collect();
+		if let Some(command) = state.prepare_send_with_attachments(&names) {
 			// Consume this selection once, before desktop dispatch.
 			self.stage_pending_upload(ctx, &command);
 			self.timeline.follow_latest(state);
@@ -3782,7 +3846,7 @@ impl MessagingUi {
 			&& self
 				.selected_files()
 				.iter()
-				.any(|(_, bytes)| *bytes > upload_limit);
+				.any(|file| file.bytes > upload_limit);
 		// Suggestion rows can take focus on press; keep the editor alive until release
 		// so the shared member/channel/emoji popup can finish the click.
 		let suggestion_pointer = self.mention_menu.pointer_interacting(ctx, channel)
@@ -4490,33 +4554,43 @@ impl MessagingUi {
 		ui.add_space(4.0);
 		let files = self.selected_files();
 		// Public hosting is only offered for files Discord would refuse.
-		if files.iter().any(|(_, bytes)| *bytes > upload_limit) {
+		if files.iter().any(|file| file.bytes > upload_limit) {
 			design::notice(ui, design::Level::Error, &oversized_text(upload_limit));
 			ui.add_space(6.0);
 		}
+		let mut toggle_spoiler = None;
+		let mut edit_attachment = None;
 		egui::ScrollArea::horizontal()
 			.id_salt("pending-attachments")
 			.show(ui, |ui| {
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing.x = 12.0;
-					for (index, (filename, bytes)) in files.iter().enumerate() {
+					for (index, file) in files.iter().enumerate() {
 						ui.push_id(index, |ui| {
 							ui.vertical(|ui| {
-								if ui
+								match ui
 									.scope(|ui| {
 										attachments::pending_card(
 											ui,
-											filename,
-											*bytes,
+											file,
 											textures.get(index).and_then(Option::as_ref),
 											!self.upload_busy,
 										)
 									})
 									.inner
 								{
-									self.remove_attachment_index = Some(index);
+									attachments::PendingCardAction::None => {}
+									attachments::PendingCardAction::ToggleSpoiler => {
+										toggle_spoiler = Some(index);
+									}
+									attachments::PendingCardAction::Edit => {
+										edit_attachment = Some(index);
+									}
+									attachments::PendingCardAction::Remove => {
+										self.remove_attachment_index = Some(index);
+									}
 								}
-								if *bytes > upload_limit
+								if file.bytes > upload_limit
 									&& ui
 										.add_enabled_ui(!self.upload_busy && can_host, |ui| {
 											design::button(
@@ -4538,6 +4612,14 @@ impl MessagingUi {
 					}
 				});
 			});
+		if let Some(index) = toggle_spoiler {
+			self.toggle_staged_attachment_spoiler(index);
+		}
+		if let Some(index) = edit_attachment
+			&& let Some(file) = files.get(index)
+		{
+			self.attachment_editor.open(index, file);
+		}
 		ui.add_space(8.0);
 		let line = ui.max_rect().x_range();
 		let y = ui.cursor().top();
@@ -5690,11 +5772,15 @@ impl MessagingUi {
 						&self.channel_preferences,
 						self.shortcuts_available(state),
 					);
+					let mut toggle_spoiler = None;
+					let mut edit_attachment = None;
 					let mut staged = forum::Staged {
 						files: &files,
 						textures: &textures,
 						choose: &mut self.attach_requested,
 						remove: &mut self.remove_attachment_index,
+						toggle_spoiler: &mut toggle_spoiler,
+						edit: &mut edit_attachment,
 						clear: &mut self.remove_attachment_requested,
 						busy: self.upload_busy,
 					};
@@ -5707,6 +5793,7 @@ impl MessagingUi {
 						&& self.profile.open_user().is_none()
 						&& self.profile_image.is_none()
 						&& self.deleting.is_none()
+						&& !self.attachment_editor.is_open()
 						&& !self.emoji_picker.is_open()
 						&& !self.reaction_picker.is_open()
 						&& !self.timestamp_picker.is_open();
@@ -5718,6 +5805,14 @@ impl MessagingUi {
 						(&mut self.scroll, &mut staged, &mut self.avatars),
 						(&mut self.channel_menu, view, allow_escape),
 					);
+					if let Some(index) = toggle_spoiler {
+						self.toggle_staged_attachment_spoiler(index);
+					}
+					if let Some(index) = edit_attachment
+						&& let Some(file) = files.get(index)
+					{
+						self.attachment_editor.open(index, file);
+					}
 					return;
 				}
 				egui::Panel::bottom("composer")
@@ -6411,6 +6506,17 @@ impl MessagingUi {
 				None => {}
 			}
 		}
+		if self.upload_busy
+			|| self.remove_attachment_index.is_some()
+			|| self.remove_attachment_requested
+		{
+			self.attachment_editor.close();
+		} else if self.attachment_editor.is_open() {
+			let staged_files = self.selected_files();
+			if let Some(edit) = self.attachment_editor.show(&ctx, &staged_files) {
+				self.apply_staged_attachment_edit(edit);
+			}
+		}
 		select::show_menu(&ctx);
 		self.show_call_switch(&ctx, state, &mut commands);
 		self.apply_ring_request(state, &mut commands);
@@ -6462,7 +6568,8 @@ impl MessagingUi {
 				|| (!selected_forum
 					&& (!selected_voice || self.voice_chat_open)
 					&& self.emoji_picker.is_open())
-				|| self.deleting.is_some();
+				|| self.deleting.is_some()
+				|| self.attachment_editor.is_open();
 			if self
 				.search
 				.handle_escape(&ctx, state, &mut commands, search_escape_blocked)

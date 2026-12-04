@@ -168,17 +168,251 @@ pub fn loading_card(ui: &mut egui::Ui) {
 	);
 }
 
-/// Card for a file that will be uploaded with the next message. Returns `true` when the user
-/// asks to remove it.
+/// Action chosen from the floating toolbar of a staged attachment card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingCardAction {
+	None,
+	ToggleSpoiler,
+	Edit,
+	Remove,
+}
+
+/// Submitted pre-send metadata edit for a staged attachment, forwarded to the upload manager.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedEditRequest {
+	pub index: usize,
+	pub filename: String,
+	pub spoiler: bool,
+	pub description: String,
+}
+
+#[derive(Clone, Debug)]
+struct EditingAttachment {
+	index: usize,
+	original_filename: String,
+	filename: String,
+	description: String,
+	spoiler: bool,
+	focus_requested: bool,
+}
+
+/// Compact modal dialog for renaming a staged file, adding alt-text, or marking it as a spoiler.
+#[derive(Clone, Debug, Default)]
+pub struct AttachmentEditor {
+	open: Option<EditingAttachment>,
+}
+
+impl AttachmentEditor {
+	pub fn open(&mut self, index: usize, file: &model::StagedAttachment) {
+		self.open = Some(EditingAttachment {
+			index,
+			original_filename: file.filename.clone(),
+			filename: file.filename.clone(),
+			description: file.description.clone(),
+			spoiler: file.spoiler,
+			focus_requested: true,
+		});
+	}
+
+	pub fn is_open(&self) -> bool {
+		self.open.is_some()
+	}
+
+	pub fn close(&mut self) {
+		self.open = None;
+	}
+
+	pub fn show(
+		&mut self,
+		ctx: &egui::Context,
+		files: &[model::StagedAttachment],
+	) -> Option<StagedEditRequest> {
+		let stale = self
+			.open
+			.as_ref()
+			.is_some_and(|editing| editing.index >= files.len());
+		if stale {
+			self.open = None;
+			return None;
+		}
+		let edit = self.open.as_mut()?;
+		let mut save = false;
+		let mut cancel = false;
+		let mut sanitized_filename =
+			model::sanitize_upload_filename(&edit.filename, &edit.original_filename);
+		let response = crate::dialog::Dialog::new(
+			"edit-staged-attachment",
+			crate::i18n::translate("attachments-editor-title"),
+		)
+		.icon(Icon::Pencil)
+		.width(440.0)
+		.show(ctx, |d| {
+			d.content(|ui| {
+				let colors = design::palette(ui);
+				ui.spacing_mut().item_spacing.y = 8.0;
+
+				crate::dialog::label(ui, "attachments-editor-filename");
+				let filename_response = crate::dialog::input(
+					ui,
+					egui::TextEdit::singleline(&mut edit.filename)
+						.id_salt("attachment-editor-filename")
+						.desired_width(f32::INFINITY)
+						.char_limit(model::MAX_UPLOAD_FILENAME_BYTES),
+				);
+				if edit.focus_requested {
+					filename_response.request_focus();
+					edit.focus_requested = false;
+				}
+				sanitized_filename =
+					model::sanitize_upload_filename(&edit.filename, &edit.original_filename);
+				if filename_response.lost_focus()
+					&& ui.input(|i| i.key_pressed(egui::Key::Enter))
+					&& sanitized_filename.is_some()
+				{
+					save = true;
+				}
+				if let Some(preview_name) = &sanitized_filename {
+					if preview_name != edit.filename.trim() {
+						ui.label(
+							RichText::new(crate::i18n::translate_args(
+								"attachments-editor-filename-preview",
+								&[("filename", preview_name.as_str())],
+							))
+							.size(12.0)
+							.color(colors.muted),
+						);
+					}
+				} else {
+					ui.label(
+						RichText::new(crate::i18n::translate(
+							"attachments-editor-filename-invalid",
+						))
+						.size(12.0)
+						.color(colors.danger),
+					);
+				}
+
+				ui.add_space(4.0);
+				ui.horizontal(|ui| {
+					crate::dialog::label(ui, "attachments-editor-description");
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						let count = edit.description.chars().count();
+						let counter_color = if count >= model::MAX_ATTACHMENT_DESCRIPTION_CHARS {
+							colors.warning
+						} else {
+							colors.muted
+						};
+						ui.label(
+							RichText::new(format!(
+								"{count} / {}",
+								model::MAX_ATTACHMENT_DESCRIPTION_CHARS
+							))
+							.size(12.0)
+							.color(counter_color),
+						);
+					});
+				});
+				crate::dialog::input(
+					ui,
+					egui::TextEdit::multiline(&mut edit.description)
+						.id_salt("attachment-editor-description")
+						.desired_rows(3)
+						.desired_width(f32::INFINITY)
+						.hint_text(crate::i18n::translate(
+							"attachments-editor-description-hint",
+						)),
+				);
+				clamp_editor_description(&mut edit.description);
+
+				ui.add_space(4.0);
+				ui.checkbox(
+					&mut edit.spoiler,
+					crate::i18n::translate("attachments-editor-spoiler"),
+				);
+				if edit.spoiler {
+					ui.label(
+						RichText::new(crate::i18n::translate("attachments-editor-spoiler-hint"))
+							.size(12.0)
+							.color(colors.muted),
+					);
+				}
+			});
+			d.footer(|ui| {
+				save |= ui
+					.add_enabled_ui(sanitized_filename.is_some(), |ui| {
+						crate::dialog::action(
+							ui,
+							"attachments-editor-save",
+							crate::dialog::Action::Primary,
+						)
+					})
+					.inner
+					.clicked();
+				cancel |= crate::dialog::action(
+					ui,
+					"attachments-editor-cancel",
+					crate::dialog::Action::Neutral,
+				)
+				.clicked();
+			});
+		});
+
+		if save && let Some(filename) = sanitized_filename {
+			let edit = self.open.take()?;
+			let description = model::sanitize_attachment_description(&edit.description);
+			return Some(StagedEditRequest {
+				index: edit.index,
+				filename,
+				spoiler: edit.spoiler,
+				description,
+			});
+		}
+		if cancel || response.close {
+			self.open = None;
+		}
+		None
+	}
+}
+
+/// Keep the live editor buffer within Discord's alt-text char/byte limits and free of control chars
+/// while preserving spaces the user is currently typing.
+fn clamp_editor_description(text: &mut String) {
+	if text.len() <= model::MAX_ATTACHMENT_DESCRIPTION_BYTES
+		&& text.chars().count() <= model::MAX_ATTACHMENT_DESCRIPTION_CHARS
+		&& !text.chars().any(char::is_control)
+	{
+		return;
+	}
+	let mut out = String::with_capacity(text.len().min(model::MAX_ATTACHMENT_DESCRIPTION_BYTES));
+	let mut chars = 0usize;
+	for ch in text.chars() {
+		let ch = if matches!(ch, '\n' | '\r' | '\t') {
+			' '
+		} else if ch.is_control() {
+			continue;
+		} else {
+			ch
+		};
+		if chars >= model::MAX_ATTACHMENT_DESCRIPTION_CHARS
+			|| out.len() + ch.len_utf8() > model::MAX_ATTACHMENT_DESCRIPTION_BYTES
+		{
+			break;
+		}
+		out.push(ch);
+		chars += 1;
+	}
+	*text = out;
+}
+
+/// Card for a file that will be uploaded with the next message.
 pub fn pending_card(
 	ui: &mut egui::Ui,
-	filename: &str,
-	bytes: u64,
+	file: &model::StagedAttachment,
 	preview: Option<&egui::TextureHandle>,
-	removable: bool,
-) -> bool {
+	editable: bool,
+) -> PendingCardAction {
 	let colors = design::palette(ui);
-	let kind = file_kind(filename, None);
+	let kind = file_kind(&file.filename, None);
 	let (card, preview_rect) = pending_card_frame(ui);
 	match preview {
 		Some(texture) => {
@@ -187,21 +421,72 @@ pub fn pending_card(
 				.min(preview_rect.height() / size.y)
 				.clamp(f32::EPSILON, 1.0);
 			let fitted = Rect::from_center_size(preview_rect.center(), size * scale);
-			ui.put(
-				fitted,
-				egui::Image::from_texture(texture)
-					.fit_to_exact_size(fitted.size())
-					.corner_radius(4),
-			);
+			let mut image = egui::Image::from_texture(texture)
+				.fit_to_exact_size(fitted.size())
+				.corner_radius(4);
+			if file.spoiler {
+				image = image.tint(Color32::from_rgba_unmultiplied(255, 255, 255, 55));
+			}
+			ui.put(fitted, image);
 		}
 		None => {
+			let tint = if file.spoiler {
+				kind.tint(&colors).gamma_multiply(0.35)
+			} else {
+				kind.tint(&colors)
+			};
 			icons::paint(
 				ui.painter(),
 				kind.icon(),
 				Rect::from_center_size(preview_rect.center(), egui::Vec2::splat(56.0)),
-				kind.tint(&colors),
+				tint,
 			);
 		}
+	}
+	if file.spoiler {
+		ui.painter().rect_filled(
+			preview_rect,
+			4,
+			Color32::from_rgba_unmultiplied(15, 16, 20, 175),
+		);
+		let spoiler_text = crate::i18n::translate("attachments-pending-card-spoiler-pill");
+		let font = egui::FontId::new(11.0, design::semibold_family(ui.ctx()));
+		let galley = ui
+			.painter()
+			.layout_no_wrap(spoiler_text, font, Color32::WHITE);
+		let pill_size = galley.size() + egui::vec2(18.0, 8.0);
+		let pill_rect = Rect::from_center_size(preview_rect.center(), pill_size);
+		ui.painter().rect(
+			pill_rect,
+			12,
+			Color32::from_rgba_unmultiplied(17, 18, 20, 235),
+			Stroke::new(1.0, colors.border),
+			StrokeKind::Inside,
+		);
+		ui.painter().galley(
+			pill_rect.center() - galley.size() * 0.5,
+			galley,
+			Color32::WHITE,
+		);
+	}
+	if !file.description.is_empty() {
+		let alt_text = crate::i18n::translate("attachments-pending-card-alt-badge");
+		let font = egui::FontId::new(10.0, design::semibold_family(ui.ctx()));
+		let galley = ui.painter().layout_no_wrap(alt_text, font, Color32::WHITE);
+		let badge_size = galley.size() + egui::vec2(10.0, 4.0);
+		let badge_rect = Rect::from_min_size(
+			preview_rect.left_bottom() + egui::vec2(6.0, -(badge_size.y + 6.0)),
+			badge_size,
+		);
+		ui.painter()
+			.rect_filled(badge_rect, 4, Color32::from_black_alpha(200));
+		ui.painter().galley(
+			badge_rect.center() - galley.size() * 0.5,
+			galley,
+			Color32::WHITE,
+		);
+		let alt_response = ui.interact(badge_rect, ui.scope_id().with("alt-badge"), Sense::hover());
+		alt_response.on_hover_text(&file.description);
 	}
 	let name = Rect::from_min_size(
 		preview_rect.left_bottom() + egui::vec2(0.0, 6.0),
@@ -209,25 +494,35 @@ pub fn pending_card(
 	);
 	ui.put(
 		name,
-		egui::Label::new(design::semibold(ui, filename, 13.0).color(colors.text_strong))
+		egui::Label::new(design::semibold(ui, &file.filename, 13.0).color(colors.text_strong))
 			.truncate()
 			.selectable(false),
 	)
-	.on_hover_text(filename);
+	.on_hover_text(&file.filename);
 	let size = Rect::from_min_size(name.left_bottom(), egui::vec2(name.width(), 16.0));
 	ui.put(
 		size,
 		egui::Label::new(
-			RichText::new(format_size(bytes))
+			RichText::new(format_size(file.bytes))
 				.size(12.0)
 				.color(colors.muted),
 		)
 		.truncate()
 		.selectable(false),
 	);
+
+	// Floating top-right toolbar pill: Toggle Spoiler, Modify Attachment, Remove Attachment.
+	const BUTTON_SIZE: f32 = 28.0;
+	const GAP: f32 = 2.0;
+	const PAD: f32 = 3.0;
+	let pill_width = BUTTON_SIZE * 3.0 + GAP * 2.0 + PAD * 2.0;
+	let pill_height = BUTTON_SIZE + PAD * 2.0;
 	let pill = Rect::from_min_size(
-		egui::pos2(card.right() - 28.0, card.top() - PENDING_OVERHANG),
-		egui::vec2(36.0, 36.0),
+		egui::pos2(
+			card.right() - pill_width + 8.0,
+			card.top() - PENDING_OVERHANG,
+		),
+		egui::vec2(pill_width, pill_height),
 	);
 	ui.painter().rect(
 		pill,
@@ -236,24 +531,84 @@ pub fn pending_card(
 		Stroke::new(1.0, colors.border),
 		StrokeKind::Inside,
 	);
+	let mut action = PendingCardAction::None;
 	ui.scope_builder(
-		egui::UiBuilder::new().max_rect(pill.shrink(2.0)).layout(
-			egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-		),
+		egui::UiBuilder::new()
+			.max_rect(pill.shrink(PAD))
+			.layout(egui::Layout::left_to_right(egui::Align::Center)),
 		|ui| {
-			ui.add_enabled_ui(removable, |ui| {
-				icons::button(
+			ui.spacing_mut().item_spacing.x = GAP;
+			ui.add_enabled_ui(editable, |ui| {
+				let spoiler_label = if file.spoiler {
+					"attachments-pending-card-remove-spoiler"
+				} else {
+					"attachments-pending-card-mark-spoiler"
+				};
+				if spoiler_toolbar_button(ui, BUTTON_SIZE, file.spoiler, spoiler_label).clicked() {
+					action = PendingCardAction::ToggleSpoiler;
+				}
+				if icons::button(
 					ui,
-					Icon::Trash,
-					32.0,
-					&crate::i18n::translate("attachments-pending-card-remove-attachment"),
+					Icon::Pencil,
+					BUTTON_SIZE,
+					"attachments-pending-card-edit-attachment",
 				)
 				.clicked()
-			})
-			.inner
+				{
+					action = PendingCardAction::Edit;
+				}
+				if icons::button(
+					ui,
+					Icon::Trash,
+					BUTTON_SIZE,
+					"attachments-pending-card-remove-attachment",
+				)
+				.clicked()
+				{
+					action = PendingCardAction::Remove;
+				}
+			});
 		},
-	)
-	.inner
+	);
+	action
+}
+
+fn spoiler_toolbar_button(
+	ui: &mut egui::Ui,
+	size: f32,
+	active: bool,
+	label_key: &str,
+) -> egui::Response {
+	let label = crate::i18n::translate_if_key(label_key);
+	let colors = design::palette(ui);
+	let hit_size = size.max(icons::MIN_BUTTON_SIZE);
+	let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(hit_size), Sense::click());
+	if active {
+		ui.painter()
+			.rect_filled(rect, 6, colors.accent.gamma_multiply(0.22));
+	} else if response.hovered() || response.has_focus() {
+		ui.painter().rect_filled(rect, 6, colors.hover);
+	}
+	let color = if !ui.is_enabled() {
+		colors.muted.gamma_multiply(0.5)
+	} else if active {
+		colors.accent
+	} else if response.hovered() || response.has_focus() {
+		colors.text_strong
+	} else {
+		colors.muted
+	};
+	icons::paint(
+		ui.painter(),
+		Icon::EyeSlash,
+		Rect::from_center_size(
+			rect.center(),
+			egui::Vec2::splat(icons::button_glyph_size(size)),
+		),
+		color,
+	);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+	response.on_hover_text(&label)
 }
 
 /// Discord-style row for a received file without an inline preview.
@@ -2059,5 +2414,263 @@ mod tests {
 			rendered_tints[0], rendered_tints[1],
 			"toolbar menu icon tint must adapt between dark and light themes"
 		);
+	}
+
+	#[test]
+	fn staged_attachment_spoiler_toggle_and_editor_update_within_bounds() {
+		let ctx = egui::Context::default();
+		ctx.enable_accesskit();
+		design::apply(&ctx);
+
+		let mut state = test_support::demo_state();
+		state.gateway_connected = true;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		let mut view = crate::MessagingUi::default();
+		view.preview_attachment(
+			"photo.png",
+			2048,
+			Some(egui::ColorImage::filled(
+				[32, 32],
+				Color32::from_rgb(80, 140, 220),
+			)),
+		);
+
+		let find_button_center =
+			|output: &egui::FullOutput, label: &str| -> Option<(egui::Pos2, egui::Rect)> {
+				let update = output.platform_output.accesskit_update.as_ref()?;
+				update.nodes.iter().find_map(|(_, node)| {
+					if node.label() == Some(label)
+						&& let Some(bounds) = node.bounds()
+					{
+						let rect = Rect::from_min_max(
+							egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+							egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+						);
+						Some((rect.center(), rect))
+					} else {
+						None
+					}
+				})
+			};
+
+		let collect_text = |output: &egui::FullOutput| -> Vec<String> {
+			fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+				match shape {
+					egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+					egui::Shape::Vec(children) => {
+						for child in children {
+							walk(child, out);
+						}
+					}
+					_ => {}
+				}
+			}
+			let mut out = Vec::new();
+			for clipped in &output.shapes {
+				walk(&clipped.shape, &mut out);
+			}
+			out
+		};
+
+		let run = |view: &mut crate::MessagingUi,
+		           state: &mut client_core::State,
+		           events: Vec<egui::Event>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1024.0, 720.0),
+					)),
+					events,
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			)
+		};
+
+		let click =
+			|view: &mut crate::MessagingUi, state: &mut client_core::State, pos: egui::Pos2| {
+				run(
+					view,
+					state,
+					vec![
+						egui::Event::PointerMoved(pos),
+						egui::Event::PointerButton {
+							pos,
+							button: egui::PointerButton::Primary,
+							pressed: true,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				)
+				.drop_without_applying_deltas();
+				run(
+					view,
+					state,
+					vec![
+						egui::Event::PointerMoved(pos),
+						egui::Event::PointerButton {
+							pos,
+							button: egui::PointerButton::Primary,
+							pressed: false,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				)
+				.drop_without_applying_deltas();
+			};
+
+		// Settle layout and locate the floating toolbar buttons on the pending card.
+		run(&mut view, &mut state, vec![]).drop_without_applying_deltas();
+		let output = run(&mut view, &mut state, vec![]);
+		let (spoiler_pos, spoiler_rect) =
+			find_button_center(&output, "Mark as spoiler").expect("spoiler button");
+		let (edit_pos, edit_rect) =
+			find_button_center(&output, "Modify attachment").expect("edit button");
+		assert!(spoiler_rect.width() >= 24.0 && spoiler_rect.height() >= 24.0);
+		assert!(edit_rect.width() >= 24.0 && edit_rect.height() >= 24.0);
+		output.drop_without_applying_deltas();
+
+		// 1. Toggle Spoiler on the staged card and confirm SPOILER pill + edit request.
+		click(&mut view, &mut state, spoiler_pos);
+		assert!(view.attachment_files[0].spoiler);
+		assert_eq!(
+			view.attachment_files[0].wire_filename(),
+			"SPOILER_photo.png"
+		);
+		let req = view
+			.attachment_edit_request
+			.take()
+			.expect("spoiler edit request");
+		assert_eq!(req.index, 0);
+		assert!(req.spoiler);
+		assert_eq!(req.filename, "photo.png");
+
+		let output = run(&mut view, &mut state, vec![]);
+		let texts = collect_text(&output);
+		assert!(
+			texts.iter().any(|t| t == "SPOILER"),
+			"expected SPOILER pill"
+		);
+		output.drop_without_applying_deltas();
+
+		// 2. Open Edit Attachment modal, then dismiss with Escape without mutating state.
+		click(&mut view, &mut state, edit_pos);
+		run(&mut view, &mut state, vec![]).drop_without_applying_deltas();
+		let output = run(&mut view, &mut state, vec![]);
+		let texts = collect_text(&output);
+		assert!(texts.iter().any(|t| t == "Modify Attachment"));
+		output.drop_without_applying_deltas();
+
+		run(
+			&mut view,
+			&mut state,
+			vec![egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		)
+		.drop_without_applying_deltas();
+		let output = run(&mut view, &mut state, vec![]);
+		assert!(
+			!collect_text(&output)
+				.iter()
+				.any(|t| t == "Modify Attachment")
+		);
+		output.drop_without_applying_deltas();
+		assert!(view.attachment_files[0].spoiler);
+
+		// 3. Re-open Edit Attachment modal, rename without extension + enter >1024-byte alt text
+		// with control chars + uncheck spoiler, then click Save.
+		click(&mut view, &mut state, edit_pos);
+		run(&mut view, &mut state, vec![]).drop_without_applying_deltas();
+		run(&mut view, &mut state, vec![]).drop_without_applying_deltas();
+
+		// Filename field is auto-focused on open: select all and type a sanitized stem.
+		run(
+			&mut view,
+			&mut state,
+			vec![
+				egui::Event::Key {
+					key: egui::Key::A,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::COMMAND,
+				},
+				egui::Event::Text("my/renamed\x00shot".into()),
+			],
+		)
+		.drop_without_applying_deltas();
+
+		// Tab into Description (ALT) field on one frame, then paste oversized alt text on the next.
+		run(
+			&mut view,
+			&mut state,
+			vec![egui::Event::Key {
+				key: egui::Key::Tab,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		)
+		.drop_without_applying_deltas();
+		let oversized_alt = format!("Hero\x00banner\n{}", "a".repeat(1200));
+		run(
+			&mut view,
+			&mut state,
+			vec![egui::Event::Paste(oversized_alt)],
+		)
+		.drop_without_applying_deltas();
+
+		// Settle modal after helper hint appears, then locate and uncheck Mark as spoiler.
+		run(&mut view, &mut state, vec![]).drop_without_applying_deltas();
+		let output = run(&mut view, &mut state, vec![]);
+		let (spoiler_checkbox_pos, _) =
+			find_button_center(&output, "Mark as spoiler").expect("Spoiler checkbox");
+		output.drop_without_applying_deltas();
+		click(&mut view, &mut state, spoiler_checkbox_pos);
+
+		// Settle modal after spoiler hint disappears, then click Save.
+		run(&mut view, &mut state, vec![]).drop_without_applying_deltas();
+		let output = run(&mut view, &mut state, vec![]);
+		let (save_pos, _) = find_button_center(&output, "Save").expect("Save button");
+		output.drop_without_applying_deltas();
+		click(&mut view, &mut state, save_pos);
+		run(&mut view, &mut state, vec![]).drop_without_applying_deltas();
+
+		let staged = &view.attachment_files[0];
+		assert_eq!(staged.filename, "myrenamedshot.png");
+		assert!(!staged.spoiler);
+		assert!(!staged.description.is_empty());
+		assert!(staged.description.starts_with("Herobanner "));
+		assert!(!staged.description.chars().any(char::is_control));
+		assert!(staged.description.len() <= model::MAX_ATTACHMENT_DESCRIPTION_BYTES);
+		assert!(staged.description.chars().count() <= model::MAX_ATTACHMENT_DESCRIPTION_CHARS);
+
+		let edit_req = view
+			.attachment_edit_request
+			.take()
+			.expect("saved edit request");
+		assert_eq!(edit_req.filename, "myrenamedshot.png");
+		assert!(!edit_req.spoiler);
+		assert_eq!(edit_req.description, staged.description);
+
+		// Confirm ALT badge renders on the card after saving alt-text.
+		let output = run(&mut view, &mut state, vec![]);
+		let texts = collect_text(&output);
+		assert!(
+			texts.iter().any(|t| t == "ALT"),
+			"expected ALT badge on card"
+		);
+		assert!(!texts.iter().any(|t| t == "SPOILER"));
+		output.drop_without_applying_deltas();
 	}
 }

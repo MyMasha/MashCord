@@ -971,6 +971,32 @@ impl Uploads {
 			.map(|c| (c.source.filename().to_owned(), c.source.size()))
 			.collect()
 	}
+	pub fn staged_files(&self) -> Vec<model::StagedAttachment> {
+		self.selected
+			.iter()
+			.map(|c| model::StagedAttachment {
+				filename: c.source.filename().to_owned(),
+				bytes: c.source.size(),
+				spoiler: c.source.spoiler(),
+				description: c.source.description().to_owned(),
+			})
+			.collect()
+	}
+	pub fn edit_at(
+		&mut self,
+		index: usize,
+		filename: &str,
+		spoiler: bool,
+		description: &str,
+	) -> Result<(), &'static str> {
+		if self.busy() {
+			return Err("Wait for the current attachment operation to finish");
+		}
+		let Some(chosen) = self.selected.get_mut(index) else {
+			return Err("Selected attachment is no longer available");
+		};
+		chosen.source.apply_edit(filename, spoiler, description)
+	}
 	pub fn remove_at(&mut self, index: usize) {
 		if !self.busy() && index < self.selected.len() {
 			let removed = self.selected.remove(index);

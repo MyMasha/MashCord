@@ -316,6 +316,22 @@ attachments-media-menu-unavailable-for-synthetic-attachments = Unavailable for s
 attachments-open-original-open-original = Open original…
 # Context: pending_card
 attachments-pending-card-remove-attachment = Remove attachment
+attachments-pending-card-mark-spoiler = Mark as spoiler
+attachments-pending-card-remove-spoiler = Remove spoiler
+attachments-pending-card-edit-attachment = Modify attachment
+attachments-pending-card-spoiler-pill = SPOILER
+attachments-pending-card-alt-badge = ALT
+# Context: attachment_editor
+attachments-editor-title = Modify Attachment
+attachments-editor-filename = Filename
+attachments-editor-filename-invalid = Enter a valid filename without path separators.
+attachments-editor-filename-preview = Will be saved as { $filename }
+attachments-editor-description = Description (ALT)
+attachments-editor-description-hint = Describe this attachment for screen readers
+attachments-editor-spoiler = Mark as spoiler
+attachments-editor-spoiler-hint = Prefixes the uploaded filename with SPOILER_
+attachments-editor-save = Save
+attachments-editor-cancel = Cancel
 attachments-loading-card-preparing = Preparing…
 # Context: show_status
 attachments-show-status-cancel-download = Cancel download

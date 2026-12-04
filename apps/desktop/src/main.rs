@@ -6529,7 +6529,7 @@ impl eframe::App for Desktop {
 		{
 			// Explicit artwork Send finishes asynchronously; retain its prepared thumbnails.
 			self.messaging.attachment_previews = self.uploads.previews();
-			self.messaging.attachment_files = self.uploads.files();
+			self.messaging.attachment_files = self.uploads.staged_files();
 			self.messaging.stage_pending_upload(&ctx, &command);
 			if let Command::Send { channel, .. } = &command {
 				self.messaging.draft_changes.push(*channel);
@@ -6579,7 +6579,7 @@ impl eframe::App for Desktop {
 				.selection()
 				.map(|(name, size)| (name.to_owned(), size));
 			self.messaging.attachment_previews = self.uploads.previews();
-			self.messaging.attachment_files = self.uploads.files();
+			self.messaging.attachment_files = self.uploads.staged_files();
 		}
 		self.messaging
 			.external_upload
@@ -6925,15 +6925,15 @@ impl eframe::App for Desktop {
 				&& let Some(channel) = self.state.selected
 				&& self.state.can_send(channel)
 				&& !self.uploads.busy()
-				&& let Some((filename, bytes)) = self.messaging.attachment_files.get(index).cloned()
+				&& let Some(file) = self.messaging.attachment_files.get(index).cloned()
 			{
 				self.messaging.external_upload.open(
 					self.state.generation,
 					channel,
 					index,
 					self.uploads.public_selection_key(index),
-					filename,
-					bytes,
+					file.filename,
+					file.bytes,
 				);
 			}
 			if std::mem::take(&mut self.messaging.external_upload.cancel_requested) {
@@ -6971,6 +6971,16 @@ impl eframe::App for Desktop {
 				if let Err(error) = result {
 					self.messaging.external_upload.complete(Err(error));
 				}
+			}
+			if let Some(edit) = self.messaging.attachment_edit_request.take()
+				&& let Err(error) = self.uploads.edit_at(
+					edit.index,
+					&edit.filename,
+					edit.spoiler,
+					&edit.description,
+				) && !self.state.demo
+			{
+				self.messaging.toasts.push(ui::design::Level::Error, error);
 			}
 			if let Some(index) = self.messaging.remove_attachment_index.take() {
 				self.uploads.remove_at(index);
