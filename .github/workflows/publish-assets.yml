@@ -153,17 +153,12 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — Streams Fluides & Nets + Correctif Blocage Vocal/Stream
+          NOTES="## MashCord ${TAG} — Aperçus Extensions & Plugins Restaurés
 
-          ### Améliorations des streams (Go Live / Partage d'écran)
-          - **Qualité visuelle (RX)** : génération de mipmaps GPU (filtre box/tent 4-tap) + échantillonnage trilinéaire (\`MipmapFilterMode::Linear\`) pour éliminer le crénelage sur les streams 1080p/1440p/4K réduits, et lecture exacte de la matrice couleur/plage Media Foundation sous Windows DXVA (BT.709 en HD au lieu de BT.601 forcé).
-          - **Fluidité (RX)** : upload GPU hors verrou avec recyclage de buffer, avance VSync de 4 ms (\`PRESENT_LEAD\`), file décodeur portée à 24 trames / 250 ms et envoi immédiat des NACKs dès réception UDP.
-          - **Capture & Encodage (TX)** : cadence Windows Graphics Capture corrigée (\`interval * 3 / 4\`, min 4 ms) pour tenir 60/120 fps sans division par 2, conversion BGRA→YUV420 multi-threadée (2–6 bandes, chemin rapide 1:1 zéro-allocation, downscaling moyenné par zone net sur le texte), encodage Windows MF optimisé (\`QualityVsSpeed = 70\`, CABAC Main, VBV 1,25×, GOP 4 s, métadonnées BT.601), VA-API/NVENC en profil Main, OpenH264 en \`Medium\`, aperçu local moyenné et remontée de bitrate REMB accélérée.
-
-          ### Correctifs blocage vocal, son & micro
-          - **Stabilité son & micro sur la durée** : anneaux audio lock-free doublés (16 trames / 320 ms), lecture haut-parleur servie avant le traitement micro IA/AEC, absorption de la dérive d'horloge en lecture et capture (\`CapturePacer\` borné à 4 trames sans trou de silence artificiel), watchdog de reprise automatique si le flux haut-parleur WASAPI se fige silencieusement pendant 5 s, et anti-rebond sur \`echo_reset\` (évite d'effacer la calibration MashKrisp sur un micro-pic CPU).
-          - **Fin du blocage \`Discord did not acknowledge stopping screen share; leave the call before sharing again\`** : acquittement immédiat si le gateway n'a plus de stream actif, deadline d'arrêt de 10 s côté gateway + 12 s côté desktop, rollback en cas d'échec d'envoi WebSocket, nettoyage lors des déconnexions/reprises gateway, et attente propre sur \`endpoint: null\` pendant l'allocation serveur.
-          - **Affichage des streams après reset vocal** : \`WatchStream\` remplace désormais tout slot de visionnage obsolète laissé par un \`StopWatching\` perdu pendant une coupure, évitant le blocage permanent de tous les autres streams de l'appel.
+          ### Correctifs aperçus Extensions & Plugins
+          - **Miniatures officielles intégrées** : les plugins officiels (\`API Proxy\`, \`Custom RPC\`, \`Message Delete Protector\`) embarquent désormais directement leurs aperçus PNG et conservent leur miniature même après installation ou hors ligne.
+          - **Catalogue synchronisé sur \`MyMasha/MashCord\`** : mise à jour de l'ensemble des URLs \`release_url\` et \`preview.url\` de \`extensions/catalog.json\` vers \`MyMasha/MashCord\`, et correction du filtre de cache qui rejetait \`catalog.json\` à chaque démarrage.
+          - **Aperçus natifs adaptés pour tous les plugins** : les plugins Vencord / BetterDiscord / Equicord et starters (\`AlwaysAnimate\`, \`BiggerStreamPreview\`, \`ShowAllRoles\`, \`CallTimer\`, \`QuickReply\`, \`Text Commands\`, etc.) affichent désormais des aperçus natifs adaptés à leurs capacités (et une modale agrandie) au lieu de \`Preview unavailable\`, avec repli automatique en cas d'échec réseau.
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
@@ -174,10 +169,10 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --title "MashCord ${TAG} — Streams Fluides & Nets + Correctif Blocage Vocal/Stream" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --title "MashCord ${TAG} — Aperçus Extensions & Plugins Restaurés" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" release-assets/* \
-              --title "MashCord ${TAG} — Streams Fluides & Nets + Correctif Blocage Vocal/Stream" \
+              --title "MashCord ${TAG} — Aperçus Extensions & Plugins Restaurés" \
               --notes "${NOTES}" \
               --latest
           fi
