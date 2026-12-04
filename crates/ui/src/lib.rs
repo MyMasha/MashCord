@@ -146,7 +146,7 @@ use client_core::{Command, MAX_DRAFT_BYTES, NavStep, State};
 use egui::{RichText, TextEdit};
 use model::{Freshness, Id};
 pub use verification::VerificationUi;
-pub use voice::{StageFocus, VOICE_DEVICES_LOADED, VOICE_DEVICES_LOOKING};
+pub use voice::{PipCorner, StageFocus, VOICE_DEVICES_LOADED, VOICE_DEVICES_LOOKING};
 mod voice_latency;
 pub use voice_latency::VoiceLatency;
 
@@ -536,6 +536,18 @@ pub struct MessagingUi {
 	pub voice_chat_open: bool,
 	/// Session-only expansion of the DM call stage to full panel height (hiding chat below).
 	pub dm_call_expanded: bool,
+	/// Detached multi-screen OS pop-out window for the active voice stage / watched stream.
+	pub voice_popout_open: bool,
+	/// Keep the detached voice/stream pop-out window pinned above other OS windows.
+	pub voice_popout_always_on_top: bool,
+	/// Device-local preference: automatically detach watched streams into the pop-out window.
+	pub voice_open_streams_in_popout: bool,
+	/// Active corner snap target for the in-app floating voice Picture-in-Picture card.
+	pub voice_pip_corner: voice::PipCorner,
+	/// `(channel, request)` for which the user dismissed the in-app PiP card during this call.
+	pub voice_pip_dismissed_call: Option<(Id, u64)>,
+	/// Live dragged origin for the in-app PiP card before snapping to the nearest corner.
+	voice_pip_drag_pos: Option<egui::Pos2>,
 	/// Tile click to start (`Some(user)`) or stop (`None`) watching, applied by the stage.
 	watch_request: Option<Option<Id>>,
 	ring_request: Option<(Id, u64, Id, bool)>,
@@ -1315,6 +1327,7 @@ impl MessagingUi {
 			// Device-level chat filters belong to the device, not to the account being cleared.
 			hide_blocked_messages: self.hide_blocked_messages,
 			hide_ignored_messages: self.hide_ignored_messages,
+			voice_open_streams_in_popout: self.voice_open_streams_in_popout,
 			startup_enabled: self.startup_enabled,
 			startup_minimized: self.startup_minimized,
 			startup_available: self.startup_available,
@@ -5003,6 +5016,7 @@ impl MessagingUi {
 		if back || forward {
 			self.navigate_history(state, &mut commands, back);
 		}
+		self.sync_voice_popout_state(state);
 		// Fullscreen media owns the whole client surface, including during native resizing.
 		if self.show_fullscreen_voice(ui.ctx(), state) {
 			ui.painter()
@@ -5626,13 +5640,17 @@ impl MessagingUi {
 					return;
 				};
 				if selected_voice {
-					if !self.voice_chat_open {
+					if self.is_voice_popped_out(state, channel) {
+						self.voice_popout_banner_panel(ui, state, channel);
+						if !state.channel(channel).is_some_and(|c| c.supports_text()) {
+							return;
+						}
+					} else if !self.voice_chat_open {
 						self.voice_channel(ui, state, channel, &mut commands);
 						return;
-					}
-					// Keep the existing conversation renderer beside the stage. On narrow
-					// windows chat takes the body; Hide chat returns to the full stage.
-					if ui.available_width() >= 720.0 {
+					} else if ui.available_width() >= 720.0 {
+						// Keep the existing conversation renderer beside the stage. On narrow
+						// windows chat takes the body; Hide chat returns to the full stage.
 						let chat_width = (ui.available_width() * 0.4).clamp(320.0, 440.0);
 						egui::Panel::left("voice-stage")
 							.exact_size(ui.available_width() - chat_width)
@@ -6457,6 +6475,8 @@ impl MessagingUi {
 		}
 		self.scroll.clear_if_unbound(&ctx);
 		self.scroll.paint(&ctx);
+		self.show_voice_pip(&ctx, state, &mut commands);
+		self.show_voice_popout(&ctx, state, &mut commands);
 		// Clear the title bar and channel header so a notice never sits on the chrome.
 		self.toasts
 			.show(&ctx, if self.shows_title_bar() { 96.0 } else { 60.0 });

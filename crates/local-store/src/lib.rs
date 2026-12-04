@@ -77,6 +77,8 @@ pub struct AppPreferences {
 	pub voice_push_to_talk: bool,
 	pub voice_muted: bool,
 	pub voice_deafened: bool,
+	/// Automatically detach the voice stage into its own multi-screen OS window when watching a stream.
+	pub voice_open_streams_in_popout: bool,
 	pub voice_input: Option<String>,
 	pub voice_output: Option<String>,
 	pub input_percent: u16,
@@ -140,6 +142,7 @@ impl Default for AppPreferences {
 			voice_push_to_talk: false,
 			voice_muted: false,
 			voice_deafened: false,
+			voice_open_streams_in_popout: false,
 			voice_input: None,
 			voice_output: None,
 			input_percent: 100,

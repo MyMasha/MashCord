@@ -1079,6 +1079,8 @@ struct Desktop {
 	avatar_clear_account: Option<model::Id>,
 	avatar_cleanup: Option<std::sync::mpsc::Receiver<Result<(), &'static str>>>,
 	voice: voice::Voice,
+	/// Held while an active voice call, video call, or screen share is in progress.
+	wake_lock: Option<platform::wake_lock::WakeLock>,
 	runtime: tokio::runtime::Runtime,
 	store: Option<credentials::Store>,
 	cache: Option<cache::Cache>,
@@ -2620,6 +2622,7 @@ impl Desktop {
 			avatar_start_failed: false,
 			avatar_clear_account: None,
 			voice: voice::Voice::default(),
+			wake_lock: None,
 			runtime,
 			store,
 			cache,
@@ -6365,6 +6368,27 @@ impl eframe::App for Desktop {
 			self.poll_voice(ctx);
 		} else {
 			self.voice.stop();
+		}
+		let hold_wake_lock = self.state.auth == AuthState::Authenticated
+			&& !self.fixture_only
+			&& self.state.voice.active.as_ref().is_some_and(|call| {
+				call.phase != client_core::voice::Phase::Failed
+					&& (matches!(
+						call.phase,
+						client_core::voice::Phase::Connected | client_core::voice::Phase::Waiting
+					) || call.watching.is_some()
+						|| call.camera || self.messaging.screen.sharing)
+			});
+		match (hold_wake_lock, self.wake_lock.is_some()) {
+			(true, false) => {
+				self.wake_lock = Some(platform::wake_lock::WakeLock::acquire(
+					"Active voice or stream session in MashCord",
+				));
+			}
+			(false, true) => {
+				self.wake_lock = None;
+			}
+			_ => {}
 		}
 		self.sync_tray(ctx);
 		if self.state.voice.active.is_some() {
