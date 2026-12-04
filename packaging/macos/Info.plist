@@ -8,7 +8,7 @@
 <key>CFBundleIconFile</key><string>MashCord.icns</string>
 <key>CFBundleIconName</key><string>MashCord</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>CFBundleShortVersionString</key><string>0.4.1</string>
 <key>NSMicrophoneUsageDescription</key><string>MashCord uses your microphone when you join a Discord server voice channel or start or answer a DM call.</string>
 <key>NSScreenCaptureUsageDescription</key><string>MashCord uses screen recording permission to list and share the screen or window you select in a Discord call.</string>
 <key>NSCameraUsageDescription</key><string>MashCord uses your camera only when you turn it on in a Discord call.</string>
