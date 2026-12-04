@@ -651,6 +651,16 @@ pub struct MessagingUi {
 	pub primary_color: Option<[u8; 3]>,
 	pub ui_density: design::UiDensity,
 	pub custom_gradient: design::CustomGradient,
+	pub minimal_mode: bool,
+	pub voice_mode: bool,
+	pub server_columns: u8,
+	pub custom_folder_icons: std::collections::BTreeMap<String, String>,
+	/// In Minimal Mode, member list starts hidden unless explicitly toggled in this session.
+	minimal_members_override: Option<bool>,
+	/// Tracks the last applied minimal-mode state so toggling resets the panel width cleanly.
+	minimal_sidebar_applied: bool,
+	/// Tracks the last applied ServerColumns rail width so toggling resets the navigation panel width cleanly.
+	reading_rail_applied: Option<f32>,
 	pub transparency_blur: bool,
 	pub transparency: u8,
 	pub blur: u8,
@@ -1368,6 +1378,54 @@ impl MessagingUi {
 			&mut self.reading_preferences.show_members_dms
 		} else {
 			&mut self.reading_preferences.show_members
+		}
+	}
+
+	/// Effective ServerColumns count clamped to `1..=4` (safe on `MessagingUi::default()`).
+	pub fn effective_server_columns(&self) -> u8 {
+		model::clamp_server_columns(self.server_columns)
+	}
+
+	/// Width of the server rail in logical pixels for the current `server_columns` (`72..=240`).
+	pub fn server_rail_width(&self) -> f32 {
+		notifications::rail_width(self.effective_server_columns())
+	}
+
+	/// Default channel sidebar width: tightened to `200 px` in Minimal Mode.
+	pub fn effective_sidebar_width(&self) -> f32 {
+		let preferred = f32::from(self.reading_preferences.sidebar_width);
+		if self.minimal_mode {
+			preferred.min(200.0)
+		} else {
+			preferred
+		}
+	}
+
+	/// Conversation and sidebar header height: `40 px` in Minimal Mode, `48 px` normally.
+	pub fn header_height(&self) -> f32 {
+		if self.minimal_mode { 40.0 } else { 48.0 }
+	}
+
+	/// True when Voice Mode is enabled and the user is currently in an active (non-failed) call.
+	pub fn voice_mode_active(&self, state: &State) -> bool {
+		self.voice_mode
+			&& state
+				.voice
+				.active
+				.as_ref()
+				.is_some_and(|call| call.phase != client_core::voice::Phase::Failed)
+	}
+
+	/// Assign or clear a bounded custom folder icon (max 64 folders, max 16 bytes per icon).
+	pub fn set_custom_folder_icon(&mut self, folder_id: u64, raw: &str) {
+		let key = folder_id.to_string();
+		let icon = model::sanitize_custom_folder_icon(raw);
+		if icon.is_empty() {
+			self.custom_folder_icons.remove(&key);
+		} else if self.custom_folder_icons.contains_key(&key)
+			|| self.custom_folder_icons.len() < model::MAX_CUSTOM_FOLDER_ICONS
+		{
+			self.custom_folder_icons.insert(key, icon);
 		}
 	}
 	/// Servers reopen to their last text channel across restarts, not only within a session.
@@ -2158,15 +2216,21 @@ impl MessagingUi {
 	) {
 		let colors = design::palette(ui);
 		let language = self.language;
-		const HEADER: f32 = 48.0;
-		let banner = self
-			.guild
-			.and_then(|guild| state.guild(guild))
-			.and_then(model::Guild::banner_key);
+		let header_height = self.header_height();
+		let header_pad: i8 = if self.minimal_mode { 10 } else { 16 };
+		let list_pad: i8 = if self.minimal_mode { 4 } else { 8 };
+		let banner = (!self.minimal_mode)
+			.then(|| {
+				self.guild
+					.and_then(|guild| state.guild(guild))
+					.and_then(model::Guild::banner_key)
+			})
+			.flatten();
 		// Discord's 16:9 server banner starts behind the header and holds whole rows at the head
 		// of the channel list, so it scrolls away with the channels. 8px part it from them.
 		let column = ui.available_rect_before_wrap();
-		let rows = (((column.width() * 9.0 / 16.0).min(135.0) - HEADER) / categories::CHANNEL_ROW)
+		let rows = (((column.width() * 9.0 / 16.0).min(135.0) - header_height)
+			/ categories::CHANNEL_ROW)
 			.round()
 			.max(1.0);
 		let below = rows * categories::CHANNEL_ROW - 8.0;
@@ -2178,7 +2242,7 @@ impl MessagingUi {
 				column.min,
 				egui::pos2(
 					column.right(),
-					column.top() + (HEADER + below - scrolled).max(HEADER),
+					column.top() + (header_height + below - scrolled).max(header_height),
 				),
 			);
 			// An animated banner plays only under the pointer.
@@ -2207,14 +2271,14 @@ impl MessagingUi {
 		// Reserved under the name and under the list; filled once the list reports its scroll.
 		let mut backdrop = None;
 		egui::Panel::top("sidebar-header")
-			.exact_size(HEADER)
+			.exact_size(header_height)
 			.show_separator_line(false)
-			.frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 0)))
+			.frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(header_pad, 0)))
 			.show(ui, |ui| {
 				let rect = ui.max_rect();
 				backdrop = Some((
 					ui.painter().add(egui::Shape::Noop),
-					rect.expand2(egui::vec2(16.0, 0.0)),
+					rect.expand2(egui::vec2(f32::from(header_pad), 0.0)),
 				));
 				ui.horizontal_centered(|ui| {
 					if let Some(guild) = self.guild {
@@ -2230,7 +2294,7 @@ impl MessagingUi {
 					);
 				});
 				ui.painter().hline(
-					rect.x_range().expand(16.0),
+					rect.x_range().expand(f32::from(header_pad)),
 					rect.bottom(),
 					egui::Stroke::new(1.0, colors.border.gamma_multiply(rule)),
 				);
@@ -2238,9 +2302,9 @@ impl MessagingUi {
 		let under_list = ui.painter().add(egui::Shape::Noop);
 		egui::Frame::new()
 			.inner_margin(egui::Margin {
-				left: 8,
-				right: 8,
-				top: if self.banner_rows > 0 { 0 } else { 8 },
+				left: list_pad,
+				right: list_pad,
+				top: if self.banner_rows > 0 { 0 } else { list_pad },
 				bottom: 0,
 			})
 			.show(ui, |ui| {
@@ -2383,7 +2447,7 @@ impl MessagingUi {
 		{
 			let top = list.top() - offset;
 			let frame = egui::Rect::from_min_max(
-				egui::pos2(header.left(), top - HEADER),
+				egui::pos2(header.left(), top - header_height),
 				egui::pos2(header.right(), top + below),
 			);
 			let listed = ui.painter().with_clip_rect(egui::Rect::from_min_max(
@@ -2740,8 +2804,9 @@ impl MessagingUi {
 		commands: &mut Vec<Command>,
 	) {
 		let colors = design::palette(ui);
+		let header_pad: i8 = if self.minimal_mode { 10 } else { 16 };
 		egui::Panel::top("channel-header")
-			.exact_size(48.0)
+			.exact_size(self.header_height())
 			.show_separator_line(false)
 			.frame(
 				egui::Frame::new()
@@ -2759,12 +2824,12 @@ impl MessagingUi {
 					} else {
 						egui::Color32::TRANSPARENT
 					})
-					.inner_margin(egui::Margin::symmetric(16, 0)),
+					.inner_margin(egui::Margin::symmetric(header_pad, 0)),
 			)
 			.show(ui, |ui| {
 				let rect = ui.max_rect();
 				ui.painter().hline(
-					rect.x_range().expand(16.0),
+					rect.x_range().expand(f32::from(header_pad)),
 					rect.bottom(),
 					egui::Stroke::new(1.0, colors.border),
 				);
@@ -2962,8 +3027,12 @@ impl MessagingUi {
 					};
 					if icons::toggle(ui, icon, 32.0, show_members, &label).clicked() {
 						if wide_members {
-							let shown = self.members_preference(state);
-							*shown = !*shown;
+							if self.minimal_mode {
+								self.minimal_members_override = Some(!show_members);
+							} else {
+								let shown = self.members_preference(state);
+								*shown = !*shown;
+							}
 						} else {
 							self.members_narrow_open = !self.members_narrow_open;
 						}
@@ -5225,97 +5294,103 @@ impl MessagingUi {
 		if self.shows_title_bar() {
 			self.title_bar(ui, state, &mut commands, &title);
 		}
-		// Server rail and channel list share one resizable column so the account card can
-		// span both, like Discord's bottom-left user pill.
-		let rail = notifications::RAIL_WIDTH;
-		let sidebar_max = self.prepare_reading_sidebar(ui, "navigation", rail);
-		// See-through chrome paints each section once; a shared column coat would stack under
-		// the rail and account strip and make them denser than the title bar.
-		let layered = design::layered_sections(ui);
-		let navigation = egui::Panel::left("navigation")
-			.resizable(true)
-			.show_separator_line(!design::has_window_background(ui))
-			.default_size(rail + f32::from(self.reading_preferences.sidebar_width).min(sidebar_max))
-			.size_range(rail + 190.0..=rail + sidebar_max)
-			.frame(
-				egui::Frame::new()
-					.fill(if layered {
-						egui::Color32::TRANSPARENT
-					} else {
-						background.base
-					})
-					.inner_margin(0),
-			)
-			.show(ui, |ui| {
-				egui::Panel::bottom("account-footer")
-					.show_separator_line(false)
-					.frame(
-						egui::Frame::new()
-							// Over a window image the card's strip continues the channel list;
-							// over desktop transparency it is the rail's material, like the title bar.
-							.fill(if design::has_window_background(ui) {
-								design::section_surface(
-									ui,
-									background.sidebar,
-									design::ImageSection::ChannelList,
-								)
-							} else if layered {
-								design::section_surface(
-									ui,
-									background.base,
-									design::ImageSection::ServerList,
-								)
-							} else {
-								egui::Color32::TRANSPARENT
-							})
-							.inner_margin(egui::Margin {
-								left: 8,
-								right: 8,
-								top: 8,
-								bottom: 8,
-							}),
-					)
-					.show(ui, |ui| self.account_card(ui, state, &mut commands));
-				self.notification_rail(ui, state, &mut commands);
-				// The lists sit on their own rounded surface beside the rail, above the card.
-				let lists = ui.available_rect_before_wrap();
-				// A window image continues the lists into the card strip, so only it stays square.
-				let rounded = !design::has_window_background(ui);
-				ui.painter().rect_filled(
-					lists,
-					if rounded {
-						egui::CornerRadius {
-							nw: 8,
-							sw: 8,
-							..Default::default()
-						}
-					} else {
-						egui::CornerRadius::ZERO
-					},
-					design::section_surface(
-						ui,
-						background.sidebar,
-						design::ImageSection::ChannelList,
-					),
-				);
-				if rounded && layered {
-					// No column coat sits under the corners, so the rail's material fills the
-					// notches and the curve still reads from the title bar into the account strip.
-					let notch = design::section_surface(
-						ui,
-						background.base,
-						design::ImageSection::ServerList,
+		let voice_mode_active = self.voice_mode_active(state);
+		if voice_mode_active {
+			self.voice_mode_bar(ui, state, &mut commands);
+		} else {
+			// Server rail and channel list share one resizable column so the account card can
+			// span both, like Discord's bottom-left user pill.
+			let rail = self.server_rail_width();
+			let sidebar_max = self.prepare_reading_sidebar(ui, "navigation", rail);
+			// See-through chrome paints each section once; a shared column coat would stack under
+			// the rail and account strip and make them denser than the title bar.
+			let layered = design::layered_sections(ui);
+			let footer_pad: i8 = if self.minimal_mode { 4 } else { 8 };
+			let navigation = egui::Panel::left("navigation")
+				.resizable(true)
+				.show_separator_line(!design::has_window_background(ui))
+				.default_size(rail + self.effective_sidebar_width().min(sidebar_max))
+				.size_range(rail + 190.0..=rail + sidebar_max)
+				.frame(
+					egui::Frame::new()
+						.fill(if layered {
+							egui::Color32::TRANSPARENT
+						} else {
+							background.base
+						})
+						.inner_margin(0),
+				)
+				.show(ui, |ui| {
+					egui::Panel::bottom("account-footer")
+						.show_separator_line(false)
+						.frame(
+							egui::Frame::new()
+								// Over a window image the card's strip continues the channel list;
+								// over desktop transparency it is the rail's material, like the title bar.
+								.fill(if design::has_window_background(ui) {
+									design::section_surface(
+										ui,
+										background.sidebar,
+										design::ImageSection::ChannelList,
+									)
+								} else if layered {
+									design::section_surface(
+										ui,
+										background.base,
+										design::ImageSection::ServerList,
+									)
+								} else {
+									egui::Color32::TRANSPARENT
+								})
+								.inner_margin(egui::Margin {
+									left: footer_pad,
+									right: footer_pad,
+									top: footer_pad,
+									bottom: footer_pad,
+								}),
+						)
+						.show(ui, |ui| self.account_card(ui, state, &mut commands));
+					self.notification_rail(ui, state, &mut commands);
+					// The lists sit on their own rounded surface beside the rail, above the card.
+					let lists = ui.available_rect_before_wrap();
+					// A window image continues the lists into the card strip, so only it stays square.
+					let rounded = !design::has_window_background(ui);
+					ui.painter().rect_filled(
+						lists,
+						if rounded {
+							egui::CornerRadius {
+								nw: 8,
+								sw: 8,
+								..Default::default()
+							}
+						} else {
+							egui::CornerRadius::ZERO
+						},
+						design::section_surface(
+							ui,
+							background.sidebar,
+							design::ImageSection::ChannelList,
+						),
 					);
-					for (corner, inward) in [
-						(lists.left_top(), egui::vec2(1.0, 1.0)),
-						(lists.left_bottom(), egui::vec2(1.0, -1.0)),
-					] {
-						design::paint_corner_notch(ui.painter(), corner, inward, 8.0, notch);
+					if rounded && layered {
+						// No column coat sits under the corners, so the rail's material fills the
+						// notches and the curve still reads from the title bar into the account strip.
+						let notch = design::section_surface(
+							ui,
+							background.base,
+							design::ImageSection::ServerList,
+						);
+						for (corner, inward) in [
+							(lists.left_top(), egui::vec2(1.0, 1.0)),
+							(lists.left_bottom(), egui::vec2(1.0, -1.0)),
+						] {
+							design::paint_corner_notch(ui.painter(), corner, inward, 8.0, notch);
+						}
 					}
-				}
-				self.sidebar(ui, state, &title, &mut commands);
-			});
-		self.record_reading_sidebar(navigation.response.rect.width() - rail);
+					self.sidebar(ui, state, &title, &mut commands);
+				});
+			self.record_reading_sidebar(navigation.response.rect.width() - rail);
+		}
 		if self.channel_preferences_changed {
 			self.channel_cache.invalidate();
 		}
@@ -5400,11 +5475,16 @@ impl MessagingUi {
 		self.search.extension_actions = self.extensions.message_actions();
 		let search_open =
 			self.search.results_visible(state) && state.selected.is_some() && !selected_voice;
-		let show_members = !selected_voice
+		let show_members = !voice_mode_active
+			&& !selected_voice
 			&& !search_open
 			&& state.selected.is_some()
 			&& if wide_members {
-				*self.members_preference(state)
+				if self.minimal_mode {
+					self.minimal_members_override.unwrap_or(false)
+				} else {
+					*self.members_preference(state)
+				}
 			} else {
 				self.members_narrow_open
 			};
@@ -5484,10 +5564,12 @@ impl MessagingUi {
 				commands.push(command);
 			}
 			if wide_members {
+				let people_width = if self.minimal_mode { 200.0 } else { 240.0 };
+				let people_pad: i8 = if self.minimal_mode { 4 } else { 8 };
 				egui::Panel::right("people-pane")
 					.resizable(false)
 					.show_separator_line(!design::has_window_background(ui))
-					.exact_size(240.0)
+					.exact_size(people_width)
 					.frame(
 						egui::Frame::new()
 							.fill(design::section_surface(
@@ -5496,10 +5578,10 @@ impl MessagingUi {
 								design::ImageSection::MemberList,
 							))
 							.inner_margin(egui::Margin {
-								left: 8,
-								right: 8,
-								top: 8,
-								bottom: 8,
+								left: people_pad,
+								right: people_pad,
+								top: people_pad,
+								bottom: people_pad,
 							}),
 					)
 					.show(ui, |ui| {
@@ -5805,6 +5887,7 @@ impl MessagingUi {
 						self.timeline.hide_blocked_messages = self.hide_blocked_messages;
 						self.timeline.hide_ignored_messages = self.hide_ignored_messages;
 						self.timeline.compact_messages = self.reading_preferences.compact_messages;
+						self.timeline.minimal_mode = self.minimal_mode;
 						self.timeline.double_click_reaction = self
 							.reading_preferences
 							.double_click_reaction_enabled

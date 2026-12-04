@@ -21,7 +21,12 @@ mod graphics;
 pub mod threads;
 pub use graphics::{GpuPreference, GraphicsApi};
 mod appearance;
-pub use appearance::{CustomGradient, UiDensity};
+pub use appearance::{
+	CustomGradient, DEFAULT_SERVER_COLUMNS, MAX_CUSTOM_FOLDER_ICON_BYTES, MAX_CUSTOM_FOLDER_ICONS,
+	MAX_CUSTOM_FOLDER_ID_BYTES, MAX_SERVER_COLUMNS, MIN_SERVER_COLUMNS, UiDensity,
+	clamp_server_columns, custom_folder_icons_valid, sanitize_custom_folder_icon,
+	sanitize_custom_folder_icons,
+};
 mod time_format;
 pub use time_format::TimeFormat;
 pub mod guild_folders;

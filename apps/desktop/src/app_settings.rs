@@ -69,6 +69,10 @@ impl Settings {
 			primary_color: ui.primary_color,
 			ui_density: ui.ui_density,
 			custom_gradient: ui.custom_gradient.clamped(),
+			minimal_mode: ui.minimal_mode,
+			voice_mode: ui.voice_mode,
+			server_columns: ui.effective_server_columns(),
+			custom_folder_icons: model::sanitize_custom_folder_icons(&ui.custom_folder_icons),
 			transparency_blur: ui.transparency_blur,
 			transparency: ui.transparency,
 			blur: ui.blur,
@@ -130,6 +134,10 @@ impl Settings {
 		ui.primary_color = value.primary_color;
 		ui.ui_density = value.ui_density;
 		ui.custom_gradient = value.custom_gradient.clamped();
+		ui.minimal_mode = value.minimal_mode;
+		ui.voice_mode = value.voice_mode;
+		ui.server_columns = model::clamp_server_columns(value.server_columns);
+		ui.custom_folder_icons = model::sanitize_custom_folder_icons(&value.custom_folder_icons);
 		ui.transparency_blur = value.transparency_blur;
 		ui.transparency = value.transparency;
 		ui.blur = value.blur;

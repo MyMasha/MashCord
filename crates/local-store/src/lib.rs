@@ -31,6 +31,17 @@ fn parse_author_roles(raw: &str) -> std::result::Result<Vec<Id>, StoreError> {
 	}
 	Ok(roles)
 }
+fn default_server_columns() -> u8 {
+	model::DEFAULT_SERVER_COLUMNS
+}
+
+fn deserialize_server_columns<'de, D: serde::Deserializer<'de>>(
+	deserializer: D,
+) -> std::result::Result<u8, D::Error> {
+	let value = <u8 as serde::Deserialize>::deserialize(deserializer)?;
+	Ok(model::clamp_server_columns(value))
+}
+
 pub struct LocalStore(Connection);
 /// Device-local controls, bounded independently of account caches.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -70,6 +81,23 @@ pub struct AppPreferences {
 	pub ui_density: model::UiDensity,
 	/// Custom Nitro-style multi-stop gradient preset (2–5 stops, angle and blend).
 	pub custom_gradient: model::CustomGradient,
+	/// Condense UI chrome (narrower sidebars, compact headers, tighter timeline gutters,
+	/// and member list hidden by default unless toggled).
+	#[serde(default)]
+	pub minimal_mode: bool,
+	/// Streamlined Voice-focused layout while in an active call (collapses sidebars to
+	/// maximize the voice/video/stream stage).
+	#[serde(default)]
+	pub voice_mode: bool,
+	/// Multi-column server rail grid count (ServerColumns), clamped to 1..=4.
+	#[serde(
+		default = "default_server_columns",
+		deserialize_with = "deserialize_server_columns"
+	)]
+	pub server_columns: u8,
+	/// Custom emoji/glyph icon per server folder ID (bounded: max 64 folders, 16 bytes/icon).
+	#[serde(default)]
+	pub custom_folder_icons: BTreeMap<String, String>,
 	pub transparency_blur: bool,
 	pub transparency: u8,
 	pub blur: u8,
@@ -140,6 +168,10 @@ impl Default for AppPreferences {
 			primary_color: None,
 			ui_density: Default::default(),
 			custom_gradient: Default::default(),
+			minimal_mode: false,
+			voice_mode: false,
+			server_columns: model::DEFAULT_SERVER_COLUMNS,
+			custom_folder_icons: BTreeMap::new(),
 			transparency_blur: false,
 			transparency: 15,
 			blur: 50,
@@ -179,6 +211,9 @@ impl AppPreferences {
 						.bytes()
 						.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 			}) && self.custom_gradient.is_valid()
+			&& (model::MIN_SERVER_COLUMNS..=model::MAX_SERVER_COLUMNS)
+				.contains(&self.server_columns)
+			&& model::custom_folder_icons_valid(&self.custom_folder_icons)
 			&& self.transparency <= 100
 			&& self.blur <= 100
 			&& self.input_percent <= 200
@@ -2433,6 +2468,82 @@ mod tests {
 			assert_eq!(saved.graphics_api, model::GraphicsApi::Automatic);
 			assert!(saved.steady_refresh_rate);
 		}
+	}
+
+	#[test]
+	fn visual_modes_preferences_round_trip_clamp_and_bound() {
+		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+
+		// Legacy rows without the new fields deserialize with safe defaults.
+		let legacy: AppPreferences = serde_json::from_str("{}").unwrap();
+		assert!(!legacy.minimal_mode);
+		assert!(!legacy.voice_mode);
+		assert_eq!(legacy.server_columns, 1);
+		assert!(legacy.custom_folder_icons.is_empty());
+
+		// server_columns clamps out-of-range values during deserialization (0 -> 1, 99 -> 4).
+		let zero_cols: AppPreferences = serde_json::from_str(r#"{"server_columns":0}"#).unwrap();
+		assert_eq!(zero_cols.server_columns, 1);
+		let huge_cols: AppPreferences = serde_json::from_str(r#"{"server_columns":99}"#).unwrap();
+		assert_eq!(huge_cols.server_columns, 4);
+		assert_eq!(model::clamp_server_columns(0), 1);
+		assert_eq!(model::clamp_server_columns(99), 4);
+
+		// Valid visual modes round-trip through SQLite.
+		let mut icons = BTreeMap::new();
+		icons.insert("7".to_owned(), "🎮".to_owned());
+		icons.insert("42".to_owned(), "★".to_owned());
+		let mut prefs = AppPreferences {
+			minimal_mode: true,
+			voice_mode: true,
+			server_columns: 3,
+			custom_folder_icons: icons.clone(),
+			..Default::default()
+		};
+		store.save_app_preferences(&prefs).unwrap();
+		let loaded = store.app_preferences().unwrap();
+		assert!(loaded.minimal_mode);
+		assert!(loaded.voice_mode);
+		assert_eq!(loaded.server_columns, 3);
+		assert_eq!(loaded.custom_folder_icons, icons);
+
+		// Reject direct out-of-range server_columns on save.
+		prefs.server_columns = 0;
+		assert!(store.save_app_preferences(&prefs).is_err());
+		prefs.server_columns = 5;
+		assert!(store.save_app_preferences(&prefs).is_err());
+		prefs.server_columns = 2;
+
+		// Reject custom_folder_icons exceeding 16 bytes per icon.
+		prefs
+			.custom_folder_icons
+			.insert("99".to_owned(), "a".repeat(17));
+		assert!(store.save_app_preferences(&prefs).is_err());
+		prefs
+			.custom_folder_icons
+			.insert("99".to_owned(), "a".repeat(16));
+		store.save_app_preferences(&prefs).unwrap();
+
+		// Reject custom_folder_icons exceeding 64 entries.
+		let mut too_many = BTreeMap::new();
+		for id in 0..=model::MAX_CUSTOM_FOLDER_ICONS {
+			too_many.insert(id.to_string(), "★".to_owned());
+		}
+		assert_eq!(too_many.len(), 65);
+		prefs.custom_folder_icons = too_many.clone();
+		assert!(store.save_app_preferences(&prefs).is_err());
+
+		// Sanitizer enforces <= 64 entries and <= 16 bytes on UTF-8 boundaries.
+		let sanitized = model::sanitize_custom_folder_icons(&too_many);
+		assert_eq!(sanitized.len(), model::MAX_CUSTOM_FOLDER_ICONS);
+		assert_eq!(model::sanitize_custom_folder_icon("🎮🎮🎮🎮🎮"), "🎮🎮🎮🎮");
+		assert!(model::sanitize_custom_folder_icon("🎮🎮🎮🎮🎮").len() <= 16);
+		prefs.custom_folder_icons = sanitized;
+		store.save_app_preferences(&prefs).unwrap();
+		assert_eq!(
+			store.app_preferences().unwrap().custom_folder_icons.len(),
+			model::MAX_CUSTOM_FOLDER_ICONS
+		);
 	}
 	use super::*;
 	#[test]

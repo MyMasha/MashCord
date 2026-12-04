@@ -70,7 +70,7 @@ impl MessagingUi {
 		clicked
 	}
 
-	/// Zoom, sidebar width and member list: the Layout group of the Appearance page.
+	/// Zoom, sidebar width, member list and visual modes: the Layout group of the Appearance page.
 	pub fn layout_settings(&mut self, ui: &mut egui::Ui, demo: bool) {
 		let mut value = self.reading_preferences;
 		let reset = Self::header_with_reset(
@@ -126,6 +126,64 @@ impl MessagingUi {
 				&mut value.show_members_dms,
 			);
 		});
+		design::group(ui, "Layout & Visual Modes", |ui| {
+			let was_minimal = self.minimal_mode;
+			design::switch(
+				ui,
+				"Minimal Mode",
+				Some(
+					"Condense sidebars, headers, and message gutters, and hide the member list by default.",
+				),
+				&mut self.minimal_mode,
+			);
+			if was_minimal && !self.minimal_mode {
+				self.minimal_members_override = None;
+			}
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"Voice Mode",
+				Some(
+					"Automatically collapse sidebars while in a call to maximize the voice and stream stage.",
+				),
+				&mut self.voice_mode,
+			);
+			design::card_divider(ui);
+			design::row(
+				ui,
+				"Server Columns",
+				Some("Arrange the server rail into a multi-column grid (1–4 columns)."),
+				|ui| {
+					let selected = usize::from(self.effective_server_columns().saturating_sub(1));
+					if let Some(choice) = design::segmented(ui, &["1", "2", "3", "4"], selected) {
+						self.server_columns = model::clamp_server_columns((choice as u8) + 1);
+					}
+				},
+			);
+			design::card_divider(ui);
+			design::row(
+				ui,
+				"Custom Folder Icons",
+				Some(
+					"Right-click a server folder and open Folder Settings to assign a custom emoji or symbol.",
+				),
+				|ui| {
+					let colors = design::palette(ui);
+					let count = self.custom_folder_icons.len();
+					let summary = if count == 0 {
+						"None set".to_owned()
+					} else if count == 1 {
+						"1 folder customized".to_owned()
+					} else {
+						format!("{count} folders customized")
+					};
+					ui.label(egui::RichText::new(summary).size(12.5).color(colors.muted));
+					if count > 0 && design::text_action(ui, "Reset all").clicked() {
+						self.custom_folder_icons.clear();
+					}
+				},
+			);
+		});
 		if reset {
 			let defaults = ReadingPreferences::default();
 			value.zoom_percent = defaults.zoom_percent;
@@ -137,6 +195,11 @@ impl MessagingUi {
 				design::set_ui_density(self.ui_density);
 				design::apply(ui.ctx());
 			}
+			self.minimal_mode = false;
+			self.minimal_members_override = None;
+			self.voice_mode = false;
+			self.server_columns = model::DEFAULT_SERVER_COLUMNS;
+			self.custom_folder_icons.clear();
 			self.reading_save_requested = true;
 		}
 		self.reading_save_notice(ui, demo);
@@ -304,13 +367,22 @@ impl MessagingUi {
 		// Preserve space for the conversation at high zoom. Temporary viewport limits
 		// must not replace the user's preferred width on disk.
 		let maximum = (ui.available_width() - reserved - 260.0).clamp(190.0, 360.0);
-		let constrained = f32::from(self.reading_preferences.sidebar_width) > maximum;
+		let desired = self.effective_sidebar_width();
+		let constrained = desired > maximum;
+		let rail_changed = self
+			.reading_rail_applied
+			.is_some_and(|applied| (applied - reserved).abs() > 0.5)
+			|| self.reading_rail_applied.is_none();
 		if self.reading_sidebar_applied != Some(self.reading_preferences.sidebar_width)
 			|| self.reading_sidebar_constrained != constrained
+			|| self.minimal_sidebar_applied != self.minimal_mode
+			|| rail_changed
 		{
 			ui.ctx()
 				.data_mut(|data| data.remove::<PanelState>(ui.scope_id().with(panel)));
 			self.reading_sidebar_applied = Some(self.reading_preferences.sidebar_width);
+			self.minimal_sidebar_applied = self.minimal_mode;
+			self.reading_rail_applied = Some(reserved);
 		}
 		self.reading_sidebar_constrained = constrained;
 		maximum
@@ -319,7 +391,9 @@ impl MessagingUi {
 	pub(super) fn record_reading_sidebar(&mut self, width: f32) {
 		// Applying settings from within this panel invalidates its old geometry;
 		// wait for the following frame before observing a user resize.
-		if !self.reading_sidebar_constrained
+		// Minimal Mode temporarily tightens the sidebar without overwriting the user's saved width.
+		if !self.minimal_mode
+			&& !self.reading_sidebar_constrained
 			&& self.reading_sidebar_applied == Some(self.reading_preferences.sidebar_width)
 			&& width.is_finite()
 			&& (190.0..=360.0).contains(&width.round())
@@ -362,7 +436,7 @@ mod tests {
 				egui::RawInput {
 					screen_rect: Some(egui::Rect::from_min_size(
 						egui::Pos2::ZERO,
-						egui::vec2(480.0, 1400.0),
+						egui::vec2(480.0, 2000.0),
 					)),
 					events,
 					..Default::default()
@@ -512,5 +586,156 @@ mod tests {
 			},
 		);
 		assert_eq!(view.reading_preferences, ReadingPreferences::default());
+	}
+
+	#[test]
+	fn minimal_mode_and_voice_mode_toggles_update_layout_state_cleanly() {
+		fn labels(shape: &egui::Shape, found: &mut Vec<(String, egui::Rect)>) {
+			match shape {
+				egui::Shape::Text(text) => found.push((
+					text.galley.job.text.clone(),
+					text.galley.rect.translate(text.pos.to_vec2()),
+				)),
+				egui::Shape::Vec(shapes) => {
+					for shape in shapes {
+						labels(shape, found);
+					}
+				}
+				_ => {}
+			}
+		}
+
+		crate::i18n::set_current(crate::i18n::Language::English);
+		let ctx = egui::Context::default();
+		let mut view = MessagingUi::default();
+		assert!(!view.minimal_mode);
+		assert!(!view.voice_mode);
+		assert_eq!(
+			view.effective_sidebar_width(),
+			f32::from(ReadingPreferences::default().sidebar_width)
+		);
+		assert_eq!(view.header_height(), 48.0);
+
+		let run_settings = |view: &mut MessagingUi, events| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(520.0, 1400.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| view.layout_settings(ui, false),
+			);
+			let mut found = vec![];
+			for shape in &output.shapes {
+				labels(&shape.shape, &mut found);
+			}
+			output.drop_without_applying_deltas();
+			found
+		};
+
+		// Toggle Minimal Mode and Voice Mode via Settings > Appearance controls.
+		for (title, check) in [("Minimal Mode", 0usize), ("Voice Mode", 1usize)] {
+			let found = run_settings(&mut view, vec![]);
+			let target = found
+				.iter()
+				.find(|(text, _)| text == title)
+				.unwrap_or_else(|| panic!("expected settings toggle '{title}'"))
+				.1
+				.center();
+			for pressed in [true, false] {
+				run_settings(
+					&mut view,
+					vec![
+						egui::Event::PointerMoved(target),
+						egui::Event::PointerButton {
+							pos: target,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				);
+			}
+			if check == 0 {
+				assert!(view.minimal_mode);
+				assert_eq!(view.effective_sidebar_width(), 200.0);
+				assert_eq!(view.header_height(), 40.0);
+			} else {
+				assert!(view.voice_mode);
+			}
+		}
+
+		// With an active call, Voice Mode collapses sidebars and exposes the "Exit Voice Mode" pill.
+		let mut state = test_support::demo_state();
+		state.voice.active = Some(client_core::voice::Call {
+			channel: model::Id(20),
+			guild: Some(model::Id(10)),
+			connected_at: None,
+			channel_started_at: None,
+			server_muted: false,
+			server_deafened: false,
+			request: 1,
+			phase: client_core::voice::Phase::Connected,
+			muted: false,
+			deafened: false,
+			participants: vec![],
+			camera: false,
+			watching: None,
+			error: None,
+			reconnecting: None,
+		});
+		assert!(view.voice_mode_active(&state));
+
+		let run_main = |view: &mut MessagingUi, state: &mut client_core::State, events| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1120.0, 760.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			);
+			let mut found = vec![];
+			for shape in &output.shapes {
+				labels(&shape.shape, &mut found);
+			}
+			output.drop_without_applying_deltas();
+			found
+		};
+
+		let found = run_main(&mut view, &mut state, vec![]);
+		let exit_pos = found
+			.iter()
+			.find(|(text, _)| text == "Exit Voice Mode")
+			.expect("Voice Mode must show Exit Voice Mode pill while in a call")
+			.1
+			.center();
+		for pressed in [true, false] {
+			run_main(
+				&mut view,
+				&mut state,
+				vec![
+					egui::Event::PointerMoved(exit_pos),
+					egui::Event::PointerButton {
+						pos: exit_pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			);
+		}
+		assert!(
+			!view.voice_mode,
+			"clicking Exit Voice Mode pill must disable Voice Mode and restore sidebars"
+		);
 	}
 }
