@@ -2,7 +2,8 @@ use crate::{
 	MessagingUi, design,
 	icons::{self, Icon},
 	notifications::{
-		RAIL_COL_GAP, RAIL_TILE, rail_badge, rail_indicator_columns, rail_motion, voice_badge,
+		RAIL_COL_GAP, RAIL_TILE, rail_badge, rail_indicator_columns, rail_motion,
+		rail_unread_badge, voice_badge,
 	},
 };
 use client_core::{Command, State};
@@ -28,6 +29,7 @@ pub(super) struct FolderUi {
 	editor: Option<FolderEditor>,
 	generation: u64,
 	key: Option<(u64, u64)>,
+	filter_query: String,
 	rows: Box<[Row]>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,11 +40,32 @@ enum Item {
 type Row = (Item, Option<(u64, u32)>);
 
 impl FolderUi {
+	#[cfg(test)]
 	fn sync_rows(&mut self, state: &State) -> bool {
+		self.sync_rows_filtered(state, None)
+	}
+	fn sync_rows_filtered(
+		&mut self,
+		state: &State,
+		search: Option<&crate::nav_tools::ServerSearchState>,
+	) -> bool {
+		let query = search
+			.filter(|s| s.is_filtering())
+			.map_or("", |s| s.trimmed_query());
 		let key = (state.generation, state.catalog_revision());
-		if self.key == Some(key) {
+		if self.key == Some(key) && self.filter_query == query {
 			return false;
 		}
+		let filtering = !query.is_empty();
+		let guild_matches = |id: Id| -> bool {
+			let Some(guild) = state.guild(id) else {
+				return false;
+			};
+			match search.filter(|_| filtering) {
+				Some(s) => s.matches_guild(&guild.name),
+				None => true,
+			}
+		};
 		let mut seen = BTreeSet::new();
 		if let Some(settings) = &state.guild_folders {
 			for folder in &settings.folders {
@@ -54,16 +77,30 @@ impl FolderUi {
 		let mut rows: Vec<Row> = state
 			.guilds
 			.iter()
-			.filter(|g| !seen.contains(&g.id))
+			.filter(|g| !seen.contains(&g.id) && guild_matches(g.id))
 			.map(|g| (Item::Server(g.id), None))
 			.collect();
 		if let Some(settings) = &state.guild_folders {
 			for set in [&mut self.expanded, &mut self.closing] {
 				set.retain(|id| settings.folders.iter().any(|f| f.id == Some(*id)));
 			}
-			let shown = |id| self.expanded.contains(&id) || self.closing.contains(&id);
+			let shown = |id| filtering || self.expanded.contains(&id) || self.closing.contains(&id);
 			for folder in &settings.folders {
 				if !folder.guild_ids.iter().any(|&id| state.guild(id).is_some()) {
+					continue;
+				}
+				let folder_name_matches = filtering
+					&& search.is_some_and(|s| {
+						folder
+							.name
+							.as_deref()
+							.is_some_and(|name| s.matches_guild(name))
+					});
+				let any_member_matches = folder
+					.guild_ids
+					.iter()
+					.any(|&id| folder_name_matches || guild_matches(id));
+				if filtering && !any_member_matches {
 					continue;
 				}
 				if let Some(id) = folder.id {
@@ -74,7 +111,10 @@ impl FolderUi {
 					));
 				}
 				for &id in &folder.guild_ids {
-					if folder.id.is_none_or(shown) && state.guild(id).is_some() {
+					if folder.id.is_none_or(shown)
+						&& state.guild(id).is_some()
+						&& (!filtering || folder_name_matches || guild_matches(id))
+					{
 						rows.push((
 							Item::Server(id),
 							folder.id.map(|folder_id| {
@@ -93,12 +133,19 @@ impl FolderUi {
 			.take(client_core::MAX_NAV + model::guild_folders::MAX_FOLDERS)
 			.collect();
 		self.key = Some(key);
+		self.filter_query.clear();
+		self.filter_query.push_str(query);
 		true
 	}
-	fn toggle(&mut self, id: u64) {
+	fn toggle(&mut self, id: u64, close_others: bool) {
 		if self.expanded.remove(&id) {
 			self.closing.insert(id);
 		} else {
+			if close_others {
+				for other in std::mem::take(&mut self.expanded) {
+					self.closing.insert(other);
+				}
+			}
 			self.expanded.insert(id);
 			self.closing.remove(&id);
 		}
@@ -476,6 +523,9 @@ impl MessagingUi {
 							state.demo,
 						);
 						let (unread, count) = self.rail_cache.guild_badge(id);
+						let unread_badges = self
+							.power_modules
+							.is_enabled(model::PowerModuleId::UnreadBadgesRedux);
 						rail_indicator_columns(
 							ui,
 							response.id,
@@ -488,14 +538,24 @@ impl MessagingUi {
 						if call_guild == Some(id) || self.rail_cache.guild_voice(id) {
 							voice_badge(ui, response.rect, call_guild == Some(id));
 						}
-						rail_badge(ui, response.id, response.rect, count, colors.base);
+						if count > 0 || !unread_badges {
+							rail_badge(ui, response.id, response.rect, count, colors.base);
+						} else {
+							let unread_count = self.rail_cache.guild_unread_count(id);
+							rail_unread_badge(
+								ui,
+								response.id,
+								response.rect,
+								unread_count,
+								colors.base,
+							);
+						}
 						self.guild_rail_name(&response, state, guild);
 						self.preload.guild(&response, state, id);
-						if response.clicked() {
-							self.guild = Some(id);
-							if let Some(command) = state.select_guild(id) {
-								commands.push(command);
-							}
+						if response.clicked()
+							&& let Some(command) = self.select_guild_with_nav(state, id)
+						{
+							commands.push(command);
 						}
 						response
 					}
@@ -558,6 +618,12 @@ impl MessagingUi {
 						let count = folder.guild_ids.iter().fold(0u32, |sum, g| {
 							sum.saturating_add(self.rail_cache.guild_badge(*g).1)
 						});
+						let unread_count = folder.guild_ids.iter().fold(0u32, |sum, g| {
+							sum.saturating_add(self.rail_cache.guild_unread_count(*g))
+						});
+						let unread_badges = self
+							.power_modules
+							.is_enabled(model::PowerModuleId::UnreadBadgesRedux);
 						// Always tracked so the pill shrinks away when the folder opens.
 						rail_indicator_columns(
 							ui,
@@ -574,13 +640,17 @@ impl MessagingUi {
 								voice_badge(ui, rect, true);
 							}
 						}
-						rail_badge(
-							ui,
-							response.id,
-							rect,
-							if open { 0 } else { count },
-							colors.base,
-						);
+						if open || count > 0 || !unread_badges {
+							rail_badge(
+								ui,
+								response.id,
+								rect,
+								if open { 0 } else { count },
+								colors.base,
+							);
+						} else {
+							rail_unread_badge(ui, response.id, rect, unread_count, colors.base);
+						}
 						let name = folder.name.as_deref().unwrap_or("Server folder");
 						response.widget_info(|| {
 							egui::WidgetInfo::labeled(
@@ -599,7 +669,10 @@ impl MessagingUi {
 							)
 						});
 						if response.clicked() {
-							self.folder_ui.toggle(id);
+							let auto_close = self
+								.power_modules
+								.is_enabled(model::PowerModuleId::BetterFolders);
+							self.folder_ui.toggle(id, auto_close);
 							self.expanded_folders =
 								self.folder_ui.expanded.iter().copied().take(256).collect();
 						}
@@ -766,8 +839,20 @@ impl MessagingUi {
 		if self.folder_ui.closing.len() != closing {
 			self.folder_ui.key = None;
 		}
-		self.folder_ui.sync_rows(state);
+		let server_search = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::ServerSearch)
+			.then_some(&self.nav_tools.server_search);
+		let filtering = server_search.is_some_and(|s| s.is_filtering());
+		self.folder_ui.sync_rows_filtered(state, server_search);
 		let colors = design::palette(ui);
+		if filtering && self.folder_ui.rows.is_empty() {
+			ui.label(
+				egui::RichText::new("No match")
+					.size(10.0)
+					.color(colors.muted),
+			);
+		}
 		let enabled = state.guild_folders.is_some()
 			&& !state.folders_pending
 			&& (state.gateway_connected || state.demo);
@@ -795,8 +880,12 @@ impl MessagingUi {
 						let (item, group) = self.folder_ui.rows[index];
 						let shown = match item {
 							Item::Folder(id) => {
-								let open = self.folder_ui.expanded.contains(&id);
-								ui.ctx().animate_bool_with_time(open_id(id), open, motion)
+								if filtering {
+									1.0
+								} else {
+									let open = self.folder_ui.expanded.contains(&id);
+									ui.ctx().animate_bool_with_time(open_id(id), open, motion)
+								}
 							}
 							Item::Server(_) => 1.0,
 						};
@@ -807,11 +896,15 @@ impl MessagingUi {
 									(rgb >> 8) as u8,
 									rgb as u8,
 								);
-								let open_alpha = ui.ctx().animate_bool_with_time(
-									open_id(id),
-									self.folder_ui.expanded.contains(&id),
-									motion,
-								);
+								let open_alpha = if filtering {
+									1.0
+								} else {
+									ui.ctx().animate_bool_with_time(
+										open_id(id),
+										self.folder_ui.expanded.contains(&id),
+										motion,
+									)
+								};
 								(
 									id,
 									ui.painter().add(egui::Shape::Noop),
@@ -858,10 +951,14 @@ impl MessagingUi {
 			for index in 0..self.folder_ui.rows.len() {
 				let (item, group) = self.folder_ui.rows[index];
 				if let Item::Folder(id) = item {
-					let open = self.folder_ui.expanded.contains(&id);
+					let open = filtering || self.folder_ui.expanded.contains(&id);
 					openness = (
 						id,
-						ui.ctx().animate_bool_with_time(open_id(id), open, motion),
+						if filtering {
+							1.0
+						} else {
+							ui.ctx().animate_bool_with_time(open_id(id), open, motion)
+						},
 					);
 				}
 				let parent = match item {
@@ -1572,7 +1669,7 @@ mod tests {
 			for _ in 0..10 {
 				assert!(!folders.sync_rows(&state));
 			}
-			folders.toggle(7);
+			folders.toggle(7, false);
 			assert!(folders.sync_rows(&state));
 			assert_eq!(
 				&*folders.rows,
@@ -1950,5 +2047,118 @@ mod tests {
 			!painted_mosaic_initials,
 			"custom folder icon must replace the default 2x2 mosaic in collapsed folder tile"
 		);
+	}
+
+	#[test]
+	fn better_folders_auto_closes_previous_folder_in_headless_ui() {
+		let mut state = test_support::demo_state();
+		state.guilds = vec![
+			model::Guild {
+				id: Id(10),
+				name: "Alpha".into(),
+				icon: None,
+				banner: None,
+				default_message_notifications: None,
+				emojis: None,
+				stickers: None,
+			},
+			model::Guild {
+				id: Id(11),
+				name: "Beta".into(),
+				icon: None,
+				banner: None,
+				default_message_notifications: None,
+				emojis: None,
+				stickers: None,
+			},
+		];
+		state.guild_folders = Some(Settings {
+			folders: vec![
+				Folder {
+					id: Some(1),
+					name: Some("First".into()),
+					guild_ids: vec![Id(10)],
+					color: Some(0x5865F2),
+				},
+				Folder {
+					id: Some(2),
+					name: Some("Second".into()),
+					guild_ids: vec![Id(11)],
+					color: Some(0x57F287),
+				},
+			],
+			..Default::default()
+		});
+		state.invalidate_navigation();
+
+		let ctx = egui::Context::default();
+		let mut view = MessagingUi::default();
+		view.set_power_module_enabled(model::PowerModuleId::BetterFolders, true);
+		view.set_custom_folder_icon(1, "F1");
+		view.set_custom_folder_icon(2, "F2");
+
+		let run_frame = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let mut commands = Vec::new();
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(200.0, 400.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| view.server_folders(ui, state, &mut commands),
+			);
+			let find_text = |needle: &str| {
+				output.shapes.iter().find_map(|shape| match &shape.shape {
+					egui::Shape::Text(text) if text.galley.text() == needle => {
+						Some(text.pos + text.galley.rect.center().to_vec2())
+					}
+					_ => None,
+				})
+			};
+			let f1 = find_text("F1");
+			let f2 = find_text("F2");
+			output.drop_without_applying_deltas();
+			(f1, f2)
+		};
+
+		let click_at = |view: &mut MessagingUi, state: &mut State, pos: egui::Pos2| {
+			for pressed in [true, false] {
+				run_frame(
+					view,
+					state,
+					vec![
+						egui::Event::PointerMoved(pos),
+						egui::Event::PointerButton {
+							pos,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				);
+			}
+		};
+
+		let (f1, _) = run_frame(&mut view, &mut state, vec![]);
+		let f1 = f1.expect("first folder tile rendered");
+		click_at(&mut view, &mut state, f1);
+		assert!(view.folder_ui.expanded.contains(&1));
+		assert!(!view.folder_ui.expanded.contains(&2));
+
+		let (_, f2) = run_frame(&mut view, &mut state, vec![]);
+		let f2 = f2.expect("second folder tile rendered");
+		click_at(&mut view, &mut state, f2);
+		assert!(
+			!view.folder_ui.expanded.contains(&1),
+			"BetterFolders must auto-close the previously open folder"
+		);
+		assert!(
+			view.folder_ui.expanded.contains(&2),
+			"BetterFolders must expand the clicked folder"
+		);
+		assert_eq!(view.expanded_folders, vec![2]);
 	}
 }

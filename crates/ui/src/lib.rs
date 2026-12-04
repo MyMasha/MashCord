@@ -80,6 +80,7 @@ mod member_search;
 mod mentions;
 pub mod message_logger_ui;
 mod messaging_permissions;
+pub mod nav_tools;
 mod notification_settings;
 mod notifications;
 mod pending;
@@ -333,6 +334,7 @@ pub struct MessagingUi {
 	join_server: join_server::JoinDialog,
 	folder_ui: guild_folders::FolderUi,
 	rail_cache: notifications::RailCache,
+	nav_tools: nav_tools::NavToolsState,
 	composer_layout: composer_text::Layout,
 	composer_tools: composer_tools::ComposerToolsState,
 	channel_cache: categories::Cache,
@@ -1512,6 +1514,14 @@ impl MessagingUi {
 	}
 	/// Servers reopen to their last text channel across restarts, not only within a session.
 	fn sync_last_channels(&mut self, state: &mut State) {
+		if self
+			.power_modules
+			.is_enabled(model::PowerModuleId::KeepCurrentChannel)
+			&& let Some(channel) = state.selected.and_then(|id| state.channel(id))
+			&& let Some(guild) = channel.guild
+		{
+			self.nav_tools.keep_channel.remember(guild, channel.id);
+		}
 		if !self.channel_preferences_loaded {
 			return;
 		}
@@ -1531,6 +1541,36 @@ impl MessagingUi {
 			self.channel_preferences_changed |=
 				self.channel_preferences.remember_channel(guild, channel.id);
 		}
+	}
+	/// Switches to `guild`, restoring the exact remembered channel when `KeepCurrentChannel` is on.
+	pub(crate) fn select_guild_with_nav(
+		&mut self,
+		state: &mut State,
+		guild: Id,
+	) -> Option<Command> {
+		if self
+			.power_modules
+			.is_enabled(model::PowerModuleId::KeepCurrentChannel)
+		{
+			if let Some(current) = state.selected.and_then(|id| state.channel(id))
+				&& let Some(current_guild) = current.guild
+			{
+				self.nav_tools
+					.keep_channel
+					.remember(current_guild, current.id);
+			}
+			self.guild = Some(guild);
+			if let Some(remembered) = self.nav_tools.keep_channel.get(guild)
+				&& state
+					.channel(remembered)
+					.is_some_and(|c| c.guild == Some(guild) && state.can_view(remembered))
+			{
+				return state.select(remembered);
+			}
+			return state.select_guild(guild);
+		}
+		self.guild = Some(guild);
+		state.select_guild(guild)
 	}
 	pub fn has_edit(&self) -> bool {
 		self.editing.is_some()
@@ -3218,6 +3258,27 @@ impl MessagingUi {
 						if can_reload {
 							commands.push(state.history(None));
 							self.timeline.follow_latest(state);
+						}
+					}
+					if self
+						.power_modules
+						.is_enabled(model::PowerModuleId::JumpToTop)
+						&& !state.selected.is_some_and(|id| state.is_forum(id))
+					{
+						let has_messages = !state.timeline.is_empty();
+						let jump_top = ui
+							.add_enabled_ui(has_messages, |ui| {
+								icons::button(
+									ui,
+									icons::Icon::ArrowUp,
+									32.0,
+									"Jump to oldest loaded",
+								)
+							})
+							.inner;
+						if jump_top.clicked() {
+							self.timeline.jump_to_top();
+							ui.ctx().request_repaint();
 						}
 					}
 				}
@@ -5212,11 +5273,11 @@ impl MessagingUi {
 			}
 			profiles::Action::Server(guild) => {
 				self.profile.close();
-				if state.guild(guild).is_some() && self.server_settings.navigate_away(state) {
-					self.guild = Some(guild);
-					if let Some(command) = state.select_guild(guild) {
-						commands.push(command);
-					}
+				if state.guild(guild).is_some()
+					&& self.server_settings.navigate_away(state)
+					&& let Some(command) = self.select_guild_with_nav(state, guild)
+				{
+					commands.push(command);
 				}
 			}
 			profiles::Action::JoinVoice { guild, channel } => {
@@ -5940,6 +6001,29 @@ impl MessagingUi {
 		if let Some(command) = state.continue_mark_all_read() {
 			commands.push(command);
 		}
+		if self
+			.power_modules
+			.is_enabled(model::PowerModuleId::ChannelTabs)
+		{
+			let mut tab_nav = None;
+			if !settings_open
+				&& !self.switcher_frame
+				&& !self.ime_active
+				&& ctx.memory(|memory| memory.top_modal_layer().is_none())
+				&& !egui::Popup::is_any_open(&ctx)
+				&& nav_tools::consume_reopen_tab_shortcut(&ctx)
+			{
+				tab_nav = self.nav_tools.channel_tabs.reopen_closed();
+			}
+			let bar_out =
+				nav_tools::show_channel_tabs_bar(ui, state, &mut self.nav_tools.channel_tabs);
+			if let Some((guild_id, channel_id)) = bar_out.navigate.or(tab_nav) {
+				self.guild = guild_id;
+				if let Some(command) = state.select(channel_id) {
+					commands.push(command);
+				}
+			}
+		}
 		let selected_voice = state
 			.selected
 			.and_then(|id| state.channel(id))
@@ -6540,8 +6624,7 @@ impl MessagingUi {
 							Some(invites::Action::OpenGuild(guild))
 								if state.guild(guild).is_some() =>
 							{
-								self.guild = Some(guild);
-								if let Some(command) = state.select_guild(guild) {
+								if let Some(command) = self.select_guild_with_nav(state, guild) {
 									commands.push(command);
 								}
 							}

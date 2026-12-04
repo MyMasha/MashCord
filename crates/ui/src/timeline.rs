@@ -181,6 +181,7 @@ pub struct TimelineView {
 	pub(super) latest: bool,
 	pub(super) visible_authors: Vec<Id>,
 	jump: bool,
+	jump_to_top: bool,
 	unread_boundary: Option<Id>,
 }
 struct Revealed {
@@ -2187,6 +2188,67 @@ fn present_control(
 		.clicked();
 	(rect, clicked)
 }
+/// Compact floating "Jump to top" control stacked above `present_control` when `JumpToTop` is on.
+fn top_control(ui: &mut egui::Ui, area: egui::Rect, present_rect: Option<egui::Rect>) -> bool {
+	let colors = crate::design::palette(ui);
+	let size = 32.0;
+	let bottom = match present_rect {
+		Some(present) => present.top() - 8.0,
+		None => area.bottom() - crate::typing::OVERLAY_HEIGHT - 10.0,
+	};
+	let rect = egui::Rect::from_min_size(
+		egui::pos2(
+			area.right() - 16.0 - size,
+			(bottom - size).max(area.top() + 8.0),
+		),
+		egui::vec2(size, size),
+	);
+	let response = ui.interact(
+		rect,
+		ui.make_persistent_id("timeline-jump-to-top"),
+		egui::Sense::click(),
+	);
+	let painter = ui.painter();
+	let radius = egui::CornerRadius::same((size / 2.0) as u8);
+	painter.rect_filled(
+		rect.translate(egui::vec2(0.0, 1.5)),
+		radius,
+		egui::Color32::from_black_alpha(52),
+	);
+	let fill = colors.raised.to_opaque();
+	let fill = if response.hovered() {
+		fill.gamma_multiply(1.12)
+	} else {
+		fill
+	};
+	painter.rect_filled(rect, radius, fill);
+	painter.rect_stroke(
+		rect,
+		radius,
+		egui::Stroke::new(1.0, colors.border),
+		egui::StrokeKind::Inside,
+	);
+	crate::icons::paint(
+		painter,
+		crate::icons::Icon::ArrowUp,
+		egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0)),
+		colors.text_strong,
+	);
+	if response.has_focus() {
+		painter.rect_stroke(
+			rect.expand(2.0),
+			egui::CornerRadius::same((size / 2.0 + 2.0) as u8),
+			egui::Stroke::new(1.0, colors.accent),
+			egui::StrokeKind::Outside,
+		);
+	}
+	response.widget_info(|| {
+		egui::WidgetInfo::labeled(egui::Role::Button, true, "Jump to oldest loaded")
+	});
+	response
+		.on_hover_text("Jump to oldest loaded message")
+		.clicked()
+}
 /// Frameless text action with a trailing arrow glyph, for use inside [`overlay_bar`].
 fn bar_button(
 	ui: &mut egui::Ui,
@@ -2536,10 +2598,23 @@ impl TimelineView {
 		self.auto_read_attempt = None;
 		self.following = true;
 		self.jump = true;
+		self.jump_to_top = false;
 		self.anchor = None;
 		self.reveal_scroll = None;
 		self.present_scroll = None;
 		self.pending_reveal = None;
+	}
+	/// Scrolls directly to the top of the currently loaded message history (`JumpToTop`).
+	pub(super) fn jump_to_top(&mut self) {
+		self.target_browsing = true;
+		self.following = false;
+		self.jump = false;
+		self.jump_to_top = true;
+		self.anchor = None;
+		self.reveal_scroll = None;
+		self.present_scroll = None;
+		self.pending_reveal = None;
+		self.mark_read = None;
 	}
 	pub(super) fn request_reply_target(&mut self, id: Id) {
 		self.present_scroll = None;
@@ -3118,6 +3193,13 @@ impl TimelineView {
 			self.present_scroll = None;
 			offset = Some(live_edge_offset);
 			jumped_to = Some(live_edge_offset);
+		}
+		if std::mem::take(&mut self.jump_to_top) {
+			self.following = false;
+			self.reveal_scroll = None;
+			self.present_scroll = None;
+			offset = Some(0.0);
+			jumped_to = Some(0.0);
 		}
 		if self.following {
 			// egui sticks after painting; use this frame's height while the call panel resizes.
@@ -5885,6 +5967,14 @@ impl TimelineView {
 				}
 				ui.ctx().request_repaint();
 			}
+		}
+		if crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::JumpToTop)
+			&& !state.timeline.is_empty()
+			&& output.state.clamped_offset().y > 8.0
+			&& top_control(ui, area, self.present_control)
+		{
+			self.jump_to_top();
+			ui.ctx().request_repaint();
 		}
 		if let Some((message_id, attachment_id)) = self.pending_viewer
 			&& state.timeline.get(message_id).is_some()
