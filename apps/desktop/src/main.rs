@@ -7241,6 +7241,7 @@ impl eframe::App for Desktop {
 				match command {
 					ui::AudioCommand::Play(attachment) => {
 						self.audio.volume(player.volume);
+						self.audio.playback_speed(player.playback_speed);
 						if let Err(error) = self.audio.start(
 							attachment,
 							self.runtime.handle(),
@@ -7255,6 +7256,7 @@ impl eframe::App for Desktop {
 						self.audio.seek(Duration::from_secs_f64(seconds))
 					}
 					ui::AudioCommand::Volume(volume) => self.audio.volume(volume),
+					ui::AudioCommand::Speed(speed) => self.audio.playback_speed(speed),
 					ui::AudioCommand::Stop => self.audio.stop(),
 				}
 			}

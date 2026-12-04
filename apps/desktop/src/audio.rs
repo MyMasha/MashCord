@@ -52,6 +52,7 @@ struct Gate {
 	generation: AtomicU64,
 	paused: AtomicBool,
 	volume: AtomicU32,
+	playback_rate: AtomicU32,
 	seek_millis: AtomicU64,
 	position_frames: AtomicU64,
 	failed: AtomicBool,
@@ -66,6 +67,7 @@ impl Default for Gate {
 			generation: AtomicU64::new(0),
 			paused: AtomicBool::new(false),
 			volume: AtomicU32::new(1.0f32.to_bits()),
+			playback_rate: AtomicU32::new(1.0f32.to_bits()),
 			seek_millis: AtomicU64::new(NO_SEEK),
 			position_frames: AtomicU64::new(0),
 			failed: AtomicBool::new(false),
@@ -236,6 +238,13 @@ impl Audio {
 			self.gate
 				.volume
 				.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+		}
+	}
+	pub fn playback_speed(&mut self, speed: f32) {
+		if speed.is_finite() {
+			self.gate
+				.playback_rate
+				.store(speed.clamp(0.25, 3.0).to_bits(), Ordering::Release);
 		}
 	}
 	pub fn stop(&mut self) {

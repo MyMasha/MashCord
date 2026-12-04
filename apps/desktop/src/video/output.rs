@@ -11,6 +11,7 @@ pub struct Controls {
 	pub paused: Arc<AtomicBool>,
 	pub seek: Arc<AtomicU64>,
 	pub volume: Arc<AtomicU32>,
+	pub playback_rate: Arc<AtomicU32>,
 	pub position: Arc<AtomicU64>,
 	pub eof: Arc<AtomicBool>,
 	pub failed: Arc<AtomicBool>,
@@ -47,6 +48,12 @@ impl Playback {
 		} else {
 			0.0
 		};
+		let raw_speed = f32::from_bits(self.controls.playback_rate.load(Ordering::Acquire));
+		let speed = if raw_speed.is_finite() {
+			raw_speed.clamp(0.25, 3.0)
+		} else {
+			1.0
+		};
 		for output in data.chunks_exact_mut(channels) {
 			// Acquire EOF before examining the queue to observe all final producer writes.
 			let eof = self.controls.eof.load(Ordering::Acquire);
@@ -71,7 +78,7 @@ impl Playback {
 				Err(_) if eof => left,
 				Err(_) => return,
 			};
-			let step = f64::from(self.rate) / f64::from(rate);
+			let step = (f64::from(self.rate) / f64::from(rate)) * f64::from(speed);
 			let available = 1.0 + self.frames.slots() as f64 - self.phase;
 			if !eof && step > available {
 				return;
@@ -176,6 +183,7 @@ mod tests {
 				paused: Arc::new(AtomicBool::new(false)),
 				seek: Arc::new(AtomicU64::new(u64::MAX)),
 				volume: Arc::new(AtomicU32::new(0.5f32.to_bits())),
+				playback_rate: Arc::new(AtomicU32::new(1.0f32.to_bits())),
 				position: Arc::new(AtomicU64::new(0)),
 				eof: Arc::new(AtomicBool::new(false)),
 				failed: Arc::new(AtomicBool::new(false)),

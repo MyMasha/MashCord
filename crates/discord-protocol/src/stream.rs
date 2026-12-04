@@ -54,42 +54,72 @@ pub struct Deleted {
 	pub reason: Option<String>,
 }
 
-/// Viewer roster refresh for a stream; only the bounded viewer count is retained.
+/// Hard cap on retained stream viewer IDs per update; `count` still tracks the total.
+pub const MAX_STREAM_VIEWER_IDS: usize = 64;
+
+/// Bounded stream viewer summary from unofficial `STREAM_UPDATE` (`viewer_ids`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Viewers {
+	/// Total number of `viewer_ids`, saturating at `u16::MAX`.
+	pub count: u16,
+	/// Up to [`MAX_STREAM_VIEWER_IDS`] parsed non-zero viewer user IDs.
+	pub ids: Vec<Id>,
+}
+
+/// Viewer roster refresh for a stream; retains total count plus a bounded list of viewer IDs.
 #[derive(Deserialize)]
 pub struct Update {
 	pub stream_key: String,
-	/// Number of `viewer_ids`, saturating at `u16::MAX`; the IDs themselves are skipped.
-	#[serde(default, rename = "viewer_ids", deserialize_with = "count")]
-	pub viewers: u16,
+	#[serde(
+		default,
+		rename = "viewer_ids",
+		deserialize_with = "deserialize_viewers"
+	)]
+	pub viewers: Viewers,
 }
 
-fn count<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
-	struct Count;
-	impl<'de> serde::de::Visitor<'de> for Count {
-		type Value = u16;
+fn deserialize_viewers<'de, D: serde::Deserializer<'de>>(
+	deserializer: D,
+) -> Result<Viewers, D::Error> {
+	struct ViewerVisitor;
+	impl<'de> serde::de::Visitor<'de> for ViewerVisitor {
+		type Value = Viewers;
 		fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
 			f.write_str("a viewer ID list or null")
 		}
-		fn visit_unit<E>(self) -> Result<u16, E> {
-			Ok(0)
+		fn visit_unit<E>(self) -> Result<Viewers, E> {
+			Ok(Viewers::default())
 		}
-		fn visit_none<E>(self) -> Result<u16, E> {
-			Ok(0)
+		fn visit_none<E>(self) -> Result<Viewers, E> {
+			Ok(Viewers::default())
 		}
-		fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<u16, A::Error> {
+		fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Viewers, A::Error> {
 			let mut count = 0u16;
-			while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+			let mut ids = Vec::new();
+			while let Some(raw) = seq.next_element::<serde_json::Value>()? {
 				count = count.saturating_add(1);
+				if ids.len() < MAX_STREAM_VIEWER_IDS {
+					let parsed = match &raw {
+						serde_json::Value::String(text) => parse_id(text),
+						serde_json::Value::Number(num) => {
+							num.as_u64().filter(|id| *id != 0).map(Id)
+						}
+						_ => None,
+					};
+					if let Some(id) = parsed {
+						ids.push(id);
+					}
+				}
 			}
-			Ok(count)
+			Ok(Viewers { count, ids })
 		}
 	}
-	deserializer.deserialize_any(Count)
+	deserializer.deserialize_any(ViewerVisitor)
 }
 
 #[cfg(test)]
 mod tests {
-	use super::{Key, Update};
+	use super::{Key, MAX_STREAM_VIEWER_IDS, Update};
 	use model::Id;
 
 	#[test]
@@ -121,20 +151,32 @@ mod tests {
 	}
 
 	#[test]
-	fn viewer_count_skips_ids_and_tolerates_null() {
+	fn viewer_count_bounds_ids_and_tolerates_null() {
 		let update: Update = serde_json::from_str(
 			r#"{"stream_key":"guild:1:2:3","viewer_ids":["4","5"],"paused":false}"#,
 		)
 		.unwrap();
 		assert_eq!(
-			(update.stream_key.as_str(), update.viewers),
-			("guild:1:2:3", 2)
+			(
+				update.stream_key.as_str(),
+				update.viewers.count,
+				update.viewers.ids.as_slice()
+			),
+			("guild:1:2:3", 2, &[Id(4), Id(5)][..])
 		);
+		// Over-cap viewer lists retain total count while bounding stored IDs.
+		let many: Vec<String> = (1..=100).map(|i| format!(r#""{i}""#)).collect();
+		let payload = format!(r#"{{"stream_key":"k","viewer_ids":[{}]}}"#, many.join(","));
+		let capped: Update = serde_json::from_str(&payload).unwrap();
+		assert_eq!(capped.viewers.count, 100);
+		assert_eq!(capped.viewers.ids.len(), MAX_STREAM_VIEWER_IDS);
 		for data in [
 			r#"{"stream_key":"k","viewer_ids":null}"#,
 			r#"{"stream_key":"k"}"#,
 		] {
-			assert_eq!(serde_json::from_str::<Update>(data).unwrap().viewers, 0);
+			let parsed = serde_json::from_str::<Update>(data).unwrap();
+			assert_eq!(parsed.viewers.count, 0);
+			assert!(parsed.viewers.ids.is_empty());
 		}
 	}
 }

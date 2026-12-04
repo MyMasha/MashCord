@@ -1,6 +1,44 @@
 //! Inline controls only. The desktop owns downloading, decoding and the output device.
 use model::{Attachment, Id, Message};
 
+/// Minimum supported inline media playback rate.
+pub const MIN_PLAYBACK_SPEED: f32 = 0.25;
+/// Maximum supported inline media playback rate.
+pub const MAX_PLAYBACK_SPEED: f32 = 3.0;
+/// Cycle presets shown by the `MediaPlaybackSpeed` pill on inline audio/video players.
+pub const PLAYBACK_SPEED_STEPS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+
+/// Clamps a playback rate safely to `[0.25, 3.0]`, resetting non-finite values to `1.0`.
+pub fn clamp_playback_speed(speed: f32) -> f32 {
+	if speed.is_finite() {
+		speed.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+	} else {
+		1.0
+	}
+}
+
+/// Advances to the next preset in [`PLAYBACK_SPEED_STEPS`], wrapping back to `0.5x`.
+pub fn next_playback_speed(current: f32) -> f32 {
+	let current = clamp_playback_speed(current);
+	PLAYBACK_SPEED_STEPS
+		.iter()
+		.copied()
+		.find(|&step| step > current + 0.01)
+		.unwrap_or(PLAYBACK_SPEED_STEPS[0])
+}
+
+/// Formats a playback speed concisely (`"1x"`, `"1.25x"`, `"0.5x"`, `"3x"`).
+pub fn format_playback_speed(speed: f32) -> String {
+	let speed = clamp_playback_speed(speed);
+	if (speed - speed.round()).abs() < 0.005 {
+		format!("{}x", speed.round() as u32)
+	} else if (speed * 10.0 - (speed * 10.0).round()).abs() < 0.05 {
+		format!("{speed:.1}x")
+	} else {
+		format!("{speed:.2}x")
+	}
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum AudioState {
 	#[default]
@@ -16,6 +54,7 @@ pub enum AudioCommand {
 	Pause(bool),
 	Seek(f64),
 	Volume(f32),
+	Speed(f32),
 	Stop,
 }
 pub struct AudioUi {
@@ -26,6 +65,7 @@ pub struct AudioUi {
 	pub command: Option<AudioCommand>,
 	pub seen: bool,
 	pub volume: f32,
+	pub playback_speed: f32,
 }
 impl Default for AudioUi {
 	fn default() -> Self {
@@ -37,10 +77,16 @@ impl Default for AudioUi {
 			command: None,
 			seen: false,
 			volume: 1.0,
+			playback_speed: 1.0,
 		}
 	}
 }
 impl AudioUi {
+	pub fn set_playback_speed(&mut self, speed: f32) {
+		let clamped = clamp_playback_speed(speed);
+		self.playback_speed = clamped;
+		self.command = Some(AudioCommand::Speed(clamped));
+	}
 	pub fn stop(&mut self) {
 		self.active = None;
 		self.state = AudioState::Idle;
@@ -243,6 +289,13 @@ impl AudioUi {
 					}
 				});
 				ui.horizontal(|ui| {
+					let speed_enabled = crate::power_modules::enabled(
+						ui.ctx(),
+						model::PowerModuleId::MediaPlaybackSpeed,
+					);
+					if !speed_enabled && (self.playback_speed - 1.0).abs() > 0.005 {
+						self.set_playback_speed(1.0);
+					}
 					let position = if active { self.position } else { 0.0 };
 					let duration_label = if duration > 0.0 {
 						timestamp(duration)
@@ -262,9 +315,9 @@ impl AudioUi {
 						.size(11.0)
 						.color(colors.muted),
 					);
-					if !voice {
-						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-							ui.spacing_mut().item_spacing.x = 6.0;
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						ui.spacing_mut().item_spacing.x = 6.0;
+						if !voice {
 							ui.spacing_mut().slider_width = 52.0;
 							let volume = ui.add(
 								egui::Slider::new(&mut self.volume, 0.0..=1.0)
@@ -295,8 +348,64 @@ impl AudioUi {
 								16.0,
 								colors.muted,
 							);
-						});
-					}
+						}
+						if speed_enabled {
+							let label = format_playback_speed(self.playback_speed);
+							let boosted = (self.playback_speed - 1.0).abs() > 0.005;
+							let text_color = if boosted {
+								colors.accent_text
+							} else {
+								colors.text_strong
+							};
+							let galley = ui.painter().layout_no_wrap(
+								label.clone(),
+								egui::FontId::new(11.5, crate::design::medium_family(ui.ctx())),
+								text_color,
+							);
+							let pill_size = egui::vec2((galley.size().x + 14.0).max(36.0), 24.0);
+							let (pill_rect, pill_resp) =
+								ui.allocate_exact_size(pill_size, egui::Sense::click());
+							let fill = if boosted {
+								colors.accent
+							} else if pill_resp.hovered() {
+								colors.hover
+							} else {
+								colors.base
+							};
+							ui.painter().rect_filled(pill_rect, 12, fill);
+							if !boosted {
+								ui.painter().rect_stroke(
+									pill_rect,
+									12,
+									egui::Stroke::new(1.0, colors.border),
+									egui::StrokeKind::Inside,
+								);
+							}
+							ui.painter().galley(
+								pill_rect.center() - galley.size() * 0.5,
+								galley,
+								text_color,
+							);
+							pill_resp.widget_info(|| {
+								egui::WidgetInfo::labeled(
+									egui::Role::Button,
+									ui.is_enabled(),
+									format!("Playback speed {label}"),
+								)
+							});
+							let tip = format!(
+								"Playback speed: {label} (click to cycle, right-click to reset)"
+							);
+							let pill_resp = pill_resp
+								.on_hover_cursor(egui::CursorIcon::PointingHand)
+								.on_hover_text(tip);
+							if pill_resp.clicked() {
+								self.set_playback_speed(next_playback_speed(self.playback_speed));
+							} else if pill_resp.secondary_clicked() {
+								self.set_playback_speed(1.0);
+							}
+						}
+					});
 				});
 				match state {
 					AudioState::Loading => {
@@ -581,5 +690,36 @@ mod tests {
 		frame(&mut audio, vec![button(at(0.75), false)]);
 		let seconds = seek(&mut audio).expect("release commits the drag");
 		assert!((seconds - 2.25).abs() < 0.15, "{seconds}");
+	}
+
+	#[test]
+	fn playback_speed_clamping_cycling_and_command_emission() {
+		assert_eq!(clamp_playback_speed(0.0), MIN_PLAYBACK_SPEED);
+		assert_eq!(clamp_playback_speed(-2.0), MIN_PLAYBACK_SPEED);
+		assert_eq!(clamp_playback_speed(0.25), 0.25);
+		assert_eq!(clamp_playback_speed(3.0), 3.0);
+		assert_eq!(clamp_playback_speed(9.5), MAX_PLAYBACK_SPEED);
+		assert_eq!(clamp_playback_speed(f32::NAN), 1.0);
+		assert_eq!(clamp_playback_speed(f32::INFINITY), 1.0);
+
+		let mut rate = 0.5;
+		let mut seen = vec![rate];
+		for _ in 0..PLAYBACK_SPEED_STEPS.len() {
+			rate = next_playback_speed(rate);
+			seen.push(rate);
+		}
+		assert_eq!(seen, vec![0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 0.5]);
+		assert_eq!(format_playback_speed(1.0), "1x");
+		assert_eq!(format_playback_speed(1.25), "1.25x");
+		assert_eq!(format_playback_speed(1.5), "1.5x");
+		assert_eq!(format_playback_speed(3.0), "3x");
+
+		let mut audio = AudioUi::default();
+		audio.set_playback_speed(5.0);
+		assert_eq!(audio.playback_speed, 3.0);
+		assert!(matches!(audio.command.take(), Some(AudioCommand::Speed(s)) if s == 3.0));
+		audio.set_playback_speed(0.1);
+		assert_eq!(audio.playback_speed, 0.25);
+		assert!(matches!(audio.command.take(), Some(AudioCommand::Speed(s)) if s == 0.25));
 	}
 }

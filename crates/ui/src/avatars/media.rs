@@ -260,9 +260,139 @@ enum StandIn {
 	Label,
 }
 
+/// Non-destructive orientation transform applied purely via UV coordinates in [`egui::Mesh`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ImageTransform {
+	/// Clockwise 90-degree rotation quarter-turns (`0..4`).
+	pub quarter_turns: u8,
+	/// Horizontal mirror in display space.
+	pub flip_h: bool,
+	/// Vertical mirror in display space.
+	pub flip_v: bool,
+}
+
+impl ImageTransform {
+	pub fn rotate_cw(&mut self) {
+		self.quarter_turns = (self.quarter_turns + 1) % 4;
+	}
+
+	pub fn toggle_flip_h(&mut self) {
+		self.flip_h = !self.flip_h;
+	}
+
+	pub fn toggle_flip_v(&mut self) {
+		self.flip_v = !self.flip_v;
+	}
+
+	pub fn is_identity(self) -> bool {
+		self.quarter_turns.is_multiple_of(4) && !self.flip_h && !self.flip_v
+	}
+
+	pub fn swaps_axes(self) -> bool {
+		self.quarter_turns % 2 == 1
+	}
+
+	/// UV coordinates for `[top-left, top-right, bottom-right, bottom-left]` screen quad corners.
+	pub fn uv_corners(self) -> [egui::Pos2; 4] {
+		let mut uvs = match self.quarter_turns % 4 {
+			0 => [
+				egui::pos2(0.0, 0.0),
+				egui::pos2(1.0, 0.0),
+				egui::pos2(1.0, 1.0),
+				egui::pos2(0.0, 1.0),
+			],
+			1 => [
+				egui::pos2(0.0, 1.0),
+				egui::pos2(0.0, 0.0),
+				egui::pos2(1.0, 0.0),
+				egui::pos2(1.0, 1.0),
+			],
+			2 => [
+				egui::pos2(1.0, 1.0),
+				egui::pos2(0.0, 1.0),
+				egui::pos2(0.0, 0.0),
+				egui::pos2(1.0, 0.0),
+			],
+			_ => [
+				egui::pos2(1.0, 0.0),
+				egui::pos2(1.0, 1.0),
+				egui::pos2(0.0, 1.0),
+				egui::pos2(0.0, 0.0),
+			],
+		};
+		if self.flip_h {
+			uvs.swap(0, 1);
+			uvs.swap(3, 2);
+		}
+		if self.flip_v {
+			uvs.swap(0, 3);
+			uvs.swap(1, 2);
+		}
+		uvs
+	}
+
+	/// Maps a normalized `(sx, sy)` screen position in `[0, 1]^2` to texture UV coordinates.
+	pub fn sample_uv(self, sx: f32, sy: f32) -> egui::Pos2 {
+		let [tl, tr, br, bl] = self.uv_corners();
+		let sx = sx.clamp(0.0, 1.0);
+		let sy = sy.clamp(0.0, 1.0);
+		let top = tl.lerp(tr, sx);
+		let bottom = bl.lerp(br, sx);
+		top.lerp(bottom, sy)
+	}
+}
+
+/// Paints `texture` fitted inside `rect` using rotated/flipped UV coordinates in an [`egui::Mesh`].
+fn paint_texture_mesh(
+	ui: &egui::Ui,
+	texture: &TextureHandle,
+	rect: egui::Rect,
+	transform: ImageTransform,
+	tint: Color32,
+) -> egui::Rect {
+	let rect = egui::emath::GuiRounding::round_to_pixels(rect, ui.pixels_per_point());
+	let mut source = texture.resolution_vec2();
+	if transform.swaps_axes() {
+		source = egui::vec2(source.y, source.x);
+	}
+	if source.x <= 0.0 || source.y <= 0.0 {
+		return rect;
+	}
+	let scale = (rect.width() / source.x).min(rect.height() / source.y);
+	let fitted = egui::Rect::from_center_size(rect.center(), source * scale);
+	let [uv_tl, uv_tr, uv_br, uv_bl] = transform.uv_corners();
+	let mut mesh = egui::Mesh::with_texture(texture.id());
+	mesh.vertices.extend_from_slice(&[
+		egui::epaint::Vertex {
+			pos: fitted.left_top(),
+			uv: uv_tl,
+			color: tint,
+		},
+		egui::epaint::Vertex {
+			pos: fitted.right_top(),
+			uv: uv_tr,
+			color: tint,
+		},
+		egui::epaint::Vertex {
+			pos: fitted.right_bottom(),
+			uv: uv_br,
+			color: tint,
+		},
+		egui::epaint::Vertex {
+			pos: fitted.left_bottom(),
+			uv: uv_bl,
+			color: tint,
+		},
+	]);
+	mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+	ui.painter().add(egui::Shape::mesh(mesh));
+	fitted
+}
+
 pub(crate) struct Shown {
 	pub response: egui::Response,
 	pub quality: Quality,
+	pub texture: Option<egui::TextureId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1161,7 +1291,16 @@ impl Avatars {
 			..Default::default()
 		};
 		!matches!(
-			self.paint_media(ui, &media, rect, native, demo, Surface::Tile),
+			self.paint_media(
+				ui,
+				&media,
+				rect,
+				native,
+				demo,
+				Surface::Tile,
+				ImageTransform::default(),
+			)
+			.0,
 			Quality::Placeholder { .. }
 		)
 	}
@@ -1205,6 +1344,25 @@ impl Avatars {
 		demo: bool,
 		surface: Surface,
 	) -> Shown {
+		self.show_media_transformed(
+			ui,
+			media,
+			max_size,
+			demo,
+			surface,
+			ImageTransform::default(),
+		)
+	}
+
+	pub(crate) fn show_media_transformed(
+		&mut self,
+		ui: &mut egui::Ui,
+		media: &model::EmbedMedia,
+		max_size: egui::Vec2,
+		demo: bool,
+		surface: Surface,
+		transform: ImageTransform,
+	) -> Shown {
 		let viewer = surface == Surface::Viewer;
 		let bound = surface.point_limit();
 		let max_size = egui::vec2(
@@ -1213,11 +1371,14 @@ impl Avatars {
 		);
 		let native = (media.width > 0 && media.height > 0)
 			.then(|| [media.width.min(16384), media.height.min(16384)]);
-		let original = self
+		let mut original = self
 			.media_dimensions(media)
 			.map_or(egui::vec2(320.0, 180.0), |[width, height]| {
 				egui::vec2(width as f32, height as f32)
 			});
+		if transform.swaps_axes() {
+			original = egui::vec2(original.y, original.x);
+		}
 		let scale = (max_size.x / original.x).min(max_size.y / original.y).min(
 			if surface.allows_upscale() || native.is_none() {
 				f32::INFINITY
@@ -1231,10 +1392,10 @@ impl Avatars {
 			(original * scale).max(egui::vec2(1.0, 1.0))
 		};
 		let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-		let quality = if ui.is_rect_visible(rect) {
-			self.paint_media(ui, media, rect, native, demo, surface)
+		let (quality, texture) = if ui.is_rect_visible(rect) {
+			self.paint_media(ui, media, rect, native, demo, surface, transform)
 		} else {
-			Quality::Placeholder { failed: false }
+			(Quality::Placeholder { failed: false }, None)
 		};
 		let label = if viewer && quality == Quality::Upgrading {
 			"Embedded image, loading full quality"
@@ -1243,9 +1404,14 @@ impl Avatars {
 		};
 		response
 			.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, ui.is_enabled(), label));
-		Shown { response, quality }
+		Shown {
+			response,
+			quality,
+			texture,
+		}
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	fn paint_media(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -1254,7 +1420,8 @@ impl Avatars {
 		native: Option<[u32; 2]>,
 		demo: bool,
 		surface: Surface,
-	) -> Quality {
+		transform: ImageTransform,
+	) -> (Quality, Option<egui::TextureId>) {
 		let cover = surface.covers();
 		let viewer = surface == Surface::Viewer;
 		let radius = if cover { 8 } else { 5 };
@@ -1265,7 +1432,7 @@ impl Avatars {
 			if surface != Surface::Tile {
 				self.paint_stand_in(ui, media, rect, radius, cover, demo, false);
 			}
-			return Quality::Placeholder { failed: true };
+			return (Quality::Placeholder { failed: true }, None);
 		};
 		let now = Instant::now();
 		let pass = ui.ctx().cumulative_pass_nr();
@@ -1273,7 +1440,11 @@ impl Avatars {
 		let ppp = ui.ctx().pixels_per_point();
 		let needed = match native {
 			Some([width, height]) => {
-				let (width, height) = (width as f32, height as f32);
+				let (width, height) = if transform.swaps_axes() {
+					(height as f32, width as f32)
+				} else {
+					(width as f32, height as f32)
+				};
 				let (x, y) = (rect.width() / width, rect.height() / height);
 				width.max(height) * if cover { x.max(y) } else { x.min(y) } * ppp
 			}
@@ -1335,15 +1506,15 @@ impl Avatars {
 			None if loading => 1.0,
 			None => 0.0,
 		};
+		let paint_one = |ui: &egui::Ui, tex: &TextureHandle, tint: Color32| {
+			if transform.is_identity() {
+				paint_texture(ui, tex, rect, radius, cover, tint)
+			} else {
+				paint_texture_mesh(ui, tex, rect, transform, tint)
+			}
+		};
 		let painted = match &base {
-			Some(texture) => Some(paint_texture(
-				ui,
-				texture,
-				rect,
-				radius,
-				cover,
-				Color32::WHITE,
-			)),
+			Some(texture) => Some(paint_one(ui, texture, Color32::WHITE)),
 			None if surface == Surface::Tile => None,
 			None => {
 				let failed = choice.quality == Quality::Placeholder { failed: true };
@@ -1364,17 +1535,14 @@ impl Avatars {
 			);
 		}
 		if let Some((texture, progress)) = &fade {
-			paint_texture(
-				ui,
-				texture,
-				rect,
-				radius,
-				cover,
-				Color32::WHITE.gamma_multiply(*progress),
-			);
+			paint_one(ui, texture, Color32::WHITE.gamma_multiply(*progress));
 			ui.ctx().request_repaint();
 		}
-		choice.quality
+		let active_texture = fade
+			.as_ref()
+			.map(|(t, _)| t.id())
+			.or_else(|| base.as_ref().map(TextureHandle::id));
+		(choice.quality, active_texture)
 	}
 
 	#[allow(clippy::too_many_arguments)]

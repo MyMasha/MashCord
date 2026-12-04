@@ -577,6 +577,8 @@ pub struct MessagingUi {
 	pub voice_output: Option<String>,
 	pub voice_gain: VoiceGain,
 	voice_user_volumes: Option<Box<[(u64, u16); 64]>>,
+	/// Bounded voice join/leave/switch/mute/deafen log for `PowerModuleId::VoiceChannelLog`.
+	voice_channel_log: voice::VoiceChannelLogState,
 	/// Speakers silenced on this device only; never sent to Discord.
 	voice_user_muted: Vec<u64>,
 	pub voice_refresh_devices: bool,
@@ -2715,6 +2717,76 @@ impl MessagingUi {
 									self.mute_toggle_with_settings(ui, state, commands, true);
 									ui.add_space(4.0);
 									self.mute_toggle_with_settings(ui, state, commands, false);
+									if self
+										.power_modules
+										.is_enabled(model::PowerModuleId::GameActivityToggle)
+									{
+										let active = self.share_game_activity;
+										let (btn_rect, btn_resp) = ui.allocate_exact_size(
+											egui::Vec2::splat(28.0),
+											egui::Sense::click(),
+										);
+										let hovered = btn_resp.hovered() || btn_resp.has_focus();
+										if hovered {
+											ui.painter().rect_filled(btn_rect, 6, colors.hover);
+										}
+										if btn_resp.has_focus() {
+											ui.painter().rect_stroke(
+												btn_rect.expand(1.0),
+												6,
+												egui::Stroke::new(1.5, colors.accent),
+												egui::StrokeKind::Inside,
+											);
+										}
+										let icon_rect = egui::Rect::from_center_size(
+											btn_rect.center(),
+											egui::Vec2::splat(18.0),
+										);
+										let tint = if active {
+											colors.text_strong
+										} else {
+											colors.danger
+										};
+										icons::paint(
+											ui.painter(),
+											icons::Icon::GameController,
+											icon_rect,
+											tint,
+										);
+										if !active {
+											ui.painter().line_segment(
+												[
+													icon_rect.left_top() + egui::vec2(2.0, 2.0),
+													icon_rect.right_bottom() - egui::vec2(2.0, 2.0),
+												],
+												egui::Stroke::new(2.0, colors.danger),
+											);
+										}
+										let label = if active {
+											"Disable game activity sharing"
+										} else {
+											"Enable game activity sharing"
+										};
+										btn_resp.widget_info(|| {
+											egui::WidgetInfo::selected(
+												egui::Role::Button,
+												true,
+												active,
+												label,
+											)
+										});
+										if btn_resp
+											.on_hover_cursor(egui::CursorIcon::PointingHand)
+											.on_hover_text(if active {
+												"Game Activity: Sharing (click to hide)"
+											} else {
+												"Game Activity: Hidden (click to share)"
+											})
+											.clicked()
+										{
+											self.share_game_activity = !active;
+										}
+									}
 									ui.with_layout(
 										egui::Layout::left_to_right(egui::Align::Center),
 										|ui| {
@@ -6922,6 +6994,8 @@ impl MessagingUi {
 				ctx.request_repaint();
 			}
 		}
+		self.record_voice_channel_log(state);
+		self.show_voice_channel_log_dialog(&ctx);
 		let message_logger_on = self
 			.power_modules
 			.is_enabled(model::PowerModuleId::MessageLogger);

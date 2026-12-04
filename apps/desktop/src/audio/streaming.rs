@@ -47,6 +47,12 @@ impl Playback {
 			self.rebuffering = false;
 		}
 		let volume = f32::from_bits(gate.volume.load(Ordering::Acquire));
+		let raw_speed = f32::from_bits(gate.playback_rate.load(Ordering::Acquire));
+		let speed = if raw_speed.is_finite() {
+			raw_speed.clamp(0.25, 3.0)
+		} else {
+			1.0
+		};
 		for output in data.chunks_exact_mut(output_channels) {
 			// Observe EOF before reading the queue, so its final frames are visible before ending.
 			let eof = self.eof.load(Ordering::Acquire);
@@ -92,7 +98,7 @@ impl Playback {
 				output[0] = T::from_sample(stereo[0]);
 				output[1] = T::from_sample(stereo[1]);
 			}
-			let step = f64::from(self.rate) / f64::from(output_rate);
+			let step = (f64::from(self.rate) / f64::from(output_rate)) * f64::from(speed);
 			self.phase += step;
 			self.position += step;
 			gate.position_frames

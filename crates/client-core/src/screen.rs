@@ -219,8 +219,12 @@ pub enum Event {
 		reason: Option<&'static str>,
 	},
 	Failed(&'static str),
-	/// Discord's latest viewer count for this device's own stream (unofficial `STREAM_UPDATE`).
-	Viewers(u16),
+	/// Discord's latest viewer count and bounded viewer IDs for this device's own stream
+	/// (unofficial `STREAM_UPDATE`).
+	Viewers {
+		count: u16,
+		ids: Vec<Id>,
+	},
 }
 impl Event {
 	pub(crate) fn bytes(&self) -> usize {
@@ -229,6 +233,7 @@ impl Event {
 				token.as_ref().map_or(0, voice::Secret::bytes)
 					+ endpoint.as_ref().map_or(0, String::capacity)
 			}
+			Self::Viewers { ids, .. } => ids.capacity() * size_of::<Id>(),
 			_ => 0,
 		}
 	}

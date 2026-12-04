@@ -2,6 +2,30 @@
 use crate::{Frame, crypto::MAX_PARTICIPANTS, jitter::Jitter};
 use opus2::{Channels, Decoder};
 
+/// Hard ceiling for per-user playback volume boost (500% = 5.0x linear gain).
+pub const MAX_USER_VOLUME_PERCENT: u16 = model::power_modules::MAX_VOLUME_BOOSTER_PERCENT;
+/// Amplitude knee where the soft-clipping limiter begins smoothly saturating boosted audio.
+const SOFT_LIMIT_KNEE: f32 = 0.9;
+
+/// Smooth C1-continuous soft-knee limiter above [`SOFT_LIMIT_KNEE`] amplitude (`tanh` saturation).
+/// Preserves samples within `[-0.9, 0.9]` untouched and smoothly bounds boosted peaks to `[-1.0, 1.0]`
+/// without harsh digital clipping.
+#[inline]
+pub fn soft_limit_sample(sample: f32) -> f32 {
+	if !sample.is_finite() {
+		return 0.0;
+	}
+	let abs = sample.abs();
+	if abs <= SOFT_LIMIT_KNEE {
+		sample
+	} else {
+		let headroom = 1.0 - SOFT_LIMIT_KNEE;
+		let excess = (abs - SOFT_LIMIT_KNEE) / headroom;
+		let limited = SOFT_LIMIT_KNEE + headroom * excess.tanh();
+		limited.clamp(0.0, 1.0).copysign(sample)
+	}
+}
+
 struct Speaker {
 	user: u64,
 	ssrc: u32,
@@ -87,14 +111,18 @@ impl Mixer {
 		let mut output = [0.0; 960];
 		let mut active = false;
 		let mut heard = false;
+		let mut boosted = false;
 		for speaker in &mut self.speakers {
 			let gain = f32::from(
 				volumes
 					.iter()
 					.take(64)
 					.find(|(user, _)| *user == speaker.user)
-					.map_or(100, |(_, percent)| (*percent).min(200)),
+					.map_or(100, |(_, percent)| (*percent).min(MAX_USER_VOLUME_PERCENT)),
 			) / 100.0;
+			if gain > 1.0 {
+				boosted = true;
+			}
 			let mut energy = 0.0;
 			let mut filled = 0;
 			let mut decoded = 0;
@@ -145,10 +173,15 @@ impl Mixer {
 			}
 			speaker.activity = crate::activity::hold(energy, speaker.activity);
 		}
-		// ponytail: hard limiting bounds simultaneous speakers; add a soft limiter if clipping is audible.
-		output
-			.iter_mut()
-			.for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+		if boosted {
+			output
+				.iter_mut()
+				.for_each(|sample| *sample = soft_limit_sample(*sample));
+		} else {
+			output
+				.iter_mut()
+				.for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+		}
 		(active.then_some(output), heard)
 	}
 }
@@ -213,7 +246,7 @@ mod tests {
 				(vec![(1, 200), (2, 0)], 0.2),
 				(vec![(1, 0), (2, 0)], 0.0),
 				(vec![(99, 0)], 0.3),
-				(vec![(1, u16::MAX)], 0.4),
+				(vec![(1, u16::MAX)], 0.7),
 			] {
 				for speaker in &mut mixer.speakers {
 					speaker.pcm.fill(speaker.user as f32 * 0.1);
@@ -241,6 +274,46 @@ mod tests {
 					.all(|s| *s == 1.0)
 			);
 		}
+	}
+
+	#[test]
+	fn soft_limiter_bounds_boosted_samples_without_harsh_clipping() {
+		// Unity and below-knee samples pass through transparently.
+		for sample in [-0.9, -0.5, 0.0, 0.45, 0.9] {
+			assert_eq!(soft_limit_sample(sample), sample);
+		}
+		// Non-finite samples sanitize safely to silence.
+		for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+			assert_eq!(soft_limit_sample(sample), 0.0);
+		}
+		// Above the 0.9 knee, saturation is smooth, monotonic, symmetric and stays inside [-1.0, 1.0].
+		let a = soft_limit_sample(0.95);
+		let b = soft_limit_sample(1.05);
+		let c = soft_limit_sample(2.0);
+		assert!(0.9 < a && a < b && b < c && c <= 1.0);
+		assert!(
+			b < 1.0,
+			"moderate boost must saturate softly, not hard-clip"
+		);
+		assert!((soft_limit_sample(-1.05) + b).abs() < 1e-6);
+
+		// End-to-end 500% boost through Mixer::pop_with_volumes smoothly bounds peaks.
+		let mut mixer = Mixer::default();
+		mixer.announce(1, 11).unwrap();
+		for (i, sample) in mixer.speakers[0].pcm[..960].iter_mut().enumerate() {
+			*sample = ((i as f32 * 0.05).sin()) * 0.35;
+		}
+		mixer.speakers[0].offset = 0;
+		mixer.speakers[0].length = 960;
+		let frame = mixer.pop_with_volumes(&[(1, 500)]).0.unwrap();
+		assert!(
+			frame
+				.iter()
+				.all(|sample| sample.is_finite() && (-1.0..=1.0).contains(sample))
+		);
+		// Peak input 0.35 * 5.0 = 1.75 should engage the soft knee above 0.9 without exceeding 1.0.
+		let peak = frame.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+		assert!(peak > 0.95 && peak <= 1.0, "peak={peak}");
 	}
 	#[test]
 	fn short_packets_fill_realtime_ticks_without_silence_or_reorder_starvation() {
