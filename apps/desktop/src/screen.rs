@@ -375,12 +375,14 @@ impl Screen {
 		{
 			self.stop();
 		}
+		// An active share's media socket is independent of the Gateway (like camera), so a
+		// transient Gateway disconnect/resume must not stop it as a permission removal.
 		if let Some(context) = self
 			.pending
 			.as_ref()
 			.map(|pending| pending.context)
 			.or_else(|| self.live.as_ref().map(|live| live.context))
-			&& !state.can_stream(context.channel)
+			&& !state.has_stream_access(context.channel)
 		{
 			self.fail("Screen-share permission was removed; stopping sharing");
 		}
@@ -887,5 +889,109 @@ mod tests {
 		);
 		assert!(screen.closing.is_none());
 		assert!(!ui.screen.busy);
+	}
+
+	#[test]
+	fn transient_gateway_disconnect_preserves_screen_share_until_permission_revoked() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		let channel = Id(25);
+		let mut role = state.permissions.guilds[&Id(10)].roles.as_ref().unwrap()[0].clone();
+		role.bits |= model::permissions::STREAM;
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: Event::Permissions(client_core::permissions::Event::Role {
+				guild: Id(10),
+				role: role.clone(),
+			}),
+		});
+		state.start_call(channel, false).unwrap();
+		let active = state.voice.active.as_mut().unwrap();
+		active.phase = voice::Phase::Connected;
+		let request = active.request;
+		let context = Context {
+			generation: state.generation,
+			channel,
+			request,
+			stream_request: 1,
+		};
+		let mut screen = Screen {
+			pending: Some(Pending {
+				rtc: None,
+				server: None,
+				..pending(
+					context,
+					Settings {
+						source: screen::SourceId::Display(1),
+						width: 1280,
+						height: 720,
+						fps: 30,
+						cursor: true,
+						audio: false,
+					},
+				)
+			}),
+			..Screen::default()
+		};
+		let mut ui = ui::MessagingUi::default();
+		let identity = Identity::generate();
+		let generation = state.generation;
+		let call = || Call {
+			generation,
+			channel,
+			request,
+			user: Id(1),
+			peer: None,
+			session: "synthetic-session",
+			identity: identity.clone(),
+		};
+
+		// Transient Gateway disconnect must not kill the share as a permission removal.
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: Event::Disconnected,
+		});
+		assert!(!state.gateway_connected);
+		assert!(!state.can_stream(channel));
+		assert!(state.has_stream_access(channel));
+		assert!(
+			screen
+				.poll(&runtime, &state, &mut ui, &ctx, Some(call()))
+				.is_none()
+		);
+		assert!(screen.pending.is_some());
+		assert!(screen.closing.is_none());
+
+		// Gateway resume restores new-share eligibility cleanly.
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: Event::Resumed,
+		});
+		assert!(state.can_stream(channel));
+
+		// Actual STREAM permission revocation still stops sharing immediately.
+		role.bits &= !model::permissions::STREAM;
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: Event::Permissions(client_core::permissions::Event::Role {
+				guild: Id(10),
+				role,
+			}),
+		});
+		assert!(!state.has_stream_access(channel));
+		assert!(matches!(
+			screen.poll(&runtime, &state, &mut ui, &ctx, Some(call())),
+			Some(Command::Voice(voice::Command::StopStream {
+				stream_request: 1,
+				..
+			}))
+		));
+		assert!(screen.pending.is_none());
+		assert!(ui.screen.status.contains("permission"));
 	}
 }

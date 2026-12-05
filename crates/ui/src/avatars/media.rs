@@ -19,11 +19,11 @@ pub const MAX_FRAMES: usize = 240;
 const SIZING: [&str; 7] = [
 	"width", "height", "size", "format", "quality", "animated", "fit",
 ];
-const INLINE_STILL_BYTES: usize = 96 * 1024 * 1024;
-const INLINE_STILLS: usize = 384;
-const INLINE_FRAME_BYTES: usize = 128 * 1024 * 1024;
-const INLINE_ANIMATIONS: usize = 96;
-const VIEWER_BYTES: usize = 128 * 1024 * 1024;
+const INLINE_STILL_BYTES: usize = 48 * 1024 * 1024;
+const INLINE_STILLS: usize = 160;
+const INLINE_FRAME_BYTES: usize = 56 * 1024 * 1024;
+const INLINE_ANIMATIONS: usize = 32;
+const VIEWER_BYTES: usize = 64 * 1024 * 1024;
 const SLOTS: usize = 2048;
 const CANONICAL: usize = 4096;
 const HELD: usize = 4;
@@ -31,7 +31,7 @@ const ATTEMPTS: usize = 8;
 const FADE: Duration = Duration::from_millis(150);
 const DIM: f32 = 48.0;
 // Keep recent scroll-back cheap without retaining a day's inline image textures.
-const IDLE_TEXTURES: Duration = Duration::from_secs(60);
+const IDLE_TEXTURES: Duration = Duration::from_secs(30);
 
 /// Scale `width`×`height` so the longer side is at most `edge`, never upscaling.
 pub fn fit_edge(width: u32, height: u32, edge: u32) -> (u32, u32) {
@@ -126,8 +126,8 @@ impl Lane {
 	/// Decoded frame budget for one animation in this lane.
 	pub const fn frame_bytes(self) -> usize {
 		match self {
-			Self::Inline => 40 * 1024 * 1024,
-			Self::Viewer => 96 * 1024 * 1024,
+			Self::Inline => 28 * 1024 * 1024,
+			Self::Viewer => 48 * 1024 * 1024,
 		}
 	}
 }
@@ -909,24 +909,28 @@ impl MediaLibrary {
 	/// Inline animations not played for `IDLE_FRAMES` (scrolled away, or shown in an unfocused
 	/// window) fall back to their still, freeing the decoded frames and playback texture. The
 	/// frames are requested again once the rendition can play. Entire inline renditions expire
-	/// after a minute without painting, even when the still pool has not filled.
-	pub(super) fn release_idle(&mut self, now: Instant) {
+	/// after `IDLE_TEXTURES` without painting, even when the still pool has not filled.
+	pub(super) fn release_idle(&mut self, now: Instant) -> bool {
+		let mut released = false;
 		for slot in self.slots.values_mut() {
 			slot.held.retain_mut(|held| {
 				if held.lane != Lane::Inline {
 					return true;
 				}
 				if now.saturating_duration_since(held.painted) >= IDLE_TEXTURES {
+					released = true;
 					return false;
 				}
 				if let Pixels::Playing { still, animation } = &held.pixels
 					&& now.saturating_duration_since(animation.played) >= super::IDLE_FRAMES
 				{
 					held.pixels = Pixels::Still(still.clone());
+					released = true;
 				}
 				true
 			});
 		}
+		released
 	}
 	pub(super) fn next_release(&self) -> Option<Instant> {
 		self.slots

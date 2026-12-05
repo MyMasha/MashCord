@@ -1,5 +1,32 @@
 # Performance findings
 
+## CPU, GPU, and RAM footprint optimizations — December 5, 2026
+
+Compared baseline `ce1d931` (`main`) with branch `perf/reduce-cpu-gpu-ram-footprint` using pinned
+Rust 1.99.1 and locked dependencies on Ubuntu 24.04 x86-64 (2 vCPU, 7.8 GiB RAM). Standard
+voice-enabled release packages were built with `cargo xtask package --format dir` and compressed
+with deterministic gzip (`tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner | gzip -n`).
+
+| Metric / method | Baseline `ce1d931` | After | Delta |
+| --- | ---: | ---: | ---: |
+| Release executable (`dist/mashcord`) | 178,020,408 B | 178,017,848 B | −2,560 B (−0.001%) |
+| Installed payload (`dist/linux-root`, `du -sb`) | 182,743,948 B | 182,741,388 B | −2,560 B (−0.001%) |
+| Compressed package (deterministic `tar.gz`) | 86,943,454 B | 86,942,046 B | −1,408 B (−0.002%) |
+| `animation_memory_workload` peak retained (`--release`) | 111.7 MiB | 44.7 MiB | −67.0 MiB (−60.0%) |
+| `animation_memory_workload` peak RSS (`--release`) | 144.2 MiB | 81.2 MiB | −63.0 MiB (−43.7%) |
+| `animation_memory_workload` settled retained (`--release`) | 46.3 MiB | 44.7 MiB | −1.6 MiB (−3.5%) |
+| `animation_memory_workload` settled RSS (`--release`) | 144.2 MiB | 81.2 MiB | −63.0 MiB (−43.7%) |
+| `idle_artwork_workload` peak / settled (`--release`) | 2,097,152 B / 0 B | 2,097,152 B / 0 B | 0 B |
+
+Configured pool ceilings (limits, not runtime measurements):
+
+- `ui::avatars`: `ANIMATION_BYTES` 128 → 48 MiB (`ANIMATIONS` 128 → 48), `TEXTURE_BYTES` 64 → 32 MiB (`TEXTURES` 512 → 320), `EMOJI_TEXTURE_BYTES` 16 → 8 MiB (`EMOJI_TEXTURES` 1024 → 512), `SOURCE_BYTES` 48 → 8 MiB, `FIT_BYTES` 16 → 8 MiB, `IDLE_FRAMES` 5 s → 3 s, `IDLE_TEXTURES` 60 s → 30 s, `ANIMATION_INTERVAL` 16 ms → 33 ms (30 FPS cap), animated frames skip UI-thread CPU resampling in `coverage()`.
+- `ui::avatars::media`: `INLINE_STILL_BYTES` 96 → 48 MiB, `INLINE_FRAME_BYTES` 128 → 56 MiB (`Lane::Inline::frame_bytes` 40 → 28 MiB), `VIEWER_BYTES` 128 → 64 MiB (`Lane::Viewer::frame_bytes` 96 → 48 MiB), `IDLE_TEXTURES` 60 s → 30 s.
+- `desktop::avatars` / `desktop::watch` / `desktop::gpu_video`: `RESULT_BYTES` 128 → 64 MiB, `Cosmetic::Effect` 64 → 32 MiB, per-stream `DECODED_BUDGET` 128 → 64 MiB (`MAX_PENDING_PICTURES` 8 → 4), `MAX_VIDEO_MIPS` 4 → 2 (1 mipmap render pass per video frame instead of 3).
+- Hot-path CPU/RAM: thread-local epoch-keyed palette/style caches in `ui::design` + `ui::css_theme`, thread-local `ctx` caches in `ui::icons` / `ui::power_modules` / `ui::interface_tweaks`, dropped permanent 1.75 MiB `icons::SOURCE` `OnceLock<ColorImage>`, deduplicated startup `extensions::starters()`, Windows `HeapCompact` periodic + post-eviction trimming in `platform::memory`, gated off-screen typing repaints and capped `steady_refresh_rate` floor at 15 ms.
+
+Limitations: Windows Task Manager live CPU/GPU/RAM telemetry, DX12 GPU utilization, and live Discord session/video playback were not measured on this headless Linux x86-64 host.
+
 ## AI voice noise suppression (`mashcord-noise-suppressor` — DeepFilterNet3 + RNNoise)
 
 Measured on Linux x86-64 (2 vCPU Intel Xeon @ 2.30 GHz, 7.8 GiB RAM) using Rust 1.99.1 `--release`

@@ -119,7 +119,9 @@ fn fs_mip(in: Varyings) -> @location(0) vec4<f32> {
 }
 ";
 
-const MAX_VIDEO_MIPS: u32 = 4;
+// Two mip levels (full + half) preserve clean downscaling for multi-stream tiles while cutting
+// extra per-frame GPU mipmap render passes from 3 down to 1 and reducing VRAM overhead.
+const MAX_VIDEO_MIPS: u32 = 2;
 
 fn video_mip_count(size: (u32, u32)) -> u32 {
 	let min_edge = size.0.min(size.1).max(1);

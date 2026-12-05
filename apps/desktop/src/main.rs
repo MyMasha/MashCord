@@ -4016,11 +4016,9 @@ impl Desktop {
 					self.messaging.discord_activity_sharing,
 					self.messaging.discord_activity_sharing_busy,
 					self.messaging.discord_activity_sharing_retry,
-				) || previous
-			!= (
-				self.messaging.own_game.clone(),
-				self.messaging.game_activity_status,
-			) {
+				) || previous.0 != self.messaging.own_game
+			|| previous.1 != self.messaging.game_activity_status
+		{
 			ctx.request_repaint();
 		}
 	}
@@ -6943,7 +6941,9 @@ impl eframe::App for Desktop {
 					&& input.viewport().minimized != Some(true)
 					&& input.viewport().occluded != Some(true)
 			}) {
-			ctx.request_repaint_after(self.frame_period().unwrap_or(Duration::from_millis(16)) / 2);
+			let interval = (self.frame_period().unwrap_or(Duration::from_millis(16)) / 2)
+				.max(Duration::from_millis(15));
+			ctx.request_repaint_after(interval);
 		}
 	}
 	fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -7107,13 +7107,28 @@ impl eframe::App for Desktop {
 			}
 		}
 		// Offline fixtures may stage a synthetic attachment without any upload selection.
-		if !self.state.demo || self.uploads.selection().is_some() {
-			self.messaging.attachment = self
-				.uploads
-				.selection()
-				.map(|(name, size)| (name.to_owned(), size));
-			self.messaging.attachment_previews = self.uploads.previews();
-			self.messaging.attachment_files = self.uploads.staged_files();
+		let upload_selection = self.uploads.selection();
+		if !self.state.demo || upload_selection.is_some() {
+			if let Some((name, size)) = upload_selection {
+				if self
+					.messaging
+					.attachment
+					.as_ref()
+					.is_none_or(|(prev_name, prev_size)| prev_name != name || *prev_size != size)
+				{
+					self.messaging.attachment = Some((name.to_owned(), size));
+				}
+				self.messaging.attachment_previews = self.uploads.previews();
+				self.messaging.attachment_files = self.uploads.staged_files();
+			} else {
+				self.messaging.attachment = None;
+				if !self.messaging.attachment_previews.is_empty() {
+					self.messaging.attachment_previews.clear();
+				}
+				if !self.messaging.attachment_files.is_empty() {
+					self.messaging.attachment_files.clear();
+				}
+			}
 		}
 		self.messaging
 			.external_upload
@@ -7770,6 +7785,9 @@ impl eframe::App for Desktop {
 				{
 					self.messaging.accept_avatar(&ctx, key, None);
 				}
+			}
+			if self.messaging.take_avatar_memory_released() {
+				platform::memory::release_freed_memory();
 			}
 			// Idle frames are freed, and stalled image placeholders give way to fallback art, on a
 			// pass, so an otherwise idle window wakes once for them.

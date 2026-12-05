@@ -307,6 +307,7 @@ pub struct MessagingUi {
 	/// Native Rust "Modules & Tweaks" configuration published each frame.
 	power_modules: std::sync::Arc<model::PowerModulesConfig>,
 	power_modules_changed: bool,
+	last_reduced_motion: Option<bool>,
 	message_logger_modal: message_logger_ui::MessageLoggerModal,
 	clear_message_logs_requested: bool,
 	poll_creator: polls::Creator,
@@ -1514,6 +1515,10 @@ impl MessagingUi {
 	}
 	pub fn take_avatar_requests(&mut self) -> Vec<String> {
 		self.avatars.take_requests()
+	}
+	/// Returns true once after idle avatar/media animations or textures were released.
+	pub fn take_avatar_memory_released(&mut self) -> bool {
+		self.avatars.take_memory_released()
 	}
 	/// Next idle animation/inline texture release; see `take_avatar_requests`.
 	pub fn avatar_release_at(&self) -> Option<std::time::Instant> {
@@ -5969,6 +5974,12 @@ impl MessagingUi {
 			self.interface_tweaks = std::sync::Arc::new(tweaks);
 		}
 	}
+	/// Clears plugin interface tweaks without allocating when already empty.
+	pub fn clear_interface_tweaks(&mut self) {
+		if !self.interface_tweaks.is_empty() {
+			self.interface_tweaks = std::sync::Arc::default();
+		}
+	}
 	/// Returns the active native Modules & Tweaks configuration.
 	pub fn power_modules(&self) -> &model::PowerModulesConfig {
 		&self.power_modules
@@ -5997,14 +6008,17 @@ impl MessagingUi {
 	pub(crate) fn sync_power_modules_runtime(&mut self, ctx: &egui::Context) {
 		power_modules::publish(ctx, &self.power_modules);
 		let next_saturation = self.power_modules.saturation_percent;
-		if design::saturation_percent() != next_saturation {
-			design::set_saturation_percent(next_saturation);
-			design::apply(ctx);
-		}
 		let reduced = self
 			.power_modules
 			.is_enabled(model::PowerModuleId::ReducedMotion);
-		design::apply_reduced_motion(ctx, reduced);
+		if design::saturation_percent() != next_saturation {
+			design::set_saturation_percent(next_saturation);
+			design::apply(ctx);
+			self.last_reduced_motion = Some(reduced);
+		} else if self.last_reduced_motion != Some(reduced) {
+			design::apply_reduced_motion(ctx, reduced);
+			self.last_reduced_motion = Some(reduced);
+		}
 		self.sync_avatar_animation();
 	}
 	/// Returns whether Streamer Mode is active right now (either explicitly switched on or
@@ -6118,46 +6132,52 @@ impl MessagingUi {
 				.collect();
 		}
 		crate::scroll::apply_preferences(ui.ctx(), self.reading_preferences);
-		let diagnostics_chords: Vec<model::KeyChord> = self
-			.keybinds
-			.chords(model::KeybindAction::CopyIssueDiagnostics)
-			.cloned()
-			.collect();
-		// Text entry only suppresses plain chords; an F-key or modified chord keeps working.
-		let diagnostics_typing = ui.ctx().egui_wants_keyboard_input()
-			|| ui.input(|input| {
-				input
-					.events
-					.iter()
-					.any(|event| matches!(event, egui::Event::Text(_) | egui::Event::Paste(_)))
-			});
-		let diagnostics_allowed = |chord: &model::KeyChord| {
-			let function_key = chord
-				.key
-				.strip_prefix('F')
-				.and_then(|number| number.parse::<u8>().ok())
-				.is_some_and(|number| (1..=35).contains(&number));
-			function_key
-				|| chord.modifiers
-					& (model::keybinds::PRIMARY | model::keybinds::CTRL | model::keybinds::ALT)
-					!= 0 || !diagnostics_typing
-		};
 		if self.keybind_capture.is_none()
 			&& !self.ime_active
-			&& diagnostics_chords.iter().any(&diagnostics_allowed)
 			&& ui.input(|input| {
 				input.focused
+					&& input
+						.events
+						.iter()
+						.any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
 					&& !input
 						.events
 						.iter()
 						.any(|event| matches!(event, egui::Event::Ime(_)))
-			}) && ui.input_mut(|input| {
-			diagnostics_chords
-				.iter()
-				.filter(|chord| diagnostics_allowed(chord))
-				.any(|chord| crate::keybinds::pressed_exact(input, chord))
-		}) {
-			self.copy_diagnostic_info(ui.ctx());
+			}) {
+			let diagnostics_chords: Vec<model::KeyChord> = self
+				.keybinds
+				.chords(model::KeybindAction::CopyIssueDiagnostics)
+				.cloned()
+				.collect();
+			// Text entry only suppresses plain chords; an F-key or modified chord keeps working.
+			let diagnostics_typing = ui.ctx().egui_wants_keyboard_input()
+				|| ui.input(|input| {
+					input
+						.events
+						.iter()
+						.any(|event| matches!(event, egui::Event::Text(_) | egui::Event::Paste(_)))
+				});
+			let diagnostics_allowed = |chord: &model::KeyChord| {
+				let function_key = chord
+					.key
+					.strip_prefix('F')
+					.and_then(|number| number.parse::<u8>().ok())
+					.is_some_and(|number| (1..=35).contains(&number));
+				function_key
+					|| chord.modifiers
+						& (model::keybinds::PRIMARY | model::keybinds::CTRL | model::keybinds::ALT)
+						!= 0 || !diagnostics_typing
+			};
+			if diagnostics_chords.iter().any(&diagnostics_allowed)
+				&& ui.input_mut(|input| {
+					diagnostics_chords
+						.iter()
+						.filter(|chord| diagnostics_allowed(chord))
+						.any(|chord| crate::keybinds::pressed_exact(input, chord))
+				}) {
+				self.copy_diagnostic_info(ui.ctx());
+			}
 		}
 		crate::i18n::set_current(self.language);
 		let language = self.language;

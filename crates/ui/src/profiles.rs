@@ -1439,7 +1439,7 @@ pub(crate) fn typing_badge(ui: &mut egui::Ui, rect: Rect, status: Option<&str>, 
 	// dots still need a slow frame to disappear on time.
 	ui.ctx()
 		.request_repaint_after(std::time::Duration::from_millis(if animate {
-			50
+			120
 		} else {
 			1000
 		}));

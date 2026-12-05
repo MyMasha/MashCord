@@ -4,7 +4,7 @@
 //! (the cool MashCord neutrals, deep black, blue-grey, or a gradient recolour). Gradient
 //! variants paint a backdrop under translucent surfaces; see [`paint_backdrop`].
 use egui::{Color32, FontFamily, FontId, RichText, Stroke, epaint::FontColorTransferFunction};
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Tooltip text that is only formatted while the tooltip is actually shown.
 ///
@@ -184,8 +184,13 @@ static VARIANT: AtomicU8 = AtomicU8::new(0);
 static PRIMARY_COLOR: AtomicU32 = AtomicU32::new(0);
 static UI_DENSITY: AtomicU8 = AtomicU8::new(UiDensity::Default as u8);
 static SATURATION_PERCENT: AtomicU8 = AtomicU8::new(model::power_modules::MAX_SATURATION_PERCENT);
+static DESIGN_EPOCH: AtomicU64 = AtomicU64::new(1);
 static CUSTOM_GRADIENT: std::sync::OnceLock<std::sync::RwLock<CustomGradient>> =
 	std::sync::OnceLock::new();
+
+fn bump_design_epoch() {
+	DESIGN_EPOCH.fetch_add(1, Ordering::Release);
+}
 
 fn custom_gradient_lock() -> &'static std::sync::RwLock<CustomGradient> {
 	CUSTOM_GRADIENT.get_or_init(|| std::sync::RwLock::new(CustomGradient::default()))
@@ -204,6 +209,7 @@ pub fn set_saturation_percent(percent: u8) {
 		percent.min(model::power_modules::MAX_SATURATION_PERCENT),
 		Ordering::Relaxed,
 	);
+	bump_design_epoch();
 }
 
 /// Applies luma-preserving Rec. 709 desaturation to `color` at `percent` (`0` = grayscale, `100` = identity).
@@ -288,6 +294,7 @@ pub fn set_custom_gradient(gradient: CustomGradient) {
 	if let Ok(mut guard) = custom_gradient_lock().write() {
 		*guard = clamped;
 	}
+	bump_design_epoch();
 }
 
 /// Resolve the blended sRGB stops for `gradient` (2–5 stops mixed over dark neutral by `blend`).
@@ -372,6 +379,7 @@ pub fn set_primary_color(primary: Option<[u8; 3]>) {
 		primary.map_or(0, |[r, g, b]| u32::from_be_bytes([1, r, g, b])),
 		Ordering::Relaxed,
 	);
+	bump_design_epoch();
 }
 /// Shared swatch and direct #RRGGBB input for app, profile and folder colors.
 pub fn color_edit(ui: &mut egui::Ui, color: &mut [u8; 3]) -> egui::Response {
@@ -410,6 +418,7 @@ pub fn variant() -> Variant {
 /// Select a variant; call [`apply`] afterwards so egui's own widgets follow it.
 pub fn set_variant(variant: Variant) {
 	VARIANT.store(variant as u8, Ordering::Relaxed);
+	bump_design_epoch();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -702,16 +711,68 @@ struct ExtensionPalette {
 	backdrop: Option<[Color32; 2]>,
 	background: Option<extensions::Background>,
 }
+#[derive(Clone, Copy)]
+struct CachedPalettes {
+	design_epoch: u64,
+	css_epoch: u64,
+	variant: Variant,
+	control: Palette,
+	window: Palette,
+}
+
+#[derive(Clone, Copy)]
+struct CachedStyleMetrics {
+	design_epoch: u64,
+	css_epoch: u64,
+	icon_scale: f32,
+	window_effects: (bool, u8, u8),
+}
+
 thread_local! {
 	static EXTENSION_THEME: std::cell::Cell<Option<[ExtensionPalette; 2]>> = const { std::cell::Cell::new(None) };
 	static EXTENSION_STYLE: std::cell::Cell<extensions::ThemeStyle> = std::cell::Cell::new(extensions::ThemeStyle::default());
 	static WINDOW_EFFECTS: std::cell::Cell<(bool, u8, u8)> = const { std::cell::Cell::new((false, 15, 50)) };
 	static BACKGROUND_IMAGE: std::cell::RefCell<Option<(std::sync::Arc<egui::ColorImage>, egui::TextureHandle)>> = const { std::cell::RefCell::new(None) };
+	static PALETTE_CACHE: std::cell::Cell<[Option<CachedPalettes>; 2]> = const { std::cell::Cell::new([None, None]) };
+	static STYLE_CACHE: std::cell::Cell<Option<CachedStyleMetrics>> = const { std::cell::Cell::new(None) };
+}
+
+fn current_style_metrics() -> CachedStyleMetrics {
+	let design_epoch = DESIGN_EPOCH.load(Ordering::Acquire);
+	let css_epoch = crate::css_theme::active_epoch();
+	if let Some(cached) = STYLE_CACHE.get()
+		&& cached.design_epoch == design_epoch
+		&& cached.css_epoch == css_epoch
+	{
+		return cached;
+	}
+	let mut style = EXTENSION_STYLE.get();
+	crate::css_theme::apply_active_style(&mut style);
+	let icon_scale = f32::from(style.icon_size.unwrap_or(20)) / 20.0;
+	let defaults = default_window_effects();
+	let window_effects = if !defaults.0 {
+		defaults
+	} else {
+		(
+			defaults.0 && style.transparency_blur.unwrap_or(true),
+			style.transparency.unwrap_or(defaults.1),
+			style.blur.unwrap_or(defaults.2),
+		)
+	};
+	let metrics = CachedStyleMetrics {
+		design_epoch,
+		css_epoch,
+		icon_scale,
+		window_effects,
+	};
+	STYLE_CACHE.set(Some(metrics));
+	metrics
 }
 
 /// Transparency always covers every surface: rail, sidebars, headers, chat and composer.
 pub fn set_window_effects(enabled: bool, transparency: u8, blur: u8) {
 	WINDOW_EFFECTS.set((enabled, transparency.min(100), blur.min(100)));
+	bump_design_epoch();
 }
 
 pub fn default_window_effects() -> (bool, u8, u8) {
@@ -720,23 +781,11 @@ pub fn default_window_effects() -> (bool, u8, u8) {
 
 /// Relative glyph scale shared by standard icon controls. Custom paint/layout geometry is unchanged.
 pub fn icon_scale() -> f32 {
-	let mut style = EXTENSION_STYLE.get();
-	crate::css_theme::apply_active_style(&mut style);
-	f32::from(style.icon_size.unwrap_or(20)) / 20.0
+	current_style_metrics().icon_scale
 }
 
 pub fn window_effects() -> (bool, u8, u8) {
-	let defaults = default_window_effects();
-	if !defaults.0 {
-		return defaults;
-	}
-	let mut style = EXTENSION_STYLE.get();
-	crate::css_theme::apply_active_style(&mut style);
-	(
-		defaults.0 && style.transparency_blur.unwrap_or(true),
-		style.transparency.unwrap_or(defaults.1),
-		style.blur.unwrap_or(defaults.2),
-	)
+	current_style_metrics().window_effects
 }
 const THEME_FIELDS: [&str; 18] = [
 	"base",
@@ -794,6 +843,7 @@ pub fn set_extension_theme(theme: Option<&extensions::Theme>) {
 	if theme.is_none() {
 		BACKGROUND_IMAGE.with(|image| *image.borrow_mut() = None);
 	}
+	bump_design_epoch();
 }
 
 /// Upload only a changed worker-decoded image; slider changes reuse the texture.
@@ -1285,30 +1335,55 @@ fn resolved_colors(dark: bool, variant: Variant) -> Palette {
 	crate::css_theme::apply_active_overlay(&mut palette, dark);
 	apply_palette_saturation(palette, saturation_percent())
 }
-pub fn colors(dark: bool, variant: Variant) -> Palette {
-	let mut palette = resolved_colors(dark, variant);
+fn cached_palettes(dark: bool, variant: Variant) -> (Palette, Palette) {
+	let design_epoch = DESIGN_EPOCH.load(Ordering::Acquire);
+	let css_epoch = crate::css_theme::active_epoch();
+	let slot = usize::from(dark);
+	let mut cache = PALETTE_CACHE.get();
+	if let Some(entry) = cache[slot]
+		&& entry.design_epoch == design_epoch
+		&& entry.css_epoch == css_epoch
+		&& entry.variant == variant
+	{
+		return (entry.control, entry.window);
+	}
+	let resolved = resolved_colors(dark, variant);
+	let control = opaque_surfaces(resolved);
+	let mut window = resolved;
 	let (enabled, transparency, _) = window_effects();
 	if enabled && transparency > 0 {
 		let alpha = 100 - u16::from(transparency);
 		for surface in [
-			&mut palette.base,
-			&mut palette.sidebar,
-			&mut palette.chat,
-			&mut palette.raised,
-			&mut palette.canvas,
-			&mut palette.surface,
+			&mut window.base,
+			&mut window.sidebar,
+			&mut window.chat,
+			&mut window.raised,
+			&mut window.canvas,
+			&mut window.surface,
 		] {
 			let [r, g, b, a] = surface.to_srgba_unmultiplied();
 			*surface = Color32::from_rgba_unmultiplied(r, g, b, (u16::from(a) * alpha / 100) as u8);
 		}
-		palette.backdrop = palette.backdrop.map(|stops| {
+		window.backdrop = window.backdrop.map(|stops| {
 			stops.map(|color| {
 				let [r, g, b, a] = color.to_srgba_unmultiplied();
 				Color32::from_rgba_unmultiplied(r, g, b, (u16::from(a) * alpha / 100) as u8)
 			})
 		});
 	}
-	palette
+	cache[slot] = Some(CachedPalettes {
+		design_epoch,
+		css_epoch,
+		variant,
+		control,
+		window,
+	});
+	PALETTE_CACHE.set(cache);
+	(control, window)
+}
+
+pub fn colors(dark: bool, variant: Variant) -> Palette {
+	cached_palettes(dark, variant).1
 }
 
 /// High-contrast foreground (white or black) against an opaque `background`,
@@ -1366,7 +1441,7 @@ pub fn palette_for(ctx: &egui::Context) -> Palette {
 /// Resolve them before desktop transparency: fully transparent premultiplied colors
 /// have already lost their RGB, so restoring their alpha would create black controls.
 pub(crate) fn control_colors(dark: bool, variant: Variant) -> Palette {
-	opaque_surfaces(resolved_colors(dark, variant))
+	cached_palettes(dark, variant).0
 }
 /// Main surfaces preserve gradient presets; widgets and popouts use opaque surfaces.
 pub fn window_palette(ui: &egui::Ui) -> Palette {
@@ -1695,10 +1770,11 @@ pub fn apply(ctx: &egui::Context) {
 
 /// Applies or restores egui's UI transition duration for [`model::PowerModuleId::ReducedMotion`].
 pub(crate) fn apply_reduced_motion(ctx: &egui::Context, reduced: bool) {
+	static DEFAULT_ANIMATION_TIME: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 	let target = if reduced {
 		0.0
 	} else {
-		egui::Style::default().animation_time
+		*DEFAULT_ANIMATION_TIME.get_or_init(|| egui::Style::default().animation_time)
 	};
 	for theme in [egui::Theme::Dark, egui::Theme::Light] {
 		let current = ctx.style_of(theme).animation_time;
@@ -4704,6 +4780,10 @@ mod sign_in_widget_tests {
 	use super::*;
 	#[test]
 	fn custom_themes_follow_the_resolved_system_appearance() {
+		let _guard = crate::css_theme::TEST_ACTIVE_CSS_LOCK
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		crate::css_theme::clear_active_css();
 		let mut theme = extensions::Theme::default();
 		theme.light.colors.insert("chat".into(), "#fafaf0".into());
 		theme.dark.colors.insert("chat".into(), "#101820".into());
@@ -4724,5 +4804,54 @@ mod sign_in_widget_tests {
 			.drop_without_applying_deltas();
 		}
 		set_extension_theme(None);
+	}
+
+	#[test]
+	fn palette_and_style_caches_invalidate_on_theme_and_css_mutations() {
+		let _guard = crate::css_theme::TEST_ACTIVE_CSS_LOCK
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		crate::css_theme::clear_active_css();
+		let prev_variant = variant();
+		let prev_primary = primary_color();
+		let prev_saturation = saturation_percent();
+		let prev_effects = window_effects();
+
+		set_extension_theme(None);
+		set_variant(Variant::Standard);
+		set_primary_color(None);
+		set_saturation_percent(100);
+		set_window_effects(false, 0, 0);
+
+		let baseline = colors(true, Variant::Standard);
+		assert_eq!(colors(true, Variant::Standard).accent, baseline.accent);
+
+		set_primary_color(Some([0x12, 0x34, 0x56]));
+		assert_eq!(colors(true, Variant::Standard).accent, rgb(0x123456));
+
+		set_saturation_percent(0);
+		let desaturated = colors(true, Variant::Standard).accent;
+		assert_ne!(desaturated, rgb(0x123456));
+		set_saturation_percent(100);
+		set_primary_color(None);
+
+		set_variant(Variant::Onyx);
+		let onyx_chat = colors(true, variant()).chat;
+		assert_ne!(onyx_chat, baseline.chat);
+		set_variant(Variant::Standard);
+
+		set_window_effects(true, 40, 20);
+		assert_eq!(window_effects(), (true, 40, 20));
+		set_window_effects(false, 0, 0);
+
+		let _ = crate::css_theme::set_active_css_source(":root { --background-primary: #223344; }");
+		assert_eq!(colors(true, Variant::Standard).chat, rgb(0x223344));
+		crate::css_theme::clear_active_css();
+		assert_eq!(colors(true, Variant::Standard).chat, baseline.chat);
+
+		set_variant(prev_variant);
+		set_primary_color(prev_primary);
+		set_saturation_percent(prev_saturation);
+		set_window_effects(prev_effects.0, prev_effects.1, prev_effects.2);
 	}
 }
