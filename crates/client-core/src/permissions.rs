@@ -811,7 +811,14 @@ impl State {
 		self.permission(channel, p::VIEW_CHANNEL | p::CONNECT | p::SPEAK) == Some(true)
 	}
 	pub fn can_stream(&self, channel: Id) -> bool {
-		self.can_call(channel)
+		self.gateway_connected && self.has_stream_access(channel)
+	}
+	/// Whether an already-established screen share remains permitted to stream.
+	/// Starting a new screen share must still use `can_stream`, which also requires a live Gateway.
+	pub fn has_stream_access(&self, channel: Id) -> bool {
+		!self.demo
+			&& self.auth == AuthState::Authenticated
+			&& self.has_voice_access(channel)
 			&& self.permission(channel, p::VIEW_CHANNEL | p::CONNECT | p::STREAM) == Some(true)
 	}
 	/// Resolve provenance from the bounded catalogs already received for this account.

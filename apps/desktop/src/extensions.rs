@@ -997,18 +997,22 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 				background_image,
 			})
 		}
-		Job::Load { account } => Ok(Event::Loaded {
-			catalog: read_bounded(&root.join("catalog.json"), MAX_CATALOG)
-				.ok()
-				.filter(|bytes| {
-					!std::str::from_utf8(bytes)
-						.unwrap_or_default()
-						.contains("raw.githubusercontent.com/ViceVerse-cz/")
-				})
-				.and_then(|bytes| extensions::parse_catalog(&bytes).ok()),
-			starters: starters()?,
-			installed: load(root, account.as_deref(), gate)?,
-		}),
+		Job::Load { account } => {
+			let bundled_starters = starters()?;
+			let installed = load_with_starters(root, account.as_deref(), gate, &bundled_starters)?;
+			Ok(Event::Loaded {
+				catalog: read_bounded(&root.join("catalog.json"), MAX_CATALOG)
+					.ok()
+					.filter(|bytes| {
+						!std::str::from_utf8(bytes)
+							.unwrap_or_default()
+							.contains("raw.githubusercontent.com/ViceVerse-cz/")
+					})
+					.and_then(|bytes| extensions::parse_catalog(&bytes).ok()),
+				starters: bundled_starters,
+				installed,
+			})
+		}
 		Job::RefreshCatalog => {
 			match download(CATALOG_URL, MAX_CATALOG, gate, Duration::from_secs(15)) {
 				Ok(bytes) => cache_catalog(root, &bytes, gate).map(Event::Catalog),
@@ -1485,10 +1489,21 @@ fn auto_import_drop_folders(root: &Path, account: Option<&str>, gate: &Gate) {
 
 /// Loads every installed theme and plugin for the account, retrying unfinished cleanup and
 /// recording a per-extension error instead of failing the whole load.
+#[cfg_attr(not(test), allow(dead_code))]
 fn load(
 	root: &Path,
 	account: Option<&str>,
 	gate: &Gate,
+) -> Result<Vec<InstalledExtension>, String> {
+	let bundled_starters = starters().unwrap_or_default();
+	load_with_starters(root, account, gate, &bundled_starters)
+}
+
+fn load_with_starters(
+	root: &Path,
+	account: Option<&str>,
+	gate: &Gate,
+	bundled_starters: &[Starter],
 ) -> Result<Vec<InstalledExtension>, String> {
 	migrate_legacy_extensions(root);
 	auto_import_drop_folders(root, account, gate);
@@ -1497,7 +1512,6 @@ fn load(
 		(root.join("proxy-plugins"), ExtensionKind::Plugin),
 		(root.join("plugins"), ExtensionKind::Plugin),
 	];
-	let bundled_starters = starters().unwrap_or_default();
 	let mut installed = Vec::new();
 	for (parent, kind) in scopes {
 		let cleanup_error = cleanup(&parent, MAX_PER_SCOPE, gate).err();

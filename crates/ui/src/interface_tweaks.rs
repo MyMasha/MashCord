@@ -5,17 +5,43 @@ use std::sync::Arc;
 
 const KEY: &str = "interface-tweaks";
 
+thread_local! {
+	static TWEAKS_CACHE: std::cell::RefCell<Option<(egui::Context, Arc<BTreeSet<InterfaceTweak>>)>> =
+		const { std::cell::RefCell::new(None) };
+}
+
 /// Publishes this frame's tweaks for [`on`] to read.
 pub(crate) fn publish(ctx: &egui::Context, tweaks: &Arc<BTreeSet<InterfaceTweak>>) {
-	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(KEY), tweaks.clone()));
+	let unchanged = TWEAKS_CACHE.with(|cache| {
+		let mut cache = cache.borrow_mut();
+		if let Some((cached_ctx, cached_tweaks)) = &*cache
+			&& cached_ctx == ctx
+			&& Arc::ptr_eq(cached_tweaks, tweaks)
+		{
+			return true;
+		}
+		*cache = Some((ctx.clone(), tweaks.clone()));
+		false
+	});
+	if !unchanged {
+		ctx.data_mut(|data| data.insert_temp(egui::Id::unique(KEY), tweaks.clone()));
+	}
 }
 
 /// Whether an enabled plugin or native module toggle switched `tweak` on.
 pub(crate) fn on(ctx: &egui::Context, tweak: InterfaceTweak) -> bool {
-	let plugin_on = ctx.data(|data| {
-		data.get_temp::<Arc<BTreeSet<InterfaceTweak>>>(egui::Id::unique(KEY))
-			.is_some_and(|tweaks| tweaks.contains(&tweak))
-	});
+	let plugin_on = TWEAKS_CACHE
+		.with(|cache| {
+			let cache = cache.borrow();
+			let (cached_ctx, cached_tweaks) = cache.as_ref()?;
+			(cached_ctx == ctx).then(|| cached_tweaks.contains(&tweak))
+		})
+		.unwrap_or_else(|| {
+			ctx.data(|data| {
+				data.get_temp::<Arc<BTreeSet<InterfaceTweak>>>(egui::Id::unique(KEY))
+					.is_some_and(|tweaks| tweaks.contains(&tweak))
+			})
+		});
 	plugin_on
 		|| crate::power_modules::native_module_for_tweak(tweak)
 			.is_some_and(|module| crate::power_modules::enabled(ctx, module))

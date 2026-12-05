@@ -564,12 +564,14 @@ pub fn paint_channel_typing_dots(ui: &mut Ui, rect: egui::Rect, color: Color32) 
 			color.gamma_multiply(0.35 + 0.65 * pulse),
 		);
 	}
-	ui.ctx()
-		.request_repaint_after(std::time::Duration::from_millis(if animate {
-			80
-		} else {
-			1000
-		}));
+	if ui.is_rect_visible(rect) {
+		ui.ctx()
+			.request_repaint_after(std::time::Duration::from_millis(if animate {
+				120
+			} else {
+				1000
+			}));
+	}
 }
 
 /// Computes online, total, and in-voice counts for the active member list pane.

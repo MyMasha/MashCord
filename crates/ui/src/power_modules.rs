@@ -9,13 +9,38 @@ const KEY: &str = "power-modules-config";
 static DEFAULT_CONFIG: LazyLock<Arc<PowerModulesConfig>> =
 	LazyLock::new(|| Arc::new(PowerModulesConfig::default()));
 
+thread_local! {
+	static POWER_MODULES_CACHE: std::cell::RefCell<Option<(egui::Context, Arc<PowerModulesConfig>)>> =
+		const { std::cell::RefCell::new(None) };
+}
+
 /// Publishes this frame's active [`PowerModulesConfig`] into `ctx` for fast widget reads.
 pub(crate) fn publish(ctx: &egui::Context, config: &Arc<PowerModulesConfig>) {
-	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(KEY), config.clone()));
+	let unchanged = POWER_MODULES_CACHE.with(|cache| {
+		let mut cache = cache.borrow_mut();
+		if let Some((cached_ctx, cached_cfg)) = &*cache
+			&& cached_ctx == ctx
+			&& Arc::ptr_eq(cached_cfg, config)
+		{
+			return true;
+		}
+		*cache = Some((ctx.clone(), config.clone()));
+		false
+	});
+	if !unchanged {
+		ctx.data_mut(|data| data.insert_temp(egui::Id::unique(KEY), config.clone()));
+	}
 }
 
 /// Fast per-frame check for whether a native module is currently switched on.
 pub fn enabled(ctx: &egui::Context, id: PowerModuleId) -> bool {
+	if let Some(value) = POWER_MODULES_CACHE.with(|cache| {
+		let cache = cache.borrow();
+		let (cached_ctx, cached_cfg) = cache.as_ref()?;
+		(cached_ctx == ctx).then(|| cached_cfg.is_enabled(id))
+	}) {
+		return value;
+	}
 	ctx.data(|data| {
 		data.get_temp::<Arc<PowerModulesConfig>>(egui::Id::unique(KEY))
 			.map_or_else(|| id.default_enabled(), |cfg| cfg.is_enabled(id))
@@ -24,6 +49,13 @@ pub fn enabled(ctx: &egui::Context, id: PowerModuleId) -> bool {
 
 /// Returns the active frame's [`PowerModulesConfig`] (or the shared default if not yet published).
 pub fn config(ctx: &egui::Context) -> Arc<PowerModulesConfig> {
+	if let Some(hit) = POWER_MODULES_CACHE.with(|cache| {
+		let cache = cache.borrow();
+		let (cached_ctx, cached_cfg) = cache.as_ref()?;
+		(cached_ctx == ctx).then(|| cached_cfg.clone())
+	}) {
+		return hit;
+	}
 	ctx.data(|data| {
 		data.get_temp::<Arc<PowerModulesConfig>>(egui::Id::unique(KEY))
 			.unwrap_or_else(|| DEFAULT_CONFIG.clone())

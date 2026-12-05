@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -482,8 +483,14 @@ pub struct CssThemeBundle {
 // ---------------------------------------------------------------------------
 
 static ACTIVE_CSS: RwLock<Option<Arc<CssThemeOverlay>>> = RwLock::new(None);
+static ACTIVE_CSS_EPOCH: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
 pub(crate) static TEST_ACTIVE_CSS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Monotonic generation incremented whenever the process-wide CSS overlay changes.
+pub(crate) fn active_epoch() -> u64 {
+	ACTIVE_CSS_EPOCH.load(Ordering::Acquire)
+}
 
 /// Install or clear the process-wide active CSS overlay atomically.
 pub fn set_active_css(overlay: Option<Arc<CssThemeOverlay>>) {
@@ -491,6 +498,7 @@ pub fn set_active_css(overlay: Option<Arc<CssThemeOverlay>>) {
 		.write()
 		.unwrap_or_else(|poisoned| poisoned.into_inner());
 	*guard = overlay.filter(|o| !o.is_empty());
+	ACTIVE_CSS_EPOCH.fetch_add(1, Ordering::Release);
 }
 
 /// Parse raw CSS text, install its compiled overlay process-wide, and return the bundle.

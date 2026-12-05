@@ -14,13 +14,13 @@ use std::{
 pub(crate) use media::{Quality, Surface};
 
 pub type GifFrames = Vec<(Duration, std::sync::Arc<ColorImage>)>;
-const ANIMATIONS: usize = 128;
-const ANIMATION_BYTES: usize = 128 * 1024 * 1024;
-const ANIMATION_INTERVAL: Duration = Duration::from_millis(16);
+const ANIMATIONS: usize = 48;
+const ANIMATION_BYTES: usize = 48 * 1024 * 1024;
+const ANIMATION_INTERVAL: Duration = Duration::from_millis(33);
 /// Decoded frames unplayed for this long are released; the still stays, and the frames are decoded
 /// again from the disk cache once the artwork would play. Off-screen GIFs and hover-only avatars
 /// otherwise held their full RGBA frame sets until a whole pool filled.
-pub(crate) const IDLE_FRAMES: Duration = Duration::from_secs(5);
+pub(crate) const IDLE_FRAMES: Duration = Duration::from_secs(3);
 const RELEASED: usize = 2048;
 struct Animation {
 	frames: GifFrames,
@@ -34,15 +34,15 @@ struct Animation {
 }
 
 // Emoji artwork has its own working set so media cannot evict it.
-const EMOJI_TEXTURES: usize = 1024;
-const EMOJI_TEXTURE_BYTES: usize = 16 * 1024 * 1024;
-const TEXTURES: usize = 512;
-const TEXTURE_BYTES: usize = 64 * 1024 * 1024;
-const IDLE_TEXTURES: Duration = Duration::from_secs(60);
+const EMOJI_TEXTURES: usize = 512;
+const EMOJI_TEXTURE_BYTES: usize = 8 * 1024 * 1024;
+const TEXTURES: usize = 320;
+const TEXTURE_BYTES: usize = 32 * 1024 * 1024;
+const IDLE_TEXTURES: Duration = Duration::from_secs(30);
 const SOURCE_EDGE: usize = 128;
-const SOURCE_BYTES: usize = 48 * 1024 * 1024;
-const FIT_BYTES: usize = 16 * 1024 * 1024;
-const FITS_PER_IMAGE: usize = 4;
+const SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const FIT_BYTES: usize = 8 * 1024 * 1024;
+const FITS_PER_IMAGE: usize = 2;
 /// Longest edge for string-keyed artwork: stickers, picker previews, banners and activity art.
 pub const EMBED_EDGE: u32 = 512;
 /// Longest edge for profile frame layers, which span a whole card.
@@ -59,7 +59,6 @@ const ATTEMPTS: usize = 2048;
 
 struct Fit {
 	edge: u32,
-	frame: Option<usize>,
 	texture: TextureHandle,
 }
 
@@ -109,6 +108,7 @@ pub(crate) struct Avatars {
 	failed: HashSet<String>,
 	requests: Vec<String>,
 	media: media::MediaLibrary,
+	memory_released: bool,
 }
 
 impl Animation {
@@ -154,7 +154,10 @@ impl Animation {
 			self.next_upload = now + ANIMATION_INTERVAL;
 		}
 
-		ctx.request_repaint_after(frame_remaining.max(Duration::from_millis(1)));
+		let wait = frame_remaining
+			.max(self.next_upload.saturating_duration_since(now))
+			.max(Duration::from_millis(16));
+		ctx.request_repaint_after(wait);
 		self.texture.clone()
 	}
 }
@@ -367,8 +370,13 @@ impl Avatars {
 		self.release_idle(Instant::now());
 		std::mem::take(&mut self.requests)
 	}
+	/// Returns true once after idle animations or textures were freed, so the host can trim heap pages.
+	pub fn take_memory_released(&mut self) -> bool {
+		std::mem::take(&mut self.memory_released)
+	}
 	/// Releases idle decoded frames and artwork textures; visible artwork refreshes its deadline.
 	fn release_idle(&mut self, now: Instant) {
+		let mut released = false;
 		let idle: Vec<String> = self
 			.animations
 			.iter()
@@ -378,6 +386,7 @@ impl Avatars {
 		for key in idle {
 			self.animations.remove(&key);
 			self.release(key);
+			released = true;
 		}
 		if self.wanted.len() > REQUESTS {
 			self.wanted.clear();
@@ -403,10 +412,16 @@ impl Avatars {
 						self.fit_bytes = self.fit_bytes.saturating_sub(fit.texture.byte_size());
 					}
 				}
+				released = true;
 				false
 			});
 		}
-		self.media.release_idle(now);
+		if self.media.release_idle(now) {
+			released = true;
+		}
+		if released {
+			self.memory_released = true;
+		}
 	}
 	/// Next idle frame/artwork release or request stall; the host wakes then to trim an idle
 	/// window, or to swap a stalled image's loading placeholder for its fallback art.
@@ -510,7 +525,8 @@ impl Avatars {
 			let Some(drop_key) = self
 				.sources
 				.keys()
-				.find(|stored| stored.as_str() != key)
+				.filter(|stored| stored.as_str() != key)
+				.min_by_key(|stored| self.textures.get(stored.as_str()).map(|(used, _)| *used))
 				.cloned()
 			else {
 				break;
@@ -520,16 +536,6 @@ impl Avatars {
 			}
 		}
 	}
-	fn raster_pixels(&self, key: &str, animated: bool) -> Option<Arc<ColorImage>> {
-		if animated {
-			let animation = self.animations.get(key)?;
-			return animation
-				.frames
-				.get(animation.frame)
-				.map(|(_, image)| Arc::clone(image));
-		}
-		self.sources.get(key).map(Arc::clone)
-	}
 	fn coverage(
 		&mut self,
 		ctx: &egui::Context,
@@ -538,57 +544,39 @@ impl Avatars {
 		animated: bool,
 		rect: egui::Rect,
 	) -> TextureHandle {
+		// Animated frames change every tick; GPU bilinear sampling avoids per-frame CPU
+		// resampling and duplicate GPU texture uploads on the UI thread.
+		if animated {
+			return full.clone();
+		}
 		let physical = rect.width().max(rect.height()) * ctx.pixels_per_point();
 		let source = full.resolution()[0].max(full.resolution()[1]) as u32;
 		let Some(edge) = crate::resample::fitted_edge(source, physical) else {
 			return full.clone();
 		};
-		let frame = animated
-			.then(|| self.animations.get(key).map(|animation| animation.frame))
-			.flatten();
 		if let Some(texture) = self.fits.get(key).and_then(|fits| {
 			fits.iter()
-				.find(|fit| fit.edge == edge && fit.frame == frame)
+				.find(|fit| fit.edge == edge)
 				.map(|fit| fit.texture.clone())
 		}) {
 			return texture;
 		}
-		let Some(pixels) = self.raster_pixels(key, animated) else {
+		let Some(pixels) = self.sources.get(key).map(Arc::clone) else {
 			return full.clone();
 		};
 		let image = crate::resample::downscale(&pixels, edge);
-		self.store_fit(ctx, key, edge, frame, image)
+		self.store_fit(ctx, key, edge, image)
 	}
 	fn store_fit(
 		&mut self,
 		ctx: &egui::Context,
 		key: &str,
 		edge: u32,
-		frame: Option<usize>,
 		image: ColorImage,
 	) -> TextureHandle {
 		if self.fit_bytes > FIT_BYTES {
 			self.fits.clear();
 			self.fit_bytes = 0;
-		}
-		let has_slot = self.fits.get(key).is_some_and(|fits| {
-			fits.iter()
-				.any(|fit| fit.edge == edge && fit.frame.is_some() == frame.is_some())
-		});
-		if has_slot {
-			let (texture, before, after) = {
-				let fits = self.fits.get_mut(key).expect("fit slot");
-				let slot = fits
-					.iter_mut()
-					.find(|fit| fit.edge == edge && fit.frame.is_some() == frame.is_some())
-					.expect("fit slot");
-				let before = slot.texture.byte_size();
-				slot.texture.set(image, egui::TextureOptions::LINEAR);
-				slot.frame = frame;
-				(slot.texture.clone(), before, slot.texture.byte_size())
-			};
-			self.fit_bytes = self.fit_bytes.saturating_sub(before) + after;
-			return texture;
 		}
 		let dropped = {
 			let fits = self.fits.entry(key.to_owned()).or_default();
@@ -605,7 +593,6 @@ impl Avatars {
 		self.fit_bytes += texture.byte_size();
 		self.fits.entry(key.to_owned()).or_default().push(Fit {
 			edge,
-			frame,
 			texture: texture.clone(),
 		});
 		texture
@@ -3367,7 +3354,7 @@ mod tests {
 				Some(ColorImage::filled([512, 512], egui::Color32::WHITE)),
 			);
 		}
-		assert_eq!(avatars.textures.len(), 64);
+		assert_eq!(avatars.textures.len(), TEXTURE_BYTES / (512 * 512 * 4));
 		assert_eq!(avatars.texture_id("emoji-9001"), Some(emoji_texture));
 		assert_eq!(avatars.emoji_bytes, 64 * 64 * 4);
 		avatars.take_requests();
@@ -3431,5 +3418,40 @@ mod tests {
 			.collect();
 		avatars.accept_animation("effect-c-test".into(), frames);
 		assert!(avatars.animations.contains_key("effect-c-test"));
+	}
+
+	#[test]
+	fn animated_coverage_skips_cpu_downscale_while_stills_fit() {
+		let ctx = egui::Context::default();
+		let mut avatars = Avatars::default();
+		avatars.set_animation(true);
+		let key = "anim:sticker-99-4";
+		avatars.request(key.into());
+		avatars.take_requests();
+		avatars.accept(
+			&ctx,
+			key.into(),
+			Some(ColorImage::filled([128, 128], egui::Color32::WHITE)),
+		);
+		let frames: crate::avatars::GifFrames = (0..2)
+			.map(|_| {
+				(
+					Duration::from_millis(60),
+					Arc::new(ColorImage::filled([128, 128], egui::Color32::RED)),
+				)
+			})
+			.collect();
+		avatars.accept_animation(key.into(), frames);
+		let full = avatars.textures[key].1.clone();
+		let small = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(24.0, 24.0));
+		let animated = avatars.coverage(&ctx, key, &full, true, small);
+		assert_eq!(animated.id(), full.id());
+		assert!(avatars.fits.is_empty());
+		assert_eq!(avatars.fit_bytes, 0);
+
+		let fitted = avatars.coverage(&ctx, key, &full, false, small);
+		assert_ne!(fitted.id(), full.id());
+		assert!(avatars.fits.contains_key(key));
+		assert!(avatars.fit_bytes > 0);
 	}
 }

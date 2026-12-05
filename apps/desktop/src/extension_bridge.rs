@@ -1290,7 +1290,20 @@ impl Bridge {
 						&& entry.preserve_deleted_messages
 				}),
 		);
-		messaging.set_interface_tweaks(self.interface_tweaks());
+		let has_tweaks = self.installed.iter().any(|entry| {
+			entry.error.is_none()
+				&& !self.disabled.contains(&entry.manifest.id)
+				&& !entry.interface_tweaks.is_empty()
+				&& entry
+					.manifest
+					.capabilities
+					.contains(&Capability::InterfaceTweaks)
+		});
+		if has_tweaks {
+			messaging.set_interface_tweaks(self.interface_tweaks());
+		} else {
+			messaging.clear_interface_tweaks();
+		}
 		let max_texture = ctx.input(|input| input.max_texture_side);
 		if self
 			.installed
@@ -1417,6 +1430,20 @@ impl Bridge {
 			self.transitions.clear();
 			return;
 		};
+		let has_tick_plugin = self.installed.iter().any(|entry| {
+			entry.error.is_none()
+				&& !self.disabled.contains(&entry.manifest.id)
+				&& entry
+					.manifest
+					.actions
+					.iter()
+					.any(|action| action.surface == Surface::Tick)
+		});
+		if !has_tick_plugin {
+			self.ticks.clear();
+			self.transitions.clear();
+			return;
+		}
 		let now = Instant::now();
 		let active: BTreeSet<String> = self
 			.installed

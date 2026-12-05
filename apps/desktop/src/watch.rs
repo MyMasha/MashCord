@@ -12,8 +12,9 @@ use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
 use zeroize::Zeroizing;
 
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(30);
-// Eight UHD YUV pictures plus the displayed picture fit without increasing the item bound.
-const DECODED_BUDGET: usize = 128 * 1024 * 1024;
+// Four UHD YUV pictures plus the displayed picture fit cleanly while halving multi-stream RAM.
+const DECODED_BUDGET: usize = 64 * 1024 * 1024;
+const MAX_PENDING_PICTURES: usize = 4;
 // Half-VSync lead so frames due within a few ms present on the current VSync instead of
 // missing by <1 ms and getting skipped 16 ms later.
 const PRESENT_LEAD: Duration = Duration::from_millis(4);
@@ -93,7 +94,7 @@ impl Scheduled {
 			data = Vec::new();
 		}
 		let required = data.capacity().max(length);
-		while self.pending.len() >= 8
+		while self.pending.len() >= MAX_PENDING_PICTURES
 			|| self.bytes
 				+ required + self
 				.latest
@@ -955,16 +956,16 @@ mod tests {
 			));
 			assert!(queue.store(picture));
 		}
-		assert_eq!(queue.pending.len(), 8);
+		assert_eq!(queue.pending.len(), MAX_PENDING_PICTURES);
 		assert!(queue.bytes <= DECODED_BUDGET);
 		assert!(queue.latest.is_none());
-		assert_eq!(queue.advance(now), Some(now + Duration::from_millis(228)));
-		queue.advance(now + Duration::from_millis(260));
-		assert_eq!(queue.pending.len(), 5);
+		assert_eq!(queue.advance(now), Some(now + Duration::from_millis(292)));
+		queue.advance(now + Duration::from_millis(324));
+		assert_eq!(queue.pending.len(), 1);
 		assert!(queue.latest.as_ref().unwrap().1);
 		assert!(queue.bytes + queue.latest.as_ref().unwrap().0.data.capacity() <= DECODED_BUDGET);
 		drop(queue);
-		// A backend's RGBA fallback reaches the byte bound before the eight-picture bound.
+		// A backend's RGBA fallback reaches the byte bound before the four-picture bound.
 		let mut queue = Scheduled::default();
 		let pixels = vec![4; 3840 * 2160 * 4];
 		for n in 0..16 {
@@ -975,7 +976,7 @@ mod tests {
 			));
 			assert!(queue.store(picture));
 		}
-		assert_eq!(queue.pending.len(), 4);
+		assert_eq!(queue.pending.len(), 2);
 		assert!(queue.bytes <= DECODED_BUDGET);
 		queue.advance(now + Duration::from_secs(1));
 		assert!(queue.pending.is_empty());

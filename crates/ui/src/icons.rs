@@ -398,10 +398,13 @@ fn decoded() -> egui::ColorImage {
 	egui::ColorImage::from_rgba_unmultiplied(size, &image)
 }
 
-/// Upload the atlas for `ctx` during application creation, outside the render callback.
+/// Upload all bundled icon atlas layers for `ctx` during application creation, outside the render
+/// callback, then release the temporary decoded CPU image.
 pub fn install(ctx: &egui::Context) {
-	let _ = layer_id(ctx, 64);
-	let _ = layer_id(ctx, 32);
+	let source = decoded();
+	for cell in LAYER_CELLS {
+		let _ = upload_layer(ctx, &source, cell);
+	}
 }
 
 #[derive(Clone, Default)]
@@ -415,24 +418,25 @@ struct AtlasIds {
 	rows: f32,
 }
 
-fn source_image() -> &'static ColorImage {
-	static SOURCE: OnceLock<ColorImage> = OnceLock::new();
-	SOURCE.get_or_init(decoded)
+thread_local! {
+	static ATLAS_IDS_CACHE: std::cell::RefCell<Option<(egui::Context, AtlasIds)>> =
+		const { std::cell::RefCell::new(None) };
 }
 
-fn layer_id(ctx: &egui::Context, cell: u32) -> (egui::TextureId, f32) {
+fn cache_atlas_ids(ctx: &egui::Context, ids: AtlasIds) {
+	ATLAS_IDS_CACHE.with(|cache| *cache.borrow_mut() = Some((ctx.clone(), ids)));
+}
+
+fn upload_layer(ctx: &egui::Context, source: &ColorImage, cell: u32) -> (egui::TextureId, f32) {
 	let ids_key = egui::Id::unique("phosphor-icon-ids");
-	if let Some(ids) = ctx.data(|data| data.get_temp::<AtlasIds>(ids_key))
-		&& let Some((_, Some(texture_id))) = ids.cells.iter().find(|(stored, _)| *stored == cell)
-	{
-		return (*texture_id, ids.rows);
-	}
 	let handles_key = egui::Id::unique(TEXTURE_KEY);
-	let source = source_image();
 	let rows = source.resolution()[1] as f32 / CELL;
 	if let Some(layers) = ctx.data(|data| data.get_temp::<AtlasLayers>(handles_key))
 		&& let Some((_, texture)) = layers.cells.iter().find(|(stored, _)| *stored == cell)
 	{
+		if let Some(ids) = ctx.data(|data| data.get_temp::<AtlasIds>(ids_key)) {
+			cache_atlas_ids(ctx, ids);
+		}
 		return (texture.id(), rows);
 	}
 	let longest = source.resolution()[0].max(source.resolution()[1]) as u32;
@@ -444,7 +448,7 @@ fn layer_id(ctx: &egui::Context, cell: u32) -> (egui::TextureId, f32) {
 	);
 	let texture = ctx.load_texture("Phosphor Icons 2.1.1", image, egui::TextureOptions::LINEAR);
 	let texture_id = texture.id();
-	ctx.data_mut(|data| {
+	let ids = ctx.data_mut(|data| {
 		let mut layers = data
 			.get_temp::<AtlasLayers>(handles_key)
 			.unwrap_or_default();
@@ -460,8 +464,36 @@ fn layer_id(ctx: &egui::Context, cell: u32) -> (egui::TextureId, f32) {
 		}
 		data.insert_temp(handles_key, layers);
 		data.insert_temp(ids_key, ids);
+		ids
 	});
+	cache_atlas_ids(ctx, ids);
 	(texture_id, rows)
+}
+
+fn layer_id(ctx: &egui::Context, cell: u32) -> (egui::TextureId, f32) {
+	let cached = ATLAS_IDS_CACHE.with(|cache| {
+		let cache = cache.borrow();
+		let (cached_ctx, ids) = cache.as_ref()?;
+		if cached_ctx != ctx {
+			return None;
+		}
+		ids.cells
+			.iter()
+			.find(|(stored, _)| *stored == cell)
+			.and_then(|(_, id)| id.map(|texture_id| (texture_id, ids.rows)))
+	});
+	if let Some(hit) = cached {
+		return hit;
+	}
+	let ids_key = egui::Id::unique("phosphor-icon-ids");
+	if let Some(ids) = ctx.data(|data| data.get_temp::<AtlasIds>(ids_key))
+		&& let Some((_, Some(texture_id))) = ids.cells.iter().find(|(stored, _)| *stored == cell)
+	{
+		cache_atlas_ids(ctx, ids);
+		return (*texture_id, ids.rows);
+	}
+	let source = decoded();
+	upload_layer(ctx, &source, cell)
 }
 
 /// Paint `icon` centred in `rect` with `color`.
