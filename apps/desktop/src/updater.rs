@@ -656,92 +656,102 @@ fn select_release(
 	if releases.len() > 100 {
 		return Err("The release list exceeds its limit.".into());
 	}
-	let candidate = releases
+	let mut candidates: Vec<(semver::Version, Release)> = releases
 		.into_iter()
 		.filter_map(|release| {
 			let version = release_version(&release.tag_name)?;
-			on_channel(&release, &version, nightly).then_some((version, release))
+			(version > *current && on_channel(&release, &version, nightly))
+				.then_some((version, release))
 		})
-		.max_by(|a, b| a.0.cmp(&b.0));
-	let Some((version, release)) = candidate else {
-		return Ok(None);
-	};
-	// Channel changes never silently downgrade an installed build.
-	if version <= *current {
-		return Ok(None);
-	}
-	if release.assets.len() > 32 {
-		return Err("The release contains too many assets.".into());
-	}
-	// No in-app installer for this installation: still report the newer version so the
-	// UI can show it, but there is no asset to look up or download.
-	let Some(wanted) = asset_name(&release.tag_name) else {
+		.collect();
+	candidates.sort_by(|a, b| b.0.cmp(&a.0));
+	let mut first_error = None;
+	for (version, release) in candidates {
+		if release.assets.len() > 32 {
+			first_error.get_or_insert_with(|| "The release contains too many assets.".to_owned());
+			continue;
+		}
+		// No in-app installer for this installation: still report the newer version so the
+		// UI can show it, but there is no asset to look up or download.
+		let Some(wanted) = asset_name(&release.tag_name) else {
+			return Ok(Some(Package {
+				version: version.to_string(),
+				archive: None,
+				checksums: None,
+				zsync: None,
+			}));
+		};
+		let find = |name: &str| -> Result<Option<Asset>, String> {
+			let mut found = release.assets.iter().filter(|asset| asset.name == name);
+			let Some(asset) = found.next() else {
+				return Ok(None);
+			};
+			if found.next().is_some()
+				|| asset.size == 0
+				|| asset.size > MAX_DOWNLOAD
+				|| asset.browser_download_url.len() > 4096
+			{
+				return Err("The release asset metadata is invalid.".into());
+			}
+			let expected = format!(
+				"https://github.com/MyMasha/MashCord/releases/download/{}/{name}",
+				release.tag_name
+			);
+			if asset.browser_download_url != expected {
+				return Err("The asset is not from the MashCord release repository.".into());
+			}
+			Ok(Some(asset.clone()))
+		};
+		let archive = match find(&wanted) {
+			Ok(Some(asset)) => Some(asset),
+			Ok(None) if cfg!(all(windows, target_arch = "x86_64")) => {
+				match find("mashcord-windows-x64.zip") {
+					Ok(asset) => asset,
+					Err(err) => {
+						first_error.get_or_insert(err);
+						continue;
+					}
+				}
+			}
+			Ok(None) => None,
+			Err(err) => {
+				first_error.get_or_insert(err);
+				continue;
+			}
+		};
+		let checksums = match find("SHA256SUMS.txt") {
+			Ok(asset) => asset,
+			Err(err) => {
+				first_error.get_or_insert(err);
+				continue;
+			}
+		};
+		// A release whose CI build is still uploading assets has no downloadable archive yet;
+		// skip it rather than caching a broken URL so older installable releases still work.
+		let (Some(archive), Some(checksums)) = (archive, checksums) else {
+			continue;
+		};
+		if checksums.size > 64 * 1024 {
+			first_error
+				.get_or_insert_with(|| "The checksum list exceeds its size limit.".to_owned());
+			continue;
+		}
+		let zsync = wanted
+			.ends_with(".AppImage")
+			.then(|| find(&format!("{wanted}.zsync")).ok().flatten())
+			.flatten()
+			.filter(|asset| asset.size <= delta::MAX_CONTROL as u64);
 		return Ok(Some(Package {
 			version: version.to_string(),
-			archive: None,
-			checksums: None,
-			zsync: None,
+			archive: Some(archive),
+			checksums: Some(checksums),
+			zsync,
 		}));
-	};
-	let find = |name: &str| -> Result<Asset, String> {
-		let mut found = release.assets.iter().filter(|asset| asset.name == name);
-		let asset = found
-			.next()
-			.ok_or_else(|| format!("This release has no {name} package. Try a later release."))?;
-		if found.next().is_some()
-			|| asset.size == 0
-			|| asset.size > MAX_DOWNLOAD
-			|| asset.browser_download_url.len() > 4096
-		{
-			return Err("The release asset metadata is invalid.".into());
-		}
-		let expected = format!(
-			"https://github.com/MyMasha/MashCord/releases/download/{}/{name}",
-			release.tag_name
-		);
-		if asset.browser_download_url != expected {
-			return Err("The asset is not from the MashCord release repository.".into());
-		}
-		Ok(asset.clone())
-	};
-	let archive = find(&wanted)
-		.or_else(|e| {
-			if cfg!(all(windows, target_arch = "x86_64")) {
-				find("mashcord-windows-x64.zip").or(Err(e))
-			} else {
-				Err(e)
-			}
-		})
-		.unwrap_or_else(|_| Asset {
-			name: wanted.clone(),
-			browser_download_url: format!(
-				"https://github.com/MyMasha/MashCord/raw/{}/{wanted}",
-				release.tag_name
-			),
-			size: 0,
-		});
-	let checksums = find("SHA256SUMS.txt").unwrap_or_else(|_| Asset {
-		name: "SHA256SUMS.txt".into(),
-		browser_download_url: format!(
-			"https://github.com/MyMasha/MashCord/raw/{}/SHA256SUMS.txt",
-			release.tag_name
-		),
-		size: 0,
-	});
-	let zsync = wanted
-		.ends_with(".AppImage")
-		.then(|| find(&format!("{wanted}.zsync")).ok())
-		.flatten()
-		.filter(|asset| asset.size <= delta::MAX_CONTROL as u64);
-	if checksums.size > 64 * 1024 {
-		return Err("The checksum list exceeds its size limit.".into());
 	}
-	Ok(Some(Package {
-		version: version.to_string(),
-		archive: Some(archive),
-		checksums: Some(checksums),
-		zsync,
-	}))
+	if let Some(err) = first_error {
+		return Err(err);
+	}
+	Ok(None)
 }
 async fn check_release(
 	nightly: bool,
@@ -1004,4 +1014,63 @@ pub fn debug_check() -> Result<(), String> {
 		return Err(format!("Release notes parsed as {notes:?}."));
 	}
 	install::debug_check()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn release_with_assets(tag: &str, names: &[&str]) -> Release {
+		Release {
+			tag_name: tag.to_owned(),
+			prerelease: false,
+			draft: false,
+			published_at: None,
+			body: None,
+			assets: names
+				.iter()
+				.map(|name| Asset {
+					name: (*name).to_owned(),
+					browser_download_url: format!(
+						"https://github.com/MyMasha/MashCord/releases/download/{tag}/{name}"
+					),
+					size: 1024,
+				})
+				.collect(),
+		}
+	}
+
+	#[test]
+	fn select_release_skips_incomplete_release_without_fabricating_raw_urls() {
+		let current = semver::Version::parse("0.4.5").unwrap();
+		let Some(wanted) = asset_name("v0.4.6") else {
+			// On builds without an in-app archive asset name, the newer version is still reported.
+			let picked = select_release(vec![release_with_assets("v0.4.7", &[])], false, &current)
+				.unwrap()
+				.unwrap();
+			assert_eq!(picked.version, "0.4.7");
+			assert!(picked.archive.is_none());
+			return;
+		};
+		let releases = vec![
+			release_with_assets("v0.4.7", &[]),
+			release_with_assets("v0.4.6", &[wanted.as_str(), "SHA256SUMS.txt"]),
+		];
+		let picked = select_release(releases, false, &current)
+			.unwrap()
+			.expect("complete older release should be selected");
+		assert_eq!(picked.version, "0.4.6");
+		let archive = picked.archive.expect("archive asset");
+		assert!(
+			archive
+				.browser_download_url
+				.contains("/releases/download/v0.4.6/")
+		);
+		assert!(!archive.browser_download_url.contains("/raw/"));
+
+		// When only an incomplete newer release exists, return None rather than a dead /raw/ URL.
+		let none =
+			select_release(vec![release_with_assets("v0.4.7", &[])], false, &current).unwrap();
+		assert!(none.is_none());
+	}
 }

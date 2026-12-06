@@ -1,20 +1,14 @@
-//! glibc allocator settings for a long-running client that decodes media on many threads.
-//! Other platforms and C libraries keep their defaults.
+//! Allocator tuning and periodic heap trimming for a long-running client that decodes media on
+//! many threads.
 
-/// How often freed arena memory is handed back while the client runs.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// How often freed heap memory is returned to the OS while the client runs.
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "windows"))]
 const TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Applied once at startup, before worker threads exist. Each GStreamer streaming thread
-/// otherwise gets its own arena, and glibc's dynamic mmap threshold moves multi-megabyte
-/// video frames into those arenas once one is freed; every arena then keeps tens of MB of
-/// freed frames resident. A fixed 1 MiB threshold maps such buffers separately, so freeing
-/// them returns the memory, and four arenas bound what the remaining heaps can keep.
-///
-/// Allocations just under that threshold (decoded images, network and decoder buffers) still
-/// coalesce into multi-megabyte free holes that glibc only returns from an arena's top, so a
-/// background thread trims periodically. Transparent huge pages are disabled for the process:
-/// with the kernel's `always` mode a single live chunk keeps its whole 2 MiB page resident.
+/// Applied once at startup, before worker threads exist. On glibc Linux each GStreamer streaming
+/// thread otherwise gets its own arena, and dynamic mmap thresholds keep freed multi-megabyte
+/// video frames resident. On Windows, periodic `HeapCompact` returns coalesced free heap blocks
+/// after streams or animation batches end.
 #[allow(unsafe_code)]
 pub fn tune_allocator() {
 	#[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -33,6 +27,9 @@ pub fn tune_allocator() {
 			mallopt(M_ARENA_MAX, 4);
 			prctl(PR_SET_THP_DISABLE, 1usize, 0usize, 0usize, 0usize);
 		}
+	}
+	#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "windows"))]
+	{
 		let _ = std::thread::Builder::new()
 			.name("mashcord-memory".into())
 			.spawn(|| {
@@ -56,6 +53,21 @@ pub fn release_freed_memory() {
 		// SAFETY: glibc's malloc_trim is thread-safe and only releases free pages.
 		unsafe {
 			malloc_trim(0);
+		}
+	}
+	#[cfg(target_os = "windows")]
+	{
+		unsafe extern "system" {
+			fn GetProcessHeap() -> *mut core::ffi::c_void;
+			fn HeapCompact(heap: *mut core::ffi::c_void, flags: u32) -> usize;
+		}
+		// SAFETY: GetProcessHeap returns the default serialized process heap; HeapCompact(h, 0)
+		// is thread-safe and only coalesces and decommits free pages.
+		unsafe {
+			let heap = GetProcessHeap();
+			if !heap.is_null() {
+				HeapCompact(heap, 0);
+			}
 		}
 	}
 }

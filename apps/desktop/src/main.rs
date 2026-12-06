@@ -590,9 +590,11 @@ fn main() -> eframe::Result {
 				graphics_api,
 				transparency_available,
 			)),
-			// Keep cursor-driven redraws synchronized even where AutoVsync selects FifoRelaxed.
+			// Keep cursor-driven redraws synchronized even where AutoVsync selects FifoRelaxed,
+			// while allowing 2 queued frames so 60 FPS video avoids CPU/GPU pipeline stalls.
 			surface: eframe::egui_wgpu::SurfaceConfig {
 				present_mode: eframe::wgpu::PresentMode::Fifo,
+				desired_maximum_frame_latency: Some(2),
 				..eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY
 			},
 			..Default::default()
@@ -6315,6 +6317,16 @@ impl Desktop {
 			radius,
 		));
 	}
+	/// Whether live video (watching a stream, sharing screen, or camera) is actively presenting.
+	/// On Windows, real-time DWM Acrylic blur (`BackdropType::TransientWindow`) over a 30-60 FPS
+	/// DirectComposition swapchain forces full-screen Gaussian re-blurring behind MashCord every
+	/// frame and starves games and DWM.
+	fn live_video_active(&self) -> bool {
+		self.state.voice.active.as_ref().is_some_and(|call| {
+			call.phase != client_core::voice::Phase::Failed
+				&& (call.watching_any() || self.messaging.screen.sharing || call.camera)
+		})
+	}
 	fn sync_window_effects(&mut self) {
 		if !self.transparency_available {
 			return;
@@ -6326,6 +6338,7 @@ impl Desktop {
 			self.window.set_transparent(transparent);
 			self.window_transparent = transparent;
 		}
+		let suppress_windows_blur = cfg!(target_os = "windows") && self.live_video_active();
 		if let Some(window_blur) = &mut self.window_blur {
 			#[cfg(target_os = "linux")]
 			{
@@ -6344,7 +6357,8 @@ impl Desktop {
 				window_blur.set_rounded_shape(shape);
 			}
 			// Only the user's own effect settings enable blur, not the custom title bar's alpha.
-			window_blur.set_enabled(effects_transparent() && effects.2 > 0);
+			window_blur
+				.set_enabled(!suppress_windows_blur && effects_transparent() && effects.2 > 0);
 		}
 	}
 	/// Frame period of the display the window is on; egui otherwise assumes 60 Hz.
@@ -6401,7 +6415,8 @@ fn effects_transparent() -> bool {
 }
 impl eframe::App for Desktop {
 	fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-		if self.window_transparent && effects_transparent() {
+		let suspend_windows_transparency = cfg!(target_os = "windows") && self.live_video_active();
+		if self.window_transparent && effects_transparent() && !suspend_windows_transparency {
 			egui::Color32::TRANSPARENT.to_normalized_gamma_f32()
 		} else {
 			// Opaque windows need opaque pixels too, including uncovered panel corners. A
@@ -7076,13 +7091,30 @@ impl eframe::App for Desktop {
 			}
 		}
 		// Offline fixtures may stage a synthetic attachment without any upload selection.
-		if !self.state.demo || self.uploads.selection().is_some() {
-			self.messaging.attachment = self
-				.uploads
-				.selection()
-				.map(|(name, size)| (name.to_owned(), size));
-			self.messaging.attachment_previews = self.uploads.previews();
-			self.messaging.attachment_files = self.uploads.staged_files();
+		let selection = self.uploads.selection();
+		if !self.state.demo || selection.is_some() {
+			if let Some((name, size)) = selection {
+				if self
+					.messaging
+					.attachment
+					.as_ref()
+					.is_none_or(|(prev_name, prev_size)| prev_name != name || *prev_size != size)
+				{
+					self.messaging.attachment = Some((name.to_owned(), size));
+				}
+				self.messaging.attachment_previews = self.uploads.previews();
+				self.messaging.attachment_files = self.uploads.staged_files();
+			} else {
+				if self.messaging.attachment.is_some() {
+					self.messaging.attachment = None;
+				}
+				if !self.messaging.attachment_previews.is_empty() {
+					self.messaging.attachment_previews.clear();
+				}
+				if !self.messaging.attachment_files.is_empty() {
+					self.messaging.attachment_files.clear();
+				}
+			}
 		}
 		self.messaging
 			.external_upload

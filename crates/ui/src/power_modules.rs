@@ -69,7 +69,14 @@ pub(crate) fn publish_tweaks(
 	ctx: &egui::Context,
 	tweaks: &Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>,
 ) {
-	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(TWEAKS_KEY), tweaks.clone()));
+	let key = egui::Id::unique(TWEAKS_KEY);
+	let unchanged = ctx.data(|data| {
+		data.get_temp::<Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>>(key)
+			.is_some_and(|existing| Arc::ptr_eq(&existing, tweaks))
+	});
+	if !unchanged {
+		ctx.data_mut(|data| data.insert_temp(key, tweaks.clone()));
+	}
 }
 
 /// Whether an enabled plugin or native module toggle switched `tweak` on.
@@ -78,7 +85,7 @@ pub(crate) fn tweak_on(ctx: &egui::Context, tweak: extensions::InterfaceTweak) -
 		data.get_temp::<Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>>(
 			egui::Id::unique(TWEAKS_KEY),
 		)
-		.is_some_and(|tweaks| tweaks.contains(&tweak))
+		.is_some_and(|tweaks| !tweaks.is_empty() && tweaks.contains(&tweak))
 	});
 	plugin_on || native_module_for_tweak(tweak).is_some_and(|module| enabled(ctx, module))
 }

@@ -1428,6 +1428,20 @@ impl Bridge {
 			self.transitions.clear();
 			return;
 		};
+		let has_tick_plugin = self.installed.iter().any(|entry| {
+			entry.error.is_none()
+				&& !self.disabled.contains(&entry.manifest.id)
+				&& entry
+					.manifest
+					.actions
+					.iter()
+					.any(|action| action.surface == Surface::Tick)
+		});
+		if !has_tick_plugin {
+			self.ticks.clear();
+			self.transitions.clear();
+			return;
+		}
 		let now = Instant::now();
 		let active: BTreeSet<String> = self
 			.installed
