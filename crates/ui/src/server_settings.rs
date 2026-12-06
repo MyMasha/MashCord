@@ -257,12 +257,12 @@ impl MessagingUi {
 		self.server_settings.is_open()
 			&& (self.server_settings.dirty()
 				|| self.server_settings.submitted
-				|| self.server_settings.icon_pending)
-			|| self.server_settings.admin.has_changes()
-			|| self.server_settings.stickers.has_changes()
-			|| self.server_settings.roles.has_changes()
-			|| self.server_settings.invites.busy()
-			|| self.server_settings.integrations.has_changes()
+				|| self.server_settings.icon_pending
+				|| self.server_settings.admin.has_changes()
+				|| self.server_settings.stickers.has_changes()
+				|| self.server_settings.roles.has_changes()
+				|| self.server_settings.invites.busy()
+				|| self.server_settings.integrations.has_changes())
 	}
 	/// Opens the same permission-checked editor used by the server menu.
 	pub fn preview_server_settings(&mut self, state: &mut State, guild: Id) -> Option<Command> {
@@ -359,8 +359,10 @@ impl Editor {
 		}
 		if self.integrations.has_changes()
 			|| self.roles.has_changes()
+			|| self.stickers.has_changes()
 			|| self.invites.busy()
 			|| self.dirty()
+			|| self.icon_pending
 			|| self.admin.has_changes()
 			|| state.server_admin.saving
 			|| state.server_settings.saving
@@ -555,6 +557,7 @@ impl Editor {
 		}
 		if !invite_overlay && close {
 			if self.dirty()
+				|| self.icon_pending
 				|| state.server_settings.saving
 				|| self.admin.has_changes()
 				|| self.stickers.has_changes()
@@ -565,12 +568,7 @@ impl Editor {
 			{
 				self.discard = true;
 			} else {
-				self.scope = None;
-				self.roles = crate::server_roles::RolesUi::default();
-				self.stickers = crate::server_stickers::StickersUi::default();
-				self.invites = crate::server_invites::InvitesUi::default();
-				self.integrations = crate::server_integrations::IntegrationsUi::default();
-				self.audit_log = crate::server_audit_log::AuditLogUi::default();
+				*self = Self::default();
 				state.close_server_settings();
 				state.close_server_admin();
 			}
@@ -2050,4 +2048,46 @@ fn timeout_picker(ui: &mut egui::Ui, timeout: &mut u32) {
 				);
 			}
 		});
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn closed_server_settings_reports_no_changes_and_navigate_away_guards_stickers_and_icon() {
+		let mut state = test_support::demo_state();
+		let guild = state.guilds[0].id;
+		let mut view = MessagingUi::default();
+
+		// A sub-page flag must not report unsaved changes while Server Settings is closed.
+		view.server_settings.stickers.choose();
+		assert!(view.server_settings.stickers.has_changes());
+		assert!(
+			!view.has_server_settings_changes(),
+			"closed server settings must never report unsaved sub-page changes"
+		);
+
+		// Once open, pending sticker selection or icon pick must block navigate_away.
+		view.server_settings.scope = Some((state.generation, guild));
+		assert!(view.has_server_settings_changes());
+		assert!(
+			!view.server_settings.navigate_away(&mut state),
+			"navigate_away must guard unsaved sticker uploads"
+		);
+
+		view.server_settings.stickers = crate::server_stickers::StickersUi::default();
+		view.server_settings.icon_pending = true;
+		assert!(view.has_server_settings_changes());
+		assert!(
+			!view.server_settings.navigate_away(&mut state),
+			"navigate_away must guard in-flight icon selection"
+		);
+
+		// Clearing the pending flag allows navigate_away and resets the view cleanly.
+		view.server_settings.icon_pending = false;
+		assert!(view.server_settings.navigate_away(&mut state));
+		assert!(!view.server_settings.is_open());
+		assert!(!view.has_server_settings_changes());
+	}
 }

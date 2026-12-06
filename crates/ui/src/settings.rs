@@ -613,6 +613,9 @@ impl MessagingUi {
 		}
 		if !self.settings.open {
 			self.settings.messaging_permissions.requested = false;
+			self.keybind_capture = None;
+		} else if !matches!(self.settings.page, Page::Keybinds | Page::Voice) {
+			self.keybind_capture = None;
 		}
 	}
 
@@ -2325,5 +2328,49 @@ mod keybind_tests {
 			!view.settings.open,
 			"Second Escape after capture ends must close User Settings"
 		);
+	}
+
+	#[test]
+	fn closing_settings_or_leaving_keybinds_page_cancels_active_capture() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let mut commands = Vec::new();
+		let mut view = MessagingUi::default();
+		view.settings.open = true;
+		view.settings.page = Page::Keybinds;
+		view.keybind_capture = Some(crate::keybinds::CaptureTarget::BuiltIn(
+			model::KeybindAction::ToggleMute,
+		));
+
+		let run_frame = |view: &mut MessagingUi,
+		                 state: &mut State,
+		                 commands: &mut Vec<client_core::Command>| {
+			let mut output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1280.0, 800.0),
+					)),
+					..Default::default()
+				},
+				|ui| view.show_settings(ui.ctx(), state, commands),
+			);
+			output.textures_delta.clear();
+		};
+
+		// Navigating away from Keybinds/Voice clears active capture instead of stranding it.
+		view.settings.page = Page::Appearance;
+		run_frame(&mut view, &mut state, &mut commands);
+		assert_eq!(view.keybind_capture, None);
+
+		// Closing User Settings while capturing on Keybinds clears active capture.
+		view.settings.page = Page::Keybinds;
+		view.keybind_capture = Some(crate::keybinds::CaptureTarget::BuiltIn(
+			model::KeybindAction::ToggleMute,
+		));
+		view.settings.open = false;
+		run_frame(&mut view, &mut state, &mut commands);
+		assert_eq!(view.keybind_capture, None);
 	}
 }
