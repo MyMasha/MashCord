@@ -526,6 +526,9 @@ impl AvatarWorker {
 	}
 	/// Applies new disk budgets; the worker evicts down to them before its next read.
 	pub fn set_limits(&self, limits: model::CachePreferences) {
+		if !limits.is_valid() {
+			return;
+		}
 		self.limits.send_if_modified(|current| {
 			let changed = *current != limits;
 			*current = limits;
@@ -588,6 +591,33 @@ fn clear_directory(root: Option<&Path>) -> Result<(), &'static str> {
 	}
 }
 
+fn path_segments<const N: usize>(path: &str) -> Option<([&str; N], usize)> {
+	let mut parts = [""; N];
+	let mut count = 0;
+	for segment in path.trim_start_matches('/').split('/') {
+		if count == N {
+			return None;
+		}
+		parts[count] = segment;
+		count += 1;
+	}
+	Some((parts, count))
+}
+
+fn parse_id_hash(value: &str) -> Option<(Id, &str)> {
+	let (id, hash) = value.split_once('-')?;
+	let id: Id = id.parse().ok()?;
+	model::valid_avatar_hash(hash).then_some((id, hash))
+}
+
+fn parse_member_hash(value: &str) -> Option<(Id, Id, &str)> {
+	let (guild, rest) = value.split_once('-')?;
+	let (user, hash) = rest.split_once('-')?;
+	let guild: Id = guild.parse().ok()?;
+	let user: Id = user.parse().ok()?;
+	model::valid_avatar_hash(hash).then_some((guild, user, hash))
+}
+
 fn is_direct_gif_url(url: &str) -> bool {
 	if model::valid_gif_url(url) && url.split('?').next().is_some_and(|p| p.ends_with(".gif")) {
 		return true;
@@ -628,13 +658,14 @@ fn is_direct_gif_url(url: &str) -> bool {
 			.and_then(|file| file.strip_suffix(".gif"))
 			.is_some_and(|id| id.parse::<Id>().is_ok())
 			&& parts.next().is_none()
-	} else {
-		let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
-		matches!(parts.as_slice(), ["avatars" | "icons" | "banners", id, hash]
+	} else if let Some((parts, count)) = path_segments::<6>(path) {
+		matches!(&parts[..count], ["avatars" | "icons" | "banners", id, hash]
 			if id.parse::<Id>().is_ok() && hash.strip_suffix(".gif").is_some_and(model::valid_avatar_hash))
-			|| matches!(parts.as_slice(), ["guilds", guild, "users", user, "avatars" | "banners", hash]
+			|| matches!(&parts[..count], ["guilds", guild, "users", user, "avatars" | "banners", hash]
 				if guild.parse::<Id>().is_ok() && user.parse::<Id>().is_ok()
 					&& hash.strip_suffix(".gif").is_some_and(model::valid_avatar_hash))
+	} else {
+		false
 	}
 }
 
@@ -665,9 +696,8 @@ fn cdn_url(key: &str) -> Option<String> {
 		};
 	}
 	if let Some(value) = key.strip_prefix("role-icon-") {
-		let (role, hash) = value.split_once('-')?;
-		let role: Id = role.parse().ok()?;
-		return (role.0 != 0 && model::valid_avatar_hash(hash))
+		let (role, hash) = parse_id_hash(value)?;
+		return (role.0 != 0)
 			.then(|| format!("https://cdn.discordapp.com/role-icons/{role}/{hash}.png?size=128"));
 	}
 	if let Some(source) = key.strip_prefix("game:") {
@@ -685,18 +715,16 @@ fn cdn_url(key: &str) -> Option<String> {
 			.flatten();
 	}
 	if let Some(value) = key.strip_prefix("application-icon-") {
-		let (application, hash) = value.split_once('-')?;
-		let application: Id = application.parse().ok()?;
-		return model::valid_avatar_hash(hash).then(|| {
-			format!("https://cdn.discordapp.com/app-icons/{application}/{hash}.png?size=128")
-		});
+		let (application, hash) = parse_id_hash(value)?;
+		return Some(format!(
+			"https://cdn.discordapp.com/app-icons/{application}/{hash}.png?size=128"
+		));
 	}
 	if let Some(value) = key.strip_prefix("group-icon-") {
-		let (channel, hash) = value.split_once('-')?;
-		let channel: Id = channel.parse().ok()?;
-		return model::valid_avatar_hash(hash).then(|| {
-			format!("https://cdn.discordapp.com/channel-icons/{channel}/{hash}.png?size=128")
-		});
+		let (channel, hash) = parse_id_hash(value)?;
+		return Some(format!(
+			"https://cdn.discordapp.com/channel-icons/{channel}/{hash}.png?size=128"
+		));
 	}
 	if let Some(id) = key.strip_prefix("spotify-") {
 		return model::ActivityImage::Spotify(id.into())
@@ -730,35 +758,25 @@ fn cdn_url(key: &str) -> Option<String> {
 		return (id.0 != 0).then(|| format!("https://cdn.discordapp.com/emojis/{id}.gif?size=64"));
 	}
 	if let Some(value) = key.strip_prefix("banner-") {
-		let (id, hash) = value.split_once('-')?;
-		let id: Id = id.parse().ok()?;
+		let (id, hash) = parse_id_hash(value)?;
 		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-		return model::valid_avatar_hash(hash)
-			.then(|| format!("https://cdn.discordapp.com/banners/{id}/{hash}.{ext}?size=512"));
+		return Some(format!(
+			"https://cdn.discordapp.com/banners/{id}/{hash}.{ext}?size=512"
+		));
 	}
 	if let Some(value) = key.strip_prefix("member-banner-") {
-		let (guild, value) = value.split_once('-')?;
-		let (user, hash) = value.split_once('-')?;
-		let guild: Id = guild.parse().ok()?;
-		let user: Id = user.parse().ok()?;
+		let (guild, user, hash) = parse_member_hash(value)?;
 		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-		return model::valid_avatar_hash(hash).then(|| {
-			format!(
-				"https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.{ext}?size=512"
-			)
-		});
+		return Some(format!(
+			"https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.{ext}?size=512"
+		));
 	}
 	if let Some(value) = key.strip_prefix("member-avatar-") {
-		let (guild, value) = value.split_once('-')?;
-		let (user, hash) = value.split_once('-')?;
-		let guild: Id = guild.parse().ok()?;
-		let user: Id = user.parse().ok()?;
+		let (guild, user, hash) = parse_member_hash(value)?;
 		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-		return model::valid_avatar_hash(hash).then(|| {
-			format!(
-				"https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.{ext}?size=128"
-			)
-		});
+		return Some(format!(
+			"https://cdn.discordapp.com/guilds/{guild}/users/{user}/avatars/{hash}.{ext}?size=128"
+		));
 	}
 	if let Some(source) = key.strip_prefix("anim:") {
 		return (model::valid_gif_preview(source)
@@ -782,16 +800,16 @@ fn cdn_url(key: &str) -> Option<String> {
 			.then(|| format!("https://cdn.discordapp.com/badge-icons/{icon}.png?size=64"));
 	}
 	if let Some(value) = key.strip_prefix("clan-") {
-		let (guild, hash) = value.split_once('-')?;
-		let guild: Id = guild.parse().ok()?;
-		return model::valid_avatar_hash(hash)
-			.then(|| format!("https://cdn.discordapp.com/clan-badges/{guild}/{hash}.png?size=64"));
+		let (guild, hash) = parse_id_hash(value)?;
+		return Some(format!(
+			"https://cdn.discordapp.com/clan-badges/{guild}/{hash}.png?size=64"
+		));
 	}
 	if let Some(icon) = key.strip_prefix("guild-") {
-		let (id, hash) = icon.split_once('-')?;
-		let id: Id = id.parse().ok()?;
-		return model::valid_avatar_hash(hash)
-			.then(|| format!("https://cdn.discordapp.com/icons/{id}/{hash}.png?size=128"));
+		let (id, hash) = parse_id_hash(icon)?;
+		return Some(format!(
+			"https://cdn.discordapp.com/icons/{id}/{hash}.png?size=128"
+		));
 	}
 	if let Some(index) = key.strip_prefix("default-") {
 		return (index.len() == 1 && matches!(index.as_bytes()[0], b'0'..=b'5'))
@@ -1046,20 +1064,21 @@ fn proxy_base(source: &str) -> Option<url::Url> {
 		}
 		hash && matches!(scheme, Some("https" | "http"))
 			&& parts.next().is_some_and(|domain| !domain.is_empty())
-	} else {
-		let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
-		matches!(parts.as_slice(), ["avatars" | "icons" | "banners", id, hash]
+	} else if let Some((parts, count)) = path_segments::<6>(path) {
+		matches!(&parts[..count], ["avatars" | "icons" | "banners", id, hash]
             if id.parse::<Id>().is_ok() && hash.rsplit_once('.').is_some_and(|(hash, _)| model::valid_avatar_hash(hash)))
-			|| matches!(parts.as_slice(), ["guilds", guild, "users", user, "avatars" | "banners", hash]
+			|| matches!(&parts[..count], ["guilds", guild, "users", user, "avatars" | "banners", hash]
                 if guild.parse::<Id>().is_ok() && user.parse::<Id>().is_ok()
                     && hash.rsplit_once('.').is_some_and(|(hash, _)| model::valid_avatar_hash(hash)))
-			|| matches!(parts.as_slice(), ["embed", "avatars", index]
+			|| matches!(&parts[..count], ["embed", "avatars", index]
                 if matches!(*index, "0.png" | "1.png" | "2.png" | "3.png" | "4.png" | "5.png"))
-			|| matches!(parts.as_slice(), ["streams", key, hash]
+			|| matches!(&parts[..count], ["streams", key, hash]
 				if valid_stream_key(key)
 					&& hash.strip_suffix(".png").unwrap_or(hash).len() >= 16
 					&& hash.strip_suffix(".png").unwrap_or(hash).len() <= 128
 					&& hash.strip_suffix(".png").unwrap_or(hash).bytes().all(|byte| byte.is_ascii_hexdigit()))
+	} else {
+		false
 	};
 	if !valid_path
 		|| !matches!(
@@ -1256,6 +1275,9 @@ async fn run(
 	let mut cooldown = Instant::now();
 	// Eight bounded loads overlap; each downloads and decodes off this loop, which owns the disk.
 	let mut jobs = tokio::task::JoinSet::new();
+	// Blocking disk reads outlive an aborted async waiter; hold a permit inside each read so
+	// shutdown waits for them before clear_directory removes the cache root.
+	let read_slots = Arc::new(Semaphore::new(JOBS));
 	// Each partition's clear generation. Every job carries the generation it began in, so a
 	// download started before a clear still reaches the UI but is not written back to disk.
 	let mut cleared = [0u64; 2];
@@ -1283,6 +1305,9 @@ async fn run(
 					// Bundled shapes are never written to disk.
 					let loaded = Loaded {
 						key,
+						disk_name: None,
+						partition: model::CachePartition::Media,
+						encoded_limit: 0,
 						fetched: None,
 						image,
 						frames: Vec::new(),
@@ -1299,18 +1324,27 @@ async fn run(
 			let Some(MediaUrls { primary, fallback }) = job_urls(&key) else {
 				continue;
 			};
-			let persistent = disk_key(&key).is_some();
-			let disk = &disks[partition(&key) as usize];
-			let error = (persistent && disk.is_none()).then_some(CACHE_ERROR);
+			let disk_name = disk_key(&key);
+			let part = partition(&key);
+			let encoded_max = encoded_limit(&key);
+			let disk = &disks[part as usize];
+			let error = (disk_name.is_some() && disk.is_none()).then_some(CACHE_ERROR);
 			// The job reads its cached copy, so a large stored clip never stalls dispatch.
-			let cache = disk.as_ref().filter(|_| persistent).map(Disk::reader);
-			let generation = cleared[partition(&key) as usize];
+			let cache = disk
+				.as_ref()
+				.filter(|_| disk_name.is_some())
+				.map(Disk::reader);
+			let generation = cleared[part as usize];
 			let job = load(Job {
 				budget: budget(&key),
 				key,
+				disk_name,
+				partition: part,
+				encoded_limit: encoded_max,
 				url: primary,
 				fallback,
 				cache,
+				read_slots: read_slots.clone(),
 				error,
 				client: client.clone(),
 				cooldown,
@@ -1322,8 +1356,11 @@ async fn run(
 			biased;
 			_ = cancelled.changed() => break,
 			completed = jobs.join_next(), if !jobs.is_empty() => {
-				let Some(Ok(loaded)) = completed else { break };
-				loaded
+				match completed {
+					Some(Ok(loaded)) => loaded,
+					Some(Err(_)) => continue,
+					None => break,
+				}
 			},
 			key = requests.recv(), if viewer.len() + artwork.len() + inline.len() < QUEUED => {
 				let Some(key) = key else { break };
@@ -1369,6 +1406,9 @@ async fn run(
 			generation,
 			Loaded {
 				key,
+				disk_name,
+				partition: part,
+				encoded_limit: encoded_max,
 				fetched,
 				image,
 				frames,
@@ -1380,11 +1420,11 @@ async fn run(
 		if *cancelled.borrow() {
 			break;
 		}
-		if generation == cleared[partition(&key) as usize]
-			&& disk_key(&key).is_some()
-			&& let (Some(disk), Some(bytes)) = (&mut disks[partition(&key) as usize], &fetched)
+		if generation == cleared[part as usize]
+			&& let (Some(name), Some(disk), Some(bytes)) =
+				(disk_name.as_deref(), &mut disks[part as usize], &fetched)
 		{
-			if disk.write(&key, bytes).is_err() {
+			if disk.write_named(name, bytes, encoded_max).is_err() {
 				error = Some(CACHE_ERROR);
 			}
 			control.publish(&disks);
@@ -1405,6 +1445,8 @@ async fn run(
 		}
 	}
 	jobs.abort_all();
+	while jobs.join_next().await.is_some() {}
+	let _ = read_slots.acquire_many(JOBS as u32).await;
 }
 
 fn rasterize_emoji(source: &[u8], edge: u32) -> Option<egui::ColorImage> {
@@ -1466,10 +1508,14 @@ async fn bounded_decode<T: Send + 'static>(
 
 struct Job {
 	key: String,
+	disk_name: Option<String>,
+	partition: model::CachePartition,
+	encoded_limit: usize,
 	url: String,
 	fallback: Option<String>,
 	budget: Budget,
 	cache: Option<DiskReader>,
+	read_slots: Arc<Semaphore>,
 	error: Option<&'static str>,
 	client: Option<wreq::Client>,
 	cooldown: Instant,
@@ -1478,6 +1524,9 @@ struct Job {
 }
 struct Loaded {
 	key: String,
+	disk_name: Option<String>,
+	partition: model::CachePartition,
+	encoded_limit: usize,
 	/// Downloaded source that decoded; the worker stores it on disk.
 	fetched: Option<Vec<u8>>,
 	image: Option<egui::ColorImage>,
@@ -1489,27 +1538,39 @@ struct Loaded {
 async fn load(job: Job) -> Loaded {
 	let Job {
 		key,
+		disk_name,
+		partition,
+		encoded_limit,
 		url,
 		fallback,
 		budget,
 		cache,
+		read_slots,
 		mut error,
 		client,
 		cooldown,
 		early,
 	} = job;
-	let cached = match cache {
-		Some(cache) => {
-			let name = key.clone();
-			match tokio::task::spawn_blocking(move || cache.read(&name)).await {
-				Ok(Ok(bytes)) => bytes,
-				_ => {
-					error = Some(CACHE_ERROR);
-					None
-				}
+	let cached = match (cache, disk_name.as_deref()) {
+		(Some(cache), Some(name)) => {
+			let name = name.to_owned();
+			match read_slots.acquire_owned().await {
+				Ok(permit) => match tokio::task::spawn_blocking(move || {
+					let _permit = permit;
+					cache.read_named(&name, encoded_limit)
+				})
+				.await
+				{
+					Ok(Ok(bytes)) => bytes,
+					_ => {
+						error = Some(CACHE_ERROR);
+						None
+					}
+				},
+				Err(_) => None,
 			}
 		}
-		None => None,
+		_ => None,
 	};
 	let animated = budget.frames.is_some();
 	let mut until = cooldown;
@@ -1523,6 +1584,9 @@ async fn load(job: Job) -> Loaded {
 		if image.is_some() && (!animated || frames.len() >= 2 || clip) {
 			return Loaded {
 				key,
+				disk_name,
+				partition,
+				encoded_limit,
 				fetched: None,
 				image,
 				frames,
@@ -1540,7 +1604,7 @@ async fn load(job: Job) -> Loaded {
 		&& Instant::now() >= cooldown
 	{
 		for url in std::iter::once(url).chain(fallback) {
-			let Some(bytes) = fetch(client, &key, url, &mut until).await else {
+			let Some(bytes) = fetch(client, &key, url, &mut until, encoded_limit).await else {
 				continue;
 			};
 			(image, frames, fetched) =
@@ -1554,6 +1618,9 @@ async fn load(job: Job) -> Loaded {
 	let image = image.or(stale);
 	Loaded {
 		key,
+		disk_name,
+		partition,
+		encoded_limit,
 		fetched,
 		image,
 		frames,
@@ -1567,6 +1634,7 @@ async fn fetch(
 	key: &str,
 	url: String,
 	until: &mut Instant,
+	encoded_limit: usize,
 ) -> Option<Vec<u8>> {
 	let url = if key.starts_with("app-icon-") {
 		let metadata = download(client, &url, until, MAX_APPLICATION_METADATA).await?;
@@ -1577,7 +1645,7 @@ async fn fetch(
 	let limit = if lottie_key(key) {
 		MAX_LOTTIE_ENCODED
 	} else {
-		encoded_limit(key)
+		encoded_limit
 	};
 	download(client, &url, until, limit).await
 }
@@ -1591,7 +1659,7 @@ async fn decode_blocking(
 	budget: Budget,
 	early: Option<ResultSender>,
 ) -> (Option<egui::ColorImage>, ui::GifFrames, Option<Vec<u8>>) {
-	let key = key.to_owned();
+	let anim_key = budget.frames.is_some().then(|| key.to_owned());
 	bounded_decode(DECODE_SLOTS.clone(), move || {
 		let Some(bytes) = (if lottie {
 			render_lottie(&bytes)
@@ -1603,6 +1671,7 @@ async fn decode_blocking(
 		let Some(frame_budget) = budget.frames else {
 			return (decode(&bytes, &budget), Vec::new(), Some(bytes));
 		};
+		let key = anim_key.as_deref().unwrap_or_default();
 		let preview = std::sync::Mutex::new(None);
 		let post = |image: &egui::ColorImage| {
 			// Keep the opening frame if decoding the rest fails, without opening the clip again.
@@ -1611,7 +1680,7 @@ async fn decode_blocking(
 			}
 			if let Some(results) = &early {
 				results.preview(AvatarResult {
-					key: key.clone(),
+					key: key.to_owned(),
 					image: Some(image.clone()),
 					frames: Vec::new(),
 					error: None,
@@ -1623,7 +1692,7 @@ async fn decode_blocking(
 		let mut frames = decode_animation(&bytes, &frame_budget, post).unwrap_or_default();
 		// A profile effect layer that plays its file once keeps the last frame for the rest of
 		// its duration, as browsers do, instead of jumping back to the first frame.
-		if Cosmetic::parse(&key) == Some(Cosmetic::Effect)
+		if Cosmetic::parse(key) == Some(Cosmetic::Effect)
 			&& apng_plays(&bytes).is_some_and(|plays| plays > 0)
 			&& let Some((delay, _)) = frames.last_mut()
 		{
@@ -1726,8 +1795,12 @@ async fn download(
 	{
 		return None;
 	}
-	let mut bytes =
-		Vec::with_capacity(response.content_length().unwrap_or(4096).min(limit as u64) as usize);
+	let mut bytes = Vec::with_capacity(
+		response
+			.content_length()
+			.unwrap_or(4096)
+			.min((limit as u64).min(64 * 1024)) as usize,
+	);
 	let mut response_body = std::pin::pin!(response.bytes_stream());
 	while let Some(chunk) = futures_util::StreamExt::next(&mut response_body)
 		.await
@@ -1742,6 +1815,13 @@ async fn download(
 	Some(bytes)
 }
 
+fn rgba_to_color_image(image: &image::RgbaImage) -> egui::ColorImage {
+	egui::ColorImage::from_rgba_unmultiplied(
+		[image.width() as usize, image.height() as usize],
+		image.as_raw(),
+	)
+}
+
 fn decode(bytes: &[u8], budget: &Budget) -> Option<egui::ColorImage> {
 	if bytes.len() > budget.encoded {
 		return None;
@@ -1750,10 +1830,7 @@ fn decode(bytes: &[u8], budget: &Budget) -> Option<egui::ColorImage> {
 		let (width, height, rgba) =
 			platform::heic::decode(bytes, budget.canvas, budget.alloc, budget.fit)?;
 		let image = resize_to(image::RgbaImage::from_raw(width, height, rgba)?, budget.fit);
-		return Some(egui::ColorImage::from_rgba_unmultiplied(
-			[image.width() as usize, image.height() as usize],
-			image.as_raw(),
-		));
+		return Some(rgba_to_color_image(&image));
 	}
 	if is_isobmff(bytes) {
 		return std::thread::scope(|scope| {
@@ -1785,15 +1862,15 @@ fn decode(bytes: &[u8], budget: &Budget) -> Option<egui::ColorImage> {
 		&& height <= budget.fit
 	{
 		// CDN renditions already at their target size need one full-image allocation.
-		// Decode into Color32's safe byte view, then premultiply with bounded scratch.
+		// Decode into Color32's safe byte view, then premultiply in place with zero scratch.
 		let mut image = egui::ColorImage::filled(
 			[width as usize, height as usize],
 			egui::Color32::TRANSPARENT,
 		);
 		decoder.read_image(image.as_raw_mut()).ok()?;
-		for chunk in image.as_raw_mut().chunks_mut(64 * 1024) {
-			let converted = egui::ColorImage::from_rgba_unmultiplied([chunk.len() / 4, 1], chunk);
-			chunk.copy_from_slice(converted.as_raw());
+		for rgba in image.as_raw_mut().as_chunks_mut::<4>().0 {
+			let premul = egui::Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+			rgba.copy_from_slice(&premul.to_array());
 		}
 		return Some(image);
 	}
@@ -1805,11 +1882,7 @@ fn decode(bytes: &[u8], budget: &Budget) -> Option<egui::ColorImage> {
 			image::imageops::FilterType::Lanczos3,
 		);
 	}
-	let image = image.into_rgba8();
-	Some(egui::ColorImage::from_rgba_unmultiplied(
-		[image.width() as usize, image.height() as usize],
-		image.as_raw(),
-	))
+	Some(rgba_to_color_image(&image.into_rgba8()))
 }
 
 fn resize_to(image: image::RgbaImage, fit: u32) -> image::RgbaImage {
@@ -1851,10 +1924,7 @@ fn first_video_frame(bytes: &[u8], fit: u32) -> Option<egui::ColorImage> {
 					return None;
 				}
 				let image = resize_to(image::RgbaImage::from_raw(width, height, rgba)?, fit);
-				return Some(egui::ColorImage::from_rgba_unmultiplied(
-					[image.width() as usize, image.height() as usize],
-					image.as_raw(),
-				));
+				return Some(rgba_to_color_image(&image));
 			}
 			Ok(std::task::Poll::Ready(Some(_))) => {}
 			Ok(std::task::Poll::Ready(None)) | Err(_) => return None,
@@ -1934,10 +2004,7 @@ fn decode_motion_video(
 							.sum();
 						stride *= 2;
 					}
-					let stored = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
-						[image.width() as usize, image.height() as usize],
-						image.as_raw(),
-					));
+					let stored = Arc::new(rgba_to_color_image(&image));
 					if !posted {
 						first(&stored);
 						posted = true;
@@ -1955,19 +2022,22 @@ fn decode_motion_video(
 			return None;
 		}
 		let mut timed = Vec::with_capacity(frames.len());
-		for pair in frames.windows(2) {
-			timed.push((frame_delay(pair[1].0 - pair[0].0), pair[0].1.clone()));
+		let mut iter = frames.into_iter();
+		let (mut prev_pts, mut prev_image) = iter.next()?;
+		for (pts, image) in iter {
+			timed.push((frame_delay(pts - prev_pts), prev_image));
+			prev_pts = pts;
+			prev_image = image;
 		}
-		let (pts, image) = frames.last()?;
-		let tail = if duration.is_finite() && duration > *pts {
-			frame_delay(duration - *pts)
+		let tail = if duration.is_finite() && duration > prev_pts {
+			frame_delay(duration - prev_pts)
 		} else {
 			timed
 				.last()
 				.map(|(delay, _)| *delay)
 				.unwrap_or_else(|| Duration::from_millis(50))
 		};
-		timed.push((tail, image.clone()));
+		timed.push((tail, prev_image));
 		return Some(timed);
 	}
 }
@@ -2054,10 +2124,7 @@ fn decode_animation(
 					.sum();
 				stride *= 2;
 			}
-			let image = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
-				[image.width() as usize, image.height() as usize],
-				image.as_raw(),
-			));
+			let image = Arc::new(rgba_to_color_image(&image));
 			if !posted {
 				first(&image);
 				posted = true;
@@ -2118,8 +2185,12 @@ struct DiskReader {
 	retention: Duration,
 }
 impl DiskReader {
+	#[cfg(test)]
 	fn read(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
 		let name = disk_key(key).ok_or(io::ErrorKind::InvalidInput)?;
+		self.read_named(&name, encoded_limit(key))
+	}
+	fn read_named(&self, name: &str, limit: usize) -> io::Result<Option<Vec<u8>>> {
 		let path = self.root.join(format!("{name}.png"));
 		let file = match OpenOptions::new().read(true).write(true).open(&path) {
 			Ok(file) => file,
@@ -2127,22 +2198,18 @@ impl DiskReader {
 			Err(error) => return Err(error),
 		};
 		let metadata = file.metadata()?;
-		if metadata.len() > encoded_limit(key) as u64
-			|| SystemTime::now()
-				.duration_since(metadata.modified()?)
-				.unwrap_or_default()
-				>= self.retention
+		let now = SystemTime::now();
+		if metadata.len() > limit as u64
+			|| now.duration_since(metadata.modified()?).unwrap_or_default() >= self.retention
 		{
 			return Ok(None);
 		}
 		let mut bytes = Vec::with_capacity(metadata.len() as usize);
-		(&file)
-			.take(encoded_limit(key) as u64 + 1)
-			.read_to_end(&mut bytes)?;
-		if bytes.len() > encoded_limit(key) {
+		(&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+		if bytes.len() > limit {
 			return Ok(None);
 		}
-		file.set_modified(SystemTime::now())?;
+		file.set_modified(now)?;
 		Ok(Some(bytes))
 	}
 }
@@ -2214,14 +2281,21 @@ impl Disk {
 			retention: self.retention,
 		}
 	}
+	#[cfg(test)]
 	fn write(&mut self, key: &str, bytes: &[u8]) -> io::Result<()> {
-		if cdn_url(key).is_none() || bytes.len() > encoded_limit(key) {
+		let name = disk_key(key).ok_or(io::ErrorKind::InvalidInput)?;
+		self.write_named(&name, bytes, encoded_limit(key))
+	}
+	fn write_named(&mut self, name: &str, bytes: &[u8], max_encoded: usize) -> io::Result<()> {
+		if bytes.len() > max_encoded {
 			return Err(io::ErrorKind::InvalidInput.into());
 		}
-		let name = disk_key(key).ok_or(io::ErrorKind::InvalidInput)?;
+		if bytes.len() as u64 > self.limit.bytes || self.limit.files == 0 {
+			return Ok(());
+		}
 		let path = self.root.join(format!("{name}.png"));
-		if self.bytes + bytes.len() as u64 > self.limit.bytes
-			|| self.files + 1 > self.limit.files
+		if self.bytes.saturating_add(bytes.len() as u64) > self.limit.bytes
+			|| self.files.saturating_add(1) > self.limit.files
 			|| self.last_prune.elapsed() >= Duration::from_secs(24 * 60 * 60)
 		{
 			self.prune(bytes.len() as u64, 1)?;
@@ -2254,13 +2328,17 @@ impl Disk {
 			let _ = fs::remove_file(&temp);
 		}
 		result?;
-		self.bytes = self.bytes.saturating_sub(previous.unwrap_or(0)) + bytes.len() as u64;
-		self.files += usize::from(previous.is_none());
+		self.bytes = self
+			.bytes
+			.saturating_sub(previous.unwrap_or(0))
+			.saturating_add(bytes.len() as u64);
+		self.files = self.files.saturating_add(usize::from(previous.is_none()));
 		Ok(())
 	}
 	fn prune(&mut self, reserve_bytes: u64, reserve_files: usize) -> io::Result<()> {
 		// Keep only 32 eviction candidates in RAM even if a pre-existing directory is enormous.
 		loop {
+			let now = SystemTime::now();
 			let mut oldest = BinaryHeap::new();
 			self.bytes = 0;
 			self.files = 0;
@@ -2271,36 +2349,36 @@ impl Disk {
 					continue;
 				}
 				let modified = metadata.modified()?;
-				if entry
-					.path()
+				let path = entry.path();
+				if path
 					.extension()
 					.is_some_and(|extension| extension == "part")
-					|| SystemTime::now()
-						.duration_since(modified)
-						.unwrap_or_default()
-						>= self.retention
+					|| now.duration_since(modified).unwrap_or_default() >= self.retention
 				{
-					fs::remove_file(entry.path())?;
+					fs::remove_file(path)?;
 					continue;
 				}
 				self.bytes = self.bytes.saturating_add(metadata.len());
-				self.files += 1;
-				oldest.push((modified, entry.path(), metadata.len()));
+				self.files = self.files.saturating_add(1);
+				oldest.push((modified, path, metadata.len()));
 				if oldest.len() > 32 {
 					oldest.pop();
 				}
 			}
-			if self.bytes + reserve_bytes <= self.limit.bytes
-				&& self.files + reserve_files <= self.limit.files
+			if self.bytes.saturating_add(reserve_bytes) <= self.limit.bytes
+				&& self.files.saturating_add(reserve_files) <= self.limit.files
 			{
 				break;
+			}
+			if oldest.is_empty() {
+				return Err(io::ErrorKind::StorageFull.into());
 			}
 			for (_, path, bytes) in oldest.into_sorted_vec() {
 				fs::remove_file(path)?;
 				self.bytes = self.bytes.saturating_sub(bytes);
-				self.files -= 1;
-				if self.bytes + reserve_bytes <= self.limit.bytes
-					&& self.files + reserve_files <= self.limit.files
+				self.files = self.files.saturating_sub(1);
+				if self.bytes.saturating_add(reserve_bytes) <= self.limit.bytes
+					&& self.files.saturating_add(reserve_files) <= self.limit.files
 				{
 					break;
 				}
@@ -3444,6 +3522,11 @@ mod tests {
 		assert_eq!(disk.files, MAX_FILES);
 		disk.write("default-0", &bytes).unwrap();
 		assert_eq!(disk.files, MAX_FILES);
+		// Pruning with a reservation larger than the budget or a zero-file budget must not loop.
+		assert!(disk.prune(disk.limit.bytes + 1, 1).is_err());
+		disk.limit.files = 0;
+		assert!(disk.write("default-1", &bytes).is_ok());
+		assert_eq!(disk.files, 0);
 		drop(disk);
 		clear_directory(Some(&eviction)).unwrap();
 		assert!(!eviction.exists());

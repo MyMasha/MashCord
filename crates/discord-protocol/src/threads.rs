@@ -36,6 +36,102 @@ fn parents<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Id>>, D::Error>
 	list(d).map(Some)
 }
 
+fn lenient_members<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ThreadMember>, D::Error> {
+	struct MaybeMember(Option<ThreadMember>);
+	impl<'de> Deserialize<'de> for MaybeMember {
+		fn deserialize<D2: Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+			struct MemberOrIgnore;
+			impl<'de> Visitor<'de> for MemberOrIgnore {
+				type Value = MaybeMember;
+				fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+					f.write_str("a thread member object")
+				}
+				fn visit_map<A: serde::de::MapAccess<'de>>(
+					self,
+					mut map: A,
+				) -> Result<Self::Value, A::Error> {
+					let mut member = ThreadMember::default();
+					while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+						match key.as_ref() {
+							"id" => member.id = map.next_value::<Lenient<Id>>()?.0,
+							"user_id" => member.user_id = map.next_value::<Lenient<Id>>()?.0,
+							"guild_id" => member.guild_id = map.next_value::<Lenient<Id>>()?.0,
+							"join_timestamp" => {
+								member.join_timestamp = map
+									.next_value::<Lenient<crate::Timestamp>>()?
+									.0
+									.and_then(|t| t.unix_ms());
+							}
+							"muted" => member.muted = map.next_value::<Lenient<bool>>()?.0,
+							"mute_config" => {
+								member.mute_config = map.next_value::<Lenient<MuteConfig>>()?.0;
+							}
+							_ => {
+								map.next_value::<serde::de::IgnoredAny>()?;
+							}
+						}
+					}
+					Ok(MaybeMember(Some(member)))
+				}
+				fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+					while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+					Ok(MaybeMember(None))
+				}
+				fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+					Ok(MaybeMember(None))
+				}
+				fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+					Ok(MaybeMember(None))
+				}
+				fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+					Ok(MaybeMember(None))
+				}
+				fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+					Ok(MaybeMember(None))
+				}
+				fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+					Ok(MaybeMember(None))
+				}
+				fn visit_unit<E>(self) -> Result<Self::Value, E> {
+					Ok(MaybeMember(None))
+				}
+				fn visit_none<E>(self) -> Result<Self::Value, E> {
+					Ok(MaybeMember(None))
+				}
+			}
+			d.deserialize_any(MemberOrIgnore)
+		}
+	}
+	struct Lenient<T>(Option<T>);
+	impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Lenient<T> {
+		fn deserialize<D2: Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+			lenient(d).map(Self)
+		}
+	}
+	struct MemberList;
+	impl<'de> Visitor<'de> for MemberList {
+		type Value = Vec<ThreadMember>;
+		fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+			f.write_str("bounded account navigation entries")
+		}
+		fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+			let mut values = Vec::new();
+			let mut count = 0usize;
+			while let Some(MaybeMember(member)) = seq.next_element()? {
+				if count == MAX_ITEMS {
+					return Err(serde::de::Error::custom("Thread list capacity exceeded"));
+				}
+				count += 1;
+				if let Some(member) = member {
+					values.push(member);
+				}
+			}
+			Ok(values)
+		}
+	}
+	d.deserialize_seq(MemberList)
+}
+
 #[derive(Deserialize)]
 pub struct ThreadListSync {
 	guild_id: Id,
@@ -44,8 +140,8 @@ pub struct ThreadListSync {
 	#[serde(deserialize_with = "list")]
 	threads: Vec<ChannelDto>,
 	/// The account's memberships among `threads`; first-party syncs usually omit it.
-	#[serde(default, deserialize_with = "list")]
-	members: Vec<serde_json::Value>,
+	#[serde(default, deserialize_with = "lenient_members")]
+	members: Vec<ThreadMember>,
 }
 pub struct Sync {
 	pub guild: Id,
@@ -83,7 +179,7 @@ impl ThreadMetadata {
 }
 /// A thread member object. Thread-scoped events carry `id` (the thread) and `user_id`; the
 /// `member` embedded in a thread object carries neither and always describes the account.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct ThreadMember {
 	#[serde(default, deserialize_with = "lenient")]
 	pub id: Option<Id>,
@@ -127,15 +223,14 @@ pub struct ThreadMembers {
 	pub guild_id: Id,
 	#[serde(default, deserialize_with = "crate::read_state::entries")]
 	pub removed_member_ids: Vec<Id>,
-	#[serde(default, deserialize_with = "list")]
-	added_members: Vec<serde_json::Value>,
+	#[serde(default, deserialize_with = "lenient_members")]
+	added_members: Vec<ThreadMember>,
 }
 impl ThreadMembers {
 	/// The account's own entry among `added_members`, when it joined.
 	pub fn joined(&self, owner: Id) -> Option<model::threads::Change> {
 		self.added_members
 			.iter()
-			.filter_map(|member| ThreadMember::deserialize(member).ok())
 			.find(|member| member.user_id == Some(owner))
 			.map(|member| member.change(self.id))
 	}
@@ -166,6 +261,7 @@ impl ThreadListSync {
 			return Err(DecodeError);
 		}
 		let mut ids = BTreeSet::new();
+		let mut visible = BTreeSet::new();
 		let mut bytes = self
 			.channel_ids
 			.as_ref()
@@ -193,16 +289,14 @@ impl ThreadListSync {
 			if hidden {
 				removed.push(thread.id);
 			} else {
+				visible.insert(thread.id);
 				changes.extend(change);
 				threads.push(thread);
 			}
 		}
-		changes.extend(
-			self.members
-				.iter()
-				.filter_map(|member| ThreadMember::deserialize(member).ok())
-				.filter_map(|member| Some(member.change(member.id.filter(|id| ids.contains(id))?))),
-		);
+		changes.extend(self.members.iter().filter_map(|member| {
+			Some(member.change(member.id.filter(|id| visible.contains(id))?))
+		}));
 		Ok(Sync {
 			guild: self.guild_id,
 			parents: self.channel_ids,
@@ -241,9 +335,10 @@ mod tests {
 	fn snapshots_preserve_scope_and_reject_cross_guild_duplicates_and_limits() {
 		let hidden = br#"{"id":"3","parent_id":"2","type":11,"flags":131072}"#;
 		assert!(into_thread(decode(hidden).unwrap(), Id(1)).is_err());
-		let hidden = decode::<ThreadListSync>(br#"{"guild_id":"1","channel_ids":["2"],"threads":[{"id":"3","parent_id":"2","type":11,"flags":131072}]}"#).unwrap().into_model().unwrap();
+		let hidden = decode::<ThreadListSync>(br#"{"guild_id":"1","channel_ids":["2"],"threads":[{"id":"3","parent_id":"2","type":11,"flags":131072}],"members":[{"id":"3","join_timestamp":"2026-01-01T00:00:00Z"}]}"#).unwrap().into_model().unwrap();
 		assert_eq!(hidden.parents, Some(vec![Id(2)]));
 		assert_eq!(hidden.removed, vec![Id(3)]);
+		assert!(hidden.changes.is_empty());
 		assert!(
 			hidden.threads.is_empty(),
 			"An authoritative empty scope revokes a previously loaded hidden thread"

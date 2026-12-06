@@ -75,7 +75,8 @@ impl Presentation {
 		self.generation == self.clock.generation.load(Ordering::Acquire)
 	}
 	pub(crate) fn decode_deadline(&self, now: Instant, lead: Duration) -> Instant {
-		let due = self.deadline(now) - lead;
+		let target = self.deadline(now);
+		let due = target.checked_sub(lead).unwrap_or(target);
 		let wait = self.clock.audio_wait_until.load(Ordering::Relaxed);
 		if self.clock.seen.load(Ordering::Acquire) == 0 && wait != 0 {
 			due.max(self.clock.epoch + Duration::from_micros(wait))

@@ -924,7 +924,24 @@ impl State {
 				None => Some(0),
 			};
 		}
-		for id in [channel.parent_id, Some(channel.id)].into_iter().flatten() {
+		if matches!(channel.kind, 10..=12)
+			&& self
+				.thread_member(channel.id)
+				.is_some_and(|member| member.muted_at(Self::permission_time().saturating_mul(1000)))
+		{
+			return false;
+		}
+		let parent = channel.parent_id.filter(|parent| *parent != channel.id);
+		let grandparent = parent
+			.filter(|_| matches!(channel.kind, 10..=12))
+			.and_then(|parent| self.channel(parent))
+			.filter(|parent| parent.guild == channel.guild)
+			.and_then(|parent| parent.parent_id)
+			.filter(|grand| Some(*grand) != parent && *grand != channel.id);
+		for id in [grandparent, parent, Some(channel.id)]
+			.into_iter()
+			.flatten()
+		{
 			if let Some((_, muted, override_level)) =
 				setting.channels.iter().find(|(c, ..)| *c == id)
 			{
@@ -2109,5 +2126,103 @@ mod tests {
 			.unwrap();
 		assert_eq!(state.mention_count(Id(20)), 2);
 		assert_eq!(state.unread(Id(20)), Some(true));
+	}
+
+	#[test]
+	fn thread_notifications_respect_grandparent_category_and_thread_member_mutes() {
+		let mut state = notification_state();
+		let mut category = state
+			.channels
+			.iter()
+			.find(|c| c.id == Id(20))
+			.unwrap()
+			.clone();
+		category.id = Id(19);
+		category.kind = 4;
+		category.parent_id = None;
+		let parent = state.channels.iter_mut().find(|c| c.id == Id(20)).unwrap();
+		parent.parent_id = Some(Id(19));
+		let mut thread = parent.clone();
+		thread.id = Id(30);
+		thread.kind = 11;
+		thread.parent_id = Some(Id(20));
+		state.channels.push(category);
+		state.channels.push(thread);
+		state.invalidate_navigation();
+		state
+			.apply_notification_preferences(Event::Presence(Some(false)))
+			.unwrap();
+		state
+			.apply_notification_preferences(Event::Settings {
+				entries: vec![Setting {
+					overrides_known: true,
+					guild: Some(Id(1)),
+					muted: Some(false),
+					level: Some(0),
+					channels: vec![],
+					..Default::default()
+				}],
+				replace: true,
+			})
+			.unwrap();
+		assert!(state.notification_allowed_for(Id(30), false));
+		// Muting the grandparent category must suppress notifications in child threads.
+		state
+			.apply_notification_preferences(Event::Settings {
+				entries: vec![Setting {
+					overrides_known: true,
+					guild: Some(Id(1)),
+					muted: Some(false),
+					level: Some(0),
+					channels: vec![(Id(19), Some(true), Some(3))],
+					..Default::default()
+				}],
+				replace: false,
+			})
+			.unwrap();
+		assert!(!state.notification_allowed_for(Id(30), true));
+		// Category level Nothing (2) must also apply to child threads.
+		state
+			.apply_notification_preferences(Event::Settings {
+				entries: vec![Setting {
+					overrides_known: true,
+					guild: Some(Id(1)),
+					muted: Some(false),
+					level: Some(0),
+					channels: vec![(Id(19), Some(false), Some(2))],
+					..Default::default()
+				}],
+				replace: false,
+			})
+			.unwrap();
+		assert!(!state.notification_allowed_for(Id(30), true));
+		state
+			.apply_notification_preferences(Event::Settings {
+				entries: vec![Setting {
+					overrides_known: true,
+					guild: Some(Id(1)),
+					muted: Some(false),
+					level: Some(0),
+					channels: vec![],
+					..Default::default()
+				}],
+				replace: false,
+			})
+			.unwrap();
+		assert!(state.notification_allowed_for(Id(30), false));
+		state.apply_thread_changes(
+			Some(Id(1)),
+			vec![model::threads::Change {
+				id: Id(30),
+				member: Patch::Value(model::threads::Member {
+					joined: 1,
+					muted: true,
+					mute_end: None,
+				}),
+				meta: None,
+				pinned: None,
+			}],
+		);
+		assert!(!state.notification_allowed_for(Id(30), true));
 	}
 }

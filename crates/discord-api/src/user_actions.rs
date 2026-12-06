@@ -27,13 +27,7 @@ impl DiscordApi {
 				challenge,
 			)
 			.await
-			.map_err(|failure| {
-				if failure == Failure::Capacity {
-					Failure::Ambiguous
-				} else {
-					failure
-				}
-			})?;
+			.map_err(crate::write_failure)?;
 		let channel: discord_protocol::ChannelDto =
 			discord_protocol::decode(&bytes).map_err(|_| Failure::Ambiguous)?;
 		let channel = channel.into_model();
@@ -68,13 +62,7 @@ impl DiscordApi {
 				64 * 1024,
 			)
 			.await
-			.map_err(|failure| {
-				if failure == Failure::Capacity {
-					Failure::Ambiguous
-				} else {
-					failure
-				}
-			})?;
+			.map_err(crate::write_failure)?;
 		let channel: discord_protocol::ChannelDto =
 			discord_protocol::decode(&bytes).map_err(|_| Failure::Ambiguous)?;
 		let channel = channel.into_model();
@@ -158,7 +146,7 @@ impl DiscordApi {
 			| Action::Note { user: id, .. }
 			| Action::Nickname { user: id, .. } => id,
 			Action::AddFriend { .. } => unreachable!(),
-			Action::CreateGroup { .. } => unreachable!(),
+			Action::CreateGroup { .. } => return Err(Failure::Protocol),
 			Action::ResolveFriend { user, .. } | Action::ProfileFriend { user, .. } => user,
 			Action::OpenDm(id)
 			| Action::CloseDm(id)
@@ -935,5 +923,16 @@ mod tests {
 			Event::UserAction(client_core::user_actions::Event::Written { result: Ok(()), .. })
 		));
 		server.await.unwrap();
+		assert_eq!(
+			api.user_action(
+				&Action::CreateGroup {
+					recipients: vec![Id(2)],
+				},
+				None,
+				None,
+			)
+			.await,
+			Err(Failure::Protocol)
+		);
 	}
 }

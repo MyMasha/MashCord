@@ -372,3 +372,79 @@ fn recovery_budget_refills_only_after_its_window() {
 		Some(1)
 	);
 }
+
+#[tokio::test]
+async fn resumed_session_preserves_shared_presence_for_dm_recipients() {
+	let gateway = Gateway::new().await;
+	let delivered = std::sync::Mutex::new(Vec::<Id>::new());
+	let seen = Notify::new();
+	timeout(Duration::from_secs(10), async {
+		let initial = format!("ws://{}/", gateway.initial.local_addr().unwrap());
+		let resume = format!("ws://{}/", gateway.resume.local_addr().unwrap());
+		let server = async {
+			let mut socket = gateway.socket(false, Some(2)).await;
+			let mut first = ready(41, "synthetic-recovery-session");
+			first["d"]["resume_gateway_url"] = json!("wss://gateway-resume.discord.gg/");
+			first["d"]["relationships"] = json!([{"id":"43","type":1,"user":{"id":"43","username":"friend"}}]);
+			first["d"]["private_channels"] = json!([
+				{"id":"10","type":1,"recipients":[{"id":"42","username":"nonfriend"}]},
+				{"id":"11","type":1,"recipients":[{"id":"43","username":"friend"}]}
+			]);
+			send(&mut socket, first).await;
+			acknowledge(&mut socket, 41).await;
+			// Force reconnect and RESUME without a fresh READY.
+			send(&mut socket, json!({"op":7,"d":null})).await;
+			drop(socket);
+			let mut resumed = gateway.socket(true, Some(6)).await;
+			send(&mut resumed, json!({"op":0,"t":"RESUMED","s":42,"d":{}})).await;
+			send(
+				&mut resumed,
+				json!({"op":0,"t":"PRESENCE_UPDATE","s":43,"d":{"guild_id":"9","user":{"id":"43"},"status":"online"}}),
+			)
+			.await;
+			send(
+				&mut resumed,
+				json!({"op":0,"t":"PRESENCE_UPDATE","s":44,"d":{"guild_id":"9","user":{"id":"42"},"status":"idle"}}),
+			)
+			.await;
+			seen.notified().await;
+			gateway.stop(resumed).await;
+		};
+		let client = async {
+			let result = run_recoverable(
+				Arc::new(
+					SessionSecret::from_owner_input("synthetic-recovery-secret".into()).unwrap(),
+				),
+				"wss://gateway.discord.gg/".into(),
+				watch::channel(None).1,
+				mpsc::channel(1).1,
+				None,
+				Some(&gateway.reconnect),
+				&|report| gateway.reports.lock().unwrap().push(report),
+				|event| {
+					match event {
+						Event::Disconnected => gateway.reconnect.notify_one(),
+						Event::SharedGuildPresence(updates) => {
+							delivered
+								.lock()
+								.unwrap()
+								.extend(updates.into_iter().map(|update| update.user));
+							seen.notify_one();
+						}
+						_ => {}
+					}
+					Ok(())
+				},
+				Some((&initial, &resume)),
+			)
+			.await;
+			gateway.finished.notify_one();
+			result
+		};
+		let ((), result) = tokio::join!(server, client);
+		assert_eq!(result, Err(Failure::Expired));
+	})
+	.await
+	.expect("resumed shared-presence check exceeded deadline");
+	assert_eq!(*delivered.lock().unwrap(), vec![Id(42)]);
+}

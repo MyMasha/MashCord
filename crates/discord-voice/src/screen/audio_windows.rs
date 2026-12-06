@@ -747,6 +747,7 @@ mod native {
 		let diagnostics =
 			std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|value| value == "1");
 		let mut ticks = 0_u32;
+		let mut active: Vec<Arc<Lane>> = Vec::with_capacity(MAX_LANES);
 		while !input.stopped() && !supervisor.is_finished() {
 			let now = Instant::now();
 			if now < next {
@@ -758,8 +759,14 @@ mod native {
 			next += MIX_TICK;
 			let epoch = input.epoch();
 			frame.fill(0.0);
-			let active: Vec<Arc<Lane>> =
-				lanes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+			active.clear();
+			active.extend(
+				lanes
+					.lock()
+					.unwrap_or_else(PoisonError::into_inner)
+					.iter()
+					.cloned(),
+			);
 			for lane in &active {
 				lane.buffer
 					.lock()
@@ -778,6 +785,7 @@ mod native {
 					);
 				}
 			}
+			active.clear();
 			// Silence is sent too, so the stream keeps its cadence between sounds.
 			let handed = input.push_at(&frame, epoch);
 			if handed {
@@ -871,6 +879,8 @@ mod native {
 		let mut descendants: HashSet<u32> = HashSet::new();
 		// Playing applications that found every lane taken by another playing one.
 		let mut over_capacity: HashSet<u32> = HashSet::new();
+		let diagnostics =
+			std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|value| value == "1");
 		let result = (|| -> Result<()> {
 			while !halt.load(Ordering::Acquire) && !input.stopped() {
 				let wanted = match applications(ours, &mut descendants) {
@@ -989,6 +999,9 @@ mod native {
 				}
 				let now = Instant::now();
 				cooldown.retain(|_, until| *until > now);
+				failures.retain(|pid, _| wanted.contains_key(pid));
+				announced.retain(|pid| wanted.contains_key(pid));
+				over_capacity.retain(|pid| wanted.contains_key(pid));
 				// Playing applications first, so idle sessions cannot hold every lane.
 				let mut order: Vec<(u32, bool)> =
 					wanted.iter().map(|(&pid, &active)| (pid, active)).collect();
@@ -1019,10 +1032,7 @@ mod native {
 						else {
 							// Every lane carries a playing application. This one is not captured, so
 							// say so in the opt-in report instead of leaving it silently out.
-							if over_capacity.insert(pid)
-								&& std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS")
-									.is_some_and(|value| value == "1")
-							{
+							if over_capacity.insert(pid) && diagnostics {
 								eprintln!(
 									"[MashCord voice Screen] lane_limit={MAX_LANES} not_captured pid={pid} exe={}",
 									image_name(pid)
@@ -1067,10 +1077,7 @@ mod native {
 					let name = lane.name.clone();
 					over_capacity.remove(&pid);
 					running.insert(pid, Running { lane, thread });
-					if announced.insert(pid)
-						&& std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS")
-							.is_some_and(|value| value == "1")
-					{
+					if announced.insert(pid) && diagnostics {
 						eprintln!(
 							"[MashCord voice Screen] app_capture pid={pid} exe={} playing={active}",
 							name

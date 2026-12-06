@@ -1428,7 +1428,12 @@ fn section_diagram(
 		painter.rect_filled(
 			region_rect.shrink(1.0),
 			2,
-			egui::Color32::from_rgba_unmultiplied(r, g, b, (u16::from(opacity) * 255 / 100) as u8),
+			egui::Color32::from_rgba_unmultiplied(
+				r,
+				g,
+				b,
+				(u16::from(opacity.min(100)) * 255 / 100) as u8,
+			),
 		);
 		let response = ui
 			.interact(

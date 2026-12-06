@@ -115,7 +115,10 @@ impl Hider {
 #[cfg(target_os = "linux")]
 fn hyprland_socket() -> Option<std::path::PathBuf> {
 	let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
-	if signature.is_empty() || signature.contains(['/', '\0']) {
+	if signature.is_empty()
+		|| matches!(signature.as_str(), "." | "..")
+		|| signature.contains(['/', '\\', '\0'])
+	{
 		return None;
 	}
 	let runtime = std::env::var_os("XDG_RUNTIME_DIR")

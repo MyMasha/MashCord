@@ -189,7 +189,7 @@ impl State {
 		self.guild(guild).is_some()
 			&& self
 				.permissions
-				.effective(guild, metadata, user.id, Some(&[]), Self::permission_time())
+				.effective(None, metadata, user.id, Some(&[]), Self::permission_time())
 				.is_some_and(|value| value & bits == bits)
 	}
 	pub fn can_open_emoji_settings(&self, guild: Id) -> bool {
@@ -761,7 +761,7 @@ impl State {
 				self.server_admin.error = Some(failure.label());
 				self.server_admin.needs_refresh |=
 					action.as_ref().is_some_and(Action::write) && failure == Failure::Ambiguous;
-				if failure.ends_session() {
+				if failure.ends_session() && failure != Failure::Capacity {
 					self.fail(failure);
 				}
 				return Ok(());

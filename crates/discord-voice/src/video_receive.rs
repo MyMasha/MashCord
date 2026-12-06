@@ -17,7 +17,7 @@ use crate::video_codec::Codec;
 pub(crate) type Lost = Arc<Mutex<Vec<u64>>>;
 
 /// Largest reassembled (still DAVE-encrypted) access unit accepted from one remote sender.
-pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024 + 64 * 1024;
+pub const MAX_FRAME_BYTES: usize = crate::video_codec::MAX_FRAME_BYTES;
 /// Remote video senders tracked per transport; Discord forwards at most a few at once.
 pub const MAX_SOURCES: usize = 16;
 /// Decoders kept alive at once; each holds reference pictures for one remote user.
@@ -118,7 +118,7 @@ pub(crate) fn is_keyframe(frame: &[u8]) -> bool {
 pub(crate) struct Assembler {
 	codec: Codec,
 	fragment_header: Option<[u8; 2]>,
-	av1: crate::video_av1::Fragments,
+	av1: crate::video_codec::av1::Fragments,
 	timestamp: u32,
 	next_sequence: Option<u16>,
 	frame: Vec<u8>,
@@ -195,11 +195,7 @@ impl Assembler {
 		if self.frame.len() + total > MAX_FRAME_BYTES {
 			return Err(());
 		}
-		if self.frame.len() + total > self.frame.capacity()
-			&& self.frame.capacity().saturating_mul(2) > MAX_FRAME_BYTES
-		{
-			self.frame.reserve_exact(MAX_FRAME_BYTES - self.frame.len());
-		}
+		crate::video_codec::reserve_bounded(&mut self.frame, total, MAX_FRAME_BYTES);
 		for part in parts {
 			self.frame.extend_from_slice(part);
 		}
@@ -229,6 +225,7 @@ impl Assembler {
 					return Err(());
 				}
 				let mut at = 1;
+				let mut count = 0usize;
 				while at < payload.len() {
 					if at + 2 > payload.len() {
 						return Err(());
@@ -238,19 +235,23 @@ impl Assembler {
 					if size == 0 || at + size > payload.len() {
 						return Err(());
 					}
+					if !matches!(payload[at] & 0x1f, 1..=23) {
+						return Err(());
+					}
 					self.extend(&[&START_CODE, &payload[at..at + size]])?;
 					at += size;
+					count += 1;
 				}
-				Ok(())
+				(count > 0).then_some(()).ok_or(())
 			}
 			28 => {
-				if payload.len() < 2 {
+				if payload.len() < 3 {
 					return Err(());
 				}
 				let header = payload[1];
 				let start = header & 0x80 != 0;
 				let end = header & 0x40 != 0;
-				if start == self.fragmenting {
+				if (start && end) || start == self.fragmenting || !matches!(header & 0x1f, 1..=23) {
 					return Err(());
 				}
 				if start {
@@ -1225,7 +1226,7 @@ impl Worker {
 			return;
 		}
 		if frame.codec == Codec::Av1 {
-			let Some(data) = crate::video_av1::normalize(&frame.data) else {
+			let Some(data) = crate::video_codec::av1::normalize(&frame.data) else {
 				counters.errors.fetch_add(1, Ordering::Relaxed);
 				participant.decoder = None;
 				participant.mark_broken(user, lost);
@@ -1896,8 +1897,18 @@ mod tests {
 			assembler.push(16, 2700, true, &[0x41, 9]).unwrap(),
 			vec![0, 0, 0, 1, 0x41, 9]
 		);
-		// Unknown NAL types and oversized frames never complete.
-		assert!(assembler.push(17, 3600, true, &[29, 1]).is_none());
+		// Unknown NAL types, empty/nested STAP-A, invalid FU-A, and oversized frames never complete.
+		for malformed in [
+			&[29, 1][..],
+			&[24][..],
+			&[24, 0, 2, 24, 1][..],
+			&[0x7c, 0xc5, 1][..],
+			&[0x7c, 0x85][..],
+			&[0x7c, 0x98, 1][..],
+		] {
+			let mut bad = Assembler::default();
+			assert!(bad.push(17, 3600, true, malformed).is_none());
+		}
 		let mut huge = Assembler::default();
 		let chunk = vec![7u8; 1200];
 		let mut sequence = 0u16;

@@ -285,13 +285,17 @@ impl ServerSearchState {
 		folder_name: Option<&str>,
 		guild_names: impl IntoIterator<Item = &'a str>,
 	) -> bool {
-		if self.trimmed_query().is_empty() {
+		let needle = self.trimmed_query();
+		if needle.is_empty() {
 			return true;
 		}
-		if folder_name.is_some_and(|name| self.matches_guild(name)) {
+		let needle = needle.to_lowercase();
+		if folder_name.is_some_and(|name| name.to_lowercase().contains(&needle)) {
 			return true;
 		}
-		guild_names.into_iter().any(|name| self.matches_guild(name))
+		guild_names
+			.into_iter()
+			.any(|name| name.to_lowercase().contains(&needle))
 	}
 }
 

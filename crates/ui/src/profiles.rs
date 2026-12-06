@@ -258,7 +258,7 @@ pub(crate) fn server_tag(
 	demo: bool,
 ) -> egui::Response {
 	let colors = design::palette(ui);
-	egui::Frame::new()
+	let response = egui::Frame::new()
 		.fill(colors.raised)
 		.corner_radius(4)
 		.inner_margin(egui::Margin::symmetric(4, 1))
@@ -269,13 +269,15 @@ pub(crate) fn server_tag(
 			}
 			ui.add(egui::Label::new(RichText::new(&tag.tag).size(10.0).strong()).selectable(false));
 		})
-		.response
-		.on_hover_text(format!(
-			"{} · {} {}",
+		.response;
+	let guild = tag.guild;
+	design::LazyHover::on_hover_text_with(response, || {
+		format!(
+			"{} · {} {guild}",
 			crate::i18n::translate("profiles-server-tag-server-tag"),
 			crate::i18n::translate("profiles-server-tag-server"),
-			tag.guild
-		))
+		)
+	})
 }
 
 pub enum Action {
@@ -878,7 +880,7 @@ fn clan_chip(
 	clan: &model::ClanTag,
 	demo: bool,
 ) {
-	egui::Frame::new()
+	let response = egui::Frame::new()
 		.fill(theme.chip)
 		.corner_radius(6)
 		.inner_margin(egui::Margin::symmetric(6, 2))
@@ -887,13 +889,15 @@ fn clan_chip(
 			avatars.show_icon(ui, clan.badge_key(), 14.0, demo, "Server tag badge");
 			ui.add(egui::Label::new(RichText::new(&clan.tag).size(12.0).strong()).extend());
 		})
-		.response
-		.on_hover_text(format!(
-			"{} · {} {}",
+		.response;
+	let guild = clan.guild;
+	design::LazyHover::on_hover_text_with(response, || {
+		format!(
+			"{} · {} {guild}",
 			crate::i18n::translate("profiles-show-server-tag"),
 			crate::i18n::translate("profiles-show-server"),
-			clan.guild
-		));
+		)
+	});
 }
 /// Discord's official support request form. No supported in-app reporting API is used.
 const REPORT_URL: &str = "https://support.discord.com/hc/en-us/requests/new";
@@ -1397,7 +1401,7 @@ pub(crate) fn shown_theme_colors(
 ) -> Option<[u32; 2]> {
 	profile
 		.theme_colors
-		.filter(|_| !crate::interface_tweaks::on(ctx, extensions::InterfaceTweak::PlainProfiles))
+		.filter(|_| !crate::power_modules::tweak_on(ctx, extensions::InterfaceTweak::PlainProfiles))
 }
 
 /// Discord's typing badge: the status disc stretched leftward into a pill of the status
@@ -1415,9 +1419,10 @@ pub(crate) fn typing_badge(ui: &mut egui::Ui, rect: Rect, status: Option<&str>, 
 	painter.rect_filled(pill.expand(ring_width), radius + ring_width, ring);
 	painter.rect_filled(pill, radius, fill);
 	let time = ui.input(|input| input.time);
-	let animate =
-		!crate::interface_tweaks::on(ui.ctx(), extensions::InterfaceTweak::StaticTypingIndicator)
-			&& !crate::power_modules::reduced_motion(ui.ctx());
+	let animate = !crate::power_modules::tweak_on(
+		ui.ctx(),
+		extensions::InterfaceTweak::StaticTypingIndicator,
+	) && !crate::power_modules::reduced_motion(ui.ctx());
 	for dot in 0..3 {
 		// Each dot brightens a third of a 1.2 s cycle after the previous one.
 		let phase = (time / 1.2 - f64::from(dot) / 3.0).rem_euclid(1.0);
@@ -2448,8 +2453,9 @@ pub(crate) fn role_chips(
 		})
 		.collect();
 	let expanded_id = ui.make_persistent_id(("profile-roles-expanded", guild.guild, user));
-	let expanded = crate::interface_tweaks::on(ui.ctx(), extensions::InterfaceTweak::ExpandedRoles)
-		|| ui.data(|data| data.get_temp::<bool>(expanded_id).unwrap_or(false));
+	let expanded =
+		crate::power_modules::tweak_on(ui.ctx(), extensions::InterfaceTweak::ExpandedRoles)
+			|| ui.data(|data| data.get_temp::<bool>(expanded_id).unwrap_or(false));
 	let fits = |widths: &[f32]| {
 		let mut rows = 1;
 		let mut used = 0.0;
@@ -3194,6 +3200,7 @@ impl ProfileSession {
 		if self.open.as_ref().is_some_and(|open| open.id != user.id) {
 			self.pending.push(ProfileEffect::ClearCore);
 		}
+		self.badges.close();
 		self.reset_card_input();
 		self.full = !user.webhook
 			&& crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::AlwaysExpandProfiles);
@@ -4251,23 +4258,11 @@ fn card_view(
 							)
 						})
 						.flatten();
-						if full {
-							// Username, pronouns, server tag and badges share one wrapping row.
-							ui.horizontal_wrapped(|ui| {
-								ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-								ui.label(RichText::new(identity.join(" • ")).size(15.0));
-								if show_platforms {
-									crate::identity_tools::platform_indicators(ui, clients, status);
-								}
-								if let Some(remaining) = timeout_remaining.as_deref() {
-									crate::identity_tools::timeout_pill(ui, remaining);
-								}
-								if let Some(clan) = clan {
-									clan_chip(ui, &theme, avatars, clan, state.demo);
-								}
+						let mut show_badges =
+							|ui: &mut egui::Ui, avatars: &mut Avatars, size: f32| {
 								for badge in &icon_badges {
 									let response = crate::badges::badge_icon(
-										ui, avatars, badge, catalog, 22.0, state.demo,
+										ui, avatars, badge, catalog, size, state.demo,
 									);
 									if response.clicked() {
 										badge_click =
@@ -4285,30 +4280,40 @@ fn card_view(
 										badge_click = Some((response.rect.left_bottom(), None));
 									}
 								}
+							};
+						if full {
+							// Username, pronouns, server tag and badges share one wrapping row.
+							ui.horizontal_wrapped(|ui| {
+								ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+								ui.label(RichText::new(identity.join(" • ")).size(15.0));
+								if show_platforms {
+									crate::identity_tools::platform_indicators(ui, clients, status);
+								}
+								if let Some(remaining) = timeout_remaining.as_deref() {
+									crate::identity_tools::timeout_pill(ui, remaining);
+								}
+								if let Some(clan) = clan {
+									clan_chip(ui, &theme, avatars, clan, state.demo);
+								}
+								show_badges(ui, avatars, 22.0);
 							});
 						} else {
+							let identity_label = || {
+								egui::Label::new(
+									RichText::new(identity.join(" • "))
+										.size(14.0)
+										.color(theme.muted),
+								)
+								.truncate()
+							};
 							if show_platforms {
 								ui.horizontal(|ui| {
 									ui.spacing_mut().item_spacing.x = 6.0;
-									ui.add(
-										egui::Label::new(
-											RichText::new(identity.join(" • "))
-												.size(14.0)
-												.color(theme.muted),
-										)
-										.truncate(),
-									);
+									ui.add(identity_label());
 									crate::identity_tools::platform_indicators(ui, clients, status);
 								});
 							} else {
-								ui.add(
-									egui::Label::new(
-										RichText::new(identity.join(" • "))
-											.size(14.0)
-											.color(theme.muted),
-									)
-									.truncate(),
-								);
+								ui.add(identity_label());
 							}
 							if let Some(remaining) = timeout_remaining.as_deref() {
 								crate::identity_tools::timeout_pill(ui, remaining);
@@ -4316,26 +4321,7 @@ fn card_view(
 							if thought.is_some() && (!icon_badges.is_empty() || manage_badges) {
 								ui.horizontal_wrapped(|ui| {
 									ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-									for badge in &icon_badges {
-										let response = crate::badges::badge_icon(
-											ui, avatars, badge, catalog, 20.0, state.demo,
-										);
-										if response.clicked() {
-											badge_click =
-												Some((response.rect.left_bottom(), badge.number()));
-										}
-									}
-									if manage_badges {
-										let response = icons::button(
-											ui,
-											Icon::Sparkle,
-											24.0,
-											&crate::i18n::translate("badges-manage"),
-										);
-										if response.clicked() {
-											badge_click = Some((response.rect.left_bottom(), None));
-										}
-									}
+									show_badges(ui, avatars, 20.0);
 								});
 							}
 						}
@@ -4529,7 +4515,7 @@ fn card_view(
 										ui,
 										&mut sections,
 										full,
-										!own && !crate::interface_tweaks::on(
+										!own && !crate::power_modules::tweak_on(
 											ui.ctx(),
 											extensions::InterfaceTweak::HiddenProfileNotes,
 										),
@@ -4713,7 +4699,7 @@ fn card_view(
 									// Discord keeps the private note at the bottom of the profile.
 									if !own
 										&& !user.webhook && !data.private
-										&& !crate::interface_tweaks::on(
+										&& !crate::power_modules::tweak_on(
 											ui.ctx(),
 											extensions::InterfaceTweak::HiddenProfileNotes,
 										) {
@@ -5371,7 +5357,10 @@ mod tests {
 	}
 
 	fn tweaks(ctx: &egui::Context, on: &[extensions::InterfaceTweak]) {
-		crate::interface_tweaks::publish(ctx, &std::sync::Arc::new(on.iter().copied().collect()));
+		crate::power_modules::publish_tweaks(
+			ctx,
+			&std::sync::Arc::new(on.iter().copied().collect()),
+		);
 	}
 
 	/// Checks that the plain-profiles tweak hides a member's profile theme colors.
@@ -5745,6 +5734,44 @@ mod tests {
 		session.hide();
 		assert!(session.message_draft.is_empty());
 		assert!(!session.message_pending);
+		let mut first = test_support::message(1, Id(22)).author;
+		first.id = Id(2);
+		let mut second = first.clone();
+		second.id = Id(3);
+		session.command_open(first.clone());
+		session.preview_badges(first.id, None, pos2(100.0, 100.0));
+		assert!(session.badges.is_open());
+		let ctx = egui::Context::default();
+		let mut pos = Pos2::ZERO;
+		ctx.run_ui(input(vec2(200.0, 100.0), vec![]), |ui| {
+			let resp = ui.button("Open");
+			pos = resp.rect.center();
+			session.person_click(ui, &resp, None, &second);
+		})
+		.drop_without_applying_deltas();
+		for pressed in [true, false] {
+			ctx.run_ui(
+				input(
+					vec2(200.0, 100.0),
+					vec![
+						egui::Event::PointerMoved(pos),
+						egui::Event::PointerButton {
+							pos,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				),
+				|ui| {
+					let resp = ui.button("Open");
+					session.person_click(ui, &resp, None, &second);
+				},
+			)
+			.drop_without_applying_deltas();
+		}
+		assert_eq!(session.open_user().map(|u| u.id), Some(second.id));
+		assert!(!session.badges.is_open());
 	}
 
 	#[test]

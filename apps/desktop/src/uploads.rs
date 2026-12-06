@@ -4,7 +4,7 @@ use discord_api::upload::{Source, Status};
 use eframe::egui;
 use model::Id;
 use std::sync::{
-	Arc,
+	Arc, OnceLock,
 	atomic::{AtomicBool, AtomicUsize, Ordering},
 	mpsc,
 };
@@ -109,15 +109,25 @@ fn image_share_source(
 	))
 }
 
+fn image_share_client() -> Result<wreq::Client, &'static str> {
+	static CLIENT: OnceLock<Option<wreq::Client>> = OnceLock::new();
+	CLIENT
+		.get_or_init(|| {
+			wreq::Client::builder()
+				.https_only(true)
+				.no_proxy()
+				.redirect(wreq::redirect::Policy::none())
+				.timeout(std::time::Duration::from_secs(15))
+				.connect_timeout(std::time::Duration::from_secs(5))
+				.build()
+				.ok()
+		})
+		.clone()
+		.ok_or("Could not prepare image download")
+}
+
 async fn download_image_share(url: &str, cancelled: &AtomicBool) -> Result<Vec<u8>, &'static str> {
-	let client = wreq::Client::builder()
-		.https_only(true)
-		.no_proxy()
-		.redirect(wreq::redirect::Policy::none())
-		.timeout(std::time::Duration::from_secs(15))
-		.connect_timeout(std::time::Duration::from_secs(5))
-		.build()
-		.map_err(|_| "Could not prepare image download")?;
+	let client = image_share_client()?;
 	if cancelled.load(Ordering::Acquire) {
 		return Err("Image selection cancelled");
 	}
@@ -133,12 +143,8 @@ async fn download_image_share(url: &str, cancelled: &AtomicBool) -> Result<Vec<u
 	{
 		return Err("Image unavailable or larger than 8 MiB");
 	}
-	let mut bytes = Vec::with_capacity(
-		response
-			.content_length()
-			.unwrap_or(4096)
-			.min(SHARE_BYTES as u64) as usize,
-	);
+	let mut bytes =
+		Vec::with_capacity(response.content_length().unwrap_or(4096).min(64 * 1024) as usize);
 	let mut response_body = std::pin::pin!(response.bytes_stream());
 	while let Some(chunk) = futures_util::StreamExt::next(&mut response_body)
 		.await
@@ -175,6 +181,25 @@ fn synthetic_share(format: image::ImageFormat) -> Result<Vec<u8>, &'static str> 
 		let _ = format;
 		Err("Synthetic image sharing requires a demo build")
 	}
+}
+fn open_png_decoder(
+	bytes: &[u8],
+	limits: image::Limits,
+) -> Result<image::codecs::png::PngDecoder<std::io::Cursor<&[u8]>>, &'static str> {
+	use image::ImageDecoder;
+	let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
+		.map_err(|_| "Could not decode this artwork safely")?;
+	decoder
+		.set_limits(limits)
+		.map_err(|_| "Artwork animation is too large to prepare safely")?;
+	Ok(decoder)
+}
+fn encode_gif(frames: Vec<image::Frame>, output: &mut Vec<u8>) -> Result<(), &'static str> {
+	let mut encoder = image::codecs::gif::GifEncoder::new(output);
+	encoder
+		.set_repeat(image::codecs::gif::Repeat::Infinite)
+		.and_then(|()| encoder.encode_frames(frames))
+		.map_err(|_| "Could not resize this artwork")
 }
 fn compact_artwork(
 	bytes: &[u8],
@@ -227,18 +252,10 @@ fn compact_artwork(
 				.set_limits(limits)
 				.map_err(|_| "Artwork animation is too large to prepare safely")?;
 			let frames = resize(decoder.into_frames())?;
-			let mut encoder = image::codecs::gif::GifEncoder::new(&mut output);
-			encoder
-				.set_repeat(image::codecs::gif::Repeat::Infinite)
-				.and_then(|()| encoder.encode_frames(frames))
-				.map_err(|_| "Could not resize this artwork")?;
+			encode_gif(frames, &mut output)?;
 		}
 		(image::ImageFormat::Png, image::ImageFormat::Gif) => {
-			let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
-				.map_err(|_| "Could not decode this artwork safely")?;
-			decoder
-				.set_limits(limits)
-				.map_err(|_| "Artwork animation is too large to prepare safely")?;
+			let decoder = open_png_decoder(bytes, limits)?;
 			let frames = if decoder
 				.is_apng()
 				.map_err(|_| "Could not inspect this artwork safely")?
@@ -257,18 +274,10 @@ fn compact_artwork(
 						.into_rgba8(),
 				)]
 			};
-			let mut encoder = image::codecs::gif::GifEncoder::new(&mut output);
-			encoder
-				.set_repeat(image::codecs::gif::Repeat::Infinite)
-				.and_then(|()| encoder.encode_frames(frames))
-				.map_err(|_| "Could not resize this artwork")?;
+			encode_gif(frames, &mut output)?;
 		}
 		(image::ImageFormat::Png, image::ImageFormat::Png) => {
-			let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
-				.map_err(|_| "Could not decode this artwork safely")?;
-			decoder
-				.set_limits(limits)
-				.map_err(|_| "Artwork animation is too large to prepare safely")?;
+			let decoder = open_png_decoder(bytes, limits)?;
 			if decoder
 				.is_apng()
 				.map_err(|_| "Could not inspect this artwork safely")?
@@ -316,11 +325,11 @@ fn compact_artwork(
 	Ok(output)
 }
 fn previewable(filename: &str) -> bool {
-	filename.rsplit_once('.').is_some_and(|(_, extension)| {
-		matches!(
-			extension.to_ascii_lowercase().as_str(),
-			"png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif"
-		)
+	const EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"];
+	filename.rsplit_once('.').is_some_and(|(_, ext)| {
+		EXTENSIONS
+			.iter()
+			.any(|known| ext.eq_ignore_ascii_case(known))
 	})
 }
 /// Downscaled pixels for the composer card, decoded on a blocking worker, never in a frame.
@@ -335,31 +344,22 @@ async fn preview(source: &Source) -> Option<egui::ColorImage> {
 		.flatten()
 }
 fn decode_preview(bytes: &[u8]) -> Option<egui::ColorImage> {
-	if platform::heic::is_heic(bytes) {
+	let image = if platform::heic::is_heic(bytes) {
 		let (width, height, rgba) =
 			platform::heic::decode(bytes, 8192, PREVIEW_ALLOC, PREVIEW_EDGE)?;
-		let image =
-			image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(width, height, rgba)?)
-				.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE)
-				.into_rgba8();
-		return Some(egui::ColorImage::from_rgba_unmultiplied(
-			[image.width() as usize, image.height() as usize],
-			image.as_raw(),
-		));
-	}
-	let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-		.with_guessed_format()
-		.ok()?;
-	let mut limits = image::Limits::default();
-	limits.max_image_width = Some(8192);
-	limits.max_image_height = Some(8192);
-	limits.max_alloc = Some(PREVIEW_ALLOC);
-	reader.limits(limits);
-	let image = reader
-		.decode()
-		.ok()?
-		.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE)
-		.into_rgba8();
+		image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(width, height, rgba)?)
+	} else {
+		let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+			.with_guessed_format()
+			.ok()?;
+		let mut limits = image::Limits::default();
+		limits.max_image_width = Some(8192);
+		limits.max_image_height = Some(8192);
+		limits.max_alloc = Some(PREVIEW_ALLOC);
+		reader.limits(limits);
+		reader.decode().ok()?
+	};
+	let image = image.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE).into_rgba8();
 	Some(egui::ColorImage::from_rgba_unmultiplied(
 		[image.width() as usize, image.height() as usize],
 		image.as_raw(),
@@ -637,7 +637,7 @@ impl Uploads {
 		if self.selected.len() + self.loading() + source.len() > discord_api::upload::MAX_FILES {
 			return Err("Attach up to 10 files per message");
 		}
-		self.admit(&source)?;
+		self.admit(source.iter())?;
 		self.scope = Some((generation, channel));
 		self.clear_finished_progress();
 		for source in source {
@@ -743,6 +743,9 @@ impl Uploads {
 				let mut selected = Vec::with_capacity(paths.len());
 				let mut total = 0;
 				for path in paths {
+					if flag.load(Ordering::Acquire) {
+						return Ok(None);
+					}
 					let source = Source::inspect(path).await?;
 					total += source.size();
 					if total > discord_api::upload::MAX_TOTAL_BYTES {
@@ -750,10 +753,13 @@ impl Uploads {
 							"Attachments must total at most 500 MB; account limits may be lower",
 						);
 					}
+					if flag.load(Ordering::Acquire) {
+						return Ok(None);
+					}
 					let thumbnail = preview(&source).await;
 					selected.push((source, thumbnail));
 				}
-				Ok(Some(selected))
+				Ok((!flag.load(Ordering::Acquire)).then_some(selected))
 			}
 			.await;
 			let _ = send.send(result);
@@ -887,18 +893,14 @@ impl Uploads {
 				continue;
 			}
 			match result {
-				Ok(Some(selected)) => {
-					let sources: Vec<_> =
-						selected.iter().map(|(source, _)| source.clone()).collect();
-					match self.admit(&sources) {
-						Ok(()) => {
-							for (source, thumbnail) in selected {
-								self.push(source, thumbnail);
-							}
+				Ok(Some(selected)) => match self.admit(selected.iter().map(|(source, _)| source)) {
+					Ok(()) => {
+						for (source, thumbnail) in selected {
+							self.push(source, thumbnail);
 						}
-						Err(error) => self.notice = Some(error),
 					}
-				}
+					Err(error) => self.notice = Some(error),
+				},
 				Ok(None) => {}
 				Err(error) => self.notice = Some(error),
 			}
@@ -961,21 +963,21 @@ impl Uploads {
 		});
 		key
 	}
-	fn admit(&self, sources: &[Source]) -> Result<(), &'static str> {
-		if sources.is_empty()
-			|| self.selected.len() + sources.len() > discord_api::upload::MAX_FILES
-		{
+	fn admit<'a>(
+		&self,
+		sources: impl ExactSizeIterator<Item = &'a Source>,
+	) -> Result<(), &'static str> {
+		let count = sources.len();
+		if count == 0 || self.selected.len() + count > discord_api::upload::MAX_FILES {
 			return Err("Attach up to 10 files per message");
 		}
-		if self
+		let existing: u64 = self
 			.selected
 			.iter()
-			.map(|chosen| &chosen.source)
-			.chain(sources)
-			.map(Source::size)
-			.sum::<u64>()
-			> discord_api::upload::MAX_TOTAL_BYTES
-		{
+			.map(|chosen| chosen.source.size())
+			.sum();
+		let added: u64 = sources.map(Source::size).sum();
+		if existing.saturating_add(added) > discord_api::upload::MAX_TOTAL_BYTES {
 			return Err("Attachments must total at most 500 MB; account limits may be lower");
 		}
 		Ok(())

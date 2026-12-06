@@ -361,14 +361,18 @@ fn clipboard_image(path: &Path) -> Result<image::RgbaImage, &'static str> {
 	limits.max_image_width = Some(4096);
 	limits.max_image_height = Some(4096);
 	limits.max_alloc = Some(32 * 1024 * 1024);
-	reader.limits(limits);
-	let decoder = reader
+	reader.limits(limits.clone());
+	let mut decoder = reader
 		.into_decoder()
 		.map_err(|_| "Image cannot be copied within the decode limit")?;
 	let (width, height) = decoder.dimensions();
 	if u64::from(width) * u64::from(height) > 4 * 1024 * 1024 {
 		return Err("Copy images with at most 4 million pixels; save larger images instead");
 	}
+	limits
+		.reserve(decoder.total_bytes())
+		.and_then(|()| decoder.set_limits(limits))
+		.map_err(|_| "Image cannot be copied within the decode limit")?;
 	image::DynamicImage::from_decoder(decoder)
 		.map(|image| image.into_rgba8())
 		.map_err(|_| "Image could not be decoded")
@@ -555,8 +559,9 @@ async fn download(
 	}
 	if response
 		.headers()
-		.get(wreq::header::CONTENT_ENCODING)
-		.is_some_and(|encoding| encoding != "identity")
+		.get_all(wreq::header::CONTENT_ENCODING)
+		.iter()
+		.any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
 	{
 		return Err("Unexpected attachment encoding; reload the conversation");
 	}

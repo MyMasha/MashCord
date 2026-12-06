@@ -770,7 +770,7 @@ pub fn snapshot(
 		}
 	}
 	if granted(Capability::MemberDetails) {
-		app.member_details = crate::extension_member_details::snapshot(state);
+		app.member_details = crate::extension_data::member_details_snapshot(state);
 		while matches!(app.bytes(), Err(Error::Limit)) {
 			let group = app.member_details.as_mut()?;
 			if group.items.pop().is_some() {
@@ -788,7 +788,7 @@ pub fn snapshot(
 		}
 	}
 	if granted(Capability::MessageContent) {
-		app.message_content = crate::extension_message_content::snapshot(state);
+		app.message_content = crate::extension_data::message_content_snapshot(state);
 		while matches!(app.bytes(), Err(Error::Limit)) {
 			let group = app.message_content.as_mut()?;
 			if group.items.pop().is_some() {
@@ -800,7 +800,7 @@ pub fn snapshot(
 		}
 	}
 	if granted(Capability::ForumData) {
-		app.forum_data = crate::extension_forum_data::snapshot(state);
+		app.forum_data = crate::extension_data::forum_snapshot(state);
 		while matches!(app.bytes(), Err(Error::Limit)) {
 			let group = app.forum_data.as_mut()?;
 			if group.posts.pop().is_some() {
@@ -1682,7 +1682,7 @@ mod tests {
 		let activity = conversation_activity(&state).unwrap();
 		assert_eq!(activity.typing_user_ids, vec!["9876"]);
 		assert!(activity.pinned_message_ids.is_none());
-		let before_pins = crate::extension_data_events::DataKey::capture(&state);
+		let before_pins = crate::extension_data::data_events::DataKey::capture(&state);
 		state.search = Some(client_core::search::SearchView {
 			pins: true,
 			channel,
@@ -1704,7 +1704,7 @@ mod tests {
 			}),
 		});
 		assert!(
-			crate::extension_data_events::DataKey::capture(&state)
+			crate::extension_data::data_events::DataKey::capture(&state)
 				.changed(&before_pins)
 				.kinds(&[Capability::ConversationActivity])
 				.any(|kind| kind == AppEventKind::Pins)
@@ -1846,11 +1846,11 @@ mod tests {
 		assert!(denied.channel_metadata.is_none());
 		state.demo = false;
 		state.auth = AuthState::Authenticated;
-		let before_reload = crate::extension_data_events::DataKey::capture(&state);
+		let before_reload = crate::extension_data::data_events::DataKey::capture(&state);
 		state.request_channel_action(id, Action::Load).unwrap();
 		assert!(channel_metadata(&state).unwrap().topic.is_none());
 		assert!(
-			crate::extension_data_events::DataKey::capture(&state)
+			crate::extension_data::data_events::DataKey::capture(&state)
 				.changed(&before_reload)
 				.kinds(&[Capability::ChannelMetadata])
 				.any(|kind| kind == AppEventKind::Channels)

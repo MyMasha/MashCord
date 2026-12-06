@@ -4,7 +4,7 @@
 //! (the cool MashCord neutrals, deep black, blue-grey, or a gradient recolour). Gradient
 //! variants paint a backdrop under translucent surfaces; see [`paint_backdrop`].
 use egui::{Color32, FontFamily, FontId, RichText, Stroke, epaint::FontColorTransferFunction};
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Tooltip text that is only formatted while the tooltip is actually shown.
 ///
@@ -186,6 +186,7 @@ static UI_DENSITY: AtomicU8 = AtomicU8::new(UiDensity::Default as u8);
 static SATURATION_PERCENT: AtomicU8 = AtomicU8::new(model::power_modules::MAX_SATURATION_PERCENT);
 static CUSTOM_GRADIENT: std::sync::OnceLock<std::sync::RwLock<CustomGradient>> =
 	std::sync::OnceLock::new();
+static CUSTOM_GRADIENT_REV: AtomicU64 = AtomicU64::new(0);
 
 fn custom_gradient_lock() -> &'static std::sync::RwLock<CustomGradient> {
 	CUSTOM_GRADIENT.get_or_init(|| std::sync::RwLock::new(CustomGradient::default()))
@@ -287,6 +288,7 @@ pub fn set_custom_gradient(gradient: CustomGradient) {
 	let clamped = gradient.clamped();
 	if let Ok(mut guard) = custom_gradient_lock().write() {
 		*guard = clamped;
+		CUSTOM_GRADIENT_REV.fetch_add(1, Ordering::Release);
 	}
 }
 
@@ -702,11 +704,28 @@ struct ExtensionPalette {
 	backdrop: Option<[Color32; 2]>,
 	background: Option<extensions::Background>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaletteCacheKey {
+	variant: Variant,
+	primary: u32,
+	saturation: u8,
+	custom_gradient_rev: u64,
+	extension_theme_rev: u64,
+	css_rev: u64,
+}
+#[derive(Clone, Copy)]
+struct PaletteCacheEntry {
+	key: PaletteCacheKey,
+	resolved: Palette,
+	control: Palette,
+}
 thread_local! {
 	static EXTENSION_THEME: std::cell::Cell<Option<[ExtensionPalette; 2]>> = const { std::cell::Cell::new(None) };
+	static EXTENSION_THEME_REV: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 	static EXTENSION_STYLE: std::cell::Cell<extensions::ThemeStyle> = std::cell::Cell::new(extensions::ThemeStyle::default());
 	static WINDOW_EFFECTS: std::cell::Cell<(bool, u8, u8)> = const { std::cell::Cell::new((false, 15, 50)) };
 	static BACKGROUND_IMAGE: std::cell::RefCell<Option<(std::sync::Arc<egui::ColorImage>, egui::TextureHandle)>> = const { std::cell::RefCell::new(None) };
+	static PALETTE_CACHE: std::cell::RefCell<[Option<PaletteCacheEntry>; 2]> = const { std::cell::RefCell::new([None, None]) };
 }
 
 /// Transparency always covers every surface: rail, sidebars, headers, chat and composer.
@@ -790,6 +809,7 @@ pub fn set_extension_theme(theme: Option<&extensions::Theme>) {
 		])
 	});
 	EXTENSION_THEME.set(palettes);
+	EXTENSION_THEME_REV.set(EXTENSION_THEME_REV.get().wrapping_add(1));
 	EXTENSION_STYLE.set(theme.map_or_else(extensions::ThemeStyle::default, |theme| theme.style));
 	if theme.is_none() {
 		BACKGROUND_IMAGE.with(|image| *image.borrow_mut() = None);
@@ -1178,6 +1198,47 @@ pub fn paint_background_image(
 			Color32::from_white_alpha((u16::from(background.opacity) * 255 / 100) as u8),
 		);
 }
+
+/// Centred UV rectangle of a `source`-sized image that covers `target` without distortion.
+/// Returns the full `[0, 1]` UV rect if any input dimension is non-positive or non-finite.
+pub(crate) fn cover_uv(source: egui::Vec2, target: egui::Vec2) -> egui::Rect {
+	if !source.x.is_finite()
+		|| !source.y.is_finite()
+		|| !target.x.is_finite()
+		|| !target.y.is_finite()
+		|| source.x <= 0.0
+		|| source.y <= 0.0
+		|| target.x <= 0.0
+		|| target.y <= 0.0
+	{
+		return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+	}
+	let scale = (target.x / source.x).max(target.y / source.y);
+	let uv_size = egui::vec2(
+		(target.x / (source.x * scale)).min(1.0),
+		(target.y / (source.y * scale)).min(1.0),
+	);
+	egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size)
+}
+
+/// Largest centred rectangle of `source`'s aspect ratio that fits inside `container`.
+/// Returns `container` unchanged if any dimension is non-positive or non-finite.
+pub(crate) fn fit_rect(container: egui::Rect, source: egui::Vec2) -> egui::Rect {
+	if !source.x.is_finite()
+		|| !source.y.is_finite()
+		|| !container.width().is_finite()
+		|| !container.height().is_finite()
+		|| source.x <= 0.0
+		|| source.y <= 0.0
+		|| container.width() <= 0.0
+		|| container.height() <= 0.0
+	{
+		return container;
+	}
+	let scale = (container.width() / source.x).min(container.height() / source.y);
+	egui::Rect::from_center_size(container.center(), source * scale)
+}
+
 fn recolor(mut palette: Palette, theme: ExtensionPalette) -> Palette {
 	for (destination, color) in [
 		&mut palette.base,
@@ -1270,8 +1331,19 @@ pub(crate) fn apply_palette_saturation(mut palette: Palette, percent: u8) -> Pal
 	palette
 }
 
+fn palette_cache_key(variant: Variant) -> PaletteCacheKey {
+	PaletteCacheKey {
+		variant,
+		primary: PRIMARY_COLOR.load(Ordering::Relaxed),
+		saturation: saturation_percent(),
+		custom_gradient_rev: CUSTOM_GRADIENT_REV.load(Ordering::Acquire),
+		extension_theme_rev: EXTENSION_THEME_REV.get(),
+		css_rev: crate::css_theme::active_css_revision(),
+	}
+}
+
 /// Resolve theme and accent colors before applying desktop opacity.
-fn resolved_colors(dark: bool, variant: Variant) -> Palette {
+fn compute_resolved_colors(dark: bool, variant: Variant) -> Palette {
 	let mut palette = builtin_colors(dark, variant);
 	let mut themed_accent = false;
 	if let Some(palettes) = EXTENSION_THEME.get() {
@@ -1284,6 +1356,41 @@ fn resolved_colors(dark: bool, variant: Variant) -> Palette {
 	}
 	crate::css_theme::apply_active_overlay(&mut palette, dark);
 	apply_palette_saturation(palette, saturation_percent())
+}
+
+fn cached_palette(dark: bool, variant: Variant, control: bool) -> Palette {
+	let slot = usize::from(dark);
+	let key = palette_cache_key(variant);
+	if let Some(cached) = PALETTE_CACHE.with(|cache| {
+		cache.borrow()[slot]
+			.filter(|entry| entry.key == key)
+			.map(|entry| {
+				if control {
+					entry.control
+				} else {
+					entry.resolved
+				}
+			})
+	}) {
+		return cached;
+	}
+	let resolved = compute_resolved_colors(dark, variant);
+	let control_palette = opaque_surfaces(resolved);
+	// Only populate the cache if no concurrent global revision change raced with resolution.
+	if palette_cache_key(variant) == key {
+		PALETTE_CACHE.with(|cache| {
+			cache.borrow_mut()[slot] = Some(PaletteCacheEntry {
+				key,
+				resolved,
+				control: control_palette,
+			});
+		});
+	}
+	if control { control_palette } else { resolved }
+}
+
+fn resolved_colors(dark: bool, variant: Variant) -> Palette {
+	cached_palette(dark, variant, false)
 }
 pub fn colors(dark: bool, variant: Variant) -> Palette {
 	let mut palette = resolved_colors(dark, variant);
@@ -1366,7 +1473,7 @@ pub fn palette_for(ctx: &egui::Context) -> Palette {
 /// Resolve them before desktop transparency: fully transparent premultiplied colors
 /// have already lost their RGB, so restoring their alpha would create black controls.
 pub(crate) fn control_colors(dark: bool, variant: Variant) -> Palette {
-	opaque_surfaces(resolved_colors(dark, variant))
+	cached_palette(dark, variant, true)
 }
 /// Main surfaces preserve gradient presets; widgets and popouts use opaque surfaces.
 pub fn window_palette(ui: &egui::Ui) -> Palette {
@@ -4279,14 +4386,17 @@ pub fn slider<T: egui::emath::Numeric>(
 		id,
 		egui::Sense::click_and_drag(),
 	);
+	let track_left = rect.left() + 9.0;
+	let track_right = (rect.right() - readout_width - 9.0).max(track_left);
 	let track = egui::Rect::from_min_max(
-		egui::pos2(rect.left() + 9.0, rect.center().y - 3.0),
-		egui::pos2(rect.right() - readout_width - 9.0, rect.center().y + 3.0),
+		egui::pos2(track_left, rect.center().y - 3.0),
+		egui::pos2(track_right, rect.center().y + 3.0),
 	);
 	let enabled = ui.is_enabled();
 	let mut current = value.to_f64();
 	if enabled {
 		if (response.dragged() || response.clicked() || response.drag_started())
+			&& track.width() > 0.0
 			&& let Some(pointer) = response.interact_pointer_pos()
 		{
 			let t = ((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
@@ -4323,7 +4433,7 @@ pub fn slider<T: egui::emath::Numeric>(
 		format!("{current:.1}{suffix}")
 	};
 	response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), current, readout.clone()));
-	let t = ((current - min) / span) as f32;
+	let t = ((current - min) / span).clamp(0.0, 1.0) as f32;
 	let knob = egui::pos2(track.left() + track.width() * t, track.center().y);
 	let hot = enabled && (response.hovered() || response.dragged() || response.has_focus());
 	let alpha = if enabled { 1.0 } else { 0.4 };
@@ -4724,5 +4834,112 @@ mod sign_in_widget_tests {
 			.drop_without_applying_deltas();
 		}
 		set_extension_theme(None);
+	}
+
+	#[test]
+	fn narrow_slider_drag_does_not_produce_nan() {
+		let ctx = egui::Context::default();
+		let mut value = 0.5_f32;
+		let mut hit = egui::Pos2::ZERO;
+		let mut out = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(70.0, 60.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				egui::CentralPanel::default().show(ui, |ui| {
+					let resp = slider(ui, &mut value, 0.0..=1.0, "");
+					hit = resp.rect.center();
+				});
+			},
+		);
+		out.textures_delta.clear();
+		for pressed in [true, false] {
+			let mut out = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(70.0, 60.0),
+					)),
+					events: vec![
+						egui::Event::PointerMoved(hit),
+						egui::Event::PointerButton {
+							pos: hit,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+					..Default::default()
+				},
+				|ui| {
+					egui::CentralPanel::default().show(ui, |ui| {
+						slider(ui, &mut value, 0.0..=1.0, "");
+					});
+				},
+			);
+			out.textures_delta.clear();
+		}
+		assert!(value.is_finite(), "narrow slider must not write NaN");
+		assert!((0.0..=1.0).contains(&value));
+	}
+
+	#[test]
+	fn cover_uv_crops_excess_axis_and_handles_degenerate_inputs() {
+		let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+		// Wide 2:1 source into 1:1 target crops left/right symmetrically to [0.25, 0.75].
+		let wide = cover_uv(egui::vec2(200.0, 100.0), egui::vec2(100.0, 100.0));
+		assert!((wide.min.x - 0.25).abs() < 1e-5 && (wide.max.x - 0.75).abs() < 1e-5);
+		assert!((wide.min.y - 0.0).abs() < 1e-5 && (wide.max.y - 1.0).abs() < 1e-5);
+		// Tall 1:2 source into 1:1 target crops top/bottom symmetrically to [0.25, 0.75].
+		let tall = cover_uv(egui::vec2(100.0, 200.0), egui::vec2(100.0, 100.0));
+		assert!((tall.min.x - 0.0).abs() < 1e-5 && (tall.max.x - 1.0).abs() < 1e-5);
+		assert!((tall.min.y - 0.25).abs() < 1e-5 && (tall.max.y - 0.75).abs() < 1e-5);
+		// Matching aspect fills full UV range.
+		assert_eq!(
+			cover_uv(egui::vec2(160.0, 90.0), egui::vec2(320.0, 180.0)),
+			full
+		);
+		// Degenerate zero, negative, or non-finite inputs fall back safely without NaN/Inf.
+		for (source, target) in [
+			(egui::Vec2::ZERO, egui::vec2(100.0, 100.0)),
+			(egui::vec2(100.0, 100.0), egui::Vec2::ZERO),
+			(egui::vec2(-10.0, 100.0), egui::vec2(100.0, 100.0)),
+			(egui::vec2(f32::NAN, 100.0), egui::vec2(100.0, 100.0)),
+			(egui::vec2(100.0, 100.0), egui::vec2(f32::INFINITY, 100.0)),
+		] {
+			assert_eq!(cover_uv(source, target), full);
+		}
+	}
+
+	#[test]
+	fn fit_rect_preserves_aspect_ratio_and_handles_degenerate_inputs() {
+		let container = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(200.0, 100.0));
+		// Square source inside 200x100 container -> 100x100 centered at (110, 70).
+		let fitted = fit_rect(container, egui::vec2(50.0, 50.0));
+		assert!((fitted.width() - 100.0).abs() < 1e-4);
+		assert!((fitted.height() - 100.0).abs() < 1e-4);
+		assert_eq!(fitted.center(), container.center());
+		// Very wide 4:1 source inside 200x100 container -> 200x50 centered.
+		let wide = fit_rect(container, egui::vec2(400.0, 100.0));
+		assert!((wide.width() - 200.0).abs() < 1e-4);
+		assert!((wide.height() - 50.0).abs() < 1e-4);
+		assert_eq!(wide.center(), container.center());
+		// Degenerate inputs return container unchanged.
+		for source in [
+			egui::Vec2::ZERO,
+			egui::vec2(10.0, -5.0),
+			egui::vec2(f32::NAN, 10.0),
+			egui::vec2(10.0, f32::INFINITY),
+		] {
+			assert_eq!(fit_rect(container, source), container);
+		}
+		assert_eq!(
+			fit_rect(egui::Rect::ZERO, egui::vec2(10.0, 10.0)),
+			egui::Rect::ZERO
+		);
 	}
 }

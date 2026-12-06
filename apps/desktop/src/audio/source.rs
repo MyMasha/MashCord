@@ -168,7 +168,13 @@ async fn fetch(
 	};
 	let transfer = async {
 		while gate.paused.load(Ordering::Acquire) {
-			wake.notified().await;
+			let notified = wake.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+			if !gate.paused.load(Ordering::Acquire) {
+				break;
+			}
+			notified.await;
 		}
 		let response =
 			client_core::fingerprint::discord_request(client.get(url.as_str()), url.as_str())

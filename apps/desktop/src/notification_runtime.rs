@@ -33,16 +33,22 @@ pub struct Runtime {
 	pinged_directs: std::collections::BTreeMap<Id, Id>,
 }
 
+/// Upper bound on tracked unread direct conversations for one-ping-per-DM suppression.
+const MAX_PINGED_DIRECTS: usize = 512;
+
 /// With one ping per direct conversation, keeps a conversation quiet after its first alert
 /// until its read marker reaches that message; returns whether this notification stays
-/// silent. `read` gives a conversation's last read message, if known. Checking records
-/// nothing; [`record_ping`] does once an alert or sound was actually produced.
+/// silent. `read` returns `None` if the conversation no longer exists, or `Some(marker)`
+/// with its last read message, if known. Checking records nothing; [`record_ping`] does
+/// once an alert or sound was actually produced.
 fn quiet_repeat(
 	pinged: &mut std::collections::BTreeMap<Id, Id>,
 	(direct, channel): (bool, Id),
-	read: impl Fn(Id) -> Option<Id>,
+	read: impl Fn(Id) -> Option<Option<Id>>,
 ) -> bool {
-	pinged.retain(|channel, first| read(*channel).is_none_or(|marker| marker < *first));
+	pinged.retain(|channel, first| {
+		read(*channel).is_some_and(|marker| marker.is_none_or(|marker| marker < *first))
+	});
 	direct && pinged.contains_key(&channel)
 }
 
@@ -52,6 +58,15 @@ fn record_ping(
 	(direct, channel, message): (bool, Id, Id),
 ) {
 	if direct {
+		if !pinged.contains_key(&channel)
+			&& pinged.len() >= MAX_PINGED_DIRECTS
+			&& let Some(oldest) = pinged
+				.iter()
+				.min_by_key(|(_, first)| **first)
+				.map(|(id, _)| *id)
+		{
+			pinged.remove(&oldest);
+		}
 		pinged.entry(channel).or_insert(message);
 	}
 }
@@ -251,7 +266,11 @@ impl Runtime {
 			if !(desktop || audio)
 				|| one_ping
 					&& quiet_repeat(&mut self.pinged_directs, (key.0, key.1), |id| {
-						state.read_marker(id).flatten()
+						state
+							.channels
+							.iter()
+							.any(|channel| channel.id == id)
+							.then(|| state.read_marker(id).flatten())
 					}) {
 				continue;
 			}
@@ -541,64 +560,83 @@ mod tests {
 	fn one_ping_per_direct_message_waits_for_read() {
 		let mut pinged = std::collections::BTreeMap::new();
 		let mut read = std::collections::BTreeMap::<Id, Id>::new();
+		let mut open = std::collections::BTreeSet::from([Id(1), Id(2), Id(3)]);
 		let check = |pinged: &mut std::collections::BTreeMap<Id, Id>,
+		             open: &std::collections::BTreeSet<Id>,
 		             read: &std::collections::BTreeMap<Id, Id>,
 		             direct,
 		             channel| {
+			let open = open.clone();
 			let read = read.clone();
 			quiet_repeat(pinged, (direct, Id(channel)), move |id| {
-				read.get(&id).copied()
+				open.contains(&id).then(|| read.get(&id).copied())
 			})
 		};
 		// A checked notification that a later one replaced in the same poll leaves no mark.
-		assert!(!check(&mut pinged, &read, true, 1));
+		assert!(!check(&mut pinged, &open, &read, true, 1));
 		assert!(
-			!check(&mut pinged, &read, true, 1),
+			!check(&mut pinged, &open, &read, true, 1),
 			"an unalerted DM stays eligible"
 		);
 		// The rest of the scenario alerts every eligible notification.
 		let quiet = |pinged: &mut std::collections::BTreeMap<Id, Id>,
+		             open: &std::collections::BTreeSet<Id>,
 		             read: &std::collections::BTreeMap<Id, Id>,
 		             direct,
 		             channel,
 		             message| {
-			let quiet = check(pinged, read, direct, channel);
+			let quiet = check(pinged, open, read, direct, channel);
 			if !quiet {
 				record_ping(pinged, (direct, Id(channel), Id(message)));
 			}
 			quiet
 		};
 		assert!(
-			!quiet(&mut pinged, &read, true, 1, 100),
+			!quiet(&mut pinged, &open, &read, true, 1, 100),
 			"first DM message alerts"
 		);
 		assert!(
-			quiet(&mut pinged, &read, true, 1, 101),
+			quiet(&mut pinged, &open, &read, true, 1, 101),
 			"repeat stays quiet"
 		);
 		assert!(
-			!quiet(&mut pinged, &read, true, 2, 102),
+			!quiet(&mut pinged, &open, &read, true, 2, 102),
 			"another DM alerts"
 		);
 		assert!(
-			!quiet(&mut pinged, &read, false, 3, 103),
+			!quiet(&mut pinged, &open, &read, false, 3, 103),
 			"server channel alerts"
 		);
 		assert!(
-			!quiet(&mut pinged, &read, false, 3, 104),
+			!quiet(&mut pinged, &open, &read, false, 3, 104),
 			"server repeats alert"
 		);
 		read.insert(Id(1), Id(99));
 		assert!(
-			quiet(&mut pinged, &read, true, 1, 105),
+			quiet(&mut pinged, &open, &read, true, 1, 105),
 			"read before the alert keeps quiet"
 		);
 		read.insert(Id(1), Id(101));
 		assert!(
-			!quiet(&mut pinged, &read, true, 1, 106),
+			!quiet(&mut pinged, &open, &read, true, 1, 106),
 			"reading through it resets"
 		);
-		assert!(quiet(&mut pinged, &read, true, 1, 107), "then quiet again");
+		assert!(
+			quiet(&mut pinged, &open, &read, true, 1, 107),
+			"then quiet again"
+		);
+		// Closing a DM prunes its entry instead of pinning it forever.
+		open.remove(&Id(2));
+		assert!(quiet(&mut pinged, &open, &read, true, 1, 108));
+		assert!(!pinged.contains_key(&Id(2)));
+		// Tracked direct channels stay bounded by evicting the oldest alerted message.
+		let mut capped = std::collections::BTreeMap::new();
+		for index in 1..=(MAX_PINGED_DIRECTS as u64 + 10) {
+			record_ping(&mut capped, (true, Id(index), Id(index * 10)));
+		}
+		assert_eq!(capped.len(), MAX_PINGED_DIRECTS);
+		assert!(!capped.contains_key(&Id(1)));
+		assert!(capped.contains_key(&Id(MAX_PINGED_DIRECTS as u64 + 10)));
 	}
 
 	#[test]

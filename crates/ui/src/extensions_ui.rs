@@ -259,11 +259,48 @@ const FOOTER_HEIGHT: f32 = 34.0;
 // Twenty-four 640x360 RGBA thumbnails: at most 22,118,400 bytes of image pixels. A three
 // column gallery shows nine cards at once, so the bound covers a couple of scrolled pages.
 const MAX_PREVIEWS: usize = 24;
+const MAX_REQUESTS: usize = 64;
 struct PreviewImage {
 	image: Option<egui::ColorImage>,
 	texture: Option<egui::TextureHandle>,
 	used: u64,
 	loading: bool,
+}
+
+fn store_preview_image(
+	previews: &mut BTreeMap<String, PreviewImage>,
+	id: &str,
+	image: Option<egui::ColorImage>,
+) {
+	if let Some(preview) = previews.get_mut(id) {
+		preview.loading = false;
+		preview.image = image.filter(|image| {
+			image.resolution()[0] > 0
+				&& image.resolution()[1] > 0
+				&& image.resolution()[0] <= 640
+				&& image.resolution()[1] <= 360
+				&& image.pixels().len() == image.resolution()[0] * image.resolution()[1]
+		});
+	}
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+	let needle = needle_lower.as_bytes();
+	if needle.is_empty() {
+		return true;
+	}
+	haystack
+		.as_bytes()
+		.windows(needle.len())
+		.any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+	if haystack.is_ascii() && needle_lower.is_ascii() {
+		contains_ascii_ci(haystack, needle_lower)
+	} else {
+		haystack.to_lowercase().contains(needle_lower)
+	}
 }
 #[derive(Default)]
 pub struct ExtensionUi {
@@ -356,7 +393,7 @@ impl ExtensionUi {
 				self.requests
 					.retain(|request| !matches!(request, ExtensionRequest::PreviewTheme { .. }));
 				let request = editor.preview_request();
-				if self.requests.len() < 4
+				if self.requests.len() < MAX_REQUESTS
 					&& request_bytes(&request)
 						.saturating_add(self.requests.iter().map(request_bytes).sum::<usize>())
 						<= 2 * extensions::MAX_PACKAGE_BYTES
@@ -539,6 +576,31 @@ impl ExtensionUi {
 		}
 		back || customize
 	}
+	fn finish_theme_editor(
+		&mut self,
+		ctx: &egui::Context,
+		editor: crate::theme_editor::ThemeEditor,
+		requests: Vec<ExtensionRequest>,
+		close: bool,
+	) {
+		for request in requests {
+			self.queue(ctx, request);
+		}
+		if close {
+			self.gallery_preview = None;
+			if editor.preview {
+				self.queue(
+					ctx,
+					ExtensionRequest::PreviewTheme {
+						theme: None,
+						image: None,
+					},
+				);
+			}
+		} else {
+			self.theme_editor = Some(editor);
+		}
+	}
 	fn edit_theme(&mut self, ui: &mut egui::Ui) {
 		let Some(mut editor) = self.theme_editor.take() else {
 			return;
@@ -551,22 +613,7 @@ impl ExtensionUi {
 		}
 		let mut requests = Vec::new();
 		let close = editor.show(ui, self.busy, &mut requests);
-		for request in requests {
-			self.queue(ui.ctx(), request);
-		}
-		if close {
-			if editor.preview {
-				self.queue(
-					ui.ctx(),
-					ExtensionRequest::PreviewTheme {
-						theme: None,
-						image: None,
-					},
-				);
-			}
-		} else {
-			self.theme_editor = Some(editor);
-		}
+		self.finish_theme_editor(ui.ctx(), editor, requests, close);
 	}
 	pub(crate) fn theme_editor_toolbar(&mut self, ui: &mut egui::Ui) {
 		let Some(mut editor) = self.theme_editor.take() else {
@@ -579,12 +626,7 @@ impl ExtensionUi {
 				editor.toolbar(ui, self.busy, &mut requests)
 			})
 			.inner;
-		for request in requests {
-			self.queue(ui.ctx(), request);
-		}
-		if !close {
-			self.theme_editor = Some(editor);
-		}
+		self.finish_theme_editor(ui.ctx(), editor, requests, close);
 	}
 	/// Replaces the gallery entries, dropping consent and previews they invalidated, and rebuilds
 	/// the plugin actions offered in message and context menus.
@@ -714,16 +756,7 @@ impl ExtensionUi {
 		if !self.entries.iter().any(|entry| entry.manifest.id == id) {
 			return;
 		}
-		if let Some(preview) = self.previews.get_mut(&id) {
-			preview.loading = false;
-			preview.image = image.filter(|image| {
-				image.resolution()[0] > 0
-					&& image.resolution()[1] > 0
-					&& image.resolution()[0] <= 640
-					&& image.resolution()[1] <= 360
-					&& image.pixels().len() == image.resolution()[0] * image.resolution()[1]
-			});
-		}
+		store_preview_image(&mut self.previews, &id, image);
 	}
 	pub fn retry_preview(&mut self, id: &str) {
 		self.previews.remove(id);
@@ -828,7 +861,7 @@ impl ExtensionUi {
 			&& !self.previews.contains_key(id)
 			&& self.reserve_preview(id)
 		{
-			self.receive_preview(id.clone(), Some((**cover).clone()));
+			store_preview_image(&mut self.previews, id, Some((**cover).clone()));
 		}
 		if entry.cover_image.is_none()
 			&& entry.preview.is_some()
@@ -856,33 +889,15 @@ impl ExtensionUi {
 			if let Some(texture) = &preview.texture {
 				ui.painter().rect_filled(rect, radius, colors.base);
 				if entry.cover_image.is_some() {
-					let source = texture.resolution_vec2();
-					let source_ratio = source.x / source.y;
-					let target_ratio = rect.width() / rect.height();
-					let uv = if source_ratio > target_ratio {
-						let inset = (1.0 - target_ratio / source_ratio) / 2.0;
-						egui::Rect::from_min_max(
-							egui::pos2(inset, 0.0),
-							egui::pos2(1.0 - inset, 1.0),
-						)
-					} else {
-						let inset = (1.0 - source_ratio / target_ratio) / 2.0;
-						egui::Rect::from_min_max(
-							egui::pos2(0.0, inset),
-							egui::pos2(1.0, 1.0 - inset),
-						)
-					};
+					let uv = design::cover_uv(texture.resolution_vec2(), rect.size());
 					egui::Image::new(texture)
 						.uv(uv)
 						.corner_radius(radius)
 						.paint_at(ui, rect);
 				} else {
-					let fit = texture.resolution_vec2()
-						* (rect.width() / texture.resolution_vec2().x)
-							.min(rect.height() / texture.resolution_vec2().y);
 					egui::Image::new(texture)
 						.corner_radius(radius)
-						.paint_at(ui, egui::Rect::from_center_size(rect.center(), fit));
+						.paint_at(ui, design::fit_rect(rect, texture.resolution_vec2()));
 				}
 				let response = ui.interact(
 					rect,
@@ -1169,7 +1184,7 @@ impl ExtensionUi {
 			< if matches!(&request, ExtensionRequest::Disable { .. }) {
 				extensions::MAX_PLUGINS * 2
 			} else {
-				64
+				MAX_REQUESTS
 			} && request_bytes(&request)
 			.saturating_add(self.requests.iter().map(request_bytes).sum::<usize>())
 			<= if matches!(
@@ -1494,21 +1509,24 @@ impl ExtensionUi {
 		let mut enable = None;
 		let mut disable = None;
 		let mut invoke = None;
-		let query = self.query.trim().to_lowercase();
-		let entries: Vec<_> = self
-			.entries
+		let mut open_details = None;
+		let query_empty = self.query.trim().is_empty();
+		let query_lower = (!query_empty).then(|| self.query.trim().to_lowercase());
+		let all_entries = std::mem::take(&mut self.entries);
+		let entries: Vec<_> = all_entries
 			.iter()
 			.enumerate()
 			.filter(|(_, entry)| {
 				(entry.manifest.kind == ExtensionKind::Theme) == self.themes
-					&& (query.is_empty()
-						|| [
-							&entry.manifest.name,
-							&entry.manifest.author,
-							&entry.description,
+					&& query_lower.as_deref().is_none_or(|query| {
+						[
+							entry.manifest.name.as_str(),
+							entry.manifest.author.as_str(),
+							entry.description.as_str(),
 						]
 						.into_iter()
-						.any(|text| text.to_lowercase().contains(&query)))
+						.any(|text| contains_case_insensitive(text, query))
+					})
 			})
 			.map(|(index, _)| index)
 			.collect();
@@ -1539,7 +1557,7 @@ impl ExtensionUi {
 			se: 0,
 		};
 		// A refresh with nothing listed yet shows cards, not the empty catalog.
-		let placeholder = entries.is_empty() && self.catalog_refreshing && query.is_empty();
+		let placeholder = entries.is_empty() && self.catalog_refreshing && query_empty;
 		let themes = self.themes;
 		let mut visible = Vec::new();
 		ui.vertical(|ui| {
@@ -1567,7 +1585,7 @@ impl ExtensionUi {
 				ui.horizontal_top(|ui| {
 					ui.spacing_mut().item_spacing.x = gap;
 					for index in row {
-						let entry = self.entries[*index].clone();
+						let entry = &all_entries[*index];
 						ui.push_id(&entry.manifest.id, |ui| {
 							ui.allocate_ui_with_layout(
 								egui::vec2(width, row_height),
@@ -1591,7 +1609,7 @@ impl ExtensionUi {
 											ui.set_width(card);
 											ui.set_min_height(card_height);
 											ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-											self.preview_image(ui, &entry, top_radius);
+											self.preview_image(ui, entry, top_radius);
 											egui::Frame::new()
 												.inner_margin(egui::Margin {
 													left: 14,
@@ -1607,9 +1625,10 @@ impl ExtensionUi {
 													self.card_body(
 														ui,
 														&colors,
-														&entry,
+														entry,
 														&mut enable,
 														&mut disable,
+														&mut open_details,
 													);
 												});
 										});
@@ -1620,6 +1639,10 @@ impl ExtensionUi {
 				});
 			}
 		});
+		self.entries = all_entries;
+		if let Some(id) = open_details {
+			self.open_details(&id);
+		}
 		if self
 			.previews
 			.values()
@@ -1638,6 +1661,7 @@ impl ExtensionUi {
 			// One settling frame lets a newly visible card replace a previously visible thumbnail.
 			ui.ctx().request_repaint();
 		}
+		let query = self.query.trim();
 		if entries.is_empty() && !placeholder {
 			egui::Frame::new()
 				.fill(colors.raised)
@@ -1927,6 +1951,7 @@ impl ExtensionUi {
 		entry: &ExtensionEntry,
 		enable: &mut Option<ExtensionEntry>,
 		disable: &mut Option<String>,
+		open_details: &mut Option<String>,
 	) {
 		let active = self.active_theme.as_deref() == Some(entry.manifest.id.as_str());
 		let mut update_requested = false;
@@ -2170,7 +2195,7 @@ impl ExtensionUi {
 					)
 					.clicked()
 				{
-					self.open_details(&entry.manifest.id);
+					*open_details = Some(entry.manifest.id.clone());
 				}
 				if customizable
 					&& ui
@@ -2305,7 +2330,7 @@ impl ExtensionUi {
 			)
 			.clicked()
 			{
-				self.open_details(&entry.manifest.id);
+				*open_details = Some(entry.manifest.id.clone());
 			}
 			if card_button(
 				ui,
@@ -2918,7 +2943,11 @@ fn draw_native_preview(
 		|| design::palette(ui),
 		|theme| design::theme_preview_palette(ui, theme),
 	);
-	let painter = ui.painter().with_clip_rect(rect);
+	let clip = rect.intersect(ui.clip_rect());
+	if !clip.is_positive() {
+		return;
+	}
+	let painter = ui.painter().with_clip_rect(clip);
 	let at = |x: f32, y: f32| rect.min + egui::vec2(rect.width() * x, rect.height() * y);
 	let box_rect =
 		|x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_max(at(x, y), at(x + w, y + h));
@@ -2965,12 +2994,12 @@ fn draw_native_preview(
 		&& entry.manifest.kind == ExtensionKind::Plugin
 		&& !caps.contains(&Capability::DeletedMessages)
 	{
-		let hint_text = format!(
-			"{} {} {}",
-			entry.manifest.id, entry.manifest.name, entry.description
-		)
-		.to_ascii_lowercase();
-		let has_any = |needles: &[&str]| needles.iter().any(|needle| hint_text.contains(needle));
+		let has_hint = |needle: &str| {
+			contains_ascii_ci(&entry.manifest.id, needle)
+				|| contains_ascii_ci(&entry.manifest.name, needle)
+				|| contains_ascii_ci(&entry.description, needle)
+		};
+		let has_any = |needles: &[&str]| needles.iter().any(|needle| has_hint(needle));
 
 		if caps.contains(&Capability::ApiProxy) {
 			plate(0.0, 0.0, 1.0, 1.0, colors.base, radius);
@@ -3081,7 +3110,7 @@ fn draw_native_preview(
 				painter.text(
 					badge.center(),
 					egui::Align2::CENTER_CENTER,
-					if hint_text.contains("call") {
+					if has_hint("call") {
 						"04:12"
 					} else {
 						"HD · 60"
@@ -3178,7 +3207,7 @@ fn draw_native_preview(
 					colors.muted,
 				);
 			}
-			if hint_text.contains("typing") {
+			if has_hint("typing") {
 				// Crisp static typing indicator row above composer
 				for step in 0..3 {
 					painter.circle_filled(
@@ -3207,9 +3236,9 @@ fn draw_native_preview(
 					painter.text(
 						at(0.19, 0.575),
 						egui::Align2::LEFT_CENTER,
-						if hint_text.contains("reply") {
+						if has_hint("reply") {
 							"Quick Reply"
-						} else if hint_text.contains("search") {
+						} else if has_hint("search") {
 							"Search..."
 						} else {
 							"/command"
@@ -3228,7 +3257,7 @@ fn draw_native_preview(
 			return;
 		}
 
-		if caps.contains(&Capability::Appearance) || hint_text.contains("rgb") {
+		if caps.contains(&Capability::Appearance) || has_hint("rgb") {
 			plate(0.0, 0.0, 1.0, 1.0, colors.base, radius);
 			panel(0.08, 0.12, 0.84, 0.76, colors.chat);
 			for (idx, color) in [
@@ -5000,10 +5029,10 @@ mod tests {
 	#[test]
 	fn queued_actions_and_closed_results_are_bounded() {
 		let mut extensions = ExtensionUi::default();
-		for _ in 0..10 {
+		for _ in 0..70 {
 			extensions.queue(&egui::Context::default(), ExtensionRequest::RefreshCatalog);
 		}
-		assert_eq!(extensions.requests.len(), 4);
+		assert_eq!(extensions.requests.len(), 64);
 		assert!(!extensions.status.is_empty());
 		extensions.reset_runtime();
 		assert!(extensions.requests.is_empty());
@@ -5019,6 +5048,32 @@ mod tests {
 			},
 		);
 		assert!(extensions.requests.is_empty());
+	}
+
+	#[test]
+	fn native_preview_stays_within_parent_scroll_clip_rect() {
+		let ctx = egui::Context::default();
+		let scroll_clip = egui::Rect::from_min_max(egui::pos2(0.0, 50.0), egui::pos2(400.0, 200.0));
+		let preview_rect =
+			egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(240.0, 135.0));
+		let plugin = entry();
+		let output = ctx.run_ui(Default::default(), |ui| {
+			ui.set_clip_rect(scroll_clip);
+			draw_native_preview(ui, preview_rect, &plugin, egui::CornerRadius::same(8));
+		});
+		assert!(
+			!output.shapes.is_empty(),
+			"partially visible preview should still paint"
+		);
+		for clipped in &output.shapes {
+			assert!(
+				scroll_clip.contains_rect(clipped.clip_rect),
+				"preview clip {:?} escaped parent scroll clip {:?}",
+				clipped.clip_rect,
+				scroll_clip
+			);
+		}
+		output.drop_without_applying_deltas();
 	}
 	#[test]
 	fn proposal_requires_unchanged_account_conversation_and_draft() {

@@ -52,7 +52,7 @@ for entry in pinned["entries"]:
     commit = entry["source_commit"]
     for value in [entry] + ([entry["preview"]] if "preview" in entry else []):
         key = "release_url" if value is entry else "url"
-        value[key] = value[key].replace("ViceVerse-cz/MashCord-extensions/" + commit + "/", "ViceVerse-cz/MashCord/" + commit + "/extensions/")
+        value[key] = value[key].replace("ViceVerse-cz/MashCord-extensions/" + commit + "/", catalog.REPOSITORY + "/" + commit + "/extensions/")
 moved = json.loads(json.dumps(pinned))
 for entry in moved["entries"]:
     old = entry["source_commit"]
@@ -60,8 +60,8 @@ for entry in moved["entries"]:
     for value in [entry] + ([entry["preview"]] if "preview" in entry else []):
         key = "release_url" if value is entry else "url"
         value[key] = value[key].replace(old, "f" * 40)
-assert catalog.content(pinned, "ViceVerse-cz/MashCord") == catalog.content(moved, "ViceVerse-cz/MashCord") is not None
+assert catalog.content(pinned, catalog.REPOSITORY) == catalog.content(moved, catalog.REPOSITORY) is not None
 assert catalog.content(pinned, "ViceVerse-cz/Other") is None
 moved["entries"][0]["sha256"] = "0" * 64
-assert catalog.content(pinned, "ViceVerse-cz/MashCord") != catalog.content(moved, "ViceVerse-cz/MashCord")
+assert catalog.content(pinned, catalog.REPOSITORY) != catalog.content(moved, catalog.REPOSITORY)
 print("Theme/plugin identity, byte, capability, action and URL checks passed.")

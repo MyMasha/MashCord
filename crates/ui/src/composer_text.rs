@@ -185,7 +185,7 @@ impl Layout {
 				channels
 					.iter()
 					.find(|c| c.id == id)
-					.map(|c| (&c.name, crate::channel_pill::icon(c, channels) as u8))
+					.map(|c| (&c.name, crate::channel::pill::icon(c, channels) as u8))
 					.hash(&mut key);
 			}
 		}
@@ -254,7 +254,7 @@ impl Layout {
 				let name =
 					channel.map_or_else(|| format!("unknown-channel ({id})"), |c| c.name.clone());
 				icon = Some(channel.map_or(crate::icons::Icon::Hash, |c| {
-					crate::channel_pill::icon(c, channels)
+					crate::channel::pill::icon(c, channels)
 				}));
 				label = Some((name, colors.mention_text));
 				background = colors.mention_bg;
@@ -549,6 +549,10 @@ fn reorder(
 		.chain([text.len()])
 		.collect();
 	let char_at = |byte: usize| offsets.partition_point(|offset| *offset < byte);
+	let fallback_template = galley
+		.rows
+		.iter()
+		.find_map(|placed| placed.row.glyphs.first().copied())?;
 	let mut cells = vec![Cell::default(); offsets.len() - 1];
 	let mut directions = Vec::new();
 	let mut rows = Vec::new();
@@ -631,26 +635,22 @@ fn reorder(
 					};
 				}
 			}
-			let template = row.glyphs.first().copied();
+			let template = row.glyphs.first().copied().unwrap_or(fallback_template);
 			let glyph_end = row.visuals.glyph_vertex_range.end as u32;
-			row.glyphs = template
-				.map(|template| {
-					text[start..end]
-						.chars()
-						.zip(&cells[char_at(start)..char_at(end)])
-						.map(|(chr, cell)| {
-							let mut glyph = template;
-							glyph.chr = chr;
-							glyph.pos.x = cell.left;
-							glyph.advance_width = cell.width;
-							// egui recolours selected glyphs by vertex order; the composer
-							// paints the selection itself.
-							glyph.first_vertex = glyph_end;
-							glyph
-						})
-						.collect()
+			row.glyphs = text[start..end]
+				.chars()
+				.zip(&cells[char_at(start)..char_at(end)])
+				.map(|(chr, cell)| {
+					let mut glyph = template;
+					glyph.chr = chr;
+					glyph.pos.x = cell.left;
+					glyph.advance_width = cell.width;
+					// egui recolours selected glyphs by vertex order; the composer
+					// paints the selection itself.
+					glyph.first_vertex = glyph_end;
+					glyph
 				})
-				.unwrap_or_default();
+				.collect();
 			start = end;
 			place(row, rtl, ends_with_newline && start >= line.end);
 		}
@@ -874,14 +874,15 @@ impl Layout {
 		let (pressed, shift) = ctx.input(|i| (i.pointer.primary_pressed(), i.modifiers.shift));
 		if response.triple_clicked() {
 			let chars: Vec<char> = text.chars().collect();
-			let start = chars[..index.min(chars.len())]
+			let clamped = index.min(chars.len());
+			let start = chars[..clamped]
 				.iter()
 				.rposition(|c| *c == '\n')
 				.map_or(0, |i| i + 1);
-			let end = chars[index.min(chars.len())..]
+			let end = chars[clamped..]
 				.iter()
 				.position(|c| *c == '\n')
-				.map_or(chars.len(), |i| index + i);
+				.map_or(chars.len(), |i| clamped + i);
 			self.bidi_gesture = Some(Gesture::Words(start..end));
 		} else if response.double_clicked() {
 			self.bidi_gesture = Some(Gesture::Words(word_at(text, index)));
@@ -1278,5 +1279,26 @@ mod tests {
 			),
 			"hi <@42>č你!"
 		);
+	}
+
+	#[test]
+	fn rtl_zero_width_line_keeps_bidi_row_and_caret_alignment() {
+		let ctx = egui::Context::default();
+		crate::fonts::install(&ctx);
+		let mut avatars = Avatars::default();
+		let mut layout = Layout::default();
+		let text = "مرحبا\n\u{200F}\nمرحبا";
+		let total_chars = text.chars().count();
+		let output = ctx.run_ui(Default::default(), |ui| {
+			layout.galley(ui, text, 300.0, &[], &[], &[], false, &mut avatars, true);
+		});
+		output.drop_without_applying_deltas();
+		let bidi = layout.bidi.as_ref().expect("RTL draft builds bidi map");
+		assert_eq!(bidi.cells.len(), total_chars);
+		assert_eq!(bidi.rows.len(), 3);
+		assert_eq!(bidi.rows[0].chars, 0..5);
+		assert_eq!(bidi.rows[1].chars, 6..7);
+		assert_eq!(bidi.rows[2].chars, 8..13);
+		assert!(bidi.caret(total_chars).is_some());
 	}
 }

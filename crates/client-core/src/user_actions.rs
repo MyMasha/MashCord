@@ -241,11 +241,14 @@ pub struct Actions {
 	nicknames: BTreeMap<Id, String>,
 	friends_since: BTreeMap<Id, i64>,
 	requests: BTreeMap<Id, (model::User, String, bool)>,
+	requests_bytes: usize,
 	requests_known: bool,
 	last_requested: Option<String>,
 	friends: BTreeMap<Id, (model::User, String)>,
+	friends_bytes: usize,
 	friends_known: bool,
 	restricted: BTreeMap<Id, (model::User, String, bool)>,
+	restricted_bytes: usize,
 	restricted_known: bool,
 	/// Committed status survives missing display profiles; bounded independently.
 	ignored: BTreeMap<Id, bool>,
@@ -266,6 +269,39 @@ pub struct Actions {
 	created_group: Option<Id>,
 	status: Option<&'static str>,
 }
+fn flagged_entry_bytes(entry: &(model::User, String, bool)) -> usize {
+	entry.0.heap_bytes() + entry.1.capacity() + size_of::<(Id, model::User, String, bool)>() + 64
+}
+fn friend_entry_bytes(entry: &(model::User, String)) -> usize {
+	entry.0.heap_bytes() + entry.1.capacity() + size_of::<(Id, model::User, String)>() + 64
+}
+fn remove_tracked<V>(
+	map: &mut BTreeMap<Id, V>,
+	bytes: &mut usize,
+	user: &Id,
+	size: fn(&V) -> usize,
+) -> Option<V> {
+	let removed = map.remove(user)?;
+	*bytes -= size(&removed);
+	Some(removed)
+}
+fn try_insert_tracked<V>(
+	map: &mut BTreeMap<Id, V>,
+	bytes: &mut usize,
+	user: Id,
+	value: V,
+	size: fn(&V) -> usize,
+	max_bytes: usize,
+) -> bool {
+	let old = map.get(&user).map_or(0, size);
+	let new = size(&value);
+	if (old == 0 && map.len() >= MAX_RELATIONSHIPS) || *bytes - old + new > max_bytes {
+		return false;
+	}
+	*bytes = *bytes - old + new;
+	map.insert(user, value);
+	true
+}
 impl Actions {
 	pub(crate) fn reset(&mut self) {
 		*self = Self {
@@ -276,6 +312,88 @@ impl Actions {
 	}
 	fn bump_view(&mut self) {
 		self.view = self.view.wrapping_add(1);
+	}
+	fn clear_requests(&mut self) {
+		self.requests.clear();
+		self.requests_bytes = 0;
+	}
+	fn remove_request(&mut self, user: &Id) -> Option<(model::User, String, bool)> {
+		remove_tracked(
+			&mut self.requests,
+			&mut self.requests_bytes,
+			user,
+			flagged_entry_bytes,
+		)
+	}
+	fn try_insert_request(
+		&mut self,
+		user: Id,
+		record: model::User,
+		name: String,
+		incoming: bool,
+	) -> bool {
+		try_insert_tracked(
+			&mut self.requests,
+			&mut self.requests_bytes,
+			user,
+			(record, name, incoming),
+			flagged_entry_bytes,
+			MAX_FRIEND_BYTES,
+		)
+	}
+	fn clear_friends(&mut self) {
+		self.friends.clear();
+		self.friends_bytes = 0;
+	}
+	fn take_friends(&mut self) -> BTreeMap<Id, (model::User, String)> {
+		self.friends_bytes = 0;
+		std::mem::take(&mut self.friends)
+	}
+	fn remove_friend_entry(&mut self, user: &Id) {
+		remove_tracked(
+			&mut self.friends,
+			&mut self.friends_bytes,
+			user,
+			friend_entry_bytes,
+		);
+	}
+	fn try_insert_friend(&mut self, user: Id, record: model::User, name: String) -> bool {
+		try_insert_tracked(
+			&mut self.friends,
+			&mut self.friends_bytes,
+			user,
+			(record, name),
+			friend_entry_bytes,
+			MAX_FRIEND_BYTES,
+		)
+	}
+	fn clear_restricted(&mut self) {
+		self.restricted.clear();
+		self.restricted_bytes = 0;
+	}
+	fn remove_restricted(&mut self, user: &Id) {
+		remove_tracked(
+			&mut self.restricted,
+			&mut self.restricted_bytes,
+			user,
+			flagged_entry_bytes,
+		);
+	}
+	fn try_insert_restricted(
+		&mut self,
+		user: Id,
+		record: model::User,
+		name: String,
+		ignored: bool,
+	) -> bool {
+		try_insert_tracked(
+			&mut self.restricted,
+			&mut self.restricted_bytes,
+			user,
+			(record, name, ignored),
+			flagged_entry_bytes,
+			MAX_RESTRICTED_BYTES,
+		)
 	}
 }
 impl State {
@@ -366,23 +484,19 @@ impl State {
 	pub(crate) fn cancel_user_note_read(&mut self) {
 		self.user_actions.note_request = None;
 	}
-	pub fn set_user_note(&mut self, user: Id, text: String) -> Option<Command> {
+	pub fn set_user_note(&mut self, user: Id, mut text: String) -> Option<Command> {
 		if self.user_note(user).is_none() || !valid_personal_text(&text, false) {
 			return None;
 		}
-		self.request_user_action(Action::Note {
-			user,
-			text: text.as_str().to_owned(),
-		})
+		text.shrink_to_fit();
+		self.request_user_action(Action::Note { user, text })
 	}
-	pub fn set_friend_nickname(&mut self, user: Id, text: String) -> Option<Command> {
-		if !self.friends().any(|friend| friend.id == user) || !valid_personal_text(&text, true) {
+	pub fn set_friend_nickname(&mut self, user: Id, mut text: String) -> Option<Command> {
+		if self.friend(user).is_none() || !valid_personal_text(&text, true) {
 			return None;
 		}
-		self.request_user_action(Action::Nickname {
-			user,
-			text: text.as_str().to_owned(),
-		})
+		text.shrink_to_fit();
+		self.request_user_action(Action::Nickname { user, text })
 	}
 	pub fn pending_friends(&self) -> impl Iterator<Item = &(model::User, String, bool)> {
 		self.user_actions
@@ -697,16 +811,19 @@ impl State {
 				return Err("Friends exceed safe capacity");
 			}
 			for (user, name) in entries {
-				if !valid_friend(&user, &name)
+				let entry = (user, name);
+				let entry_bytes = friend_entry_bytes(&entry);
+				if !valid_friend(&entry.0, &entry.1)
 					|| self
 						.user_actions
 						.friends
-						.insert(user.id, (user, name))
+						.insert(entry.0.id, entry)
 						.is_some()
 				{
-					self.user_actions.friends.clear();
+					self.user_actions.clear_friends();
 					return Err("Friends contain invalid or duplicate users");
 				}
+				self.user_actions.friends_bytes += entry_bytes;
 			}
 			self.user_actions.friends_known = true;
 		}
@@ -1202,7 +1319,7 @@ impl State {
 					self.status = "Group message opened";
 				}
 			}
-			Event::NoteChanged { user, text } => {
+			Event::NoteChanged { user, mut text } => {
 				if user.0 == 0 || !valid_personal_text(&text, false) {
 					return Err("Invalid note");
 				}
@@ -1221,7 +1338,8 @@ impl State {
 					active = true;
 				}
 				if active {
-					self.user_actions.note = Some((user, text.as_str().to_owned()));
+					text.shrink_to_fit();
+					self.user_actions.note = Some((user, text));
 				}
 			}
 			Event::NoteLoaded {
@@ -1237,8 +1355,9 @@ impl State {
 				}
 				self.user_actions.note_request = None;
 				match result {
-					Ok(text) if valid_personal_text(&text, false) && !observed => {
-						self.user_actions.note = Some((user, text.as_str().to_owned()));
+					Ok(mut text) if valid_personal_text(&text, false) && !observed => {
+						text.shrink_to_fit();
+						self.user_actions.note = Some((user, text));
 					}
 					Err(failure) if failure.ends_session() => self.fail(failure),
 					_ => {}
@@ -1271,7 +1390,7 @@ impl State {
 					self.apply_user_action(Event::Nickname { user, text })?;
 				}
 			}
-			Event::Nickname { user, text } => {
+			Event::Nickname { user, mut text } => {
 				if user.0 == 0 || !valid_personal_text(&text, true) {
 					return Err("Invalid friend nickname");
 				}
@@ -1290,9 +1409,8 @@ impl State {
 						return Err("Nickname capacity exceeded");
 					}
 					// At most 4000 tightly allocated 128-byte strings plus map overhead.
-					self.user_actions
-						.nicknames
-						.insert(user, text.as_str().to_owned());
+					text.shrink_to_fit();
+					self.user_actions.nicknames.insert(user, text);
 				}
 			}
 			Event::Requests(entries) => {
@@ -1301,7 +1419,7 @@ impl State {
 				{
 					*observed = true;
 				}
-				self.user_actions.requests.clear();
+				self.user_actions.clear_requests();
 				self.user_actions.requests_known = false;
 				if let Some(entries) = entries {
 					if entries.len() > MAX_RELATIONSHIPS
@@ -1366,31 +1484,18 @@ impl State {
 						if user != record.id || !valid_friend(&record, &name) {
 							return Err("Invalid friend request profile");
 						}
-						let entries = &mut self.user_actions.requests;
-						let bytes = entries
-							.iter()
-							.filter(|(id, _)| **id != user)
-							.map(|(_, (u, n, _))| {
-								u.heap_bytes()
-									+ n.capacity() + size_of::<(Id, model::User, String, bool)>()
-									+ 64
-							})
-							.sum::<usize>();
-						if (!entries.contains_key(&user) && entries.len() >= MAX_RELATIONSHIPS)
-							|| bytes
-								+ record.heap_bytes() + name.capacity()
-								+ size_of::<(Id, model::User, String, bool)>()
-								+ 64 > MAX_FRIEND_BYTES
+						if !self
+							.user_actions
+							.try_insert_request(user, record, name, incoming)
 						{
 							return Err("Friend requests exceed safe capacity");
 						}
-						entries.insert(user, (record, name, incoming));
 					} else if let Some(entry) = self.user_actions.requests.get_mut(&user) {
 						entry.2 = incoming;
 					}
 				} else {
 					self.user_actions.spam_requests.remove(&user);
-					if let Some((_, name, _)) = self.user_actions.requests.remove(&user)
+					if let Some((_, name, _)) = self.user_actions.remove_request(&user)
 						&& self.user_actions.last_requested.as_deref() == Some(&name)
 					{
 						self.user_actions.last_requested = None;
@@ -1398,24 +1503,49 @@ impl State {
 				}
 			}
 			Event::FriendProfile(profile) => {
-				if let Some((_, _, ignored)) = self.user_actions.restricted.get(&profile.0.id) {
-					let ignored = *ignored;
-					let user = profile.0.id;
-					self.apply_user_action(Event::Restriction {
+				let saved_observed = self
+					.user_actions
+					.pending
+					.as_ref()
+					.map(|(_, _, observed)| *observed);
+				let user = profile.0.id;
+				let is_friend = self.user_actions.friends.contains_key(&user);
+				let restricted_ignored = self
+					.user_actions
+					.restricted
+					.get(&user)
+					.map(|(_, _, ignored)| *ignored);
+				let mut result = Ok(());
+				let friend_profile = if let Some(ignored) = restricted_ignored {
+					let (restricted_profile, friend_profile) = if is_friend {
+						(profile.clone(), Some(profile))
+					} else {
+						(profile, None)
+					};
+					result = self.apply_user_action(Event::Restriction {
 						user,
 						ignored: Some(ignored),
-						profile: Some(profile.clone()),
-					})?;
-				}
-				if self.user_actions.friends.contains_key(&profile.0.id) {
-					let user = profile.0.id;
-					self.apply_user_action(Event::Friend {
+						profile: Some(restricted_profile),
+					});
+					friend_profile
+				} else {
+					is_friend.then_some(profile)
+				};
+				if result.is_ok()
+					&& let Some(profile) = friend_profile
+				{
+					result = self.apply_user_action(Event::Friend {
 						user,
 						friend: true,
 						profile: Some(profile),
-					})?;
-					return Ok(());
+					});
 				}
+				if let (Some(was), Some((_, _, observed))) =
+					(saved_observed, &mut self.user_actions.pending)
+				{
+					*observed = was;
+				}
+				return result;
 			}
 			Event::Friends(entries) => {
 				if let Some((Action::ProfileFriend { .. }, _, observed)) =
@@ -1425,7 +1555,7 @@ impl State {
 				}
 				// Profile Privacy depends on friendship: drop cached profiles of anyone the
 				// snapshot adds or removes, including when it is rejected or unknown.
-				let previous = std::mem::take(&mut self.user_actions.friends);
+				let previous = self.user_actions.take_friends();
 				let result = self.replace_friends(entries);
 				let friends = &self.user_actions.friends;
 				let changed = |user: &Id| previous.contains_key(user) != friends.contains_key(user);
@@ -1477,38 +1607,20 @@ impl State {
 					{
 						*observed = true;
 					}
-					self.user_actions.friends.remove(&user);
+					self.user_actions.remove_friend_entry(&user);
 					self.user_actions.nicknames.remove(&user);
 					self.user_actions.friends_since.remove(&user);
 				} else if let Some((record, name)) = profile {
-					let entries = &mut self.user_actions.friends;
 					if user != record.id || !valid_friend(&record, &name) {
 						return Err("Invalid friend update");
 					}
-					let old = entries.get(&user).map_or(0, |(u, n)| {
-						u.heap_bytes() + n.capacity() + size_of::<(Id, model::User, String)>() + 64
-					});
-					let bytes: usize = entries
-						.values()
-						.map(|(u, n)| {
-							u.heap_bytes()
-								+ n.capacity() + size_of::<(Id, model::User, String)>()
-								+ 64
-						})
-						.sum();
-					if (!entries.contains_key(&user) && entries.len() >= MAX_RELATIONSHIPS)
-						|| bytes - old
-							+ record.heap_bytes() + name.capacity()
-							+ size_of::<(Id, model::User, String)>()
-							+ 64 > MAX_FRIEND_BYTES
-					{
+					if !self.user_actions.try_insert_friend(user, record, name) {
 						return Err("Friends exceed safe capacity");
 					}
-					entries.insert(user, (record, name));
 				}
 			}
 			Event::Restrictions(entries) => {
-				self.user_actions.restricted.clear();
+				self.user_actions.clear_restricted();
 				self.user_actions.ignored.clear();
 				self.user_actions.restricted_known = false;
 				if let Some(entries) = entries {
@@ -1522,17 +1634,20 @@ impl State {
 						return Err("Restricted users exceed safe capacity");
 					}
 					for (user, name, ignored) in entries {
-						if !valid_friend(&user, &name)
+						let entry = (user, name, ignored);
+						let entry_bytes = flagged_entry_bytes(&entry);
+						if !valid_friend(&entry.0, &entry.1)
 							|| self
 								.user_actions
 								.restricted
-								.insert(user.id, (user, name, ignored))
+								.insert(entry.0.id, entry)
 								.is_some()
 						{
-							self.user_actions.restricted.clear();
+							self.user_actions.clear_restricted();
 							self.user_actions.ignored.clear();
 							return Err("Restricted users contain invalid or duplicate profiles");
 						}
+						self.user_actions.restricted_bytes += entry_bytes;
 					}
 					self.user_actions.ignored = self
 						.user_actions
@@ -1556,36 +1671,19 @@ impl State {
 				}
 				let Some(ignored) = ignored else {
 					self.store_ignored(user, false)?;
-					self.user_actions.restricted.remove(&user);
+					self.user_actions.remove_restricted(&user);
 					return Ok(());
 				};
 				if let Some((record, name)) = profile {
 					if user != record.id || !valid_friend(&record, &name) {
 						return Err("Invalid restricted user update");
 					}
-					let entries = &mut self.user_actions.restricted;
-					let old = entries.get(&user).map_or(0, |(u, n, _)| {
-						u.heap_bytes()
-							+ n.capacity() + size_of::<(Id, model::User, String, bool)>()
-							+ 64
-					});
-					let bytes: usize = entries
-						.values()
-						.map(|(u, n, _)| {
-							u.heap_bytes()
-								+ n.capacity() + size_of::<(Id, model::User, String, bool)>()
-								+ 64
-						})
-						.sum();
-					if (!entries.contains_key(&user) && entries.len() >= MAX_RELATIONSHIPS)
-						|| bytes - old
-							+ record.heap_bytes() + name.capacity()
-							+ size_of::<(Id, model::User, String, bool)>()
-							+ 64 > MAX_RESTRICTED_BYTES
+					if !self
+						.user_actions
+						.try_insert_restricted(user, record, name, ignored)
 					{
 						return Err("Restricted users exceed safe capacity");
 					}
-					entries.insert(user, (record, name, ignored));
 				} else if let Some(entry) = self.user_actions.restricted.get_mut(&user) {
 					entry.2 = ignored;
 				}
@@ -1740,8 +1838,7 @@ impl State {
 							self.user_actions.last_requested = Some(username.clone())
 						}
 						Action::ResolveFriend { user, accept } => {
-							if let Some((record, name, _)) =
-								self.user_actions.requests.remove(&user)
+							if let Some((record, name, _)) = self.user_actions.remove_request(&user)
 							{
 								self.user_actions.last_requested = None;
 								if accept {
@@ -1810,9 +1907,9 @@ impl State {
 	fn store_relationship(&mut self, user: Id, blocked: bool) -> Result<(), &'static str> {
 		self.user_actions.bump_view();
 		if blocked {
-			self.user_actions.friends.remove(&user);
+			self.user_actions.remove_friend_entry(&user);
 			self.user_actions.nicknames.remove(&user);
-			self.user_actions.requests.remove(&user);
+			self.user_actions.remove_request(&user);
 		}
 		let entries = &mut self.user_actions.relationships;
 		// Fixed-size IDs and booleans: <= 4000 entries and a conservative 32-byte entry estimate.
@@ -2935,6 +3032,38 @@ mod tests {
 			state.restricted_user(user.id).unwrap().0.name,
 			"Updated display"
 		);
+		// A display-profile update during a pending unignore or friend removal must not
+		// mark the pending write as observed and suppress its REST confirmation.
+		state
+			.apply_user_action(Event::Relationships(Some(vec![])))
+			.unwrap();
+		state
+			.apply_user_action(Event::Friends(Some(vec![(
+				user.clone(),
+				"updated_username".into(),
+			)])))
+			.unwrap();
+		state
+			.apply_user_action(Event::Requests(Some(vec![])))
+			.unwrap();
+		let unignore = state.set_user_ignored(user.id, false).unwrap();
+		let mut renamed = user.clone();
+		renamed.name = "Renamed in flight".into();
+		state
+			.apply_user_action(Event::FriendProfile((
+				renamed.clone(),
+				"updated_username".into(),
+			)))
+			.unwrap();
+		finish(&mut state, unignore, Ok(()));
+		assert_eq!(state.user_ignored(user.id), Some(false));
+		let remove = state.remove_friend(user.id).unwrap();
+		renamed.name = "Renamed again".into();
+		state
+			.apply_user_action(Event::FriendProfile((renamed, "updated_username".into())))
+			.unwrap();
+		finish(&mut state, remove, Ok(()));
+		assert!(state.friend(user.id).is_none());
 		state
 			.apply_user_action(Event::Restriction {
 				user: user.id,

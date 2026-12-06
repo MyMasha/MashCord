@@ -9,41 +9,77 @@ const FUEL: u64 = 10_000_000;
 const MAX_CACHED_MODULES: usize = crate::MAX_PLUGINS;
 const MAX_CACHED_MODULE_BYTES: usize = 2 * 1024 * 1024;
 
+struct CachedModule {
+	fingerprint: u64,
+	wasm: Box<[u8]>,
+	engine: Engine,
+	module: Module,
+}
+
+fn fingerprint(bytes: &[u8]) -> u64 {
+	let mut hash = (bytes.len() as u64) ^ 0xcbf2_9ce4_8422_2325;
+	let mut mix = |slice: &[u8]| {
+		for &byte in slice {
+			hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+		}
+	};
+	if bytes.len() <= 24 {
+		mix(bytes);
+	} else {
+		let mid = bytes.len() / 2;
+		mix(&bytes[..8]);
+		mix(&bytes[mid - 4..mid + 4]);
+		mix(&bytes[bytes.len() - 8..]);
+	}
+	hash
+}
+
 #[derive(Default)]
 struct ModuleCache {
-	entries: std::collections::VecDeque<(Box<[u8]>, Engine, Module)>,
+	entries: std::collections::VecDeque<CachedModule>,
 	bytes: usize,
 }
 
 impl ModuleCache {
-	fn get(&mut self, wasm: &[u8]) -> Option<(Engine, Module)> {
-		let index = self
-			.entries
-			.iter()
-			.position(|(cached, _, _)| cached.as_ref() == wasm)?;
-		let entry = self.entries.remove(index)?;
-		let result = (entry.1.clone(), entry.2.clone());
-		self.entries.push_back(entry);
-		Some(result)
+	fn touch(&mut self, fp: u64, wasm: &[u8]) -> Option<&CachedModule> {
+		let index = self.entries.iter().rposition(|entry| {
+			entry.fingerprint == fp && entry.wasm.len() == wasm.len() && entry.wasm.as_ref() == wasm
+		})?;
+		if index + 1 < self.entries.len() {
+			let entry = self.entries.remove(index)?;
+			self.entries.push_back(entry);
+		}
+		self.entries.back()
+	}
+
+	fn get(&mut self, wasm: &[u8]) -> Option<(&Engine, &Module)> {
+		let entry = self.touch(fingerprint(wasm), wasm)?;
+		Some((&entry.engine, &entry.module))
 	}
 
 	fn insert(&mut self, wasm: &[u8], engine: Engine, module: Module) {
 		if wasm.len() > MAX_CACHED_MODULE_BYTES {
 			return;
 		}
-		if self.get(wasm).is_some() {
+		let fp = fingerprint(wasm);
+		if self.touch(fp, wasm).is_some() {
 			return;
 		}
 		while self.entries.len() >= MAX_CACHED_MODULES
 			|| self.bytes + wasm.len() > MAX_CACHED_MODULE_BYTES
 		{
-			let Some((evicted, _, _)) = self.entries.pop_front() else {
+			let Some(evicted) = self.entries.pop_front() else {
 				break;
 			};
-			self.bytes = self.bytes.saturating_sub(evicted.len());
+			self.bytes = self.bytes.saturating_sub(evicted.wasm.len());
 		}
 		self.bytes += wasm.len();
-		self.entries.push_back((wasm.into(), engine, module));
+		self.entries.push_back(CachedModule {
+			fingerprint: fp,
+			wasm: wasm.into(),
+			engine,
+			module,
+		});
 	}
 }
 
@@ -86,8 +122,13 @@ fn instantiate_cached(bytes: &[u8]) -> Result<(Store<StoreLimits>, Instance), Er
 	if bytes.len() > MAX_MODULE_BYTES {
 		return Err(Error::Limit);
 	}
-	if let Some((engine, module)) = MODULE_CACHE.with(|cache| cache.borrow_mut().get(bytes)) {
-		return instantiate(&engine, &module);
+	if let Some(result) = MODULE_CACHE.with(|cache| {
+		cache
+			.borrow_mut()
+			.get(bytes)
+			.map(|(engine, module)| instantiate(engine, module))
+	}) {
+		return result;
 	}
 	let engine = engine();
 	let module = module(&engine, bytes)?;
@@ -215,32 +256,42 @@ mod tests {
 		let engine = engine();
 		let compiled = module(&engine, &package.wasm).expect("valid module");
 
+		// Entry-count cap + LRU touch with small keys (well below MAX_CACHED_MODULE_BYTES).
 		let mut cache = ModuleCache::default();
-		for id in 0..=(MAX_CACHED_MODULES as u8 + 2) {
-			let mut key = package.wasm.clone();
-			key.push(id);
+		for id in 0..=(MAX_CACHED_MODULES + 2) {
+			let key = (id as u32).to_le_bytes();
 			cache.insert(&key, engine.clone(), compiled.clone());
 			assert!(cache.entries.len() <= MAX_CACHED_MODULES);
 			assert!(cache.bytes <= MAX_CACHED_MODULE_BYTES);
 		}
-		// Touch the oldest surviving key so it moves to the back of the LRU queue.
-		let oldest_surviving = {
-			let mut key = package.wasm.clone();
-			key.push(3);
-			key
-		};
+		assert_eq!(cache.entries.len(), MAX_CACHED_MODULES);
+		// Entries 0, 1, 2 were evicted; 3 is the oldest surviving entry.
+		assert!(cache.get(&0_u32.to_le_bytes()).is_none());
+		let oldest_surviving = 3_u32.to_le_bytes();
 		assert!(cache.get(&oldest_surviving).is_some());
-		let mut replacement = package.wasm.clone();
-		replacement.push(99);
-		cache.insert(&replacement, engine.clone(), compiled.clone());
+		cache.insert(&u32::MAX.to_le_bytes(), engine.clone(), compiled.clone());
 		assert!(
 			cache.get(&oldest_surviving).is_some(),
-			"recently accessed module should survive eviction"
+			"recently accessed module should survive entry-count eviction"
 		);
 
+		// Byte-budget cap + LRU eviction with larger keys.
+		let mut byte_cache = ModuleCache::default();
+		let chunk = (MAX_CACHED_MODULE_BYTES / 3).max(package.wasm.len());
+		let mut keys = Vec::new();
+		for id in 0..5_u8 {
+			let mut key = vec![id; chunk];
+			key[0] = id;
+			byte_cache.insert(&key, engine.clone(), compiled.clone());
+			assert!(byte_cache.bytes <= MAX_CACHED_MODULE_BYTES);
+			keys.push(key);
+		}
+		assert!(byte_cache.get(&keys[0]).is_none());
+		assert!(byte_cache.get(&keys[4]).is_some());
+
 		let oversized = vec![0_u8; MAX_CACHED_MODULE_BYTES + 1];
-		let before_bytes = cache.bytes;
-		cache.insert(&oversized, engine, compiled);
-		assert_eq!(cache.bytes, before_bytes);
+		let before_bytes = byte_cache.bytes;
+		byte_cache.insert(&oversized, engine, compiled);
+		assert_eq!(byte_cache.bytes, before_bytes);
 	}
 }

@@ -115,7 +115,16 @@ fn extract_js_string_prop(src: &str, key: &str) -> Option<String> {
 }
 
 fn clean_text(raw: &str) -> String {
-	let filtered: String = raw.chars().filter(|c| !c.is_control()).take(100).collect();
+	// Cap at 96 UTF-8 bytes so manifest fields (<=128 B) and "<name> (<framework> Bridge)"
+	// headings (<=128 B) stay valid even for multi-byte UTF-8 names.
+	const MAX_BYTES: usize = 96;
+	let mut filtered = String::new();
+	for ch in raw.chars().filter(|c| !c.is_control()) {
+		if filtered.len() + ch.len_utf8() > MAX_BYTES {
+			break;
+		}
+		filtered.push(ch);
+	}
 	let trimmed = filtered.trim();
 	if trimmed.is_empty() {
 		"Custom Extension".into()
@@ -180,138 +189,133 @@ fn build_compat_theme(text: &str, meta: ExternalMeta) -> Result<Package, Error> 
 		.source
 		.unwrap_or_else(|| "https://github.com/MyMasha/MashCord".to_owned());
 
+	const DARK_SLOTS: [(&str, &[&str], &str); 14] = [
+		(
+			"accent",
+			&[
+				"--brand-experiment",
+				"--brand-500",
+				"--main-color",
+				"--accent-color",
+				"--accent",
+				"--rgb-highlight",
+			],
+			"#7c3aed",
+		),
+		(
+			"base",
+			&[
+				"--background-tertiary",
+				"--bg-overlay-3",
+				"--background-color",
+				"--bg-3",
+				"--base",
+			],
+			"#0d0f17",
+		),
+		(
+			"sidebar",
+			&[
+				"--background-secondary",
+				"--background-secondary-alt",
+				"--bg-overlay-2",
+				"--bg-2",
+				"--sidebar",
+			],
+			"#131622",
+		),
+		(
+			"chat",
+			&[
+				"--background-primary",
+				"--bg-overlay-1",
+				"--chat-background",
+				"--bg-1",
+				"--chat",
+			],
+			"#181c2b",
+		),
+		(
+			"raised",
+			&[
+				"--background-floating",
+				"--channeltextarea-background",
+				"--background-secondary-alt",
+				"--raised",
+			],
+			"#1f2437",
+		),
+		(
+			"hover",
+			&["--background-modifier-hover", "--hover-color", "--hover"],
+			"#262c42",
+		),
+		(
+			"selected",
+			&[
+				"--background-modifier-selected",
+				"--background-modifier-active",
+				"--selected",
+			],
+			"#313956",
+		),
+		(
+			"border",
+			&["--background-modifier-accent", "--border"],
+			"#2c334d",
+		),
+		(
+			"text_strong",
+			&["--header-primary", "--text-strong", "--interactive-active"],
+			"#f8fafc",
+		),
+		(
+			"text",
+			&[
+				"--text-normal",
+				"--text-primary",
+				"--interactive-normal",
+				"--text",
+			],
+			"#e2e8f0",
+		),
+		(
+			"muted",
+			&[
+				"--text-muted",
+				"--header-secondary",
+				"--interactive-muted",
+				"--muted",
+			],
+			"#94a3b8",
+		),
+		(
+			"positive",
+			&["--status-positive", "--green-360", "--positive"],
+			"#22c55e",
+		),
+		(
+			"warning",
+			&["--status-warning", "--yellow-360", "--warning"],
+			"#f59e0b",
+		),
+		(
+			"danger",
+			&["--status-danger", "--red-400", "--danger"],
+			"#ef4444",
+		),
+	];
+
 	let mut dark = BTreeMap::new();
-	let accent = pick_color(
-		&vars,
-		&[
-			"--brand-experiment",
-			"--brand-500",
-			"--main-color",
-			"--accent-color",
-			"--accent",
-			"--rgb-highlight",
-		],
-	)
-	.unwrap_or_else(|| "#7c3aed".to_owned());
-
-	let base = pick_color(
-		&vars,
-		&[
-			"--background-tertiary",
-			"--bg-overlay-3",
-			"--background-color",
-			"--bg-3",
-			"--base",
-		],
-	)
-	.unwrap_or_else(|| "#0d0f17".to_owned());
-
-	let sidebar = pick_color(
-		&vars,
-		&[
-			"--background-secondary",
-			"--background-secondary-alt",
-			"--bg-overlay-2",
-			"--bg-2",
-			"--sidebar",
-		],
-	)
-	.unwrap_or_else(|| "#131622".to_owned());
-
-	let chat = pick_color(
-		&vars,
-		&[
-			"--background-primary",
-			"--bg-overlay-1",
-			"--chat-background",
-			"--bg-1",
-			"--chat",
-		],
-	)
-	.unwrap_or_else(|| "#181c2b".to_owned());
-
-	let raised = pick_color(
-		&vars,
-		&[
-			"--background-floating",
-			"--channeltextarea-background",
-			"--background-secondary-alt",
-			"--raised",
-		],
-	)
-	.unwrap_or_else(|| "#1f2437".to_owned());
-
-	let hover = pick_color(
-		&vars,
-		&["--background-modifier-hover", "--hover-color", "--hover"],
-	)
-	.unwrap_or_else(|| "#262c42".to_owned());
-
-	let selected = pick_color(
-		&vars,
-		&[
-			"--background-modifier-selected",
-			"--background-modifier-active",
-			"--selected",
-		],
-	)
-	.unwrap_or_else(|| "#313956".to_owned());
-
-	let border = pick_color(&vars, &["--background-modifier-accent", "--border"])
-		.unwrap_or_else(|| "#2c334d".to_owned());
-
-	let text_strong = pick_color(
-		&vars,
-		&["--header-primary", "--text-strong", "--interactive-active"],
-	)
-	.unwrap_or_else(|| "#f8fafc".to_owned());
-
-	let text_col = pick_color(
-		&vars,
-		&[
-			"--text-normal",
-			"--text-primary",
-			"--interactive-normal",
-			"--text",
-		],
-	)
-	.unwrap_or_else(|| "#e2e8f0".to_owned());
-
-	let muted = pick_color(
-		&vars,
-		&[
-			"--text-muted",
-			"--header-secondary",
-			"--interactive-muted",
-			"--muted",
-		],
-	)
-	.unwrap_or_else(|| "#94a3b8".to_owned());
-
-	let link = pick_color(&vars, &["--text-link", "--link"]).unwrap_or_else(|| accent.clone());
-	let positive = pick_color(&vars, &["--status-positive", "--green-360", "--positive"])
-		.unwrap_or_else(|| "#22c55e".to_owned());
-	let warning = pick_color(&vars, &["--status-warning", "--yellow-360", "--warning"])
-		.unwrap_or_else(|| "#f59e0b".to_owned());
-	let danger = pick_color(&vars, &["--status-danger", "--red-400", "--danger"])
-		.unwrap_or_else(|| "#ef4444".to_owned());
-
-	dark.insert("base".into(), base.clone());
-	dark.insert("sidebar".into(), sidebar);
-	dark.insert("chat".into(), chat.clone());
-	dark.insert("raised".into(), raised);
-	dark.insert("hover".into(), hover);
-	dark.insert("selected".into(), selected);
-	dark.insert("border".into(), border);
-	dark.insert("text_strong".into(), text_strong);
-	dark.insert("text".into(), text_col);
-	dark.insert("muted".into(), muted);
+	for (slot, candidates, fallback) in DARK_SLOTS {
+		let color = pick_color(&vars, candidates).unwrap_or_else(|| fallback.to_owned());
+		dark.insert(slot.into(), color);
+	}
+	let link =
+		pick_color(&vars, &["--text-link", "--link"]).unwrap_or_else(|| dark["accent"].clone());
 	dark.insert("link".into(), link);
-	dark.insert("accent".into(), accent.clone());
 	dark.insert("accent_text".into(), "#ffffff".into());
-	dark.insert("positive".into(), positive);
-	dark.insert("warning".into(), warning);
-	dark.insert("danger".into(), danger);
+	let backdrop = Some([dark["base"].clone(), dark["chat"].clone()]);
 
 	let package = Package {
 		manifest: Manifest {
@@ -331,7 +335,7 @@ fn build_compat_theme(text: &str, meta: ExternalMeta) -> Result<Package, Error> 
 			dark: ThemePalette {
 				background: None,
 				colors: dark,
-				backdrop: Some([base, chat]),
+				backdrop,
 			},
 			style: ThemeStyle::default(),
 		}),
@@ -361,39 +365,28 @@ fn parse_css_variables(css: &str) -> BTreeMap<String, String> {
 }
 
 fn pick_color(vars: &BTreeMap<String, String>, candidates: &[&str]) -> Option<String> {
-	for key in candidates {
-		if let Some(val) = vars.get(*key) {
-			return Some(val.clone());
-		}
-	}
-	None
+	candidates.iter().find_map(|key| vars.get(*key).cloned())
 }
 
 fn normalize_css_color(raw: &str) -> Option<String> {
 	let raw = raw.trim();
 	if let Some(hex) = raw.strip_prefix('#') {
 		let hex = hex.split_whitespace().next().unwrap_or(hex);
+		if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+			return None;
+		}
 		match hex.len() {
-			3 if hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
-				let chars: Vec<char> = hex.chars().collect();
-				return Some(
-					format!("#{0}{0}{1}{1}{2}{2}", chars[0], chars[1], chars[2])
-						.to_ascii_lowercase(),
-				);
+			3 | 4 => {
+				let mut out = String::with_capacity(1 + hex.len() * 2);
+				out.push('#');
+				for b in hex.bytes() {
+					let c = b.to_ascii_lowercase() as char;
+					out.push(c);
+					out.push(c);
+				}
+				return Some(out);
 			}
-			4 if hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
-				let chars: Vec<char> = hex.chars().collect();
-				return Some(
-					format!(
-						"#{0}{0}{1}{1}{2}{2}{3}{3}",
-						chars[0], chars[1], chars[2], chars[3]
-					)
-					.to_ascii_lowercase(),
-				);
-			}
-			6 | 8 if hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
-				return Some(format!("#{}", hex.to_ascii_lowercase()));
-			}
+			6 | 8 => return Some(format!("#{}", hex.to_ascii_lowercase())),
 			_ => return None,
 		}
 	}
@@ -427,7 +420,7 @@ fn normalize_css_color(raw: &str) -> Option<String> {
 
 fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error> {
 	let lower = text.to_ascii_lowercase();
-	let framework = if text.contains("Equicord") || lower.contains("equicord") {
+	let framework = if lower.contains("equicord") {
 		"Equicord"
 	} else if text.contains("definePlugin(") || lower.contains("vencord") {
 		"Vencord"
@@ -449,40 +442,38 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 		format!("Imported via MashCord {framework} native Wasm compatibility bridge.")
 	});
 
-	let preserve_deleted = lower.contains("messagelogger")
-		|| lower.contains("antidelete")
-		|| lower.contains("deleted")
-		|| lower.contains("preserve_deleted");
+	let preserve_deleted = ["messagelogger", "antidelete", "deleted", "preserve_deleted"]
+		.iter()
+		.any(|needle| lower.contains(needle));
 
-	let mut tweaks = Vec::new();
-	if lower.contains("typing") {
-		tweaks.push(InterfaceTweak::StaticTypingIndicator);
-	}
-	if lower.contains("role") || lower.contains("showallroles") {
-		tweaks.push(InterfaceTweak::ExpandedRoles);
-	}
-	if lower.contains("plainprofile") || lower.contains("profiletheme") || lower.contains("fakenitro") {
-		tweaks.push(InterfaceTweak::PlainProfiles);
-	}
-	if lower.contains("blocked") {
-		tweaks.push(InterfaceTweak::HiddenBlockedMessages);
-	}
-	if lower.contains("note") || lower.contains("hidenotes") || lower.contains("profilenotes") {
-		tweaks.push(InterfaceTweak::HiddenProfileNotes);
-	}
-	if lower.contains("pending") || lower.contains("requestcount") || lower.contains("friendrequest") {
-		tweaks.push(InterfaceTweak::HiddenRequestCounts);
-	}
-	if lower.contains("stream") || lower.contains("preview") {
-		tweaks.push(InterfaceTweak::LargeStreamPreview);
-	}
-	if lower.contains("doubleclick") || lower.contains("quickreply") || lower.contains("quickedit")
-	{
-		tweaks.push(InterfaceTweak::DoubleClickReplyEdit);
-	}
-	if lower.contains("ping") || lower.contains("dm") {
-		tweaks.push(InterfaceTweak::OnePingPerDirectMessage);
-	}
+	const TWEAK_RULES: [(&[&str], InterfaceTweak); 9] = [
+		(&["typing"], InterfaceTweak::StaticTypingIndicator),
+		(&["role", "showallroles"], InterfaceTweak::ExpandedRoles),
+		(
+			&["plainprofile", "profiletheme", "fakenitro"],
+			InterfaceTweak::PlainProfiles,
+		),
+		(&["blocked"], InterfaceTweak::HiddenBlockedMessages),
+		(
+			&["note", "hidenotes", "profilenotes"],
+			InterfaceTweak::HiddenProfileNotes,
+		),
+		(
+			&["pending", "requestcount", "friendrequest"],
+			InterfaceTweak::HiddenRequestCounts,
+		),
+		(&["stream", "preview"], InterfaceTweak::LargeStreamPreview),
+		(
+			&["doubleclick", "quickreply", "quickedit"],
+			InterfaceTweak::DoubleClickReplyEdit,
+		),
+		(&["ping", "dm"], InterfaceTweak::OnePingPerDirectMessage),
+	];
+	let mut tweaks: Vec<InterfaceTweak> = TWEAK_RULES
+		.iter()
+		.filter(|(needles, _)| needles.iter().any(|needle| lower.contains(needle)))
+		.map(|(_, tweak)| *tweak)
+		.collect();
 	if tweaks.is_empty() && !preserve_deleted {
 		tweaks.push(InterfaceTweak::ExpandedRoles);
 		tweaks.push(InterfaceTweak::LargeStreamPreview);
@@ -493,9 +484,15 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 		capabilities.push(Capability::DeletedMessages);
 	}
 
-	let output = Output {
+	let tweak_count = tweaks.len();
+	let activate_output = Output {
 		preserve_deleted_messages: preserve_deleted,
 		interface_tweaks: Some(tweaks.clone()),
+		..Output::default()
+	};
+	let panel_output = Output {
+		preserve_deleted_messages: false,
+		interface_tweaks: Some(tweaks),
 		panel: vec![
 			Element::Heading {
 				text: format!("{name} ({framework} Bridge)"),
@@ -504,16 +501,16 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 			Element::Separator,
 			Element::Text {
 				text: format!(
-					"Active inside MashCord Wasm sandbox • Deleted message retention: {} • Interface tweaks active: {}",
+					"Active inside MashCord Wasm sandbox • Deleted message retention: {} • Interface tweaks active: {tweak_count}",
 					if preserve_deleted { "Enabled" } else { "Off" },
-					tweaks.len()
 				),
 			},
 		],
 		..Output::default()
 	};
-	let output_json = serde_json::to_vec(&output).map_err(|_| Error::Invalid)?;
-	let wasm = build_static_output_wasm(&output_json);
+	let activate_json = serde_json::to_vec(&activate_output).map_err(|_| Error::Invalid)?;
+	let panel_json = serde_json::to_vec(&panel_output).map_err(|_| Error::Invalid)?;
+	let wasm = build_static_output_wasm(&activate_json, &panel_json)?;
 
 	let package = Package {
 		manifest: Manifest {
@@ -550,11 +547,21 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 
 /// Builds a self-contained WebAssembly module implementing MashCord's plugin ABI
 /// (`memory`, `mashcord_alloc(i32) -> i32`, `mashcord_invoke(i32, i32) -> i64`)
-/// that returns the serialized `output_json` buffer from linear memory offset `1024`.
-fn build_static_output_wasm(output_json: &[u8]) -> Vec<u8> {
-	const OUT_PTR: u32 = 1024;
-	const ALLOC_PTR: i32 = 16384;
-	let packed = ((u64::from(OUT_PTR)) << 32) | (output_json.len() as u64);
+/// that returns `activate_json` for `"activate"` invocations and `panel_json` otherwise.
+fn build_static_output_wasm(activate_json: &[u8], panel_json: &[u8]) -> Result<Vec<u8>, Error> {
+	const ACTIVATE_PTR: u32 = 1024;
+	const ALLOC_PTR: u32 = 16384;
+	let panel_ptr = ACTIVATE_PTR
+		.checked_add(u32::try_from(activate_json.len()).map_err(|_| Error::Limit)?)
+		.ok_or(Error::Limit)?;
+	let panel_end = panel_ptr
+		.checked_add(u32::try_from(panel_json.len()).map_err(|_| Error::Limit)?)
+		.ok_or(Error::Limit)?;
+	if panel_end > ALLOC_PTR {
+		return Err(Error::Limit);
+	}
+	let activate_packed = (u64::from(ACTIVATE_PTR) << 32) | (activate_json.len() as u64);
+	let panel_packed = (u64::from(panel_ptr) << 32) | (panel_json.len() as u64);
 
 	let mut wasm = Vec::from(&b"\0asm\x01\0\0\0"[..]);
 
@@ -571,8 +578,8 @@ fn build_static_output_wasm(output_json: &[u8]) -> Vec<u8> {
 	// Function section (3): func 0 -> type 0, func 1 -> type 1
 	push_section(&mut wasm, 3, &[0x02, 0x00, 0x01]);
 
-	// Memory section (5): 1 memory, min 1 page, max 2 pages
-	push_section(&mut wasm, 5, &[0x01, 0x01, 0x01, 0x02]);
+	// Memory section (5): 1 memory, min 2 pages (128 KiB), max 2 pages so ALLOC_PTR + MAX_IO_BYTES fits.
+	push_section(&mut wasm, 5, &[0x01, 0x01, 0x02, 0x02]);
 
 	// Export section (7): memory, mashcord_alloc (func 0), mashcord_invoke (func 1)
 	let mut exp_sec = vec![0x03];
@@ -586,8 +593,32 @@ fn build_static_output_wasm(output_json: &[u8]) -> Vec<u8> {
 	push_sleb128(&mut func0, i64::from(ALLOC_PTR));
 	func0.push(0x0b); // end
 
-	let mut func1 = vec![0x00, 0x42]; // 0 locals, i64.const packed
-	push_sleb128(&mut func1, packed as i64);
+	// HostInvocation serializes `{"action":"activate",...}` or `{"action":"panel",...}`
+	// so byte 11 is `b'a'` for activation and `b'p'` for panel.
+	let mut func1 = vec![
+		0x00, // 0 locals
+		0x20, 0x01, // local.get 1 (len)
+		0x41, 0x0c, // i32.const 12
+		0x4f, // i32.ge_u
+		0x04, 0x40, // if (void)
+		0x20, 0x00, // local.get 0 (ptr)
+		0x2d, 0x00, 0x0b, // i32.load8_u align=0 offset=11
+		0x41, // i32.const b'a'
+	];
+	push_sleb128(&mut func1, i64::from(b'a'));
+	func1.extend_from_slice(&[
+		0x46, // i32.eq
+		0x04, 0x40, // if (void)
+		0x42, // i64.const activate_packed
+	]);
+	push_sleb128(&mut func1, activate_packed as i64);
+	func1.extend_from_slice(&[
+		0x0f, // return
+		0x0b, // end inner if
+		0x0b, // end outer if
+		0x42, // i64.const panel_packed
+	]);
+	push_sleb128(&mut func1, panel_packed as i64);
 	func1.push(0x0b); // end
 
 	let mut code_sec = vec![0x02];
@@ -595,14 +626,17 @@ fn build_static_output_wasm(output_json: &[u8]) -> Vec<u8> {
 	push_bytes(&mut code_sec, &func1);
 	push_section(&mut wasm, 10, &code_sec);
 
-	// Data section (11): active segment at memory 0, offset OUT_PTR
+	// Data section (11): active segment at memory 0, offset ACTIVATE_PTR containing activate_json || panel_json
+	let mut combined = Vec::with_capacity(activate_json.len() + panel_json.len());
+	combined.extend_from_slice(activate_json);
+	combined.extend_from_slice(panel_json);
 	let mut data_sec = vec![0x01, 0x00, 0x41];
-	push_sleb128(&mut data_sec, i64::from(OUT_PTR));
+	push_sleb128(&mut data_sec, i64::from(ACTIVATE_PTR));
 	data_sec.push(0x0b);
-	push_bytes(&mut data_sec, output_json);
+	push_bytes(&mut data_sec, &combined);
 	push_section(&mut wasm, 11, &data_sec);
 
-	wasm
+	Ok(wasm)
 }
 
 fn push_section(wasm: &mut Vec<u8>, id: u8, content: &[u8]) {
@@ -713,6 +747,35 @@ module.exports = class MessageLoggerV2 {
 				.unwrap()
 				.contains(&InterfaceTweak::StaticTypingIndicator)
 		);
+		let panel_out = invoke(
+			&plugin_pkg,
+			&Invocation {
+				action: "panel".into(),
+				..Invocation::default()
+			},
+		)
+		.expect("panel action validates without activation-only preserve_deleted_messages flag");
+		assert!(!panel_out.preserve_deleted_messages);
+		assert!(!panel_out.panel.is_empty());
+
+		let multibyte_plugin = format!(
+			"/**\n * @name {}\n * @author {}\n * @description {}\n */\nmodule.exports = class X {{}};",
+			"日本語".repeat(20),
+			"作者名".repeat(20),
+			"説明".repeat(20)
+		);
+		let mb_pkg = parse_package(multibyte_plugin.as_bytes())
+			.expect("multi-byte UTF-8 metadata stays within 128-byte manifest and heading limits");
+		assert!(mb_pkg.manifest.name.len() <= 96);
+		let mb_panel = invoke(
+			&mb_pkg,
+			&Invocation {
+				action: "panel".into(),
+				..Invocation::default()
+			},
+		)
+		.expect("multi-byte UTF-8 bridge panel validates");
+		assert!(!mb_panel.panel.is_empty());
 
 		let vencord_plugin = br#"
 import definePlugin from "@utils/types";

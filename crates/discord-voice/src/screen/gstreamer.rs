@@ -325,14 +325,12 @@ impl Capture {
 		let Some(encoder) = self.pipeline.by_name("encoder") else {
 			return false;
 		};
-		if !encoder
-			.find_property("bitrate")
-			.is_some_and(|property| property.flags().contains(gst::PARAM_FLAG_MUTABLE_PLAYING))
-		{
-			return false;
-		}
-		encoder.set_property("bitrate", bitrate / 1000);
-		true
+		crate::video_encode::set_gst_int_property(
+			&encoder,
+			"bitrate",
+			i64::from(bitrate / 1000),
+			true,
+		)
 	}
 
 	pub(super) fn set_preview_visible(&self, visible: bool) {

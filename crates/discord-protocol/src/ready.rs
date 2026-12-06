@@ -350,6 +350,11 @@ impl<'de> Deserialize<'de> for Guilds {
 				let mut entries = 0usize;
 				let mut index = 0;
 				while let Some(raw) = seq.next_element::<&'de RawValue>()? {
+					if index >= model::account::MAX_ENTRIES {
+						return Err(serde::de::Error::custom(
+							"Account navigation capacity exceeded",
+						));
+					}
 					index += 1;
 					let Ok(guild) = serde_json::from_str::<Guild<'de>>(raw.get()) else {
 						out.skipped = true;
@@ -731,6 +736,10 @@ mod tests {
 				ready.navigation().unwrap().0[0].stickers.as_ref().unwrap()[0].guild_id,
 				Some(Id(1))
 			);
+			let mut flooded = fixture();
+			flooded["guilds"] = json!(vec![0u8; model::account::MAX_ENTRIES + 1]);
+			let bytes = serde_json::to_vec(&flooded).unwrap();
+			assert!(decode(&bytes).unwrap().navigation().is_err());
 		}
 	}
 

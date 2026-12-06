@@ -43,6 +43,19 @@ struct Draft {
 	media_open: bool,
 }
 
+struct ForumListCache {
+	forum: Id,
+	generation: u64,
+	revision: u64,
+	sort: Sort,
+	match_all: bool,
+	query: String,
+	tags: Vec<Id>,
+	unlisted: bool,
+	active_ids: Vec<Id>,
+	archived_indices: Vec<usize>,
+}
+
 #[derive(Default)]
 pub struct ForumUi {
 	forum: Option<Id>,
@@ -54,9 +67,10 @@ pub struct ForumUi {
 	tags: Vec<Id>,
 	match_all: bool,
 	draft: Option<Draft>,
-	emoji: crate::emoji_picker::Picker,
+	emoji: crate::emoji::picker::Picker,
 	/// A field whose context menu asked to paste from the system clipboard.
 	pub(crate) paste: Option<egui::Id>,
+	list_cache: Option<ForumListCache>,
 }
 
 const THUMB: f32 = 72.0;
@@ -108,7 +122,7 @@ impl ForumUi {
 			&mut crate::avatars::Avatars,
 		),
 		(menu, view, allow_escape): (
-			&mut crate::channel_menu::ChannelMenu,
+			&mut crate::channel::menu::ChannelMenu,
 			crate::shortcuts::ShortcutView<'_>,
 			bool,
 		),
@@ -117,6 +131,7 @@ impl ForumUi {
 			self.forum = Some(forum);
 			self.query.clear();
 			self.tags.clear();
+			self.list_cache = None;
 			// Each forum opens the way its moderators set it up; members may change it.
 			let defaults = state.forum_defaults(forum).cloned().unwrap_or_default();
 			self.sort = defaults.sort;
@@ -124,12 +139,15 @@ impl ForumUi {
 			self.match_all = defaults.match_all;
 			self.discard_draft(staged);
 		}
-		if let Some(draft) = &self.draft
+		if let Some(draft) = &mut self.draft
 			&& draft.submitted
 			&& state.posting.pending.is_none()
-			&& state.posting.error.is_none()
 		{
-			self.draft = None;
+			if state.posting.error.is_none() {
+				self.draft = None;
+			} else {
+				draft.submitted = false;
+			}
 		}
 		if allow_escape
 			&& self.draft.is_some()
@@ -177,32 +195,84 @@ impl ForumUi {
 						let offered = state.forum_tags(forum);
 						self.tags
 							.retain(|id| offered.iter().any(|tag| tag.id == *id));
-						let query = self.query.trim().to_lowercase();
-						let (tags, all) = (&self.tags, self.match_all);
-						let matches = |post: &Channel| {
-							(query.is_empty() || post.name.to_lowercase().contains(&query))
-								&& carries(post, tags, all)
-						};
-						let filtered = !query.is_empty() || !tags.is_empty();
-						let mut posts: Vec<&Channel> = state.forum_posts(forum);
-						let unlisted = posts.is_empty();
-						if self.sort == Sort::Created {
-							posts.sort_by_key(|post| std::cmp::Reverse(post.id));
-						}
-						let active: Vec<_> =
-							posts.into_iter().filter(|post| matches(post)).collect();
+						let query_trimmed = self.query.trim();
+						let filtered = !query_trimmed.is_empty() || !self.tags.is_empty();
 						let archive = state
 							.archives
 							.as_ref()
 							.filter(|view| view.parent == forum && view.kind == Kind::Public);
+						let cache_hit = self.list_cache.as_ref().is_some_and(|cache| {
+							cache.forum == forum
+								&& cache.generation == state.generation
+								&& cache.revision == state.revision
+								&& cache.sort == self.sort
+								&& cache.match_all == self.match_all
+								&& cache.query == query_trimmed
+								&& cache.tags == self.tags
+						});
+						if !cache_hit {
+							let query_lower =
+								(!query_trimmed.is_empty()).then(|| query_trimmed.to_lowercase());
+							let (tags, all) = (&self.tags, self.match_all);
+							let matches = |post: &Channel| {
+								query_lower
+									.as_deref()
+									.is_none_or(|q| post.name.to_lowercase().contains(q))
+									&& carries(post, tags, all)
+							};
+							let mut posts: Vec<&Channel> = state.forum_posts(forum);
+							let unlisted = posts.is_empty();
+							if self.sort == Sort::Created {
+								posts.sort_unstable_by_key(|post| std::cmp::Reverse(post.id));
+							}
+							let mut archived_indices = Vec::new();
+							let mut archived_ids = std::collections::HashSet::new();
+							if let Some(page) = archive.and_then(|view| view.page.as_ref()) {
+								for (idx, post) in page.threads.iter().enumerate() {
+									if matches(post) {
+										archived_indices.push(idx);
+										archived_ids.insert(post.id);
+									}
+								}
+							}
+							let active_ids: Vec<Id> = posts
+								.into_iter()
+								.filter(|post| !archived_ids.contains(&post.id) && matches(post))
+								.map(|post| post.id)
+								.collect();
+							self.list_cache = Some(ForumListCache {
+								forum,
+								generation: state.generation,
+								revision: state.revision,
+								sort: self.sort,
+								match_all: self.match_all,
+								query: query_trimmed.to_owned(),
+								tags: self.tags.clone(),
+								unlisted,
+								active_ids,
+								archived_indices,
+							});
+						}
+						let cache = self.list_cache.as_ref().expect("forum cache populated");
+						let active: Vec<&Channel> = cache
+							.active_ids
+							.iter()
+							.filter_map(|&id| state.channel(id))
+							.collect();
 						let archived: Vec<&Channel> = archive
 							.and_then(|view| view.page.as_ref())
-							.map(|page| page.threads.iter().filter(|post| matches(post)).collect())
+							.map(|page| {
+								cache
+									.archived_indices
+									.iter()
+									.filter_map(|&idx| page.threads.get(idx))
+									.collect()
+							})
 							.unwrap_or_default();
 						let now = time::OffsetDateTime::now_utc();
 						let loading = state.posts.parent == Some(forum) && state.posts.loading;
 						// A first page shows placeholder cards; a later one only the footer line.
-						let placeholder = loading && unlisted && archived.is_empty();
+						let placeholder = loading && cache.unlisted && archived.is_empty();
 						let archive_loading = archive.is_some_and(|view| view.loading);
 						if active.is_empty() && archived.is_empty() && !loading {
 							ui.add_space(24.0);
@@ -221,7 +291,7 @@ impl ForumUi {
 								);
 								ui.label(
 									RichText::new(crate::i18n::translate_if_key(
-										if !query.is_empty() {
+										if !query_trimmed.is_empty() {
 											"forum-show-press-enter-to-start-a-post-with-this-title"
 										} else if filtered {
 											"forum-show-no-loaded-post-carries-the-selected-tags-load-more-or"
@@ -233,10 +303,6 @@ impl ForumUi {
 								);
 							});
 						}
-						let active: Vec<&Channel> = active
-							.into_iter()
-							.filter(|post| !archived.iter().any(|row| row.id == post.id))
-							.collect();
 						if placeholder {
 							posts_placeholder(
 								ui,
@@ -765,7 +831,7 @@ impl ForumUi {
 							emoji.unicode_button_with(ui, &mut inserted, false);
 							if let Some(text) = inserted {
 								// This composer tracks no caret, so a pick lands at the end.
-								crate::emoji_picker::insert(
+								crate::emoji::picker::insert(
 									&mut draft.body,
 									&text,
 									None,
@@ -1114,7 +1180,7 @@ fn media_tile(ui: &egui::Ui, rect: egui::Rect, staged: &Staged<'_>, index: usize
 	let file = &staged.files[index];
 	match staged.textures.get(index).and_then(Option::as_ref) {
 		Some(texture) => {
-			crate::emoji_picker::paint_cover(ui, rect, (texture.id(), texture.resolution()), 10);
+			crate::emoji::picker::paint_cover(ui, rect, (texture.id(), texture.resolution()), 10);
 		}
 		None => {
 			ui.painter().rect(
@@ -1455,8 +1521,19 @@ pub(crate) fn tag_pill(
 	sense: egui::Sense,
 ) -> egui::Response {
 	let colors = design::palette(ui);
-	let (rect, response) =
-		ui.allocate_exact_size(egui::vec2(pill_width(ui, tag, height), height), sense);
+	let has_tag_emoji = has_emoji(ui.ctx(), tag.emoji_id, tag.emoji_name.as_deref());
+	let galley = ui.painter().layout_no_wrap(
+		tag.name.clone(),
+		tag_font(ui, height),
+		egui::Color32::PLACEHOLDER,
+	);
+	let emoji_width = if has_tag_emoji {
+		(height * 0.6).round() + 6.0
+	} else {
+		0.0
+	};
+	let width = (height * 0.45).round() * 2.0 + galley.size().x + emoji_width;
+	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
 	let enabled = ui.is_enabled();
 	let interactive = sense.senses_click();
 	if interactive {
@@ -1496,7 +1573,7 @@ pub(crate) fn tag_pill(
 		);
 	}
 	let mut x = rect.left() + (height * 0.45).round();
-	if has_emoji(ui.ctx(), tag.emoji_id, tag.emoji_name.as_deref()) {
+	if has_tag_emoji {
 		let size = (height * 0.6).round();
 		paint_emoji(
 			ui,
@@ -1509,9 +1586,6 @@ pub(crate) fn tag_pill(
 		);
 		x += size + 6.0;
 	}
-	let galley = ui
-		.painter()
-		.layout_no_wrap(tag.name.clone(), tag_font(ui, height), text);
 	ui.painter().galley(
 		egui::pos2(x, rect.center().y - galley.size().y / 2.0),
 		galley,
@@ -2287,7 +2361,7 @@ mod tests {
 							&mut crate::avatars::Avatars::default(),
 						),
 						(
-							&mut crate::channel_menu::ChannelMenu::default(),
+							&mut crate::channel::menu::ChannelMenu::default(),
 							crate::shortcuts::ShortcutView::new(&Default::default(), true),
 							true,
 						),
@@ -2361,7 +2435,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2384,7 +2458,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2405,7 +2479,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2460,7 +2534,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2500,7 +2574,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2528,7 +2602,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2573,7 +2647,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2654,7 +2728,7 @@ mod tests {
 					&mut crate::avatars::Avatars::default(),
 				),
 				(
-					&mut crate::channel_menu::ChannelMenu::default(),
+					&mut crate::channel::menu::ChannelMenu::default(),
 					crate::shortcuts::ShortcutView::new(&Default::default(), true),
 					allow_escape,
 				),
@@ -2865,6 +2939,72 @@ mod tests {
 		assert!(
 			view.forum.draft.is_none(),
 			"Next Escape discards the forum draft once the profile popout is gone"
+		);
+	}
+
+	#[test]
+	fn failed_forum_post_resets_submitted_so_user_can_retry() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		state.gateway_connected = true;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		let mut forum = ForumUi {
+			forum: Some(Id(26)),
+			..Default::default()
+		};
+		forum.start_draft("Retry title".into());
+		forum.draft.as_mut().unwrap().body = "Retry body".into();
+		forum.draft.as_mut().unwrap().submitted = true;
+		state.posting.pending = None;
+		state.posting.error = Some("temporary failure");
+		let mut commands = Vec::new();
+		let mut scratch = Scratch::default();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(900.0, 700.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let mut staged = Staged {
+					files: &[],
+					textures: &[],
+					choose: &mut scratch.choose,
+					remove: &mut scratch.remove,
+					toggle_spoiler: &mut scratch.toggle_spoiler,
+					edit: &mut scratch.edit,
+					clear: &mut scratch.clear,
+					busy: false,
+				};
+				forum.show(
+					ui,
+					&mut state,
+					Id(26),
+					&mut commands,
+					(
+						&mut crate::scroll::Session::default(),
+						&mut staged,
+						&mut crate::avatars::Avatars::default(),
+					),
+					(
+						&mut crate::channel::menu::ChannelMenu::default(),
+						crate::shortcuts::ShortcutView::new(&Default::default(), true),
+						true,
+					),
+				);
+			},
+		);
+		output.drop_without_applying_deltas();
+		let draft = forum
+			.draft
+			.as_ref()
+			.expect("failed post keeps draft open for retry");
+		assert!(
+			!draft.submitted,
+			"failed post must clear submitted flag so Post button re-enables"
 		);
 	}
 }

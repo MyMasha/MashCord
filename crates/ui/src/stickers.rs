@@ -50,11 +50,25 @@ fn sections(state: &State) -> Vec<Section<'_>> {
 	sections
 }
 
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+	if needle.is_empty() {
+		return true;
+	}
+	if haystack.is_ascii() && needle.is_ascii() {
+		haystack
+			.as_bytes()
+			.windows(needle.len())
+			.any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+	} else {
+		haystack.to_lowercase().contains(needle)
+	}
+}
+
 fn matches(sticker: &Sticker, source: &str, query: &str) -> bool {
 	query.is_empty()
 		|| [&sticker.name, &sticker.tags, source]
 			.iter()
-			.any(|text| text.to_lowercase().contains(query))
+			.any(|text| contains_ignore_case(text, query))
 }
 
 impl Browser {
@@ -374,10 +388,10 @@ pub(crate) fn message(
 				id: sticker.id,
 				format_type: sticker.format_type,
 			},
-			crate::emoji_details::HOVER_ART,
+			crate::emoji::details::HOVER_ART,
 			state.demo,
 		);
-		response = crate::emoji_details::hover_card(response, art, &sticker.name, true);
+		response = crate::emoji::details::hover_card(response, art, &sticker.name, true);
 	}
 	if response.clicked() {
 		*request = Some(sticker.id);

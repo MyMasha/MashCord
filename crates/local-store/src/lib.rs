@@ -410,6 +410,12 @@ impl<'de> serde::Deserialize<'de> for CachedEmbeds {
 		deserializer.deserialize_seq(Visitor)
 	}
 }
+fn table_columns(connection: &Connection, table: &str) -> Result<BTreeSet<String>> {
+	let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+	let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+	rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+}
+
 impl LocalStore {
 	/// Opens the SQLite store beneath the selected application-data root.
 	pub fn open_default() -> Result<Self> {
@@ -426,8 +432,43 @@ impl LocalStore {
 		if version > READABLE_SCHEMA {
 			return Err(StoreError::Incompatible);
 		}
-		connection.execute_batch("PRAGMA page_size=4096; PRAGMA max_page_count=16384; PRAGMA cache_size=-2048; PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=8388608; PRAGMA secure_delete=ON; PRAGMA auto_vacuum=INCREMENTAL;
-            CREATE TABLE IF NOT EXISTS messages(account TEXT NOT NULL,channel TEXT NOT NULL,id TEXT NOT NULL,author TEXT NOT NULL,name TEXT NOT NULL,content TEXT NOT NULL,edited INTEGER NOT NULL,reply TEXT,unsupported INTEGER NOT NULL,PRIMARY KEY(account,channel,id));
+		connection.execute_batch(
+			"PRAGMA page_size=4096; PRAGMA max_page_count=16384; PRAGMA cache_size=-2048; PRAGMA temp_store=MEMORY; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=8388608; PRAGMA secure_delete=ON; PRAGMA auto_vacuum=INCREMENTAL;",
+		)?;
+		let transaction = connection.transaction()?;
+		transaction.execute_batch("
+            CREATE TABLE IF NOT EXISTS messages(
+                account TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                id TEXT NOT NULL,
+                author TEXT NOT NULL,
+                name TEXT NOT NULL,
+                content TEXT NOT NULL,
+                edited INTEGER NOT NULL,
+                reply TEXT,
+                unsupported INTEGER NOT NULL,
+                avatar TEXT,
+                discriminator INTEGER NOT NULL DEFAULT 0,
+                embeds TEXT NOT NULL DEFAULT '[]',
+                embeds_suppressed INTEGER NOT NULL DEFAULT 0,
+                attachments TEXT NOT NULL DEFAULT '[]',
+                mentions TEXT NOT NULL DEFAULT '[]',
+                interaction TEXT CHECK(interaction IS NULL OR length(CAST(interaction AS BLOB))<=4096),
+                original_flags TEXT NOT NULL DEFAULT '0' CHECK(typeof(original_flags)='text' AND length(CAST(original_flags AS BLOB)) BETWEEN 1 AND 20),
+                application_id TEXT,
+                sticker_items TEXT NOT NULL DEFAULT '[]' CHECK(length(CAST(sticker_items AS BLOB))<=32768),
+                reactions TEXT CHECK(reactions IS NULL OR (typeof(reactions)='text' AND length(CAST(reactions AS BLOB))<=16384)),
+                components TEXT NOT NULL DEFAULT '[]' CHECK(length(CAST(components AS BLOB))<=262144),
+                forwarded INTEGER NOT NULL DEFAULT 0 CHECK(typeof(forwarded)='integer' AND forwarded IN (0,1)),
+                account_kind INTEGER NOT NULL DEFAULT 0 CHECK(typeof(account_kind)='integer' AND account_kind BETWEEN 0 AND 2),
+                webhook INTEGER NOT NULL DEFAULT 0 CHECK(typeof(webhook)='integer' AND webhook IN (0,1)),
+                verified_bot INTEGER NOT NULL DEFAULT 0 CHECK(typeof(verified_bot)='integer' AND verified_bot IN (0,1)),
+                reply_deleted INTEGER NOT NULL DEFAULT 0 CHECK(typeof(reply_deleted)='integer' AND reply_deleted IN (0,1)),
+                extra_content INTEGER NOT NULL DEFAULT 0 CHECK(typeof(extra_content)='integer' AND extra_content BETWEEN 0 AND 31),
+                message_kind INTEGER NOT NULL DEFAULT 0 CHECK(typeof(message_kind)='integer' AND message_kind BETWEEN 0 AND 255),
+                author_roles TEXT NOT NULL DEFAULT '[]',
+                author_nick TEXT,
+                PRIMARY KEY(account,channel,id));
             CREATE INDEX IF NOT EXISTS messages_channel_order ON messages(account,channel,length(id),id);
             CREATE TABLE IF NOT EXISTS channels(account TEXT NOT NULL,channel TEXT NOT NULL,touched INTEGER NOT NULL,PRIMARY KEY(account,channel));
             CREATE TABLE IF NOT EXISTS history_starts(account TEXT NOT NULL,channel TEXT NOT NULL,first TEXT NOT NULL CHECK(length(first) BETWEEN 1 AND 20),PRIMARY KEY(account,channel));
@@ -435,207 +476,61 @@ impl LocalStore {
             CREATE TABLE IF NOT EXISTS appearance(singleton INTEGER PRIMARY KEY CHECK(singleton=1),theme TEXT NOT NULL CHECK(theme IN ('light','dark')));
             CREATE TABLE IF NOT EXISTS theme_variant(singleton INTEGER PRIMARY KEY CHECK(singleton=1),variant TEXT NOT NULL CHECK(length(variant) BETWEEN 1 AND 32));
             CREATE TABLE IF NOT EXISTS gif_favorites(account TEXT NOT NULL,position INTEGER NOT NULL CHECK(typeof(position)='integer' AND position BETWEEN 0 AND 99),id TEXT NOT NULL CHECK(length(id) BETWEEN 1 AND 64),title TEXT NOT NULL CHECK(length(title) <= 256),url TEXT NOT NULL CHECK(length(url) BETWEEN 1 AND 512),preview TEXT NOT NULL CHECK(length(preview) BETWEEN 1 AND 512),width INTEGER NOT NULL CHECK(typeof(width)='integer' AND width BETWEEN 1 AND 4096),height INTEGER NOT NULL CHECK(typeof(height)='integer' AND height BETWEEN 1 AND 4096),PRIMARY KEY(account,position));
-            ")?;
-		let has_avatar: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='avatar')",
-			[],
-			|row| row.get(0),
-		)?;
-		if !has_avatar {
-			connection.execute_batch("BEGIN; ALTER TABLE messages ADD COLUMN avatar TEXT; ALTER TABLE messages ADD COLUMN discriminator INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=3; COMMIT;")?;
-		}
-		let has_embeds: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='embeds')",
-			[],
-			|row| row.get(0),
-		)?;
-		if !has_embeds {
-			connection.execute_batch("BEGIN; ALTER TABLE messages ADD COLUMN embeds TEXT NOT NULL DEFAULT '[]'; ALTER TABLE messages ADD COLUMN embeds_suppressed INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=4; COMMIT;")?;
-		}
-		let has_attachments: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='attachments')",
-			[],
-			|row| row.get(0),
-		)?;
-		if !has_attachments {
-			connection.execute_batch("BEGIN; ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'; PRAGMA user_version=5; COMMIT;")?;
-		} else if version < 5 {
-			connection.pragma_update(None, "user_version", 5)?;
-		}
-		let has_mentions: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='mentions')",
-			[],
-			|row| row.get(0),
-		)?;
-		if !has_mentions {
-			connection.execute_batch("BEGIN; ALTER TABLE messages ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]'; PRAGMA user_version=6; COMMIT;")?;
-		} else if version < 6 {
-			connection.pragma_update(None, "user_version", 6)?;
-		}
-		// Schema 7 was used independently for markers and system-message kinds.
-		// Detect both columns and commit their union with reading preferences atomically.
-		let has_extra_content: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='extra_content')",
-			[],
-			|row| row.get(0),
-		)?;
-		let has_message_kind: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='message_kind')",
-			[],
-			|row| row.get(0),
-		)?;
-		let has_reply_deleted: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='reply_deleted')",
-			[],
-			|row| row.get(0),
-		)?;
-		let has_account_kind: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='account_kind')",
-			[],
-			|row| row.get(0),
-		)?;
-		let has_forwarded: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='forwarded')",
-			[],
-			|row| row.get(0),
-		)?;
-		let has_webhook: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='webhook')",
-			[],
-			|row| row.get(0),
-		)?;
-		let has_verified_bot: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='verified_bot')",
-			[],
-			|row| row.get(0),
-		)?;
-		let has_stickers: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='sticker_items')",
-			[],
-			|row| row.get(0),
-		)?;
-		let has_reactions: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='reactions')",
-			[],
-			|row| row.get(0),
-		)?;
-		let has_components: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='components')",
-			[],
-			|row| row.get(0),
-		)?;
-		let has_application_id: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='application_id')",
-			[],
-			|row| row.get(0),
-		)?;
-		let has_original_flags: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='original_flags')",
-			[],
-			|row| row.get(0),
-		)?;
-		let has_interaction: bool = connection.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='interaction')",
-			[],
-			|row| row.get(0),
-		)?;
-		let transaction = connection.transaction()?;
-		if !has_interaction {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN interaction TEXT CHECK(interaction IS NULL OR length(CAST(interaction AS BLOB))<=4096);")?;
-		}
-		if !has_original_flags {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN original_flags TEXT NOT NULL DEFAULT '0' CHECK(typeof(original_flags)='text' AND length(CAST(original_flags AS BLOB)) BETWEEN 1 AND 20);")?;
-		}
-
-		if !has_application_id {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN application_id TEXT;")?;
-		}
-		if !has_stickers {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN sticker_items TEXT NOT NULL DEFAULT '[]' CHECK(length(CAST(sticker_items AS BLOB))<=32768);")?;
-		}
-		if !has_reactions {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN reactions TEXT CHECK(reactions IS NULL OR (typeof(reactions)='text' AND length(CAST(reactions AS BLOB))<=16384));")?;
-		}
-		if !has_components {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN components TEXT NOT NULL DEFAULT '[]' CHECK(length(CAST(components AS BLOB))<=262144);")?;
-		}
-
-		if !has_forwarded {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0 CHECK(typeof(forwarded)='integer' AND forwarded IN (0,1));")?;
-		}
-		if !has_account_kind {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN account_kind INTEGER NOT NULL DEFAULT 0 CHECK(typeof(account_kind)='integer' AND account_kind BETWEEN 0 AND 2);")?;
-		}
-		if !has_webhook {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN webhook INTEGER NOT NULL DEFAULT 0 CHECK(typeof(webhook)='integer' AND webhook IN (0,1));")?;
-		}
-		if !has_verified_bot {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN verified_bot INTEGER NOT NULL DEFAULT 0 CHECK(typeof(verified_bot)='integer' AND verified_bot IN (0,1));")?;
-		}
-		transaction.execute_batch("CREATE TABLE IF NOT EXISTS app_preferences(
-            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-            value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=16384));")?;
-		transaction.execute_batch("CREATE TABLE IF NOT EXISTS power_modules(
-            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-            value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=65536));
+            CREATE TABLE IF NOT EXISTS app_preferences(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=16384));
+            CREATE TABLE IF NOT EXISTS power_modules(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=65536));
             CREATE TABLE IF NOT EXISTS message_logs(
-            account TEXT NOT NULL,
-            seq INTEGER PRIMARY KEY AUTOINCREMENT,
-            message_id TEXT NOT NULL CHECK(length(message_id) BETWEEN 1 AND 20),
-            channel_id TEXT NOT NULL CHECK(length(channel_id) BETWEEN 1 AND 20),
-            guild_id TEXT CHECK(guild_id IS NULL OR length(guild_id) BETWEEN 1 AND 20),
-            author_id TEXT NOT NULL CHECK(length(author_id) BETWEEN 1 AND 20),
-            author_name TEXT NOT NULL CHECK(typeof(author_name)='text' AND length(CAST(author_name AS BLOB))<=128),
-            timestamp INTEGER NOT NULL CHECK(typeof(timestamp)='integer'),
-            kind TEXT NOT NULL CHECK(kind IN ('deleted','edited','ghost_ping')),
-            content TEXT NOT NULL CHECK(typeof(content)='text' AND length(CAST(content AS BLOB))<=4096),
-            before_content TEXT CHECK(before_content IS NULL OR (typeof(before_content)='text' AND length(CAST(before_content AS BLOB))<=4096)),
-            ghost_ping INTEGER NOT NULL DEFAULT 0 CHECK(typeof(ghost_ping)='integer' AND ghost_ping IN (0,1)));
+                account TEXT NOT NULL,
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_id TEXT NOT NULL CHECK(length(message_id) BETWEEN 1 AND 20),
+                channel_id TEXT NOT NULL CHECK(length(channel_id) BETWEEN 1 AND 20),
+                guild_id TEXT CHECK(guild_id IS NULL OR length(guild_id) BETWEEN 1 AND 20),
+                author_id TEXT NOT NULL CHECK(length(author_id) BETWEEN 1 AND 20),
+                author_name TEXT NOT NULL CHECK(typeof(author_name)='text' AND length(CAST(author_name AS BLOB))<=128),
+                timestamp INTEGER NOT NULL CHECK(typeof(timestamp)='integer'),
+                kind TEXT NOT NULL CHECK(kind IN ('deleted','edited','ghost_ping')),
+                content TEXT NOT NULL CHECK(typeof(content)='text' AND length(CAST(content AS BLOB))<=4096),
+                before_content TEXT CHECK(before_content IS NULL OR (typeof(before_content)='text' AND length(CAST(before_content AS BLOB))<=4096)),
+                ghost_ping INTEGER NOT NULL DEFAULT 0 CHECK(typeof(ghost_ping)='integer' AND ghost_ping IN (0,1)));
             CREATE INDEX IF NOT EXISTS idx_message_logs_account_seq ON message_logs(account,seq);
             CREATE TABLE IF NOT EXISTS message_bookmarks(
-            account TEXT NOT NULL,
-            message_id TEXT NOT NULL CHECK(length(message_id) BETWEEN 1 AND 20),
-            channel_id TEXT NOT NULL CHECK(length(channel_id) BETWEEN 1 AND 20),
-            guild_id TEXT CHECK(guild_id IS NULL OR length(guild_id) BETWEEN 1 AND 20),
-            author_name TEXT NOT NULL CHECK(typeof(author_name)='text' AND length(CAST(author_name AS BLOB))<=128),
-            channel_name TEXT NOT NULL CHECK(typeof(channel_name)='text' AND length(CAST(channel_name AS BLOB))<=128),
-            excerpt TEXT NOT NULL CHECK(typeof(excerpt)='text' AND length(CAST(excerpt AS BLOB))<=512),
-            saved_at_unix_ms INTEGER NOT NULL CHECK(typeof(saved_at_unix_ms)='integer' AND saved_at_unix_ms>=0),
-            reminder_note TEXT NOT NULL CHECK(typeof(reminder_note)='text' AND length(CAST(reminder_note AS BLOB))<=256),
-            PRIMARY KEY(account,message_id));
-            CREATE INDEX IF NOT EXISTS idx_message_bookmarks_account_saved ON message_bookmarks(account,saved_at_unix_ms DESC,message_id DESC);")?;
-		transaction.execute_batch("CREATE TABLE IF NOT EXISTS custom_font(
-            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-            name TEXT NOT NULL CHECK(typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128),
-            data BLOB NOT NULL CHECK(typeof(data)='blob' AND length(data) BETWEEN 1 AND 33554432));")?;
-		transaction.execute_batch("CREATE TABLE IF NOT EXISTS custom_css(
-            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-            enabled INTEGER NOT NULL CHECK(typeof(enabled)='integer' AND enabled IN (0,1)),
-            css TEXT NOT NULL CHECK(typeof(css)='text' AND length(CAST(css AS BLOB))<=262144),
-            active_theme_file TEXT CHECK(active_theme_file IS NULL OR (typeof(active_theme_file)='text' AND length(CAST(active_theme_file AS BLOB)) BETWEEN 1 AND 256)));")?;
-		if version < 27 {
-			transaction.execute_batch("CREATE TABLE custom_font_v27(
+                account TEXT NOT NULL,
+                message_id TEXT NOT NULL CHECK(length(message_id) BETWEEN 1 AND 20),
+                channel_id TEXT NOT NULL CHECK(length(channel_id) BETWEEN 1 AND 20),
+                guild_id TEXT CHECK(guild_id IS NULL OR length(guild_id) BETWEEN 1 AND 20),
+                author_name TEXT NOT NULL CHECK(typeof(author_name)='text' AND length(CAST(author_name AS BLOB))<=128),
+                channel_name TEXT NOT NULL CHECK(typeof(channel_name)='text' AND length(CAST(channel_name AS BLOB))<=128),
+                excerpt TEXT NOT NULL CHECK(typeof(excerpt)='text' AND length(CAST(excerpt AS BLOB))<=512),
+                saved_at_unix_ms INTEGER NOT NULL CHECK(typeof(saved_at_unix_ms)='integer' AND saved_at_unix_ms>=0),
+                reminder_note TEXT NOT NULL CHECK(typeof(reminder_note)='text' AND length(CAST(reminder_note AS BLOB))<=256),
+                PRIMARY KEY(account,message_id));
+            CREATE INDEX IF NOT EXISTS idx_message_bookmarks_account_saved ON message_bookmarks(account,saved_at_unix_ms DESC,message_id DESC);
+            CREATE TABLE IF NOT EXISTS custom_font(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 name TEXT NOT NULL CHECK(typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128),
                 data BLOB NOT NULL CHECK(typeof(data)='blob' AND length(data) BETWEEN 1 AND 33554432));
-                INSERT INTO custom_font_v27 SELECT * FROM custom_font;
-                DROP TABLE custom_font;
-                ALTER TABLE custom_font_v27 RENAME TO custom_font;")?;
-		}
-		if !has_reply_deleted {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN reply_deleted INTEGER NOT NULL DEFAULT 0 CHECK(typeof(reply_deleted)='integer' AND reply_deleted IN (0,1));")?;
-		}
-		if !has_extra_content {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN extra_content INTEGER NOT NULL DEFAULT 0 CHECK(typeof(extra_content)='integer' AND extra_content BETWEEN 0 AND 31);")?;
-		}
-		if !has_message_kind {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN message_kind INTEGER NOT NULL DEFAULT 0 CHECK(typeof(message_kind)='integer' AND message_kind BETWEEN 0 AND 255); UPDATE messages SET message_kind=255 WHERE unsupported<>0;")?;
-		}
-		transaction.execute_batch("CREATE TABLE IF NOT EXISTS reading_preferences(
+            CREATE TABLE IF NOT EXISTS custom_css(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                enabled INTEGER NOT NULL CHECK(typeof(enabled)='integer' AND enabled IN (0,1)),
+                css TEXT NOT NULL CHECK(typeof(css)='text' AND length(CAST(css AS BLOB))<=262144),
+                active_theme_file TEXT CHECK(active_theme_file IS NULL OR (typeof(active_theme_file)='text' AND length(CAST(active_theme_file AS BLOB)) BETWEEN 1 AND 256)));
+            CREATE TABLE IF NOT EXISTS reading_preferences(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 zoom_percent INTEGER NOT NULL CHECK(typeof(zoom_percent)='integer' AND zoom_percent BETWEEN 50 AND 150),
                 sidebar_width INTEGER NOT NULL CHECK(typeof(sidebar_width)='integer' AND sidebar_width BETWEEN 190 AND 360),
-                show_members INTEGER NOT NULL CHECK(typeof(show_members)='integer' AND show_members IN (0,1))
+                show_members INTEGER NOT NULL CHECK(typeof(show_members)='integer' AND show_members IN (0,1)),
+                animate_gifs INTEGER NOT NULL DEFAULT 0 CHECK(typeof(animate_gifs)='integer' AND animate_gifs IN (0,1)),
+                hide_media_links INTEGER NOT NULL DEFAULT 1 CHECK(typeof(hide_media_links)='integer' AND hide_media_links IN (0,1)),
+                confirm_external_links INTEGER NOT NULL DEFAULT 1 CHECK(typeof(confirm_external_links)='integer' AND confirm_external_links IN (0,1)),
+                smooth_scrolling INTEGER NOT NULL DEFAULT 1 CHECK(typeof(smooth_scrolling)='integer' AND smooth_scrolling IN (0,1)),
+                scroll_speed_percent INTEGER NOT NULL DEFAULT 100 CHECK(typeof(scroll_speed_percent)='integer' AND scroll_speed_percent BETWEEN 25 AND 300),
+                show_members_dms INTEGER NOT NULL DEFAULT 1 CHECK(typeof(show_members_dms)='integer' AND show_members_dms IN (0,1)),
+                compact_messages INTEGER NOT NULL DEFAULT 0 CHECK(typeof(compact_messages)='integer' AND compact_messages IN (0,1)),
+                double_click_reaction INTEGER NOT NULL DEFAULT 0 CHECK(typeof(double_click_reaction)='integer' AND double_click_reaction BETWEEN 0 AND 5),
+                double_click_reaction_enabled INTEGER NOT NULL DEFAULT 0 CHECK(typeof(double_click_reaction_enabled)='integer' AND double_click_reaction_enabled IN (0,1))
             );
             CREATE TABLE IF NOT EXISTS game_activity(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -664,65 +559,167 @@ impl LocalStore {
                 touched INTEGER NOT NULL CHECK(typeof(touched)='integer'),
                 has_token INTEGER NOT NULL DEFAULT 0 CHECK(typeof(has_token)='integer' AND has_token IN (0,1))
             );")?;
-		let has_token_column: bool = transaction.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('accounts') WHERE name='has_token')",
-			[],
-			|row| row.get(0),
-		)?;
-		if !has_token_column {
+
+		// Single PRAGMA table_info pass per migrated table instead of one query per column.
+		// Schema 7 was used independently for markers and system-message kinds; detect all columns
+		// and apply their union atomically inside this transaction.
+		const MESSAGE_COLUMNS: [(&str, &str); 21] = [
+			("avatar", "ALTER TABLE messages ADD COLUMN avatar TEXT;"),
+			(
+				"discriminator",
+				"ALTER TABLE messages ADD COLUMN discriminator INTEGER NOT NULL DEFAULT 0;",
+			),
+			(
+				"embeds",
+				"ALTER TABLE messages ADD COLUMN embeds TEXT NOT NULL DEFAULT '[]';",
+			),
+			(
+				"embeds_suppressed",
+				"ALTER TABLE messages ADD COLUMN embeds_suppressed INTEGER NOT NULL DEFAULT 0;",
+			),
+			(
+				"attachments",
+				"ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';",
+			),
+			(
+				"mentions",
+				"ALTER TABLE messages ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]';",
+			),
+			(
+				"interaction",
+				"ALTER TABLE messages ADD COLUMN interaction TEXT CHECK(interaction IS NULL OR length(CAST(interaction AS BLOB))<=4096);",
+			),
+			(
+				"original_flags",
+				"ALTER TABLE messages ADD COLUMN original_flags TEXT NOT NULL DEFAULT '0' CHECK(typeof(original_flags)='text' AND length(CAST(original_flags AS BLOB)) BETWEEN 1 AND 20);",
+			),
+			(
+				"application_id",
+				"ALTER TABLE messages ADD COLUMN application_id TEXT;",
+			),
+			(
+				"sticker_items",
+				"ALTER TABLE messages ADD COLUMN sticker_items TEXT NOT NULL DEFAULT '[]' CHECK(length(CAST(sticker_items AS BLOB))<=32768);",
+			),
+			(
+				"reactions",
+				"ALTER TABLE messages ADD COLUMN reactions TEXT CHECK(reactions IS NULL OR (typeof(reactions)='text' AND length(CAST(reactions AS BLOB))<=16384));",
+			),
+			(
+				"components",
+				"ALTER TABLE messages ADD COLUMN components TEXT NOT NULL DEFAULT '[]' CHECK(length(CAST(components AS BLOB))<=262144);",
+			),
+			(
+				"forwarded",
+				"ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0 CHECK(typeof(forwarded)='integer' AND forwarded IN (0,1));",
+			),
+			(
+				"account_kind",
+				"ALTER TABLE messages ADD COLUMN account_kind INTEGER NOT NULL DEFAULT 0 CHECK(typeof(account_kind)='integer' AND account_kind BETWEEN 0 AND 2);",
+			),
+			(
+				"webhook",
+				"ALTER TABLE messages ADD COLUMN webhook INTEGER NOT NULL DEFAULT 0 CHECK(typeof(webhook)='integer' AND webhook IN (0,1));",
+			),
+			(
+				"verified_bot",
+				"ALTER TABLE messages ADD COLUMN verified_bot INTEGER NOT NULL DEFAULT 0 CHECK(typeof(verified_bot)='integer' AND verified_bot IN (0,1));",
+			),
+			(
+				"reply_deleted",
+				"ALTER TABLE messages ADD COLUMN reply_deleted INTEGER NOT NULL DEFAULT 0 CHECK(typeof(reply_deleted)='integer' AND reply_deleted IN (0,1));",
+			),
+			(
+				"extra_content",
+				"ALTER TABLE messages ADD COLUMN extra_content INTEGER NOT NULL DEFAULT 0 CHECK(typeof(extra_content)='integer' AND extra_content BETWEEN 0 AND 31);",
+			),
+			(
+				"message_kind",
+				"ALTER TABLE messages ADD COLUMN message_kind INTEGER NOT NULL DEFAULT 0 CHECK(typeof(message_kind)='integer' AND message_kind BETWEEN 0 AND 255); UPDATE messages SET message_kind=255 WHERE unsupported<>0;",
+			),
+			(
+				"author_roles",
+				"ALTER TABLE messages ADD COLUMN author_roles TEXT NOT NULL DEFAULT '[]';",
+			),
+			(
+				"author_nick",
+				"ALTER TABLE messages ADD COLUMN author_nick TEXT;",
+			),
+		];
+		let message_cols = table_columns(&transaction, "messages")?;
+		for (column, sql) in MESSAGE_COLUMNS {
+			if !message_cols.contains(column) {
+				transaction.execute_batch(sql)?;
+			}
+		}
+
+		let account_cols = table_columns(&transaction, "accounts")?;
+		if !account_cols.contains("has_token") {
 			// Rows predating the flag came from a build that wrote a per-account entry on every
 			// connect, so their entries exist. Claiming otherwise would rewrite each one, which
 			// on macOS is an access-controlled keychain operation; a wrong claim self-heals on
 			// the next switch instead.
 			transaction.execute_batch("ALTER TABLE accounts ADD COLUMN has_token INTEGER NOT NULL DEFAULT 0 CHECK(typeof(has_token)='integer' AND has_token IN (0,1)); UPDATE accounts SET has_token=1;")?;
 		}
-		transaction.pragma_update(None, "user_version", version.max(NATIVE_SCHEMA))?;
-		let has_animate_gifs: bool = transaction.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('reading_preferences') WHERE name='animate_gifs')",
-			[],
-			|row| row.get(0),
-		)?;
-		if !has_animate_gifs {
-			transaction.execute_batch("ALTER TABLE reading_preferences ADD COLUMN animate_gifs INTEGER NOT NULL DEFAULT 0 CHECK(typeof(animate_gifs)='integer' AND animate_gifs IN (0,1));")?;
-		}
-		let has_hide_media_links: bool = transaction.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('reading_preferences') WHERE name='hide_media_links')", [], |row| row.get(0),
-		)?;
-		if !has_hide_media_links {
-			transaction.execute_batch("ALTER TABLE reading_preferences ADD COLUMN hide_media_links INTEGER NOT NULL DEFAULT 1 CHECK(typeof(hide_media_links)='integer' AND hide_media_links IN (0,1));")?;
-		}
-		let has_confirm_external_links: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reading_preferences') WHERE name='confirm_external_links')", [], |row| row.get(0),
-        )?;
-		if !has_confirm_external_links {
-			transaction.execute_batch("ALTER TABLE reading_preferences ADD COLUMN confirm_external_links INTEGER NOT NULL DEFAULT 1 CHECK(typeof(confirm_external_links)='integer' AND confirm_external_links IN (0,1));")?;
-		}
-		let has_smooth_scrolling: bool = transaction.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('reading_preferences') WHERE name='smooth_scrolling')", [], |row| row.get(0),
-		)?;
-		if !has_smooth_scrolling {
-			transaction.execute_batch("ALTER TABLE reading_preferences ADD COLUMN smooth_scrolling INTEGER NOT NULL DEFAULT 1 CHECK(typeof(smooth_scrolling)='integer' AND smooth_scrolling IN (0,1));")?;
-		}
-		let has_scroll_speed: bool = transaction.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('reading_preferences') WHERE name='scroll_speed_percent')", [], |row| row.get(0),
-		)?;
-		if !has_scroll_speed {
-			transaction.execute_batch("ALTER TABLE reading_preferences ADD COLUMN scroll_speed_percent INTEGER NOT NULL DEFAULT 100 CHECK(typeof(scroll_speed_percent)='integer' AND scroll_speed_percent BETWEEN 25 AND 300);")?;
-		}
-		let has_show_members_dms: bool = transaction.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('reading_preferences') WHERE name='show_members_dms')", [], |row| row.get(0),
-		)?;
-		if !has_show_members_dms {
+
+		const READING_COLUMNS: [(&str, &str); 9] = [
+			(
+				"animate_gifs",
+				"ALTER TABLE reading_preferences ADD COLUMN animate_gifs INTEGER NOT NULL DEFAULT 0 CHECK(typeof(animate_gifs)='integer' AND animate_gifs IN (0,1));",
+			),
+			(
+				"hide_media_links",
+				"ALTER TABLE reading_preferences ADD COLUMN hide_media_links INTEGER NOT NULL DEFAULT 1 CHECK(typeof(hide_media_links)='integer' AND hide_media_links IN (0,1));",
+			),
+			(
+				"confirm_external_links",
+				"ALTER TABLE reading_preferences ADD COLUMN confirm_external_links INTEGER NOT NULL DEFAULT 1 CHECK(typeof(confirm_external_links)='integer' AND confirm_external_links IN (0,1));",
+			),
+			(
+				"smooth_scrolling",
+				"ALTER TABLE reading_preferences ADD COLUMN smooth_scrolling INTEGER NOT NULL DEFAULT 1 CHECK(typeof(smooth_scrolling)='integer' AND smooth_scrolling IN (0,1));",
+			),
+			(
+				"scroll_speed_percent",
+				"ALTER TABLE reading_preferences ADD COLUMN scroll_speed_percent INTEGER NOT NULL DEFAULT 100 CHECK(typeof(scroll_speed_percent)='integer' AND scroll_speed_percent BETWEEN 25 AND 300);",
+			),
 			// Direct messages start from the single member-list choice saved before the split.
-			transaction.execute_batch("ALTER TABLE reading_preferences ADD COLUMN show_members_dms INTEGER NOT NULL DEFAULT 1 CHECK(typeof(show_members_dms)='integer' AND show_members_dms IN (0,1)); UPDATE reading_preferences SET show_members_dms=show_members;")?;
+			(
+				"show_members_dms",
+				"ALTER TABLE reading_preferences ADD COLUMN show_members_dms INTEGER NOT NULL DEFAULT 1 CHECK(typeof(show_members_dms)='integer' AND show_members_dms IN (0,1)); UPDATE reading_preferences SET show_members_dms=show_members;",
+			),
+			(
+				"compact_messages",
+				"ALTER TABLE reading_preferences ADD COLUMN compact_messages INTEGER NOT NULL DEFAULT 0 CHECK(typeof(compact_messages)='integer' AND compact_messages IN (0,1));",
+			),
+			(
+				"double_click_reaction",
+				"ALTER TABLE reading_preferences ADD COLUMN double_click_reaction INTEGER NOT NULL DEFAULT 0 CHECK(typeof(double_click_reaction)='integer' AND double_click_reaction BETWEEN 0 AND 5);",
+			),
+			(
+				"double_click_reaction_enabled",
+				"ALTER TABLE reading_preferences ADD COLUMN double_click_reaction_enabled INTEGER NOT NULL DEFAULT 0 CHECK(typeof(double_click_reaction_enabled)='integer' AND double_click_reaction_enabled IN (0,1));",
+			),
+		];
+		let reading_cols = table_columns(&transaction, "reading_preferences")?;
+		for (column, sql) in READING_COLUMNS {
+			if !reading_cols.contains(column) {
+				transaction.execute_batch(sql)?;
+			}
 		}
-		let has_compact_messages: bool = transaction.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('reading_preferences') WHERE name='compact_messages')", [], |row| row.get(0),
-		)?;
-		if !has_compact_messages {
-			transaction.execute_batch("ALTER TABLE reading_preferences ADD COLUMN compact_messages INTEGER NOT NULL DEFAULT 0 CHECK(typeof(compact_messages)='integer' AND compact_messages IN (0,1));")?;
+
+		// Skip table-recreate migrations on fresh databases (version == 0), which already created
+		// the current CHECK constraints directly above.
+		if version > 0 && version < 27 {
+			transaction.execute_batch("CREATE TABLE custom_font_v27(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                name TEXT NOT NULL CHECK(typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128),
+                data BLOB NOT NULL CHECK(typeof(data)='blob' AND length(data) BETWEEN 1 AND 33554432));
+                INSERT INTO custom_font_v27 SELECT * FROM custom_font;
+                DROP TABLE custom_font;
+                ALTER TABLE custom_font_v27 RENAME TO custom_font;")?;
 		}
-		if version < 26 {
+		if version > 0 && version < 26 {
 			// SQLite cannot alter a CHECK constraint. Preserve all fixed-size settings
 			// in the same transaction that upgrades the schema.
 			transaction.execute_batch("CREATE TABLE reading_preferences_zoom(
@@ -736,49 +733,30 @@ impl LocalStore {
 				smooth_scrolling INTEGER NOT NULL DEFAULT 1 CHECK(typeof(smooth_scrolling)='integer' AND smooth_scrolling IN (0,1)),
 				scroll_speed_percent INTEGER NOT NULL DEFAULT 100 CHECK(typeof(scroll_speed_percent)='integer' AND scroll_speed_percent BETWEEN 25 AND 300),
 				show_members_dms INTEGER NOT NULL DEFAULT 1 CHECK(typeof(show_members_dms)='integer' AND show_members_dms IN (0,1)),
-				compact_messages INTEGER NOT NULL DEFAULT 0 CHECK(typeof(compact_messages)='integer' AND compact_messages IN (0,1))
-			); INSERT INTO reading_preferences_zoom SELECT singleton,zoom_percent,sidebar_width,show_members,animate_gifs,hide_media_links,confirm_external_links,smooth_scrolling,scroll_speed_percent,show_members_dms,compact_messages FROM reading_preferences;
+				compact_messages INTEGER NOT NULL DEFAULT 0 CHECK(typeof(compact_messages)='integer' AND compact_messages IN (0,1)),
+				double_click_reaction INTEGER NOT NULL DEFAULT 0 CHECK(typeof(double_click_reaction)='integer' AND double_click_reaction BETWEEN 0 AND 5),
+				double_click_reaction_enabled INTEGER NOT NULL DEFAULT 0 CHECK(typeof(double_click_reaction_enabled)='integer' AND double_click_reaction_enabled IN (0,1))
+			); INSERT INTO reading_preferences_zoom SELECT singleton,zoom_percent,sidebar_width,show_members,animate_gifs,hide_media_links,confirm_external_links,smooth_scrolling,scroll_speed_percent,show_members_dms,compact_messages,double_click_reaction,double_click_reaction_enabled FROM reading_preferences;
 			DROP TABLE reading_preferences; ALTER TABLE reading_preferences_zoom RENAME TO reading_preferences;")?;
 		}
-		let has_double_click_reaction: bool = transaction.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('reading_preferences') WHERE name='double_click_reaction')", [], |row| row.get(0),
-		)?;
-		if !has_double_click_reaction {
-			transaction.execute_batch("ALTER TABLE reading_preferences ADD COLUMN double_click_reaction INTEGER NOT NULL DEFAULT 0 CHECK(typeof(double_click_reaction)='integer' AND double_click_reaction BETWEEN 0 AND 5);")?;
-		}
-		let has_double_click_enabled: bool = transaction.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('reading_preferences') WHERE name='double_click_reaction_enabled')", [], |row| row.get(0),
-		)?;
-		if !has_double_click_enabled {
-			transaction.execute_batch("ALTER TABLE reading_preferences ADD COLUMN double_click_reaction_enabled INTEGER NOT NULL DEFAULT 0 CHECK(typeof(double_click_reaction_enabled)='integer' AND double_click_reaction_enabled IN (0,1));")?;
-		}
-		let has_author_roles: bool = transaction.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='author_roles')",
-			[],
-			|row| row.get(0),
-		)?;
-		if !has_author_roles {
-			transaction.execute_batch(
-				"ALTER TABLE messages ADD COLUMN author_roles TEXT NOT NULL DEFAULT '[]';",
-			)?;
-		}
-		let has_author_nick: bool = transaction.query_row(
-			"SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='author_nick')",
-			[],
-			|row| row.get(0),
-		)?;
-		if !has_author_nick {
-			transaction.execute_batch("ALTER TABLE messages ADD COLUMN author_nick TEXT;")?;
-		}
+		transaction.pragma_update(None, "user_version", version.max(NATIVE_SCHEMA))?;
 		transaction.commit()?;
 		Ok(Self(connection))
 	}
 	pub fn app_preferences(&self) -> Result<AppPreferences> {
-		let value: Option<String> = self.0.query_row(
-            "SELECT CASE WHEN length(CAST(value AS BLOB))<=16384 THEN value ELSE NULL END FROM app_preferences WHERE singleton=1",
-            [], |row| row.get(0)).optional()?;
+		let value: Option<Option<String>> = self
+			.0
+			.query_row(
+				"SELECT CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=16384 THEN value ELSE NULL END FROM app_preferences WHERE singleton=1",
+				[],
+				|row| row.get(0),
+			)
+			.optional()?;
 		let value: AppPreferences = match value {
-			Some(value) => serde_json::from_str(&value).map_err(|_| StoreError::Incompatible)?,
+			Some(Some(value)) => {
+				serde_json::from_str(&value).map_err(|_| StoreError::Incompatible)?
+			}
+			Some(None) => return Err(StoreError::Incompatible),
 			None => AppPreferences::default(),
 		};
 		if !value.is_valid() {
@@ -894,6 +872,9 @@ impl LocalStore {
 			return Err(StoreError::Incompatible);
 		}
 		let value = serde_json::to_string(value).map_err(|_| StoreError::Incompatible)?;
+		if value.len() > 16384 {
+			return Err(StoreError::Capacity);
+		}
 		self.0.execute(
 			"INSERT INTO app_preferences VALUES(1,?1)
             ON CONFLICT(singleton) DO UPDATE SET value=excluded.value",
@@ -1037,6 +1018,9 @@ impl LocalStore {
 			"SELECT message_id,channel_id,guild_id,author_id,author_name,timestamp,kind,content,before_content,ghost_ping
              FROM message_logs
              WHERE account=?1
+               AND typeof(author_name)='text' AND length(CAST(author_name AS BLOB))<=128
+               AND typeof(content)='text' AND length(CAST(content AS BLOB))<=4096
+               AND (before_content IS NULL OR (typeof(before_content)='text' AND length(CAST(before_content AS BLOB))<=4096))
              ORDER BY seq DESC
              LIMIT ?2",
 		)?;
@@ -1047,29 +1031,55 @@ impl LocalStore {
 		let mut entries = Vec::new();
 		let mut total_bytes: usize = 0;
 		while let Some(row) = rows.next()? {
-			let Ok(message_id) = row.get::<_, String>(0)?.parse::<Id>() else {
+			let Ok(message_id) = row
+				.get_ref(0)?
+				.as_str()
+				.ok()
+				.and_then(|s| s.parse::<Id>().ok())
+				.ok_or(())
+			else {
 				continue;
 			};
-			let Ok(channel_id) = row.get::<_, String>(1)?.parse::<Id>() else {
+			let Ok(channel_id) = row
+				.get_ref(1)?
+				.as_str()
+				.ok()
+				.and_then(|s| s.parse::<Id>().ok())
+				.ok_or(())
+			else {
 				continue;
 			};
-			let guild_id = match row.get::<_, Option<String>>(2)? {
-				Some(raw) => match raw.parse::<Id>() {
-					Ok(id) if id.0 != 0 => Some(id),
-					_ => continue,
-				},
-				None => None,
+			let guild_id = match row.get_ref(2)? {
+				rusqlite::types::ValueRef::Null => None,
+				rusqlite::types::ValueRef::Text(bytes) => {
+					match std::str::from_utf8(bytes)
+						.ok()
+						.and_then(|s| s.parse::<Id>().ok())
+					{
+						Some(id) if id.0 != 0 => Some(id),
+						_ => continue,
+					}
+				}
+				_ => continue,
 			};
-			let Ok(author_id) = row.get::<_, String>(3)?.parse::<Id>() else {
+			let Ok(author_id) = row
+				.get_ref(3)?
+				.as_str()
+				.ok()
+				.and_then(|s| s.parse::<Id>().ok())
+				.ok_or(())
+			else {
 				continue;
 			};
 			let author_name: String = row.get(4)?;
 			let timestamp: i64 = row.get(5)?;
-			let kind_raw: String = row.get(6)?;
+			let Ok(kind_raw) = row.get_ref(6)?.as_str() else {
+				continue;
+			};
 			let content: String = row.get(7)?;
 			let before_content: Option<String> = row.get(8)?;
 			let ghost_ping: bool = row.get::<_, i64>(9)? != 0;
-			let kind = match kind_raw.as_str() {
+			let kind = match kind_raw {
 				"deleted" => model::LoggedMessageKind::Deleted,
 				"ghost_ping" => model::LoggedMessageKind::GhostPing,
 				"edited" => model::LoggedMessageKind::Edited {
@@ -1125,6 +1135,10 @@ impl LocalStore {
 			"SELECT message_id,channel_id,guild_id,author_name,channel_name,excerpt,saved_at_unix_ms,reminder_note
              FROM message_bookmarks
              WHERE account=?1
+               AND typeof(author_name)='text' AND length(CAST(author_name AS BLOB))<=128
+               AND typeof(channel_name)='text' AND length(CAST(channel_name AS BLOB))<=128
+               AND typeof(excerpt)='text' AND length(CAST(excerpt AS BLOB))<=512
+               AND typeof(reminder_note)='text' AND length(CAST(reminder_note AS BLOB))<=256
              ORDER BY saved_at_unix_ms DESC, length(message_id) DESC, message_id DESC
              LIMIT ?2",
 		)?;
@@ -1135,18 +1149,36 @@ impl LocalStore {
 		let mut bookmarks = Vec::new();
 		let mut total_bytes: usize = 0;
 		while let Some(row) = rows.next()? {
-			let Ok(message_id) = row.get::<_, String>(0)?.parse::<Id>() else {
+			let Ok(message_id) = row
+				.get_ref(0)?
+				.as_str()
+				.ok()
+				.and_then(|s| s.parse::<Id>().ok())
+				.ok_or(())
+			else {
 				continue;
 			};
-			let Ok(channel_id) = row.get::<_, String>(1)?.parse::<Id>() else {
+			let Ok(channel_id) = row
+				.get_ref(1)?
+				.as_str()
+				.ok()
+				.and_then(|s| s.parse::<Id>().ok())
+				.ok_or(())
+			else {
 				continue;
 			};
-			let guild_id = match row.get::<_, Option<String>>(2)? {
-				Some(raw) => match raw.parse::<Id>() {
-					Ok(id) if id.0 != 0 => Some(id),
-					_ => continue,
-				},
-				None => None,
+			let guild_id = match row.get_ref(2)? {
+				rusqlite::types::ValueRef::Null => None,
+				rusqlite::types::ValueRef::Text(bytes) => {
+					match std::str::from_utf8(bytes)
+						.ok()
+						.and_then(|s| s.parse::<Id>().ok())
+					{
+						Some(id) if id.0 != 0 => Some(id),
+						_ => continue,
+					}
+				}
+				_ => continue,
 			};
 			let author_name: String = row.get(3)?;
 			let channel_name: String = row.get(4)?;
@@ -1254,11 +1286,13 @@ impl LocalStore {
 			}
 			excess
 		};
-		for id in prune_ids {
-			transaction.execute(
+		if !prune_ids.is_empty() {
+			let mut delete = transaction.prepare_cached(
 				"DELETE FROM message_bookmarks WHERE account=?1 AND message_id=?2",
-				params![account_key, id],
 			)?;
+			for id in prune_ids {
+				delete.execute(params![account_key, id])?;
+			}
 		}
 		transaction.commit()?;
 		Ok(())
@@ -1274,26 +1308,25 @@ impl LocalStore {
 		)?;
 		Ok(())
 	}
-	/// Application-wide opt-in; an absent override never enables activity sharing.
-	pub fn game_activity_enabled(&self) -> Result<bool> {
+	fn load_flag(&self, sql: &str, default: bool) -> Result<bool> {
 		let stored = self
 			.0
-			.query_row(
-				"SELECT enabled FROM game_activity WHERE singleton=1",
-				[],
-				|row| {
-					Ok(match row.get_ref(0)? {
-						rusqlite::types::ValueRef::Integer(enabled @ 0..=1) => Some(enabled == 1),
-						_ => None,
-					})
-				},
-			)
+			.query_row(sql, [], |row| {
+				Ok(match row.get_ref(0)? {
+					rusqlite::types::ValueRef::Integer(enabled @ 0..=1) => Some(enabled == 1),
+					_ => None,
+				})
+			})
 			.optional()?;
 		match stored {
-			None => Ok(false),
+			None => Ok(default),
 			Some(Some(enabled)) => Ok(enabled),
 			Some(None) => Err(StoreError::Incompatible),
 		}
+	}
+	/// Application-wide opt-in; an absent override never enables activity sharing.
+	pub fn game_activity_enabled(&self) -> Result<bool> {
+		self.load_flag("SELECT enabled FROM game_activity WHERE singleton=1", false)
 	}
 	pub fn save_game_activity_enabled(&self, enabled: bool) -> Result<()> {
 		if enabled {
@@ -1310,24 +1343,10 @@ impl LocalStore {
 	}
 	/// Application-wide opt-out; an absent override keeps the tray icon enabled.
 	pub fn minimize_to_tray(&self) -> Result<bool> {
-		let stored = self
-			.0
-			.query_row(
-				"SELECT enabled FROM minimize_to_tray WHERE singleton=1",
-				[],
-				|row| {
-					Ok(match row.get_ref(0)? {
-						rusqlite::types::ValueRef::Integer(enabled @ 0..=1) => Some(enabled == 1),
-						_ => None,
-					})
-				},
-			)
-			.optional()?;
-		match stored {
-			None => Ok(true),
-			Some(Some(enabled)) => Ok(enabled),
-			Some(None) => Err(StoreError::Incompatible),
-		}
+		self.load_flag(
+			"SELECT enabled FROM minimize_to_tray WHERE singleton=1",
+			true,
+		)
 	}
 	pub fn save_minimize_to_tray(&self, enabled: bool) -> Result<()> {
 		if enabled {
@@ -1453,14 +1472,19 @@ impl LocalStore {
 	}
 	/// Recolour preset key (see the UI crate's theme variants); `None` means the default.
 	pub fn theme_variant(&self) -> Result<Option<String>> {
-		Ok(self
+		let value: Option<Option<String>> = self
 			.0
 			.query_row(
-				"SELECT variant FROM theme_variant WHERE singleton=1",
+				"SELECT CASE WHEN typeof(variant)='text' AND length(CAST(variant AS BLOB)) BETWEEN 1 AND 32 THEN variant ELSE NULL END FROM theme_variant WHERE singleton=1",
 				[],
-				|r| r.get::<_, String>(0),
+				|r| r.get(0),
 			)
-			.optional()?)
+			.optional()?;
+		match value {
+			None => Ok(None),
+			Some(Some(variant)) => Ok(Some(variant)),
+			Some(None) => Err(StoreError::Incompatible),
+		}
 	}
 	pub fn save_theme_variant(&self, variant: Option<&str>) -> Result<()> {
 		match variant {
@@ -1589,33 +1613,32 @@ impl LocalStore {
 			{
 				continue;
 			}
-			let mentions =
-				serde_json::to_string(&message.mentions).map_err(|_| StoreError::Incompatible)?;
-			if mentions.len() > 128 * 1024 {
-				return Err(StoreError::Capacity);
+			fn serialize_list<T: serde::Serialize>(
+				items: &[T],
+				limit: usize,
+			) -> Result<std::borrow::Cow<'static, str>> {
+				if items.is_empty() {
+					return Ok(std::borrow::Cow::Borrowed("[]"));
+				}
+				let json = serde_json::to_string(items).map_err(|_| StoreError::Incompatible)?;
+				if json.len() > limit {
+					return Err(StoreError::Capacity);
+				}
+				Ok(std::borrow::Cow::Owned(json))
 			}
+			let mentions = serialize_list(&message.mentions, 128 * 1024)?;
 			if message.author_roles.len() > model::permissions::MAX_MEMBER_ROLES
 				|| message.author_roles.iter().any(|role| role.0 == 0)
 			{
 				return Err(StoreError::Capacity);
 			}
-			{
+			if message.author_roles.len() > 1 {
 				let mut seen = BTreeSet::new();
 				if message.author_roles.iter().any(|role| !seen.insert(*role)) {
 					return Err(StoreError::Capacity);
 				}
 			}
-			let author_roles = serde_json::to_string(
-				&message
-					.author_roles
-					.iter()
-					.map(|role| role.to_string())
-					.collect::<Vec<_>>(),
-			)
-			.map_err(|_| StoreError::Incompatible)?;
-			if author_roles.len() > 16 * 1024 {
-				return Err(StoreError::Capacity);
-			}
+			let author_roles = serialize_list(&message.author_roles, 16 * 1024)?;
 			if message
 				.author_nick
 				.as_ref()
@@ -1623,11 +1646,7 @@ impl LocalStore {
 			{
 				return Err(StoreError::Capacity);
 			}
-			let sticker_items = serde_json::to_string(&message.sticker_items)
-				.map_err(|_| StoreError::Incompatible)?;
-			if sticker_items.len() > 32768 {
-				return Err(StoreError::Capacity);
-			}
+			let sticker_items = serialize_list(&message.sticker_items, 32768)?;
 			let interaction = message
 				.interaction
 				.as_deref()
@@ -1646,18 +1665,9 @@ impl LocalStore {
 			if reactions.as_ref().is_some_and(|json| json.len() > 16384) {
 				return Err(StoreError::Capacity);
 			}
-			let components =
-				serde_json::to_string(&message.components).map_err(|_| StoreError::Incompatible)?;
-			if components.len() > MAX_MEDIA_JSON {
-				return Err(StoreError::Capacity);
-			}
-			let embeds =
-				serde_json::to_string(&message.embeds).map_err(|_| StoreError::Incompatible)?;
-			let attachments = serde_json::to_string(&message.attachments)
-				.map_err(|_| StoreError::Incompatible)?;
-			if embeds.len() > MAX_MEDIA_JSON || attachments.len() > MAX_MEDIA_JSON {
-				return Err(StoreError::Capacity);
-			}
+			let components = serialize_list(&message.components, MAX_MEDIA_JSON)?;
+			let embeds = serialize_list(&message.embeds, MAX_MEDIA_JSON)?;
+			let attachments = serialize_list(&message.attachments, MAX_MEDIA_JSON)?;
 			let verified_bot = message.author.kind == model::AccountKind::VerifiedBot;
 			let account_kind = if verified_bot {
 				model::AccountKind::Bot
@@ -1676,22 +1686,22 @@ impl LocalStore {
 				message.unsupported,
 				message.author.avatar,
 				message.author.discriminator,
-				embeds,
+				embeds.as_ref(),
 				message.embeds_suppressed,
-				attachments,
-				mentions,
+				attachments.as_ref(),
+				mentions.as_ref(),
 				message.extra_content.bits(),
 				message.kind,
 				message.reply_deleted,
 				message.author.webhook,
 				account_kind as u8,
 				message.forwarded,
-				author_roles,
+				author_roles.as_ref(),
 				message.author_nick.as_deref(),
-				components,
+				components.as_ref(),
 				message.application_id.map(|id| id.to_string()),
 				message.flags.to_string(),
-				sticker_items,
+				sticker_items.as_ref(),
 				interaction,
 				reactions,
 				verified_bot,
@@ -1725,7 +1735,11 @@ impl LocalStore {
 				transaction.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
 			let page_size: i64 =
 				transaction.pragma_query_value(None, "page_size", |row| row.get(0))?;
-			let bytes = if (page_count - free_pages) * page_size <= 48 * 1024 * 1024 {
+			let bytes = if page_count
+				.saturating_sub(free_pages)
+				.saturating_mul(page_size)
+				<= 48 * 1024 * 1024
+			{
 				0
 			} else {
 				transaction.query_row("SELECT coalesce(sum(length(CAST(content AS BLOB))+length(CAST(name AS BLOB))+length(CAST(original_flags AS BLOB))+length(CAST(components AS BLOB))+length(CAST(sticker_items AS BLOB))+coalesce(length(CAST(application_id AS BLOB)),0)+length(CAST(embeds AS BLOB))+length(CAST(attachments AS BLOB))+length(CAST(mentions AS BLOB))+length(CAST(author_roles AS BLOB))+coalesce(length(CAST(author_nick AS BLOB)),0)+coalesce(length(CAST(interaction AS BLOB)),0)+coalesce(length(CAST(reactions AS BLOB)),0)+256),0) FROM messages",[],|row|row.get(0))?
@@ -1733,11 +1747,16 @@ impl LocalStore {
 			if channels <= 20 && bytes <= 48 * 1024 * 1024 {
 				break;
 			}
-			let (a, c): (String, String) = transaction.query_row(
-				"SELECT account,channel FROM channels ORDER BY touched,account,channel LIMIT 1",
-				[],
-				|r| Ok((r.get(0)?, r.get(1)?)),
-			)?;
+			let Some((a, c)): Option<(String, String)> = transaction
+				.query_row(
+					"SELECT account,channel FROM channels ORDER BY touched,account,channel LIMIT 1",
+					[],
+					|r| Ok((r.get(0)?, r.get(1)?)),
+				)
+				.optional()?
+			else {
+				break;
+			};
 			transaction.execute(
 				"DELETE FROM messages WHERE account=?1 AND channel=?2",
 				params![a, c],
@@ -1771,7 +1790,7 @@ impl LocalStore {
 				|row| row.get(0),
 			)
 			.optional()?;
-		Ok(saved.is_some_and(|saved| saved == first.to_string()))
+		Ok(saved.is_some_and(|saved| saved.parse::<Id>().ok() == Some(first)))
 	}
 	pub fn load_channel(&self, account: Id, channel: Id) -> Result<Vec<Message>> {
 		let mut query = self.0.prepare_cached("SELECT id,author,name,content,edited,reply,unsupported,avatar,discriminator,embeds,embeds_suppressed,attachments,mentions,extra_content,message_kind,reply_deleted,webhook,account_kind,forwarded,author_roles,author_nick,components,application_id,original_flags,sticker_items,interaction,reactions,verified_bot FROM messages WHERE account=?1 AND channel=?2 ORDER BY length(id),id LIMIT 500")?;
@@ -1835,49 +1854,65 @@ impl LocalStore {
 				}
 			}
 			for (column, maximum) in [(5, 20), (7, 34), (20, 512), (22, 20), (25, 4096)] {
-				if !matches!(row.get_ref(column)?, rusqlite::types::ValueRef::Null)
-					&& row
-						.get_ref(column)?
-						.as_str()
-						.map_err(|_| StoreError::Incompatible)?
-						.len() > maximum
+				let value = row.get_ref(column)?;
+				if !matches!(value, rusqlite::types::ValueRef::Null)
+					&& value.as_str().map_err(|_| StoreError::Incompatible)?.len() > maximum
 				{
 					return Err(StoreError::Capacity);
 				}
 			}
-			let embeds = serde_json::from_str::<CachedEmbeds>(
-				row.get_ref(9)?
+			fn parse_json_col<W: serde::de::DeserializeOwned, T>(
+				row: &rusqlite::Row<'_>,
+				column: usize,
+				into_vec: fn(W) -> Vec<T>,
+			) -> Result<Vec<T>> {
+				let raw = row
+					.get_ref(column)?
 					.as_str()
-					.map_err(|_| StoreError::Incompatible)?,
-			)
-			.map_err(|_| StoreError::Incompatible)?
-			.0;
-			let attachments = serde_json::from_str::<model::AttachmentList>(
-				row.get_ref(11)?
-					.as_str()
-					.map_err(|_| StoreError::Incompatible)?,
-			)
-			.map_err(|_| StoreError::Incompatible)?
-			.0;
-			let mentions = serde_json::from_str::<CachedMentions>(
-				row.get_ref(12)?
-					.as_str()
-					.map_err(|_| StoreError::Incompatible)?,
-			)
-			.map_err(|_| StoreError::Incompatible)?
-			.0;
+					.map_err(|_| StoreError::Incompatible)?;
+				if raw == "[]" {
+					return Ok(Vec::new());
+				}
+				serde_json::from_str::<W>(raw)
+					.map(into_vec)
+					.map_err(|_| StoreError::Incompatible)
+			}
+			let embeds = parse_json_col::<CachedEmbeds, _>(row, 9, |w| w.0)?;
+			let attachments = parse_json_col::<model::AttachmentList, _>(row, 11, |w| w.0)?;
+			let mentions = parse_json_col::<CachedMentions, _>(row, 12, |w| w.0)?;
 			if !model::valid_mentions(&mentions)
 				|| !model::valid_embeds(&embeds)
 				|| !model::valid_attachments(&attachments)
 			{
 				return Err(StoreError::Capacity);
 			}
-			let parse = |value: String| value.parse::<Id>().map_err(|_| StoreError::Incompatible);
-			let author_roles = parse_author_roles(
-				row.get_ref(19)?
+			let parse_id_col = |column: usize| -> Result<Id> {
+				row.get_ref(column)?
 					.as_str()
-					.map_err(|_| StoreError::Incompatible)?,
-			)?;
+					.map_err(|_| StoreError::Incompatible)?
+					.parse::<Id>()
+					.map_err(|_| StoreError::Incompatible)
+			};
+			let parse_opt_id_col = |column: usize| -> Result<Option<Id>> {
+				match row.get_ref(column)? {
+					rusqlite::types::ValueRef::Null => Ok(None),
+					value => value
+						.as_str()
+						.map_err(|_| StoreError::Incompatible)?
+						.parse::<Id>()
+						.map(Some)
+						.map_err(|_| StoreError::Incompatible),
+				}
+			};
+			let roles_raw = row
+				.get_ref(19)?
+				.as_str()
+				.map_err(|_| StoreError::Incompatible)?;
+			let author_roles = if roles_raw == "[]" {
+				Vec::new()
+			} else {
+				parse_author_roles(roles_raw)?
+			};
 			let author_nick = match row.get_ref(20)? {
 				rusqlite::types::ValueRef::Null => None,
 				rusqlite::types::ValueRef::Text(bytes) => {
@@ -1922,43 +1957,39 @@ impl LocalStore {
 					if text.len() > 16384 {
 						return Err(StoreError::Capacity);
 					}
-					let reactions = serde_json::from_str::<Vec<model::Reaction>>(text)
-						.map_err(|_| StoreError::Incompatible)?;
-					if !model::valid_reactions(&reactions) {
-						return Err(StoreError::Incompatible);
-					}
+					let reactions = if text == "[]" {
+						Vec::new()
+					} else {
+						let reactions = serde_json::from_str::<Vec<model::Reaction>>(text)
+							.map_err(|_| StoreError::Incompatible)?;
+						if !model::valid_reactions(&reactions) {
+							return Err(StoreError::Incompatible);
+						}
+						reactions
+					};
 					Some(reactions)
 				}
 				_ => return Err(StoreError::Incompatible),
 			};
+			let sticker_items = parse_json_col::<
+				model::StickerList<{ model::MAX_MESSAGE_STICKERS }>,
+				_,
+			>(row, 24, |w| w.0)?;
+			let components = parse_json_col::<model::ComponentList, _>(row, 21, |w| w.0)?;
 			let message = Message {
 				poll: None,
-				sticker_items: serde_json::from_str::<
-					model::StickerList<{ model::MAX_MESSAGE_STICKERS }>,
-				>(
-					row.get_ref(24)?
-						.as_str()
-						.map_err(|_| StoreError::Incompatible)?,
-				)
-				.map_err(|_| StoreError::Incompatible)?
-				.0,
+				sticker_items,
 				flags,
 				ephemeral: false,
-				application_id: row.get::<_, Option<String>>(22)?.map(parse).transpose()?,
-				components: serde_json::from_str::<model::ComponentList>(
-					row.get_ref(21)?
-						.as_str()
-						.map_err(|_| StoreError::Incompatible)?,
-				)
-				.map_err(|_| StoreError::Incompatible)?
-				.0,
+				application_id: parse_opt_id_col(22)?,
+				components,
 				reactions,
-				id: parse(row.get(0)?)?,
+				id: parse_id_col(0)?,
 				channel,
 				author: User {
 					primary_guild: None,
 					cosmetics: None,
-					id: parse(row.get(1)?)?,
+					id: parse_id_col(1)?,
 					name: row.get(2)?,
 					avatar: row.get(7)?,
 					webhook,
@@ -1968,7 +1999,7 @@ impl LocalStore {
 				content: row.get(3)?,
 				edited: row.get(4)?,
 				edited_at: None,
-				reply_to: row.get::<_, Option<String>>(5)?.map(parse).transpose()?,
+				reply_to: parse_opt_id_col(5)?,
 				unsupported: row.get(6)?,
 				extra_content,
 				kind: row.get(14)?,
@@ -2007,15 +2038,17 @@ impl LocalStore {
 		if content.len() > 8192 {
 			return Err(StoreError::Capacity);
 		}
+		let account = account.to_string();
+		let channel = channel.to_string();
 		let transaction = self.0.transaction()?;
 		transaction.execute(
 			"DELETE FROM drafts WHERE account=?1 AND channel=?2",
-			params![account.to_string(), channel.to_string()],
+			params![account, channel],
 		)?;
 		if !content.is_empty() {
 			transaction.execute(
 				"INSERT INTO drafts VALUES(?1,?2,?3)",
-				params![account.to_string(), channel.to_string(), content],
+				params![account, channel, content],
 			)?;
 		}
 		let (count, bytes): (i64, i64) = transaction.query_row(
@@ -2030,17 +2063,20 @@ impl LocalStore {
 		Ok(())
 	}
 	pub fn load_drafts(&self, account: Id) -> Result<BTreeMap<Id, String>> {
-		let mut query = self
-			.0
-			.prepare("SELECT channel,content FROM drafts WHERE account=?1 LIMIT 64")?;
+		let mut query = self.0.prepare(
+			"SELECT channel, CASE WHEN typeof(content)='text' AND length(CAST(content AS BLOB))<=8192 THEN content ELSE NULL END FROM drafts WHERE account=?1 LIMIT 64",
+		)?;
 		let rows = query.query_map([account.to_string()], |r| {
-			Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+			Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
 		})?;
 		let mut drafts = BTreeMap::new();
-		let mut bytes = 0;
+		let mut bytes: usize = 0;
 		for row in rows {
 			let (id, content) = row?;
-			bytes += content.len();
+			let Some(content) = content else {
+				return Err(StoreError::Capacity);
+			};
+			bytes = bytes.saturating_add(content.len());
 			if bytes > 2 * 1024 * 1024 || content.len() > 8192 {
 				return Err(StoreError::Capacity);
 			}
@@ -2049,19 +2085,11 @@ impl LocalStore {
 		Ok(drafts)
 	}
 	pub fn clear_history(&mut self, account: Id) -> Result<()> {
+		let account = account.to_string();
 		let transaction = self.0.transaction()?;
-		transaction.execute(
-			"DELETE FROM messages WHERE account=?1",
-			[account.to_string()],
-		)?;
-		transaction.execute(
-			"DELETE FROM channels WHERE account=?1",
-			[account.to_string()],
-		)?;
-		transaction.execute(
-			"DELETE FROM history_starts WHERE account=?1",
-			[account.to_string()],
-		)?;
+		transaction.execute("DELETE FROM messages WHERE account=?1", [&account])?;
+		transaction.execute("DELETE FROM channels WHERE account=?1", [&account])?;
+		transaction.execute("DELETE FROM history_starts WHERE account=?1", [&account])?;
 		transaction.commit()?;
 		self.0
 			.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum(64);")?;
@@ -2071,16 +2099,14 @@ impl LocalStore {
 		if ids.len() > 100 || account.0 == 0 || channel.0 == 0 || ids.iter().any(|id| id.0 == 0) {
 			return Err(StoreError::Capacity);
 		}
+		let account = account.to_string();
+		let channel = channel.to_string();
 		let transaction = self.0.transaction()?;
 		{
 			let mut statement = transaction
-				.prepare("DELETE FROM messages WHERE account=?1 AND channel=?2 AND id=?3")?;
+				.prepare_cached("DELETE FROM messages WHERE account=?1 AND channel=?2 AND id=?3")?;
 			for id in ids {
-				statement.execute(params![
-					account.to_string(),
-					channel.to_string(),
-					id.to_string()
-				])?;
+				statement.execute(params![account, channel, id.to_string()])?;
 			}
 		}
 		transaction.commit()?;
@@ -2091,7 +2117,15 @@ impl LocalStore {
 	/// Saved GIF favorites for one account, newest first. Rejected rows are skipped.
 	pub fn gif_favorites(&self, account: Id) -> Result<Vec<model::Gif>> {
 		let mut statement = self.0.prepare(
-			"SELECT id,title,url,preview,width,height FROM gif_favorites WHERE account=?1 ORDER BY position LIMIT 100",
+			"SELECT id,title,url,preview,width,height
+             FROM gif_favorites
+             WHERE account=?1
+               AND typeof(id)='text' AND length(CAST(id AS BLOB))<=64
+               AND typeof(title)='text' AND length(CAST(title AS BLOB))<=1024
+               AND typeof(url)='text' AND length(CAST(url AS BLOB))<=512
+               AND typeof(preview)='text' AND length(CAST(preview AS BLOB))<=512
+             ORDER BY position
+             LIMIT 100",
 		)?;
 		let rows = statement.query_map([account.to_string()], |row| {
 			Ok(model::Gif {
@@ -2121,16 +2155,15 @@ impl LocalStore {
 		if favorites.len() > model::MAX_GIF_FAVORITES || !favorites.iter().all(model::Gif::valid) {
 			return Err(StoreError::Capacity);
 		}
+		let account = account.to_string();
 		let transaction = self.0.transaction()?;
-		transaction.execute(
-			"DELETE FROM gif_favorites WHERE account=?1",
-			[account.to_string()],
-		)?;
-		for (position, gif) in favorites.iter().enumerate() {
-			transaction.execute(
-				"INSERT INTO gif_favorites VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-				rusqlite::params![
-					account.to_string(),
+		transaction.execute("DELETE FROM gif_favorites WHERE account=?1", [&account])?;
+		{
+			let mut insert = transaction
+				.prepare_cached("INSERT INTO gif_favorites VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
+			for (position, gif) in favorites.iter().enumerate() {
+				insert.execute(rusqlite::params![
+					account,
 					position as i64,
 					gif.id,
 					gif.title,
@@ -2138,21 +2171,23 @@ impl LocalStore {
 					gif.preview,
 					gif.width,
 					gif.height
-				],
-			)?;
+				])?;
+			}
 		}
 		transaction.commit()?;
 		Ok(())
 	}
 	/// Switcher roster, most recently used first. Damaged rows are skipped, never fatal.
 	pub fn accounts(&self) -> Result<Vec<model::SavedAccount>> {
-		Ok(self.ordered_accounts()?.0)
+		Ok(Self::ordered_accounts_from(&self.0)?.0)
 	}
 	/// Valid rows newest first, bounded, plus the IDs of every row that cannot produce a
 	/// usable account. Filtering happens before the bound, so a row the switcher could never
 	/// offer — a damaged ID or avatar written outside this client — cannot hide a real one.
-	fn ordered_accounts(&self) -> Result<(Vec<model::SavedAccount>, Vec<String>)> {
-		let mut query = self.0.prepare(
+	fn ordered_accounts_from(
+		connection: &Connection,
+	) -> Result<(Vec<model::SavedAccount>, Vec<String>)> {
+		let mut query = connection.prepare(
 			"SELECT account,name,display,avatar,discriminator,has_token FROM accounts ORDER BY touched DESC,account",
 		)?;
 		let mut rows = query.query([])?;
@@ -2160,7 +2195,7 @@ impl LocalStore {
 		let mut damaged = Vec::new();
 		while let Some(row) = rows.next()? {
 			let stored: String = row.get(0)?;
-			let account = row.get::<_, String>(0)?.parse::<Id>().ok().map(|id| {
+			let account = stored.parse::<Id>().ok().map(|id| {
 				Ok::<_, rusqlite::Error>(model::SavedAccount {
 					id,
 					name: row.get(1)?,
@@ -2208,12 +2243,10 @@ impl LocalStore {
 				account.discriminator
 			],
 		)?;
-		transaction.commit()?;
 		// Keep the newest valid rows and drop everything else, damaged rows included, so a row
 		// that cannot be offered never costs a real account its place.
-		let (keep, damaged) = self.ordered_accounts()?;
+		let (keep, damaged) = Self::ordered_accounts_from(&transaction)?;
 		let keep: std::collections::BTreeSet<Id> = keep.into_iter().map(|a| a.id).collect();
-		let transaction = self.0.transaction()?;
 		let mut pruned = Vec::new();
 		{
 			let mut query = transaction.prepare("SELECT account FROM accounts")?;
@@ -2234,6 +2267,7 @@ impl LocalStore {
 		Ok(pruned)
 	}
 	pub fn forget_account(&mut self, account: Id) -> Result<()> {
+		let account = account.to_string();
 		let transaction = self.0.transaction()?;
 		for table in [
 			"messages",
@@ -2247,10 +2281,7 @@ impl LocalStore {
 			"message_bookmarks",
 			"accounts",
 		] {
-			transaction.execute(
-				&format!("DELETE FROM {table} WHERE account=?1"),
-				[account.to_string()],
-			)?;
+			transaction.execute(&format!("DELETE FROM {table} WHERE account=?1"), [&account])?;
 		}
 		transaction.commit()?;
 		self.0
@@ -4760,6 +4791,36 @@ mod component_storage_tests {
 		assert_eq!(capped.last().unwrap().message_id, Id(13));
 		let total_bytes: usize = capped.iter().map(model::MessageBookmark::bytes).sum();
 		assert!(total_bytes <= model::bookmarks::MAX_BOOKMARKS_TOTAL_BYTES);
+	}
+
+	#[test]
+	fn rejects_oversized_tampered_rows_and_zero_presence_expiry() {
+		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		// Tampered oversized app_preferences must classify as Incompatible, not Unavailable.
+		store
+			.0
+			.execute_batch(
+				"PRAGMA ignore_check_constraints=ON;
+				 INSERT INTO app_preferences VALUES(1, printf('%.*c', 16385, 'x'));
+				 INSERT INTO theme_variant VALUES(1, printf('%.*c', 33, 'x'));
+				 INSERT INTO drafts VALUES('1', '2', printf('%.*c', 8193, 'x'));
+				 PRAGMA ignore_check_constraints=OFF;",
+			)
+			.unwrap();
+		assert_eq!(store.app_preferences(), Err(StoreError::Incompatible));
+		assert_eq!(store.theme_variant(), Err(StoreError::Incompatible));
+		assert_eq!(store.load_drafts(Id(1)), Err(StoreError::Capacity));
+
+		// Zero expiry would be silently dropped by account_presences(), so save must reject it.
+		let bad_presence = model::OwnPresence {
+			status: model::PresenceStatus::Online,
+			custom_status: "Busy".into(),
+			expires_at_ms: Some(0),
+		};
+		assert_eq!(
+			store.save_account_presence(Id(1), &bad_presence),
+			Err(StoreError::Capacity)
+		);
 	}
 }
 

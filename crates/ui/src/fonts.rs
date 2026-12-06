@@ -244,6 +244,7 @@ impl Settings {
 					colors.muted,
 				);
 				let query = self.query.trim().to_lowercase();
+				let query_ascii = query.is_ascii();
 				// `None` is the bundled default, listed first while the search is empty.
 				let matches: Vec<Option<&String>> = query
 					.is_empty()
@@ -252,7 +253,16 @@ impl Settings {
 					.chain(
 						families
 							.iter()
-							.filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+							.filter(|name| {
+								query.is_empty()
+									|| if query_ascii && name.is_ascii() {
+										name.as_bytes()
+											.windows(query.len())
+											.any(|w| w.eq_ignore_ascii_case(query.as_bytes()))
+									} else {
+										name.to_lowercase().contains(&query)
+									}
+							})
 							.map(Some),
 					)
 					.collect();

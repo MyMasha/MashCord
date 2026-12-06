@@ -158,6 +158,7 @@ impl State {
 				self.stickers.error = None;
 			}
 			Ok(_) => self.stickers.error = Some(Failure::Capacity.label()),
+			Err(e) if e.ends_session() => self.fail(e),
 			Err(e) => self.stickers.error = Some(e.label()),
 		}
 	}
@@ -169,6 +170,7 @@ impl State {
 		match result {
 			Ok(s) if s.id == id && s.valid() => self.stickers.detail = Some(s),
 			Ok(_) => self.stickers.detail_error = Some(Failure::Protocol.label()),
+			Err(e) if e.ends_session() => self.fail(e),
 			Err(e) => self.stickers.detail_error = Some(e.label()),
 		}
 	}
@@ -289,5 +291,17 @@ mod tests {
 		assert!(!state.sticker_requires_nitro(&external));
 		state.channels[0].guild = Some(Id(100));
 		assert!(state.sticker_requires_nitro(&external));
+		state.stickers.loaded = false;
+		state.stickers.loading = false;
+		assert!(state.request_sticker_packs().is_some());
+		state.apply_sticker_packs(Err(Failure::Expired));
+		assert_eq!(state.auth, AuthState::Expired);
+		assert!(!state.gateway_connected);
+		state.auth = AuthState::Authenticated;
+		state.gateway_connected = true;
+		assert!(state.request_sticker(Id(12)).is_some());
+		state.apply_sticker(Id(12), Err(Failure::Expired));
+		assert_eq!(state.auth, AuthState::Expired);
+		assert!(!state.gateway_connected);
 	}
 }

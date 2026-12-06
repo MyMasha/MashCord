@@ -81,6 +81,7 @@ pub(crate) struct Avatars {
 	#[cfg(any(test, feature = "demo"))]
 	pub hold_demo_images: bool,
 	animations: HashMap<String, Animation>,
+	animation_bytes: usize,
 	no_animations: HashSet<String>,
 	/// Animated keys whose frames were released or declined; they reload only when they would play.
 	released: HashSet<String>,
@@ -169,12 +170,13 @@ fn paint_texture(
 ) -> egui::Rect {
 	let rect = rect.round_to_pixels(ui.pixels_per_point());
 	let source = texture.resolution_vec2();
+	if source.x <= 0.0 || source.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+		return rect;
+	}
 	let image = egui::Image::new(texture).tint(tint);
 	if cover {
-		let scale = (rect.width() / source.x).max(rect.height() / source.y);
-		let uv_size = rect.size() / (source * scale);
 		image
-			.uv(egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size))
+			.uv(crate::design::cover_uv(source, rect.size()))
 			.corner_radius(egui::CornerRadius {
 				nw: radius,
 				ne: radius,
@@ -184,17 +186,10 @@ fn paint_texture(
 			.paint_at(ui, rect);
 		rect
 	} else {
-		let scale = (rect.width() / source.x).min(rect.height() / source.y);
-		let fitted = egui::Rect::from_center_size(rect.center(), source * scale);
+		let fitted = crate::design::fit_rect(rect, source);
 		image.corner_radius(radius).paint_at(ui, fitted);
 		fitted
 	}
-}
-
-/// The centred part of a `source`-sized image that covers `size` without distortion.
-pub(crate) fn cover_uv(source: egui::Vec2, size: egui::Vec2) -> egui::Rect {
-	let scale = (size.x / source.x).max(size.y / source.y);
-	egui::Rect::from_center_size(egui::pos2(0.5, 0.5), size / (source * scale))
 }
 
 /// Playback key for an animated custom emoji, or `None` when it should show its still.
@@ -263,7 +258,7 @@ impl Avatars {
 		self.effect_reloaded.clear();
 		self.media.set_animation(enabled);
 		if !enabled {
-			self.animations.clear();
+			self.clear_animations();
 			self.textures.retain(|key, (_, texture)| {
 				if key.starts_with("anim:") {
 					self.bytes -= texture.byte_size();
@@ -274,6 +269,15 @@ impl Avatars {
 			});
 			self.attempts.retain(|key, _| !key.starts_with("anim:"));
 			self.requests.retain(|key| !key.starts_with("anim:"));
+		}
+	}
+	fn clear_animations(&mut self) {
+		self.animations.clear();
+		self.animation_bytes = 0;
+	}
+	fn remove_animation(&mut self, key: &str) {
+		if let Some(removed) = self.animations.remove(key) {
+			self.animation_bytes = self.animation_bytes.saturating_sub(removed.bytes);
 		}
 	}
 	pub fn accept_animation(&mut self, key: String, frames: GifFrames) {
@@ -308,13 +312,24 @@ impl Avatars {
 			return;
 		}
 		self.released.remove(&key);
-		let total: Duration = frames.iter().map(|(delay, _)| *delay).sum();
+		let Some(total) = frames
+			.iter()
+			.try_fold(Duration::ZERO, |acc, (delay, _)| acc.checked_add(*delay))
+		else {
+			return;
+		};
 		if total.is_zero() {
 			return;
 		}
 		// Reserve the playback texture too; the shared still stays unchanged for other widgets.
-		let frame_bytes = || frames.iter().map(|(_, image)| image.pixels().len() * 4);
-		let bytes = frame_bytes().sum::<usize>() + frame_bytes().max().unwrap_or(0);
+		let (sum_bytes, max_frame_bytes) =
+			frames
+				.iter()
+				.fold((0usize, 0usize), |(sum, max), (_, img)| {
+					let b = img.pixels().len() * 4;
+					(sum + b, max.max(b))
+				});
+		let bytes = sum_bytes + max_frame_bytes;
 		let edge = if key.starts_with("effect-") {
 			EFFECT_EDGE as usize
 		} else {
@@ -328,8 +343,8 @@ impl Avatars {
 			}) {
 			return;
 		}
-		while self.animations.len() >= ANIMATIONS
-			|| self.animations.values().map(|a| a.bytes).sum::<usize>() + bytes > ANIMATION_BYTES
+		self.remove_animation(&key);
+		while self.animations.len() >= ANIMATIONS || self.animation_bytes + bytes > ANIMATION_BYTES
 		{
 			let Some(oldest) = self
 				.animations
@@ -339,8 +354,9 @@ impl Avatars {
 			else {
 				break;
 			};
-			self.animations.remove(&oldest);
+			self.remove_animation(&oldest);
 		}
+		self.animation_bytes += bytes;
 		self.animations.insert(
 			key,
 			Animation {
@@ -376,7 +392,7 @@ impl Avatars {
 			.map(|(key, _)| key.clone())
 			.collect();
 		for key in idle {
-			self.animations.remove(&key);
+			self.remove_animation(&key);
 			self.release(key);
 		}
 		if self.wanted.len() > REQUESTS {
@@ -392,7 +408,9 @@ impl Avatars {
 				}
 				*bytes -= texture.byte_size();
 				self.revision += 1;
-				self.animations.remove(key);
+				if let Some(removed) = self.animations.remove(key) {
+					self.animation_bytes = self.animation_bytes.saturating_sub(removed.bytes);
+				}
 				self.released.remove(key);
 				self.wanted.remove(key);
 				if let Some(image) = self.sources.remove(key) {
@@ -435,6 +453,12 @@ impl Avatars {
 		let now = Instant::now();
 		self.attempts
 			.retain(|_, (at, failed)| !*failed || now.duration_since(*at) < RETRY);
+		if self.attempts.len() >= ATTEMPTS {
+			// Failed ThumbHash placeholders are local decode markers and must never starve
+			// real image loads while waiting for RETRY to expire.
+			self.attempts
+				.retain(|k, (_, failed)| !(*failed && k.starts_with("thumb:")));
+		}
 		if key.len() <= 2054
 			&& self.attempts.len() < ATTEMPTS
 			&& self.requests.len() < REQUESTS
@@ -688,7 +712,9 @@ impl Avatars {
 				.min_by_key(|(_, (age, _))| *age)
 				.map(|(key, _)| key.clone())
 				.expect("texture cache over budget");
-			self.animations.remove(&oldest);
+			if let Some(removed) = self.animations.remove(&oldest) {
+				self.animation_bytes = self.animation_bytes.saturating_sub(removed.bytes);
+			}
 			if let Some(image) = self.sources.remove(&oldest) {
 				self.source_bytes = self.source_bytes.saturating_sub(image.pixels().len() * 4);
 			}
@@ -714,7 +740,13 @@ impl Avatars {
 	}
 	/// Read-only admission hint; this never queues an image request or changes recency.
 	pub(crate) fn custom_image_cached(&self, id: model::Id) -> bool {
-		self.emoji_textures.contains_key(&format!("emoji-{id}"))
+		use std::io::Write as _;
+		let mut buf = [0u8; 32];
+		let mut cursor = std::io::Cursor::new(&mut buf[..]);
+		let _ = write!(cursor, "emoji-{id}");
+		let len = cursor.position() as usize;
+		let key = std::str::from_utf8(&buf[..len]).expect("ascii key");
+		self.emoji_textures.contains_key(key)
 	}
 	pub(crate) fn unicode_image(
 		&mut self,
@@ -1107,7 +1139,10 @@ impl Avatars {
 			&& let Some(texture) = self.banner_texture(ui.ctx(), key, true, color, demo)
 		{
 			egui::Image::new(&texture)
-				.uv(cover_uv(texture.resolution_vec2(), rect.size()))
+				.uv(crate::design::cover_uv(
+					texture.resolution_vec2(),
+					rect.size(),
+				))
 				.corner_radius(corner)
 				.paint_at(ui, rect);
 		}
@@ -1389,20 +1424,41 @@ impl Avatars {
 		if hash.is_empty() || hash.len() > model::MAX_PLACEHOLDER_BYTES {
 			return false;
 		}
-		let mut key = String::with_capacity(6 + hash.len() * 2);
-		key.push_str("thumb:");
-		for byte in hash {
-			use std::fmt::Write;
-			let _ = write!(key, "{byte:02x}");
+		const HEX: &[u8; 16] = b"0123456789abcdef";
+		let mut buf = [0u8; 6 + model::MAX_PLACEHOLDER_BYTES * 2];
+		buf[..6].copy_from_slice(b"thumb:");
+		for (i, &byte) in hash.iter().enumerate() {
+			buf[6 + i * 2] = HEX[(byte >> 4) as usize];
+			buf[6 + i * 2 + 1] = HEX[(byte & 0x0f) as usize];
 		}
-		if !self.textures.contains_key(&key) {
-			if self.attempts.get(&key).is_some_and(|(_, failed)| *failed) {
+		let key = std::str::from_utf8(&buf[..6 + hash.len() * 2]).expect("ascii hex key");
+		if !self.textures.contains_key(key) {
+			if self.failed.contains(key)
+				|| self.attempts.get(key).is_some_and(|(_, failed)| *failed)
+			{
 				return false;
 			}
-			self.attempts.insert(key.clone(), (Instant::now(), false));
-			self.accept(ui.ctx(), key.clone(), crate::thumbhash::decode(hash));
+			let now = Instant::now();
+			self.attempts
+				.retain(|_, (at, failed)| !*failed || now.duration_since(*at) < RETRY);
+			if self.attempts.len() >= ATTEMPTS {
+				if let Some(evict) = self
+					.attempts
+					.iter()
+					.filter(|(k, (_, failed))| *failed && k.starts_with("thumb:"))
+					.min_by_key(|(_, (at, _))| *at)
+					.map(|(k, _)| k.clone())
+				{
+					self.attempts.remove(&evict);
+				} else {
+					return false;
+				}
+			}
+			let owned = key.to_owned();
+			self.attempts.insert(owned.clone(), (now, false));
+			self.accept(ui.ctx(), owned, crate::thumbhash::decode(hash));
 		}
-		self.paint_fitted(ui, &key, rect, radius, cover)
+		self.paint_fitted(ui, key, rect, radius, cover)
 	}
 	fn paint_fitted(
 		&mut self,
@@ -2372,7 +2428,7 @@ mod tests {
 		assert!(played.is_some() && played == frames);
 		assert!(images.take_requests().is_empty());
 		// Frames evicted by the shared pool are fetched again while the emoji stays visible.
-		images.animations.remove("anim:emoji-42");
+		images.remove_animation("anim:emoji-42");
 		assert!(images.custom_emoji(&ctx, id, true, 20.0, false).is_some());
 		assert_eq!(images.take_requests(), vec!["anim:emoji-42"]);
 
@@ -3246,8 +3302,9 @@ mod tests {
 			}
 		};
 		let retained = |images: &Avatars| {
-			(images.media.bytes() + images.animations.values().map(|a| a.bytes).sum::<usize>())
-				as f64 / (1024.0 * 1024.0)
+			let summed: usize = images.animations.values().map(|a| a.bytes).sum();
+			assert_eq!(images.animation_bytes, summed);
+			(images.media.bytes() + images.animation_bytes) as f64 / (1024.0 * 1024.0)
 		};
 		let start = rss();
 		let mut peak = (0.0f64, 0.0f64);
@@ -3431,5 +3488,69 @@ mod tests {
 			.collect();
 		avatars.accept_animation("effect-c-test".into(), frames);
 		assert!(avatars.animations.contains_key("effect-c-test"));
+	}
+
+	#[test]
+	fn invalid_thumbhashes_stay_bounded_and_do_not_starve_image_requests() {
+		let ctx = egui::Context::default();
+		let mut avatars = Avatars::default();
+		let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+		ctx.run_ui(egui::RawInput::default(), |ui| {
+			for i in 0..(ATTEMPTS + 128) as u32 {
+				let mut hash = [0xffu8; 6];
+				hash[..4].copy_from_slice(&i.to_le_bytes());
+				assert!(!avatars.paint_placeholder(ui, &hash, rect, 4, false));
+			}
+		})
+		.drop_without_applying_deltas();
+		assert!(
+			avatars.attempts.len() <= ATTEMPTS,
+			"attempts grew to {}",
+			avatars.attempts.len()
+		);
+		avatars.request("avatar-real-user".into());
+		assert_eq!(avatars.take_requests(), vec!["avatar-real-user"]);
+	}
+
+	#[test]
+	fn zero_dimensions_and_overflowing_frame_delays_are_handled_safely() {
+		let zero_uv = crate::design::cover_uv(egui::Vec2::ZERO, egui::vec2(100.0, 100.0));
+		assert!(zero_uv.min.x.is_finite() && zero_uv.max.y.is_finite());
+		let empty_uv = crate::design::cover_uv(egui::vec2(100.0, 100.0), egui::Vec2::ZERO);
+		assert!(empty_uv.min.x.is_finite() && empty_uv.max.y.is_finite());
+		assert_eq!(media::fit_edge(0, 0, 0), (1, 1));
+
+		let mut avatars = Avatars::default();
+		avatars.set_animation(true);
+		let overflow_frames: crate::avatars::GifFrames = (0..2)
+			.map(|_| {
+				(
+					Duration::MAX,
+					Arc::new(ColorImage::filled([4, 4], egui::Color32::WHITE)),
+				)
+			})
+			.collect();
+		avatars.accept_animation("anim:overflow".into(), overflow_frames);
+		assert!(!avatars.animations.contains_key("anim:overflow"));
+
+		let ctx = egui::Context::default();
+		let zero_width_gif = model::Gif {
+			id: "1".into(),
+			title: "Synthetic".into(),
+			url: "https://media.tenor.com/synthetic.gif".into(),
+			preview: "https://media.tenor.com/synthetic.gif".into(),
+			width: 0,
+			height: 200,
+		};
+		ctx.run_ui(egui::RawInput::default(), |ui| {
+			let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(120.0, 90.0));
+			avatars.paint_gif_media(ui, &zero_width_gif, rect, false);
+		})
+		.drop_without_applying_deltas();
+		let requests = avatars.take_requests();
+		assert!(
+			requests.iter().all(|req| !req.contains(":x1x")),
+			"zero-width GIF must not request a 1xH exact rendition: {requests:?}"
+		);
 	}
 }

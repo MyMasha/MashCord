@@ -153,12 +153,16 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — Multi-Stream View
+          NOTES="## MashCord ${TAG} — Audit Complet, Stabilisation & Optimisation
 
-          ### Nouveautés Multi-Stream View
-          - **Jusqu'à 4 streams simultanés** : ouvrez plusieurs partages d'écran Go Live en même temps dans un salon vocal (grille 2×1 ou 2×2 en 16:9 plein stage avec les autres participants dans la bande inférieure escamotable).
-          - **Mixeur audio multi-stream & mute individuel** : chaque stream possède son propre décodage vidéo, sa texture GPU dédiée et son contrôle de mute audio en direct sans reconnexion.
-          - **Contrôles rapides Multi-Stream** : barre \`Multi-Stream · N/4\` avec \`Grid view\` et \`Stop all\`, boutons au survol par tuile (Mute, Épingler, Fermer \`×\`), menu clic droit, badge PiP \`LIVE · N\` et prise en charge du pop-out.
+          ### Correctifs de stabilité, protocole & sécurité
+          - **Protocole & cache bornés** : correction du décodage Base64 ThumbHash, garde \`reply_deleted\` sur les sondages, bornes \`READY\` / \`Timeline::patch\` / SQLite pré-allocation et zéroïsation des clés locales et mobiles.
+          - **Réseau, Gateway & vocal/vidéo** : préservation de \`shared_presence\` sur \`RESUME\`, suppression d'un verrou tenu à travers \`.await\` dans le client REST, admission par route anti-famine, protection H.264 RTP STAP-A/FU-A, TWCC et DSP audio (\`NaN\` / boucle infinie).
+          - **Permissions & interface** : séparation du cache de permissions guilde/canal legacy \`#general\`, précédence 3 niveaux \`MANAGE_ROLES\`, correction de 4 panics de découpage UTF-8 (\`css_theme\`, \`ClearUrls\`), protection anti-explosion \`var()\` CSS, mutes de threads et états UI bloqués (forum, keybinds, paramètres serveur, toasts, viewers).
+
+          ### Performances, architecture & build Release
+          - **Optimisations mémoire & CPU** : cache \`OnceLock\` des starters d'extensions (~84× plus rapide), cache thread-local des palettes CSS/design, index O(1) des 3 953 emojis, recyclage lock-free \`rtrb\` sur le callback audio temps réel, compteurs de capacité incrémentaux O(1) et réduction massive des allocations par frame.
+          - **Consolidation architecturale & profil Release** : fusion des modules redondants (\`asset_pickers\`, \`extension_actions\`, \`extension_data\`, \`server\`, \`channel\`, \`emoji\`, \`video_codec\`, \`video_encode\`), nettoyage des dépendances inutilisées et activation de \`lto = \"thin\"\` (\`codegen-units = 8\`, \`strip = \"symbols\"\`).
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
@@ -169,10 +173,10 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --title "MashCord ${TAG} — Multi-Stream View" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --title "MashCord ${TAG} — Audit Complet, Stabilisation & Optimisation" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" release-assets/* \
-              --title "MashCord ${TAG} — Multi-Stream View" \
+              --title "MashCord ${TAG} — Audit Complet, Stabilisation & Optimisation" \
               --notes "${NOTES}" \
               --latest
           fi

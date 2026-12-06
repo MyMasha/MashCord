@@ -161,26 +161,10 @@ impl Sender {
 }
 
 fn nal_units(frame: &[u8]) -> Result<Vec<&[u8]>, &'static str> {
-	let mut starts = Vec::new();
-	let mut i = 0;
-	while i + 3 <= frame.len() {
-		let size = if frame[i..].starts_with(&[0, 0, 0, 1]) {
-			4
-		} else if frame[i..].starts_with(&[0, 0, 1]) {
-			3
-		} else {
-			i += 1;
-			continue;
-		};
-		if starts.len() >= 64 {
-			return Err("Camera frame contains too many NAL units");
-		}
-		starts.push((i, i + size));
-		i += size;
-	}
-	if starts.first().is_none_or(|s| s.0 != 0) {
-		return Err("Invalid Annex B camera frame");
-	}
+	let starts = crate::video_codec::scan_annex_b(frame, 64).map_err(|err| match err {
+		crate::video_codec::AnnexBError::TooMany => "Camera frame contains too many NAL units",
+		crate::video_codec::AnnexBError::NotAnnexB => "Invalid Annex B camera frame",
+	})?;
 	starts
 		.iter()
 		.enumerate()

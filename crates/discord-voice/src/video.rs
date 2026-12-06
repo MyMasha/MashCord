@@ -395,33 +395,18 @@ fn push(
 }
 
 fn nalus(frame: &[u8]) -> Result<Vec<&[u8]>, &'static str> {
-	let mut starts = Vec::new();
-	let mut at = 0;
-	while at + 3 <= frame.len() {
-		let size = if frame[at..].starts_with(&[0, 0, 0, 1]) {
-			4
-		} else if frame[at..].starts_with(&[0, 0, 1]) {
-			3
-		} else {
-			at += 1;
-			continue;
-		};
-		if starts.len() == MAX_FRAGMENTS {
-			return Err("H264 frame exceeds fragment limit");
-		}
-		starts.push((at, size));
-		at += size;
-	}
-	if starts.is_empty() || starts[0].0 != 0 {
-		return Err("H264 frame is not Annex-B");
-	}
+	let starts =
+		crate::video_codec::scan_annex_b(frame, MAX_FRAGMENTS).map_err(|err| match err {
+			crate::video_codec::AnnexBError::TooMany => "H264 frame exceeds fragment limit",
+			crate::video_codec::AnnexBError::NotAnnexB => "H264 frame is not Annex-B",
+		})?;
 	let mut out = Vec::with_capacity(starts.len());
-	for (index, (start, size)) in starts.iter().enumerate() {
+	for (index, &(_, nal_start)) in starts.iter().enumerate() {
 		let end = starts.get(index + 1).map_or(frame.len(), |next| next.0);
-		if start + size >= end {
+		if nal_start >= end {
 			return Err("H264 frame contains an empty NAL unit");
 		}
-		out.push(&frame[start + size..end]);
+		out.push(&frame[nal_start..end]);
 	}
 	Ok(out)
 }

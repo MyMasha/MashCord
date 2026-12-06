@@ -51,10 +51,14 @@ pub use reactions::{GuildEmojisUpdate, ReactionDelta, ReactionEmojiTarget, React
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-#[derive(Deserialize, Debug, PartialEq, Eq)]
-#[serde(try_from = "String")]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Timestamp(i128);
 impl Timestamp {
+	pub(crate) fn parse(value: &str) -> Result<Self, &'static str> {
+		time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+			.map(|t| Self(t.unix_timestamp_nanos()))
+			.map_err(|_| "Invalid service timestamp")
+	}
 	pub fn unix_ms(&self) -> Option<i64> {
 		i64::try_from(self.0 / 1_000_000).ok()
 	}
@@ -62,9 +66,22 @@ impl Timestamp {
 impl TryFrom<String> for Timestamp {
 	type Error = &'static str;
 	fn try_from(value: String) -> Result<Self, Self::Error> {
-		time::OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339)
-			.map(|t| Self(t.unix_timestamp_nanos()))
-			.map_err(|_| "Invalid service timestamp")
+		Self::parse(&value)
+	}
+}
+impl<'de> Deserialize<'de> for Timestamp {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct TimestampVisitor;
+		impl serde::de::Visitor<'_> for TimestampVisitor {
+			type Value = Timestamp;
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("an RFC 3339 timestamp string")
+			}
+			fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+				Timestamp::parse(value).map_err(E::custom)
+			}
+		}
+		deserializer.deserialize_str(TimestampVisitor)
 	}
 }
 pub const MAX_WIRE: usize = 4 * 1024 * 1024;
@@ -1053,8 +1070,9 @@ impl MessageDto {
 			.filter(|id| id.0 > 0 && id.0 < self.id.0);
 		let unsupported_reference =
 			self.message_reference.is_some() && reply_to.is_none() && !forwarded;
-		let reply_deleted =
-			reply_to.is_some() && matches!(self.referenced_message, model::Patch::Null);
+		let reply_deleted = matches!(self.kind, 19 | 23)
+			&& reply_to.is_some()
+			&& matches!(self.referenced_message, model::Patch::Null);
 		let interaction = match (self.interaction.take(), self.interaction_metadata.take()) {
 			(Some(legacy), Some(metadata)) if metadata.user.is_some() => {
 				metadata.into_model(legacy.name)
@@ -1531,6 +1549,12 @@ mod tests {
 				assert_eq!(deleted.reply_to, Some(Id(50)));
 				assert!(deleted.reply_deleted && !deleted.unsupported);
 			}
+			let mut poll_result = wire();
+			poll_result["type"] = 46.into();
+			poll_result["referenced_message"] = serde_json::Value::Null;
+			let poll_result = read(poll_result);
+			assert_eq!(poll_result.reply_to, Some(Id(50)));
+			assert!(!poll_result.reply_deleted);
 			let mut value = wire();
 			// Nested bodies are deliberately discarded, never rendered or cached as another message.
 			value["referenced_message"] = serde_json::json!({"content":"nested secret marker", "referenced_message":{"content":"nested"}});

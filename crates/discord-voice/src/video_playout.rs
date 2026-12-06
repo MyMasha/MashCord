@@ -114,7 +114,7 @@ impl Playout {
 		self.stats.depth = self.stats.depth.max(self.queue.len() as u64);
 		Ok(())
 	}
-	pub fn deadline(&self) -> Option<Instant> {
+	fn deadline_at(&self, now: Instant) -> Option<Instant> {
 		let lead = if self.lead.is_zero() {
 			DECODE_LEAD
 		} else {
@@ -124,16 +124,17 @@ impl Playout {
 			pending
 				.presentation
 				.as_ref()
-				.map_or(pending.deadline, |stamp| {
-					stamp.decode_deadline(Instant::now(), lead)
-				})
+				.map_or(pending.deadline, |stamp| stamp.decode_deadline(now, lead))
 		})
+	}
+	pub fn deadline(&self) -> Option<Instant> {
+		self.deadline_at(Instant::now())
 	}
 	pub fn pop_timed(
 		&mut self,
 		now: Instant,
 	) -> Result<Option<(Encoded, Option<Presentation>)>, u64> {
-		let Some(due) = self.deadline() else {
+		let Some(due) = self.deadline_at(now) else {
 			return Ok(None);
 		};
 		if now < due {
@@ -229,6 +230,22 @@ mod tests {
 		assert!(
 			queue
 				.pop_timed(now + Duration::from_millis(133))
+				.unwrap()
+				.is_some()
+		);
+		// Once feedback ages past the 2-second freshness window at `now`, pop_timed must not
+		// apply the stale audio offset via wall-clock Instant::now().
+		let later = now + Duration::from_secs(3);
+		queue
+			.push_presented(
+				frame(1),
+				later,
+				clock.stamp(later + Duration::from_millis(100)),
+			)
+			.unwrap();
+		assert!(
+			queue
+				.pop_timed(later + Duration::from_millis(60))
 				.unwrap()
 				.is_some()
 		);

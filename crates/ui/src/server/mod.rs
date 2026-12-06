@@ -1,0 +1,10 @@
+//! Server management, moderation, settings, roles, invites, and context menu views.
+pub(crate) mod admin;
+pub(crate) mod audit_log;
+pub(crate) mod integrations;
+pub(crate) mod invites;
+pub(crate) mod menu;
+pub(crate) mod notifications;
+pub(crate) mod roles;
+pub(crate) mod settings;
+pub(crate) mod stickers;

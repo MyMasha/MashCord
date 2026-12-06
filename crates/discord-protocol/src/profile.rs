@@ -151,7 +151,11 @@ pub fn apply_board_games(
 	if games.limited {
 		return Err(DecodeError);
 	}
-	let Some(board) = profile.board.as_mut() else {
+	if profile.board.is_none() {
+		return Ok(());
+	}
+	let mut candidate = profile.clone();
+	let Some(board) = candidate.board.as_mut() else {
 		return Ok(());
 	};
 	for game in games.items {
@@ -180,9 +184,10 @@ pub fn apply_board_games(
 			entry.cover = cover.clone();
 		}
 	}
-	if !profile.valid() {
+	if !candidate.valid() {
 		return Err(DecodeError);
 	}
+	*profile = candidate;
 	Ok(())
 }
 #[derive(Deserialize)]
@@ -308,19 +313,19 @@ impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for Small<T, N> 
 		deserializer.deserialize_any(Items::<T, N>(std::marker::PhantomData))
 	}
 }
-fn text(value: String, chars: usize, limited: &mut bool) -> String {
-	let end = value
-		.char_indices()
-		.nth(chars)
-		.map_or(value.len(), |(index, _)| index);
-	*limited |= end < value.len();
-	value[..end].to_owned()
+fn text(mut value: String, chars: usize, limited: &mut bool) -> String {
+	if let Some((end, _)) = value.char_indices().nth(chars) {
+		*limited = true;
+		value.truncate(end);
+		value.shrink_to_fit();
+	}
+	value
 }
 fn hash(value: Option<String>) -> Option<String> {
 	value.filter(|s| model::valid_avatar_hash(s))
 }
 fn timestamp(value: Option<String>) -> Option<String> {
-	value.filter(|s| s.len() <= 64 && crate::Timestamp::try_from(s.clone()).is_ok())
+	value.filter(|s| s.len() <= 64 && crate::Timestamp::parse(s).is_ok())
 }
 pub fn decode_profile(
 	bytes: &[u8],
@@ -746,5 +751,18 @@ mod tests {
 			.unwrap()
 			.limited
 		);
+		let mut capped = decode_profile(
+			br#"{"user":{"id":"1","username":"User"},"widgets":[{"data":{"type":"current_games","games":[{"game_id":"2"}]}}]}"#,
+			None,
+			true,
+		)
+		.unwrap();
+		capped.bio = "a".repeat(model::MAX_PROFILE_BYTES);
+		assert!(!capped.valid());
+		assert!(
+			apply_board_games(&mut capped, br#"[{"id":"2","name":"Synthetic"}]"#, &[Id(2)])
+				.is_err()
+		);
+		assert!(capped.board.as_ref().unwrap()[0].games[0].name.is_none());
 	}
 }

@@ -83,6 +83,9 @@ impl Startup {
 			return;
 		}
 		self.poll(view);
+		if self.pending.is_some() {
+			return;
+		}
 		let disable = std::mem::take(&mut view.startup_disable_requested);
 		let desired = if disable {
 			Settings::default()
@@ -92,7 +95,7 @@ impl Startup {
 				minimized: view.startup_enabled && view.startup_minimized,
 			}
 		};
-		if self.pending.is_none() && (disable || desired != self.saved) {
+		if disable || desired != self.saved {
 			self.begin(ctx, runtime, view, Some(desired));
 		}
 	}

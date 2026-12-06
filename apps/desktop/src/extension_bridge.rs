@@ -133,7 +133,7 @@ enum ReactiveEvent {
 impl ReactiveEvent {
 	fn available(&self, state: &State) -> bool {
 		match self {
-			Self::Message(_) => crate::extension_events::available(state),
+			Self::Message(_) => crate::extension_data::events::available(state),
 			Self::App(_) | Self::ActionResult(_) => crate::extension_app::available(state),
 		}
 	}
@@ -192,8 +192,8 @@ pub struct Bridge {
 	app_key: Option<crate::extension_app::ChangeKey>,
 	extended_key: Option<u64>,
 	app_context_changed: bool,
-	data_changes: crate::extension_data_events::Changes,
-	data_key: Option<crate::extension_data_events::DataKey>,
+	data_changes: crate::extension_data::data_events::Changes,
+	data_key: Option<crate::extension_data::data_events::DataKey>,
 	connection_observed: bool,
 	connection_interrupted: bool,
 	ticks: BTreeMap<String, TickSchedule>,
@@ -265,7 +265,7 @@ impl Bridge {
 			.unwrap_or_default();
 	}
 
-	pub fn data_changed(&mut self, mut changes: crate::extension_data_events::Changes) {
+	pub fn data_changed(&mut self, mut changes: crate::extension_data::data_events::Changes) {
 		if let Some(connected) = changes.connection() {
 			self.observe_connection(connected, &mut changes);
 		}
@@ -274,7 +274,7 @@ impl Bridge {
 	fn observe_connection(
 		&mut self,
 		connected: bool,
-		changes: &mut crate::extension_data_events::Changes,
+		changes: &mut crate::extension_data::data_events::Changes,
 	) {
 		if connected {
 			if self.connection_interrupted {
@@ -335,7 +335,7 @@ impl Bridge {
 			self.data_key = None;
 			return;
 		}
-		let data_key = crate::extension_data_events::DataKey::capture(state);
+		let data_key = crate::extension_data::data_events::DataKey::capture(state);
 		if let Some(old) = &self.data_key {
 			self.data_changes.merge(data_key.changed(old));
 		}
@@ -439,7 +439,7 @@ impl Bridge {
 	}
 	pub fn has_message_events(&self, state: &State) -> bool {
 		self.installed.iter().any(|entry| self.subscribes(entry))
-			&& crate::extension_events::available(state)
+			&& crate::extension_data::events::available(state)
 			&& self.scope_current(state)
 	}
 	pub fn message_event(&mut self, state: &State, event: MessageEvent) {
@@ -490,7 +490,7 @@ impl Bridge {
 						!available
 							|| !context.is_current(state)
 							|| input.message_event.is_some()
-								&& !crate::extension_events::available(state)
+								&& !crate::extension_data::events::available(state)
 							|| input.app_event.is_some() && !crate::extension_app::available(state)
 					})
 		}) && let Some(host) = &mut self.host
@@ -506,26 +506,37 @@ impl Bridge {
 	pub fn logout(&mut self, ctx: &egui::Context) -> Result<(), String> {
 		self.message_events.clear();
 		self.app_key = None;
+		self.extended_key = None;
 		self.app_context_changed = false;
 		self.data_changes = Default::default();
 		self.data_key = None;
 		self.connection_observed = false;
 		self.connection_interrupted = false;
+		for entry in &mut self.installed {
+			entry.preserve_deleted_messages = false;
+			entry.image_sharing = false;
+			entry.rich_presence = None;
+			entry.interface_tweaks.clear();
+		}
+		self.rich_presence_changed = true;
 		self.picker = None;
 		self.theme_picker = None;
 		self.theme_preview = None;
+		self.ticks.clear();
+		self.transitions.clear();
 		self.pending
 			.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
+		let previous_scope = self.scope.take();
 		if let Some(host) = &mut self.host {
 			host.cancel();
-			if let Some((generation, Some(_))) = &self.scope {
+			if let Some((generation, Some(_))) = previous_scope {
 				let token = host.submit(Job::Logout, ctx)?;
 				self.pending.insert(
 					token,
 					Pending {
 						catalog: false,
 						theme_save: false,
-						generation: *generation,
+						generation,
 						cleanup: true,
 						reconcile: false,
 						preview: None,
@@ -599,7 +610,7 @@ impl Bridge {
 				.is_some_and(|(_, input, context)| {
 					!context.is_current(state)
 						|| input.message_event.is_some()
-							&& !crate::extension_events::available(state)
+							&& !crate::extension_data::events::available(state)
 				})
 		}) {
 			self.host.as_mut().unwrap().cancel();
@@ -2016,7 +2027,7 @@ mod tests {
 				freshness: model::Freshness::Fresh,
 			}),
 		};
-		let changes = crate::extension_data_events::Changes::capture(&state, &envelope);
+		let changes = crate::extension_data::data_events::Changes::capture(&state, &envelope);
 		bridge.data_changed(changes);
 		bridge.app_events(&state, &messaging);
 		assert_eq!(bridge.message_events.len(), 1);

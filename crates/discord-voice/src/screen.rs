@@ -765,28 +765,29 @@ pub(super) fn preview_frame(frame: &RawFrame) -> Result<image::RgbaImage, &'stat
 	Ok(image)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(test, not(target_os = "linux")))]
 fn preview_frame_scaled(frame: &RawFrame) -> Result<image::RgbaImage, &'static str> {
 	let _ = validate_frame(frame)?;
 	let step = ((frame.width.div_ceil(640)).max(frame.height.div_ceil(360))).max(1);
 	if step == 1 {
 		return preview_frame(frame);
 	}
-	let dst_w = (frame.width / step).max(1);
-	let dst_h = (frame.height / step).max(1);
-	let step_usize = step as usize;
-	let area = (step_usize * step_usize) as u32;
+	let step_x = step.min(frame.width) as usize;
+	let step_y = step.min(frame.height) as usize;
+	let dst_w = frame.width / step_x as u32;
+	let dst_h = frame.height / step_y as u32;
+	let area = (step_x * step_y) as u32;
 	let half = area / 2;
 	let mut image = image::RgbaImage::new(dst_w, dst_h);
 	for (dy, row) in image.chunks_mut(dst_w as usize * 4).enumerate() {
-		let y_base = dy * step_usize;
+		let y_base = dy * step_y;
 		let (dst_pixels, _) = row.as_chunks_mut::<4>();
 		for (dx, dst) in dst_pixels.iter_mut().enumerate() {
-			let x_base = dx * step_usize * 4;
+			let x_base = dx * step_x * 4;
 			let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
-			for sy in 0..step_usize {
+			for sy in 0..step_y {
 				let src_row = &frame.data[(y_base + sy) * frame.stride + x_base..];
-				for sx in 0..step_usize {
+				for sx in 0..step_x {
 					let o = sx * 4;
 					b += u32::from(src_row[o]);
 					g += u32::from(src_row[o + 1]);
@@ -907,6 +908,9 @@ mod tests {
 			let preview = preview_frame(&frame).unwrap();
 			assert_eq!((preview.width(), preview.height()), (width, height));
 			assert_eq!(preview.as_raw().len(), width as usize * height as usize * 4);
+			let scaled = preview_frame_scaled(&frame).unwrap();
+			assert!(scaled.width() >= 1 && scaled.width() <= 640);
+			assert!(scaled.height() >= 1 && scaled.height() <= 360);
 		}
 		assert!(
 			preview_frame(&RawFrame {

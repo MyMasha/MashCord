@@ -1,5 +1,5 @@
 //! Forum post menus share the bounded channel action worker and local favorites.
-use crate::{channel_menu::row, design, dialog, shortcuts::ShortcutView, user_menu};
+use crate::{channel::menu::row, design, dialog, shortcuts::ShortcutView, user_menu};
 use client_core::{
 	Command, State,
 	channel_actions::{Action, Mute},
@@ -518,14 +518,16 @@ impl PostMenu {
 							crate::i18n::translate("post-menu-show-title")
 						),
 					);
-					dialog::input(
+					let input = dialog::input(
 						ui,
 						egui::TextEdit::singleline(&mut editor.name)
 							.align(egui::Align2::LEFT_CENTER)
 							.char_limit(100),
 					)
 					.labelled_by(label.id);
-					editor.name.shrink_to_fit();
+					if input.changed() {
+						editor.name.shrink_to_fit();
+					}
 				}
 				if !allowed {
 					dialog::notice(

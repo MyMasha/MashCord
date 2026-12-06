@@ -24,12 +24,7 @@ mod categories;
 pub use categories::debug_thread_navigation_check;
 #[cfg(feature = "demo")]
 pub use timeline::debug_unread_navigation_check;
-mod channel_browser;
-mod channel_marks;
-mod channel_menu;
-mod channel_permissions;
-#[cfg(test)]
-mod channel_welcome_tests;
+mod channel;
 mod components;
 mod composer_text;
 pub mod composer_tools;
@@ -41,13 +36,9 @@ pub mod css_theme;
 pub mod custom_css_ui;
 pub mod design;
 mod embeds;
-mod extension_account_actions;
 mod extension_actions;
-mod extension_admin_actions;
 mod extension_app;
-mod extension_server_actions;
 mod extensions_ui;
-mod interface_tweaks;
 mod new_message;
 pub mod proxy_auth;
 mod rich_presence;
@@ -55,16 +46,12 @@ mod theme_editor;
 mod thread_create;
 pub use extensions_ui::{ExtensionContext, ExtensionEntry, ExtensionRequest, ExtensionUi};
 pub mod emoji;
-mod emoji_details;
-mod emoji_picker;
-mod emoticons;
 pub mod fonts;
 pub mod i18n;
 #[cfg(all(debug_assertions, feature = "demo"))]
 pub fn debug_channel_creation(state: client_core::State) {
-	channel_menu::debug_creation(state);
+	channel::menu::debug_creation(state);
 }
-mod channel_pill;
 mod formatting;
 mod forum;
 mod forum_settings;
@@ -79,7 +66,6 @@ pub mod inspect_tools;
 mod invites;
 pub mod local_time;
 mod markdown;
-mod member_search;
 mod mentions;
 pub mod message_logger_ui;
 mod messaging_permissions;
@@ -121,23 +107,11 @@ mod search;
 #[cfg(test)]
 mod search_navigation_tests;
 pub mod select;
-mod server_admin;
-mod server_audit_log;
-mod server_integrations;
-mod server_invite;
-mod server_invites;
-mod server_menu;
-#[cfg(test)]
-mod server_notification_tests;
-mod server_notifications;
-mod server_roles;
-mod server_settings;
-mod server_stickers;
+mod server;
 mod settings;
 mod setup;
 mod shortcuts;
 mod skeleton;
-mod slowmode;
 mod spotify_bar;
 mod switcher;
 mod text_menu;
@@ -333,9 +307,9 @@ pub struct MessagingUi {
 	pub own_presence_changed: bool,
 	pub own_presence_status: &'static str,
 	group_menu: group_menu::GroupMenu,
-	server_menu: server_menu::ServerMenu,
-	channel_menu: channel_menu::ChannelMenu,
-	channel_browser: channel_browser::ChannelBrowser,
+	server_menu: server::menu::ServerMenu,
+	channel_menu: channel::menu::ChannelMenu,
+	channel_browser: channel::browser::ChannelBrowser,
 	pub channel_preferences: model::ChannelPreferences,
 	pub channel_preferences_changed: bool,
 	pub channel_preferences_loaded: bool,
@@ -362,7 +336,7 @@ pub struct MessagingUi {
 	pub(crate) split_view: split_view::SplitViewUi,
 	pending_split_thread: Option<Id>,
 	settings: settings::Settings,
-	server_settings: server_settings::Editor,
+	server_settings: server::settings::Editor,
 	server_icon_sequence: u64,
 	server_emoji_sequence: u64,
 	server_sticker_sequence: u64,
@@ -703,9 +677,9 @@ pub struct MessagingUi {
 	timestamp_picker: timestamp_picker::Picker,
 	slash_commands: slash_commands::Menu,
 	slash_direct: Option<slash_builtin::PendingMessage>,
-	mention_lookup: member_search::Search,
-	emoji_picker: emoji_picker::Picker,
-	reaction_picker: emoji_picker::Picker,
+	mention_lookup: mentions::MemberSearch,
+	emoji_picker: emoji::picker::Picker,
+	reaction_picker: emoji::picker::Picker,
 	/// Set when the user picks a theme preset; the host persists it.
 	pub theme_variant_changed: Option<design::Variant>,
 	pub primary_color: Option<[u8; 3]>,
@@ -951,6 +925,36 @@ impl MessagingUi {
 			Err(error) => self.toasts.push(design::Level::Error, error),
 		}
 	}
+	fn open_profile_media(
+		&mut self,
+		generation: u64,
+		media: model::EmbedMedia,
+		filename_stem: &str,
+		description: String,
+		floor: attachments::Floor,
+	) {
+		let ext = media
+			.url
+			.as_deref()
+			.and_then(|u| u.split('?').next()?.rsplit_once('.').map(|(_, ext)| ext))
+			.unwrap_or("png");
+		self.profile_image = Some(ProfileImage {
+			generation,
+			attachment: model::Attachment {
+				id: Id(0),
+				filename: format!("{filename_stem}.{ext}"),
+				description: Some(description),
+				content_type: Some(format!("image/{ext}")),
+				size: 0,
+				media,
+				spoiler: false,
+				duration_ms: None,
+				waveform: Vec::new(),
+			},
+			floor,
+		});
+		self.profile.close();
+	}
 	#[allow(clippy::too_many_arguments)]
 	fn open_hd_image(
 		&mut self,
@@ -962,32 +966,18 @@ impl MessagingUi {
 		height: u32,
 		floor: attachments::Floor,
 	) {
-		let ext = url
-			.split('?')
-			.next()
-			.and_then(|base| base.rsplit_once('.').map(|(_, ext)| ext))
-			.unwrap_or("png");
-		self.profile_image = Some(ProfileImage {
+		self.open_profile_media(
 			generation,
-			attachment: model::Attachment {
-				id: Id(0),
-				filename: format!("{filename}.{ext}"),
-				description: Some(description),
-				content_type: Some(format!("image/{ext}")),
-				size: 0,
-				media: model::EmbedMedia {
-					url: Some(url),
-					width,
-					height,
-					..Default::default()
-				},
-				spoiler: false,
-				duration_ms: None,
-				waveform: Vec::new(),
+			model::EmbedMedia {
+				url: Some(url),
+				width,
+				height,
+				..Default::default()
 			},
+			&filename,
+			description,
 			floor,
-		});
-		self.profile.close();
+		);
 	}
 	fn queue_chat_export(
 		&mut self,
@@ -2361,9 +2351,11 @@ impl MessagingUi {
 					};
 					match slot {
 						Some(model::MemberSlot::Group(id)) => {
-							let name = match id.as_str() {
-								"online" => language.text("status-online"),
-								"offline" => language.text("status-offline"),
+							let name: std::borrow::Cow<'_, str> = match id.as_str() {
+								"online" => std::borrow::Cow::Owned(language.text("status-online")),
+								"offline" => {
+									std::borrow::Cow::Owned(language.text("status-offline"))
+								}
 								_ => {
 									let role = id.parse::<u64>().ok().and_then(|role_id| {
 										guild.and_then(|guild| {
@@ -2373,18 +2365,20 @@ impl MessagingUi {
 										})
 									});
 									match role {
-										Some(role) if !role.name.is_empty() => role.name.clone(),
-										_ => language.text("role"),
+										Some(role) if !role.name.is_empty() => {
+											std::borrow::Cow::Borrowed(role.name.as_str())
+										}
+										_ => std::borrow::Cow::Owned(language.text("role")),
 									}
 								}
 							};
-							let text = list
+							let text: std::borrow::Cow<'_, str> = list
 								.groups
 								.iter()
 								.find(|(group_id, _)| group_id == id)
 								.map(|(_, count)| *count)
 								.or_else(|| thread_rows.as_ref().and_then(|rows| rows[index].1))
-								.map(|count| format!("{name} - {count}"))
+								.map(|count| std::borrow::Cow::Owned(format!("{name} - {count}")))
 								.unwrap_or(name);
 							let (rect, _) = ui.allocate_exact_size(
 								egui::vec2(ui.available_width(), MEMBER_ROW),
@@ -2412,7 +2406,7 @@ impl MessagingUi {
 									))
 									.truncate(),
 								)
-								.on_hover_text(&text);
+								.on_hover_text(text.as_ref());
 						}
 						Some(model::MemberSlot::Person(member)) => {
 							let name = member
@@ -2424,7 +2418,6 @@ impl MessagingUi {
 								profiles::member_presence(state, member, guild);
 							let subtitle = profiles::subtitle(custom, activities);
 							let in_voice = voice_users.contains(&member.user.id);
-							let voice_label = in_voice.then(|| language.text("member-in-voice"));
 							let online =
 								status.is_some_and(|s| matches!(s, "online" | "idle" | "dnd"));
 							let (rect, response) = ui.allocate_exact_size(
@@ -2432,6 +2425,8 @@ impl MessagingUi {
 								egui::Sense::click(),
 							);
 							response.widget_info(|| {
+								let voice_label =
+									in_voice.then(|| language.text("member-in-voice"));
 								egui::WidgetInfo::labeled(
 									egui::Role::Button,
 									true,
@@ -3006,7 +3001,7 @@ impl MessagingUi {
 			));
 			match art {
 				Ok(texture) => {
-					let uv = avatars::cover_uv(texture.resolution_vec2(), frame.size());
+					let uv = design::cover_uv(texture.resolution_vec2(), frame.size());
 					listed.set(
 						under_list,
 						egui::Shape::image(texture.id(), frame, uv, egui::Color32::WHITE),
@@ -3681,12 +3676,14 @@ impl MessagingUi {
 					self.pins_anchor =
 						(self.search.open && self.search.pins()).then_some(pins.rect);
 					let (inbox_unreads, inbox_mentions) = inbox::unread_summary(state);
-					let inbox_label = if inbox_mentions > 0 {
-						format!("Inbox ({inbox_unreads} unread, {inbox_mentions} mentions)")
+					let inbox_label: std::borrow::Cow<'static, str> = if inbox_mentions > 0 {
+						std::borrow::Cow::Owned(format!(
+							"Inbox ({inbox_unreads} unread, {inbox_mentions} mentions)"
+						))
 					} else if inbox_unreads > 0 {
-						format!("Inbox ({inbox_unreads} unread)")
+						std::borrow::Cow::Owned(format!("Inbox ({inbox_unreads} unread)"))
 					} else {
-						"Inbox".to_owned()
+						std::borrow::Cow::Borrowed("Inbox")
 					};
 					let inbox_btn =
 						icons::toggle(ui, icons::Icon::Inbox, 32.0, self.inbox.open, &inbox_label);
@@ -3713,10 +3710,12 @@ impl MessagingUi {
 						.is_enabled(model::PowerModuleId::MessageLogger)
 					{
 						let unread_ghosts = state.message_logger.unread_ghost_pings();
-						let label = if unread_ghosts > 0 {
-							format!("Message Logs ({unread_ghosts} ghost ping)")
+						let label: std::borrow::Cow<'static, str> = if unread_ghosts > 0 {
+							std::borrow::Cow::Owned(format!(
+								"Message Logs ({unread_ghosts} ghost ping)"
+							))
 						} else {
-							"Message Logs (Ctrl+Shift+L)".to_owned()
+							std::borrow::Cow::Borrowed("Message Logs (Ctrl+Shift+L)")
 						};
 						let logs_btn = icons::toggle(
 							ui,
@@ -4436,7 +4435,7 @@ impl MessagingUi {
 			let raw_draft = state.drafts.get(&channel).map_or("", String::as_str);
 			let (raw_effective, _) = model::message_options::content(raw_draft);
 			let mut preview_text = if self.convert_emoticons {
-				emoticons::convert(raw_effective)
+				emoji::emoticons::convert(raw_effective)
 			} else {
 				raw_effective.to_owned()
 			};
@@ -4714,7 +4713,7 @@ impl MessagingUi {
 		let max_content = state.content_limit();
 		let split_limit = split_module.then(|| composer_tools::split_composer_limit(max_content));
 		let composer_max_content = split_limit.unwrap_or(max_content);
-		emoji_picker::set_content_limit(composer_max_content);
+		emoji::picker::set_content_limit(composer_max_content);
 		let new_content_valid = model::message_options::valid(
 			composer_content,
 			composer_max_content,
@@ -5024,15 +5023,15 @@ impl MessagingUi {
                             self.reaction_picker.dismiss(state, commands);
                         }
                         let pick = match pick {
-                            Some(emoji_picker::Pick::Insert(text)) => Some(text),
-                            Some(emoji_picker::Pick::React(_, _) | emoji_picker::Pick::Choose(_)) => None,
-                            Some(emoji_picker::Pick::Sticker(sticker)) => {
+                            Some(emoji::picker::Pick::Insert(text)) => Some(text),
+                            Some(emoji::picker::Pick::React(_, _) | emoji::picker::Pick::Choose(_)) => None,
+                            Some(emoji::picker::Pick::Sticker(sticker)) => {
                                 if editing_here { state.status = "Finish or cancel the edit before sending a sticker."; }
                                 else if self.upload_busy { state.status = "Wait for the upload before sending a sticker."; }
                                 else if let Some(command) = state.prepare_sticker_send(&sticker) { self.timeline.follow_latest(state); commands.push(command); }
                                 None
                             },
-                            Some(emoji_picker::Pick::Send(url)) => {
+                            Some(emoji::picker::Pick::Send(url)) => {
                                 if editing_here {
                                     state.status = "Finish or cancel the edit before sending a GIF.";
                                 } else if self.upload_busy || !state.can_send(channel) {
@@ -5129,7 +5128,7 @@ impl MessagingUi {
                             let mut edit_state =
                                 egui::text_edit::TextEditState::load(ctx, composer_id).unwrap_or_default();
                             let range = edit_state.cursor.char_range();
-                            if let Some(cursor) = emoji_picker::insert(draft, &pick, range, remaining, editing_here) {
+                            if let Some(cursor) = emoji::picker::insert(draft, &pick, range, remaining, editing_here) {
                                 edit_state
                                     .cursor
                                     .set_char_range(Some(egui::text::CCursorRange::one(
@@ -5165,7 +5164,7 @@ impl MessagingUi {
 						if mention_enabled
 							&& let Some(cursor) = cursor
 							&& let Some(cursor) =
-								emoji_picker::complete_shortcode(draft, cursor, remaining, editing_here)
+								emoji::picker::complete_shortcode(draft, cursor, remaining, editing_here)
 						{
 							let mut edit_state = egui::text_edit::TextEditState::load(ctx, composer_id)
 								.unwrap_or_default();
@@ -5422,7 +5421,7 @@ impl MessagingUi {
                                     self.deleting = Some((*edit_channel, *message));
                                 } else if state.freshness == Freshness::Fresh
                                     && let Some(command) = state.prepare_edit(*edit_channel, *message,
-                                        if self.convert_emoticons { emoticons::convert(content) } else { content.clone() })
+                                        if self.convert_emoticons { emoji::emoticons::convert(content) } else { content.clone() })
                                 {
                                     if let Command::Edit { content: submitted, .. } = &command {
                                         self.edit_sent = Some(SubmittedEdit {
@@ -5654,7 +5653,7 @@ impl MessagingUi {
 				.is_some_and(|c| !c.is_whitespace());
 		let token = mentions::user_mention_token(user_id);
 		let token = if glue { format!(" {token}") } else { token };
-		let Some(cursor) = emoji_picker::insert(draft, &token, range, remaining, editing) else {
+		let Some(cursor) = emoji::picker::insert(draft, &token, range, remaining, editing) else {
 			return Some(MentionWrite::DidNotFit);
 		};
 		edit_state
@@ -5771,53 +5770,25 @@ impl MessagingUi {
 				points,
 				grid,
 			} => {
-				let ext = media
-					.url
-					.as_deref()
-					.and_then(|u| u.split('?').next()?.rsplit_once('.').map(|(_, ext)| ext))
-					.unwrap_or("png");
-				self.profile_image = Some(ProfileImage {
-					generation: state.generation,
-					attachment: model::Attachment {
-						id: Id(0),
-						filename: format!("avatar.{ext}"),
-						description: Some(format!("{}’s profile picture", user.name)),
-						content_type: Some(format!("image/{ext}")),
-						size: 0,
-						media,
-						spoiler: false,
-						duration_ms: None,
-						waveform: Vec::new(),
-					},
-					floor: attachments::Floor::Thumbnail(attachments::Thumbnail {
+				self.open_profile_media(
+					state.generation,
+					media,
+					"avatar",
+					format!("{}’s profile picture", user.name),
+					attachments::Floor::Thumbnail(attachments::Thumbnail {
 						longest_side_points: points,
 						grid,
 					}),
-				});
-				self.profile.close();
+				);
 			}
 			profiles::Action::Banner(media) => {
-				let ext = media
-					.url
-					.as_deref()
-					.and_then(|u| u.split('?').next()?.rsplit_once('.').map(|(_, ext)| ext))
-					.unwrap_or("png");
-				self.profile_image = Some(ProfileImage {
-					generation: state.generation,
-					attachment: model::Attachment {
-						id: Id(0),
-						filename: format!("banner.{ext}"),
-						description: Some(format!("{}’s banner", user.name)),
-						content_type: Some(format!("image/{ext}")),
-						size: 0,
-						media,
-						spoiler: false,
-						duration_ms: None,
-						waveform: Vec::new(),
-					},
-					floor: attachments::Floor::Fit,
-				});
-				self.profile.close();
+				self.open_profile_media(
+					state.generation,
+					media,
+					"banner",
+					format!("{}’s banner", user.name),
+					attachments::Floor::Fit,
+				);
 			}
 			profiles::Action::AddFriend(id) => {
 				if let Some(command) = state.add_profile_friend(id) {
@@ -6087,7 +6058,7 @@ impl MessagingUi {
 	/// Draws one frame of the signed-in client and returns the commands it produced for the
 	/// service layer.
 	pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State) -> Vec<Command> {
-		interface_tweaks::publish(ui.ctx(), &self.interface_tweaks);
+		power_modules::publish_tweaks(ui.ctx(), &self.interface_tweaks);
 		self.sync_power_modules_runtime(ui.ctx());
 		if !self.screen.sharing {
 			self.streamer_mode_stream_dismissed = false;
@@ -6717,51 +6688,47 @@ impl MessagingUi {
 		if let Some(guild) = self.server_menu.message_logs_requested.take() {
 			self.message_logger_modal.open_for_guild(guild);
 		}
-		if let Some(guild_id) = self.server_menu.view_icon_requested.take()
-			&& let Some(guild) = state.guild(guild_id)
-			&& let Some(hash) = guild
-				.icon
-				.as_deref()
+		for (guild_id, kind, path, label, height) in [
+			(
+				self.server_menu.view_icon_requested.take(),
+				true,
+				"icons",
+				"icon",
+				2048u32,
+			),
+			(
+				self.server_menu.view_banner_requested.take(),
+				false,
+				"banners",
+				"banner",
+				1024u32,
+			),
+		] {
+			if let Some(guild_id) = guild_id
+				&& let Some(guild) = state.guild(guild_id)
+				&& let Some(hash) = (if kind {
+					guild.icon.as_deref()
+				} else {
+					guild.banner.as_deref()
+				})
 				.filter(|hash| model::valid_avatar_hash(hash))
-		{
-			let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-			let url = format!(
-				"https://cdn.discordapp.com/icons/{}/{hash}.{ext}?size=2048",
-				guild.id
-			);
-			let name = guild.name.clone();
-			self.open_hd_image(
-				state.generation,
-				format!("server-icon-{}", guild.id),
-				format!("{name}’s server icon"),
-				url,
-				2048,
-				2048,
-				attachments::Floor::Fit,
-			);
-		}
-		if let Some(guild_id) = self.server_menu.view_banner_requested.take()
-			&& let Some(guild) = state.guild(guild_id)
-			&& let Some(hash) = guild
-				.banner
-				.as_deref()
-				.filter(|hash| model::valid_avatar_hash(hash))
-		{
-			let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-			let url = format!(
-				"https://cdn.discordapp.com/banners/{}/{hash}.{ext}?size=2048",
-				guild.id
-			);
-			let name = guild.name.clone();
-			self.open_hd_image(
-				state.generation,
-				format!("server-banner-{}", guild.id),
-				format!("{name}’s server banner"),
-				url,
-				2048,
-				1024,
-				attachments::Floor::Fit,
-			);
+			{
+				let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+				let url = format!(
+					"https://cdn.discordapp.com/{path}/{}/{hash}.{ext}?size=2048",
+					guild.id
+				);
+				let name = guild.name.as_str();
+				self.open_hd_image(
+					state.generation,
+					format!("server-{label}-{}", guild.id),
+					format!("{name}’s server {label}"),
+					url,
+					2048,
+					height,
+					attachments::Floor::Fit,
+				);
+			}
 		}
 		if let Some((channel_id, format)) = self
 			.channel_menu
@@ -13241,7 +13208,7 @@ pub fn debug_image_sharing(state: &mut State) -> (Vec<model::ImageShare>, String
 	let mut view = MessagingUi::default();
 	let mut commands = Vec::new();
 	let picked = mentions::debug_image_completion(state);
-	assert_eq!(picked, emoji_picker::debug_fallback_choice(state));
+	assert_eq!(picked, emoji::picker::debug_fallback_choice(state));
 	let sticker = model::ImageShare::Sticker {
 		id: Id(9201),
 		format_type: 1,
@@ -13483,7 +13450,7 @@ pub fn debug_pr565(mut state: State, mut user: model::User) {
 		view.profile_image.is_some(),
 		"webhook avatar still opens its image"
 	);
-	emoji_picker::debug_gif_retry(&mut state);
+	emoji::picker::debug_gif_retry(&mut state);
 	println!(
 		"Profile avatar navigation, connections, username fallback, GIF retry and Markdown checks passed."
 	);

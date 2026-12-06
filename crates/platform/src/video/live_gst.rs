@@ -155,6 +155,7 @@ impl H264Decoder {
 			let pipeline = pipeline.downgrade();
 			let appsink = appsink.clone();
 			let failed = failed.clone();
+			let linked = Arc::new(AtomicBool::new(false));
 			move |_, pad| {
 				let Some(pipeline) = pipeline.upgrade() else {
 					return;
@@ -163,7 +164,7 @@ impl H264Decoder {
 					.current_caps()
 					.and_then(|caps| caps.structure(0).map(|s| s.name().starts_with("video/")))
 					.unwrap_or(false);
-				if !is_video {
+				if !is_video || linked.swap(true, Ordering::AcqRel) {
 					return;
 				}
 				let Ok(convert) = make("videoconvert") else {
@@ -183,9 +184,10 @@ impl H264Decoder {
 				}
 			}
 		});
-		pipeline
-			.set_state(gst::State::Playing)
-			.map_err(|_| UNSUPPORTED)?;
+		if pipeline.set_state(gst::State::Playing).is_err() {
+			let _ = pipeline.set_state(gst::State::Null);
+			return Err(UNSUPPORTED);
+		}
 		Ok(Self {
 			pipeline,
 			appsrc,

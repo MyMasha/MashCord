@@ -143,6 +143,9 @@ impl Menu {
 			self.dismissed = false;
 			self.selected = 0;
 			self.follow = true;
+			if query.is_none() {
+				self.filter = Filter::All;
+			}
 		}
 		self.query = query;
 		self.stamp = stamp;
@@ -157,7 +160,12 @@ impl Menu {
 		let Some(channel) = self.channel else {
 			return;
 		};
-		if matches!(self.filter, Filter::All | Filter::Builtins) {
+		let filter = if query.is_empty() {
+			self.filter
+		} else {
+			Filter::All
+		};
+		if matches!(filter, Filter::All | Filter::Builtins) {
 			for entry in slash_builtin::ALL {
 				if entry.command.available(state, channel)
 					&& (entry.name.contains(query)
@@ -180,9 +188,9 @@ impl Menu {
 				continue;
 			}
 			self.applications.insert(command.application_id);
-			if self.filter != Filter::Builtins {
+			if filter != Filter::Builtins {
 				if self.items.len() >= RESULTS
-					|| matches!(self.filter, Filter::Application(id) if id != command.application_id)
+					|| matches!(filter, Filter::Application(id) if id != command.application_id)
 				{
 					continue;
 				}
@@ -213,9 +221,10 @@ impl Menu {
 					} else {
 						format!("{} {}", command.name, path.join(" "))
 					};
-					if [name.as_str(), description, &command.application_name]
-						.iter()
-						.any(|text| text.to_lowercase().contains(query))
+					if query.is_empty()
+						|| [name.as_str(), description, &command.application_name]
+							.iter()
+							.any(|text| text.to_lowercase().contains(query))
 					{
 						self.items.push(Pick {
 							id: Some(command.id),
@@ -341,7 +350,8 @@ impl Menu {
 		let footer = self.error.is_some() || state.application_commands.error.is_some();
 		let footer_height = if footer { FOOTER } else { 0.0 };
 		// Application commands still loading lead the list as one group of placeholder rows.
-		let pending = state.application_commands.loading && self.filter != Filter::Builtins;
+		let pending =
+			state.application_commands.loading && (flat || self.filter != Filter::Builtins);
 		let placeholders = if pending { PLACEHOLDER_ROWS } else { 0 };
 		let groups = self
 			.items
@@ -1846,5 +1856,61 @@ mod tests {
 			view.slash_commands.suspend(&state, Id(9999));
 			assert!(view.slash_commands.active.is_none());
 		}
+	}
+
+	#[test]
+	fn rail_filter_does_not_hide_flat_search_and_resets_when_leaving_slash() {
+		let mut state = test_support::demo_state();
+		state.auth = client_core::auth::AuthState::Authenticated;
+		state.gateway_connected = true;
+		let channel = state.selected.unwrap();
+		let mut permissions = test_support::permission_snapshot(&state);
+		for guild in &mut permissions.guilds {
+			for role in guild.roles.iter_mut().flatten() {
+				role.bits |= model::permissions::USE_APPLICATION_COMMANDS
+					| model::permissions::SEND_MESSAGES;
+			}
+		}
+		state.permissions.replace(permissions).unwrap();
+		state
+			.application_commands
+			.commands
+			.push(model::application_commands::Command {
+				id: Id(987),
+				version: Id(1),
+				application_id: Id(986),
+				guild_id: None,
+				kind: 1,
+				name: "ask".into(),
+				description: "Ask a synthetic question".into(),
+				options: Vec::new(),
+				contexts: None,
+				integration_types: None,
+				application_name: "SynthBot".into(),
+				application_icon: None,
+				default_member_permissions: None,
+				permissions: Default::default(),
+				application_permissions: Default::default(),
+			});
+
+		let mut ui = Menu::default();
+		ui.refresh(&state, channel, "/", true);
+		ui.filter = Filter::Builtins;
+		ui.rebuild(&state);
+		assert!(
+			ui.items.iter().all(|item| item.id.is_none()),
+			"bare slash with Builtins filter only lists built-ins"
+		);
+
+		// Typing a query enters flat search mode (rail hidden) and must search across all apps.
+		ui.refresh(&state, channel, "/ask", true);
+		assert!(
+			ui.items.iter().any(|item| item.id == Some(Id(987))),
+			"flat query must not be silently blocked by the hidden rail filter"
+		);
+
+		// Clearing the slash draft resets the rail filter back to All.
+		ui.refresh(&state, channel, "", true);
+		assert!(ui.filter == Filter::All);
 	}
 }

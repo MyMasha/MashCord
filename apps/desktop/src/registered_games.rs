@@ -1,7 +1,10 @@
 //! Registered Games persistence and the running-program list behind "Add it!". File work and
 //! process enumeration run on background threads, never during rendering.
 use model::registered_games::{self as games, RegisteredGame};
-use std::{path::PathBuf, sync::mpsc};
+use std::{
+	path::PathBuf,
+	sync::{Arc, Condvar, Mutex, mpsc},
+};
 
 /// A hundred-odd short entries; anything larger was not written by MashCord.
 const MAX_FILE: u64 = 64 * 1024;
@@ -9,12 +12,70 @@ const MAX_FILE: u64 = 64 * 1024;
 const MAX_PROGRAMS: usize = 512;
 
 #[derive(Default)]
+struct WriterState {
+	pending: Option<Vec<RegisteredGame>>,
+	closed: bool,
+}
+
+/// Single-slot latest-wins writer handle; dropping closes the background thread cleanly.
+struct Writer {
+	slot: Arc<(Mutex<WriterState>, Condvar)>,
+}
+
+impl Writer {
+	fn spawn() -> Self {
+		let slot = Arc::new((Mutex::new(WriterState::default()), Condvar::new()));
+		let worker = slot.clone();
+		std::thread::spawn(move || {
+			let (lock, wake) = &*worker;
+			loop {
+				let latest = {
+					let Ok(mut guard) = lock.lock() else { return };
+					loop {
+						if let Some(list) = guard.pending.take() {
+							break list;
+						}
+						if guard.closed {
+							return;
+						}
+						let Ok(next) = wake.wait(guard) else { return };
+						guard = next;
+					}
+				};
+				if let Some(path) = file() {
+					let _ = write(&path, &latest);
+				}
+			}
+		});
+		Self { slot }
+	}
+
+	fn push(&self, list: Vec<RegisteredGame>) {
+		let (lock, wake) = &*self.slot;
+		if let Ok(mut guard) = lock.lock() {
+			guard.pending = Some(list);
+			wake.notify_one();
+		}
+	}
+}
+
+impl Drop for Writer {
+	fn drop(&mut self) {
+		let (lock, wake) = &*self.slot;
+		if let Ok(mut guard) = lock.lock() {
+			guard.closed = true;
+			wake.notify_one();
+		}
+	}
+}
+
+#[derive(Default)]
 pub struct Registered {
 	saved: Vec<RegisteredGame>,
 	/// Nothing is written before the stored list is read, so it cannot be replaced by an empty one.
 	loading: Option<mpsc::Receiver<Vec<RegisteredGame>>>,
 	loaded: bool,
-	writer: Option<mpsc::Sender<Vec<RegisteredGame>>>,
+	writer: Option<Writer>,
 	programs: Option<mpsc::Receiver<Vec<String>>>,
 	/// Executable the scan reported last, so a play session writes the file only as it
 	/// starts and stops.
@@ -23,7 +84,7 @@ pub struct Registered {
 
 impl Registered {
 	pub fn load() -> Self {
-		let (send, receive) = mpsc::channel();
+		let (send, receive) = mpsc::sync_channel(1);
 		std::thread::spawn(move || {
 			let _ = send.send(file().and_then(read).unwrap_or_default());
 		});
@@ -54,11 +115,11 @@ impl Registered {
 		if self.loaded && messaging.registered_games != self.saved {
 			games::sanitize(&mut messaging.registered_games);
 			self.saved = messaging.registered_games.clone();
-			let writer = self.writer.get_or_insert_with(spawn_writer);
-			let _ = writer.send(self.saved.clone());
+			let writer = self.writer.get_or_insert_with(Writer::spawn);
+			writer.push(self.saved.clone());
 		}
-		if std::mem::take(&mut messaging.running_processes_request) {
-			let (send, receive) = mpsc::channel();
+		if std::mem::take(&mut messaging.running_processes_request) && self.programs.is_none() {
+			let (send, receive) = mpsc::sync_channel(1);
 			let wake = ctx.clone();
 			std::thread::spawn(move || {
 				let programs = platform::processes::running()
@@ -69,11 +130,18 @@ impl Registered {
 			});
 			self.programs = Some(receive);
 		}
-		if let Some(programs) = &self.programs
-			&& let Ok(list) = programs.try_recv()
-		{
-			messaging.running_processes = Some(list);
-			self.programs = None;
+		if let Some(programs) = &self.programs {
+			match programs.try_recv() {
+				Ok(list) => {
+					messaging.running_processes = Some(list);
+					self.programs = None;
+				}
+				Err(mpsc::TryRecvError::Empty) => {}
+				Err(mpsc::TryRecvError::Disconnected) => {
+					messaging.running_processes = Some(Vec::new());
+					self.programs = None;
+				}
+			}
 		}
 	}
 
@@ -100,22 +168,6 @@ impl Registered {
 			self.playing = Some(game.executable.clone());
 		}
 	}
-}
-
-/// One writer applies edits in order and skips intermediate states during quick typing.
-fn spawn_writer() -> mpsc::Sender<Vec<RegisteredGame>> {
-	let (send, receive) = mpsc::channel::<Vec<RegisteredGame>>();
-	std::thread::spawn(move || {
-		while let Ok(mut latest) = receive.recv() {
-			while let Ok(newer) = receive.try_recv() {
-				latest = newer;
-			}
-			if let Some(path) = file() {
-				let _ = write(&path, &latest);
-			}
-		}
-	});
-	send
 }
 
 fn file() -> Option<PathBuf> {

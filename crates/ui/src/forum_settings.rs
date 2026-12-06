@@ -81,9 +81,13 @@ impl ForumSettingsUi {
 		}
 		ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
 			ui.label(
-				RichText::new((4096 - draft.topic.chars().count()).to_string())
-					.size(12.0)
-					.color(design::palette(ui).muted),
+				RichText::new(
+					4096usize
+						.saturating_sub(draft.topic.chars().count())
+						.to_string(),
+				)
+				.size(12.0)
+				.color(design::palette(ui).muted),
 			);
 		});
 
@@ -530,8 +534,8 @@ impl ForumSettingsUi {
 				);
 				let query = self.query.trim().to_lowercase();
 				if self.filtered.as_deref() != Some(query.as_str()) {
-					let names = crate::emoji_picker::shortcodes();
-					self.matches = (0..crate::emoji_picker::standard().len())
+					let names = crate::emoji::picker::shortcodes();
+					self.matches = (0..crate::emoji::picker::standard().len())
 						.filter(|index| query.is_empty() || names[*index].contains(&query))
 						.collect();
 					self.filtered = Some(query.clone());
@@ -581,11 +585,11 @@ impl ForumSettingsUi {
 											)
 										}
 										Choice::Unicode(index) => {
-											let (text, _) = crate::emoji_picker::standard()[index];
+											let (text, _) = crate::emoji::picker::standard()[index];
 											(
 												None,
 												text.to_owned(),
-												crate::emoji_picker::shortcodes()[index].clone(),
+												crate::emoji::picker::shortcodes()[index].clone(),
 											)
 										}
 									};

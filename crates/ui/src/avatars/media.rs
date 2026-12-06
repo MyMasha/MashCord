@@ -35,7 +35,7 @@ const IDLE_TEXTURES: Duration = Duration::from_secs(60);
 
 /// Scale `width`×`height` so the longer side is at most `edge`, never upscaling.
 pub fn fit_edge(width: u32, height: u32, edge: u32) -> (u32, u32) {
-	let longest = u64::from(width.max(height)).max(u64::from(edge));
+	let longest = u64::from(width.max(height)).max(u64::from(edge)).max(1);
 	(
 		(u64::from(width) * u64::from(edge) / longest).max(1) as u32,
 		(u64::from(height) * u64::from(edge) / longest).max(1) as u32,
@@ -822,12 +822,22 @@ impl MediaLibrary {
 			return;
 		}
 		let now = Instant::now();
-		let total: Duration = frames.iter().map(|(delay, _)| *delay).sum();
+		let total = frames
+			.iter()
+			.try_fold(Duration::ZERO, |acc, (delay, _)| acc.checked_add(*delay));
 		let frame_bytes = || frames.iter().map(|(_, image)| image.pixels().len() * 4);
 		let bytes = frame_bytes().sum::<usize>() + frame_bytes().max().unwrap_or(0);
 		let limit = size.longest() as usize;
-		if total.is_zero()
-			|| frames.len() > MAX_FRAMES
+		let Some(total) = total.filter(|total| !total.is_zero()) else {
+			slot.held.remove(index);
+			slot.learned = if video {
+				Learned::Unplayable
+			} else {
+				Learned::Still
+			};
+			return;
+		};
+		if frames.len() > MAX_FRAMES
 			|| bytes > lane.frame_bytes()
 			|| frames.iter().any(|(delay, image)| {
 				*delay < Duration::from_millis(20)
@@ -868,31 +878,66 @@ impl MediaLibrary {
 
 	fn evict(&mut self, pool: Pool, keep: (&Source, Motion, Size)) {
 		let (byte_limit, count_limit) = pool.limits();
-		loop {
-			let (mut bytes, mut count) = (0, 0);
-			let mut oldest: Option<(u64, &Source, usize)> = None;
-			for (source, slot) in &self.slots {
-				for (index, held) in slot.held.iter().enumerate() {
-					if held.pool() != pool {
-						continue;
-					}
-					bytes += held.bytes();
-					count += 1;
-					let kept = source == keep.0 && held.motion == keep.1 && held.size == keep.2;
-					if !kept && oldest.is_none_or(|(used, ..)| held.used < used) {
-						oldest = Some((held.used, source, index));
-					}
+		let (mut bytes, mut count) = (0usize, 0usize);
+		let mut oldest: Option<(u64, usize, &Source, usize)> = None;
+		for (source, slot) in &self.slots {
+			for (index, held) in slot.held.iter().enumerate() {
+				if held.pool() != pool {
+					continue;
+				}
+				let held_bytes = held.bytes();
+				bytes += held_bytes;
+				count += 1;
+				let kept = source == keep.0 && held.motion == keep.1 && held.size == keep.2;
+				if !kept && oldest.is_none_or(|(used, ..)| held.used < used) {
+					oldest = Some((held.used, held_bytes, source, index));
 				}
 			}
-			if bytes <= byte_limit && count <= count_limit {
-				return;
-			}
-			let Some((_, source, index)) = oldest else {
-				return;
-			};
-			let source = source.clone();
+		}
+		if bytes <= byte_limit && count <= count_limit {
+			return;
+		}
+		let Some((_, oldest_bytes, oldest_source, oldest_index)) = oldest else {
+			return;
+		};
+		// Fast path: evicting a single oldest entry satisfies both limits without allocating a Vec.
+		if bytes.saturating_sub(oldest_bytes) <= byte_limit && count - 1 <= count_limit {
+			let source = oldest_source.clone();
 			if let Some(slot) = self.slots.get_mut(&source) {
+				slot.held.remove(oldest_index);
+			}
+			return;
+		}
+		// Bulk eviction: gather evictable entries in one pass, sort once by recency, and trim.
+		let mut candidates: Vec<(u64, usize, Source, Motion, Size)> = Vec::with_capacity(count);
+		for (source, slot) in &self.slots {
+			for held in &slot.held {
+				if held.pool() != pool {
+					continue;
+				}
+				let kept = source == keep.0 && held.motion == keep.1 && held.size == keep.2;
+				if !kept {
+					candidates.push((
+						held.used,
+						held.bytes(),
+						source.clone(),
+						held.motion,
+						held.size,
+					));
+				}
+			}
+		}
+		candidates.sort_unstable_by_key(|(used, ..)| *used);
+		for (_, held_bytes, source, motion, size) in candidates {
+			if bytes <= byte_limit && count <= count_limit {
+				break;
+			}
+			if let Some(slot) = self.slots.get_mut(&source)
+				&& let Some(index) = slot.index(motion, size)
+			{
 				slot.held.remove(index);
+				bytes = bytes.saturating_sub(held_bytes);
+				count -= 1;
 			}
 		}
 	}
@@ -1282,7 +1327,8 @@ impl Avatars {
 			return false;
 		}
 		// Synced favorites without dimensions carry a 1×1 layout placeholder, not a size.
-		let native = (gif.width > 1 || gif.height > 1).then_some([gif.width, gif.height]);
+		let native = (gif.width > 0 && gif.height > 0 && (gif.width > 1 || gif.height > 1))
+			.then_some([gif.width, gif.height]);
 		let [width, height] = native.unwrap_or_default();
 		let media = model::EmbedMedia {
 			url: Some(gif.preview.clone()),

@@ -373,13 +373,16 @@ fn paint_folder_glyph(ui: &egui::Ui, rect: egui::Rect, fill: Color32, icon: &str
 	} * scale;
 	let font = egui::FontId::new(size, design::semibold_family(ui.ctx()));
 	let color = contrasting_glyph_color(fill);
-	ui.painter().with_clip_rect(rect.shrink(2.0)).text(
-		rect.center(),
-		egui::Align2::CENTER_CENTER,
-		icon,
-		font,
-		color,
-	);
+	let clip = rect.shrink(2.0).intersect(ui.clip_rect());
+	if clip.is_positive() {
+		ui.painter().with_clip_rect(clip).text(
+			rect.center(),
+			egui::Align2::CENTER_CENTER,
+			icon,
+			font,
+			color,
+		);
+	}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1234,7 +1237,7 @@ impl MessagingUi {
 					ui.set_clip_rect(clip);
 					match *item {
 						Item::Server(id) => {
-							if let Some(guild) = state.guilds.iter().find(|g| g.id == id) {
+							if let Some(guild) = state.guild(id) {
 								self.avatars
 									.show_guild_sized(ui, guild, false, state.demo, RAIL_TILE);
 							}

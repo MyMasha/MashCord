@@ -199,7 +199,11 @@ impl H264Decoder {
 				}
 			}
 			super::check_live_dimensions(crop.2, crop.3)?;
-			if (stride as usize) * (height as usize) * 3 / 2 > MAX_OUTPUT_BYTES {
+			let output_bytes = (stride as usize)
+				.checked_mul(height as usize)
+				.and_then(|bytes| bytes.checked_mul(3))
+				.map(|bytes| bytes / 2);
+			if output_bytes.is_none_or(|bytes| bytes > MAX_OUTPUT_BYTES) {
 				return Err(INVALID);
 			}
 			let full_range = current

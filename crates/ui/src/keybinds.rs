@@ -81,12 +81,23 @@ pub(super) fn show(
 		bindings,
 		capturing,
 	);
-	show_voice(ui, bindings, capturing, global_status);
+	show_voice_body(ui, bindings, capturing, global_status);
 	ui.add_space(10.0);
 	custom_section(ui, bindings, capturing);
+	capture(ui, bindings, capturing);
 }
 
 pub(super) fn show_voice(
+	ui: &mut egui::Ui,
+	bindings: &mut Keybinds,
+	capturing: &mut Option<CaptureTarget>,
+	global_status: &str,
+) {
+	show_voice_body(ui, bindings, capturing, global_status);
+	capture(ui, bindings, capturing);
+}
+
+fn show_voice_body(
 	ui: &mut egui::Ui,
 	bindings: &mut Keybinds,
 	capturing: &mut Option<CaptureTarget>,
@@ -109,7 +120,6 @@ pub(super) fn show_voice(
 	if bindings.global_enabled {
 		design::hint(ui, global_status);
 	}
-	capture(ui, bindings, capturing);
 }
 
 fn voice_section(
@@ -287,18 +297,13 @@ fn row(
 			egui::Layout::left_to_right(egui::Align::Center),
 			|ui| {
 				ui.label(action.label());
-				if action.is_global() && bindings.global_enabled {
-					ui.label(
-						RichText::new(crate::i18n::translate("keybinds-row-global"))
-							.size(10.0)
-							.color(colors.accent),
-					);
-				}
-				if let Some(msg) = &conflict_text {
-					let text_color = colors.danger.gamma_multiply(fade_alpha);
-					ui.add_space(6.0);
-					ui.label(RichText::new(msg).size(11.0).color(text_color));
-				}
+				row_badges(
+					ui,
+					&colors,
+					action.is_global() && bindings.global_enabled,
+					conflict_text.as_deref(),
+					fade_alpha,
+				);
 			},
 		);
 		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -307,19 +312,51 @@ fn row(
 				if *capturing == Some(target) {
 					*capturing = None;
 				}
-				ui.data_mut(|data| {
-					data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-				});
+				clear_conflict_notice(ui);
 			}
 			if shortcut_button(ui, bindings.chord(action), active, blink_factor).clicked() {
-				*capturing = Some(target);
-				ui.data_mut(|data| {
-					data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-					data.insert_temp(capture_started_id(), CaptureStarted);
-				});
+				begin_capture(ui, capturing, target);
 			}
 		});
 	});
+}
+
+fn clear_conflict_notice(ui: &egui::Ui) {
+	ui.data_mut(|data| {
+		data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
+	});
+}
+
+fn begin_capture(ui: &egui::Ui, capturing: &mut Option<CaptureTarget>, target: CaptureTarget) {
+	*capturing = Some(target);
+	ui.data_mut(|data| {
+		data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
+		data.insert_temp(capture_started_id(), CaptureStarted);
+	});
+}
+
+fn row_badges(
+	ui: &mut egui::Ui,
+	colors: &design::Palette,
+	show_global: bool,
+	conflict_text: Option<&str>,
+	fade_alpha: f32,
+) {
+	if show_global {
+		ui.label(
+			RichText::new(crate::i18n::translate("keybinds-row-global"))
+				.size(10.0)
+				.color(colors.accent),
+		);
+	}
+	if let Some(msg) = conflict_text {
+		ui.add_space(6.0);
+		ui.label(
+			RichText::new(msg)
+				.size(11.0)
+				.color(colors.danger.gamma_multiply(fade_alpha)),
+		);
+	}
 }
 
 /// Final card: extra bindings the user adds on top of the fixed rows above.
@@ -363,9 +400,7 @@ fn custom_section(
 						action: KeybindAction::ALL[0],
 						chord: KeyChord::new("", 0),
 					});
-					ui.data_mut(|data| {
-						data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-					});
+					clear_conflict_notice(ui);
 				}
 			});
 			remove
@@ -380,9 +415,7 @@ fn custom_section(
 			}
 			other => other,
 		};
-		ui.data_mut(|data| {
-			data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-		});
+		clear_conflict_notice(ui);
 	}
 }
 
@@ -417,18 +450,13 @@ fn custom_row(
 							);
 						}
 					});
-				if action.is_global() && bindings.global_enabled {
-					ui.label(
-						RichText::new(crate::i18n::translate("keybinds-row-global"))
-							.size(10.0)
-							.color(colors.accent),
-					);
-				}
-				if let Some(msg) = &conflict_text {
-					let text_color = colors.danger.gamma_multiply(fade_alpha);
-					ui.add_space(6.0);
-					ui.label(RichText::new(msg).size(11.0).color(text_color));
-				}
+				row_badges(
+					ui,
+					&colors,
+					action.is_global() && bindings.global_enabled,
+					conflict_text.as_deref(),
+					fade_alpha,
+				);
 			},
 		);
 		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -438,11 +466,7 @@ fn custom_row(
 				remove = true;
 			}
 			if shortcut_button(ui, &bindings.custom[index].chord, active, blink_factor).clicked() {
-				*capturing = Some(target);
-				ui.data_mut(|data| {
-					data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-					data.insert_temp(capture_started_id(), CaptureStarted);
-				});
+				begin_capture(ui, capturing, target);
 			}
 		});
 	});
@@ -644,19 +668,18 @@ fn shortcut_button(
 	}
 
 	let font = egui::FontId::new(11.0, design::medium_family(ui.ctx()));
-	let labels = chord_parts(chord);
-	let widths: Vec<f32> = labels
-		.iter()
+	let galleys: Vec<_> = chord_parts(chord)
+		.into_iter()
 		.map(|label| {
 			ui.painter()
-				.layout_no_wrap(label.clone(), font.clone(), colors.text_strong)
-				.size()
-				.x + 14.0
+				.layout_no_wrap(label, font.clone(), colors.text_strong)
 		})
 		.collect();
-	let total = widths.iter().sum::<f32>() + (widths.len().saturating_sub(1) as f32 * 4.0);
+	let total = galleys.iter().map(|g| g.size().x + 14.0).sum::<f32>()
+		+ (galleys.len().saturating_sub(1) as f32 * 4.0);
 	let mut x = rect.center().x - total * 0.5;
-	for (label, width) in labels.iter().zip(widths) {
+	for galley in galleys {
+		let width = galley.size().x + 14.0;
 		let key_rect = egui::Rect::from_min_size(
 			egui::pos2(x, rect.center().y - 12.0),
 			egui::vec2(width, 24.0),
@@ -677,9 +700,6 @@ fn shortcut_button(
 			egui::Stroke::new(1.0, colors.border),
 			egui::StrokeKind::Inside,
 		);
-		let galley = ui
-			.painter()
-			.layout_no_wrap(label.clone(), font.clone(), colors.text_strong);
 		ui.painter().galley(
 			face.center() - galley.size() * 0.5,
 			galley,
@@ -1152,5 +1172,92 @@ mod tests {
 			Some(CaptureTarget::BuiltIn(KeybindAction::PushToTalk))
 		);
 		assert_eq!(bindings, Keybinds::default());
+	}
+
+	#[test]
+	fn custom_keybind_captures_first_key_press_after_click() {
+		let mut bindings = Keybinds::default();
+		bindings.custom.push(CustomBinding {
+			action: KeybindAction::ALL[0],
+			chord: KeyChord::new("F9", 0),
+		});
+		let mut capturing = None;
+		let ctx = egui::Context::default();
+		let run =
+			|bindings: &mut Keybinds, capturing: &mut Option<CaptureTarget>, events: Vec<Event>| {
+				let mut rects = Vec::new();
+				let output = ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(800.0, 4000.0),
+						)),
+						events,
+						focused: true,
+						..Default::default()
+					},
+					|ui| {
+						egui::CentralPanel::default().show(ui, |ui| {
+							show(ui, bindings, capturing, "");
+						});
+					},
+				);
+				fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+					match shape {
+						egui::Shape::Text(text) => {
+							out.push((text.galley.job.text.clone(), text.visual_bounding_rect()))
+						}
+						egui::Shape::Vec(shapes) => {
+							for shape in shapes {
+								collect(shape, out);
+							}
+						}
+						_ => {}
+					}
+				}
+				for clipped in &output.shapes {
+					collect(&clipped.shape, &mut rects);
+				}
+				output.drop_without_applying_deltas();
+				rects
+			};
+		run(&mut bindings, &mut capturing, vec![]);
+		let rects = run(&mut bindings, &mut capturing, vec![]);
+		let pos = rects
+			.iter()
+			.rfind(|(label, _)| label == "F9")
+			.expect("custom keybind chord badge")
+			.1
+			.center();
+		for pressed in [true, false] {
+			run(
+				&mut bindings,
+				&mut capturing,
+				vec![
+					Event::PointerMoved(pos),
+					Event::PointerButton {
+						pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: Modifiers::NONE,
+					},
+				],
+			);
+		}
+		assert_eq!(capturing, Some(CaptureTarget::Custom(0)));
+		// The very next frame's key press must be captured rather than dropped by a stale CaptureStarted flag.
+		run(
+			&mut bindings,
+			&mut capturing,
+			vec![Event::Key {
+				key: Key::F6,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: Modifiers::NONE,
+			}],
+		);
+		assert_eq!(capturing, None);
+		assert_eq!(bindings.custom[0].chord, KeyChord::new("F6", 0));
 	}
 }

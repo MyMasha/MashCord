@@ -485,7 +485,7 @@ pub fn timeout_pill(ui: &mut Ui, remaining: &str) -> egui::Response {
 	let colors = design::palette(ui);
 	let tint = colors.warning;
 	let text = format!("Timed out · {remaining}");
-	egui::Frame::new()
+	let response = egui::Frame::new()
 		.fill(tint.gamma_multiply(0.16))
 		.stroke(egui::Stroke::new(1.0, tint.gamma_multiply(0.45)))
 		.corner_radius(4)
@@ -495,8 +495,10 @@ pub fn timeout_pill(ui: &mut Ui, remaining: &str) -> egui::Response {
 				egui::Label::new(design::semibold(ui, &text, 10.0).color(tint)).selectable(false),
 			);
 		})
-		.response
-		.on_hover_text(format!("Communication disabled ({remaining})"))
+		.response;
+	design::LazyHover::on_hover_text_with(response, || {
+		format!("Communication disabled ({remaining})")
+	})
 }
 
 /// Returns a cached/loaded [`model::UserProfile`] for `user` without issuing network requests.
@@ -541,7 +543,7 @@ pub fn cached_pronouns(state: &State, guild: Option<Id>, user: Id) -> Option<Str
 /// Paints a subtle 3-dot typing indicator inside `rect` for a sidebar channel row.
 pub fn paint_channel_typing_dots(ui: &mut Ui, rect: egui::Rect, color: Color32) {
 	let animate = ui.input(|input| input.focused)
-		&& !crate::interface_tweaks::on(
+		&& !crate::power_modules::tweak_on(
 			ui.ctx(),
 			extensions::InterfaceTweak::StaticTypingIndicator,
 		) && !crate::power_modules::reduced_motion(ui.ctx());

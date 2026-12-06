@@ -185,6 +185,7 @@ impl State {
 				} else {
 					egui::ViewportCommand::Minimized(true)
 				});
+				ctx.request_repaint();
 			}
 		} else {
 			// Nobody can close a window they cannot see: a hidden window's close comes from the

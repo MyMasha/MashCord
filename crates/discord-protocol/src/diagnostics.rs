@@ -33,10 +33,13 @@ pub(crate) fn trace<'de, T: Deserialize<'de>>(section: &str, bytes: &'de [u8]) -
 }
 
 fn path(path: &serde_path_to_error::Path) -> String {
+	use std::fmt::Write as _;
 	let mut out = String::new();
 	for segment in path.iter() {
 		match segment {
-			Segment::Seq { index } => out.push_str(&format!("[{index}]")),
+			Segment::Seq { index } => {
+				let _ = write!(out, "[{index}]");
+			}
 			Segment::Map { key } | Segment::Enum { variant: key } => {
 				out.push('.');
 				out.push_str(if schema_name(key) { key } else { "*" });

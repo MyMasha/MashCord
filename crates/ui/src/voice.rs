@@ -1,4 +1,4 @@
-use crate::channel_marks::{self, Emphasis};
+use crate::channel::marks::{self as channel_marks, Emphasis};
 use crate::design::LazyHover;
 use crate::{MessagingUi, design};
 use client_core::{
@@ -208,14 +208,9 @@ impl VideoScaleMode {
 			return (container, default_uv);
 		}
 		match self {
-			Self::Fit => (fit_rect(container, image), default_uv),
+			Self::Fit => (design::fit_rect(container, image), default_uv),
 			Self::Cover => {
-				let scale = (container.width() / image.x).max(container.height() / image.y);
-				let shown = egui::vec2(
-					(container.width() / (image.x * scale)).min(1.0),
-					(container.height() / (image.y * scale)).min(1.0),
-				);
-				let mut uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), shown);
+				let mut uv = design::cover_uv(image, container.size());
 				if mirror {
 					std::mem::swap(&mut uv.min.x, &mut uv.max.x);
 				}
@@ -358,6 +353,7 @@ impl MessagingUi {
 				self.voice_popout_open = false;
 				self.voice_pip_dismissed_call = None;
 				self.voice_pip_drag_pos = None;
+				self.voice_stream_muted_ids.clear();
 				self.voice_stage.clear_call_ephemeral();
 			}
 		}
@@ -1176,7 +1172,7 @@ impl MessagingUi {
 					);
 					ui.painter().rect_filled(preview_rect, 8, colors.base);
 					if let Some(tex) = pip_stream_tex {
-						let content = fit_rect(preview_rect, tex.size);
+						let content = design::fit_rect(preview_rect, tex.size);
 						ui.put(
 							content,
 							egui::Image::from_texture((tex.id, content.size())).corner_radius(8),
@@ -1203,19 +1199,19 @@ impl MessagingUi {
 						&& self.screen.busy
 						&& let Some(tex) = self.screen.preview.as_ref()
 					{
-						let content = fit_rect(preview_rect, tex.resolution_vec2());
+						let content = design::fit_rect(preview_rect, tex.resolution_vec2());
 						ui.put(
 							content,
 							egui::Image::from_texture((tex.id(), content.size())).corner_radius(8),
 						);
 					} else if let Some((_, tex)) = self.voice_remote_video.first() {
-						let content = fit_rect(preview_rect, tex.size);
+						let content = design::fit_rect(preview_rect, tex.size);
 						ui.put(
 							content,
 							egui::Image::from_texture((tex.id, content.size())).corner_radius(8),
 						);
 					} else if local_camera && let Some(tex) = self.voice_camera_preview.as_ref() {
-						let content = fit_rect(preview_rect, tex.resolution_vec2());
+						let content = design::fit_rect(preview_rect, tex.resolution_vec2());
 						ui.put(
 							content,
 							egui::Image::from_texture((tex.id(), content.size())).corner_radius(8),
@@ -2135,7 +2131,7 @@ impl MessagingUi {
 	) {
 		let target = (entry.guild, entry.channel, entry.participant.user);
 		// A large-preview tweak doubles the image; the popup grows around it.
-		let scale: f32 = if crate::interface_tweaks::on(
+		let scale: f32 = if crate::power_modules::tweak_on(
 			ui.ctx(),
 			extensions::InterfaceTweak::LargeStreamPreview,
 		) {
@@ -3904,20 +3900,7 @@ impl MessagingUi {
 		ui.painter().rect_filled(rect, 8, PILL_FILL);
 		let name = participant_user(state, channel, streamer)
 			.map_or("Participant", |user| user.name.as_str());
-		let (pill, font, margin) = if compact {
-			(egui::vec2(30.0, 15.0), 9.0, 5.0)
-		} else {
-			(egui::vec2(40.0, 20.0), 11.0, 8.0)
-		};
-		let live = egui::Rect::from_min_size(rect.left_top() + egui::Vec2::splat(margin), pill);
-		ui.painter().rect_filled(live, 4, colors.badge_fill());
-		ui.painter().text(
-			live.center(),
-			egui::Align2::CENTER_CENTER,
-			"LIVE",
-			egui::FontId::new(font, design::medium_family(ui.ctx())),
-			egui::Color32::WHITE,
-		);
+		paint_live_pill(ui, rect, compact, colors.badge_fill());
 		let enabled = self.can_watch(state, channel, streamer);
 		if !compact {
 			self.watch_stream_button(ui, rect, name, enabled);
@@ -4243,9 +4226,12 @@ impl MessagingUi {
 			} else {
 				"voice-recipient-not-in-call"
 			});
-			let status = format!("{name} · {label}");
-			avatar.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &status));
-			avatar.clone().on_hover_text(status);
+			avatar.widget_info(|| {
+				egui::WidgetInfo::labeled(egui::Role::Image, true, format!("{name} · {label}"))
+			});
+			avatar
+				.clone()
+				.on_hover_text_with(|| format!("{name} · {label}"));
 			// Plates keep a small corner status; the frameless DM stage relies on the ring.
 			if !frameless && !compact {
 				ui.put(
@@ -4263,21 +4249,7 @@ impl MessagingUi {
 		// Discord's LIVE pill marks a streamer on every tile size; strip tiles get a small one
 		// so it never covers the avatar. Clicking a remote streamer's LIVE pill starts watching.
 		if entry.participant.streaming {
-			let (pill, font) = if compact {
-				(egui::vec2(30.0, 15.0), 9.0)
-			} else {
-				(egui::vec2(40.0, 20.0), 11.0)
-			};
-			let margin = if compact { 5.0 } else { 8.0 };
-			let live = egui::Rect::from_min_size(rect.left_top() + egui::Vec2::splat(margin), pill);
-			ui.painter().rect_filled(live, 4, colors.badge_fill());
-			ui.painter().text(
-				live.center(),
-				egui::Align2::CENTER_CENTER,
-				"LIVE",
-				egui::FontId::new(font, design::medium_family(ui.ctx())),
-				egui::Color32::WHITE,
-			);
+			let live = paint_live_pill(ui, rect, compact, colors.badge_fill());
 			let can_watch = !own && self.can_watch(state, entry.channel, entry.participant.user);
 			if can_watch {
 				let live_resp = ui.interact(
@@ -4291,7 +4263,16 @@ impl MessagingUi {
 					.on_hover_text("Watch Stream")
 					.clicked()
 				{
-					self.watch_request = Some(WatchRequest::Start(entry.participant.user));
+					if state
+						.voice
+						.active
+						.as_ref()
+						.is_some_and(|call| call.channel == entry.channel)
+					{
+						self.watch_request = Some(WatchRequest::Start(entry.participant.user));
+					} else {
+						self.stream_preview_watch = Some((entry.channel, entry.participant.user));
+					}
 				}
 			}
 		}
@@ -5372,17 +5353,15 @@ impl MessagingUi {
 			let has_picture = texture.is_some();
 			if let Some(texture) = texture {
 				let size = texture.resolution_vec2();
-				let scale = (rect.width() / size.x).min(rect.height() / size.y);
-				egui::Image::new(texture)
-					.uv(egui::Rect::from_min_max(
-						egui::pos2(1.0, 0.0),
-						egui::pos2(0.0, 1.0),
-					))
-					.corner_radius(12)
-					.paint_at(
-						ui,
-						egui::Rect::from_center_size(rect.center(), size * scale),
-					);
+				if size.x > 0.0 && size.y > 0.0 {
+					egui::Image::new(texture)
+						.uv(egui::Rect::from_min_max(
+							egui::pos2(1.0, 0.0),
+							egui::pos2(0.0, 1.0),
+						))
+						.corner_radius(12)
+						.paint_at(ui, design::fit_rect(rect, size));
+				}
 			}
 			if !has_picture || self.camera_test_requested {
 				let center = if has_picture {
@@ -5894,10 +5873,12 @@ impl MessagingUi {
 			if response.clicked() {
 				self.toggle_voice(deafen);
 			}
-			return response.on_hover_text(format!(
-				"{label}; {}",
-				crate::i18n::translate("voice-mute-toggle-applies-to-your-next-call")
-			));
+			return response.on_hover_text_with(|| {
+				format!(
+					"{label}; {}",
+					crate::i18n::translate("voice-mute-toggle-applies-to-your-next-call")
+				)
+			});
 		};
 		let channel = call.channel;
 		let can_speak = state.can_speak(channel);
@@ -7743,15 +7724,6 @@ fn best_fit(count: usize, area: egui::Vec2, cap: f32) -> (usize, egui::Vec2) {
 	best
 }
 
-/// The largest centred rectangle of the image's aspect ratio inside `rect`.
-fn fit_rect(rect: egui::Rect, image: egui::Vec2) -> egui::Rect {
-	if image.x <= 0.0 || image.y <= 0.0 {
-		return rect;
-	}
-	let size = image * (rect.width() / image.x).min(rect.height() / image.y);
-	egui::Rect::from_center_size(rect.center(), size)
-}
-
 /// Paints a video/stream texture inside `rect` according to [`VideoScaleMode`], `pan`, and `mirror`.
 fn paint_scaled_video(
 	ui: &mut egui::Ui,
@@ -7773,6 +7745,29 @@ fn paint_scaled_video(
 			.corner_radius(8),
 	);
 	dest
+}
+
+fn paint_live_pill(
+	ui: &egui::Ui,
+	rect: egui::Rect,
+	compact: bool,
+	fill: egui::Color32,
+) -> egui::Rect {
+	let (pill, font, margin) = if compact {
+		(egui::vec2(30.0, 15.0), 9.0, 5.0)
+	} else {
+		(egui::vec2(40.0, 20.0), 11.0, 8.0)
+	};
+	let live = egui::Rect::from_min_size(rect.left_top() + egui::Vec2::splat(margin), pill);
+	ui.painter().rect_filled(live, 4, fill);
+	ui.painter().text(
+		live.center(),
+		egui::Align2::CENTER_CENTER,
+		"LIVE",
+		egui::FontId::new(font, design::medium_family(ui.ctx())),
+		egui::Color32::WHITE,
+	);
+	live
 }
 
 /// Fill the tile edge to edge, cropping the overflow (Discord's camera framing).
@@ -9772,7 +9767,7 @@ mod tests {
 						..Default::default()
 					},
 					|ui| {
-						crate::interface_tweaks::publish(ui.ctx(), &messaging.interface_tweaks);
+						crate::power_modules::publish_tweaks(ui.ctx(), &messaging.interface_tweaks);
 						ui.set_width(190.0);
 						messaging.voice_participant(ui, &state, &state.voice.roster[0]);
 					},
@@ -10730,14 +10725,19 @@ mod tests {
 		);
 		assert!(state.voice.active.is_some());
 
-		// 4. Call ending automatically closes the pop-out; logout closes pop-out while preserving
-		//    the device-level OpenStreamsInPopout preference.
+		// 4. Call ending automatically closes the pop-out and clears per-stream mutes; logout
+		//    closes pop-out while preserving the device-level OpenStreamsInPopout preference.
 		view.open_voice_popout();
+		view.voice_stream_muted_ids.insert(Id(3));
 		state.voice.active = None;
 		view.sync_voice_popout_state(&state);
 		assert!(
 			!view.voice_popout_open,
 			"ending the call must close the pop-out window"
+		);
+		assert!(
+			view.voice_stream_muted_ids.is_empty(),
+			"ending the call must clear per-stream muted IDs"
 		);
 
 		view.voice_popout_open = true;
