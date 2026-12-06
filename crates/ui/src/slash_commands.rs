@@ -221,9 +221,10 @@ impl Menu {
 					} else {
 						format!("{} {}", command.name, path.join(" "))
 					};
-					if [name.as_str(), description, &command.application_name]
-						.iter()
-						.any(|text| text.to_lowercase().contains(query))
+					if query.is_empty()
+						|| [name.as_str(), description, &command.application_name]
+							.iter()
+							.any(|text| text.to_lowercase().contains(query))
 					{
 						self.items.push(Pick {
 							id: Some(command.id),

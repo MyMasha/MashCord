@@ -103,7 +103,7 @@ impl InviteDialog {
 							.size(14.0)
 							.color(colors.muted),
 						);
-						let current = state.channels.iter().find(|c| Some(c.id) == *channel);
+						let current = channel.and_then(|id| state.channel(id));
 						let name = current.map_or_else(
 							|| crate::i18n::translate("server-invite-picker-no-eligible-channel"),
 							|channel| channel.name.clone(),
@@ -171,7 +171,8 @@ impl InviteDialog {
 		let friends: Vec<_> = state
 			.friends()
 			.filter(|user| {
-				user.name.to_lowercase().contains(&query)
+				query.is_empty()
+					|| user.name.to_lowercase().contains(&query)
 					|| state
 						.friend_username(user.id)
 						.is_some_and(|name| name.to_lowercase().contains(&query))

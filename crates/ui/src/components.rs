@@ -182,11 +182,11 @@ impl Components {
 							// Discord separates stacked container/section children by 8px.
 							ui.spacing_mut().item_spacing.y = 8.0;
 						}
-						if c.kind == 1 {
-							ui.horizontal_wrapped(|ui| {
+						macro_rules! show_children {
+							($target_ui:expr) => {
 								for (index, child) in c.components.iter().enumerate() {
 									self.show_component(
-										ui,
+										$target_ui,
 										child,
 										id.with(index),
 										message,
@@ -199,7 +199,10 @@ impl Components {
 										card_surface,
 									);
 								}
-							});
+							};
+						}
+						if c.kind == 1 {
+							ui.horizontal_wrapped(|ui| show_children!(ui));
 						} else if c.kind == 9 {
 							// The accessory takes its natural width at the right edge first;
 							// the text column wraps in whatever remains.
@@ -236,40 +239,12 @@ impl Components {
 									egui::Layout::top_down(egui::Align::Min),
 									|ui| {
 										ui.spacing_mut().item_spacing.y = 8.0;
-										for (index, child) in c.components.iter().enumerate() {
-											self.show_component(
-												ui,
-												child,
-												id.with(index),
-												message,
-												state,
-												avatars,
-												opening,
-												enabled,
-												action,
-												media_ui,
-												card_surface,
-											);
-										}
+										show_children!(ui);
 									},
 								);
 							});
 						} else {
-							for (index, child) in c.components.iter().enumerate() {
-								self.show_component(
-									ui,
-									child,
-									id.with(index),
-									message,
-									state,
-									avatars,
-									opening,
-									enabled,
-									action,
-									media_ui,
-									card_surface,
-								);
-							}
+							show_children!(ui);
 						}
 						if c.kind != 9
 							&& let Some(accessory) = &c.accessory

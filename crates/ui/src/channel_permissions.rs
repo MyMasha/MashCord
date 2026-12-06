@@ -113,25 +113,22 @@ impl PermissionsUi {
 							.get(&guild)
 							.and_then(|g| g.roles.as_deref())
 							.unwrap_or_default();
+						let role_prefix =
+							crate::i18n::translate("channel-permissions-targets-role");
+						let member_prefix =
+							crate::i18n::translate("channel-permissions-targets-member");
 						egui::ScrollArea::vertical()
 							.max_height(210.0)
 							.show(ui, |ui| {
-								for role in roles
-									.iter()
-									.filter(|r| r.name.to_lowercase().contains(&query))
-								{
+								for role in roles.iter().filter(|r| {
+									query.is_empty() || r.name.to_lowercase().contains(&query)
+								}) {
 									if ui
 										.selectable_label(
 											false,
 											crate::role_names::galley(
 												ui,
-												&format!(
-													"{}: {}",
-													crate::i18n::translate(
-														"channel-permissions-targets-role"
-													),
-													role.name
-												),
+												&format!("{role_prefix}: {}", role.name),
 												egui::FontId::proportional(14.0),
 												Some(role.colors()),
 												ui.visuals().extreme_bg_color,
@@ -159,17 +156,12 @@ impl PermissionsUi {
 									.map(|m| &m.user)
 									.chain(state.user.iter())
 								{
-									if user.name.to_lowercase().contains(&query)
+									if (query.is_empty()
+										|| user.name.to_lowercase().contains(&query))
 										&& ui
 											.selectable_label(
 												false,
-												format!(
-													"{}: {}",
-													crate::i18n::translate(
-														"channel-permissions-targets-member"
-													),
-													user.name
-												),
+												format!("{member_prefix}: {}", user.name),
 											)
 											.clicked()
 									{

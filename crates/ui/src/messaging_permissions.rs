@@ -233,7 +233,7 @@ impl MessagingUi {
 			design::card(ui, |ui| {
 				let label = nav
 					.guild
-					.and_then(|id| state.guilds.iter().find(|guild| guild.id == id))
+					.and_then(|id| state.guild(id))
 					.map_or_else(
 						|| crate::i18n::translate("messaging-permissions-messaging-permissions-settings-all-servers"),
 						|guild| guild.name.clone(),

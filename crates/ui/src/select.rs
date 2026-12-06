@@ -634,32 +634,34 @@ fn show_embed(ui: &mut egui::Ui, embed: &Embed, menu_open: bool) {
 }
 
 fn punch(rect: Rect, holes: &[Rect]) -> Vec<Rect> {
+	if !rect.is_positive() || rect.width() < 1.0 || rect.height() < 1.0 {
+		return Vec::new();
+	}
 	let mut parts = vec![rect];
-	for hole in holes {
-		if !hole.is_positive() {
+	let mut next = Vec::new();
+	for &hole in holes {
+		if !hole.is_positive() || !rect.intersect(hole).is_positive() {
 			continue;
 		}
-		let mut next = Vec::new();
-		for part in parts {
-			next.extend(subtract(part, *hole));
+		next.clear();
+		for part in parts.drain(..) {
+			subtract_into(part, hole, &mut next);
 		}
-		parts = next;
+		std::mem::swap(&mut parts, &mut next);
 		if parts.is_empty() {
 			break;
 		}
 	}
+	parts.retain(|part| part.is_positive() && part.width() >= 1.0 && part.height() >= 1.0);
 	parts
-		.into_iter()
-		.filter(|part| part.is_positive() && part.width() >= 1.0 && part.height() >= 1.0)
-		.collect()
 }
 
-fn subtract(rect: Rect, hole: Rect) -> Vec<Rect> {
+fn subtract_into(rect: Rect, hole: Rect, parts: &mut Vec<Rect>) {
 	let cut = rect.intersect(hole);
 	if !cut.is_positive() {
-		return vec![rect];
+		parts.push(rect);
+		return;
 	}
-	let mut parts = Vec::new();
 	if rect.top() < cut.top() {
 		parts.push(Rect::from_min_max(
 			egui::pos2(rect.left(), rect.top()),
@@ -684,7 +686,6 @@ fn subtract(rect: Rect, hole: Rect) -> Vec<Rect> {
 			egui::pos2(rect.right(), cut.bottom()),
 		));
 	}
-	parts
 }
 
 fn block_rect(ui: &egui::Ui, runs: &[Run], cover: Option<Rect>) -> Rect {

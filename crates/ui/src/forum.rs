@@ -43,6 +43,19 @@ struct Draft {
 	media_open: bool,
 }
 
+struct ForumListCache {
+	forum: Id,
+	generation: u64,
+	revision: u64,
+	sort: Sort,
+	match_all: bool,
+	query: String,
+	tags: Vec<Id>,
+	unlisted: bool,
+	active_ids: Vec<Id>,
+	archived_indices: Vec<usize>,
+}
+
 #[derive(Default)]
 pub struct ForumUi {
 	forum: Option<Id>,
@@ -57,6 +70,7 @@ pub struct ForumUi {
 	emoji: crate::emoji_picker::Picker,
 	/// A field whose context menu asked to paste from the system clipboard.
 	pub(crate) paste: Option<egui::Id>,
+	list_cache: Option<ForumListCache>,
 }
 
 const THUMB: f32 = 72.0;
@@ -117,6 +131,7 @@ impl ForumUi {
 			self.forum = Some(forum);
 			self.query.clear();
 			self.tags.clear();
+			self.list_cache = None;
 			// Each forum opens the way its moderators set it up; members may change it.
 			let defaults = state.forum_defaults(forum).cloned().unwrap_or_default();
 			self.sort = defaults.sort;
@@ -180,32 +195,84 @@ impl ForumUi {
 						let offered = state.forum_tags(forum);
 						self.tags
 							.retain(|id| offered.iter().any(|tag| tag.id == *id));
-						let query = self.query.trim().to_lowercase();
-						let (tags, all) = (&self.tags, self.match_all);
-						let matches = |post: &Channel| {
-							(query.is_empty() || post.name.to_lowercase().contains(&query))
-								&& carries(post, tags, all)
-						};
-						let filtered = !query.is_empty() || !tags.is_empty();
-						let mut posts: Vec<&Channel> = state.forum_posts(forum);
-						let unlisted = posts.is_empty();
-						if self.sort == Sort::Created {
-							posts.sort_by_key(|post| std::cmp::Reverse(post.id));
-						}
-						let active: Vec<_> =
-							posts.into_iter().filter(|post| matches(post)).collect();
+						let query_trimmed = self.query.trim();
+						let filtered = !query_trimmed.is_empty() || !self.tags.is_empty();
 						let archive = state
 							.archives
 							.as_ref()
 							.filter(|view| view.parent == forum && view.kind == Kind::Public);
+						let cache_hit = self.list_cache.as_ref().is_some_and(|cache| {
+							cache.forum == forum
+								&& cache.generation == state.generation
+								&& cache.revision == state.revision
+								&& cache.sort == self.sort
+								&& cache.match_all == self.match_all
+								&& cache.query == query_trimmed
+								&& cache.tags == self.tags
+						});
+						if !cache_hit {
+							let query_lower =
+								(!query_trimmed.is_empty()).then(|| query_trimmed.to_lowercase());
+							let (tags, all) = (&self.tags, self.match_all);
+							let matches = |post: &Channel| {
+								query_lower
+									.as_deref()
+									.is_none_or(|q| post.name.to_lowercase().contains(q))
+									&& carries(post, tags, all)
+							};
+							let mut posts: Vec<&Channel> = state.forum_posts(forum);
+							let unlisted = posts.is_empty();
+							if self.sort == Sort::Created {
+								posts.sort_unstable_by_key(|post| std::cmp::Reverse(post.id));
+							}
+							let mut archived_indices = Vec::new();
+							let mut archived_ids = std::collections::HashSet::new();
+							if let Some(page) = archive.and_then(|view| view.page.as_ref()) {
+								for (idx, post) in page.threads.iter().enumerate() {
+									if matches(post) {
+										archived_indices.push(idx);
+										archived_ids.insert(post.id);
+									}
+								}
+							}
+							let active_ids: Vec<Id> = posts
+								.into_iter()
+								.filter(|post| !archived_ids.contains(&post.id) && matches(post))
+								.map(|post| post.id)
+								.collect();
+							self.list_cache = Some(ForumListCache {
+								forum,
+								generation: state.generation,
+								revision: state.revision,
+								sort: self.sort,
+								match_all: self.match_all,
+								query: query_trimmed.to_owned(),
+								tags: self.tags.clone(),
+								unlisted,
+								active_ids,
+								archived_indices,
+							});
+						}
+						let cache = self.list_cache.as_ref().expect("forum cache populated");
+						let active: Vec<&Channel> = cache
+							.active_ids
+							.iter()
+							.filter_map(|&id| state.channel(id))
+							.collect();
 						let archived: Vec<&Channel> = archive
 							.and_then(|view| view.page.as_ref())
-							.map(|page| page.threads.iter().filter(|post| matches(post)).collect())
+							.map(|page| {
+								cache
+									.archived_indices
+									.iter()
+									.filter_map(|&idx| page.threads.get(idx))
+									.collect()
+							})
 							.unwrap_or_default();
 						let now = time::OffsetDateTime::now_utc();
 						let loading = state.posts.parent == Some(forum) && state.posts.loading;
 						// A first page shows placeholder cards; a later one only the footer line.
-						let placeholder = loading && unlisted && archived.is_empty();
+						let placeholder = loading && cache.unlisted && archived.is_empty();
 						let archive_loading = archive.is_some_and(|view| view.loading);
 						if active.is_empty() && archived.is_empty() && !loading {
 							ui.add_space(24.0);
@@ -224,7 +291,7 @@ impl ForumUi {
 								);
 								ui.label(
 									RichText::new(crate::i18n::translate_if_key(
-										if !query.is_empty() {
+										if !query_trimmed.is_empty() {
 											"forum-show-press-enter-to-start-a-post-with-this-title"
 										} else if filtered {
 											"forum-show-no-loaded-post-carries-the-selected-tags-load-more-or"
@@ -236,10 +303,6 @@ impl ForumUi {
 								);
 							});
 						}
-						let active: Vec<&Channel> = active
-							.into_iter()
-							.filter(|post| !archived.iter().any(|row| row.id == post.id))
-							.collect();
 						if placeholder {
 							posts_placeholder(
 								ui,
@@ -1458,8 +1521,19 @@ pub(crate) fn tag_pill(
 	sense: egui::Sense,
 ) -> egui::Response {
 	let colors = design::palette(ui);
-	let (rect, response) =
-		ui.allocate_exact_size(egui::vec2(pill_width(ui, tag, height), height), sense);
+	let has_tag_emoji = has_emoji(ui.ctx(), tag.emoji_id, tag.emoji_name.as_deref());
+	let galley = ui.painter().layout_no_wrap(
+		tag.name.clone(),
+		tag_font(ui, height),
+		egui::Color32::PLACEHOLDER,
+	);
+	let emoji_width = if has_tag_emoji {
+		(height * 0.6).round() + 6.0
+	} else {
+		0.0
+	};
+	let width = (height * 0.45).round() * 2.0 + galley.size().x + emoji_width;
+	let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
 	let enabled = ui.is_enabled();
 	let interactive = sense.senses_click();
 	if interactive {
@@ -1499,7 +1573,7 @@ pub(crate) fn tag_pill(
 		);
 	}
 	let mut x = rect.left() + (height * 0.45).round();
-	if has_emoji(ui.ctx(), tag.emoji_id, tag.emoji_name.as_deref()) {
+	if has_tag_emoji {
 		let size = (height * 0.6).round();
 		paint_emoji(
 			ui,
@@ -1512,9 +1586,6 @@ pub(crate) fn tag_pill(
 		);
 		x += size + 6.0;
 	}
-	let galley = ui
-		.painter()
-		.layout_no_wrap(tag.name.clone(), tag_font(ui, height), text);
 	ui.painter().galley(
 		egui::pos2(x, rect.center().y - galley.size().y / 2.0),
 		galley,

@@ -1684,19 +1684,19 @@ fn permissions(
 			&[(p::ADMINISTRATOR, "server-roles-permissions-administrator")][..],
 		),
 	] {
-		if !values.iter().any(|(_, label)| {
-			crate::i18n::translate(label)
-				.to_lowercase()
-				.contains(&query)
-		}) {
-			continue;
-		}
-		section(ui, group);
-		for &(bit, label) in values.iter().filter(|(_, label)| {
-			crate::i18n::translate(label)
-				.to_lowercase()
-				.contains(&query)
-		}) {
+		let mut shown = false;
+		for &(bit, label) in values {
+			if !query.is_empty()
+				&& !crate::i18n::translate(label)
+					.to_lowercase()
+					.contains(&query)
+			{
+				continue;
+			}
+			if !shown {
+				section(ui, group);
+				shown = true;
+			}
 			let mut enabled = role.permissions & bit != 0;
 			ui.add_enabled_ui(
 				editable && (enabled || state.can_grant_role_permission(guild, bit)),

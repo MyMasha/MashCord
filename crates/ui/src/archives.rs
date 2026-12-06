@@ -236,7 +236,6 @@ impl ArchivesUi {
 						},
 					)
 					.inner;
-				self.filter.shrink_to_fit();
 				ui.add_space(12.0);
 				ui.add_enabled_ui(can_create && !action_pending, |ui| {
 					create = crate::dialog::action(
@@ -250,6 +249,7 @@ impl ArchivesUi {
 					.clicked();
 				});
 				if field.changed() {
+					self.filter.shrink_to_fit();
 					ui.ctx().request_repaint();
 				}
 				if self.focus {

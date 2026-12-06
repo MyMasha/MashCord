@@ -518,14 +518,16 @@ impl PostMenu {
 							crate::i18n::translate("post-menu-show-title")
 						),
 					);
-					dialog::input(
+					let input = dialog::input(
 						ui,
 						egui::TextEdit::singleline(&mut editor.name)
 							.align(egui::Align2::LEFT_CENTER)
 							.char_limit(100),
 					)
 					.labelled_by(label.id);
-					editor.name.shrink_to_fit();
+					if input.changed() {
+						editor.name.shrink_to_fit();
+					}
 				}
 				if !allowed {
 					dialog::notice(
