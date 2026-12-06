@@ -153,16 +153,11 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — Audit Complet, Stabilisation & Optimisation
+          NOTES="## MashCord ${TAG} — Correctifs Connexion Vocale & Partage d'Écran
 
-          ### Correctifs de stabilité, protocole & sécurité
-          - **Protocole & cache bornés** : correction du décodage Base64 ThumbHash, garde \`reply_deleted\` sur les sondages, bornes \`READY\` / \`Timeline::patch\` / SQLite pré-allocation et zéroïsation des clés locales et mobiles.
-          - **Réseau, Gateway & vocal/vidéo** : préservation de \`shared_presence\` sur \`RESUME\`, suppression d'un verrou tenu à travers \`.await\` dans le client REST, admission par route anti-famine, protection H.264 RTP STAP-A/FU-A, TWCC et DSP audio (\`NaN\` / boucle infinie).
-          - **Permissions & interface** : séparation du cache de permissions guilde/canal legacy \`#general\`, précédence 3 niveaux \`MANAGE_ROLES\`, correction de 4 panics de découpage UTF-8 (\`css_theme\`, \`ClearUrls\`), protection anti-explosion \`var()\` CSS, mutes de threads et états UI bloqués (forum, keybinds, paramètres serveur, toasts, viewers).
-
-          ### Performances, architecture & build Release
-          - **Optimisations mémoire & CPU** : cache \`OnceLock\` des starters d'extensions (~84× plus rapide), cache thread-local des palettes CSS/design, index O(1) des 3 953 emojis, recyclage lock-free \`rtrb\` sur le callback audio temps réel, compteurs de capacité incrémentaux O(1) et réduction massive des allocations par frame.
-          - **Consolidation architecturale & profil Release** : fusion des modules redondants (\`asset_pickers\`, \`extension_actions\`, \`extension_data\`, \`server\`, \`channel\`, \`emoji\`, \`video_codec\`, \`video_encode\`), nettoyage des dépendances inutilisées et activation de \`lto = \"thin\"\` (\`codegen-units = 8\`, \`strip = \"symbols\"\`).
+          ### Correctifs audio vocal & partage d'écran
+          - **Correctif \`Default audio format is unavailable\` (WASAPI / Windows)** : repli automatique vers l'\`IMMDevice\` concret si \`ActivateAudioInterfaceAsync\` échoue, fallback vers les formats PCM partagés standard (\`48 kHz\` / \`44.1 kHz\`, stéréo/mono, \`F32\`/\`I16\`), filtrage directionnel des périphériques et bascule sur les autres sorties audio actives sans boucle de reconnexion.
+          - **Partage d'écran préservé lors des reconnexions Gateway** : ajout de \`has_stream_access\` (indépendant de \`gateway_connected\`) afin qu'une coupure transitoire du Gateway Discord ne stoppe plus le partage d'écran actif avec les erreurs \`Screen-share permission was removed; stopping sharing\` et \`Voice signaling is disconnected; screen-share action was not sent\`.
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
@@ -173,10 +168,10 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --title "MashCord ${TAG} — Audit Complet, Stabilisation & Optimisation" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --title "MashCord ${TAG} — Correctifs Connexion Vocale & Partage d'Écran" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" release-assets/* \
-              --title "MashCord ${TAG} — Audit Complet, Stabilisation & Optimisation" \
+              --title "MashCord ${TAG} — Correctifs Connexion Vocale & Partage d'Écran" \
               --notes "${NOTES}" \
               --latest
           fi

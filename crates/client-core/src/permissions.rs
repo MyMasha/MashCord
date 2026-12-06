@@ -811,9 +811,16 @@ impl State {
 	pub fn can_speak(&self, channel: Id) -> bool {
 		self.permission(channel, p::VIEW_CHANNEL | p::CONNECT | p::SPEAK) == Some(true)
 	}
-	pub fn can_stream(&self, channel: Id) -> bool {
-		self.can_call(channel)
+	/// Whether an already-established screen share remains permitted to send media.
+	/// Starting a new screen share must still use `can_stream`, which also requires a live Gateway.
+	pub fn has_stream_access(&self, channel: Id) -> bool {
+		!self.demo
+			&& self.auth == AuthState::Authenticated
+			&& self.has_voice_access(channel)
 			&& self.permission(channel, p::VIEW_CHANNEL | p::CONNECT | p::STREAM) == Some(true)
+	}
+	pub fn can_stream(&self, channel: Id) -> bool {
+		self.gateway_connected && self.has_stream_access(channel)
 	}
 	/// Resolve provenance from the bounded catalogs already received for this account.
 	pub fn custom_emoji(&self, id: Id) -> Option<(&model::Guild, &CustomEmoji)> {
