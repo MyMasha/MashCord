@@ -353,23 +353,30 @@ pub fn apply_text_replace(text: &str, rules: &[(String, String)]) -> String {
 			while run_iter.peek().is_some_and(|(start, _, _)| *start < offset) {
 				run_iter.next();
 			}
-			let (start, end, closing) = run_iter.next().expect("indexed backtick run");
-			let escaped = text[..start]
-				.bytes()
-				.rev()
-				.take_while(|&byte| byte == b'\\')
-				.count() % 2 == 1;
-			let span_end = if !escaped && (end - start >= 3 || closing.is_some()) {
-				closing.unwrap_or(text.len())
-			} else {
-				end
-			};
-			push_bounded(
-				&mut out,
-				&text[start..span_end],
-				MAX_TEXT_REPLACE_OUTPUT_BYTES,
-			);
-			offset = span_end;
+			if let Some(&(start, end, closing)) = run_iter.peek()
+				&& start == offset
+			{
+				run_iter.next();
+				let escaped = text[..start]
+					.bytes()
+					.rev()
+					.take_while(|&byte| byte == b'\\')
+					.count() % 2 == 1;
+				let span_end = if !escaped && (end - start >= 3 || closing.is_some()) {
+					closing.unwrap_or(text.len())
+				} else {
+					end
+				};
+				push_bounded(
+					&mut out,
+					&text[start..span_end],
+					MAX_TEXT_REPLACE_OUTPUT_BYTES,
+				);
+				offset = span_end;
+				continue;
+			}
+			out.push('`');
+			offset += 1;
 			continue;
 		}
 
@@ -902,6 +909,14 @@ mod tests {
 		let bounded = apply_text_replace(&"x".repeat(2000), &expanding);
 		assert!(bounded.len() <= MAX_TEXT_REPLACE_OUTPUT_BYTES);
 		assert!(!bounded.is_empty());
+
+		// A rule whose match ends mid-backtick-run must not panic or skip intervening text.
+		let mid_run = vec![("a`".into(), "X".into()), ("mid".into(), "MID".into())];
+		assert_eq!(apply_text_replace("a``", &mid_run), "X`");
+		assert_eq!(
+			apply_text_replace("a`` mid `mid`", &mid_run),
+			"X` MID `mid`"
+		);
 	}
 
 	#[test]

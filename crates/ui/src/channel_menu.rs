@@ -122,6 +122,10 @@ impl ChannelMenu {
 		let Some(guild) = channel.guild else { return };
 		// Forum posts and text-channel threads both use the thread menu (close, rename, delete).
 		if matches!(channel.kind, 10..=12) && state.is_thread_channel(channel.id) {
+			if self.generation != state.generation {
+				*self = Self::default();
+				self.generation = state.generation;
+			}
 			self.posts.context(response, state, channel, view);
 			if let Some(intent) = self.posts.shortcut_requested.take() {
 				self.shortcut_requested = Some(intent);
@@ -129,7 +133,6 @@ impl ChannelMenu {
 			if let Some(thread_id) = self.posts.split_requested.take() {
 				self.split_requested = Some((thread_id, crate::split_view::SplitKind::Thread));
 			}
-			self.generation = state.generation;
 			return;
 		}
 		let colors = design::palette_for(&response.ctx);
@@ -2927,5 +2930,49 @@ mod tests {
 			after.voice.as_deref().unwrap().video_quality_mode,
 			model::voice_channel::VideoQualityMode::Full
 		);
+	}
+
+	#[test]
+	fn thread_context_after_generation_bump_clears_stale_dialog() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let thread = state
+			.channels
+			.iter()
+			.find(|c| matches!(c.kind, 10..=12) && state.is_thread_channel(c.id))
+			.cloned()
+			.expect("demo state includes a thread channel");
+		let mut menu = ChannelMenu {
+			generation: state.generation,
+			dialog: Some(Dialog {
+				guild: Id(10),
+				channel: Id(20),
+				kind: Kind::Delete,
+				create_kind: CreateKind::Text,
+				page: Page::Overview,
+				draft: Edit::default(),
+				before: Edit::default(),
+				loaded: true,
+				submitted: false,
+				discard: false,
+				permissions: Default::default(),
+				forum: Default::default(),
+				integrations: Default::default(),
+				integrations_opened: false,
+			}),
+			..Default::default()
+		};
+		state.generation += 1;
+		let prefs = Default::default();
+		let output = ctx.run_ui(Default::default(), |ui| {
+			let response = ui.allocate_response(egui::vec2(100.0, 24.0), egui::Sense::click());
+			menu.context(&response, &state, &thread, ShortcutView::new(&prefs, true));
+		});
+		output.drop_without_applying_deltas();
+		assert!(
+			menu.dialog.is_none(),
+			"thread context on a new session generation must reset stale dialogs"
+		);
+		assert_eq!(menu.generation, state.generation);
 	}
 }

@@ -124,12 +124,15 @@ impl ForumUi {
 			self.match_all = defaults.match_all;
 			self.discard_draft(staged);
 		}
-		if let Some(draft) = &self.draft
+		if let Some(draft) = &mut self.draft
 			&& draft.submitted
 			&& state.posting.pending.is_none()
-			&& state.posting.error.is_none()
 		{
-			self.draft = None;
+			if state.posting.error.is_none() {
+				self.draft = None;
+			} else {
+				draft.submitted = false;
+			}
 		}
 		if allow_escape
 			&& self.draft.is_some()
@@ -2865,6 +2868,72 @@ mod tests {
 		assert!(
 			view.forum.draft.is_none(),
 			"Next Escape discards the forum draft once the profile popout is gone"
+		);
+	}
+
+	#[test]
+	fn failed_forum_post_resets_submitted_so_user_can_retry() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		state.gateway_connected = true;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		let mut forum = ForumUi {
+			forum: Some(Id(26)),
+			..Default::default()
+		};
+		forum.start_draft("Retry title".into());
+		forum.draft.as_mut().unwrap().body = "Retry body".into();
+		forum.draft.as_mut().unwrap().submitted = true;
+		state.posting.pending = None;
+		state.posting.error = Some("temporary failure");
+		let mut commands = Vec::new();
+		let mut scratch = Scratch::default();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(900.0, 700.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				let mut staged = Staged {
+					files: &[],
+					textures: &[],
+					choose: &mut scratch.choose,
+					remove: &mut scratch.remove,
+					toggle_spoiler: &mut scratch.toggle_spoiler,
+					edit: &mut scratch.edit,
+					clear: &mut scratch.clear,
+					busy: false,
+				};
+				forum.show(
+					ui,
+					&mut state,
+					Id(26),
+					&mut commands,
+					(
+						&mut crate::scroll::Session::default(),
+						&mut staged,
+						&mut crate::avatars::Avatars::default(),
+					),
+					(
+						&mut crate::channel_menu::ChannelMenu::default(),
+						crate::shortcuts::ShortcutView::new(&Default::default(), true),
+						true,
+					),
+				);
+			},
+		);
+		output.drop_without_applying_deltas();
+		let draft = forum
+			.draft
+			.as_ref()
+			.expect("failed post keeps draft open for retry");
+		assert!(
+			!draft.submitted,
+			"failed post must clear submitted flag so Post button re-enables"
 		);
 	}
 }

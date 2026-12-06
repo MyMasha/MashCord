@@ -86,6 +86,10 @@ fn drop_move(
 	if source.id == target.id || matches!(source.kind, 10..=12) {
 		return None;
 	}
+	let target_channel = state.channel(target.id)?;
+	if target_channel.guild != source.guild {
+		return None;
+	}
 	if source.kind == 4 {
 		if target.kind != 4 {
 			return None;
@@ -108,6 +112,9 @@ fn drop_move(
 			if cat.id != source.id && cat.position != pos {
 				shifts.push((cat.id, pos));
 			}
+		}
+		if new_idx as i32 == source.position && shifts.is_empty() {
+			return None;
 		}
 		return Some(ChannelMove {
 			parent: None,
@@ -139,6 +146,9 @@ fn drop_move(
 				if c.id != source.id && c.position != pos {
 					shifts.push((c.id, pos));
 				}
+			}
+			if source.parent_id == Some(target.id) && source.position == 0 && shifts.is_empty() {
+				return None;
 			}
 			return Some(ChannelMove {
 				parent: Some(target.id),
@@ -196,6 +206,9 @@ fn drop_move(
 		if c.id != source.id && c.position != pos {
 			shifts.push((c.id, pos));
 		}
+	}
+	if target.parent == source.parent_id && new_idx as i32 == source.position && shifts.is_empty() {
+		return None;
 	}
 	Some(ChannelMove {
 		parent: target.parent,
@@ -429,11 +442,14 @@ fn category_header(
 	let label = ui.painter().layout_job(job);
 	let label_rect = egui::Rect::from_min_size(
 		egui::pos2(rect.left() + 16.0, rect.bottom() - 6.0 - label.size().y),
-		egui::vec2(rect.width() - 24.0, label.size().y),
+		egui::vec2((rect.width() - 24.0).max(0.0), label.size().y),
 	);
-	ui.painter()
-		.with_clip_rect(label_rect)
-		.galley(label_rect.min, label, color);
+	let label_clip = label_rect.intersect(ui.clip_rect());
+	if label_clip.is_positive() {
+		ui.painter()
+			.with_clip_rect(label_clip)
+			.galley(label_rect.min, label, color);
+	}
 	let counted = |separator: &str| {
 		count.map_or_else(String::new, |count| {
 			format!(
@@ -1649,6 +1665,7 @@ impl MessagingUi {
 			&& let Some(pointer) = ui.ctx().pointer_hover_pos()
 			&& output.inner_rect.contains(pointer)
 			&& let Some(channel) = state.channel(source.0)
+			&& channel.guild == self.guild
 			&& let Some(target) = drop_rows
 				.iter()
 				.copied()
@@ -2060,11 +2077,14 @@ mod tests {
 	}
 	#[test]
 	fn channel_drop_reorders_and_syncs_new_category_permissions() {
+		let mut other_guild_cat = channel(99, 4, 0, None);
+		other_guild_cat.guild = Some(Id(200));
 		let state = State {
 			channels: vec![
 				channel(1, 0, 1, Some(Id(10))),
 				channel(2, 0, 0, Some(Id(20))),
 				channel(3, 0, 1, Some(Id(20))),
+				other_guild_cat,
 			],
 			..State::default()
 		};
@@ -2085,6 +2105,18 @@ mod tests {
 		let reorder = drop_move(&state, &same_parent, target, 11.0).unwrap();
 		assert_eq!(reorder.position, 0);
 		assert_eq!(reorder.shifts, vec![(Id(2), 1)]);
+
+		// Dropping onto the adjacent slot that leaves order unchanged is a no-op.
+		assert!(drop_move(&state, &same_parent, target, 29.0).is_none());
+
+		// Cross-guild category targets must never produce a move.
+		let foreign_cat = DropRow {
+			id: Id(99),
+			kind: 4,
+			parent: None,
+			rect: egui::Rect::from_min_max(egui::pos2(0.0, 10.0), egui::pos2(100.0, 30.0)),
+		};
+		assert!(drop_move(&state, &source, foreign_cat, 25.0).is_none());
 	}
 	#[test]
 	fn category_drop_reorders_sibling_categories() {
