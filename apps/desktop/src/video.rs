@@ -24,13 +24,17 @@ struct Session {
 	seek: Arc<AtomicU64>,
 	update: Mutex<Update>,
 }
+fn clamp_playback_rate(rate: f32) -> f32 {
+	if rate.is_finite() {
+		rate.clamp(0.25, 3.0)
+	} else {
+		1.0
+	}
+}
+
 impl Session {
 	fn new(volume: f32, playback_rate: f32) -> Self {
-		let rate = if playback_rate.is_finite() {
-			playback_rate.clamp(0.25, 3.0)
-		} else {
-			1.0
-		};
+		let rate = clamp_playback_rate(playback_rate);
 		Self {
 			cancelled: Arc::new(AtomicBool::new(false)),
 			paused: Arc::new(AtomicBool::new(false)),
@@ -321,12 +325,18 @@ impl Video {
 						if job.cancelled.load(Ordering::Acquire) {
 							continue;
 						}
-						let frame = decode_poster(&job, &runtime);
+						let PosterJob {
+							id,
+							url,
+							size,
+							cancelled,
+						} = job;
+						let frame = decode_poster(url, size, cancelled.clone(), &runtime);
 						if let Ok(mut results) = results.lock() {
 							results.push(PosterDone {
-								id: job.id,
+								id,
 								frame,
-								cancelled: job.cancelled,
+								cancelled,
 							});
 						}
 						ctx.request_repaint();
@@ -357,25 +367,24 @@ impl Video {
 
 /// Opens the attachment and returns its first decoded video frame, downscaled for
 /// a light poster; bounded reads only.
-fn decode_poster(job: &PosterJob, runtime: &tokio::runtime::Handle) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_poster(
+	url: Option<url::Url>,
+	size: usize,
+	cancelled: Arc<AtomicBool>,
+	runtime: &tokio::runtime::Handle,
+) -> Option<(u32, u32, Vec<u8>)> {
 	use platform::video::Sample;
 	use std::{
 		task::Poll::Ready,
 		time::{Duration, Instant},
 	};
-	let source = source::source(
-		job.url.clone(),
-		job.size,
-		job.cancelled.clone(),
-		runtime.clone(),
-	)
-	.ok()?;
+	let source = source::source(url, size, cancelled.clone(), runtime.clone()).ok()?;
 	let mut decoder = platform::video::Decoder::open(source).ok()?;
 	// Backends that signal `Pending` (Linux GStreamer) need waiting, not a poll
 	// count: give the first frame a bounded ten seconds, then mark it failed.
 	let deadline = Instant::now() + Duration::from_secs(10);
 	loop {
-		if Instant::now() >= deadline || job.cancelled.load(Ordering::Acquire) {
+		if Instant::now() >= deadline || cancelled.load(Ordering::Acquire) {
 			return None;
 		}
 		match decoder.poll_video().ok()? {
@@ -415,28 +424,32 @@ fn downscale_poster(width: u32, height: u32, rgba: Vec<u8>) -> (u32, u32, Vec<u8
 	}
 	let out_width = (u64::from(width) * u64::from(POSTER_EDGE) / u64::from(edge)).max(1) as u32;
 	let out_height = (u64::from(height) * u64::from(POSTER_EDGE) / u64::from(edge)).max(1) as u32;
+	let stride = width as usize * 4;
 	let mut out = vec![0; out_width as usize * out_height as usize * 4];
 	for y in 0..out_height {
 		let y0 = y * height / out_height;
 		let y1 = ((y + 1) * height / out_height).max(y0 + 1);
+		let out_row = &mut out[y as usize * out_width as usize * 4..];
 		for x in 0..out_width {
 			let x0 = x * width / out_width;
 			let x1 = ((x + 1) * width / out_width).max(x0 + 1);
-			let mut sum = [0_u64; 4];
-			let mut count = 0_u64;
+			let mut sum = [0_u32; 4];
+			let count = (y1 - y0) * (x1 - x0);
 			for sy in y0..y1 {
+				let row = &rgba[sy as usize * stride..];
 				for sx in x0..x1 {
-					let pixel = &rgba[(sy as usize * width as usize + sx as usize) * 4..][..4];
-					for (acc, byte) in sum.iter_mut().zip(pixel) {
-						*acc += u64::from(*byte);
-					}
-					count += 1;
+					let pixel = &row[sx as usize * 4..][..4];
+					sum[0] += u32::from(pixel[0]);
+					sum[1] += u32::from(pixel[1]);
+					sum[2] += u32::from(pixel[2]);
+					sum[3] += u32::from(pixel[3]);
 				}
 			}
-			let pixel = &mut out[(y as usize * out_width as usize + x as usize) * 4..][..4];
-			for (slot, acc) in pixel.iter_mut().zip(sum) {
-				*slot = (acc / count) as u8;
-			}
+			let pixel = &mut out_row[x as usize * 4..][..4];
+			pixel[0] = (sum[0] / count) as u8;
+			pixel[1] = (sum[1] / count) as u8;
+			pixel[2] = (sum[2] / count) as u8;
+			pixel[3] = (sum[3] / count) as u8;
 		}
 	}
 	(out_width, out_height, out)
@@ -576,12 +589,9 @@ fn play_decoded(
 			let elapsed = now.duration_since(last_tick).as_secs_f64();
 			last_tick = now;
 			let paused = session.paused.load(Ordering::Acquire);
-			let raw_speed = f32::from_bits(session.playback_rate.load(Ordering::Acquire));
-			let speed = if raw_speed.is_finite() {
-				f64::from(raw_speed.clamp(0.25, 3.0))
-			} else {
-				1.0
-			};
+			let speed = f64::from(clamp_playback_rate(f32::from_bits(
+				session.playback_rate.load(Ordering::Acquire),
+			)));
 			if !paused && !preview_needed {
 				wall += elapsed * speed;
 			}

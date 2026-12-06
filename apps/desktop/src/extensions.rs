@@ -1,12 +1,13 @@
 //! Bounded extension work. No package IO or Wasm runs on the UI thread.
 use std::{
+	borrow::Cow,
 	collections::VecDeque,
 	fs::{self, File, OpenOptions},
 	io::{Cursor, Read, Write},
 	net::{IpAddr, Ipv4Addr},
 	path::{Path, PathBuf},
 	sync::{
-		Arc,
+		Arc, OnceLock,
 		atomic::{AtomicU64, Ordering},
 		mpsc::{self, Receiver},
 	},
@@ -115,276 +116,295 @@ pub struct Starter {
 	pub download_bytes: u64,
 }
 
-pub(crate) fn starters() -> Result<Vec<Starter>, String> {
-	let packages: &[(&'static [u8], &'static str)] = &[
-		(
-			include_bytes!(
-				"../../../extensions/plugins/packages/message-delete-protector.mashcord-extension"
+fn cached_starters() -> &'static [Starter] {
+	static STARTERS: OnceLock<Vec<Starter>> = OnceLock::new();
+	STARTERS.get_or_init(|| {
+		let packages: &[(&'static [u8], &'static str)] = &[
+			(
+				include_bytes!(
+					"../../../extensions/plugins/packages/message-delete-protector.mashcord-extension"
+				),
+				"Keep messages already seen in this session visible in red after deletion. Cleared when disabled or signed out.",
 			),
-			"Keep messages already seen in this session visible in red after deletion. Cleared when disabled or signed out.",
-		),
-		(
-			include_bytes!(
-				"../../../extensions/plugins/packages/view-raw-message.mashcord-extension"
+			(
+				include_bytes!(
+					"../../../extensions/plugins/packages/view-raw-message.mashcord-extension"
+				),
+				"Inspect the raw markdown, IDs, attachments, and metadata of the selected message.",
 			),
-			"Inspect the raw markdown, IDs, attachments, and metadata of the selected message.",
-		),
-		(
-			include_bytes!("../../../extensions/plugins/packages/custom-rpc.mashcord-extension"),
-			"Publish a custom Rich Presence activity card with title, details, state, and buttons.",
-		),
-		(
-			include_bytes!("../../../extensions/plugins/packages/text-commands.mashcord-extension"),
-			"Transform composer drafts with instant text macros (/shrug, /tableflip, /lenny, /spoiler, /upper).",
-		),
-		(
-			include_bytes!(
-				"../../../extensions/plugins/packages/external-search-tools.mashcord-extension"
+			(
+				include_bytes!("../../../extensions/plugins/packages/custom-rpc.mashcord-extension"),
+				"Publish a custom Rich Presence activity card with title, details, state, and buttons.",
 			),
-			"Quickly search selected message text, links, and media across external search providers.",
-		),
-		(
-			include_bytes!("../../../extensions/plugins/packages/api-proxy.mashcord-extension"),
-			"Route Discord REST API traffic through a custom or automatic proxy endpoint.",
-		),
-		(
-			include_bytes!(
-				"../../../extensions/plugins/packages/offline-composer-tools.mashcord-extension"
+			(
+				include_bytes!(
+					"../../../extensions/plugins/packages/text-commands.mashcord-extension"
+				),
+				"Transform composer drafts with instant text macros (/shrug, /tableflip, /lenny, /spoiler, /upper).",
 			),
-			"Clean, format, quote, and count characters/words in your message draft before sending.",
-		),
-		(
-			include_bytes!(
-				"../../../examples/extensions/packages/app-actions.mashcord-extension"
+			(
+				include_bytes!(
+					"../../../extensions/plugins/packages/external-search-tools.mashcord-extension"
+				),
+				"Quickly search selected message text, links, and media across external search providers.",
 			),
-			"Quick host actions for conversations, channels, and client navigation.",
-		),
-		(
-			include_bytes!(
-				"../../../examples/extensions/packages/app-toolbox.mashcord-extension"
+			(
+				include_bytes!("../../../extensions/plugins/packages/api-proxy.mashcord-extension"),
+				"Route Discord REST API traffic through a custom or automatic proxy endpoint.",
 			),
-			"All-in-one MashCord utility toolbox for channels, messages, and quick actions.",
-		),
-		(
-			include_bytes!(
-				"../../../examples/extensions/packages/conversation-inspector.mashcord-extension"
+			(
+				include_bytes!(
+					"../../../extensions/plugins/packages/offline-composer-tools.mashcord-extension"
+				),
+				"Clean, format, quote, and count characters/words in your message draft before sending.",
 			),
-			"Inspect active conversation state, participants, read markers, and message metrics.",
-		),
-		(
-			include_bytes!(
-				"../../../examples/extensions/packages/guild-inspector.mashcord-extension"
+			(
+				include_bytes!(
+					"../../../examples/extensions/packages/app-actions.mashcord-extension"
+				),
+				"Quick host actions for conversations, channels, and client navigation.",
 			),
-			"Inspect server roles, channels, member counts, and permission hierarchies.",
-		),
-		(
-			include_bytes!(
-				"../../../examples/extensions/packages/message-counter.mashcord-extension"
+			(
+				include_bytes!(
+					"../../../examples/extensions/packages/app-toolbox.mashcord-extension"
+				),
+				"All-in-one MashCord utility toolbox for channels, messages, and quick actions.",
 			),
-			"Track live session message counts and activity statistics across channels.",
-		),
-		(
-			include_bytes!(
-				"../../../examples/extensions/packages/rgb-cycle.mashcord-extension"
+			(
+				include_bytes!(
+					"../../../examples/extensions/packages/conversation-inspector.mashcord-extension"
+				),
+				"Inspect active conversation state, participants, read markers, and message metrics.",
 			),
-			"Dynamic RGB accent color cycling effect for the MashCord interface.",
-		),
-		(
-			b"/**\n * @name MessageLoggerV2\n * @author Vencord / BetterDiscord\n * @version 2.4.0\n * @description Conserve les messages supprimes et modifie l'historique local en rouge dans le chat.\n */\nexport default definePlugin({ name: \"MessageLoggerV2\", description: \"Keeps deleted messages visible in chat (messagelogger antidelete)\" });",
-			"[Vencord / BetterDiscord] Keeps deleted messages visible in the conversation timeline.",
-		),
-		(
-			b"/**\n * @name ShowAllRoles\n * @author Vencord / Equicord\n * @version 1.5.0\n * @description Affiche tous les roles d'un membre sans les replier dans un bouton +N.\n */\nexport default definePlugin({ name: \"ShowAllRoles\", description: \"Expands all member roles on profiles without collapsing (showallroles role)\" });",
-			"[Vencord / Equicord] Expands every role on member profiles instead of collapsing into +N.",
-		),
-		(
-			b"/**\n * @name BiggerStreamPreview\n * @author Vencord / Equicord\n * @version 1.4.0\n * @description Double la taille de l'apercu video au survol d'un stream en direct.\n */\nexport default definePlugin({ name: \"BiggerStreamPreview\", description: \"Doubles the stream preview resolution on hover (stream preview)\" });",
-			"[Vencord / Equicord] Doubles the stream preview size when hovering a live participant.",
-		),
-		(
-			b"/**\n * @name QuickReply & DoubleClickEdit\n * @author Vencord / BetterDiscord\n * @version 1.6.0\n * @description Double-clic sur un message pour y repondre ou modifier son propre message.\n */\nexport default definePlugin({ name: \"QuickReply & DoubleClickEdit\", description: \"Double-click a message to reply or edit your own message (doubleclick quickreply quickedit)\" });",
-			"[Vencord / BetterDiscord] Double-click a message to reply or edit your own message.",
-		),
-		(
-			b"/**\n * @name OnePingPerDM\n * @author Vencord / Equicord\n * @version 1.3.0\n * @description Limite les notifications sonores a un seul ping par conversation privee tant qu'elle n'est pas lue.\n */\nexport default definePlugin({ name: \"OnePingPerDM\", description: \"Alerts only once per unread DM conversation (ping dm)\" });",
-			"[Vencord / Equicord] Alerts only once per direct message conversation until read.",
-		),
-		(
-			b"/**\n * @name SilentTyping & StaticTyping\n * @author Vencord / Equicord\n * @version 1.4.0\n * @description Remplace l'animation de frappe par un indicateur fixe ultra-leger.\n */\nexport default definePlugin({ name: \"SilentTyping & StaticTyping\", description: \"Static typing indicator dots without animation overhead (typing)\" });",
-			"[Vencord / Equicord] Replaces animated typing dots with a clean static indicator.",
-		),
-		(
-			b"/**\n * @name NoBlockedMessages\n * @author Vencord / BetterDiscord\n * @version 1.5.0\n * @description Masque completement les messages des utilisateurs bloques de la timeline.\n */\nexport default definePlugin({ name: \"NoBlockedMessages\", description: \"Completely hides messages from blocked users (blocked)\" });",
-			"[Vencord / BetterDiscord] Completely hides messages from blocked users in chat.",
-		),
-		(
-			b"/**\n * @name FakeNitro & PlainProfiles\n * @author Vencord / Equicord\n * @version 2.0.0\n * @description Utilise les couleurs de ton theme sur tous les profils au lieu des themes Nitro.\n */\nexport default definePlugin({ name: \"FakeNitro & PlainProfiles\", description: \"Uses your active client theme on profiles instead of Nitro profile themes (plainprofile profiletheme fakenitro)\" });",
-			"[Vencord / Equicord] Uses your client theme colors on profiles instead of Nitro profile overrides.",
-		),
-		(
-			b"/**\n * @name HideProfileNotes\n * @author Vencord / Equicord\n * @version 1.2.0\n * @description Masque la section des notes privees sur les cartes de profil.\n */\nexport default definePlugin({ name: \"HideProfileNotes\", description: \"Leaves private notes out of member profile popouts (hidenotes profilenotes note)\" });",
-			"[Vencord / Equicord] Hides private notes on member profile cards for cleaner popouts.",
-		),
-		(
-			b"/**\n * @name HideFriendRequestsCount\n * @author Equicord / Vencord\n * @version 1.2.0\n * @description Masque les compteurs de demandes d'amis et de messages en attente.\n */\nexport default definePlugin({ name: \"HideFriendRequestsCount\", description: \"Hides pending friend and message request badges (pending requestcount friendrequest)\" });",
-			"[Equicord / Vencord] Hides pending friend and message request badge counts on Home.",
-		),
-		(
-			b"/**\n * @name AlwaysAnimate\n * @author Vencord / Equicord\n * @version 1.3.0\n * @description Anime les avatars, bannieres et apercus de stream.\n */\nexport default definePlugin({ name: \"AlwaysAnimate\", description: \"Keeps rich previews and role badges expanded (stream preview role)\" });",
-			"[Vencord / Equicord] Keeps stream previews and profile elements active and expanded.",
-		),
-		(
-			b"/**\n * @name BetterFolders\n * @author BetterDiscord / Vencord\n * @version 2.1.0\n * @description Ameliore l'affichage des dossiers de serveurs et des apercus.\n */\nexport default definePlugin({ name: \"BetterFolders\", description: \"Enhanced server folder organization and role display (role preview)\" });",
-			"[BetterDiscord / Vencord] Enhanced server folder management and clean sidebar badges.",
-		),
-		(
-			b"/**\n * @name CallTimer\n * @author Vencord / Equicord\n * @version 1.4.0\n * @description Affiche le temps ecoule dans les salons vocaux et les streams.\n */\nexport default definePlugin({ name: \"CallTimer\", description: \"Voice call timer and large stream preview support (stream preview)\" });",
-			"[Vencord / Equicord] Enhances voice stage and stream preview cards.",
-		),
-		(
-			b"/**\n * @name ClearURLs\n * @author Vencord / Equicord\n * @version 1.5.0\n * @description Nettoie les parametres de tracking dans les liens partages.\n */\nexport default definePlugin({ name: \"ClearURLs\", description: \"Cleans tracking parameters and optimizes DM notifications (dm ping)\" });",
-			"[Vencord / Equicord] Privacy-focused link and direct message notification hygiene.",
-		),
-		(
-			b"/**\n * @name CopyUserURLs\n * @author Vencord / BetterDiscord\n * @version 1.2.0\n * @description Facilite l'inspection des profils et des roles utilisateurs.\n */\nexport default definePlugin({ name: \"CopyUserURLs\", description: \"Quick profile and role inspection utilities (role plainprofile)\" });",
-			"[Vencord / BetterDiscord] Streamlines user profile and role inspection.",
-		),
-		(
-			b"/**\n * @name FriendsSince\n * @author Vencord / Equicord\n * @version 1.3.0\n * @description Affiche les details complets des relations et roles sur les profils.\n */\nexport default definePlugin({ name: \"FriendsSince\", description: \"Displays full member roles and relationship details on profiles (showallroles role)\" });",
-			"[Vencord / Equicord] Shows expanded member roles and clean relationship cards.",
-		),
-		(
-			b"/**\n * @name MemberCount\n * @author Vencord / BetterDiscord\n * @version 1.6.0\n * @description Optimise la liste des membres et l'affichage des roles.\n */\nexport default definePlugin({ name: \"MemberCount\", description: \"Member list and full role badge visibility (showallroles role)\" });",
-			"[Vencord / BetterDiscord] Enhances member list and role badge visibility.",
-		),
-		(
-			b"/**\n * @name PermissionsViewer\n * @author Vencord / BetterDiscord\n * @version 1.7.0\n * @description Affiche l'integralite des roles et permissions sur les profils.\n */\nexport default definePlugin({ name: \"PermissionsViewer\", description: \"Inspect all member roles and permissions without truncation (showallroles role)\" });",
-			"[Vencord / BetterDiscord] Displays complete role lists on every member profile.",
-		),
-		(
-			b"/**\n * @name PinDMs\n * @author Vencord / Equicord\n * @version 1.8.0\n * @description Optimise les conversations privees et reduit le spam de notifications.\n */\nexport default definePlugin({ name: \"PinDMs\", description: \"Direct message organization with single-ping notification mode (dm ping)\" });",
-			"[Vencord / Equicord] Direct message workflow enhancement with smart ping control.",
-		),
-		(
-			b"/**\n * @name PlatformIndicators\n * @author Vencord / BetterDiscord\n * @version 1.5.0\n * @description Affiche des profils et badges de presence epures.\n */\nexport default definePlugin({ name: \"PlatformIndicators\", description: \"Clean profile cards and presence indicators (role plainprofile)\" });",
-			"[Vencord / BetterDiscord] Clean profile cards and presence status indicators.",
-		),
-		(
-			b"/**\n * @name ReadAllNotificationsButton\n * @author Vencord / BetterDiscord\n * @version 1.3.0\n * @description Reduit le bruit des compteurs et notifications en attente.\n */\nexport default definePlugin({ name: \"ReadAllNotificationsButton\", description: \"Clears notification clutter and pending request badges (pending requestcount dm)\" });",
-			"[Vencord / BetterDiscord] Keeps notification badges and pending counters distraction-free.",
-		),
-		(
-			b"/**\n * @name RelationshipNotifier\n * @author Vencord / Equicord\n * @version 1.4.0\n * @description Surveille les changements dans les messages et les conversations.\n */\nexport default definePlugin({ name: \"RelationshipNotifier\", description: \"Retains deleted messages and tracks conversation changes (deleted dm)\" });",
-			"[Vencord / Equicord] Retains deleted session messages and monitors DM activity.",
-		),
-		(
-			b"/**\n * @name ShowHiddenChannels\n * @author Vencord / BetterDiscord\n * @version 2.2.0\n * @description Complete l'option native d'affichage des salons masques et roles.\n */\nexport default definePlugin({ name: \"ShowHiddenChannels\", description: \"Expands role visibility alongside MashCord native hidden channel view (showallroles role)\" });",
-			"[Vencord / BetterDiscord] Companion plugin for full role & channel inspection.",
-		),
-		(
-			b"/**\n * @name ShowMeYourName\n * @author Vencord / Equicord\n * @version 1.4.0\n * @description Facilite la reponse rapide et la lecture des profils membres.\n */\nexport default definePlugin({ name: \"ShowMeYourName\", description: \"Clean member profiles with double-click reply/edit support (plainprofile doubleclick)\" });",
-			"[Vencord / Equicord] Clean member identity display with quick double-click reply.",
-		),
-		(
-			b"/**\n * @name TypingTweaks\n * @author Vencord / BetterDiscord\n * @version 1.5.0\n * @description Optimise l'indicateur de saisie pour zero impact CPU/GPU.\n */\nexport default definePlugin({ name: \"TypingTweaks\", description: \"Zero-overhead static typing indicator tweak (typing)\" });",
-			"[Vencord / BetterDiscord] Lightweight typing indicator optimization.",
-		),
-		(
-			b"/**\n * @name VoiceChatUtilities\n * @author Vencord / Equicord\n * @version 1.6.0\n * @description Utilitaires vocaux avec grand apercu de stream HD au survol.\n */\nexport default definePlugin({ name: \"VoiceChatUtilities\", description: \"Voice stage enhancements and 2x HD stream hover preview (stream preview)\" });",
-			"[Vencord / Equicord] Voice channel utilities with large HD stream preview on hover.",
-		),
-		(
-			b"/**\n * @name EquicordSuite\n * @author Equicord\n * @version 2.5.0\n * @description Pack tout-en-un Equicord : anti-delete, tous les roles, double-clic reply, grand stream preview et anti-spam DM.\n */\nexport default definePlugin({ name: \"EquicordSuite\", description: \"All-in-one Equicord bundle: messagelogger showallroles stream preview doubleclick dm blocked\" });",
-			"[Equicord] All-in-one Equicord pack: MessageLogger, ShowAllRoles, BiggerStreamPreview, QuickReply & OnePingPerDM.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/masha.mashcord-extension"),
-			"Maria Mikhailovna Kujou (Masha · Roshidere) signature theme with honey-cream & sakura-rose palette, translucent glass panels, and custom anime wallpaper.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/cyberpunk-neon.mashcord-extension"),
-			"Deep cyber abyss surfaces with electric magenta and neon cyan accents.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/dracula-pro.mashcord-extension"),
-			"Iconic Dracula dark surfaces with vibrant purple and neon pink highlights.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/catppuccin-mocha.mashcord-extension"),
-			"Soothing Catppuccin Mocha pastel dark surfaces with warm mauve accents.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/tokyo-night.mashcord-extension"),
-			"Downtown Tokyo night lights with deep navy surfaces and glowing indigo accents.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/ocean.mashcord-extension"),
-			"Deep blue surfaces with a bright ocean accent.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/midnight.mashcord-extension"),
-			"Inky midnight surfaces with a vivid violet accent.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/rose.mashcord-extension"),
-			"Soft rose surfaces with a warm pink accent.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/forest.mashcord-extension"),
-			"Calm forest greens and fresh leafy accents.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/forest-piano.mashcord-extension"),
-			"Deep forest backdrop with crisp piano-key contrast.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/soft-white.mashcord-extension"),
-			"Clean, airy daylight surfaces with soft contrast.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/latte.mashcord-extension"),
-			"Warm coffee tones and a creamy caramel accent.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/golden.mashcord-extension"),
-			"Warm charcoal and gold, with rounded, roomy controls.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/katana.mashcord-extension"),
-			"Katana's dark charcoal surfaces and sharp red accents. Light mode uses built-in colors.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/obsidian.mashcord-extension"),
-			"Obsidian violet surfaces and lavender accents in light and dark.",
-		),
-		(
-			include_bytes!("../../../extensions/themes/teal.mashcord-extension"),
-			"Cool blue-green surfaces with fresh teal accents.",
-		),
-	];
-	Ok(packages
-		.iter()
-		.copied()
-		.filter_map(|(bytes, description)| {
-			let package = extensions::parse_package(bytes).ok()?;
-			let cover_image = package_cover(&package).ok().flatten().or_else(|| {
-				starter_preview_png(&package.manifest.id)
-					.and_then(|png| decode_cover(png).ok())
-					.map(Arc::new)
-			});
-			Some(Starter {
-				source: InstallSource::Bundled {
-					bytes,
-					sha256: digest(bytes),
-					manifest: package.manifest,
-				},
-				theme: package.theme,
-				cover_image,
-				description,
-				download_bytes: bytes.len() as u64,
+			(
+				include_bytes!(
+					"../../../examples/extensions/packages/guild-inspector.mashcord-extension"
+				),
+				"Inspect server roles, channels, member counts, and permission hierarchies.",
+			),
+			(
+				include_bytes!(
+					"../../../examples/extensions/packages/message-counter.mashcord-extension"
+				),
+				"Track live session message counts and activity statistics across channels.",
+			),
+			(
+				include_bytes!(
+					"../../../examples/extensions/packages/rgb-cycle.mashcord-extension"
+				),
+				"Dynamic RGB accent color cycling effect for the MashCord interface.",
+			),
+			(
+				b"/**\n * @name MessageLoggerV2\n * @author Vencord / BetterDiscord\n * @version 2.4.0\n * @description Conserve les messages supprimes et modifie l'historique local en rouge dans le chat.\n */\nexport default definePlugin({ name: \"MessageLoggerV2\", description: \"Keeps deleted messages visible in chat (messagelogger antidelete)\" });",
+				"[Vencord / BetterDiscord] Keeps deleted messages visible in the conversation timeline.",
+			),
+			(
+				b"/**\n * @name ShowAllRoles\n * @author Vencord / Equicord\n * @version 1.5.0\n * @description Affiche tous les roles d'un membre sans les replier dans un bouton +N.\n */\nexport default definePlugin({ name: \"ShowAllRoles\", description: \"Expands all member roles on profiles without collapsing (showallroles role)\" });",
+				"[Vencord / Equicord] Expands every role on member profiles instead of collapsing into +N.",
+			),
+			(
+				b"/**\n * @name BiggerStreamPreview\n * @author Vencord / Equicord\n * @version 1.4.0\n * @description Double la taille de l'apercu video au survol d'un stream en direct.\n */\nexport default definePlugin({ name: \"BiggerStreamPreview\", description: \"Doubles the stream preview resolution on hover (stream preview)\" });",
+				"[Vencord / Equicord] Doubles the stream preview size when hovering a live participant.",
+			),
+			(
+				b"/**\n * @name QuickReply & DoubleClickEdit\n * @author Vencord / BetterDiscord\n * @version 1.6.0\n * @description Double-clic sur un message pour y repondre ou modifier son propre message.\n */\nexport default definePlugin({ name: \"QuickReply & DoubleClickEdit\", description: \"Double-click a message to reply or edit your own message (doubleclick quickreply quickedit)\" });",
+				"[Vencord / BetterDiscord] Double-click a message to reply or edit your own message.",
+			),
+			(
+				b"/**\n * @name OnePingPerDM\n * @author Vencord / Equicord\n * @version 1.3.0\n * @description Limite les notifications sonores a un seul ping par conversation privee tant qu'elle n'est pas lue.\n */\nexport default definePlugin({ name: \"OnePingPerDM\", description: \"Alerts only once per unread DM conversation (ping dm)\" });",
+				"[Vencord / Equicord] Alerts only once per direct message conversation until read.",
+			),
+			(
+				b"/**\n * @name SilentTyping & StaticTyping\n * @author Vencord / Equicord\n * @version 1.4.0\n * @description Remplace l'animation de frappe par un indicateur fixe ultra-leger.\n */\nexport default definePlugin({ name: \"SilentTyping & StaticTyping\", description: \"Static typing indicator dots without animation overhead (typing)\" });",
+				"[Vencord / Equicord] Replaces animated typing dots with a clean static indicator.",
+			),
+			(
+				b"/**\n * @name NoBlockedMessages\n * @author Vencord / BetterDiscord\n * @version 1.5.0\n * @description Masque completement les messages des utilisateurs bloques de la timeline.\n */\nexport default definePlugin({ name: \"NoBlockedMessages\", description: \"Completely hides messages from blocked users (blocked)\" });",
+				"[Vencord / BetterDiscord] Completely hides messages from blocked users in chat.",
+			),
+			(
+				b"/**\n * @name FakeNitro & PlainProfiles\n * @author Vencord / Equicord\n * @version 2.0.0\n * @description Utilise les couleurs de ton theme sur tous les profils au lieu des themes Nitro.\n */\nexport default definePlugin({ name: \"FakeNitro & PlainProfiles\", description: \"Uses your active client theme on profiles instead of Nitro profile themes (plainprofile profiletheme fakenitro)\" });",
+				"[Vencord / Equicord] Uses your client theme colors on profiles instead of Nitro profile overrides.",
+			),
+			(
+				b"/**\n * @name HideProfileNotes\n * @author Vencord / Equicord\n * @version 1.2.0\n * @description Masque la section des notes privees sur les cartes de profil.\n */\nexport default definePlugin({ name: \"HideProfileNotes\", description: \"Leaves private notes out of member profile popouts (hidenotes profilenotes note)\" });",
+				"[Vencord / Equicord] Hides private notes on member profile cards for cleaner popouts.",
+			),
+			(
+				b"/**\n * @name HideFriendRequestsCount\n * @author Equicord / Vencord\n * @version 1.2.0\n * @description Masque les compteurs de demandes d'amis et de messages en attente.\n */\nexport default definePlugin({ name: \"HideFriendRequestsCount\", description: \"Hides pending friend and message request badges (pending requestcount friendrequest)\" });",
+				"[Equicord / Vencord] Hides pending friend and message request badge counts on Home.",
+			),
+			(
+				b"/**\n * @name AlwaysAnimate\n * @author Vencord / Equicord\n * @version 1.3.0\n * @description Anime les avatars, bannieres et apercus de stream.\n */\nexport default definePlugin({ name: \"AlwaysAnimate\", description: \"Keeps rich previews and role badges expanded (stream preview role)\" });",
+				"[Vencord / Equicord] Keeps stream previews and profile elements active and expanded.",
+			),
+			(
+				b"/**\n * @name BetterFolders\n * @author BetterDiscord / Vencord\n * @version 2.1.0\n * @description Ameliore l'affichage des dossiers de serveurs et des apercus.\n */\nexport default definePlugin({ name: \"BetterFolders\", description: \"Enhanced server folder organization and role display (role preview)\" });",
+				"[BetterDiscord / Vencord] Enhanced server folder management and clean sidebar badges.",
+			),
+			(
+				b"/**\n * @name CallTimer\n * @author Vencord / Equicord\n * @version 1.4.0\n * @description Affiche le temps ecoule dans les salons vocaux et les streams.\n */\nexport default definePlugin({ name: \"CallTimer\", description: \"Voice call timer and large stream preview support (stream preview)\" });",
+				"[Vencord / Equicord] Enhances voice stage and stream preview cards.",
+			),
+			(
+				b"/**\n * @name ClearURLs\n * @author Vencord / Equicord\n * @version 1.5.0\n * @description Nettoie les parametres de tracking dans les liens partages.\n */\nexport default definePlugin({ name: \"ClearURLs\", description: \"Cleans tracking parameters and optimizes DM notifications (dm ping)\" });",
+				"[Vencord / Equicord] Privacy-focused link and direct message notification hygiene.",
+			),
+			(
+				b"/**\n * @name CopyUserURLs\n * @author Vencord / BetterDiscord\n * @version 1.2.0\n * @description Facilite l'inspection des profils et des roles utilisateurs.\n */\nexport default definePlugin({ name: \"CopyUserURLs\", description: \"Quick profile and role inspection utilities (role plainprofile)\" });",
+				"[Vencord / BetterDiscord] Streamlines user profile and role inspection.",
+			),
+			(
+				b"/**\n * @name FriendsSince\n * @author Vencord / Equicord\n * @version 1.3.0\n * @description Affiche les details complets des relations et roles sur les profils.\n */\nexport default definePlugin({ name: \"FriendsSince\", description: \"Displays full member roles and relationship details on profiles (showallroles role)\" });",
+				"[Vencord / Equicord] Shows expanded member roles and clean relationship cards.",
+			),
+			(
+				b"/**\n * @name MemberCount\n * @author Vencord / BetterDiscord\n * @version 1.6.0\n * @description Optimise la liste des membres et l'affichage des roles.\n */\nexport default definePlugin({ name: \"MemberCount\", description: \"Member list and full role badge visibility (showallroles role)\" });",
+				"[Vencord / BetterDiscord] Enhances member list and role badge visibility.",
+			),
+			(
+				b"/**\n * @name PermissionsViewer\n * @author Vencord / BetterDiscord\n * @version 1.7.0\n * @description Affiche l'integralite des roles et permissions sur les profils.\n */\nexport default definePlugin({ name: \"PermissionsViewer\", description: \"Inspect all member roles and permissions without truncation (showallroles role)\" });",
+				"[Vencord / BetterDiscord] Displays complete role lists on every member profile.",
+			),
+			(
+				b"/**\n * @name PinDMs\n * @author Vencord / Equicord\n * @version 1.8.0\n * @description Optimise les conversations privees et reduit le spam de notifications.\n */\nexport default definePlugin({ name: \"PinDMs\", description: \"Direct message organization with single-ping notification mode (dm ping)\" });",
+				"[Vencord / Equicord] Direct message workflow enhancement with smart ping control.",
+			),
+			(
+				b"/**\n * @name PlatformIndicators\n * @author Vencord / BetterDiscord\n * @version 1.5.0\n * @description Affiche des profils et badges de presence epures.\n */\nexport default definePlugin({ name: \"PlatformIndicators\", description: \"Clean profile cards and presence indicators (role plainprofile)\" });",
+				"[Vencord / BetterDiscord] Clean profile cards and presence status indicators.",
+			),
+			(
+				b"/**\n * @name ReadAllNotificationsButton\n * @author Vencord / BetterDiscord\n * @version 1.3.0\n * @description Reduit le bruit des compteurs et notifications en attente.\n */\nexport default definePlugin({ name: \"ReadAllNotificationsButton\", description: \"Clears notification clutter and pending request badges (pending requestcount dm)\" });",
+				"[Vencord / BetterDiscord] Keeps notification badges and pending counters distraction-free.",
+			),
+			(
+				b"/**\n * @name RelationshipNotifier\n * @author Vencord / Equicord\n * @version 1.4.0\n * @description Surveille les changements dans les messages et les conversations.\n */\nexport default definePlugin({ name: \"RelationshipNotifier\", description: \"Retains deleted messages and tracks conversation changes (deleted dm)\" });",
+				"[Vencord / Equicord] Retains deleted session messages and monitors DM activity.",
+			),
+			(
+				b"/**\n * @name ShowHiddenChannels\n * @author Vencord / BetterDiscord\n * @version 2.2.0\n * @description Complete l'option native d'affichage des salons masques et roles.\n */\nexport default definePlugin({ name: \"ShowHiddenChannels\", description: \"Expands role visibility alongside MashCord native hidden channel view (showallroles role)\" });",
+				"[Vencord / BetterDiscord] Companion plugin for full role & channel inspection.",
+			),
+			(
+				b"/**\n * @name ShowMeYourName\n * @author Vencord / Equicord\n * @version 1.4.0\n * @description Facilite la reponse rapide et la lecture des profils membres.\n */\nexport default definePlugin({ name: \"ShowMeYourName\", description: \"Clean member profiles with double-click reply/edit support (plainprofile doubleclick)\" });",
+				"[Vencord / Equicord] Clean member identity display with quick double-click reply.",
+			),
+			(
+				b"/**\n * @name TypingTweaks\n * @author Vencord / BetterDiscord\n * @version 1.5.0\n * @description Optimise l'indicateur de saisie pour zero impact CPU/GPU.\n */\nexport default definePlugin({ name: \"TypingTweaks\", description: \"Zero-overhead static typing indicator tweak (typing)\" });",
+				"[Vencord / BetterDiscord] Lightweight typing indicator optimization.",
+			),
+			(
+				b"/**\n * @name VoiceChatUtilities\n * @author Vencord / Equicord\n * @version 1.6.0\n * @description Utilitaires vocaux avec grand apercu de stream HD au survol.\n */\nexport default definePlugin({ name: \"VoiceChatUtilities\", description: \"Voice stage enhancements and 2x HD stream hover preview (stream preview)\" });",
+				"[Vencord / Equicord] Voice channel utilities with large HD stream preview on hover.",
+			),
+			(
+				b"/**\n * @name EquicordSuite\n * @author Equicord\n * @version 2.5.0\n * @description Pack tout-en-un Equicord : anti-delete, tous les roles, double-clic reply, grand stream preview et anti-spam DM.\n */\nexport default definePlugin({ name: \"EquicordSuite\", description: \"All-in-one Equicord bundle: messagelogger showallroles stream preview doubleclick dm blocked\" });",
+				"[Equicord] All-in-one Equicord pack: MessageLogger, ShowAllRoles, BiggerStreamPreview, QuickReply & OnePingPerDM.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/masha.mashcord-extension"),
+				"Maria Mikhailovna Kujou (Masha · Roshidere) signature theme with honey-cream & sakura-rose palette, translucent glass panels, and custom anime wallpaper.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/cyberpunk-neon.mashcord-extension"),
+				"Deep cyber abyss surfaces with electric magenta and neon cyan accents.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/dracula-pro.mashcord-extension"),
+				"Iconic Dracula dark surfaces with vibrant purple and neon pink highlights.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/catppuccin-mocha.mashcord-extension"),
+				"Soothing Catppuccin Mocha pastel dark surfaces with warm mauve accents.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/tokyo-night.mashcord-extension"),
+				"Downtown Tokyo night lights with deep navy surfaces and glowing indigo accents.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/ocean.mashcord-extension"),
+				"Deep blue surfaces with a bright ocean accent.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/midnight.mashcord-extension"),
+				"Inky midnight surfaces with a vivid violet accent.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/rose.mashcord-extension"),
+				"Soft rose surfaces with a warm pink accent.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/forest.mashcord-extension"),
+				"Calm forest greens and fresh leafy accents.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/forest-piano.mashcord-extension"),
+				"Deep forest backdrop with crisp piano-key contrast.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/soft-white.mashcord-extension"),
+				"Clean, airy daylight surfaces with soft contrast.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/latte.mashcord-extension"),
+				"Warm coffee tones and a creamy caramel accent.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/golden.mashcord-extension"),
+				"Warm charcoal and gold, with rounded, roomy controls.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/katana.mashcord-extension"),
+				"Katana's dark charcoal surfaces and sharp red accents. Light mode uses built-in colors.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/obsidian.mashcord-extension"),
+				"Obsidian violet surfaces and lavender accents in light and dark.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/teal.mashcord-extension"),
+				"Cool blue-green surfaces with fresh teal accents.",
+			),
+		];
+		packages
+			.iter()
+			.copied()
+			.filter_map(|(bytes, description)| {
+				let package = extensions::parse_package(bytes).ok()?;
+				let cover_image = package_cover(&package).ok().flatten().or_else(|| {
+					starter_preview_png(&package.manifest.id)
+						.and_then(|png| decode_cover(png).ok())
+						.map(Arc::new)
+				});
+				Some(Starter {
+					source: InstallSource::Bundled {
+						bytes,
+						sha256: digest(bytes),
+						manifest: package.manifest,
+					},
+					theme: package.theme,
+					cover_image,
+					description,
+					download_bytes: bytes.len() as u64,
+				})
 			})
-		})
-		.collect())
+			.collect()
+	})
+}
+
+fn find_bundled_starter(id: &str, kind: Option<ExtensionKind>) -> Option<&'static Starter> {
+	cached_starters().iter().find(|starter| {
+		matches!(
+			&starter.source,
+			InstallSource::Bundled { manifest, .. }
+				if manifest.id == id && kind.is_none_or(|expected| manifest.kind == expected)
+		)
+	})
+}
+
+pub(crate) fn starters() -> Result<Vec<Starter>, String> {
+	Ok(cached_starters().to_vec())
 }
 
 fn starter_preview_png(id: &str) -> Option<&'static [u8]> {
@@ -776,45 +796,40 @@ impl Stored {
 				None
 			}
 		};
+		let (ok, theme_out, image_sharing, api_proxy, rich_presence, interface_tweaks, error) =
+			match result {
+				Ok(output) => (
+					true,
+					output.appearance,
+					output.image_sharing,
+					output.api_proxy,
+					match output.rich_presence {
+						Some(extensions::RichPresenceUpdate::Set { presence }) => Some(presence),
+						_ => None,
+					},
+					output.interface_tweaks.unwrap_or_default(),
+					None,
+				),
+				Err(error) => (false, None, false, None, None, Vec::new(), Some(error)),
+			};
 		InstalledExtension {
 			background_image,
 			cover_image,
 			local_theme: self.local_theme,
 			active_theme: self.package.manifest.kind == ExtensionKind::Theme,
 			manifest: self.package.manifest.clone(),
-			theme: self.package.theme.clone().or_else(|| {
-				result
-					.as_ref()
-					.ok()
-					.and_then(|output| output.appearance.clone())
-			}),
+			theme: self.package.theme.clone().or(theme_out),
 			reviewed: self.reviewed,
 			sha256: self.sha256.clone(),
 			download_bytes: self.download_bytes,
-			image_sharing: result.as_ref().is_ok_and(|output| output.image_sharing),
-			api_proxy: result
-				.as_ref()
-				.ok()
-				.and_then(|output| output.api_proxy.clone()),
-			rich_presence: result
-				.as_ref()
-				.ok()
-				.and_then(|output| match &output.rich_presence {
-					Some(extensions::RichPresenceUpdate::Set { presence }) => {
-						Some(presence.clone())
-					}
-					_ => None,
-				}),
-			interface_tweaks: result
-				.as_ref()
-				.ok()
-				.and_then(|output| output.interface_tweaks.clone())
-				.unwrap_or_default(),
+			image_sharing,
+			api_proxy,
+			rich_presence,
+			interface_tweaks,
 			// Current protector packages have a no-op activation; consent still opts in.
 			preserve_deleted_messages: activation.is_some()
-				&& result.is_ok()
-				&& self.grants.contains(&Capability::DeletedMessages),
-			error: result.err(),
+				&& ok && self.grants.contains(&Capability::DeletedMessages),
+			error,
 		}
 	}
 }
@@ -920,30 +935,32 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 			if directory.with_extension("disabled").exists() {
 				return Err("Theme cleanup is pending".into());
 			}
-			let (package, local_theme) = if directory.exists() {
+			let (package, local_theme, cached_cover) = if directory.exists() {
 				let stored = read_stored(&directory.join("package.json"))?;
-				(stored.package, stored.local_theme)
+				(stored.package, stored.local_theme, None)
 			} else {
-				let starter = starters()?
-					.into_iter()
-					.find(|starter| {
-						matches!(&starter.source, InstallSource::Bundled { manifest, .. }
-						if manifest.id == id && manifest.kind == ExtensionKind::Theme)
-					})
+				let starter = find_bundled_starter(&id, Some(ExtensionKind::Theme))
 					.ok_or("Theme is not available locally")?;
-				let InstallSource::Bundled { bytes, .. } = starter.source else {
+				let InstallSource::Bundled { bytes, .. } = &starter.source else {
 					return Err("Theme is not bundled".into());
 				};
 				(
 					extensions::parse_package(bytes).map_err(|error| error.to_string())?,
 					false,
+					starter.cover_image.clone(),
 				)
 			};
 			if package.manifest.id != id || package.manifest.kind != ExtensionKind::Theme {
 				return Err("Theme does not match the requested package".into());
 			}
 			let image = package_background(&package)?;
-			let cover = package_cover(&package)?;
+			let cover = if package.cover_image.is_empty() {
+				None
+			} else if cached_cover.is_some() {
+				cached_cover
+			} else {
+				package_cover(&package)?
+			};
 			gate.check()?;
 			Ok(Event::EditTheme {
 				local_theme,
@@ -1003,35 +1020,19 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 			})
 		}
 		Job::Load { account } => Ok(Event::Loaded {
-			catalog: read_bounded(&root.join("catalog.json"), MAX_CATALOG)
-				.ok()
-				.filter(|bytes| {
-					!std::str::from_utf8(bytes)
-						.unwrap_or_default()
-						.contains("raw.githubusercontent.com/ViceVerse-cz/")
-				})
-				.and_then(|bytes| extensions::parse_catalog(&bytes).ok()),
+			catalog: read_cached_catalog(root),
 			starters: starters()?,
 			installed: load(root, account.as_deref(), gate)?,
 		}),
 		Job::RefreshCatalog => {
 			match download(CATALOG_URL, MAX_CATALOG, gate, Duration::from_secs(15)) {
 				Ok(bytes) => cache_catalog(root, &bytes, gate).map(Event::Catalog),
-				Err(_) => {
-					let cached = read_bounded(&root.join("catalog.json"), MAX_CATALOG)
-						.ok()
-						.filter(|bytes| {
-							!std::str::from_utf8(bytes)
-								.unwrap_or_default()
-								.contains("raw.githubusercontent.com/ViceVerse-cz/")
-						})
-						.and_then(|bytes| extensions::parse_catalog(&bytes).ok())
-						.unwrap_or(Catalog {
-							api_version: extensions::API_VERSION,
-							entries: Vec::new(),
-						});
-					Ok(Event::Catalog(cached))
-				}
+				Err(_) => Ok(Event::Catalog(read_cached_catalog(root).unwrap_or(
+					Catalog {
+						api_version: extensions::API_VERSION,
+						entries: Vec::new(),
+					},
+				))),
 			}
 		}
 		Job::Preview { id, preview } => {
@@ -1157,6 +1158,17 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 	}
 }
 
+fn read_cached_catalog(root: &Path) -> Option<Catalog> {
+	read_bounded(&root.join("catalog.json"), MAX_CATALOG)
+		.ok()
+		.filter(|bytes| {
+			!std::str::from_utf8(bytes)
+				.unwrap_or_default()
+				.contains("raw.githubusercontent.com/ViceVerse-cz/")
+		})
+		.and_then(|bytes| extensions::parse_catalog(&bytes).ok())
+}
+
 fn cache_catalog(root: &Path, bytes: &[u8], gate: &Gate) -> Result<Catalog, String> {
 	let catalog = extensions::parse_catalog(bytes).map_err(|error| error.to_string())?;
 	fs::create_dir_all(root).map_err(|_| "Cannot create catalog directory")?;
@@ -1176,21 +1188,20 @@ fn enable(
 			bytes,
 			manifest,
 			sha256,
-		} => (bytes.to_vec(), manifest, sha256, true),
+		} => (Cow::Borrowed(bytes), manifest, sha256, true),
 		InstallSource::Catalog(entry) => {
 			if let Some(InstallSource::Bundled {
 				bytes,
 				manifest,
 				sha256,
-			}) = starters().ok().and_then(|list| {
-				list.into_iter().find_map(|starter| match &starter.source {
-					InstallSource::Bundled { manifest, .. } if manifest.id == entry.manifest.id => {
-						Some(starter.source)
-					}
-					_ => None,
-				})
-			}) {
-				(bytes.to_vec(), manifest, sha256, true)
+			}) = find_bundled_starter(&entry.manifest.id, None).map(|starter| &starter.source)
+			{
+				(
+					Cow::Borrowed(*bytes),
+					manifest.clone(),
+					sha256.clone(),
+					true,
+				)
 			} else {
 				let bytes = download(
 					&entry.release_url,
@@ -1201,14 +1212,19 @@ fn enable(
 				if bytes.len() as u64 != entry.download_bytes {
 					return Err("Extension download size changed".into());
 				}
-				(bytes, entry.manifest, entry.sha256, true)
+				(Cow::Owned(bytes), entry.manifest, entry.sha256, true)
 			}
 		}
 		InstallSource::Local {
 			path,
 			sha256,
 			manifest,
-		} => (read_bounded(&path, MAX_PACKAGE)?, manifest, sha256, false),
+		} => (
+			Cow::Owned(read_bounded(&path, MAX_PACKAGE)?),
+			manifest,
+			sha256,
+			false,
+		),
 	};
 	if !digest(&bytes).eq_ignore_ascii_case(&sha256) {
 		return Err("Extension package checksum changed; inspect the release again".into());
@@ -1346,6 +1362,25 @@ fn valid_id(id: &str) -> Result<(), String> {
 	Ok(())
 }
 
+fn copy_legacy_packages(src_dir: &Path, dst_parent: &Path) {
+	let Ok(entries) = fs::read_dir(src_dir) else {
+		return;
+	};
+	for entry in entries.flatten() {
+		let src = entry.path();
+		if src.is_dir() && src.join("package.json").exists() {
+			let dst = dst_parent.join(entry.file_name());
+			if !dst.exists() {
+				let _ = fs::create_dir_all(&dst);
+				let _ = fs::copy(src.join("package.json"), dst.join("package.json"));
+				if src.join("data.json").exists() {
+					let _ = fs::copy(src.join("data.json"), dst.join("data.json"));
+				}
+			}
+		}
+	}
+}
+
 /// Migrates any previously installed plugins/themes from legacy account directories or
 /// `.MashCord-development` / `mashcord` folders into `.MashCord/extensions/{plugins,themes}`.
 fn migrate_legacy_extensions(root: &Path) {
@@ -1376,24 +1411,8 @@ fn migrate_legacy_extensions(root: &Path) {
 			if !legacy_ext.exists() || legacy_ext == root {
 				continue;
 			}
-			for (sub, dst_parent) in [("themes", &target_themes), ("plugins", &target_plugins)] {
-				if let Ok(entries) = fs::read_dir(legacy_ext.join(sub)) {
-					for entry in entries.flatten() {
-						let src = entry.path();
-						if src.is_dir() && src.join("package.json").exists() {
-							let dst = dst_parent.join(entry.file_name());
-							if !dst.exists() {
-								let _ = fs::create_dir_all(&dst);
-								let _ =
-									fs::copy(src.join("package.json"), dst.join("package.json"));
-								if src.join("data.json").exists() {
-									let _ = fs::copy(src.join("data.json"), dst.join("data.json"));
-								}
-							}
-						}
-					}
-				}
-			}
+			copy_legacy_packages(&legacy_ext.join("themes"), &target_themes);
+			copy_legacy_packages(&legacy_ext.join("plugins"), &target_plugins);
 			if !target_themes.join("active.json").exists()
 				&& legacy_ext.join("themes").join("active.json").exists()
 			{
@@ -1404,25 +1423,7 @@ fn migrate_legacy_extensions(root: &Path) {
 			}
 			if let Ok(accounts) = fs::read_dir(legacy_ext.join("accounts")) {
 				for acc in accounts.flatten() {
-					if let Ok(plugins) = fs::read_dir(acc.path()) {
-						for entry in plugins.flatten() {
-							let src = entry.path();
-							if src.is_dir() && src.join("package.json").exists() {
-								let dst = target_plugins.join(entry.file_name());
-								if !dst.exists() {
-									let _ = fs::create_dir_all(&dst);
-									let _ = fs::copy(
-										src.join("package.json"),
-										dst.join("package.json"),
-									);
-									if src.join("data.json").exists() {
-										let _ =
-											fs::copy(src.join("data.json"), dst.join("data.json"));
-									}
-								}
-							}
-						}
-					}
+					copy_legacy_packages(&acc.path(), &target_plugins);
 				}
 			}
 		}
@@ -1497,12 +1498,11 @@ fn load(
 ) -> Result<Vec<InstalledExtension>, String> {
 	migrate_legacy_extensions(root);
 	auto_import_drop_folders(root, account, gate);
-	let scopes = vec![
+	let scopes = [
 		(root.join("themes"), ExtensionKind::Theme),
 		(root.join("proxy-plugins"), ExtensionKind::Plugin),
 		(root.join("plugins"), ExtensionKind::Plugin),
 	];
-	let bundled_starters = starters().unwrap_or_default();
 	let mut installed = Vec::new();
 	for (parent, kind) in scopes {
 		let cleanup_error = cleanup(&parent, MAX_PER_SCOPE, gate).err();
@@ -1552,17 +1552,9 @@ fn load(
 						return Err("Installed extension identity changed".into());
 					}
 					if !stored.local_theme
-						&& let Some((bytes, sha256)) =
-							bundled_starters
-								.iter()
-								.find_map(|starter| match &starter.source {
-									InstallSource::Bundled {
-										bytes,
-										sha256,
-										manifest,
-									} if manifest.id == id && manifest.kind == kind => Some((*bytes, sha256.as_str())),
-									_ => None,
-								}) && !stored.sha256.eq_ignore_ascii_case(sha256)
+						&& let Some(InstallSource::Bundled { bytes, sha256, .. }) =
+							find_bundled_starter(&id, Some(kind)).map(|starter| &starter.source)
+						&& !stored.sha256.eq_ignore_ascii_case(sha256)
 						&& let Ok(package) = extensions::parse_package(bytes)
 					{
 						stored.grants.clone_from(&package.manifest.capabilities);
@@ -1583,16 +1575,12 @@ fn load(
 					let _ = remove_owned_directory(&entry.path());
 					continue;
 				};
+				let is_active =
+					kind == ExtensionKind::Theme && active_theme.as_deref() == Some(id.as_str());
 				installed.push(match activation_storage(&stored, &entry.path()) {
 					Ok(storage) => {
-						let mut summary = stored.summary(
-							gate,
-							storage,
-							kind == ExtensionKind::Theme
-								&& active_theme.as_deref() == Some(id.as_str()),
-						);
-						summary.active_theme = kind == ExtensionKind::Theme
-							&& active_theme.as_deref() == Some(id.as_str());
+						let mut summary = stored.summary(gate, storage, is_active);
+						summary.active_theme = is_active;
 						summary
 					}
 					Err(error) => {
@@ -1870,18 +1858,22 @@ pub fn read_cover(path: &Path) -> Result<(Vec<u8>, eframe::egui::ColorImage), St
 	Ok((bytes, image))
 }
 
+fn into_color_image(image: image::DynamicImage) -> eframe::egui::ColorImage {
+	let image = image.into_rgba8();
+	eframe::egui::ColorImage::from_rgba_unmultiplied(
+		[image.width() as usize, image.height() as usize],
+		image.as_raw(),
+	)
+}
+
 fn decode_cover(bytes: &[u8]) -> Result<eframe::egui::ColorImage, String> {
 	if bytes.len() > extensions::MAX_BACKGROUND_BYTES {
 		return Err("Cover image exceeds 2 MiB".into());
 	}
 	let image = decode_static_image(bytes, 4_000_000)
 		.ok_or("Choose a static PNG or JPEG within 4096 pixels per edge and 4 million pixels")?
-		.thumbnail(640, 360)
-		.into_rgba8();
-	Ok(eframe::egui::ColorImage::from_rgba_unmultiplied(
-		[image.width() as usize, image.height() as usize],
-		image.as_raw(),
-	))
+		.thumbnail(640, 360);
+	Ok(into_color_image(image))
 }
 
 fn package_cover(package: &Package) -> Result<Option<Arc<eframe::egui::ColorImage>>, String> {
@@ -1897,12 +1889,8 @@ pub fn decode_background(bytes: &[u8]) -> Result<eframe::egui::ColorImage, Strin
 		return Err("Background image exceeds 2 MiB".into());
 	}
 	let image = decode_static_image(bytes, 4_000_000)
-		.ok_or("Choose a static PNG or JPEG within 4096 pixels per edge and 4 million pixels")?
-		.into_rgba8();
-	Ok(eframe::egui::ColorImage::from_rgba_unmultiplied(
-		[image.width() as usize, image.height() as usize],
-		image.as_raw(),
-	))
+		.ok_or("Choose a static PNG or JPEG within 4096 pixels per edge and 4 million pixels")?;
+	Ok(into_color_image(image))
 }
 
 fn package_background(package: &Package) -> Result<Option<Arc<eframe::egui::ColorImage>>, String> {
@@ -1950,11 +1938,7 @@ fn decode_preview(bytes: &[u8], preview: &Preview) -> Option<eframe::egui::Color
 	if image.width() > 640 || image.height() > 360 {
 		image = image.thumbnail(640, 360);
 	}
-	let image = image.into_rgba8();
-	Some(eframe::egui::ColorImage::from_rgba_unmultiplied(
-		[image.width() as usize, image.height() as usize],
-		image.as_raw(),
-	))
+	Some(into_color_image(image))
 }
 
 fn digest(bytes: &[u8]) -> String {

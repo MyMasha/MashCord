@@ -3,7 +3,7 @@ use std::{
 	collections::VecDeque,
 	io::{self, Read, Seek, SeekFrom},
 	sync::{
-		Arc,
+		Arc, OnceLock,
 		atomic::{AtomicBool, Ordering},
 	},
 	time::Duration,
@@ -15,6 +15,25 @@ const CHUNK: usize = 256 * 1024;
 const CACHE_CHUNKS: usize = 8;
 const INVALID: &str = "Video download failed or changed; reload the conversation";
 const UNSUPPORTED: &str = "Video server does not support buffering; download to play externally";
+
+fn http_client() -> Result<wreq::Client, &'static str> {
+	static CLIENT: OnceLock<Option<wreq::Client>> = OnceLock::new();
+	CLIENT
+		.get_or_init(|| {
+			wreq::Client::builder()
+				.no_proxy()
+				.no_gzip()
+				.no_brotli()
+				.no_deflate()
+				.no_zstd()
+				.redirect(wreq::redirect::Policy::none())
+				.timeout(Duration::from_secs(15))
+				.build()
+				.ok()
+		})
+		.clone()
+		.ok_or(INVALID)
+}
 
 pub(super) fn source(
 	url: Option<url::Url>,
@@ -30,16 +49,7 @@ pub(super) fn source(
 		if !url.username().is_empty() || url.password().is_some() {
 			return Err(INVALID);
 		}
-		let client = wreq::Client::builder()
-			.no_proxy()
-			.no_gzip()
-			.no_brotli()
-			.no_deflate()
-			.no_zstd()
-			.redirect(wreq::redirect::Policy::none())
-			.timeout(Duration::from_secs(15))
-			.build()
-			.map_err(|_| INVALID)?;
+		let client = http_client()?;
 		(
 			Input::Http {
 				client,
@@ -202,8 +212,10 @@ impl Read for Source {
 		if let Some(index) = self.cache.iter().position(|(start, bytes)| {
 			self.position >= *start && self.position < start + bytes.len()
 		}) {
-			let range = self.cache.remove(index).ok_or_else(invalid)?;
-			self.cache.push_back(range);
+			if index + 1 != self.cache.len() {
+				let range = self.cache.remove(index).ok_or_else(invalid)?;
+				self.cache.push_back(range);
+			}
 		} else {
 			self.fill()?;
 		}

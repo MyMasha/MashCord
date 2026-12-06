@@ -2231,7 +2231,7 @@ impl Desktop {
 					c.guild.is_some()
 						&& matches!(c.kind, 10..=12)
 						&& c.parent_id
-							.and_then(|id| state.channels.iter().find(|p| p.id == id))
+							.and_then(|id| state.channel(id))
 							.is_some_and(|p| matches!(p.kind, 0 | 5))
 				})
 				.map(|c| c.id)
@@ -2505,7 +2505,7 @@ impl Desktop {
 			&& std::env::args().any(|arg| arg == "--demo-server-invite")
 			&& let Some(guild) = state
 				.selected
-				.and_then(|id| state.channels.iter().find(|c| c.id == id))
+				.and_then(|id| state.channel(id))
 				.and_then(|c| c.guild)
 		{
 			messaging.preview_server_invite(&mut state, guild);
@@ -2823,8 +2823,12 @@ impl Desktop {
 		}
 		self.messaging.diagnostics_log_failed =
 			diagnostics::install_status() == diagnostics::InstallStatus::Failed;
-		self.messaging.diagnostics_log_path =
-			diagnostics::path().map(|path| path.display().to_string());
+		let log_path = diagnostics::path();
+		if log_path.as_deref().and_then(std::path::Path::to_str)
+			!= self.messaging.diagnostics_log_path.as_deref()
+		{
+			self.messaging.diagnostics_log_path = log_path.map(|path| path.display().to_string());
+		}
 		if self.messaging.open_log_folder_requested {
 			self.messaging.open_log_folder_requested = false;
 			self.messaging.diagnostics_log_open_failed = false;
@@ -2998,32 +3002,22 @@ impl Desktop {
 			});
 			self.diagnostics_save = Some(receive);
 		}
-		if let Some(receiver) = &self.diagnostics_save {
-			match receiver.try_recv() {
-				Ok(outcome) => {
-					match outcome {
-						Some(Ok(path)) => {
-							self.messaging.diagnostics_saved_path =
-								Some(path.display().to_string());
-							diagnostics::record(
-								diagnostics::Category::App,
-								diagnostics::Level::Info,
-								"diagnostics saved",
-							);
-						}
-						Some(Err(())) => diagnostics::record(
-							diagnostics::Category::App,
-							diagnostics::Level::Warn,
-							"diagnostics not saved",
-						),
-						None => {}
-					}
-					self.diagnostics_save = None;
+		if let Some(Ok(outcome)) = poll_oneshot(&mut self.diagnostics_save) {
+			match outcome {
+				Some(Ok(path)) => {
+					self.messaging.diagnostics_saved_path = Some(path.display().to_string());
+					diagnostics::record(
+						diagnostics::Category::App,
+						diagnostics::Level::Info,
+						"diagnostics saved",
+					);
 				}
-				Err(std::sync::mpsc::TryRecvError::Empty) => {}
-				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-					self.diagnostics_save = None;
-				}
+				Some(Err(())) => diagnostics::record(
+					diagnostics::Category::App,
+					diagnostics::Level::Warn,
+					"diagnostics not saved",
+				),
+				None => {}
 			}
 		}
 	}
@@ -3063,37 +3057,17 @@ impl Desktop {
 		}
 	}
 	fn sync_fonts(&mut self, ctx: &egui::Context) {
-		if let Some(picker) = &self.font_picker {
-			let result = match picker.try_recv() {
-				Ok(result) => Some(result),
-				Err(std::sync::mpsc::TryRecvError::Empty) => None,
-				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-					Some(Err("Font import interrupted. Try again."))
-				}
-			};
-			if let Some(result) = result {
-				self.font_picker = None;
-				self.messaging.custom_font.busy = false;
-				self.messaging.custom_font.status = "";
-				match result {
-					Ok(Some(font)) => self.save_font(ctx, Some(font)),
-					Ok(None) => {}
-					Err(error) => self.messaging.custom_font.status = error,
-				}
+		if let Some(polled) = poll_oneshot(&mut self.font_picker) {
+			self.messaging.custom_font.busy = false;
+			self.messaging.custom_font.status = "";
+			match polled.unwrap_or(Err("Font import interrupted. Try again.")) {
+				Ok(Some(font)) => self.save_font(ctx, Some(font)),
+				Ok(None) => {}
+				Err(error) => self.messaging.custom_font.status = error,
 			}
 		}
-		if let Some(families) = &self.font_families {
-			match families.try_recv() {
-				Ok(families) => {
-					self.font_families = None;
-					self.messaging.custom_font.families = Some(families);
-				}
-				Err(std::sync::mpsc::TryRecvError::Empty) => {}
-				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-					self.font_families = None;
-					self.messaging.custom_font.families = Some(Vec::new());
-				}
-			}
+		if let Some(polled) = poll_oneshot(&mut self.font_families) {
+			self.messaging.custom_font.families = Some(polled.unwrap_or_default());
 		}
 		// Listing is independent of a pending save, so it is never dropped while busy.
 		if matches!(
@@ -3123,58 +3097,31 @@ impl Desktop {
 		use std::io::Read as _;
 		let now = std::time::Instant::now();
 
-		if let Some(picker) = &self.css_import_picker {
-			let result = match picker.try_recv() {
-				Ok(result) => Some(result),
-				Err(std::sync::mpsc::TryRecvError::Empty) => None,
-				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-					Some(Err("CSS import interrupted. Try again.".into()))
+		if let Some(polled) = poll_oneshot(&mut self.css_import_picker) {
+			match polled.unwrap_or_else(|()| Err("CSS import interrupted. Try again.".into())) {
+				Ok(Some((name, content))) => {
+					self.messaging
+						.custom_css
+						.receive_imported_css(ctx, &name, content);
 				}
-			};
-			if let Some(result) = result {
-				self.css_import_picker = None;
-				match result {
-					Ok(Some((name, content))) => {
-						self.messaging
-							.custom_css
-							.receive_imported_css(ctx, &name, content);
-					}
-					Ok(None) => {}
-					Err(err) => self.messaging.custom_css.status = err,
-				}
+				Ok(None) => {}
+				Err(err) => self.messaging.custom_css.status = err,
 			}
 		}
 
-		if let Some(picker) = &self.css_export_picker {
-			let result = match picker.try_recv() {
-				Ok(result) => Some(result),
-				Err(std::sync::mpsc::TryRecvError::Empty) => None,
-				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-					Some(Err("CSS export interrupted. Try again.".into()))
-				}
-			};
-			if let Some(result) = result {
-				self.css_export_picker = None;
-				match result {
-					Ok(Some(msg)) => self.messaging.custom_css.status = msg,
-					Ok(None) => {}
-					Err(err) => self.messaging.custom_css.status = err,
-				}
+		if let Some(polled) = poll_oneshot(&mut self.css_export_picker) {
+			match polled.unwrap_or_else(|()| Err("CSS export interrupted. Try again.".into())) {
+				Ok(Some(msg)) => self.messaging.custom_css.status = msg,
+				Ok(None) => {}
+				Err(err) => self.messaging.custom_css.status = err,
 			}
 		}
 
-		if let Some(picker) = &self.chat_export_picker {
-			let result = match picker.try_recv() {
-				Ok(result) => Some(result),
-				Err(std::sync::mpsc::TryRecvError::Empty) => None,
-				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-					Some(Err("Conversation export interrupted. Try again.".into()))
-				}
-			};
-			if let Some(result) = result {
-				self.chat_export_picker = None;
-				self.messaging.report_chat_export_result(result);
-			}
+		if let Some(polled) = poll_oneshot(&mut self.chat_export_picker) {
+			self.messaging
+				.report_chat_export_result(polled.unwrap_or_else(|()| {
+					Err("Conversation export interrupted. Try again.".into())
+				}));
 		}
 
 		if self.chat_export_picker.is_none()
@@ -3342,10 +3289,12 @@ impl Desktop {
 		}
 
 		// Live 500 ms hot-reload polling while a local `.theme.css` file is active.
-		if let Some(active_name) = self.messaging.custom_css.active_theme_file.clone()
+		if self.messaging.custom_css.active_theme_file.is_some()
 			&& self.css_watcher.active_file().is_some()
 		{
-			if let Some(bundle) = self.css_watcher.poll_if_changed(now) {
+			if let Some(bundle) = self.css_watcher.poll_if_changed(now)
+				&& let Some(active_name) = self.messaging.custom_css.active_theme_file.clone()
+			{
 				self.messaging
 					.custom_css
 					.receive_file_bundle(ctx, &active_name, bundle, true);
@@ -3755,16 +3704,28 @@ impl Desktop {
 		}
 	}
 	fn persist_account_presence(&mut self) {
-		if !self.presence_authoritative || self.state.demo || self.fixture_only {
+		if !self.presence_authoritative
+			|| self.state.demo
+			|| self.fixture_only
+			|| !self.messaging.own_presence.valid()
+		{
 			return;
 		}
 		let Some(account) = self.state.user.as_ref().map(|user| user.id) else {
 			return;
 		};
-		let snapshot = self.presence_snapshot();
-		if !snapshot.valid() || self.presence_saved.as_ref() == Some(&(account, snapshot.clone())) {
+		if self
+			.presence_saved
+			.as_ref()
+			.is_some_and(|(saved_acc, saved)| {
+				*saved_acc == account
+					&& saved.status == self.messaging.own_presence.status
+					&& saved.custom_status == self.messaging.own_presence.custom_status
+					&& saved.expires_at_ms == self.messaging.own_presence_expires
+			}) {
 			return;
 		}
+		let snapshot = self.presence_snapshot();
 		if self.queue_cache(cache::Operation::SaveAccountPresence(snapshot.clone())) {
 			self.account_presences.insert(account, snapshot.clone());
 			self.presence_saved = Some((account, snapshot));
@@ -3785,19 +3746,27 @@ impl Desktop {
 		if changed {
 			self.presence_authoritative = true;
 		}
-		let published = self.presence_snapshot();
+		let valid = self.messaging.own_presence.valid();
 		let previous_status = self.messaging.own_presence_status;
-		self.messaging.own_presence_status = if !published.valid() {
+		self.messaging.own_presence_status = if !valid {
 			"Status must be at most 128 characters without line breaks or surrounding spaces."
 		} else if self.state.demo || self.fixture_only {
 			"Offline preview: not shared or saved."
 		} else if let Some(connection) = &self.connection {
 			let save_error = *connection.presence_error.borrow();
-			let rejected = connection.own_presence.is_closed()
-				|| (changed && connection.own_presence.send(published.clone()).is_err());
-			if changed && !rejected {
-				connection.presence_edits.send_replace(Some(published));
-			}
+			let rejected = if connection.own_presence.is_closed() {
+				true
+			} else if changed {
+				let published = self.presence_snapshot();
+				if connection.own_presence.send(published.clone()).is_err() {
+					true
+				} else {
+					connection.presence_edits.send_replace(Some(published));
+					false
+				}
+			} else {
+				false
+			};
 			if rejected {
 				"Could not update status: connection unavailable."
 			} else if !self.state.gateway_connected {
@@ -3848,10 +3817,8 @@ impl Desktop {
 			self.messaging.discord_activity_sharing_busy,
 			self.messaging.discord_activity_sharing_retry,
 		);
-		let previous = (
-			self.messaging.own_game.clone(),
-			self.messaging.game_activity_status,
-		);
+		let previous_game = self.messaging.own_game.clone();
+		let previous_status = self.messaging.game_activity_status;
 		#[cfg(feature = "demo")]
 		if self.state.demo {
 			let activity = self
@@ -3894,11 +3861,9 @@ impl Desktop {
 			self.messaging.game_activity_status = "settings-activity-status-offline-preview";
 			if changed
 				|| previous_auto_dnd != self.messaging.auto_dnd_active
-				|| previous
-					!= (
-						self.messaging.own_game.clone(),
-						self.messaging.game_activity_status,
-					) {
+				|| previous_game != self.messaging.own_game
+				|| previous_status != self.messaging.game_activity_status
+			{
 				ctx.request_repaint();
 			}
 			return;
@@ -3907,7 +3872,6 @@ impl Desktop {
 			return;
 		}
 		self.registered_games.sync(&mut self.messaging, ctx);
-		self.messaging.running_game = None;
 		self.game_activity
 			.observe(self.messaging.share_game_activity);
 		if self.game_activity.dirty && !self.game_activity.saving {
@@ -3949,7 +3913,12 @@ impl Desktop {
 				true
 			});
 			if self.game_activity.enabled && self.state.gateway_connected {
-				self.messaging.running_game = connection.running_game.borrow().clone();
+				let current_running = connection.running_game.borrow();
+				if self.messaging.running_game != *current_running {
+					self.messaging.running_game.clone_from(&current_running);
+				}
+			} else {
+				self.messaging.running_game = None;
 			}
 			connection.share_activity.send_if_modified(|enabled| {
 				if *enabled == self.game_activity.enabled {
@@ -3959,10 +3928,10 @@ impl Desktop {
 				true
 			});
 			// A local client may ask for an invite once; the dialog then waits for the user.
-			if let Some((count, code)) = connection.rpc_invite.borrow().clone()
-				&& self.rpc_invite_seen < count
+			if let Some((count, code)) = &*connection.rpc_invite.borrow()
+				&& self.rpc_invite_seen < *count
 			{
-				self.rpc_invite_seen = count;
+				self.rpc_invite_seen = *count;
 				self.messaging
 					.open_rpc_invite(self.state.generation, code.clone());
 			}
@@ -3990,8 +3959,6 @@ impl Desktop {
 					}
 					Err(error) => self.messaging.game_activity_status = error,
 				}
-			}
-			if self.game_activity.enabled && self.state.gateway_connected {
 				match *connection.activity_sharing.borrow() {
 					Ok(value) => {
 						self.messaging.discord_activity_sharing = value;
@@ -4029,6 +3996,8 @@ impl Desktop {
 					}
 				}
 			}
+		} else {
+			self.messaging.running_game = None;
 		}
 		// Detected games join Added Games so a wrong detection can be hidden later.
 		let now_ms = std::time::SystemTime::now()
@@ -4063,11 +4032,9 @@ impl Desktop {
 					self.messaging.discord_activity_sharing,
 					self.messaging.discord_activity_sharing_busy,
 					self.messaging.discord_activity_sharing_retry,
-				) || previous
-			!= (
-				self.messaging.own_game.clone(),
-				self.messaging.game_activity_status,
-			) {
+				) || previous_game != self.messaging.own_game
+			|| previous_status != self.messaging.game_activity_status
+		{
 			ctx.request_repaint();
 		}
 	}
@@ -5355,23 +5322,12 @@ impl Desktop {
 		self.messaging.clear_avatars();
 	}
 	fn poll_avatars(&mut self, ctx: &egui::Context) {
-		if let Some(cleanup) = &self.avatar_cleanup {
-			match cleanup.try_recv() {
-				Ok(result) => {
-					self.avatar_cleanup = None;
-					if let Err(error) = result {
-						self.cache_error = true;
-						self.cache_status = error;
-					}
-				}
-				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-					self.avatar_cleanup = None;
-					self.cache_error = true;
-					self.cache_status =
-						"Avatar cache cleanup failed; cached pictures may remain on disk";
-				}
-				Err(std::sync::mpsc::TryRecvError::Empty) => {}
-			}
+		if let Some(polled) = poll_oneshot(&mut self.avatar_cleanup)
+			&& let Err(error) = polled.unwrap_or(Err(
+				"Avatar cache cleanup failed; cached pictures may remain on disk",
+			)) {
+			self.cache_error = true;
+			self.cache_status = error;
 		}
 		if self.avatar_cleanup.is_none()
 			&& let Some(account) = self.avatar_clear_account.take()
@@ -5439,12 +5395,13 @@ impl Desktop {
 					self.cache_error = true;
 					self.cache_status = error;
 				}
-				let stage = result.stage;
-				self.messaging
-					.accept_avatar(ctx, result.key.clone(), result.image);
-				if stage == avatars::DecodeStage::Settled {
+				if result.stage == avatars::DecodeStage::Settled {
+					self.messaging
+						.accept_avatar(ctx, result.key.clone(), result.image);
 					self.messaging
 						.accept_gif_animation(result.key, result.frames);
+				} else {
+					self.messaging.accept_avatar(ctx, result.key, result.image);
 				}
 			}
 		}
@@ -5514,104 +5471,87 @@ impl Desktop {
 		for (generation, outcome, _reservation) in cached {
 			self.cache_pending = self.cache_pending.saturating_sub(1);
 			// Settings are global; account removal/write failures still matter after logout.
-			match &outcome {
-				cache::Outcome::CustomFont(result) => {
-					self.accept_font(ctx, result);
-					continue;
-				}
-				cache::Outcome::CustomCss(result) => {
-					match result {
-						Ok(settings) => {
-							self.messaging.custom_css.restore(
-								ctx,
-								settings.enabled,
-								settings.css.clone(),
-								settings.active_theme_file.clone(),
-							);
-							if let Some(file_name) = settings.active_theme_file.as_deref() {
-								self.messaging.custom_css.active_theme_file_changed = false;
-								if let Some(bundle) = self
-									.css_watcher
-									.set_active_file(Some(std::path::PathBuf::from(file_name)))
-								{
-									self.messaging
-										.custom_css
-										.receive_file_bundle(ctx, file_name, bundle, false);
-								}
+			let same_generation = generation == self.state.generation;
+			match outcome {
+				cache::Outcome::CustomFont(result) => self.accept_font(ctx, &result),
+				cache::Outcome::CustomCss(result) => match result {
+					Ok(settings) => {
+						let file_name = settings.active_theme_file.clone();
+						self.messaging.custom_css.restore(
+							ctx,
+							settings.enabled,
+							settings.css,
+							settings.active_theme_file,
+						);
+						if let Some(file_name) = file_name.as_deref() {
+							self.messaging.custom_css.active_theme_file_changed = false;
+							if let Some(bundle) = self
+								.css_watcher
+								.set_active_file(Some(std::path::PathBuf::from(file_name)))
+							{
+								self.messaging
+									.custom_css
+									.receive_file_bundle(ctx, file_name, bundle, false);
 							}
 						}
-						Err(_) => {
-							self.messaging.custom_css.status =
-								"Could not load saved Custom CSS.".into();
-						}
 					}
-					continue;
-				}
+					Err(_) => {
+						self.messaging.custom_css.status =
+							"Could not load saved Custom CSS.".into();
+					}
+				},
 				cache::Outcome::CustomCssSaved(result) => {
 					self.css_saving = false;
 					if result.is_err() {
 						self.messaging.custom_css.status =
 							"Could not save Custom CSS locally.".into();
 					}
-					continue;
 				}
 				cache::Outcome::AppPreferencesSaved(result) => {
 					self.app_settings.state.saving = false;
 					self.app_settings.state.failed = result.is_err();
-					continue;
 				}
 				cache::Outcome::MinimizeToTray(result) => {
-					self.tray_setting.restore(*result);
+					self.tray_setting.restore(result);
 					if !self.fixture_only {
 						self.messaging.minimize_to_tray = self.tray_setting.enabled;
 					}
-					continue;
 				}
 				cache::Outcome::MinimizeToTraySaved(result) => {
 					self.tray_setting.saving = false;
 					self.tray_setting.failed = result.is_err();
-					continue;
 				}
 				cache::Outcome::GameActivity(result) => {
-					self.game_activity.restore(*result);
+					self.game_activity.restore(result);
 					if !self.state.demo && !self.fixture_only {
 						self.messaging.share_game_activity = self.game_activity.enabled;
 					}
-					continue;
 				}
 				cache::Outcome::GameActivitySaved(result) => {
 					self.game_activity.saving = false;
 					self.game_activity.failed = result.is_err();
-					continue;
 				}
 				cache::Outcome::ReadingPreferences(result) => {
-					if let Some(value) = self.reading.restore(*result)
+					if let Some(value) = self.reading.restore(result)
 						&& !self.state.demo
 						&& !self.fixture_only
 					{
 						self.messaging.apply_reading_preferences(ctx, value);
 					}
-					continue;
 				}
-				cache::Outcome::ReadingPreferencesSaved(result) => {
-					self.reading.saved(*result);
-					continue;
-				}
+				cache::Outcome::ReadingPreferencesSaved(result) => self.reading.saved(result),
 				cache::Outcome::PowerModules(result) => {
 					if let Ok(config) = result
 						&& !self.state.demo
 						&& !self.fixture_only
 						&& !self.power_modules_changed_locally
 					{
-						self.messaging.set_power_modules(config.clone());
+						self.messaging.set_power_modules(config);
 					}
-					continue;
 				}
-				cache::Outcome::PowerModulesSaved(_result) => {
-					continue;
-				}
+				cache::Outcome::PowerModulesSaved(_result) => {}
 				cache::Outcome::MessageLogs(result) => {
-					if generation == self.state.generation
+					if same_generation
 						&& let Ok(entries) = result
 						&& !self.state.demo
 						&& !self.fixture_only
@@ -5624,19 +5564,17 @@ impl Desktop {
 							.power_modules()
 							.is_enabled(model::PowerModuleId::MessageLoggerPersist)
 					{
-						self.state.message_logger.hydrate_persisted(entries.clone());
+						self.state.message_logger.hydrate_persisted(entries);
 					}
-					continue;
 				}
 				cache::Outcome::Bookmarks(result) => {
-					if generation == self.state.generation
+					if same_generation
 						&& let Ok(bookmarks) = result
 						&& !self.state.demo
 						&& !self.fixture_only
 					{
-						self.messaging.hydrate_bookmarks(bookmarks.clone());
+						self.messaging.hydrate_bookmarks(bookmarks);
 					}
-					continue;
 				}
 				cache::Outcome::Appearance(appearance, variant) => {
 					if !self.state.demo && !self.appearance_changed {
@@ -5656,7 +5594,6 @@ impl Desktop {
 						ui::design::set_variant(variant);
 						ui::design::apply(ctx);
 					}
-					continue;
 				}
 				cache::Outcome::Failed {
 					error,
@@ -5664,40 +5601,39 @@ impl Desktop {
 					draft_restore,
 					history_cleanup,
 				} => {
-					if *history_cleanup && let Some(cache) = &self.cache {
+					if history_cleanup && let Some(cache) = &self.cache {
 						self.cache_clears.acknowledge(&cache.history);
 					}
 					let _ = error;
 					self.cache_error = true;
 					self.cache_status = message;
-					if *draft_restore && generation == self.state.generation {
+					if draft_restore && same_generation {
 						self.messaging.draft_restore_pending = false;
 						self.state.drafts.retain(|_, content| !content.is_empty());
 					}
-					continue;
 				}
 				cache::Outcome::Accounts { roster, pruned } => {
 					self.roster_pending = false;
 					// Pruning is already committed, so clean up regardless of the re-read.
 					for account in pruned {
-						self.account_presences.remove(account);
+						self.account_presences.remove(&account);
 						if let Some(store) = &self.store {
 							let _ = store.send.try_send((
 								self.state.generation,
 								credentials::Request::NONE,
-								credentials::Operation::ForgetAccount(*account),
+								credentials::Operation::ForgetAccount(account),
 							));
 						}
-						self.queue_cache_for(*account, cache::Operation::Forget);
+						self.queue_cache_for(account, cache::Operation::Forget);
 					}
 					match roster {
 						Ok(accounts) => {
-							self.messaging.accounts = accounts.clone();
 							if let Some(store) = &mut self.store {
 								store.retain_accounts(
 									accounts.iter().map(|account| account.id).collect(),
 								);
 							}
+							self.messaging.accounts = accounts;
 						}
 						Err(_) => {
 							self.roster_failed = true;
@@ -5705,21 +5641,18 @@ impl Desktop {
 							self.cache_status = "Could not read or update the saved account list";
 						}
 					}
-					continue;
 				}
 				cache::Outcome::AccountPresences(result) => {
 					self.presence_load_pending = false;
 					if let Ok(rows) = result {
-						self.account_presences.clone_from(rows);
+						self.account_presences = rows;
 					}
 					self.flush_deferred_connect(ctx);
-					continue;
 				}
 				cache::Outcome::AccountPresenceSaved(result) => {
 					if result.is_err() {
 						self.presence_saved = None;
 					}
-					continue;
 				}
 				cache::Outcome::HistoryCleared => {
 					if let Some(cache) = &self.cache
@@ -5732,14 +5665,8 @@ impl Desktop {
 							self.cache_status = "Requested history cleanup completed; history cache remains disabled until restart after a storage failure";
 						}
 					}
-					continue;
 				}
-				_ => {}
-			}
-			if generation != self.state.generation {
-				continue;
-			}
-			match outcome {
+				_ if !same_generation => {}
 				cache::Outcome::ChannelPreferences(result) => {
 					self.messaging.channel_preferences_load_pending = false;
 					self.messaging.channel_preferences_reload = false;
@@ -5793,26 +5720,6 @@ impl Desktop {
 						self.cache_status = "Local changes saved";
 					}
 				}
-				cache::Outcome::Appearance(..)
-				| cache::Outcome::CustomFont(_)
-				| cache::Outcome::CustomCss(_)
-				| cache::Outcome::CustomCssSaved(_)
-				| cache::Outcome::AppPreferencesSaved(_)
-				| cache::Outcome::MinimizeToTray(_)
-				| cache::Outcome::MinimizeToTraySaved(_)
-				| cache::Outcome::GameActivity(_)
-				| cache::Outcome::GameActivitySaved(_)
-				| cache::Outcome::ReadingPreferences(_)
-				| cache::Outcome::ReadingPreferencesSaved(_)
-				| cache::Outcome::PowerModules(_)
-				| cache::Outcome::PowerModulesSaved(_)
-				| cache::Outcome::MessageLogs(_)
-				| cache::Outcome::Bookmarks(_)
-				| cache::Outcome::Accounts { .. }
-				| cache::Outcome::HistoryCleared
-				| cache::Outcome::Failed { .. }
-				| cache::Outcome::AccountPresences(_)
-				| cache::Outcome::AccountPresenceSaved(_) => unreachable!(),
 			}
 		}
 		self.retry_history_clears();
@@ -6211,12 +6118,12 @@ impl Desktop {
 			}
 			if (ready || resumed)
 				&& self.state.auth == AuthState::Authenticated
-				&& self.state.selected.is_some_and(|selected| {
-					self.state
-						.channels
-						.iter()
-						.any(|channel| channel.id == selected && channel.supports_text())
-				}) {
+				&& self
+					.state
+					.selected
+					.and_then(|selected| self.state.channel(selected))
+					.is_some_and(model::Channel::supports_text)
+			{
 				let command = self.state.history(None);
 				self.command(command);
 			}
@@ -6807,7 +6714,7 @@ impl eframe::App for Desktop {
 				);
 			}
 		}
-		let mut tray_events = Vec::with_capacity(8);
+		let mut tray_events = Vec::new();
 		if let Some(tray) = &mut self.tray {
 			// The Linux worker can refill event bits while this frame consumes them.
 			for _ in 0..8 {
@@ -8074,23 +7981,30 @@ impl eframe::App for Desktop {
 					"Cached history cleanup is pending; closing now may leave deleted messages on disk.",
 				);
 			}
-			if !self.fixture_only && self.app_settings.state.needs_attention() {
-				notes.push(self.app_settings.state.status());
-			}
-			if !self.fixture_only && self.reading.needs_attention() {
-				notes.push(self.reading.status());
-			}
-			if !self.fixture_only && self.game_activity.needs_attention() {
-				notes.push(self.game_activity.status());
-			}
-			if !self.fixture_only && self.tray_setting.needs_attention() {
-				notes.push(self.tray_setting.status());
-			}
-			if !self.fixture_only
-				&& !self.state.demo
-				&& (self.messaging.custom_css.dirty_persist || self.css_saving)
-			{
-				notes.push("Unsaved Custom CSS changes are still being written.");
+			if !self.fixture_only {
+				for (needs, status) in [
+					(
+						self.app_settings.state.needs_attention(),
+						self.app_settings.state.status(),
+					),
+					(self.reading.needs_attention(), self.reading.status()),
+					(
+						self.game_activity.needs_attention(),
+						self.game_activity.status(),
+					),
+					(
+						self.tray_setting.needs_attention(),
+						self.tray_setting.status(),
+					),
+				] {
+					if needs {
+						notes.push(status);
+					}
+				}
+				if !self.state.demo && (self.messaging.custom_css.dirty_persist || self.css_saving)
+				{
+					notes.push("Unsaved Custom CSS changes are still being written.");
+				}
 			}
 			let mut confirm = ui::dialog::Confirm::new(
 				"leave-session",
@@ -8149,6 +8063,20 @@ impl eframe::App for Desktop {
 		self.round_window_corners(&ctx, frame);
 		self.frame_metrics.reflows = self.messaging.timeline_reflows();
 		self.frame_metrics.finish();
+	}
+}
+
+fn poll_oneshot<T>(slot: &mut Option<std::sync::mpsc::Receiver<T>>) -> Option<Result<T, ()>> {
+	match slot.as_ref()?.try_recv() {
+		Ok(value) => {
+			*slot = None;
+			Some(Ok(value))
+		}
+		Err(std::sync::mpsc::TryRecvError::Empty) => None,
+		Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+			*slot = None;
+			Some(Err(()))
+		}
 	}
 }
 
