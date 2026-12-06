@@ -400,8 +400,9 @@ fn decoded() -> egui::ColorImage {
 
 /// Upload the atlas for `ctx` during application creation, outside the render callback.
 pub fn install(ctx: &egui::Context) {
-	let _ = layer_id(ctx, 64);
-	let _ = layer_id(ctx, 32);
+	let source = decoded();
+	let _ = layer_id_with_source(ctx, 64, Some(&source));
+	let _ = layer_id_with_source(ctx, 32, Some(&source));
 }
 
 #[derive(Clone, Default)]
@@ -415,12 +416,15 @@ struct AtlasIds {
 	rows: f32,
 }
 
-fn source_image() -> &'static ColorImage {
-	static SOURCE: OnceLock<ColorImage> = OnceLock::new();
-	SOURCE.get_or_init(decoded)
+fn layer_id(ctx: &egui::Context, cell: u32) -> (egui::TextureId, f32) {
+	layer_id_with_source(ctx, cell, None)
 }
 
-fn layer_id(ctx: &egui::Context, cell: u32) -> (egui::TextureId, f32) {
+fn layer_id_with_source(
+	ctx: &egui::Context,
+	cell: u32,
+	predecoded: Option<&ColorImage>,
+) -> (egui::TextureId, f32) {
 	let ids_key = egui::Id::unique("phosphor-icon-ids");
 	if let Some(ids) = ctx.data(|data| data.get_temp::<AtlasIds>(ids_key))
 		&& let Some((_, Some(texture_id))) = ids.cells.iter().find(|(stored, _)| *stored == cell)
@@ -428,7 +432,14 @@ fn layer_id(ctx: &egui::Context, cell: u32) -> (egui::TextureId, f32) {
 		return (*texture_id, ids.rows);
 	}
 	let handles_key = egui::Id::unique(TEXTURE_KEY);
-	let source = source_image();
+	let owned;
+	let source = match predecoded {
+		Some(source) => source,
+		None => {
+			owned = decoded();
+			&owned
+		}
+	};
 	let rows = source.resolution()[1] as f32 / CELL;
 	if let Some(layers) = ctx.data(|data| data.get_temp::<AtlasLayers>(handles_key))
 		&& let Some((_, texture)) = layers.cells.iter().find(|(stored, _)| *stored == cell)

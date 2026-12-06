@@ -719,13 +719,39 @@ struct PaletteCacheEntry {
 	resolved: Palette,
 	control: Palette,
 }
+#[derive(Clone, Copy)]
+struct StyleCacheEntry {
+	extension_theme_rev: u64,
+	css_rev: u64,
+	style: extensions::ThemeStyle,
+}
 thread_local! {
 	static EXTENSION_THEME: std::cell::Cell<Option<[ExtensionPalette; 2]>> = const { std::cell::Cell::new(None) };
 	static EXTENSION_THEME_REV: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 	static EXTENSION_STYLE: std::cell::Cell<extensions::ThemeStyle> = std::cell::Cell::new(extensions::ThemeStyle::default());
+	static STYLE_CACHE: std::cell::Cell<Option<StyleCacheEntry>> = const { std::cell::Cell::new(None) };
 	static WINDOW_EFFECTS: std::cell::Cell<(bool, u8, u8)> = const { std::cell::Cell::new((false, 15, 50)) };
 	static BACKGROUND_IMAGE: std::cell::RefCell<Option<(std::sync::Arc<egui::ColorImage>, egui::TextureHandle)>> = const { std::cell::RefCell::new(None) };
 	static PALETTE_CACHE: std::cell::RefCell<[Option<PaletteCacheEntry>; 2]> = const { std::cell::RefCell::new([None, None]) };
+}
+
+fn effective_style() -> extensions::ThemeStyle {
+	let extension_theme_rev = EXTENSION_THEME_REV.get();
+	let css_rev = crate::css_theme::active_css_revision();
+	if let Some(cached) = STYLE_CACHE.get()
+		&& cached.extension_theme_rev == extension_theme_rev
+		&& cached.css_rev == css_rev
+	{
+		return cached.style;
+	}
+	let mut style = EXTENSION_STYLE.get();
+	crate::css_theme::apply_active_style(&mut style);
+	STYLE_CACHE.set(Some(StyleCacheEntry {
+		extension_theme_rev,
+		css_rev,
+		style,
+	}));
+	style
 }
 
 /// Transparency always covers every surface: rail, sidebars, headers, chat and composer.
@@ -739,9 +765,7 @@ pub fn default_window_effects() -> (bool, u8, u8) {
 
 /// Relative glyph scale shared by standard icon controls. Custom paint/layout geometry is unchanged.
 pub fn icon_scale() -> f32 {
-	let mut style = EXTENSION_STYLE.get();
-	crate::css_theme::apply_active_style(&mut style);
-	f32::from(style.icon_size.unwrap_or(20)) / 20.0
+	f32::from(effective_style().icon_size.unwrap_or(20)) / 20.0
 }
 
 pub fn window_effects() -> (bool, u8, u8) {
@@ -749,8 +773,7 @@ pub fn window_effects() -> (bool, u8, u8) {
 	if !defaults.0 {
 		return defaults;
 	}
-	let mut style = EXTENSION_STYLE.get();
-	crate::css_theme::apply_active_style(&mut style);
+	let style = effective_style();
 	(
 		defaults.0 && style.transparency_blur.unwrap_or(true),
 		style.transparency.unwrap_or(defaults.1),
@@ -1685,8 +1708,7 @@ pub fn apply(ctx: &egui::Context) {
 	crate::select::install(ctx);
 	let variant = variant();
 	let density = ui_density();
-	let mut metrics = EXTENSION_STYLE.get();
-	crate::css_theme::apply_active_style(&mut metrics);
+	let metrics = effective_style();
 	let (item_spacing, button_padding, control_height, menu_margin) = density_spacing(
 		density,
 		metrics.item_spacing.unwrap_or([8, 8]),

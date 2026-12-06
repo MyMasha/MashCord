@@ -170,7 +170,7 @@ mod native {
 	/// Most applications captured at once; playing ones replace idle ones beyond this.
 	const MAX_LANES: usize = 16;
 	/// How often the supervisor lists audio sessions.
-	const SESSION_POLL: Duration = Duration::from_millis(250);
+	const SESSION_POLL: Duration = Duration::from_millis(1000);
 	/// Samples a lane holds before it is mixed, 20 ms: absorbs the jitter between the capture
 	/// events and the mixer clock so a short buffer does not leave gaps in the stream.
 	const LANE_PRIME_SAMPLES: usize = TICK_SAMPLES * 2;

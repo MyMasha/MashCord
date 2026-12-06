@@ -10,6 +10,14 @@ use std::{
 };
 use windows::{
 	Win32::{
+		Foundation::HMODULE,
+		Graphics::{
+			Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+			Direct3D11::{
+				D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+				ID3D11Device, ID3D11Multithread,
+			},
+		},
 		Media::MediaFoundation::*,
 		System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
 		System::Variant::VARIANT,
@@ -19,6 +27,8 @@ use windows::{
 
 const UNAVAILABLE: &str = "Windows hardware video encoding is unavailable";
 const FAILED: &str = "Windows hardware video encoding failed";
+/// Consecutive inputs an async hardware MFT may buffer while priming before producing output.
+const MAX_PRIMING_FRAMES: u8 = 8;
 
 struct Runtime(PhantomData<Rc<()>>);
 
@@ -48,17 +58,21 @@ impl Drop for Runtime {
 	}
 }
 
+// Field order: COM objects release before `_activate` shuts down and `_runtime` ends MF/COM.
 pub(crate) struct Encoder {
 	transform: IMFTransform,
 	events: IMFMediaEventGenerator,
 	codec: ICodecAPI,
 	own_output: Option<(u32, IMFSample)>,
+	_manager: Option<IMFDXGIDeviceManager>,
+	_device: Option<ID3D11Device>,
 	_activate: Activated,
 	_runtime: Runtime,
 	frame: i64,
 	duration: i64,
 	need_input: usize,
 	have_output: usize,
+	priming: u8,
 	provides_samples: bool,
 	max_bytes: usize,
 	max_buffer_bytes: usize,
@@ -80,110 +94,48 @@ impl Encoder {
 		let runtime = Runtime::open()?;
 		// SAFETY: Media Foundation owns returned COM objects; the activation array is cleared
 		// before its CoTaskMem allocation is released.
-		unsafe {
-			let activate = Activated(hardware_encoder()?);
-			let transform: IMFTransform = activate.0.ActivateObject().map_err(|_| UNAVAILABLE)?;
-			let attributes = transform.GetAttributes().map_err(|_| UNAVAILABLE)?;
-			if attributes.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) == 0 {
-				return Err(UNAVAILABLE);
+		let candidates = unsafe { hardware_encoders()? };
+		let diagnostics =
+			std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|value| value == "1");
+		for (index, candidate) in candidates.into_iter().enumerate() {
+			// SAFETY: Each candidate is activated and validated on this worker thread; failed
+			// candidates drop their `Activated` guard immediately to invoke `ShutdownObject`.
+			match unsafe { open_candidate(candidate, config) } {
+				Ok(opened) => {
+					if diagnostics {
+						eprintln!(
+							"[MashCord voice Video] Windows hardware H.264 encoder active (candidate {index}, d3d11={})",
+							opened.device.is_some()
+						);
+					}
+					return Ok(Self {
+						transform: opened.transform,
+						events: opened.events,
+						codec: opened.codec,
+						own_output: None,
+						_manager: opened.manager,
+						_device: opened.device,
+						_activate: opened.activate,
+						_runtime: runtime,
+						frame: 0,
+						duration: 10_000_000 / i64::from(config.fps),
+						max_bytes: config.max_bytes,
+						max_buffer_bytes: opened.max_buffer_bytes,
+						need_input: 0,
+						have_output: 0,
+						priming: 0,
+						provides_samples: opened.provides_samples,
+					});
+				}
+				Err(_) if diagnostics => {
+					eprintln!(
+						"[MashCord voice Video] Windows hardware H.264 candidate {index} declined configuration"
+					);
+				}
+				Err(_) => {}
 			}
-			attributes
-				.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
-				.map_err(|_| UNAVAILABLE)?;
-			let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
-			let codec: ICodecAPI = transform.cast().map_err(|_| UNAVAILABLE)?;
-			let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
-			let _ = codec.SetValue(
-				&CODECAPI_AVEncCommonRateControlMode,
-				&VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
-			);
-			// Speed-oriented real-time preset minimizes GPU encoder/shader contention with games.
-			let _ = codec.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(35_u32));
-			let _ = codec.SetValue(
-				&CODECAPI_AVEncCommonMeanBitRate,
-				&VARIANT::from(config.bit_rate),
-			);
-			let _ = codec.SetValue(
-				&CODECAPI_AVEncCommonMaxBitRate,
-				&VARIANT::from(config.bit_rate.saturating_mul(5) / 4),
-			);
-			let _ = codec.SetValue(
-				&CODECAPI_AVEncCommonBufferSize,
-				&VARIANT::from((config.bit_rate / 2).max(250_000)),
-			);
-			if config.profile == Profile::Main {
-				let _ = codec.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
-			}
-			let _ = codec.SetValue(
-				&CODECAPI_AVEncMPVDefaultBPictureCount,
-				&VARIANT::from(0_u32),
-			);
-			let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(config.fps * 4));
-
-			let output = video_type(config, MFVideoFormat_H264)?;
-			output
-				.SetUINT32(&MF_MT_AVG_BITRATE, config.bit_rate)
-				.map_err(|_| UNAVAILABLE)?;
-			// Advisory: an encoder that rejects the attribute keeps its own default profile.
-			let _ = output.SetUINT32(
-				&MF_MT_MPEG2_PROFILE,
-				match config.profile {
-					Profile::Baseline => eAVEncH264VProfile_Base.0 as u32,
-					Profile::Main => eAVEncH264VProfile_Main.0 as u32,
-				},
-			);
-			transform
-				.SetOutputType(0, &output, 0)
-				.map_err(|_| UNAVAILABLE)?;
-
-			let input = video_type(config, MFVideoFormat_NV12)?;
-			input
-				.SetUINT32(&MF_MT_DEFAULT_STRIDE, config.width)
-				.map_err(|_| UNAVAILABLE)?;
-			transform
-				.SetInputType(0, &input, 0)
-				.map_err(|_| UNAVAILABLE)?;
-
-			let info = transform.GetOutputStreamInfo(0).map_err(|_| UNAVAILABLE)?;
-			// cbSize is minimum output-buffer capacity, not the encoded sample length.
-			// Permit a bounded raw-picture-sized allocation while keeping the transport's
-			// compressed frame cap enforced by sample_bytes after ProcessOutput.
-			let max_buffer_bytes = (config.width as usize)
-				.checked_mul(config.height as usize)
-				.and_then(|pixels| pixels.checked_mul(4))
-				.filter(|bytes| *bytes <= crate::screen::MAX_RAW_BYTES)
-				.ok_or(UNAVAILABLE)?
-				.max(config.max_bytes);
-			let provides_samples = info.dwFlags
-				& (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-					| MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
-				!= 0;
-			if !provides_samples {
-				output_buffer_size(&info, max_buffer_bytes)?;
-			}
-			let events = transform.cast().map_err(|_| UNAVAILABLE)?;
-			transform
-				.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
-				.map_err(|_| UNAVAILABLE)?;
-			transform
-				.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-				.map_err(|_| UNAVAILABLE)?;
-			Ok(Self {
-				transform,
-				events,
-				codec,
-				own_output: None,
-				_activate: activate,
-				_runtime: runtime,
-				frame: 0,
-				duration: 10_000_000 / i64::from(config.fps),
-				max_bytes: config.max_bytes,
-				max_buffer_bytes,
-				need_input: 0,
-				have_output: 0,
-				provides_samples,
-			})
 		}
+		Err(UNAVAILABLE)
 	}
 
 	pub(crate) fn set_bitrate(&mut self, bitrate: u32) -> Result<(), &'static str> {
@@ -230,14 +182,14 @@ impl Encoder {
 		fill: impl FnOnce(&mut [u8]) -> Result<(), &'static str>,
 	) -> Result<(Vec<u8>, bool), &'static str> {
 		self.wait_for_input()?;
-		if force_keyframe {
+		// Frame 0 is always an IDR; forcing it explicitly fails on some AMD/Intel MFTs.
+		// Later requests are advisory because callers retry when an output is not an IDR.
+		if force_keyframe && self.frame > 0 {
 			// SAFETY: Codec control is called on the owning worker before this input sample.
 			unsafe {
-				self.codec
-					// Microsoft specifies ULONG (VT_UI4), not VARIANT_BOOL. A rejected
-					// command otherwise silently sends camera and screen share to software.
-					.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &force_keyframe_value())
-					.map_err(|_| FAILED)?;
+				let _ = self
+					.codec
+					.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &force_keyframe_value());
 			}
 		}
 		// SAFETY: The allocation is exactly the validated NV12 size; Lock is balanced by Unlock.
@@ -273,8 +225,25 @@ impl Encoder {
 				.ProcessInput(0, &sample, 0)
 				.map_err(|_| FAILED)?;
 		}
-		self.wait_for_output()?;
-		self.take_output()
+		// Drain any already-queued events so an output ready immediately is not skipped when
+		// the encoder already signalled another `METransformNeedInput`.
+		self.drain_events()?;
+		if self.have_output == 0 {
+			// Pipelined GPU encoders (AMD AMF, Intel QSV, some NVENC drivers) buffer 1-2 frames
+			// and emit `METransformNeedInput` instead of `METransformHaveOutput` while priming.
+			self.wait_until(|encoder| encoder.have_output != 0 || encoder.need_input != 0)?;
+		}
+		if self.have_output != 0 {
+			self.have_output -= 1;
+			self.priming = 0;
+			self.take_output()
+		} else {
+			self.priming = self.priming.saturating_add(1);
+			if self.priming > MAX_PRIMING_FRAMES {
+				return Err(FAILED);
+			}
+			Ok((Vec::new(), false))
+		}
 	}
 
 	fn wait_for_input(&mut self) -> Result<(), &'static str> {
@@ -283,9 +252,31 @@ impl Encoder {
 		Ok(())
 	}
 
-	fn wait_for_output(&mut self) -> Result<(), &'static str> {
-		self.wait_until(|encoder| encoder.have_output != 0)?;
-		self.have_output -= 1;
+	fn drain_events(&mut self) -> Result<(), &'static str> {
+		loop {
+			// SAFETY: Non-blocking event polling stays on the worker that owns this MFT.
+			let event = unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) };
+			match event {
+				Ok(event) => self.handle_event(&event)?,
+				Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
+				Err(_) => return Err(FAILED),
+			}
+		}
+	}
+
+	fn handle_event(&mut self, event: &IMFMediaEvent) -> Result<(), &'static str> {
+		// SAFETY: Event access stays on the worker that owns this MFT.
+		unsafe {
+			if event.GetStatus().map_err(|_| FAILED)?.is_err() {
+				return Err(FAILED);
+			}
+			match event.GetType().map_err(|_| FAILED)? as i32 {
+				kind if kind == METransformNeedInput.0 => self.need_input += 1,
+				kind if kind == METransformHaveOutput.0 => self.have_output += 1,
+				kind if kind == MEError.0 => return Err(FAILED),
+				_ => {}
+			}
+		}
 		Ok(())
 	}
 
@@ -295,17 +286,7 @@ impl Encoder {
 			// SAFETY: Event polling stays on the worker that owns this MFT.
 			let event = unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) };
 			match event {
-				Ok(event) => unsafe {
-					if event.GetStatus().map_err(|_| FAILED)?.is_err() {
-						return Err(FAILED);
-					}
-					match event.GetType().map_err(|_| FAILED)? as i32 {
-						kind if kind == METransformNeedInput.0 => self.need_input += 1,
-						kind if kind == METransformHaveOutput.0 => self.have_output += 1,
-						kind if kind == MEError.0 => return Err(FAILED),
-						_ => {}
-					}
-				},
+				Ok(event) => self.handle_event(&event)?,
 				Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => {
 					if Instant::now() >= deadline {
 						return Err(FAILED);
@@ -324,52 +305,246 @@ impl Encoder {
 		// SAFETY: The output struct is fully initialized. We take ownership of either the
 		// transform-provided sample or our reused sample before releasing its native fields.
 		unsafe {
-			let own = if self.provides_samples {
-				None
-			} else {
-				let info = self.transform.GetOutputStreamInfo(0).map_err(|_| FAILED)?;
-				let size = output_buffer_size(&info, self.max_buffer_bytes)?;
-				let reuse = self
-					.own_output
-					.as_ref()
-					.filter(|(cap, _)| *cap >= size)
-					.map(|(_, sample)| sample.clone());
-				let sample = match reuse {
-					Some(sample) => {
-						if let Ok(buffer) = sample.GetBufferByIndex(0) {
-							let _ = buffer.SetCurrentLength(0);
+			for attempt in 0..2 {
+				let own = if self.provides_samples {
+					None
+				} else {
+					let info = self.transform.GetOutputStreamInfo(0).map_err(|_| FAILED)?;
+					let size = output_buffer_size(&info, self.max_buffer_bytes)?;
+					let reuse = self
+						.own_output
+						.as_ref()
+						.filter(|(cap, _)| *cap >= size)
+						.map(|(_, sample)| sample.clone());
+					let sample = match reuse {
+						Some(sample) => {
+							if let Ok(buffer) = sample.GetBufferByIndex(0) {
+								let _ = buffer.SetCurrentLength(0);
+							}
+							sample
 						}
-						sample
-					}
-					None => {
-						let buffer = MFCreateMemoryBuffer(size).map_err(|_| FAILED)?;
-						let sample = MFCreateSample().map_err(|_| FAILED)?;
-						sample.AddBuffer(&buffer).map_err(|_| FAILED)?;
-						self.own_output = Some((size, sample.clone()));
-						sample
-					}
+						None => {
+							let buffer = MFCreateMemoryBuffer(size).map_err(|_| FAILED)?;
+							let sample = MFCreateSample().map_err(|_| FAILED)?;
+							sample.AddBuffer(&buffer).map_err(|_| FAILED)?;
+							self.own_output = Some((size, sample.clone()));
+							sample
+						}
+					};
+					Some(sample)
 				};
-				Some(sample)
-			};
-			let mut output = MFT_OUTPUT_DATA_BUFFER {
-				dwStreamID: 0,
-				pSample: std::mem::ManuallyDrop::new(own.clone()),
-				dwStatus: 0,
-				pEvents: std::mem::ManuallyDrop::new(None),
-			};
-			let mut status = 0;
-			let result =
-				self.transform
-					.ProcessOutput(0, std::slice::from_mut(&mut output), &mut status);
-			let sample = std::mem::ManuallyDrop::into_inner(output.pSample).or(own);
-			drop(std::mem::ManuallyDrop::into_inner(output.pEvents));
-			result.map_err(|_| FAILED)?;
-			let sample = sample.ok_or(FAILED)?;
-			let data = sample_bytes(&sample, self.max_bytes)?;
-			crate::video::validate_source(&data).map_err(|_| FAILED)?;
-			let keyframe = crate::video_receive::is_keyframe(&data);
-			Ok((data, keyframe))
+				let mut output = MFT_OUTPUT_DATA_BUFFER {
+					dwStreamID: 0,
+					pSample: std::mem::ManuallyDrop::new(own.clone()),
+					dwStatus: 0,
+					pEvents: std::mem::ManuallyDrop::new(None),
+				};
+				let mut status = 0;
+				let result =
+					self.transform
+						.ProcessOutput(0, std::slice::from_mut(&mut output), &mut status);
+				let sample = std::mem::ManuallyDrop::into_inner(output.pSample).or(own);
+				drop(std::mem::ManuallyDrop::into_inner(output.pEvents));
+				match result {
+					Ok(()) => {
+						let sample = sample.ok_or(FAILED)?;
+						let data = sample_bytes(&sample, self.max_bytes)?;
+						crate::video::validate_source(&data).map_err(|_| FAILED)?;
+						let keyframe = crate::video_receive::is_keyframe(&data);
+						return Ok((data, keyframe));
+					}
+					Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE && attempt == 0 => {
+						// Refresh negotiated output type and sample ownership flags once.
+						if let Ok(updated) = self.transform.GetOutputAvailableType(0, 0) {
+							let _ = self.transform.SetOutputType(0, &updated, 0);
+						}
+						let info = self.transform.GetOutputStreamInfo(0).map_err(|_| FAILED)?;
+						self.provides_samples = info.dwFlags
+							& (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+								| MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
+							!= 0;
+						self.own_output = None;
+					}
+					Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+						return Ok((Vec::new(), false));
+					}
+					Err(_) => return Err(FAILED),
+				}
+			}
+			Err(FAILED)
 		}
+	}
+}
+
+struct OpenedCandidate {
+	transform: IMFTransform,
+	events: IMFMediaEventGenerator,
+	codec: ICodecAPI,
+	manager: Option<IMFDXGIDeviceManager>,
+	device: Option<ID3D11Device>,
+	activate: Activated,
+	provides_samples: bool,
+	max_buffer_bytes: usize,
+}
+
+unsafe fn open_candidate(
+	candidate: IMFActivate,
+	config: Config,
+) -> Result<OpenedCandidate, &'static str> {
+	unsafe {
+		let activate = Activated(candidate);
+		let transform: IMFTransform = activate.0.ActivateObject().map_err(|_| UNAVAILABLE)?;
+		let attributes = transform.GetAttributes().map_err(|_| UNAVAILABLE)?;
+		if attributes.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) == 0 {
+			return Err(UNAVAILABLE);
+		}
+		attributes
+			.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+			.map_err(|_| UNAVAILABLE)?;
+		let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+		let codec: ICodecAPI = transform.cast().map_err(|_| UNAVAILABLE)?;
+		configure_codec(&codec, config);
+
+		let (mut device, mut manager) = (None, None);
+		if configure_types(&transform, config).is_err() {
+			// Some hardware encoder MFTs require a D3D11 device manager before accepting types.
+			if attributes.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
+				return Err(UNAVAILABLE);
+			}
+			let (d3d, dxgi) = create_dxgi_manager().ok_or(UNAVAILABLE)?;
+			transform
+				.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dxgi.as_raw() as usize)
+				.map_err(|_| UNAVAILABLE)?;
+			configure_types(&transform, config)?;
+			device = Some(d3d);
+			manager = Some(dxgi);
+		}
+
+		let info = transform.GetOutputStreamInfo(0).map_err(|_| UNAVAILABLE)?;
+		// cbSize is minimum output-buffer capacity, not the encoded sample length.
+		// Permit a bounded raw-picture-sized allocation while keeping the transport's
+		// compressed frame cap enforced by sample_bytes after ProcessOutput.
+		let max_buffer_bytes = (config.width as usize)
+			.checked_mul(config.height as usize)
+			.and_then(|pixels| pixels.checked_mul(4))
+			.filter(|bytes| *bytes <= crate::screen::MAX_RAW_BYTES)
+			.ok_or(UNAVAILABLE)?
+			.max(config.max_bytes);
+		let provides_samples = info.dwFlags
+			& (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+				| MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
+			!= 0;
+		if !provides_samples {
+			output_buffer_size(&info, max_buffer_bytes)?;
+		}
+		let events = transform.cast().map_err(|_| UNAVAILABLE)?;
+		transform
+			.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+			.map_err(|_| UNAVAILABLE)?;
+		transform
+			.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+			.map_err(|_| UNAVAILABLE)?;
+		Ok(OpenedCandidate {
+			transform,
+			events,
+			codec,
+			manager,
+			device,
+			activate,
+			provides_samples,
+			max_buffer_bytes,
+		})
+	}
+}
+
+unsafe fn configure_codec(codec: &ICodecAPI, config: Config) {
+	unsafe {
+		let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+		let _ = codec.SetValue(
+			&CODECAPI_AVEncCommonRateControlMode,
+			&VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+		);
+		// Speed-oriented real-time preset minimizes GPU encoder/shader contention with games.
+		let _ = codec.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(35_u32));
+		let _ = codec.SetValue(
+			&CODECAPI_AVEncCommonMeanBitRate,
+			&VARIANT::from(config.bit_rate),
+		);
+		let _ = codec.SetValue(
+			&CODECAPI_AVEncCommonMaxBitRate,
+			&VARIANT::from(config.bit_rate.saturating_mul(5) / 4),
+		);
+		let _ = codec.SetValue(
+			&CODECAPI_AVEncCommonBufferSize,
+			&VARIANT::from((config.bit_rate / 2).max(250_000)),
+		);
+		if config.profile == Profile::Main {
+			let _ = codec.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
+		}
+		let _ = codec.SetValue(
+			&CODECAPI_AVEncMPVDefaultBPictureCount,
+			&VARIANT::from(0_u32),
+		);
+		let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(config.fps * 4));
+	}
+}
+
+unsafe fn configure_types(transform: &IMFTransform, config: Config) -> Result<(), &'static str> {
+	unsafe {
+		let output = video_type(config, MFVideoFormat_H264)?;
+		output
+			.SetUINT32(&MF_MT_AVG_BITRATE, config.bit_rate)
+			.map_err(|_| UNAVAILABLE)?;
+		// Advisory: an encoder that rejects the attribute keeps its own default profile.
+		let _ = output.SetUINT32(
+			&MF_MT_MPEG2_PROFILE,
+			match config.profile {
+				Profile::Baseline => eAVEncH264VProfile_Base.0 as u32,
+				Profile::Main => eAVEncH264VProfile_Main.0 as u32,
+			},
+		);
+		transform
+			.SetOutputType(0, &output, 0)
+			.map_err(|_| UNAVAILABLE)?;
+
+		let input = video_type(config, MFVideoFormat_NV12)?;
+		let _ = input.SetUINT32(&MF_MT_DEFAULT_STRIDE, config.width);
+		if transform.SetInputType(0, &input, 0).is_err() {
+			// Some drivers reject explicit MF_MT_DEFAULT_STRIDE on packed NV12 input.
+			let fallback_input = video_type(config, MFVideoFormat_NV12)?;
+			transform
+				.SetInputType(0, &fallback_input, 0)
+				.map_err(|_| UNAVAILABLE)?;
+		}
+		Ok(())
+	}
+}
+
+unsafe fn create_dxgi_manager() -> Option<(ID3D11Device, IMFDXGIDeviceManager)> {
+	unsafe {
+		let mut device: Option<ID3D11Device> = None;
+		D3D11CreateDevice(
+			None,
+			D3D_DRIVER_TYPE_HARDWARE,
+			HMODULE::default(),
+			D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+			None,
+			D3D11_SDK_VERSION,
+			Some(&mut device),
+			None,
+			None,
+		)
+		.ok()?;
+		let device = device?;
+		if let Ok(multithread) = device.cast::<ID3D11Multithread>() {
+			let _ = multithread.SetMultithreadProtected(true);
+		}
+		let mut token = 0;
+		let mut manager: Option<IMFDXGIDeviceManager> = None;
+		MFCreateDXGIDeviceManager(&mut token, &mut manager).ok()?;
+		let manager = manager?;
+		manager.ResetDevice(&device, token).ok()?;
+		Some((device, manager))
 	}
 }
 
@@ -396,7 +571,7 @@ impl Drop for Encoder {
 	}
 }
 
-unsafe fn hardware_encoder() -> Result<IMFActivate, &'static str> {
+unsafe fn hardware_encoders() -> Result<Vec<IMFActivate>, &'static str> {
 	unsafe {
 		let input = MFT_REGISTER_TYPE_INFO {
 			guidMajorType: MFMediaType_Video,
@@ -425,12 +600,17 @@ unsafe fn hardware_encoder() -> Result<IMFActivate, &'static str> {
 			return Err(UNAVAILABLE);
 		}
 		let entries_slice = std::slice::from_raw_parts_mut(entries, count as usize);
-		let selected = entries_slice.first_mut().and_then(Option::take);
+		let mut candidates = Vec::with_capacity(entries_slice.len());
 		for entry in entries_slice {
-			*entry = None;
+			if let Some(activate) = entry.take() {
+				candidates.push(activate);
+			}
 		}
 		CoTaskMemFree(Some(entries.cast()));
-		selected.ok_or(UNAVAILABLE)
+		if candidates.is_empty() {
+			return Err(UNAVAILABLE);
+		}
+		Ok(candidates)
 	}
 }
 

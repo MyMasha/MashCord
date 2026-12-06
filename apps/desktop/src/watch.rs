@@ -251,6 +251,8 @@ impl StreamSlot {
 		self.ended_context = None;
 		if let Some(live) = self.live.take() {
 			live.task.abort();
+			drop(live);
+			platform::memory::release_freed_memory();
 		}
 		self.texture = Default::default();
 	}

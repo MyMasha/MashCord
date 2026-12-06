@@ -12,7 +12,14 @@ use super::{
 pub use super::{LiveFrame as Frame, LiveSink as Sink, MAX_ACCESS_UNIT};
 use windows::{
 	Win32::{
-		Graphics::Direct3D11::ID3D11Device,
+		Graphics::{
+			Direct3D11::{
+				D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+				D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext,
+				ID3D11Texture2D,
+			},
+			Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+		},
 		Media::MediaFoundation::*,
 		System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
 	},
@@ -23,15 +30,24 @@ const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 /// 100 ns units per picture at a nominal 30 fps; only monotonicity matters to the decoder.
 const TICKS_PER_PICTURE: i64 = 333_333;
 
+struct StagingSurface {
+	texture: ID3D11Texture2D,
+	width: u32,
+	height: u32,
+}
+
 // Field order: COM objects release before the runtime shuts down.
 pub struct H264Decoder {
 	transform: IMFTransform,
 	own_output: Option<(u32, IMFSample)>,
+	staging: Option<StagingSurface>,
+	context: Option<ID3D11DeviceContext>,
 	_manager: Option<IMFDXGIDeviceManager>,
-	_device: Option<ID3D11Device>,
+	device: Option<ID3D11Device>,
 	_runtime: Runtime,
 	sink: super::TimedLiveSink,
 	pictures: i64,
+	decoded_pictures: u64,
 	output: Option<OutputFormat>,
 	provides_samples: bool,
 }
@@ -51,48 +67,55 @@ impl H264Decoder {
 	}
 	pub fn new_timed(sink: super::TimedLiveSink) -> Result<Self, &'static str> {
 		let runtime = Runtime::open()?;
-		// SAFETY: Plain COM/Media Foundation calls on the thread that initialized the runtime;
-		// every out-pointer refers to an initialized local.
+		let (transform, device, context, manager) = open_transform(true)?;
+		let mut decoder = Self {
+			transform,
+			own_output: None,
+			staging: None,
+			context,
+			_manager: manager,
+			device,
+			_runtime: runtime,
+			sink,
+			pictures: 0,
+			decoded_pictures: 0,
+			output: None,
+			provides_samples: false,
+		};
+		decoder.start_transform()?;
+		Ok(decoder)
+	}
+
+	fn start_transform(&mut self) -> Result<(), &'static str> {
+		self.negotiate_output()?;
+		// SAFETY: Plain Media Foundation lifecycle messages on the owning decoder thread.
 		unsafe {
-			let transform: IMFTransform =
-				CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
-					.map_err(|_| UNSUPPORTED)?;
-			if let Ok(attributes) = transform.GetAttributes() {
-				let _ = attributes.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
-			}
-			let (device, manager) = hardware(&transform);
-			let input = MFCreateMediaType().map_err(|_| UNSUPPORTED)?;
-			input
-				.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-				.map_err(|_| UNSUPPORTED)?;
-			input
-				.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-				.map_err(|_| UNSUPPORTED)?;
-			transform
-				.SetInputType(0, &input, 0)
-				.map_err(|_| UNSUPPORTED)?;
-			let mut decoder = Self {
-				transform,
-				own_output: None,
-				_manager: manager,
-				_device: device,
-				_runtime: runtime,
-				sink,
-				pictures: 0,
-				output: None,
-				provides_samples: false,
-			};
-			decoder.negotiate_output()?;
-			decoder
-				.transform
+			self.transform
 				.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
 				.map_err(|_| UNSUPPORTED)?;
-			decoder
-				.transform
+			self.transform
 				.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
 				.map_err(|_| UNSUPPORTED)?;
-			Ok(decoder)
 		}
+		Ok(())
+	}
+
+	/// Recreates the Media Foundation transform in multi-threaded SIMD software mode without DXVA.
+	/// This stays 4-6x faster than falling all the way back to single-threaded `openh264`.
+	fn switch_to_software_mft(&mut self) -> Result<(), &'static str> {
+		self.own_output = None;
+		self.staging = None;
+		self.context = None;
+		self._manager = None;
+		self.device = None;
+		let (transform, device, context, manager) = open_transform(false)?;
+		self.transform = transform;
+		self.device = device;
+		self.context = context;
+		self._manager = manager;
+		self.output = None;
+		self.provides_samples = false;
+		self.start_transform()
 	}
 
 	/// Queue one Annex-B access unit and deliver every picture the decoder releases.
@@ -100,6 +123,18 @@ impl H264Decoder {
 		self.decode_timed(access_unit, (self.pictures as u64 + 1) * 33)
 	}
 	pub fn decode_timed(&mut self, access_unit: &[u8], tag: u64) -> Result<(), &'static str> {
+		let result = self.decode_timed_inner(access_unit, tag);
+		if result.is_err()
+			&& self.decoded_pictures == 0
+			&& self.device.is_some()
+			&& self.switch_to_software_mft().is_ok()
+		{
+			return self.decode_timed_inner(access_unit, tag);
+		}
+		result
+	}
+
+	fn decode_timed_inner(&mut self, access_unit: &[u8], tag: u64) -> Result<(), &'static str> {
 		if tag > i64::MAX as u64 / 1_000_000 {
 			return Err(INVALID);
 		}
@@ -311,10 +346,155 @@ impl H264Decoder {
 			let Some(sample) = sample else {
 				return Ok(());
 			};
-			let frame = crop_sample(&sample, format)?;
+			let frame = match self.crop_dxgi_sample(&sample, format) {
+				Some(Ok(frame)) => frame,
+				Some(Err(_)) | None => crop_sample(&sample, format)?,
+			};
+			self.decoded_pictures = self.decoded_pictures.saturating_add(1);
 			let tag = unsafe { sample.GetSampleTime() }.map_err(|_| INVALID)?;
 			(self.sink)(frame, u64::try_from(tag).map_err(|_| INVALID)? / 10_000);
 		}
+	}
+
+	/// Reads a DXVA `IMFDXGIBuffer` NV12 texture through one persistent D3D11 staging texture,
+	/// avoiding the per-frame staging texture allocation and destruction inside Media Foundation's
+	/// `ConvertToContiguousBuffer` / `Lock`. Returns `None` when the sample is not a DXGI NV12
+	/// texture so the caller falls back to `crop_sample`.
+	fn crop_dxgi_sample(
+		&mut self,
+		sample: &IMFSample,
+		format: OutputFormat,
+	) -> Option<Result<Frame, &'static str>> {
+		let (device, context) = (self.device.as_ref()?, self.context.as_ref()?);
+		// SAFETY: All COM/D3D11 interfaces belong to this single decoder thread; Map is always
+		// paired with Unmap before returning, and the mapped slice bounds are checked against
+		// `MAX_OUTPUT_BYTES` and `format` dimensions.
+		unsafe {
+			let buffer = sample.GetBufferByIndex(0).ok()?;
+			let dxgi = buffer.cast::<IMFDXGIBuffer>().ok()?;
+			let mut raw = std::ptr::null_mut();
+			dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
+			if raw.is_null() {
+				return None;
+			}
+			let source = ID3D11Texture2D::from_raw(raw);
+			let subresource = dxgi.GetSubresourceIndex().ok()?;
+			let mut desc = D3D11_TEXTURE2D_DESC::default();
+			source.GetDesc(&mut desc);
+			if desc.Format != DXGI_FORMAT_NV12
+				|| desc.Width < format.width
+				|| desc.Height < format.height
+			{
+				return None;
+			}
+			let need_new = self
+				.staging
+				.as_ref()
+				.is_none_or(|s| s.width != desc.Width || s.height != desc.Height);
+			if need_new {
+				let staging_desc = D3D11_TEXTURE2D_DESC {
+					Width: desc.Width,
+					Height: desc.Height,
+					MipLevels: 1,
+					ArraySize: 1,
+					Format: DXGI_FORMAT_NV12,
+					SampleDesc: DXGI_SAMPLE_DESC {
+						Count: 1,
+						Quality: 0,
+					},
+					Usage: D3D11_USAGE_STAGING,
+					BindFlags: 0,
+					CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+					MiscFlags: 0,
+				};
+				let mut texture = None;
+				if device
+					.CreateTexture2D(&staging_desc, None, Some(&mut texture))
+					.is_err()
+				{
+					return None;
+				}
+				self.staging = Some(StagingSurface {
+					texture: texture?,
+					width: desc.Width,
+					height: desc.Height,
+				});
+			}
+			let staging = self.staging.as_ref()?;
+			context.CopySubresourceRegion(&staging.texture, 0, 0, 0, 0, &source, subresource, None);
+			let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+			if context
+				.Map(&staging.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+				.is_err()
+			{
+				return None;
+			}
+			let stride = mapped.RowPitch;
+			let total = (stride as usize)
+				.checked_mul(desc.Height as usize)
+				.and_then(|luma| {
+					luma.checked_add(
+						(stride as usize).checked_mul(desc.Height.div_ceil(2) as usize)?,
+					)
+				});
+			let result = if mapped.pData.is_null()
+				|| stride < format.width
+				|| total.is_none_or(|bytes| bytes > MAX_OUTPUT_BYTES)
+			{
+				Err(INVALID)
+			} else {
+				let slice = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total.unwrap());
+				let mapped_format = OutputFormat {
+					width: desc.Width,
+					height: desc.Height,
+					stride,
+					crop: format.crop,
+					color: format.color,
+				};
+				crop_nv12(slice, mapped_format)
+			};
+			context.Unmap(&staging.texture, 0);
+			Some(result)
+		}
+	}
+}
+
+fn open_transform(
+	prefer_hardware: bool,
+) -> Result<
+	(
+		IMFTransform,
+		Option<ID3D11Device>,
+		Option<ID3D11DeviceContext>,
+		Option<IMFDXGIDeviceManager>,
+	),
+	&'static str,
+> {
+	// SAFETY: Plain COM/Media Foundation calls on the thread that initialized the runtime.
+	unsafe {
+		let transform: IMFTransform =
+			CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
+				.map_err(|_| UNSUPPORTED)?;
+		if let Ok(attributes) = transform.GetAttributes() {
+			let _ = attributes.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
+		}
+		let (device, manager) = if prefer_hardware {
+			hardware(&transform)
+		} else {
+			(None, None)
+		};
+		let context = device.as_ref().and_then(|d| d.GetImmediateContext().ok());
+		let input = MFCreateMediaType().map_err(|_| UNSUPPORTED)?;
+		input
+			.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+			.map_err(|_| UNSUPPORTED)?;
+		input
+			.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+			.map_err(|_| UNSUPPORTED)?;
+		transform
+			.SetInputType(0, &input, 0)
+			.map_err(|_| UNSUPPORTED)?;
+		Ok((transform, device, context, manager))
 	}
 }
 
