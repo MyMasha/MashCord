@@ -758,20 +758,12 @@ impl DiscordApi {
 			.map_err(|_| Failure::Protocol)?
 			.check(&method, path, Instant::now())?;
 		let speculative = SPECULATIVE.try_with(|()| ()).is_ok();
-		let _permit = if speculative {
+		if speculative && self.requests.available_permits() <= FOREGROUND_PERMITS {
 			// A hover preload takes only spare capacity, so it never delays a click.
-			if self.requests.available_permits() <= FOREGROUND_PERMITS {
-				return Err(Failure::Capacity);
-			}
-			self.requests.try_acquire().map_err(|_| Failure::Capacity)?
-		} else {
-			self.requests
-				.acquire()
-				.await
-				.map_err(|_| Failure::Network)?
-		};
-		// Four permits bound concurrent REST work. A slow profile body must not hold the
-		// cooldown mutex and delay a message write; only service rate admission is shared.
+			return Err(Failure::Capacity);
+		}
+		// Four permits bound concurrent in-flight REST work. Waiting on route admission or
+		// shared cooldown must not hold a global permit and starve unrelated routes.
 		let idempotent =
 			method == Method::GET && body.is_none() && prepare.is_none() && !speculative;
 		let mut body = body;
@@ -867,8 +859,24 @@ impl DiscordApi {
 					retry.is_some_and(|retry| retry.expired())
 				})
 				.await?;
-			// Proxy configuration and route admission may have awaited. Recheck immediately
-			// before dispatch so a queued request cannot bypass a new security stop.
+			let _permit = if speculative {
+				if self.requests.available_permits() <= FOREGROUND_PERMITS {
+					return Err(Failure::Capacity);
+				}
+				self.requests.try_acquire().map_err(|_| Failure::Capacity)?
+			} else {
+				tokio::select! {
+					permit = self.requests.acquire() => permit.map_err(|_| Failure::Network)?,
+					failure = self.terminal_failure() => return Err(failure),
+				}
+			};
+			if retry.is_some_and(|retry| retry.expired()) {
+				return Err(Failure::ProtocolAt(
+					"Verification expired; start the check again",
+				));
+			}
+			// Proxy configuration, route admission and permit waits may have awaited. Recheck
+			// immediately before dispatch so a queued request cannot bypass a new security stop.
 			self.restrictions
 				.lock()
 				.map_err(|_| Failure::Protocol)?

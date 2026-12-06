@@ -290,7 +290,7 @@ impl State {
 		let (user, guild) = target;
 		if !self.can_preload()
 			|| user.0 == 0
-			|| guild.is_some_and(|id| !self.guilds.iter().any(|g| g.id == id))
+			|| guild.is_some_and(|id| self.guild(id).is_none())
 			|| self
 				.profile
 				.as_ref()

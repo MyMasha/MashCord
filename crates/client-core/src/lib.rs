@@ -1212,13 +1212,13 @@ impl State {
 		self.navigation_index.bytes.set(None);
 	}
 
-	pub fn guild(&self, id: Id) -> Option<&Guild> {
+	pub(crate) fn guild_index(&self, id: Id) -> Option<usize> {
 		let stamp = (self.guilds.as_ptr() as usize, self.guilds.len());
 		if self.navigation_index.guild_stamp.get() == Some(stamp) {
 			let cached = self.navigation_index.guilds.borrow().get(&id).copied();
 			if cached.is_none_or(|index| self.guilds.get(index).is_some_and(|guild| guild.id == id))
 			{
-				return cached.and_then(|index| self.guilds.get(index));
+				return cached;
 			}
 		}
 		let mut index = self.navigation_index.guilds.borrow_mut();
@@ -1230,7 +1230,12 @@ impl State {
 			.map(|(index, guild)| (guild.id, index))
 			.collect();
 		self.navigation_index.guild_stamp.set(Some(stamp));
-		index.get(&id).and_then(|index| self.guilds.get(*index))
+		index.get(&id).copied()
+	}
+
+	pub fn guild(&self, id: Id) -> Option<&Guild> {
+		self.guild_index(id)
+			.and_then(|index| self.guilds.get(index))
 	}
 
 	pub fn logout(&mut self) {
@@ -2862,9 +2867,10 @@ impl State {
 		if let Event::ChannelRestored(channel) = &envelope.event
 			&& (channel.id.0 == 0
 				|| !matches!(channel.kind, 0 | 2 | 4 | 5 | 13..=16)
-				|| !channel.guild.is_some_and(|guild| {
-					guild.0 != 0 && self.guilds.iter().any(|known| known.id == guild)
-				}) || self.channel(channel.id).is_some())
+				|| !channel
+					.guild
+					.is_some_and(|guild| guild.0 != 0 && self.guild(guild).is_some())
+				|| self.channel(channel.id).is_some())
 		{
 			return;
 		}
@@ -3110,7 +3116,7 @@ impl State {
 				Ok(())
 			}
 			Event::GuildStickers { guild, stickers } => {
-				if let Some(index) = self.guilds.iter().position(|g| g.id == guild) {
+				if let Some(index) = self.guild_index(guild) {
 					let previous = self.guilds[index]
 						.stickers
 						.as_ref()
@@ -3213,7 +3219,7 @@ impl State {
 			}
 			Event::GuildJoined(guild) => {
 				self.observe_server_joined(guild.id);
-				if !self.guilds.iter().any(|g| g.id == guild.id) {
+				if self.guild(guild.id).is_none() {
 					let capacity = self.guilds.capacity();
 					let mut bytes = self.navigation_bytes() + guild.bytes() - size_of::<Guild>();
 					if guild.id.0 == 0
@@ -3274,7 +3280,7 @@ impl State {
 			}
 
 			Event::GuildEmojis { guild, emojis } => {
-				if let Some(index) = self.guilds.iter().position(|g| g.id == guild) {
+				if let Some(index) = self.guild_index(guild) {
 					let previous = self.guilds[index]
 						.emojis
 						.as_ref()
@@ -3306,7 +3312,7 @@ impl State {
 				{
 					self.server_settings.notification_default_changed = true;
 				}
-				if let Some(index) = self.guilds.iter().position(|guild| guild.id == patch.id) {
+				if let Some(index) = self.guild_index(patch.id) {
 					let previous = {
 						let guild = &self.guilds[index];
 						(
@@ -3746,16 +3752,7 @@ impl State {
 				self.profile_cache.clear();
 				self.read_state.reset();
 				self.notification_preferences = notifications::Preferences::default();
-				self.cancel_user_action();
-				self.cancel_server_action();
-				self.cancel_channel_list();
-				self.cancel_channel_action();
-				self.cancel_server_settings();
-				self.cancel_onboarding();
-				self.cancel_server_admin();
-				self.cancel_group_action();
-				self.cancel_invite_join();
-				self.cancel_guild_creation();
+				self.cancel_all_actions();
 				self.user_actions.reset();
 				self.server_actions.reset();
 				self.channel_list.reset();
@@ -4197,16 +4194,7 @@ impl State {
 				);
 				self.member_search = Default::default();
 				self.cancel_message_actions();
-				self.cancel_user_action();
-				self.cancel_server_action();
-				self.cancel_channel_list();
-				self.cancel_channel_action();
-				self.cancel_server_settings();
-				self.cancel_onboarding();
-				self.cancel_server_admin();
-				self.cancel_group_action();
-				self.cancel_invite_join();
-				self.cancel_guild_creation();
+				self.cancel_all_actions();
 				self.read_state.cancel();
 				self.clear_profile();
 				// The voice socket is independent and a RESUME replays roster changes, so the call,
@@ -4230,16 +4218,7 @@ impl State {
 			}
 			Event::Resync | Event::PermissionsChanged => {
 				self.cancel_message_actions();
-				self.cancel_user_action();
-				self.cancel_server_action();
-				self.cancel_channel_list();
-				self.cancel_channel_action();
-				self.cancel_server_settings();
-				self.cancel_onboarding();
-				self.cancel_server_admin();
-				self.cancel_group_action();
-				self.cancel_invite_join();
-				self.cancel_guild_creation();
+				self.cancel_all_actions();
 				self.clear_direct_presences();
 				// Until the next READY, a missing record is unknown, not offline.
 				self.direct_presence_lossy = true;
@@ -4462,16 +4441,7 @@ impl State {
 				self.folders_pending = false;
 				self.folders_error = Some(failure.label());
 			}
-			self.cancel_user_action();
-			self.cancel_server_action();
-			self.cancel_channel_list();
-			self.cancel_channel_action();
-			self.cancel_server_settings();
-			self.cancel_onboarding();
-			self.cancel_server_admin();
-			self.cancel_group_action();
-			self.cancel_invite_join();
-			self.cancel_guild_creation();
+			self.cancel_all_actions();
 			self.clear_direct_presences();
 			self.clear_cached_history();
 			self.clear_search();
@@ -4485,6 +4455,18 @@ impl State {
 			self.cancel_history();
 		}
 		self.freshness = Freshness::Stale;
+	}
+	fn cancel_all_actions(&mut self) {
+		self.cancel_user_action();
+		self.cancel_server_action();
+		self.cancel_channel_list();
+		self.cancel_channel_action();
+		self.cancel_server_settings();
+		self.cancel_onboarding();
+		self.cancel_server_admin();
+		self.cancel_group_action();
+		self.cancel_invite_join();
+		self.cancel_guild_creation();
 	}
 	fn cancel_history(&mut self) {
 		self.history_navigation.clear();

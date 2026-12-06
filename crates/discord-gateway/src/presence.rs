@@ -63,7 +63,12 @@ impl Pending {
 		self.deadline = None;
 	}
 	fn insert(&mut self, update: PresenceUpdate, now: Instant) {
-		let update = Update {
+		let existing = self.updates.get(&update.user);
+		if existing.is_none() && self.updates.len() >= 100 {
+			return;
+		}
+		let old_bytes = existing.map_or(0, Update::heap_bytes);
+		let mut incoming = Update {
 			user: update.user,
 			avatar: update.avatar,
 			status: update.status,
@@ -71,17 +76,21 @@ impl Pending {
 			activities: update.activities,
 			clients: update.clients,
 		};
-		let mut merged = self
-			.updates
-			.get(&update.user)
-			.cloned()
-			.unwrap_or_else(|| update.clone());
-		merged.merge(update);
-		if self.updates.len() >= 100 && !self.updates.contains_key(&merged.user) {
-			return;
-		}
-		let bytes = self.bytes - self.updates.get(&merged.user).map_or(0, Update::heap_bytes)
-			+ merged.heap_bytes();
+		let merged = if let Some(prior) = existing {
+			let mut merged = prior.clone();
+			merged.merge(incoming);
+			merged
+		} else {
+			if matches!(&incoming.status, model::Patch::Null)
+				|| matches!(&incoming.status, model::Patch::Value(status) if status == "offline")
+			{
+				incoming.activities = model::Patch::Null;
+				incoming.custom_status = model::Patch::Null;
+				incoming.clients = model::Patch::Null;
+			}
+			incoming
+		};
+		let bytes = self.bytes - old_bytes + merged.heap_bytes();
 		let projected = bytes + 100 * size_of::<Update>() + size_of::<Event>();
 		if projected > MAX_MEMBER_PRESENCE_BYTES {
 			return;

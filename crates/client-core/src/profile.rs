@@ -547,7 +547,7 @@ impl State {
 			&& self.auth == AuthState::Authenticated
 			&& self.gateway_connected
 			&& user.0 != 0
-			&& guild.is_none_or(|id| self.guilds.iter().any(|g| g.id == id));
+			&& guild.is_none_or(|id| self.guild(id).is_some());
 		self.profile = Some(ProfileView {
 			user,
 			guild,

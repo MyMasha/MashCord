@@ -393,6 +393,8 @@ impl Audio {
 						}
 					}
 					let mut drops = 0;
+					// Drop retired Presentation Arcs on the worker thread instead of in the RT audio callback.
+					while active.recycle.pop().is_ok() {}
 					// Feed speaker playback BEFORE heavy microphone DSP (AEC + DeepFilterNet3)
 					// so denoiser CPU spikes never starve outgoing speaker audio.
 					for _ in 0..RING_FRAMES {
@@ -672,6 +674,7 @@ struct Streams {
 	input: rtrb::Consumer<Frame>,
 	output: rtrb::Producer<crate::PlaybackFrame>,
 	reference: rtrb::Consumer<Frame>,
+	recycle: rtrb::Consumer<crate::Presentation>,
 	/// Devices actually opened, so a changed system default can be followed.
 	output_id: Option<String>,
 	input_id: Option<String>,
@@ -753,7 +756,13 @@ impl Streams {
 		};
 		let (output_write, output_read) = rtrb::RingBuffer::new(RING_FRAMES);
 		let (reference_write, reference_read) = rtrb::RingBuffer::new(RING_FRAMES);
-		let render = Playback::new(output_config.sample_rate(), output_read, reference_write);
+		let (recycle_write, recycle_read) = rtrb::RingBuffer::new(RING_FRAMES);
+		let render = Playback::new(
+			output_config.sample_rate(),
+			output_read,
+			reference_write,
+			recycle_write,
+		);
 		let (input_stream, input_read, input_id) = if gate.input_enabled.load(Ordering::Acquire) {
 			match open_input_stream(&host, settings, &gate, revision) {
 				Ok((stream, read, id)) => (Some(stream), read, id),
@@ -802,6 +811,7 @@ impl Streams {
 			input: input_read,
 			output: output_write,
 			reference: reference_read,
+			recycle: recycle_read,
 			processing: VoiceProcessing::from_legacy(false).effective(),
 			input_gate: crate::activity::InputGate::default(),
 			output_id,
@@ -1118,6 +1128,7 @@ struct Playback {
 	gaps: [u64; 2],
 	input: rtrb::Consumer<crate::PlaybackFrame>,
 	reference: Capture,
+	recycle: rtrb::Producer<crate::Presentation>,
 	frame: Frame,
 	index: usize,
 	previous: f32,
@@ -1157,8 +1168,7 @@ impl Playback {
 		} else {
 			let gain = f32::from(gate.output_gain.load(Ordering::Relaxed)) / 100.0;
 			for (n, frame) in data.chunks_mut(channels).enumerate() {
-				let at = at + Duration::from_secs_f64(n as f64 / f64::from(self.rate));
-				let sample = amplify(self.sample_at(Some(at)), gain);
+				let sample = amplify(self.sample_at(Some((at, n))), gain);
 				frame.fill(T::from_sample(sample));
 				// Reference actual output, including gain, underrun silence and resampling.
 				self.reference.sample(sample);
@@ -1177,12 +1187,14 @@ impl Playback {
 		rate: u32,
 		input: rtrb::Consumer<crate::PlaybackFrame>,
 		reference: rtrb::Producer<Frame>,
+		recycle: rtrb::Producer<crate::Presentation>,
 	) -> Self {
 		Self {
 			media_generation: 0,
 			gaps: [0; 2],
 			input,
 			reference: Capture::new(rate, reference),
+			recycle,
 			frame: [0.0; 960],
 			index: 960,
 			previous: 0.0,
@@ -1192,11 +1204,18 @@ impl Playback {
 			rate,
 		}
 	}
+	fn recycle_presentation(&mut self, presentation: Option<crate::Presentation>) {
+		if let Some(tag) = presentation {
+			// Best effort: moves Arc<Clock> drop off the RT audio callback onto the worker.
+			let _ = self.recycle.push(tag);
+		}
+	}
 	fn reset(&mut self) {
 		for _ in 0..RING_FRAMES {
-			if self.input.pop().is_err() {
+			let Ok(frame) = self.input.pop() else {
 				break;
-			}
+			};
+			self.recycle_presentation(frame.presentation);
 		}
 		self.reference.reset();
 		self.frame.fill(0.0);
@@ -1210,8 +1229,10 @@ impl Playback {
 			self.frame = [0.0; 960];
 			// Trim one excess frame if clock drift accumulates > 200 ms in the 16-slot ring,
 			// preventing permanent latency buildup and buffer-full stuttering over long calls.
-			if self.input.slots() > 10 {
-				let _ = self.input.pop();
+			if self.input.slots() > 10
+				&& let Ok(trimmed) = self.input.pop()
+			{
+				self.recycle_presentation(trimmed.presentation);
 			}
 			for _ in 0..RING_FRAMES {
 				let Ok(frame) = self.input.pop() else {
@@ -1224,11 +1245,15 @@ impl Playback {
 						.as_ref()
 						.is_some_and(|tag| !tag.is_current())
 				{
+					self.recycle_presentation(frame.presentation);
 					self.gaps[1] += 1;
 					continue;
 				}
-				if let (Some(tag), Some(at)) = (frame.presentation, at) {
-					tag.played(at);
+				if let Some(tag) = frame.presentation {
+					if let Some(at) = at {
+						tag.played(at);
+					}
+					self.recycle_presentation(Some(tag));
 				}
 				self.frame = frame.samples;
 				break;
@@ -1247,10 +1272,15 @@ impl Playback {
 	fn sample(&mut self) -> f32 {
 		self.sample_at(None)
 	}
-	fn sample_at(&mut self, at: Option<Instant>) -> f32 {
+	fn sample_at(&mut self, at: Option<(Instant, usize)>) -> f32 {
 		while self.phase >= 1.0 {
 			self.previous = self.next;
-			self.next = self.pull(at);
+			let pull_at = if self.index == 960 {
+				at.map(|(base, n)| base + Duration::from_secs_f64(n as f64 / f64::from(self.rate)))
+			} else {
+				None
+			};
+			self.next = self.pull(pull_at);
 			self.phase -= 1.0;
 		}
 		let value = self.previous + (self.next - self.previous) * self.phase as f32;
@@ -1528,7 +1558,12 @@ mod tests {
 				);
 				let (mut send, receive) = rtrb::RingBuffer::new(8);
 				send.push([sample; 960].into()).unwrap();
-				let mut playback = Playback::new(48_000, receive, rtrb::RingBuffer::new(8).0);
+				let mut playback = Playback::new(
+					48_000,
+					receive,
+					rtrb::RingBuffer::new(8).0,
+					rtrb::RingBuffer::new(8).0,
+				);
 				let mut rendered = [0.0_f32; 1920];
 				playback.render(&mut rendered, 2, &audio.gate);
 				assert_eq!(&rendered[..2], &[0.0, 0.0]);
@@ -1542,7 +1577,12 @@ mod tests {
 			assert_eq!(receive.pop().unwrap(), [0.0; 960]);
 			let (mut send, receive) = rtrb::RingBuffer::new(8);
 			send.push([invalid; 960].into()).unwrap();
-			let mut playback = Playback::new(48_000, receive, rtrb::RingBuffer::new(8).0);
+			let mut playback = Playback::new(
+				48_000,
+				receive,
+				rtrb::RingBuffer::new(8).0,
+				rtrb::RingBuffer::new(8).0,
+			);
 			let mut rendered = [1.0_f32; 960];
 			playback.render(&mut rendered, 1, &audio.gate);
 			assert_eq!(rendered, [0.0; 960]);
@@ -1555,7 +1595,12 @@ mod tests {
 		let (capture_send, mut captured) = rtrb::RingBuffer::new(8);
 		let mut capture = Capture::new(48_000, capture_send);
 		let (mut playback_send, playback_receive) = rtrb::RingBuffer::new(8);
-		let mut playback = Playback::new(48_000, playback_receive, rtrb::RingBuffer::new(8).0);
+		let mut playback = Playback::new(
+			48_000,
+			playback_receive,
+			rtrb::RingBuffer::new(8).0,
+			rtrb::RingBuffer::new(8).0,
+		);
 		let mut rendered = [1.0_f32; 2];
 		playback_send.push([0.25; 960].into()).unwrap();
 		capture.process(&[0.25; 961], 1, &audio.gate);
@@ -1644,7 +1689,12 @@ mod tests {
 			send.push([0.5; 960].into()).unwrap();
 		}
 		assert!(send.push([0.5; 960].into()).is_err());
-		let mut playback = Playback::new(44_100, receive, rtrb::RingBuffer::new(8).0);
+		let mut playback = Playback::new(
+			44_100,
+			receive,
+			rtrb::RingBuffer::new(8).0,
+			rtrb::RingBuffer::new(8).0,
+		);
 		for _ in 0..7000 {
 			assert!(playback.sample().is_finite());
 		}
@@ -1714,6 +1764,7 @@ mod tests {
 			mixed: false,
 		};
 		let (mut send, receive) = rtrb::RingBuffer::new(8);
+		let (recycle_write, mut recycle_read) = rtrb::RingBuffer::new(8);
 		let mixed = crate::PlaybackFrame::mix(Some([0.2; 960]), Some(stream())).unwrap();
 		let stale = stream();
 		send.push(mixed).unwrap();
@@ -1724,7 +1775,8 @@ mod tests {
 		assert!(call.presentation.is_none());
 		send.push(stale).unwrap();
 		send.push(call).unwrap();
-		let mut playback = Playback::new(48_000, receive, rtrb::RingBuffer::new(8).0);
+		let mut playback =
+			Playback::new(48_000, receive, rtrb::RingBuffer::new(8).0, recycle_write);
 		for _ in 0..960 {
 			assert_eq!(playback.pull(Some(now)), 0.5);
 		}
@@ -1732,6 +1784,9 @@ mod tests {
 			assert_eq!(playback.pull(Some(now)), 0.2);
 		}
 		assert_eq!(playback.gaps, [0, 1]);
+		// Both retired Presentation tokens were recycled off the callback rather than dropped.
+		assert_eq!(recycle_read.slots(), 2);
+		while recycle_read.pop().is_ok() {}
 		// Invalidated timing metadata cannot move the new stream's output clock.
 		assert_eq!(clock.stamp(now).deadline(now), now);
 	}
@@ -1753,7 +1808,12 @@ mod tests {
 			presentation: Some(clock.stamp(now)),
 		})
 		.unwrap();
-		let mut playback = Playback::new(44_100, receive, rtrb::RingBuffer::new(8).0);
+		let mut playback = Playback::new(
+			44_100,
+			receive,
+			rtrb::RingBuffer::new(8).0,
+			rtrb::RingBuffer::new(8).0,
+		);
 		let mut output = [0.0f32; 1764];
 		playback.render_at(&mut output, 2, &audio.gate, now + Duration::from_millis(73));
 		assert!(output.iter().any(|sample| *sample > 0.1));

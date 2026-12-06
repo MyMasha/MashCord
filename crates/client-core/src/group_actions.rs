@@ -238,10 +238,11 @@ impl State {
 			}
 			Ok(_) if observed => "Request completed; latest group settings shown",
 			Ok(Some(patch)) => {
-				if let Some(group) = self
-					.channels
-					.iter_mut()
-					.find(|c| c.id == channel && c.kind == 3 && c.guild.is_none())
+				if let Some(index) = self.channel_index(channel)
+					&& let Some(group) = self
+						.channels
+						.get_mut(index)
+						.filter(|c| c.kind == 3 && c.guild.is_none())
 				{
 					if let Patch::Value(name) = patch.name {
 						group.name = name;

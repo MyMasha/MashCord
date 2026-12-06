@@ -634,11 +634,7 @@ impl State {
 			return;
 		}
 		self.posting.pending = None;
-		let guild = self
-			.channels
-			.iter()
-			.find(|c| c.id == parent)
-			.and_then(|c| c.guild);
+		let guild = self.channel(parent).and_then(|c| c.guild);
 		let post = match result {
 			Err(failure) if failure.ends_session() && failure != Failure::Capacity => {
 				self.fail(failure);
@@ -660,7 +656,8 @@ impl State {
 			self.posting.error = Some("The service returned an unexpected post");
 			return;
 		}
-		if let Some(index) = self.channel_index(post.id) {
+		let post_id = post.id;
+		if let Some(index) = self.channel_index(post_id) {
 			let existing = &self.channels[index];
 			if existing.parent_id != post.parent_id || existing.guild != post.guild {
 				self.posting.error = Some("Post conflicts with current navigation");
@@ -675,7 +672,7 @@ impl State {
 			}
 			let existing = &mut self.channels[index];
 			existing.message_count = post.message_count.or(existing.message_count);
-			existing.tags = post.tags.clone();
+			existing.tags = post.tags;
 			self.set_navigation_bytes(bytes);
 		} else {
 			let bytes = self.navigation_bytes();
@@ -686,10 +683,10 @@ impl State {
 				self.posting.error = Some("Post exceeds the navigation budget");
 				return;
 			}
-			self.channels.push(post.clone());
+			self.channels.push(post);
 			self.invalidate_navigation();
 		}
-		self.posting.created = Some(post.id);
+		self.posting.created = Some(post_id);
 	}
 }
 
