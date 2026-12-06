@@ -113,6 +113,8 @@ impl Axis {
 struct RowScratch {
 	top: Vec<[u32; 3]>,
 	bottom: Vec<[u32; 3]>,
+	/// L1-resident vertical pixel-sum accumulator for separable box downscaling.
+	vert: Vec<[u32; 3]>,
 }
 
 impl RowScratch {
@@ -121,6 +123,13 @@ impl RowScratch {
 			self.top.resize(width, [0; 3]);
 			self.bottom.resize(width, [0; 3]);
 		}
+	}
+
+	fn prepare_vert(&mut self, source_width: usize) -> &mut [[u32; 3]] {
+		if self.vert.len() != source_width {
+			self.vert.resize(source_width, [0; 3]);
+		}
+		&mut self.vert[..source_width]
 	}
 }
 
@@ -333,6 +342,8 @@ fn worker_loop(
 				};
 				run_band(
 					&job.frame.data,
+					job.frame.width as usize,
+					job.frame.height as usize,
 					job.frame.stride,
 					job.axes.as_ref().map(|(c, r)| (&**c, &**r)),
 					job.width,
@@ -377,7 +388,9 @@ impl Converter {
 		width: usize,
 		height: usize,
 	) -> Option<(Arc<Axis>, Arc<Axis>)> {
-		if source_width == width && source_height == height {
+		if (source_width == width && source_height == height)
+			|| (source_width == width * 2 && source_height == height * 2)
+		{
 			return None;
 		}
 		let key = (source_width, source_height, stride, width, height);
@@ -413,13 +426,8 @@ impl Converter {
 		{
 			return Err("Invalid screen encoder picture size");
 		}
-		let axes = self.axes(
-			frame.width as usize,
-			frame.height as usize,
-			frame.stride,
-			width,
-			height,
-		);
+		let (source_width, source_height) = (frame.width as usize, frame.height as usize);
+		let axes = self.axes(source_width, source_height, frame.stride, width, height);
 		let bands = target_bands(height);
 		if bands <= 1 {
 			let (luma, chroma_planes) = output.split_at_mut(width * height);
@@ -432,6 +440,8 @@ impl Converter {
 			};
 			run_band(
 				&frame.data,
+				source_width,
+				source_height,
 				frame.stride,
 				axes.as_ref().map(|(c, r)| (&**c, &**r)),
 				width,
@@ -474,6 +484,8 @@ impl Converter {
 			};
 			run_band(
 				&frame.data,
+				source_width,
+				source_height,
 				frame.stride,
 				axes.as_ref().map(|(c, r)| (&**c, &**r)),
 				width,
@@ -512,6 +524,8 @@ impl Converter {
 				};
 				run_band(
 					frame_ref,
+					source_width,
+					source_height,
 					stride,
 					axes.as_ref().map(|(c, r)| (&**c, &**r)),
 					width,
@@ -561,7 +575,9 @@ pub(crate) fn bgra_to_yuv420(
 		return Err("Invalid screen encoder picture size");
 	}
 	let (source_width, source_height) = (frame.width as usize, frame.height as usize);
-	let axes = if source_width == width && source_height == height {
+	let axes = if (source_width == width && source_height == height)
+		|| (source_width == width * 2 && source_height == height * 2)
+	{
 		None
 	} else {
 		let scale = (width as f64 / source_width as f64).min(height as f64 / source_height as f64);
@@ -583,6 +599,8 @@ pub(crate) fn bgra_to_yuv420(
 	let mut scratch = RowScratch::default();
 	run_band(
 		&frame.data,
+		source_width,
+		source_height,
 		frame.stride,
 		axes.as_ref().map(|(c, r)| (c, r)),
 		width,
@@ -597,6 +615,8 @@ pub(crate) fn bgra_to_yuv420(
 #[allow(clippy::too_many_arguments)]
 fn run_band(
 	source: &[u8],
+	source_width: usize,
+	_source_height: usize,
 	stride: usize,
 	axes: Option<(&Axis, &Axis)>,
 	width: usize,
@@ -606,7 +626,16 @@ fn run_band(
 	scratch: &mut RowScratch,
 ) {
 	match axes {
-		None => FastBand {
+		None if source_width == width => FastBand {
+			source,
+			stride,
+			width,
+			first,
+			luma,
+			chroma,
+		}
+		.run(),
+		None => HalfBand {
 			source,
 			stride,
 			width,
@@ -617,6 +646,7 @@ fn run_band(
 		.run(),
 		Some((columns, rows)) => Band {
 			source,
+			source_width,
 			stride,
 			columns,
 			rows,
@@ -740,8 +770,137 @@ impl FastBand<'_> {
 	}
 }
 
+/// Exact 2x downscale BGRA -> NV12/I420 fast-path (4K->1080p, 1440p->720p): averages 2x2
+/// source blocks directly into 1:1 luma/chroma without intermediate row buffers or divisions.
+struct HalfBand<'a> {
+	source: &'a [u8],
+	stride: usize,
+	width: usize,
+	first: usize,
+	luma: &'a mut [u8],
+	chroma: Out<'a>,
+}
+
+impl HalfBand<'_> {
+	#[inline(always)]
+	fn avg2x2(p0: &[u8; 8], p1: &[u8; 8]) -> [u32; 3] {
+		[
+			(u32::from(p0[2]) + u32::from(p0[6]) + u32::from(p1[2]) + u32::from(p1[6]) + 2) >> 2,
+			(u32::from(p0[1]) + u32::from(p0[5]) + u32::from(p1[1]) + u32::from(p1[5]) + 2) >> 2,
+			(u32::from(p0[0]) + u32::from(p0[4]) + u32::from(p1[0]) + u32::from(p1[4]) + 2) >> 2,
+		]
+	}
+
+	fn run(self) {
+		let width = self.width;
+		let half_width = width / 2;
+		let src_row_bytes = width * 8;
+		match self.chroma {
+			Out::Interleaved(uv) => {
+				for (pair, (luma_pair, uv_row)) in self
+					.luma
+					.chunks_exact_mut(width * 2)
+					.zip(uv.chunks_exact_mut(width))
+					.enumerate()
+				{
+					let sy = (self.first + pair * 2) * 2 * self.stride;
+					let r0 = &self.source[sy..sy + src_row_bytes];
+					let r1 = &self.source[sy + self.stride..sy + self.stride + src_row_bytes];
+					let r2 =
+						&self.source[sy + self.stride * 2..sy + self.stride * 2 + src_row_bytes];
+					let r3 =
+						&self.source[sy + self.stride * 3..sy + self.stride * 3 + src_row_bytes];
+					let (luma0, luma1) = luma_pair.split_at_mut(width);
+					for ((((((s0, s1), s2), s3), l0), l1), uv_px) in r0
+						.as_chunks::<16>()
+						.0
+						.iter()
+						.zip(r1.as_chunks::<16>().0)
+						.zip(r2.as_chunks::<16>().0)
+						.zip(r3.as_chunks::<16>().0)
+						.zip(luma0.as_chunks_mut::<2>().0)
+						.zip(luma1.as_chunks_mut::<2>().0)
+						.zip(uv_row.as_chunks_mut::<2>().0)
+					{
+						let (s0a, s0b) = s0.as_chunks::<8>().0.split_at(1);
+						let (s1a, s1b) = s1.as_chunks::<8>().0.split_at(1);
+						let (s2a, s2b) = s2.as_chunks::<8>().0.split_at(1);
+						let (s3a, s3b) = s3.as_chunks::<8>().0.split_at(1);
+						let rgb00 = Self::avg2x2(&s0a[0], &s1a[0]);
+						let rgb01 = Self::avg2x2(&s0b[0], &s1b[0]);
+						let rgb10 = Self::avg2x2(&s2a[0], &s3a[0]);
+						let rgb11 = Self::avg2x2(&s2b[0], &s3b[0]);
+						l0[0] = luma(rgb00);
+						l0[1] = luma(rgb01);
+						l1[0] = luma(rgb10);
+						l1[1] = luma(rgb11);
+						let (u, v) = chroma([
+							(rgb00[0] + rgb01[0] + rgb10[0] + rgb11[0] + 2) >> 2,
+							(rgb00[1] + rgb01[1] + rgb10[1] + rgb11[1] + 2) >> 2,
+							(rgb00[2] + rgb01[2] + rgb10[2] + rgb11[2] + 2) >> 2,
+						]);
+						uv_px[0] = u;
+						uv_px[1] = v;
+					}
+				}
+			}
+			Out::Planar(plane_u, plane_v) => {
+				for (pair, ((luma_pair, u_row), v_row)) in self
+					.luma
+					.chunks_exact_mut(width * 2)
+					.zip(plane_u.chunks_exact_mut(half_width))
+					.zip(plane_v.chunks_exact_mut(half_width))
+					.enumerate()
+				{
+					let sy = (self.first + pair * 2) * 2 * self.stride;
+					let r0 = &self.source[sy..sy + src_row_bytes];
+					let r1 = &self.source[sy + self.stride..sy + self.stride + src_row_bytes];
+					let r2 =
+						&self.source[sy + self.stride * 2..sy + self.stride * 2 + src_row_bytes];
+					let r3 =
+						&self.source[sy + self.stride * 3..sy + self.stride * 3 + src_row_bytes];
+					let (luma0, luma1) = luma_pair.split_at_mut(width);
+					for (((((((s0, s1), s2), s3), l0), l1), u_out), v_out) in r0
+						.as_chunks::<16>()
+						.0
+						.iter()
+						.zip(r1.as_chunks::<16>().0)
+						.zip(r2.as_chunks::<16>().0)
+						.zip(r3.as_chunks::<16>().0)
+						.zip(luma0.as_chunks_mut::<2>().0)
+						.zip(luma1.as_chunks_mut::<2>().0)
+						.zip(u_row.iter_mut())
+						.zip(v_row.iter_mut())
+					{
+						let (s0a, s0b) = s0.as_chunks::<8>().0.split_at(1);
+						let (s1a, s1b) = s1.as_chunks::<8>().0.split_at(1);
+						let (s2a, s2b) = s2.as_chunks::<8>().0.split_at(1);
+						let (s3a, s3b) = s3.as_chunks::<8>().0.split_at(1);
+						let rgb00 = Self::avg2x2(&s0a[0], &s1a[0]);
+						let rgb01 = Self::avg2x2(&s0b[0], &s1b[0]);
+						let rgb10 = Self::avg2x2(&s2a[0], &s3a[0]);
+						let rgb11 = Self::avg2x2(&s2b[0], &s3b[0]);
+						l0[0] = luma(rgb00);
+						l0[1] = luma(rgb01);
+						l1[0] = luma(rgb10);
+						l1[1] = luma(rgb11);
+						let (u, v) = chroma([
+							(rgb00[0] + rgb01[0] + rgb10[0] + rgb11[0] + 2) >> 2,
+							(rgb00[1] + rgb01[1] + rgb10[1] + rgb11[1] + 2) >> 2,
+							(rgb00[2] + rgb01[2] + rgb10[2] + rgb11[2] + 2) >> 2,
+						]);
+						*u_out = u;
+						*v_out = v;
+					}
+				}
+			}
+		}
+	}
+}
+
 struct Band<'a> {
 	source: &'a [u8],
+	source_width: usize,
 	stride: usize,
 	columns: &'a Axis,
 	rows: &'a Axis,
@@ -756,7 +915,9 @@ impl Band<'_> {
 		let width = self.width;
 		let half_width = width / 2;
 		scratch.prepare(width);
-		let RowScratch { top, bottom } = scratch;
+		scratch.prepare_vert(self.source_width);
+		let RowScratch { top, bottom, vert } = scratch;
+		let vert = &mut vert[..self.source_width];
 		let pairs = self.luma.len() / width / 2;
 		match &mut self.chroma {
 			Out::Interleaved(uv) => {
@@ -767,14 +928,25 @@ impl Band<'_> {
 					.enumerate()
 				{
 					let row = self.first + pair * 2;
-					sample_row(self.source, self.stride, self.columns, self.rows, row, top);
 					sample_row(
 						self.source,
+						self.source_width,
+						self.stride,
+						self.columns,
+						self.rows,
+						row,
+						top,
+						vert,
+					);
+					sample_row(
+						self.source,
+						self.source_width,
 						self.stride,
 						self.columns,
 						self.rows,
 						row + 1,
 						bottom,
+						vert,
 					);
 					let (luma0, luma1) = luma_pair.split_at_mut(width);
 					for (out, &rgb) in luma0.iter_mut().zip(top.iter()) {
@@ -803,14 +975,25 @@ impl Band<'_> {
 			Out::Planar(plane_u, plane_v) => {
 				for pair in 0..pairs {
 					let row = self.first + pair * 2;
-					sample_row(self.source, self.stride, self.columns, self.rows, row, top);
 					sample_row(
 						self.source,
+						self.source_width,
+						self.stride,
+						self.columns,
+						self.rows,
+						row,
+						top,
+						vert,
+					);
+					sample_row(
+						self.source,
+						self.source_width,
 						self.stride,
 						self.columns,
 						self.rows,
 						row + 1,
 						bottom,
+						vert,
 					);
 					let offset = pair * 2 * width;
 					let (luma0, luma1) = self.luma[offset..offset + width * 2].split_at_mut(width);
@@ -846,13 +1029,16 @@ impl Band<'_> {
 }
 
 /// One destination row as RGB, black outside the letterboxed picture.
+#[allow(clippy::too_many_arguments)]
 fn sample_row(
 	source: &[u8],
+	source_width: usize,
 	stride: usize,
 	columns: &Axis,
 	rows: &Axis,
 	row: usize,
 	out: &mut [[u32; 3]],
+	vert: &mut [[u32; 3]],
 ) {
 	if rows.downscaling || columns.downscaling {
 		let Some((y_start, y_end)) = (if rows.downscaling {
@@ -868,20 +1054,41 @@ fn sample_row(
 		left.fill([0; 3]);
 		right.fill([0; 3]);
 		let row_step = stride.max(1);
+		let src_row_bytes = source_width * 4;
+		// Separable pass: accumulate source rows linearly into L1-resident `vert` so each source
+		// pixel is read once sequentially instead of strided 2D jumps per output pixel.
+		let mut y_count = 0u32;
+		let mut y_off = y_start;
+		if y_off < y_end {
+			let line = &source[y_off..y_off + src_row_bytes];
+			for (acc, px) in vert.iter_mut().zip(line.as_chunks::<4>().0) {
+				*acc = [u32::from(px[2]), u32::from(px[1]), u32::from(px[0])];
+			}
+			y_count = 1;
+			y_off += row_step;
+			while y_off < y_end {
+				let line = &source[y_off..y_off + src_row_bytes];
+				for (acc, px) in vert.iter_mut().zip(line.as_chunks::<4>().0) {
+					acc[0] += u32::from(px[2]);
+					acc[1] += u32::from(px[1]);
+					acc[2] += u32::from(px[0]);
+				}
+				y_count += 1;
+				y_off += row_step;
+			}
+		}
 		if columns.downscaling {
 			for (rgb, &(x_start, x_end)) in active.iter_mut().zip(&columns.spans) {
-				let (mut r, mut g, mut b, mut count) = (0u32, 0u32, 0u32, 0u32);
-				let mut y_off = y_start;
-				while y_off < y_end {
-					let line = &source[y_off + x_start..y_off + x_end];
-					for px in line.as_chunks::<4>().0 {
-						b += u32::from(px[0]);
-						g += u32::from(px[1]);
-						r += u32::from(px[2]);
-						count += 1;
-					}
-					y_off += row_step;
+				let x0 = x_start / 4;
+				let x1 = x_end / 4;
+				let slice = &vert[x0..x1];
+				let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+				for px in slice {
+					r += px[0];
+					g += px[1];
+					b += px[2];
 				}
+				let count = y_count * slice.len() as u32;
 				*rgb = [
 					div_rounded(r, count),
 					div_rounded(g, count),
@@ -890,20 +1097,11 @@ fn sample_row(
 			}
 		} else {
 			for (rgb, tap) in active.iter_mut().zip(&columns.taps) {
-				let (mut r, mut g, mut b, mut count) = (0u32, 0u32, 0u32, 0u32);
-				let mut y_off = y_start;
-				while y_off < y_end {
-					let base = y_off + tap.near;
-					b += u32::from(source[base]);
-					g += u32::from(source[base + 1]);
-					r += u32::from(source[base + 2]);
-					count += 1;
-					y_off += row_step;
-				}
+				let px = vert[tap.near / 4];
 				*rgb = [
-					div_rounded(r, count),
-					div_rounded(g, count),
-					div_rounded(b, count),
+					div_rounded(px[0], y_count),
+					div_rounded(px[1], y_count),
+					div_rounded(px[2], y_count),
 				];
 			}
 		}
