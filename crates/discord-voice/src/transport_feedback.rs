@@ -82,16 +82,19 @@ impl TransportFeedback {
 		let anchor = self.arrivals.iter().flatten().next().copied()?;
 		let reference = anchor / 256; // Reference time is in 64 ms units, modulo 24 bits.
 		let mut previous = reference * 256;
-		let count = self.arrivals.len().min(REPORT);
-		let mut symbols = Vec::<u8>::with_capacity(count);
-		let mut deltas = Vec::with_capacity(count * 2);
+		let limit = self.arrivals.len().min(REPORT);
+		let mut symbols = Vec::<u8>::with_capacity(limit);
+		let mut deltas = Vec::with_capacity(limit * 2);
 		let mut received = 0;
-		for arrival in self.arrivals.iter().take(count) {
+		for arrival in self.arrivals.iter().take(limit) {
 			let Some(at) = arrival else {
 				symbols.push(0);
 				continue;
 			};
-			let delta = i16::try_from(at - previous).ok()?;
+			let Some(delta) = at.checked_sub(previous).and_then(|d| i16::try_from(d).ok()) else {
+				// Start a fresh report with its own reference time from this arrival.
+				break;
+			};
 			if let Ok(small) = u8::try_from(delta) {
 				symbols.push(1);
 				deltas.push(small);
@@ -102,6 +105,7 @@ impl TransportFeedback {
 			previous = *at;
 			received += 1;
 		}
+		let count = symbols.len();
 		let mut body = Vec::with_capacity(608);
 		body.extend_from_slice(&[0; 4]); // Transport-wide feedback has no single media SSRC.
 		body.extend_from_slice(&self.base?.to_be_bytes());
@@ -205,5 +209,22 @@ mod tests {
 		feedback.receive(1, start + Duration::from_secs(5));
 		let report = feedback.report(9, start + Duration::from_secs(5)).unwrap();
 		assert_eq!((report.received, report.missing), (1, 0));
+		// A late out-of-order packet creating an arrival delta larger than i16::MAX must split
+		// into separate reports instead of returning None and stalling feedback.
+		let mut feedback = TransportFeedback::new(start);
+		feedback.receive(0, start + Duration::from_secs(1));
+		let _ = feedback.report(9, start + Duration::from_secs(1)).unwrap();
+		for step in 0..=18u64 {
+			feedback.receive(
+				2 + step as u16,
+				start + Duration::from_millis(1_000 + step * 500),
+			);
+		}
+		let at = start + Duration::from_secs(10);
+		feedback.receive(1, at);
+		let first = feedback.report(9, at).unwrap();
+		assert_eq!((first.received, first.missing), (1, 0));
+		let second = feedback.report(9, at).unwrap();
+		assert!(second.received >= 2);
 	}
 }

@@ -472,12 +472,13 @@ pub(super) fn run(
 			.get(buffer.index as usize)
 			.ok_or("Camera returned an invalid buffer")?;
 		let used = buffer.used as usize;
-		if used == 0 || used > mapping.length || used > capture.pixels.size as usize {
+		let errored = buffer.flags & 0x40 != 0;
+		if used > mapping.length || used > capture.pixels.size as usize || (!errored && used == 0) {
 			return Err("Camera frame exceeds its native buffer bounds");
 		}
 		// Admission is decided on arrival, before decoding, so decode time cannot push the
 		// next picture outside its slot.
-		let rgb = if buffer.flags & 0x40 == 0 && gate.admit(Instant::now()) {
+		let rgb = if !errored && gate.admit(Instant::now()) {
 			// SAFETY: DQBUF gives exclusive userspace access until QBUF. Length
 			// was checked against the retained mapping; decoding finishes first.
 			let bytes = unsafe { std::slice::from_raw_parts(mapping.address.cast::<u8>(), used) };

@@ -229,6 +229,7 @@ impl Assembler {
 					return Err(());
 				}
 				let mut at = 1;
+				let mut count = 0usize;
 				while at < payload.len() {
 					if at + 2 > payload.len() {
 						return Err(());
@@ -238,19 +239,23 @@ impl Assembler {
 					if size == 0 || at + size > payload.len() {
 						return Err(());
 					}
+					if !matches!(payload[at] & 0x1f, 1..=23) {
+						return Err(());
+					}
 					self.extend(&[&START_CODE, &payload[at..at + size]])?;
 					at += size;
+					count += 1;
 				}
-				Ok(())
+				(count > 0).then_some(()).ok_or(())
 			}
 			28 => {
-				if payload.len() < 2 {
+				if payload.len() < 3 {
 					return Err(());
 				}
 				let header = payload[1];
 				let start = header & 0x80 != 0;
 				let end = header & 0x40 != 0;
-				if start == self.fragmenting {
+				if (start && end) || start == self.fragmenting || !matches!(header & 0x1f, 1..=23) {
 					return Err(());
 				}
 				if start {
@@ -1896,8 +1901,18 @@ mod tests {
 			assembler.push(16, 2700, true, &[0x41, 9]).unwrap(),
 			vec![0, 0, 0, 1, 0x41, 9]
 		);
-		// Unknown NAL types and oversized frames never complete.
-		assert!(assembler.push(17, 3600, true, &[29, 1]).is_none());
+		// Unknown NAL types, empty/nested STAP-A, invalid FU-A, and oversized frames never complete.
+		for malformed in [
+			&[29, 1][..],
+			&[24][..],
+			&[24, 0, 2, 24, 1][..],
+			&[0x7c, 0xc5, 1][..],
+			&[0x7c, 0x85][..],
+			&[0x7c, 0x98, 1][..],
+		] {
+			let mut bad = Assembler::default();
+			assert!(bad.push(17, 3600, true, malformed).is_none());
+		}
 		let mut huge = Assembler::default();
 		let chunk = vec![7u8; 1200];
 		let mut sequence = 0u16;
