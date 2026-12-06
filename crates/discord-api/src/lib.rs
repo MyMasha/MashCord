@@ -109,7 +109,8 @@ pub struct DiscordApi {
 	interaction_session: std::sync::Mutex<Option<zeroize::Zeroizing<String>>>,
 	ack_token: Mutex<zeroize::Zeroizing<Option<String>>>,
 	client: Client,
-	proxy: Mutex<ProxyState>,
+	proxy_receiver: tokio::sync::watch::Receiver<Option<proxy::ApiProxy>>,
+	proxy_cache: std::sync::Mutex<Option<(proxy::ApiProxy, Client)>>,
 	upload_client: tokio::sync::OnceCell<Client>,
 	/// At most one attachment send waits on a user-solved challenge.
 	upload_verification: std::sync::Mutex<Option<upload::Waiting>>,
@@ -128,10 +129,6 @@ pub struct DiscordApi {
 	/// Test clock for a timeout expiry. Production always uses the wall clock.
 	#[cfg(test)]
 	timeout_clock: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() -> i64 + Send + Sync>>>,
-}
-struct ProxyState {
-	receiver: tokio::sync::watch::Receiver<Option<proxy::ApiProxy>>,
-	cached: Option<(proxy::ApiProxy, Client)>,
 }
 
 /// The typed extras one request may carry. Headers come only from these fields; no caller
@@ -357,6 +354,10 @@ fn api_client(route: &proxy::ApiProxy) -> Result<Client, Failure> {
 		.build()
 		.map_err(|_| Failure::ProtocolAt("API proxy connection unavailable"))
 }
+/// Capacity ends a session elsewhere, but here it only describes one optional or post-write read.
+pub(crate) fn ends_optional_session(failure: Failure) -> bool {
+	failure.ends_session() && !matches!(failure, Failure::Capacity | Failure::CapacityAt(_))
+}
 /// How long a profile card waits for its optional board-game names and collectible artwork;
 /// a card without them is still complete, so it opens rather than waiting on a slow read.
 /// Matches the badge catalog wait it runs beside, so it adds no latency of its own.
@@ -380,10 +381,8 @@ impl DiscordApi {
 			upload_verification: std::sync::Mutex::new(None),
 			ack_token: Mutex::new(zeroize::Zeroizing::new(None)),
 			client,
-			proxy: Mutex::new(ProxyState {
-				receiver,
-				cached: None,
-			}),
+			proxy_receiver: receiver,
+			proxy_cache: std::sync::Mutex::new(None),
 			secret,
 			cooldown: Mutex::new(Instant::now()),
 			admission: admission::Admission::default(),
@@ -412,7 +411,7 @@ impl DiscordApi {
 		static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 		// Without a route yet the request could only wait; a later connection asks instead.
 		if client_core::fingerprint::installation_id().is_some()
-			|| self.proxy.lock().await.receiver.borrow().is_none()
+			|| self.proxy_receiver.borrow().is_none()
 			|| ASKED.swap(true, std::sync::atomic::Ordering::Relaxed)
 		{
 			return;
@@ -457,32 +456,42 @@ impl DiscordApi {
 	}
 	/// Credential-free client snapshot for Discord REST; authorization is added per request.
 	pub async fn rest_client(&self) -> Result<Client, Failure> {
-		let mut state = self.proxy.lock().await;
+		let mut receiver = self.proxy_receiver.clone();
+		let mut terminal = self.terminal.subscribe();
 		let route = loop {
-			let current = state.receiver.borrow_and_update().clone();
+			let current = receiver.borrow_and_update().clone();
 			if let Some(route) = current {
 				break route;
 			}
-			state.cached = None;
-			state
-				.receiver
-				.changed()
-				.await
-				.map_err(|_| Failure::ProtocolAt("API proxy configuration unavailable"))?;
+			*self.proxy_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+			if let Some(failure) = self.stop_reason() {
+				return Err(failure);
+			}
+			tokio::select! {
+				changed = receiver.changed() => {
+					changed.map_err(|_| Failure::ProtocolAt("API proxy configuration unavailable"))?;
+				}
+				_ = terminal.changed() => {
+					if let Some(failure) = self.stop_reason() {
+						return Err(failure);
+					}
+				}
+			}
 		};
-		if let Some((previous, client)) = &state.cached
+		let mut cached = self.proxy_cache.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some((previous, client)) = cached.as_ref()
 			&& previous == &route
 		{
 			return Ok(client.clone());
 		}
 		// Drop the old route first: invalid configuration must never reuse a direct connection.
-		state.cached = None;
+		*cached = None;
 		let client = if route == proxy::ApiProxy::Direct {
 			self.client.clone()
 		} else {
 			api_client(&route)?
 		};
-		state.cached = Some((route, client.clone()));
+		*cached = Some((route, client.clone()));
 		Ok(client)
 	}
 	async fn block_response(&self, retry_after: Option<f64>) -> Failure {
@@ -923,7 +932,7 @@ impl DiscordApi {
 				return Err(self.block_response(retry_header.or(reset)).await);
 			}
 			if exhausted && status != StatusCode::TOO_MANY_REQUESTS {
-				admission.hold(safe_delay(reset)?);
+				admission.hold(safe_delay(reset).unwrap_or(Duration::from_secs(1)));
 			}
 			if response
 				.content_length()
@@ -2466,11 +2475,13 @@ impl DiscordApi {
 				);
 				let categories =
 					decode::<gifs::TrendingReply>(&categories?).map_err(|_| Failure::Protocol)?;
-				// A failed grid keeps the categories and their sample GIF usable.
-				match grid
-					.ok()
-					.and_then(|bytes| decode::<gifs::SearchReply>(&bytes).ok())
-				{
+				// A failed grid keeps the categories and their sample GIF usable unless the session ended.
+				let grid = match grid {
+					Ok(bytes) => decode::<gifs::SearchReply>(&bytes).ok(),
+					Err(failure) if ends_optional_session(failure) => return Err(failure),
+					Err(_) => None,
+				};
+				match grid {
 					Some(grid) => categories.into_page_with(grid),
 					None => categories.into_page(),
 				}
@@ -4574,6 +4585,101 @@ mod tests {
 				assert_eq!(result.err(), Some(Failure::Protocol));
 			}
 		}
+	}
+
+	#[tokio::test]
+	async fn exhausted_success_with_invalid_reset_after_succeeds_and_holds_route() {
+		for reset_header in [
+			"X-RateLimit-Reset-After: -0.5\r\n",
+			"X-RateLimit-Reset-After: invalid\r\n",
+			"",
+		] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_RATELIMIT_TOKEN".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+			let server = tokio::spawn(async move {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let mut buffer = [0; 4096];
+				let _ = stream.read(&mut buffer).await.unwrap();
+				let response = format!(
+					"HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: 0\r\n{reset_header}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+				);
+				stream.write_all(response.as_bytes()).await.unwrap();
+			});
+			assert_eq!(
+				tokio::time::timeout(
+					Duration::from_secs(5),
+					api.request(Method::GET, "/synthetic", None)
+				)
+				.await
+				.unwrap()
+				.unwrap(),
+				b"{}"
+			);
+			server.await.unwrap();
+		}
+	}
+
+	#[tokio::test]
+	async fn trending_gifs_propagates_session_expiry_from_grid() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_GIF_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+		let server = tokio::spawn(async move {
+			for _ in 0..2 {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let mut buffer = [0; 4096];
+				let n = stream.read(&mut buffer).await.unwrap();
+				let request = std::str::from_utf8(&buffer[..n]).unwrap();
+				if request.starts_with("GET /gifs/trending?") {
+					let body = r#"{"categories":[{"name":"Wave","src":"https://media.tenor.com/a/wave.mp4"}]}"#;
+					stream
+						.write_all(
+							format!(
+								"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+								body.len()
+							)
+							.as_bytes(),
+						)
+						.await
+						.unwrap();
+				} else if request.starts_with("GET /gifs/trending-gifs?") {
+					stream
+						.write_all(
+							b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+						)
+						.await
+						.unwrap();
+				} else {
+					panic!("unexpected request: {request}");
+				}
+			}
+		});
+		let event = tokio::time::timeout(
+			Duration::from_secs(5),
+			api.execute(Command::Gifs {
+				query: None,
+				request: 3,
+			}),
+		)
+		.await
+		.unwrap();
+		server.await.unwrap();
+		assert!(matches!(
+			event,
+			Event::Gifs {
+				request: 3,
+				result: Err(Failure::Expired),
+				..
+			}
+		));
+		assert!(api.stopped());
 	}
 }
 

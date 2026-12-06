@@ -25,7 +25,7 @@ impl DiscordApi {
 				.await
 			{
 				Ok(bytes) => bytes,
-				Err(failure) if failure.ends_session() => return Err(failure),
+				Err(failure) if crate::ends_optional_session(failure) => return Err(failure),
 				// Optional metadata failures must not hide the rest of the profile.
 				Err(_) => break,
 			};
@@ -320,6 +320,95 @@ mod tests {
 					.is_err(),
 				"invalid edits and retry attempts must not reach the transport"
 			);
+		})
+		.await
+		.unwrap();
+	}
+
+	#[tokio::test]
+	async fn oversized_board_games_preserves_profile_but_expiry_ends_session() {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			for expired in [false, true] {
+				let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+				let mut api = DiscordApi::new(Arc::new(
+					SessionSecret::from_owner_input("SYNTHETIC_BOARD_TOKEN".into()).unwrap(),
+				))
+				.unwrap();
+				api.base = format!("http://{}", listener.local_addr().unwrap());
+				let server = tokio::spawn(async move {
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let mut buffer = [0; 4096];
+					let n = stream.read(&mut buffer).await.unwrap();
+					assert!(
+						std::str::from_utf8(&buffer[..n])
+							.unwrap()
+							.starts_with("GET /games?game_ids=77 HTTP/1.1\r\n")
+					);
+					let response = if expired {
+						"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+							.into()
+					} else {
+						format!(
+							"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+							profile::MAX_PROFILE_WIRE + 1
+						)
+					};
+					stream.write_all(response.as_bytes()).await.unwrap();
+				});
+				let mut profile = UserProfile {
+					user: model::User {
+						kind: model::AccountKind::Human,
+						webhook: false,
+						id: Id(5),
+						name: "Synthetic".into(),
+						avatar: None,
+						discriminator: 0,
+						primary_guild: None,
+						cosmetics: None,
+					},
+					username: "synthetic".into(),
+					global_name: None,
+					banner: None,
+					accent_color: None,
+					bio: String::new(),
+					pronouns: String::new(),
+					badges: Vec::new(),
+					connections: Vec::new(),
+					mutual_guilds: Vec::new(),
+					mutual_friends: Vec::new(),
+					guild: None,
+					theme_colors: None,
+					clan: None,
+					board: Some(vec![model::ProfileGameWidget {
+						kind: model::ProfileGameWidgetKind::Favorite,
+						games: vec![model::ProfileGame {
+							id: Id(77),
+							name: None,
+							icon: None,
+							cover: None,
+							comment: None,
+							tags: Vec::new(),
+						}],
+					}]),
+					effect_sku: None,
+					frame_sku: None,
+					effect: None,
+					frame: None,
+					badge_catalog: None,
+					limited: false,
+					private: false,
+				};
+				let result = api.load_profile_board_games(&mut profile).await;
+				server.await.unwrap();
+				if expired {
+					assert_eq!(result, Err(Failure::Expired));
+					assert!(api.stopped());
+				} else {
+					assert_eq!(result, Ok(()));
+					assert!(!api.stopped());
+					assert_eq!(profile.user.id, Id(5));
+				}
+			}
 		})
 		.await
 		.unwrap();

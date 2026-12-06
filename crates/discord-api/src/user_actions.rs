@@ -158,7 +158,7 @@ impl DiscordApi {
 			| Action::Note { user: id, .. }
 			| Action::Nickname { user: id, .. } => id,
 			Action::AddFriend { .. } => unreachable!(),
-			Action::CreateGroup { .. } => unreachable!(),
+			Action::CreateGroup { .. } => return Err(Failure::Protocol),
 			Action::ResolveFriend { user, .. } | Action::ProfileFriend { user, .. } => user,
 			Action::OpenDm(id)
 			| Action::CloseDm(id)
@@ -935,5 +935,16 @@ mod tests {
 			Event::UserAction(client_core::user_actions::Event::Written { result: Ok(()), .. })
 		));
 		server.await.unwrap();
+		assert_eq!(
+			api.user_action(
+				&Action::CreateGroup {
+					recipients: vec![Id(2)],
+				},
+				None,
+				None,
+			)
+			.await,
+			Err(Failure::Protocol)
+		);
 	}
 }

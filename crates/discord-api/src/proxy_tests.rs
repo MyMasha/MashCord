@@ -159,3 +159,24 @@ async fn authenticated_connect_sends_only_proxy_credentials_and_never_falls_back
 			.is_err()
 	);
 }
+
+#[tokio::test]
+async fn ensure_installation_does_not_block_on_waiting_rest_client_and_stop_wakes_it() {
+	let (_route, receive) = watch::channel(None);
+	let api = Arc::new(api(receive));
+	let waiter = tokio::spawn({
+		let api = api.clone();
+		async move { api.rest_client().await }
+	});
+	// Let the waiter enter receiver.changed().await before probing ensure_installation().
+	tokio::task::yield_now().await;
+	timeout(Duration::from_millis(200), api.ensure_installation())
+		.await
+		.expect("ensure_installation blocked behind rest_client waiting for proxy config");
+	api.stop_with(Failure::Expired);
+	let result = timeout(Duration::from_millis(200), waiter)
+		.await
+		.expect("stop_with did not wake rest_client waiting on None proxy")
+		.unwrap();
+	assert_eq!(result.err(), Some(Failure::Expired));
+}

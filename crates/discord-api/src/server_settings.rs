@@ -47,7 +47,7 @@ impl DiscordApi {
 		{
 			match self.load_server_settings(guild).await {
 				Ok(snapshot) => Some(snapshot),
-				Err(failure) if failure.ends_session() => {
+				Err(failure) if crate::ends_optional_session(failure) => {
 					result = Err(failure);
 					None
 				}
@@ -93,7 +93,7 @@ impl DiscordApi {
 				)
 				.await
 				.map_err(|failure| {
-					if failure.ends_session() {
+					if crate::ends_optional_session(failure) {
 						failure
 					} else if written {
 						Failure::ProtocolAt(
@@ -109,7 +109,7 @@ impl DiscordApi {
 			wire::confirm_guild(&bytes, guild).map_err(|_| Failure::Ambiguous)?;
 		}
 		let saved = self.load_server_settings(guild).await.map_err(|failure| {
-			if failure.ends_session() {
+			if crate::ends_optional_session(failure) {
 				failure
 			} else {
 				Failure::Ambiguous
@@ -134,4 +134,107 @@ fn matches_edit(edit: &Edit, saved: &Settings) -> bool {
 	// Feature order is not meaningful; Edit::apply normalizes just the activity pair.
 	expected.features.clone_from(&saved.features);
 	icon_matches && expected == *saved
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::SessionSecret;
+	use serde_json::json;
+	use std::{sync::Arc, time::Duration};
+	use tokio::{
+		io::{AsyncReadExt, AsyncWriteExt},
+		net::TcpListener,
+	};
+
+	#[tokio::test]
+	async fn oversized_settings_write_returns_ambiguous_and_refreshes() {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_SETTINGS_TOKEN".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+			let guild = json!({
+				"id": "2",
+				"name": "Original",
+				"description": null,
+				"icon": null,
+				"default_message_notifications": 0,
+				"verification_level": 0,
+				"explicit_content_filter": 0,
+				"system_channel_id": null,
+				"system_channel_flags": 0,
+				"afk_channel_id": null,
+				"afk_timeout": 300,
+				"features": []
+			})
+			.to_string();
+			let profile = json!({"id":"2","name":"Original","description":null,"icon_hash":null,"tag":null,"traits":[],"brand_color_primary":null,"visibility":1,"game_application_ids":[]}).to_string();
+			let server = tokio::spawn(async move {
+				for (method, path, oversized, body) in [
+					("GET", "/guilds/2?with_counts=true", false, guild.clone()),
+					("GET", "/guilds/2/profile", false, profile.clone()),
+					("PATCH", "/guilds/2/profile", true, String::new()),
+					("GET", "/guilds/2?with_counts=true", false, guild),
+					("GET", "/guilds/2/profile", false, profile),
+				] {
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let mut bytes = Vec::new();
+					let header_end = loop {
+						let mut chunk = [0; 4096];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+						if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+							break end + 4;
+						}
+					};
+					let headers = std::str::from_utf8(&bytes[..header_end]).unwrap();
+					assert!(
+						headers.starts_with(&format!("{method} {path} HTTP/1.1\r\n")),
+						"{headers}"
+					);
+					let length = headers
+						.lines()
+						.find_map(|line| {
+							let (name, value) = line.split_once(':')?;
+							name.eq_ignore_ascii_case("content-length")
+								.then(|| value.trim().parse::<usize>().unwrap())
+						})
+						.unwrap_or(0);
+					while bytes.len() < header_end + length {
+						let mut chunk = [0; 4096];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+					}
+					let response = if oversized {
+						format!(
+							"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+							MAX_SETTINGS_WIRE + 1
+						)
+					} else {
+						format!(
+							"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len()
+						)
+					};
+					stream.write_all(response.as_bytes()).await.unwrap();
+				}
+			});
+			let edit = Edit {
+				name: Some("Updated".into()),
+				..Default::default()
+			};
+			let event = api.server_settings(Id(2), 9, Some(Box::new(edit))).await;
+			server.await.unwrap();
+			assert_eq!(event.result.err(), Some(Failure::Ambiguous));
+			assert!(event.refreshed.is_some());
+			assert!(!api.stopped());
+		})
+		.await
+		.unwrap();
+	}
 }
