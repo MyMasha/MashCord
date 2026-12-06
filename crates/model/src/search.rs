@@ -57,7 +57,15 @@ fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
 pub fn date_day_range(value: &str) -> Result<(u64, u64), &'static str> {
 	const ERR: &str = "Enter dates as YYYY-MM-DD, after January 1, 2015.";
 	let bytes = value.as_bytes();
-	if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+	if bytes.len() != 10
+		|| bytes[4] != b'-'
+		|| bytes[7] != b'-'
+		|| !bytes[0..4]
+			.iter()
+			.chain(&bytes[5..7])
+			.chain(&bytes[8..10])
+			.all(u8::is_ascii_digit)
+	{
 		return Err(ERR);
 	}
 	let year: i32 = value[0..4].parse().map_err(|_| ERR)?;
@@ -104,7 +112,7 @@ pub fn search_terms(query: &str) -> Result<SearchTerms, &'static str> {
 		}
 		let parameter = match key {
 			"from" | "mentions" | "in" | "before_id" | "after_id" => {
-				if value.parse::<u64>().ok().is_none_or(|id| id == 0) {
+				if value.parse::<Id>().is_err() {
 					return Err(if key == "in" {
 						"Choose a channel from the suggestions."
 					} else {
@@ -285,6 +293,8 @@ mod tests {
 		assert!(super::date_day_range("2015-01-01").is_err());
 		assert!(super::date_day_range("2026-02-29").is_err());
 		assert!(super::date_day_range("2024-02-29").is_ok());
+		assert!(super::date_day_range("2024-+2-+5").is_err());
 		assert!(super::date_day_range("not-a-date").is_err());
+		assert!(super::search_terms("from:+123").is_err());
 	}
 }

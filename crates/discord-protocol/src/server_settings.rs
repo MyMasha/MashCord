@@ -70,7 +70,7 @@ pub fn decode_settings(
 		.brand_color_primary
 		.map(|color| {
 			let hex = color.strip_prefix('#').ok_or(DecodeError)?;
-			if hex.len() != 6 {
+			if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
 				return Err(DecodeError);
 			}
 			u32::from_str_radix(hex, 16).map_err(|_| DecodeError)
@@ -251,5 +251,7 @@ mod tests {
 		);
 		draft.verification_level = 5;
 		assert!(!Edit::between(&plain, &draft).valid());
+		let bad_color = br##"{"id":"10","name":"Synthetic","icon_hash":null,"description":null,"brand_color_primary":"#+12345","traits":[],"online_count":1,"member_count":2}"##;
+		assert!(decode_settings(Id(10), GUILD, bad_color).is_err());
 	}
 }

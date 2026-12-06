@@ -255,6 +255,7 @@ impl Cosmetics {
 	pub fn valid(&self) -> bool {
 		self.decoration.as_ref().is_none_or(AvatarDecoration::valid)
 			&& self.nameplate.as_ref().is_none_or(Nameplate::valid)
+			&& self.name_style.as_ref().is_none_or(NameStyle::valid)
 	}
 }
 
@@ -553,5 +554,25 @@ mod tests {
 		};
 		assert!(decoration.valid() && decoration.animated());
 		assert!(decoration.active(99) && !decoration.active(100));
+		let valid_style = Cosmetics {
+			name_style: Some(NameStyle {
+				font: 1,
+				effect: NameEffect::Solid,
+				colors: vec![0x112233],
+			}),
+			..Default::default()
+		};
+		assert!(valid_style.valid());
+		for bad_colors in [vec![], vec![0x100_0000], vec![1, 2, 3, 4, 5]] {
+			let invalid = Cosmetics {
+				name_style: Some(NameStyle {
+					font: 1,
+					effect: NameEffect::Solid,
+					colors: bad_colors,
+				}),
+				..Default::default()
+			};
+			assert!(!invalid.valid());
+		}
 	}
 }

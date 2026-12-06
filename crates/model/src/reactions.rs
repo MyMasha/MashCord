@@ -10,9 +10,10 @@ pub struct ReactionEmoji {
 }
 impl ReactionEmoji {
 	pub fn valid(&self) -> bool {
-		self.name.as_ref().is_none_or(|name| {
-			!name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
-		}) && (self.id.is_some() || self.name.is_some())
+		self.id.is_none_or(|id| id.0 != 0)
+			&& self.name.as_ref().is_none_or(|name| {
+				!name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
+			}) && (self.id.is_some() || self.name.is_some())
 	}
 	pub fn label(&self) -> String {
 		match (self.id, self.name.as_deref()) {
@@ -118,4 +119,34 @@ pub fn valid_custom_emojis(emojis: &Vec<CustomEmoji>) -> bool {
 		&& emojis
 			.iter()
 			.all(|emoji| emoji.valid() && ids.insert(emoji.id))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn reaction_emoji_rejects_zero_id() {
+		assert!(
+			!ReactionEmoji {
+				id: Some(Id(0)),
+				name: None,
+			}
+			.valid()
+		);
+		assert!(
+			!ReactionEmoji {
+				id: Some(Id(0)),
+				name: Some("smile".into()),
+			}
+			.valid()
+		);
+		assert!(
+			ReactionEmoji {
+				id: Some(Id(1)),
+				name: None,
+			}
+			.valid()
+		);
+	}
 }

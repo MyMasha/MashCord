@@ -137,7 +137,7 @@ pub fn score(total: u32, recent: &[u64], now: u64) -> i32 {
 			_ => 0,
 		})
 		.sum();
-	i32::try_from(u64::from(total) * weight / recent.len() as u64).unwrap_or(i32::MAX)
+	i32::try_from(u128::from(total) * u128::from(weight) / recent.len() as u128).unwrap_or(i32::MAX)
 }
 
 impl Decoded {
@@ -432,5 +432,7 @@ mod tests {
 		let mut wire = Vec::new();
 		message(6, &broken, &mut wire);
 		assert!(encode_uses(&decoded(&wire), &uses, now).is_err());
+		let many_recent = vec![now; 64];
+		assert_eq!(score(u32::MAX, &many_recent, now), i32::MAX);
 	}
 }
