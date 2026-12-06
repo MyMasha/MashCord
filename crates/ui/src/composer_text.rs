@@ -185,7 +185,7 @@ impl Layout {
 				channels
 					.iter()
 					.find(|c| c.id == id)
-					.map(|c| (&c.name, crate::channel_pill::icon(c, channels) as u8))
+					.map(|c| (&c.name, crate::channel::pill::icon(c, channels) as u8))
 					.hash(&mut key);
 			}
 		}
@@ -254,7 +254,7 @@ impl Layout {
 				let name =
 					channel.map_or_else(|| format!("unknown-channel ({id})"), |c| c.name.clone());
 				icon = Some(channel.map_or(crate::icons::Icon::Hash, |c| {
-					crate::channel_pill::icon(c, channels)
+					crate::channel::pill::icon(c, channels)
 				}));
 				label = Some((name, colors.mention_text));
 				background = colors.mention_bg;

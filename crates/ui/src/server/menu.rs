@@ -1,5 +1,5 @@
 //! Server actions start from explicit menu choices, with one session-scoped dialog.
-use crate::{avatars::Avatars, design, dialog, icons, server_invites::InviteDialog};
+use crate::{avatars::Avatars, design, dialog, icons, server::invites::InviteDialog};
 use client_core::{Command, State};
 use model::Id;
 
@@ -22,7 +22,7 @@ impl Dialog {
 type InviteTarget = ((Id, Option<Id>, u64), Option<Id>);
 
 #[derive(Default)]
-pub(super) struct ServerMenu {
+pub(crate) struct ServerMenu {
 	pub settings_requested: Option<Id>,
 	pub mark_read_requested: Option<Id>,
 	pub mark_all_read_requested: bool,
@@ -40,7 +40,7 @@ pub(super) struct ServerMenu {
 	/// Where the header's invite shortcut creates its invite, found once per state revision.
 	invite_target: Option<InviteTarget>,
 	invite: InviteDialog,
-	notifications: crate::server_notifications::Editor,
+	notifications: crate::server::notifications::Editor,
 }
 
 impl ServerMenu {
@@ -48,7 +48,7 @@ impl ServerMenu {
 		state.clear_server_action_result(guild);
 		self.dialog = Some(Dialog::Notifications(guild));
 		self.generation = state.generation;
-		self.notifications = crate::server_notifications::Editor::default();
+		self.notifications = crate::server::notifications::Editor::default();
 	}
 	pub fn notifications_item(&mut self, ui: &mut egui::Ui, state: &mut State, guild: Id) -> bool {
 		if menu_row(
@@ -514,7 +514,7 @@ impl ServerMenu {
 		if self.generation != state.generation || active != Some(guild) {
 			self.dialog = None;
 			self.invite = InviteDialog::default();
-			self.notifications = crate::server_notifications::Editor::default();
+			self.notifications = crate::server::notifications::Editor::default();
 			return;
 		}
 		let Some(name) = state
@@ -525,7 +525,7 @@ impl ServerMenu {
 		else {
 			self.dialog = None;
 			self.invite = InviteDialog::default();
-			self.notifications = crate::server_notifications::Editor::default();
+			self.notifications = crate::server::notifications::Editor::default();
 			return;
 		};
 		if let Dialog::Invite { channel, .. } = &mut dialog {
@@ -541,7 +541,7 @@ impl ServerMenu {
 		if let Dialog::Notifications(_) = dialog {
 			if self.notifications.show(ctx, state, guild, &name, commands) {
 				self.dialog = None;
-				self.notifications = crate::server_notifications::Editor::default();
+				self.notifications = crate::server::notifications::Editor::default();
 			}
 			return;
 		}

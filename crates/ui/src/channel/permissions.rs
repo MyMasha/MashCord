@@ -4,7 +4,7 @@ use client_core::State;
 use model::{Channel, Id, User, permissions as p};
 
 #[derive(Default)]
-pub(super) struct PermissionsUi {
+pub(crate) struct PermissionsUi {
 	selected: Option<(u8, Id)>,
 	search: String,
 	member_id: String,

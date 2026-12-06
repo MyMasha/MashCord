@@ -8,7 +8,7 @@ use model::{
 };
 
 #[derive(Default)]
-pub(super) struct AuditLogUi {
+pub(crate) struct AuditLogUi {
 	query: Query,
 	expanded: Option<Id>,
 	preview_expand: bool,

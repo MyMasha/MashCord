@@ -6,7 +6,6 @@ use model::Id;
 /// Width of the results pane when the window is wide enough to keep the timeline readable.
 pub const PANE_WIDTH: f32 = 420.0;
 const FILTER_WIDTH: f32 = 444.0;
-#[path = "search_filters.rs"]
 mod filters;
 
 fn date_id(value: &str) -> Result<Option<u64>, ()> {

@@ -21,7 +21,7 @@ struct DragRole {
 	role: Id,
 }
 #[derive(Default)]
-pub(super) struct RolesUi {
+pub(crate) struct RolesUi {
 	selected: Option<Id>,
 	draft: Option<Role>,
 	baseline: Option<Role>,
@@ -381,8 +381,9 @@ impl RolesUi {
 			}
 		}
 		// The role list's first load is sketched in place instead of announced here.
-		let first_load = crate::server_admin::first_load(state, state.server_admin.roles.is_some())
-			&& self.selected.is_none();
+		let first_load =
+			crate::server::admin::first_load(state, state.server_admin.roles.is_some())
+				&& self.selected.is_none();
 		if state.server_admin.pending && !first_load {
 			ui.horizontal(|ui| {
 				ui.spinner();

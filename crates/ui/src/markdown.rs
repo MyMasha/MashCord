@@ -1772,7 +1772,7 @@ impl Formatted {
 							let fill =
 								muted.gamma_multiply(if response.hovered() { 0.7 } else { 0.55 });
 							ui.painter()
-								.rect_filled(rect, crate::channel_pill::RADIUS, fill);
+								.rect_filled(rect, crate::channel::pill::RADIUS, fill);
 						}
 						render.surface.keep(&response);
 						if response.clicked() {
@@ -1796,7 +1796,7 @@ impl Formatted {
 					if let Some(id) = spans[start].1.channel {
 						reserve(ui);
 						if let Some(pill) =
-							crate::channel_pill::Pill::channel(id, render.channels, render.source)
+							crate::channel::pill::Pill::channel(id, render.channels, render.source)
 						{
 							let known = channel_reference_name(id, render.channels, render.source)
 								.is_some();
@@ -1843,7 +1843,7 @@ impl Formatted {
 						let key = catalog
 							.and_then(|games| games.find(id))
 							.map_or_else(|| format!("app-icon-{id}"), model::GameMention::icon_key);
-						let response = crate::channel_pill::game(
+						let response = crate::channel::pill::game(
 							ui,
 							&label,
 							key,
@@ -1867,7 +1867,7 @@ impl Formatted {
 						let colors = crate::design::palette(ui);
 						let user = crate::mentions::find_user(id, render.users, render.source);
 						let label = crate::mentions::mention_label(id, render.users, render.source);
-						let response = crate::channel_pill::mention(
+						let response = crate::channel::pill::mention(
 							ui,
 							&label,
 							colors.mention_text,
@@ -1920,7 +1920,7 @@ impl Formatted {
 						};
 						let (color, background) =
 							mention_colors(ui, role.map(|role| role.color).or(style.role_color));
-						let response = crate::channel_pill::mention(
+						let response = crate::channel::pill::mention(
 							ui,
 							&label,
 							color,
@@ -2016,7 +2016,7 @@ impl Formatted {
 							.then(|| discord_chat_link(url))
 							.flatten();
 						let pill = message_link.as_ref().map(|link| {
-							crate::channel_pill::Pill::message(
+							crate::channel::pill::Pill::message(
 								link,
 								render.channels,
 								render.guilds,
@@ -3239,7 +3239,7 @@ impl Formatted {
 			}
 			let destination = style
 				.channel
-				.and_then(|id| crate::channel_pill::Pill::channel(id, channels, source))
+				.and_then(|id| crate::channel::pill::Pill::channel(id, channels, source))
 				.or_else(|| {
 					style
 						.link
@@ -3247,7 +3247,7 @@ impl Formatted {
 						.and_then(|index| self.links.get(index))
 						.and_then(|url| discord_chat_link(url))
 						.map(|link| {
-							crate::channel_pill::Pill::message(
+							crate::channel::pill::Pill::message(
 								&link,
 								channels,
 								source.map_or(&[], |source| &source.state.guilds),
@@ -4489,7 +4489,7 @@ mod tests {
 			assert!(output.shapes.iter().any(|shape| matches!(
 				&shape.shape,
 				egui::Shape::Rect(rect)
-					if rect.corner_radius == crate::channel_pill::RADIUS.into()
+					if rect.corner_radius == crate::channel::pill::RADIUS.into()
 			)));
 			assert!(message_link_text(&output, target).is_none());
 			assert!(message_link_text(&output, "getting-started").is_none());
@@ -4811,7 +4811,7 @@ mod tests {
 				)),
 				egui::Shape::Rect(rect)
 					if rect.fill == block
-						&& rect.corner_radius == crate::channel_pill::RADIUS.into() =>
+						&& rect.corner_radius == crate::channel::pill::RADIUS.into() =>
 				{
 					texts.push(("Reveal spoiler".into(), rect.rect));
 				}

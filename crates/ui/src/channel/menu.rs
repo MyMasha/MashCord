@@ -58,15 +58,15 @@ struct Dialog {
 	loaded: bool,
 	submitted: bool,
 	page: Page,
-	integrations: crate::server_integrations::IntegrationsUi,
+	integrations: crate::server::integrations::IntegrationsUi,
 	integrations_opened: bool,
 	discard: bool,
-	permissions: crate::channel_permissions::PermissionsUi,
+	permissions: crate::channel::permissions::PermissionsUi,
 	forum: crate::forum_settings::ForumSettingsUi,
 }
 
 #[derive(Default)]
-pub(super) struct ChannelMenu {
+pub(crate) struct ChannelMenu {
 	posts: crate::post_menu::PostMenu,
 	pub invite_requested: Option<(Id, Id)>,
 	/// Browse Channels was chosen for this server.
@@ -605,7 +605,7 @@ impl ChannelMenu {
 						before: Edit::default(),
 						submitted: false,
 						page: Page::Overview,
-						integrations: crate::server_integrations::IntegrationsUi::for_channel(id),
+						integrations: crate::server::integrations::IntegrationsUi::for_channel(id),
 						integrations_opened: false,
 						discard: false,
 						permissions: Default::default(),
@@ -1589,7 +1589,7 @@ impl Dialog {
 					),
 					|_| {},
 				);
-				crate::server_integrations::pending_summary(ui, &label);
+				crate::server::integrations::pending_summary(ui, &label);
 			}
 		}
 	}
@@ -1729,7 +1729,7 @@ impl Dialog {
 /// Text rows the topic field shows.
 const TOPIC_ROWS: usize = 3;
 
-pub(super) fn toggle_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> egui::Response {
+pub(crate) fn toggle_row(ui: &mut egui::Ui, label: &str, value: &mut bool) -> egui::Response {
 	let mut response = row(ui, label, true, false);
 	if response.clicked() {
 		*value = !*value;
@@ -1772,7 +1772,7 @@ fn voice_bulk_targets(state: &State, guild: Id, source: Id, target: Option<Id>) 
 		.collect()
 }
 
-pub(super) fn row(ui: &mut egui::Ui, label: &str, enabled: bool, danger: bool) -> egui::Response {
+pub(crate) fn row(ui: &mut egui::Ui, label: &str, enabled: bool, danger: bool) -> egui::Response {
 	let colors = design::palette(ui);
 	let label = crate::i18n::translate_if_key(label);
 	ui.add_enabled(
@@ -1791,7 +1791,7 @@ pub(super) fn row(ui: &mut egui::Ui, label: &str, enabled: bool, danger: bool) -
 
 /// Offline debug command: exercise the real selector, submit button and permission gate.
 #[cfg(all(debug_assertions, feature = "demo"))]
-pub(super) fn debug_creation(mut state: State) {
+pub(crate) fn debug_creation(mut state: State) {
 	fn locate(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
 		match shape {
 			egui::Shape::Text(text) if text.galley.job.text == label => {

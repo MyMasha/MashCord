@@ -13,9 +13,7 @@ use std::{
 };
 use tokio::runtime::Runtime;
 
-#[path = "updater_delta.rs"]
 mod delta;
-#[path = "updater_install.rs"]
 mod install;
 
 const RELEASES: &str = "https://api.github.com/repos/MyMasha/MashCord/releases";

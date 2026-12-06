@@ -8076,7 +8076,7 @@ mod tests {
 				}
 				egui::Shape::Rect(rect)
 					if rect.fill == block
-						&& rect.corner_radius == crate::channel_pill::RADIUS.into() =>
+						&& rect.corner_radius == crate::channel::pill::RADIUS.into() =>
 				{
 					labels.push(("Reveal spoiler".into(), rect.rect));
 				}

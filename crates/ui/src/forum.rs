@@ -122,7 +122,7 @@ impl ForumUi {
 			&mut crate::avatars::Avatars,
 		),
 		(menu, view, allow_escape): (
-			&mut crate::channel_menu::ChannelMenu,
+			&mut crate::channel::menu::ChannelMenu,
 			crate::shortcuts::ShortcutView<'_>,
 			bool,
 		),
@@ -2361,7 +2361,7 @@ mod tests {
 							&mut crate::avatars::Avatars::default(),
 						),
 						(
-							&mut crate::channel_menu::ChannelMenu::default(),
+							&mut crate::channel::menu::ChannelMenu::default(),
 							crate::shortcuts::ShortcutView::new(&Default::default(), true),
 							true,
 						),
@@ -2435,7 +2435,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2458,7 +2458,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2479,7 +2479,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2534,7 +2534,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2574,7 +2574,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2602,7 +2602,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2647,7 +2647,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),
@@ -2728,7 +2728,7 @@ mod tests {
 					&mut crate::avatars::Avatars::default(),
 				),
 				(
-					&mut crate::channel_menu::ChannelMenu::default(),
+					&mut crate::channel::menu::ChannelMenu::default(),
 					crate::shortcuts::ShortcutView::new(&Default::default(), true),
 					allow_escape,
 				),
@@ -2990,7 +2990,7 @@ mod tests {
 						&mut crate::avatars::Avatars::default(),
 					),
 					(
-						&mut crate::channel_menu::ChannelMenu::default(),
+						&mut crate::channel::menu::ChannelMenu::default(),
 						crate::shortcuts::ShortcutView::new(&Default::default(), true),
 						true,
 					),

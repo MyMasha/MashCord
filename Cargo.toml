@@ -55,10 +55,10 @@ global-hotkey = "=0.8.0"
 unsafe_code = "forbid"
 
 [profile.release]
-# Keep release builds fast and parallel across 16 codegen units without whole-program fat LTO,
-# while stripping symbol tables and debug sections from the shipped binary.
-lto = false
-codegen-units = 16
+# Use parallel thin LTO across 8 codegen units for strong runtime/size optimization within
+# bounded link memory, while stripping symbol tables and debug sections from the shipped binary.
+lto = "thin"
+codegen-units = 8
 strip = "symbols"
 debug = false
 

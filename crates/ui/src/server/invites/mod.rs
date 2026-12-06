@@ -194,7 +194,7 @@ impl InvitesUi {
 		}
 		// The first load is sketched as the table; saves and reloads keep this line.
 		let first_load =
-			crate::server_admin::first_load(state, state.server_admin.invites.is_some());
+			crate::server::admin::first_load(state, state.server_admin.invites.is_some());
 		if state.server_admin.pending && !first_load {
 			ui.horizontal(|ui| {
 				ui.spinner();

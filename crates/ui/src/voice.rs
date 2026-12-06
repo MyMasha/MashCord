@@ -1,4 +1,4 @@
-use crate::channel_marks::{self, Emphasis};
+use crate::channel::marks::{self as channel_marks, Emphasis};
 use crate::design::LazyHover;
 use crate::{MessagingUi, design};
 use client_core::{

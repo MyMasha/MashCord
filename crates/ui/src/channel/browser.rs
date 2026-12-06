@@ -14,7 +14,7 @@ struct CachedGroups {
 }
 
 #[derive(Default)]
-pub(super) struct ChannelBrowser {
+pub(crate) struct ChannelBrowser {
 	guild: Option<Id>,
 	generation: u64,
 	query: String,
@@ -58,7 +58,7 @@ impl ChannelBrowser {
 				let show_all = state.channel_list_opt_in(guild) != Some(true);
 				let mut toggled = show_all;
 				ui.add_enabled_ui(enabled, |ui| {
-					if crate::channel_menu::toggle_row(
+					if crate::channel::menu::toggle_row(
 						ui,
 						"channel-browser-show-all-channels",
 						&mut toggled,
