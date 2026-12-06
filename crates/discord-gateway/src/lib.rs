@@ -570,7 +570,7 @@ fn validate_member_ranges(ranges: &[[usize; 2]]) -> bool {
 		}
 	}
 	for &[start, end] in ranges {
-		if start > end || end - start >= 100 || start % 100 != 0 {
+		if start > end || end - start >= 100 || start % 100 != 0 || end > usize::MAX - 200 {
 			return false;
 		}
 	}
@@ -1570,6 +1570,8 @@ async fn run_session(
 	let mut ranged = RangedGuilds::default();
 	let mut inbox = channel_events::Inbox::default();
 	let mut known_guilds = std::collections::BTreeSet::new();
+	// DM recipient and friend eligibility survives RESUME; READY rebuilds it for a fresh session.
+	let mut shared_presence = presence::Pending::shared();
 	enum Backoff {
 		Exponential,
 		Skip,
@@ -1583,6 +1585,7 @@ async fn run_session(
 		let next_backoff = std::mem::replace(&mut backoff, Backoff::Exponential);
 		if attempt > 0 {
 			calls.disconnected();
+			shared_presence.disconnected();
 			while voice_controls.try_recv().is_ok() {}
 			emit(Event::Disconnected)?;
 			let wait = match next_backoff {
@@ -1644,6 +1647,7 @@ async fn run_session(
 			continue;
 		};
 		let mut compression = compression::Decoder::default();
+		site.set(Site::Frame);
 		let Some(hello) = recoverable_wait(
 			timeout(Duration::from_secs(10), async {
 				while let Some(frame) = socket.next().await {
@@ -1729,7 +1733,6 @@ async fn run_session(
 		let mut probe_deadline: Option<Instant> = None;
 		let mut active_members: Option<ActiveMembers> = None;
 		let mut direct_presence = presence::Pending::default();
-		let mut shared_presence = presence::Pending::shared();
 		let mut sent_members = false;
 		let mut members_deadline: Option<Instant> = None;
 		let mut subscriptions_open = true;
@@ -1984,6 +1987,9 @@ async fn run_session(
 							continue;
 						}
 						if same_identity && next.ranges != active.subscription.ranges {
+							if !validate_member_ranges(&next.ranges) {
+								return Err(Failure::Protocol);
+							}
 							active.retarget_ranges(next.ranges.clone());
 							active.subscription.channel = next.channel;
 							active.subscription.request = next.request;
@@ -4947,6 +4953,65 @@ mod member_tests {
 			requests.lock().unwrap()[..3],
 			[json!([[0, 99]]), json!([[100, 199]]), json!([[0, 99]])]
 		);
+	}
+
+	#[tokio::test]
+	async fn invalid_member_range_update_fails_protocol_without_panic() {
+		let max_aligned = (usize::MAX / 100) * 100;
+		assert!(!validate_member_ranges(&[[max_aligned, usize::MAX]]));
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+		let (selection, receive) = watch::channel(Some(MemberSubscription {
+			thread: false,
+			guild: Id(1),
+			channel: Id(2),
+			request: 1,
+			list_id: "everyone".into(),
+			ranges: vec![[0, 99]],
+		}));
+		let server = tokio::spawn(async move {
+			let mut socket = synthetic_gateway(listener).await;
+			while let Some(Ok(Frame::Text(text))) = socket.next().await {
+				let packet: serde_json::Value = serde_json::from_str(&text).unwrap();
+				if packet["d"]["subscriptions"]["1"]["channels"] != json!({}) {
+					let _ = socket.send(Frame::Text(json!({"op":0,"t":"GUILD_MEMBER_LIST_UPDATE","s":2,"d":{"guild_id":"1","id":"everyone","member_count":1,"ops":[{"op":"SYNC","range":[0,99],"items":[{"member":{"user":{"id":"100","username":"Synthetic"}}}]}]}}).to_string().into())).await;
+					break;
+				}
+			}
+			let _ = socket.next().await;
+		});
+		let result = timeout(
+			Duration::from_secs(5),
+			run_inner(
+				Arc::new(
+					SessionSecret::from_owner_input("synthetic-owner-session".into()).unwrap(),
+				),
+				"wss://gateway.discord.gg/".into(),
+				receive,
+				mpsc::channel(1).1,
+				None,
+				|event| {
+					if let Event::Members(list) = &event
+						&& list.freshness == Freshness::Fresh
+					{
+						selection.send_replace(Some(MemberSubscription {
+							thread: false,
+							guild: Id(1),
+							channel: Id(2),
+							request: 1,
+							list_id: "everyone".into(),
+							ranges: Vec::new(),
+						}));
+					}
+					Ok(())
+				},
+				Some(&endpoint),
+			),
+		)
+		.await
+		.expect("invalid range update timed out");
+		server.abort();
+		assert_eq!(result, Err(Failure::Protocol));
 	}
 }
 

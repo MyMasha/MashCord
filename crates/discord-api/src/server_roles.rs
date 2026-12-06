@@ -30,7 +30,7 @@ impl DiscordApi {
 			Ok(bytes) => {
 				let _ = wire::counts(&bytes, &mut catalog);
 			}
-			Err(failure) if failure.ends_session() => return Err(failure),
+			Err(failure) if crate::ends_optional_session(failure) => return Err(failure),
 			Err(_) => {} // Missing counts are unknown, never an invented zero or a scraped directory.
 		}
 		Ok(catalog)
@@ -271,5 +271,86 @@ mod tests {
 			assert_eq!(saved.colors.primary, 123);
 			server.await.unwrap();
 		}).await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn oversized_role_member_counts_preserves_catalog_but_expiry_ends_session() {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let guild_body = json!({
+				"id": "2",
+				"roles": [
+					{"id":"2","name":"@everyone","permissions":"0","position":0,"color":0,"hoist":false,"mentionable":false,"managed":false},
+					{"id":"4","name":"Member","permissions":"1024","position":1,"color":123,"hoist":false,"mentionable":false,"managed":false}
+				],
+				"features": []
+			})
+			.to_string();
+			for expired in [false, true] {
+				let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+				let mut api = DiscordApi::new(Arc::new(
+					SessionSecret::from_owner_input("SYNTHETIC_ROLE_CAP_TOKEN".into()).unwrap(),
+				))
+				.unwrap();
+				api.base = format!("http://{}", listener.local_addr().unwrap());
+				let guild_body = guild_body.clone();
+				let server = tokio::spawn(async move {
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let mut buffer = [0; 4096];
+					let n = stream.read(&mut buffer).await.unwrap();
+					assert!(
+						std::str::from_utf8(&buffer[..n])
+							.unwrap()
+							.starts_with("GET /guilds/2 HTTP/1.1\r\n")
+					);
+					stream
+						.write_all(
+							format!(
+								"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{guild_body}",
+								guild_body.len()
+							)
+							.as_bytes(),
+						)
+						.await
+						.unwrap();
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let n = stream.read(&mut buffer).await.unwrap();
+					assert!(
+						std::str::from_utf8(&buffer[..n])
+							.unwrap()
+							.starts_with("GET /guilds/2/roles/member-counts HTTP/1.1\r\n")
+					);
+					let response = if expired {
+						"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+							.into()
+					} else {
+						format!(
+							"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+							64 * 1024 + 1
+						)
+					};
+					stream.write_all(response.as_bytes()).await.unwrap();
+				});
+				let result = api.load_role_catalog(Id(2)).await;
+				server.await.unwrap();
+				if expired {
+					assert_eq!(result.err(), Some(Failure::Expired));
+					assert!(api.stopped());
+				} else {
+					let catalog = result.expect("oversized optional member counts must preserve catalog");
+					assert!(!api.stopped());
+					assert_eq!(
+						catalog
+							.items
+							.iter()
+							.find(|role| role.id == Id(4))
+							.unwrap()
+							.member_count,
+						None
+					);
+				}
+			}
+		})
+		.await
+		.unwrap();
 	}
 }

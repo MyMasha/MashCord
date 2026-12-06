@@ -83,10 +83,17 @@ impl DiscordApi {
 	}
 	pub(super) async fn onboarding(&self, guild: Id, request: u64, action: Action) -> Event {
 		if guild.0 == 0 {
-			return Event::Loaded {
-				guild,
-				request,
-				result: Err(Failure::Protocol),
+			return match action {
+				Action::Load { .. } => Event::Loaded {
+					guild,
+					request,
+					result: Err(Failure::Protocol),
+				},
+				Action::Submit { .. } => Event::Submitted {
+					guild,
+					request,
+					result: Err(Failure::Protocol),
+				},
 			};
 		}
 		match action {
@@ -104,5 +111,38 @@ impl DiscordApi {
 				result: self.submit_onboarding(guild, &form, &submission).await,
 			},
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::SessionSecret;
+	use std::sync::Arc;
+
+	#[tokio::test]
+	async fn zero_guild_returns_matching_event_variant() {
+		let api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_ONBOARDING_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		let submitted = api
+			.onboarding(
+				Id(0),
+				4,
+				Action::Submit {
+					form: Box::default(),
+					submission: Box::default(),
+				},
+			)
+			.await;
+		assert!(matches!(
+			submitted,
+			Event::Submitted {
+				guild: Id(0),
+				request: 4,
+				result: Err(Failure::Protocol),
+			}
+		));
 	}
 }

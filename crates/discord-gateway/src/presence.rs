@@ -54,6 +54,14 @@ impl Pending {
 			self.friends.insert(user);
 		}
 	}
+	/// Drops transient batch state across a reconnect while keeping shared-presence eligibility
+	/// intact so a resumed session continues tracking DM recipients without a new READY.
+	pub fn disconnected(&mut self) {
+		self.updates.clear();
+		self.bytes = 0;
+		self.bootstrap_users.clear();
+		self.deadline = None;
+	}
 	fn insert(&mut self, update: PresenceUpdate, now: Instant) {
 		let update = Update {
 			user: update.user,
