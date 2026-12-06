@@ -1398,24 +1398,35 @@ impl State {
 				}
 			}
 			Event::FriendProfile(profile) => {
+				let saved_observed = self
+					.user_actions
+					.pending
+					.as_ref()
+					.map(|(_, _, observed)| *observed);
+				let mut result = Ok(());
 				if let Some((_, _, ignored)) = self.user_actions.restricted.get(&profile.0.id) {
 					let ignored = *ignored;
 					let user = profile.0.id;
-					self.apply_user_action(Event::Restriction {
+					result = self.apply_user_action(Event::Restriction {
 						user,
 						ignored: Some(ignored),
 						profile: Some(profile.clone()),
-					})?;
+					});
 				}
-				if self.user_actions.friends.contains_key(&profile.0.id) {
+				if result.is_ok() && self.user_actions.friends.contains_key(&profile.0.id) {
 					let user = profile.0.id;
-					self.apply_user_action(Event::Friend {
+					result = self.apply_user_action(Event::Friend {
 						user,
 						friend: true,
 						profile: Some(profile),
-					})?;
-					return Ok(());
+					});
 				}
+				if let (Some(was), Some((_, _, observed))) =
+					(saved_observed, &mut self.user_actions.pending)
+				{
+					*observed = was;
+				}
+				return result;
 			}
 			Event::Friends(entries) => {
 				if let Some((Action::ProfileFriend { .. }, _, observed)) =
@@ -2935,6 +2946,38 @@ mod tests {
 			state.restricted_user(user.id).unwrap().0.name,
 			"Updated display"
 		);
+		// A display-profile update during a pending unignore or friend removal must not
+		// mark the pending write as observed and suppress its REST confirmation.
+		state
+			.apply_user_action(Event::Relationships(Some(vec![])))
+			.unwrap();
+		state
+			.apply_user_action(Event::Friends(Some(vec![(
+				user.clone(),
+				"updated_username".into(),
+			)])))
+			.unwrap();
+		state
+			.apply_user_action(Event::Requests(Some(vec![])))
+			.unwrap();
+		let unignore = state.set_user_ignored(user.id, false).unwrap();
+		let mut renamed = user.clone();
+		renamed.name = "Renamed in flight".into();
+		state
+			.apply_user_action(Event::FriendProfile((
+				renamed.clone(),
+				"updated_username".into(),
+			)))
+			.unwrap();
+		finish(&mut state, unignore, Ok(()));
+		assert_eq!(state.user_ignored(user.id), Some(false));
+		let remove = state.remove_friend(user.id).unwrap();
+		renamed.name = "Renamed again".into();
+		state
+			.apply_user_action(Event::FriendProfile((renamed, "updated_username".into())))
+			.unwrap();
+		finish(&mut state, remove, Ok(()));
+		assert!(state.friend(user.id).is_none());
 		state
 			.apply_user_action(Event::Restriction {
 				user: user.id,

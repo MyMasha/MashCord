@@ -48,7 +48,7 @@ impl State {
 			&& self
 				.permissions
 				.effective(
-					guild,
+					None,
 					permissions,
 					user.id,
 					Some(&[]),

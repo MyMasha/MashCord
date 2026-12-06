@@ -182,6 +182,7 @@ impl State {
 						let failure = result.err().unwrap_or(Failure::Protocol);
 						if failure.ends_session() {
 							self.fail(failure);
+							return Ok(());
 						}
 						self.polls.error = Some(
 							if matches!(failure, Failure::Network | Failure::Ambiguous) {
@@ -239,5 +240,35 @@ impl State {
 			}
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn session_ending_poll_failure_preserves_session_status() {
+		let mut state = State {
+			auth: AuthState::Authenticated,
+			gateway_connected: true,
+			selected: Some(Id(1)),
+			polls: Polls {
+				pending: Some((Id(1), Some(Id(10)), 1)),
+				..Default::default()
+			},
+			..State::default()
+		};
+		state
+			.apply_poll(Event::Result {
+				channel: Id(1),
+				message: Some(Id(10)),
+				request: 1,
+				result: Err(Failure::Expired),
+			})
+			.unwrap();
+		assert_eq!(state.auth, AuthState::Expired);
+		assert_eq!(state.status, Failure::Expired.label());
+		assert!(state.polls.error.is_none());
 	}
 }

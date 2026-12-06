@@ -12,9 +12,10 @@ pub const MAX_BYTES: usize = model::account::MAX_PERMISSION_BYTES;
 const MIN_DECISIONS: usize = 4000;
 const MAX_DECISIONS: usize = 32768;
 const DECISION_BYTES: usize = 128;
+type DecisionKey = (Id, Option<Id>, Id);
 #[derive(Default)]
 pub struct Permissions {
-	cache: RefCell<BTreeMap<(Id, Id, Id), Decision>>,
+	cache: RefCell<BTreeMap<DecisionKey, Decision>>,
 	decision_limit: usize,
 	pub guilds: BTreeMap<Id, p::Guild>,
 	pub channels: BTreeMap<Id, p::Channel>,
@@ -101,18 +102,18 @@ impl Permissions {
 		self.cache
 			.borrow()
 			.keys()
-			.filter(|(_, cached, _)| *cached == channel)
+			.filter(|(_, cached, _)| *cached == Some(channel))
 			.count()
 	}
 	/// Drops only the cached decisions of `channels`; other channels' decisions stay valid.
 	pub fn forget_channels(&self, channels: &BTreeSet<Id>) {
 		self.cache
 			.borrow_mut()
-			.retain(|(_, channel, _), _| !channels.contains(channel));
+			.retain(|(_, channel, _), _| !channel.is_some_and(|id| channels.contains(&id)));
 	}
 	pub(crate) fn effective(
 		&self,
-		target: Id,
+		target: Option<Id>,
 		guild: &p::Guild,
 		user: Id,
 		overwrites: Option<&[p::Overwrite]>,
@@ -269,7 +270,7 @@ impl Permissions {
 		// them equal (a repeated member or role sync) keeps every cached decision valid.
 		if changed {
 			cache.retain(|(guild, channel, _), _| {
-				!guild_ids.contains(guild) && !channel_ids.contains(channel)
+				!guild_ids.contains(guild) && !channel.is_some_and(|id| channel_ids.contains(&id))
 			});
 		}
 		// Larger metadata can shrink the budget; drop only the decisions it no longer covers.
@@ -668,7 +669,7 @@ impl State {
 			.and_then(|c| c.overwrites.as_deref());
 		self.permissions
 			.effective(
-				target,
+				Some(target),
 				guild,
 				self.user.as_ref()?.id,
 				overwrites,
@@ -1186,7 +1187,7 @@ mod tests {
 		};
 		let decide = |now| {
 			store
-				.effective(Id(2), &guild, Id(3), Some(&[]), now)
+				.effective(Some(Id(2)), &guild, Id(3), Some(&[]), now)
 				.unwrap() & p::SEND_MESSAGES
 				!= 0
 		};
