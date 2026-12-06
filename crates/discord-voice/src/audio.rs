@@ -658,6 +658,37 @@ const RECOVERY_DELAY: Duration = Duration::from_millis(250);
 const RECOVERY_PATIENCE: Duration = Duration::from_secs(5);
 /// Bounded lock-free audio ring capacity (16 × 20 ms = 320 ms, ~61 KiB per ring).
 const RING_FRAMES: usize = 16;
+/// Maximum enumerated fallback output devices tried when selected and default outputs fail.
+const MAX_FALLBACK_OUTPUTS: usize = 8;
+
+/// Standard shared-mode output configs tried when `output_config()` fails (for example,
+/// when Windows WASAPI `GetMixFormat()` returns an unmappable `WAVEFORMATEXTENSIBLE` or
+/// `I24` / >8-channel mix while `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` still accepts standard PCM).
+const FALLBACK_OUTPUT_CONFIGS: &[(u32, u16, cpal::SampleFormat)] = &[
+	(48_000, 2, cpal::SampleFormat::F32),
+	(44_100, 2, cpal::SampleFormat::F32),
+	(48_000, 2, cpal::SampleFormat::I16),
+	(44_100, 2, cpal::SampleFormat::I16),
+	(48_000, 1, cpal::SampleFormat::F32),
+	(48_000, 1, cpal::SampleFormat::I16),
+];
+
+/// Standard shared-mode input configs tried when `input_config()` fails.
+const FALLBACK_INPUT_CONFIGS: &[(u32, u16, cpal::SampleFormat)] = &[
+	(48_000, 1, cpal::SampleFormat::F32),
+	(48_000, 2, cpal::SampleFormat::F32),
+	(44_100, 1, cpal::SampleFormat::F32),
+	(48_000, 1, cpal::SampleFormat::I16),
+	(48_000, 2, cpal::SampleFormat::I16),
+	(44_100, 1, cpal::SampleFormat::I16),
+];
+
+type OpenedOutput = (
+	cpal::Stream,
+	rtrb::Producer<crate::PlaybackFrame>,
+	rtrb::Consumer<Frame>,
+	rtrb::Consumer<crate::Presentation>,
+);
 
 struct Streams {
 	// Reuse the connection that owns these streams for polling and microphone retries.
@@ -675,7 +706,8 @@ struct Streams {
 	output: rtrb::Producer<crate::PlaybackFrame>,
 	reference: rtrb::Consumer<Frame>,
 	recycle: rtrb::Consumer<crate::Presentation>,
-	/// Devices actually opened, so a changed system default can be followed.
+	/// System default ID observed when opened (or opened device ID), so a changed system
+	/// default is followed without flapping when falling back past a broken default device.
 	output_id: Option<String>,
 	input_id: Option<String>,
 }
@@ -686,32 +718,74 @@ impl Streams {
 		revision: u64,
 		prefer_default: bool,
 	) -> Result<Self, &'static str> {
-		let mut candidates = [
-			settings.clone(),
-			Devices {
-				input: settings.input.clone(),
-				output: None,
-			},
-		];
-		if prefer_default {
-			candidates.rotate_right(1);
+		if gate.stopped.load(Ordering::Acquire)
+			|| !gate.ready.load(Ordering::Acquire)
+			|| gate.revision.load(Ordering::Acquire) != revision
+		{
+			return Err("Call changed before audio devices could open");
 		}
-		let mut attempted = Vec::with_capacity(candidates.len());
+		let host = cpal::default_host();
+		let (candidates, default_output_id) =
+			output_device_candidates(&host, settings.output.as_deref(), prefer_default);
+		if candidates.is_empty() {
+			return Err("No default audio device is available");
+		}
 		let mut last_error = "No default audio device is available";
-		for candidate in candidates {
-			if attempted.contains(&candidate) {
-				continue;
-			}
-			attempted.push(candidate.clone());
-			match Self::open(&candidate, gate.clone(), revision) {
-				Ok(streams) => return Ok(streams),
-				Err(error) => last_error = error,
-			}
+		for output in candidates {
 			if gate.stopped.load(Ordering::Acquire)
 				|| !gate.ready.load(Ordering::Acquire)
 				|| gate.revision.load(Ordering::Acquire) != revision
 			{
-				break;
+				return Err("Call changed before audio devices could open");
+			}
+			let output_id = if settings.output.is_none() {
+				default_output_id
+					.clone()
+					.or_else(|| output.id().ok().map(|id| id.to_string()))
+			} else {
+				output.id().ok().map(|id| id.to_string())
+			};
+			match open_output_on_device(&host, &output, &gate, revision) {
+				Ok((output_stream, output_write, reference_read, recycle_read)) => {
+					let (input_stream, input_read, input_id) =
+						if gate.input_enabled.load(Ordering::Acquire) {
+							match open_input_stream(&host, settings, &gate, revision) {
+								Ok((stream, read, id)) => (Some(stream), read, id),
+								Err(_) => {
+									gate.input_failed_revision
+										.fetch_max(revision, Ordering::AcqRel);
+									(None, rtrb::RingBuffer::new(RING_FRAMES).1, None)
+								}
+							}
+						} else {
+							(None, rtrb::RingBuffer::new(RING_FRAMES).1, None)
+						};
+					if !gate.ready.load(Ordering::Acquire)
+						|| gate.stopped.load(Ordering::Acquire)
+						|| gate.revision.load(Ordering::Acquire) != revision
+					{
+						return Err("Call ended before audio devices were ready");
+					}
+					let now = Instant::now();
+					return Ok(Self {
+						host,
+						input_callbacks: gate.input_callbacks.load(Ordering::Acquire),
+						input_activity: now,
+						output_callbacks: gate.output_callbacks.load(Ordering::Acquire),
+						output_activity: now,
+						_input: input_stream,
+						_output: output_stream,
+						input: input_read,
+						output: output_write,
+						reference: reference_read,
+						recycle: recycle_read,
+						processing: VoiceProcessing::from_legacy(false).effective(),
+						input_gate: crate::activity::InputGate::default(),
+						output_id,
+						input_id,
+					});
+				}
+				Err(error) => last_error = error,
 			}
 		}
 		Err(last_error)
@@ -727,95 +801,6 @@ impl Streams {
 			|| id(self.host.default_output_device()),
 		) || default_device_changed(settings.input.as_deref(), self.input_id.as_deref(), || {
 			id(self.host.default_input_device())
-		})
-	}
-	fn open(settings: &Devices, gate: Arc<Gate>, revision: u64) -> Result<Self, &'static str> {
-		if gate.stopped.load(Ordering::Acquire)
-			|| !gate.ready.load(Ordering::Acquire)
-			|| gate.revision.load(Ordering::Acquire) != revision
-		{
-			return Err("Call changed before audio devices could open");
-		}
-		let host = cpal::default_host();
-		let output = choose(&host, settings.output.as_deref(), false)?;
-		let output_id = output.id().ok().map(|id| id.to_string());
-		let output_config = platform::audio::output_config(
-			&output,
-			platform::audio::OutputConfigPreference::Voice,
-		)?;
-		let stream_config = output_config.config();
-		#[cfg(target_os = "linux")]
-		let stream_config = {
-			let mut config = stream_config;
-			if host.id() == cpal::HostId::PulseAudio {
-				// Server-default playback buffers add seconds of latency and
-				// desync the echo-cancellation reference from what is heard.
-				config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 50);
-			}
-			config
-		};
-		let (output_write, output_read) = rtrb::RingBuffer::new(RING_FRAMES);
-		let (reference_write, reference_read) = rtrb::RingBuffer::new(RING_FRAMES);
-		let (recycle_write, recycle_read) = rtrb::RingBuffer::new(RING_FRAMES);
-		let render = Playback::new(
-			output_config.sample_rate(),
-			output_read,
-			reference_write,
-			recycle_write,
-		);
-		let (input_stream, input_read, input_id) = if gate.input_enabled.load(Ordering::Acquire) {
-			match open_input_stream(&host, settings, &gate, revision) {
-				Ok((stream, read, id)) => (Some(stream), read, id),
-				Err(_) => {
-					gate.input_failed_revision
-						.fetch_max(revision, Ordering::AcqRel);
-					(None, rtrb::RingBuffer::new(RING_FRAMES).1, None)
-				}
-			}
-		} else {
-			(None, rtrb::RingBuffer::new(RING_FRAMES).1, None)
-		};
-		let output_stream = match output_config.sample_format() {
-			cpal::SampleFormat::F32 => {
-				output_stream::<f32>(&output, &stream_config, render, gate.clone(), revision)
-			}
-			cpal::SampleFormat::I16 => {
-				output_stream::<i16>(&output, &stream_config, render, gate.clone(), revision)
-			}
-			cpal::SampleFormat::I32 => {
-				output_stream::<i32>(&output, &stream_config, render, gate.clone(), revision)
-			}
-			cpal::SampleFormat::U16 => {
-				output_stream::<u16>(&output, &stream_config, render, gate.clone(), revision)
-			}
-			_ => Err("Speaker sample format is not supported"),
-		}?;
-		if !gate.ready.load(Ordering::Acquire)
-			|| gate.stopped.load(Ordering::Acquire)
-			|| gate.revision.load(Ordering::Acquire) != revision
-		{
-			return Err("Call ended before audio devices were ready");
-		}
-		output_stream
-			.play()
-			.map_err(|_| "Could not start speaker playback")?;
-		let now = Instant::now();
-		Ok(Self {
-			host,
-			input_callbacks: gate.input_callbacks.load(Ordering::Acquire),
-			input_activity: now,
-			output_callbacks: gate.output_callbacks.load(Ordering::Acquire),
-			output_activity: now,
-			_input: input_stream,
-			_output: output_stream,
-			input: input_read,
-			output: output_write,
-			reference: reference_read,
-			recycle: recycle_read,
-			processing: VoiceProcessing::from_legacy(false).effective(),
-			input_gate: crate::activity::InputGate::default(),
-			output_id,
-			input_id,
 		})
 	}
 	fn try_reopen_input(&mut self, settings: &Devices, gate: &Arc<Gate>, revision: u64) -> bool {
@@ -835,6 +820,159 @@ impl Streams {
 		}
 	}
 }
+fn config_candidates(
+	primary: Result<cpal::SupportedStreamConfig, &'static str>,
+	fallbacks: &[(u32, u16, cpal::SampleFormat)],
+) -> Vec<(cpal::StreamConfig, cpal::SampleFormat)> {
+	let mut out = Vec::with_capacity(1 + fallbacks.len());
+	if let Ok(supported) = primary {
+		out.push((supported.config(), supported.sample_format()));
+	}
+	for &(sample_rate, channels, sample_format) in fallbacks {
+		let already = out.iter().any(|(cfg, fmt)| {
+			cfg.sample_rate == sample_rate && cfg.channels == channels && *fmt == sample_format
+		});
+		if !already {
+			out.push((
+				cpal::StreamConfig {
+					channels,
+					sample_rate,
+					buffer_size: cpal::BufferSize::Default,
+				},
+				sample_format,
+			));
+		}
+	}
+	out
+}
+fn apply_linux_pulse_buffer(_host: &cpal::Host, config: cpal::StreamConfig) -> cpal::StreamConfig {
+	#[cfg(target_os = "linux")]
+	{
+		let mut config = config;
+		if _host.id() == cpal::HostId::PulseAudio {
+			// Server-default buffers can add latency or exceed our ring, repeatedly
+			// desyncing echo cancellation or discarding captured speech.
+			config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 50);
+		}
+		config
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		config
+	}
+}
+fn output_device_candidates(
+	host: &cpal::Host,
+	selected: Option<&str>,
+	prefer_default: bool,
+) -> (Vec<cpal::Device>, Option<String>) {
+	let mut candidates = Vec::with_capacity(3 + MAX_FALLBACK_OUTPUTS);
+	let mut seen_specific: Vec<String> = Vec::with_capacity(2 + MAX_FALLBACK_OUTPUTS);
+	let push_specific =
+		|id_str: &str, candidates: &mut Vec<cpal::Device>, seen: &mut Vec<String>| {
+			if seen.iter().any(|existing| existing == id_str) {
+				return;
+			}
+			if let Ok(parsed) = id_str.parse()
+				&& let Some(device) = host.device_by_id(&parsed)
+				&& device.supports_output()
+			{
+				seen.push(id_str.to_owned());
+				candidates.push(device);
+			}
+		};
+	let default_device = host.default_output_device();
+	let default_id = default_device
+		.as_ref()
+		.and_then(|device| device.id().ok())
+		.map(|id| id.to_string());
+	if !prefer_default && let Some(id_str) = selected {
+		push_specific(id_str, &mut candidates, &mut seen_specific);
+	}
+	if let Some(default_device) = default_device {
+		candidates.push(default_device);
+	}
+	// On Windows WASAPI, `default_output_device()` uses `ActivateAudioInterfaceAsync`
+	// on `DEVINTERFACE_AUDIO_RENDER`, which can fail on some drivers/virtual endpoints
+	// where the concrete `IMMDevice` from `device_by_id()` activates cleanly.
+	if let Some(id_str) = default_id.as_deref() {
+		push_specific(id_str, &mut candidates, &mut seen_specific);
+	}
+	if prefer_default && let Some(id_str) = selected {
+		push_specific(id_str, &mut candidates, &mut seen_specific);
+	}
+	if let Ok(devices) = host.output_devices() {
+		let mut added = 0;
+		for device in devices.take(64) {
+			if added >= MAX_FALLBACK_OUTPUTS {
+				break;
+			}
+			let id_str = device.id().ok().map(|id| id.to_string());
+			if let Some(id_str) = id_str {
+				if seen_specific.iter().any(|existing| existing == &id_str) {
+					continue;
+				}
+				seen_specific.push(id_str);
+			}
+			candidates.push(device);
+			added += 1;
+		}
+	}
+	(candidates, default_id)
+}
+fn open_output_on_device(
+	host: &cpal::Host,
+	output: &cpal::Device,
+	gate: &Arc<Gate>,
+	revision: u64,
+) -> Result<OpenedOutput, &'static str> {
+	let primary =
+		platform::audio::output_config(output, platform::audio::OutputConfigPreference::Voice);
+	let mut last_error = primary.as_ref().err().copied().unwrap_or(
+		"Could not open speaker device: audio driver failed; check system sound settings",
+	);
+	for (base_config, sample_format) in config_candidates(primary, FALLBACK_OUTPUT_CONFIGS) {
+		if gate.stopped.load(Ordering::Acquire)
+			|| !gate.ready.load(Ordering::Acquire)
+			|| gate.revision.load(Ordering::Acquire) != revision
+		{
+			return Err("Call changed before audio devices could open");
+		}
+		let stream_config = apply_linux_pulse_buffer(host, base_config);
+		let (output_write, output_read) = rtrb::RingBuffer::new(RING_FRAMES);
+		let (reference_write, reference_read) = rtrb::RingBuffer::new(RING_FRAMES);
+		let (recycle_write, recycle_read) = rtrb::RingBuffer::new(RING_FRAMES);
+		let render = Playback::new(
+			stream_config.sample_rate,
+			output_read,
+			reference_write,
+			recycle_write,
+		);
+		let stream = match sample_format {
+			cpal::SampleFormat::F32 => {
+				output_stream::<f32>(output, &stream_config, render, gate.clone(), revision)
+			}
+			cpal::SampleFormat::I16 => {
+				output_stream::<i16>(output, &stream_config, render, gate.clone(), revision)
+			}
+			cpal::SampleFormat::I32 => {
+				output_stream::<i32>(output, &stream_config, render, gate.clone(), revision)
+			}
+			cpal::SampleFormat::U16 => {
+				output_stream::<u16>(output, &stream_config, render, gate.clone(), revision)
+			}
+			_ => Err("Speaker sample format is not supported"),
+		};
+		match stream {
+			Ok(stream) => match stream.play() {
+				Ok(()) => return Ok((stream, output_write, reference_read, recycle_read)),
+				Err(_) => last_error = "Could not start speaker playback",
+			},
+			Err(error) => last_error = error,
+		}
+	}
+	Err(last_error)
+}
 // A failed lookup is not evidence that a healthy stream's default changed. Device
 // callback failures still trigger recovery and replace the host along with the streams.
 fn default_device_changed(
@@ -853,59 +991,67 @@ fn open_input_stream(
 ) -> Result<(cpal::Stream, rtrb::Consumer<Frame>, Option<String>), &'static str> {
 	#[cfg(target_os = "macos")]
 	permission_macos::authorize(gate, revision)?;
-	let input = choose(host, settings.input.as_deref(), true)?;
-	let input_id = input.id().ok().map(|id| id.to_string());
-	let input_config = input_config(&input)?;
-	let stream_config = input_config.config();
-	#[cfg(target_os = "linux")]
-	let stream_config = {
-		let mut config = stream_config;
-		if host.id() == cpal::HostId::PulseAudio {
-			// Server-default record fragments can exceed our ring. An overrun
-			// resets and drains it, repeatedly discarding captured speech.
-			config.buffer_size = cpal::BufferSize::Fixed(config.sample_rate / 50);
-		}
-		config
-	};
-	let (input_write, input_read) = rtrb::RingBuffer::new(RING_FRAMES);
-	let capture = Capture::new(input_config.sample_rate(), input_write);
-	let stream = match input_config.sample_format() {
-		cpal::SampleFormat::F32 => {
-			input_stream::<f32>(&input, &stream_config, capture, gate.clone(), revision)
-		}
-		cpal::SampleFormat::I16 => {
-			input_stream::<i16>(&input, &stream_config, capture, gate.clone(), revision)
-		}
-		cpal::SampleFormat::I32 => {
-			input_stream::<i32>(&input, &stream_config, capture, gate.clone(), revision)
-		}
-		cpal::SampleFormat::U16 => {
-			input_stream::<u16>(&input, &stream_config, capture, gate.clone(), revision)
-		}
-		_ => Err("Microphone sample format is not supported"),
-	}?;
-	stream
-		.play()
-		.map_err(|_| "Could not start microphone; check system microphone permission")?;
-	Ok((stream, input_read, input_id))
-}
-fn choose(host: &cpal::Host, id: Option<&str>, input: bool) -> Result<cpal::Device, &'static str> {
-	if let Some(id) = id {
-		let id = id.parse().map_err(|_| "Invalid audio device selection")?;
-		if let Some(device) = host.device_by_id(&id) {
-			return Ok(device);
-		}
-		if input {
-			return Err("Selected microphone is unavailable");
-		}
-	}
-	// Keep the preference, but use the default while the selected device is absent.
-	if input {
-		host.default_input_device()
+	let mut candidates = Vec::with_capacity(2);
+	if let Some(id_str) = settings.input.as_deref() {
+		let parsed = id_str
+			.parse()
+			.map_err(|_| "Invalid audio device selection")?;
+		let device = host
+			.device_by_id(&parsed)
+			.filter(DeviceTrait::supports_input)
+			.ok_or("Selected microphone is unavailable")?;
+		candidates.push(device);
 	} else {
-		host.default_output_device()
+		let default_device = host
+			.default_input_device()
+			.ok_or("No default audio device is available")?;
+		let default_id = default_device.id().ok();
+		candidates.push(default_device);
+		if let Some(id) = default_id
+			&& let Some(specific) = host.device_by_id(&id).filter(DeviceTrait::supports_input)
+		{
+			candidates.push(specific);
+		}
 	}
-	.ok_or("No default audio device is available")
+	let mut last_error = "Could not open microphone; check device and microphone permission";
+	for input in candidates {
+		let input_id = input.id().ok().map(|id| id.to_string());
+		let primary = input_config(&input);
+		if let Err(error) = primary {
+			last_error = error;
+		}
+		for (base_config, sample_format) in config_candidates(primary, FALLBACK_INPUT_CONFIGS) {
+			let stream_config = apply_linux_pulse_buffer(host, base_config);
+			let (input_write, input_read) = rtrb::RingBuffer::new(RING_FRAMES);
+			let capture = Capture::new(stream_config.sample_rate, input_write);
+			let stream = match sample_format {
+				cpal::SampleFormat::F32 => {
+					input_stream::<f32>(&input, &stream_config, capture, gate.clone(), revision)
+				}
+				cpal::SampleFormat::I16 => {
+					input_stream::<i16>(&input, &stream_config, capture, gate.clone(), revision)
+				}
+				cpal::SampleFormat::I32 => {
+					input_stream::<i32>(&input, &stream_config, capture, gate.clone(), revision)
+				}
+				cpal::SampleFormat::U16 => {
+					input_stream::<u16>(&input, &stream_config, capture, gate.clone(), revision)
+				}
+				_ => Err("Microphone sample format is not supported"),
+			};
+			match stream {
+				Ok(stream) => match stream.play() {
+					Ok(()) => return Ok((stream, input_read, input_id)),
+					Err(_) => {
+						last_error =
+							"Could not start microphone; check system microphone permission";
+					}
+				},
+				Err(error) => last_error = error,
+			}
+		}
+	}
+	Err(last_error)
 }
 fn input_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, &'static str> {
 	let supported: Vec<_> = device
@@ -1837,5 +1983,63 @@ mod tests {
 			clock.stamp(now).deadline(now + Duration::from_millis(94)),
 			now
 		);
+	}
+	#[test]
+	fn config_candidates_fall_back_when_default_format_is_unavailable() {
+		let fallback = config_candidates(
+			Err("Default audio format is unavailable"),
+			FALLBACK_OUTPUT_CONFIGS,
+		);
+		assert_eq!(fallback.len(), FALLBACK_OUTPUT_CONFIGS.len());
+		assert_eq!(
+			(
+				fallback[0].0.sample_rate,
+				fallback[0].0.channels,
+				fallback[0].1
+			),
+			(48_000, 2, cpal::SampleFormat::F32)
+		);
+		let primary = cpal::SupportedStreamConfig::new(
+			2,
+			48_000,
+			cpal::SupportedBufferSize::Unknown,
+			cpal::SampleFormat::F32,
+		);
+		let with_primary = config_candidates(Ok(primary), FALLBACK_OUTPUT_CONFIGS);
+		assert_eq!(with_primary.len(), FALLBACK_OUTPUT_CONFIGS.len());
+		assert_eq!(
+			(
+				with_primary[0].0.sample_rate,
+				with_primary[0].0.channels,
+				with_primary[0].1
+			),
+			(48_000, 2, cpal::SampleFormat::F32)
+		);
+		let custom_primary = cpal::SupportedStreamConfig::new(
+			6,
+			96_000,
+			cpal::SupportedBufferSize::Unknown,
+			cpal::SampleFormat::I32,
+		);
+		let with_custom = config_candidates(Ok(custom_primary), FALLBACK_OUTPUT_CONFIGS);
+		assert_eq!(with_custom.len(), 1 + FALLBACK_OUTPUT_CONFIGS.len());
+		assert_eq!(
+			(
+				with_custom[0].0.sample_rate,
+				with_custom[0].0.channels,
+				with_custom[0].1
+			),
+			(96_000, 6, cpal::SampleFormat::I32)
+		);
+		// Keeping the system default ID observed at open prevents 1s reconnect flaps
+		// while still switching as soon as the system default actually moves.
+		assert!(!default_device_changed(
+			None,
+			Some("broken-default"),
+			|| { Some("broken-default".into()) }
+		));
+		assert!(default_device_changed(None, Some("broken-default"), || {
+			Some("new-headset".into())
+		}));
 	}
 }
