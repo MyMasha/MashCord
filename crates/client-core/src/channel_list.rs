@@ -157,7 +157,11 @@ impl State {
 			return channel
 				.parent_id
 				.and_then(|id| self.channel(id))
-				.is_none_or(|parent| parent.id == channel.id || self.channel_listed(parent));
+				.is_none_or(|parent| {
+					parent.id == channel.id
+						|| matches!(parent.kind, 10..=12)
+						|| self.channel_listed(parent)
+				});
 		}
 		let focused = self.selected.and_then(|id| self.channel(id)).map(|c| {
 			if matches!(c.kind, 10..=12) {
@@ -922,5 +926,14 @@ mod tests {
 		};
 		state.cancel_channel_list();
 		assert_eq!(*latest.lock().unwrap(), None);
+		// Malformed cyclic thread parent_id references must terminate without recursing infinitely.
+		state.channels.push(channel(30, 11, Some(31)));
+		state.channels.push(channel(31, 11, Some(30)));
+		state.invalidate_navigation();
+		state
+			.apply_notification_preferences(row(OPT_IN_CHANNELS_ON))
+			.unwrap();
+		let cyclic = state.channel(Id(30)).unwrap().clone();
+		assert!(state.channel_listed(&cyclic));
 	}
 }

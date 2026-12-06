@@ -1884,3 +1884,44 @@ fn thread_members_load_without_parent_list_and_reject_retired_replies() {
 	);
 	assert!(state.request_members().is_none());
 }
+
+#[test]
+fn guild_and_channel_permission_caches_do_not_collide_when_channel_shares_guild_id() {
+	let mut state = state();
+	// Legacy pre-2017 servers can have #general with channel.id == guild.id.
+	state.channels.push(channel(10, 0, None));
+	state.invalidate_navigation();
+	permission(
+		&mut state,
+		PermissionEvent::Channel {
+			channel: Id(10),
+			guild: Some(Id(10)),
+			overwrites: Patch::Value(vec![p::Overwrite {
+				id: Id(2),
+				kind: 1,
+				allow: p::MANAGE_ROLES | p::MANAGE_GUILD,
+				deny: p::VIEW_CHANNEL,
+			}]),
+		},
+	);
+	// Warm the channel cache entry first: channel overwrites must never leak into guild checks.
+	assert!(!state.can_view(Id(10)));
+	assert_eq!(state.permission(Id(10), p::MANAGE_ROLES), Some(true));
+	assert!(!state.guild_permission(Id(10), p::MANAGE_ROLES));
+	assert!(!state.can_manage_guild(Id(10)));
+
+	// Reverse direction under an active timeout (both checks pass permission_time()):
+	// warming the guild cache first must never bypass channel overwrites.
+	state.permissions.clear_cache();
+	permission(
+		&mut state,
+		PermissionEvent::Member {
+			guild: Id(10),
+			roles: Patch::Absent,
+			timeout_until: Patch::Value(State::permission_time() + 60),
+		},
+	);
+	assert!(!state.can_manage_guild(Id(10)));
+	assert!(state.guild_permission(Id(10), p::VIEW_CHANNEL));
+	assert!(!state.can_view(Id(10)));
+}

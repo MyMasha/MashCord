@@ -660,13 +660,23 @@ impl State {
 			self.posting.error = Some("The service returned an unexpected post");
 			return;
 		}
-		if let Some(existing) = self.channels.iter_mut().find(|c| c.id == post.id) {
+		if let Some(index) = self.channel_index(post.id) {
+			let existing = &self.channels[index];
 			if existing.parent_id != post.parent_id || existing.guild != post.guild {
 				self.posting.error = Some("Post conflicts with current navigation");
 				return;
 			}
+			let tag_bytes =
+				|channel: &Channel| channel.tags.as_ref().map_or(0, |tags| tags.bytes());
+			let bytes = self.navigation_bytes() - tag_bytes(existing) + tag_bytes(&post);
+			if bytes + self.permissions.bytes() > model::account::MAX_BYTES {
+				self.posting.error = Some("Post exceeds the navigation budget");
+				return;
+			}
+			let existing = &mut self.channels[index];
 			existing.message_count = post.message_count.or(existing.message_count);
 			existing.tags = post.tags.clone();
+			self.set_navigation_bytes(bytes);
 		} else {
 			let bytes = self.navigation_bytes();
 			if self.channels.len() + self.guilds.len() >= MAX_NAV
@@ -1078,6 +1088,44 @@ mod tests {
 		let command = state.create_post(Id(20), "Title", "Body").unwrap();
 		state.command_rejected(command);
 		assert!(state.posting.pending.is_none());
+		assert!(state.posting.error.is_some());
+		// Updating an existing post via apply_post must keep navigation_bytes in sync and enforce MAX_BYTES.
+		let Some(Command::CreatePost { request, .. }) = state.create_post(Id(20), "Title", "Body")
+		else {
+			panic!("forum post command expected");
+		};
+		let _ = state.navigation_bytes();
+		let mut tagged = channel(30, Some(Id(20)), 11);
+		tagged.tags = Some(Box::new(model::forum::Tags {
+			applied: vec![Id(1), Id(2)],
+			..Default::default()
+		}));
+		state.apply_post(Id(20), request, Ok(tagged.clone()));
+		assert!(state.posting.error.is_none());
+		assert_eq!(
+			state
+				.channel(Id(30))
+				.unwrap()
+				.tags
+				.as_ref()
+				.unwrap()
+				.applied,
+			vec![Id(1), Id(2)]
+		);
+		let cached = state.navigation_bytes();
+		state.invalidate_navigation();
+		assert_eq!(cached, state.navigation_bytes());
+		// Oversized tags on an existing post must be rejected instead of bypassing MAX_BYTES.
+		let Some(Command::CreatePost { request, .. }) = state.create_post(Id(20), "Title", "Body")
+		else {
+			panic!("forum post command expected");
+		};
+		let mut oversized = channel(30, Some(Id(20)), 11);
+		oversized.tags = Some(Box::new(model::forum::Tags {
+			applied: Vec::with_capacity(model::account::MAX_BYTES / size_of::<Id>() + 1),
+			..Default::default()
+		}));
+		state.apply_post(Id(20), request, Ok(oversized));
 		assert!(state.posting.error.is_some());
 	}
 }

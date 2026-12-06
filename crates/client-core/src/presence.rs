@@ -248,6 +248,16 @@ impl State {
 			{
 				continue;
 			}
+			let index = self
+				.direct_presences
+				.iter()
+				.position(|p| p.user == update.user);
+			let resolved = update.resolve(index.map(|i| &self.direct_presences[i]));
+			if !resolved.valid() || resolved.heap_bytes() > MAX_DIRECT_PRESENCE_BYTES {
+				self.direct_presence_lossy = true;
+				continue;
+			}
+			let mut channels_avatar_changed = false;
 			match &update.avatar {
 				Patch::Absent => {}
 				Patch::Null => {
@@ -256,6 +266,7 @@ impl State {
 							if recipient.id == update.user && recipient.avatar.is_some() {
 								recipient.avatar = None;
 								membership_changed = true;
+								channels_avatar_changed = true;
 							}
 						}
 					}
@@ -277,14 +288,15 @@ impl State {
 						}
 					}
 				}
-				Patch::Value(avatar) => {
+				Patch::Value(avatar) if model::valid_avatar_hash(avatar) => {
 					for channel in &mut self.channels {
 						for recipient in &mut channel.recipients {
 							if recipient.id == update.user
 								&& recipient.avatar.as_deref() != Some(avatar)
 							{
-								recipient.avatar = Some(avatar.clone());
+								recipient.avatar = Some(avatar.as_str().to_owned());
 								membership_changed = true;
+								channels_avatar_changed = true;
 							}
 						}
 					}
@@ -295,7 +307,7 @@ impl State {
 								&& member.user.id == update.user
 								&& member.user.avatar.as_deref() != Some(avatar)
 							{
-								member.user.avatar = Some(avatar.clone());
+								member.user.avatar = Some(avatar.as_str().to_owned());
 								membership_changed = true;
 								avatar_changed = true;
 							}
@@ -306,15 +318,10 @@ impl State {
 						}
 					}
 				}
+				Patch::Value(_) => {}
 			}
-			let index = self
-				.direct_presences
-				.iter()
-				.position(|p| p.user == update.user);
-			let resolved = update.resolve(index.map(|i| &self.direct_presences[i]));
-			if !resolved.valid() || resolved.heap_bytes() > MAX_DIRECT_PRESENCE_BYTES {
-				self.direct_presence_lossy = true;
-				continue;
+			if channels_avatar_changed {
+				self.navigation_index.bytes.set(None);
 			}
 			if !shared {
 				self.shared_presence_users.remove(&update.user);
@@ -489,11 +496,13 @@ impl State {
 			if let Some(update) = updates.iter().find(|update| update.user == row.user.id)
 				&& (row.status != update.status
 					|| row.custom_status != update.custom_status
-					|| row.activities != update.activities)
+					|| row.activities != update.activities
+					|| row.clients != update.clients)
 			{
 				row.status = update.status.clone();
 				row.custom_status = update.custom_status.clone();
 				row.activities = update.activities.clone();
+				row.clients = update.clients;
 				changed = true;
 			}
 		}
@@ -1291,7 +1300,34 @@ mod tests {
 			freshness: Freshness::Fresh,
 		});
 		assert_eq!(state.channels[0].recipients[0].avatar, None);
+		// Invalid avatar hashes and invalid presence records must not mutate avatars.
+		apply(
+			&mut state,
+			Event::DirectPresence(vec![Update {
+				user: Id(2),
+				avatar: Patch::Value("../traversal".into()),
+				status: Patch::Absent,
+				custom_status: Patch::Absent,
+				activities: Patch::Absent,
+				clients: Patch::Absent,
+			}]),
+		);
+		assert_eq!(state.channels[0].recipients[0].avatar, None);
 		let hash = "0123456789abcdef0123456789abcdef".to_string();
+		apply(
+			&mut state,
+			Event::DirectPresence(vec![Update {
+				user: Id(2),
+				avatar: Patch::Value(hash.clone()),
+				status: Patch::Value("not-a-valid-status".into()),
+				custom_status: Patch::Absent,
+				activities: Patch::Absent,
+				clients: Patch::Absent,
+			}]),
+		);
+		assert_eq!(state.channels[0].recipients[0].avatar, None);
+		// Warm cached navigation_bytes before mutating a recipient avatar, then replace the channel.
+		let _ = state.navigation_bytes();
 		apply(
 			&mut state,
 			Event::DirectPresence(vec![Update {
@@ -1307,6 +1343,8 @@ mod tests {
 			state.channels[0].recipients[0].avatar.as_deref(),
 			Some(hash.as_str())
 		);
+		let replacement = state.channels[0].clone();
+		apply(&mut state, Event::ChannelCreated(replacement));
 		if let Some(model::MemberSlot::Person(m)) =
 			state.members.as_ref().and_then(|l| l.slots[0].as_ref())
 		{
@@ -1333,6 +1371,28 @@ mod tests {
 		} else {
 			panic!("expected Person slot");
 		}
+	}
+
+	#[test]
+	fn member_presence_updates_client_platforms_even_when_status_is_unchanged() {
+		let mut state = state();
+		let mut next = update(2, Some("online"), None);
+		next.clients = ClientPlatforms {
+			mobile: true,
+			..Default::default()
+		};
+		apply(&mut state, event(vec![next]));
+		assert_eq!(
+			row(&state).clients,
+			ClientPlatforms {
+				mobile: true,
+				..Default::default()
+			}
+		);
+		let mut cleared = update(2, Some("online"), None);
+		cleared.clients = ClientPlatforms::default();
+		apply(&mut state, event(vec![cleared]));
+		assert_eq!(row(&state).clients, ClientPlatforms::default());
 	}
 
 	#[test]

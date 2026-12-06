@@ -13,6 +13,41 @@ use model::{
 const MAX_CHANNEL_REFERENCE_NAMES: usize = 64;
 const MAX_CHANNEL_REFERENCE_NAME_BYTES: usize = 8 * 1024;
 
+fn channel_overwrite_allows_manage_roles(
+	guild: &model::permissions::Guild,
+	user: Id,
+	overwrites: &[model::permissions::Overwrite],
+) -> bool {
+	let mut everyone = None;
+	let mut role_allow = 0u128;
+	let mut role_deny = 0u128;
+	let mut own = None;
+	let member_roles = guild
+		.member
+		.as_ref()
+		.map_or(&[][..], |member| member.roles.as_slice());
+	for row in overwrites {
+		match row.kind {
+			0 if row.id == guild.id => everyone = Some(row),
+			0 if member_roles.contains(&row.id) => {
+				role_allow |= row.allow;
+				role_deny |= row.deny;
+			}
+			1 if row.id == user => own = Some(row),
+			_ => {}
+		}
+	}
+	let mut bits = 0u128;
+	if let Some(row) = everyone {
+		bits = (bits & !row.deny) | row.allow;
+	}
+	bits = (bits & !role_deny) | role_allow;
+	if let Some(row) = own {
+		bits = (bits & !row.deny) | row.allow;
+	}
+	bits & MANAGE_ROLES != 0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Edit {
 	pub name: String,
@@ -436,21 +471,7 @@ impl State {
 		let Some(overwrites) = self.channel_permission_overwrites(guild_id, channel) else {
 			return false;
 		};
-		let elevated = overwrites.iter().any(|row| {
-			row.allow & MANAGE_ROLES != 0
-				&& match row.kind {
-					0 => {
-						row.id == guild.id
-							|| guild
-								.member
-								.as_ref()
-								.is_some_and(|m| m.roles.contains(&row.id))
-					}
-					1 => row.id == user,
-					_ => false,
-				}
-		});
-		if elevated {
+		if channel_overwrite_allows_manage_roles(guild, user, overwrites) {
 			return true;
 		}
 		let now = Self::permission_time();
@@ -518,23 +539,9 @@ impl State {
 		let channel_overwrites = self.channel_permission_overwrites(guild.id, channel);
 		// Discord permits guild/parent bits, or any bit when the actor has an
 		// applicable MANAGE_ROLES channel overwrite. Existing unknown bits stay intact.
-		let elevated = channel_overwrites.is_some_and(|rows| {
-			rows.iter().any(|row| {
-				row.allow & MANAGE_ROLES != 0
-					&& match row.kind {
-						0 => {
-							row.id == guild.id
-								|| guild
-									.member
-									.as_ref()
-									.is_some_and(|m| m.roles.contains(&row.id))
-						}
-						1 => row.id == user,
-						_ => false,
-					}
-			})
-		});
-		if elevated {
+		if channel_overwrites
+			.is_some_and(|rows| channel_overwrite_allows_manage_roles(guild, user, rows))
+		{
 			return true;
 		}
 		let now = Self::permission_time();
@@ -2239,6 +2246,20 @@ mod tests {
 				.is_some(),
 			"saving channel overwrites must succeed when loaded details grant MANAGE_ROLES"
 		);
+		// A higher-precedence member deny of MANAGE_ROLES must override a role allow.
+		state.cancel_channel_action();
+		let own = state.user.as_ref().unwrap().id;
+		let mut denied = before;
+		denied.overwrites.push(p::Overwrite {
+			id: own,
+			kind: 1,
+			allow: 0,
+			deny: p::MANAGE_ROLES,
+		});
+		let load = state.request_channel_action(Id(3), Action::Load).unwrap();
+		finish(&mut state, load, Ok(Outcome::Details(denied)));
+		assert!(!state.can_manage_channel_permissions(Id(3)));
+		assert!(!state.can_edit_channel_permission(Id(3), p::VIEW_CHANNEL));
 	}
 
 	#[test]
