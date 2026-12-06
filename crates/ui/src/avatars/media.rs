@@ -35,7 +35,7 @@ const IDLE_TEXTURES: Duration = Duration::from_secs(60);
 
 /// Scale `width`×`height` so the longer side is at most `edge`, never upscaling.
 pub fn fit_edge(width: u32, height: u32, edge: u32) -> (u32, u32) {
-	let longest = u64::from(width.max(height)).max(u64::from(edge));
+	let longest = u64::from(width.max(height)).max(u64::from(edge)).max(1);
 	(
 		(u64::from(width) * u64::from(edge) / longest).max(1) as u32,
 		(u64::from(height) * u64::from(edge) / longest).max(1) as u32,
@@ -822,12 +822,22 @@ impl MediaLibrary {
 			return;
 		}
 		let now = Instant::now();
-		let total: Duration = frames.iter().map(|(delay, _)| *delay).sum();
+		let total = frames
+			.iter()
+			.try_fold(Duration::ZERO, |acc, (delay, _)| acc.checked_add(*delay));
 		let frame_bytes = || frames.iter().map(|(_, image)| image.pixels().len() * 4);
 		let bytes = frame_bytes().sum::<usize>() + frame_bytes().max().unwrap_or(0);
 		let limit = size.longest() as usize;
-		if total.is_zero()
-			|| frames.len() > MAX_FRAMES
+		let Some(total) = total.filter(|total| !total.is_zero()) else {
+			slot.held.remove(index);
+			slot.learned = if video {
+				Learned::Unplayable
+			} else {
+				Learned::Still
+			};
+			return;
+		};
+		if frames.len() > MAX_FRAMES
 			|| bytes > lane.frame_bytes()
 			|| frames.iter().any(|(delay, image)| {
 				*delay < Duration::from_millis(20)
@@ -1282,7 +1292,8 @@ impl Avatars {
 			return false;
 		}
 		// Synced favorites without dimensions carry a 1×1 layout placeholder, not a size.
-		let native = (gif.width > 1 || gif.height > 1).then_some([gif.width, gif.height]);
+		let native = (gif.width > 0 && gif.height > 0 && (gif.width > 1 || gif.height > 1))
+			.then_some([gif.width, gif.height]);
 		let [width, height] = native.unwrap_or_default();
 		let media = model::EmbedMedia {
 			url: Some(gif.preview.clone()),

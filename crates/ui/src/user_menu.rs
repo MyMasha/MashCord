@@ -304,8 +304,8 @@ fn contents_inner(
 	}
 	if !user.webhook {
 		crate::profiles::copy_username_button(ui, state, user);
-		if let Some(guild) = state
-			.selected
+		if let Some(guild) = place
+			.channel(state)
 			.and_then(|id| state.channel(id).and_then(|channel| channel.guild))
 		{
 			roles_menu(ui, state, guild, user.id, action);
@@ -1180,5 +1180,67 @@ mod tests {
 			);
 			assert!(render(&mut view, &mut state, vec![]).0.is_empty());
 		}
+	}
+
+	#[test]
+	fn roles_menu_follows_row_place_not_selected_server() {
+		let mut state = test_support::demo_state();
+		let guild = state.guilds[0].id;
+		let guild_channel = state
+			.channels
+			.iter()
+			.find(|c| c.guild == Some(guild))
+			.unwrap()
+			.id;
+		let dm_channel = state
+			.channels
+			.iter()
+			.find(|c| c.guild.is_none() && c.kind == 1)
+			.unwrap()
+			.id;
+		let own = state.user.clone().unwrap();
+		state.selected = Some(guild_channel);
+		state.permissions.guilds.get_mut(&guild).unwrap().owner = Some(own.id);
+		state
+			.permissions
+			.guilds
+			.get_mut(&guild)
+			.unwrap()
+			.roles
+			.as_mut()
+			.unwrap()
+			.push(model::permissions::Role {
+				id: model::Id(777),
+				name: "Synthetic Role".into(),
+				color: 0,
+				secondary_color: None,
+				tertiary_color: None,
+				position: 1,
+				hoist: false,
+				managed: false,
+				bits: 0,
+			});
+		state.permissions.clear_cache();
+		assert!(!state.member_menu_roles(guild, own.id).is_empty());
+
+		let has_roles_item = |place: Place| {
+			let ctx = egui::Context::default();
+			let mut profile = crate::profiles::ProfileSession::default();
+			let mut action = None;
+			let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+				contents(ui, &state, &own, place, &mut profile, &mut action, None);
+			});
+			let mut text = Vec::new();
+			for shape in &output.shapes {
+				labels(&shape.shape, &mut text);
+			}
+			output.drop_without_applying_deltas();
+			let roles_label = crate::i18n::translate("user-menu-contents-roles");
+			text.iter().any(|(label, _)| label == &roles_label)
+		};
+
+		assert!(has_roles_item(Place::Open));
+		assert!(!has_roles_item(Place::Nowhere));
+		assert!(!has_roles_item(Place::Conversation(dm_channel)));
 	}
 }

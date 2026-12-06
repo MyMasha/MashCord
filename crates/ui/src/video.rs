@@ -230,7 +230,7 @@ impl VideoUi {
 	}
 	/// Shows a frame the desktop already uploaded (and converted) on the GPU.
 	pub fn show_frame(&mut self, texture: egui::load::SizedTexture) -> bool {
-		if self.active.is_none() {
+		if self.active.is_none() || texture.size.x <= 0.0 || texture.size.y <= 0.0 {
 			return false;
 		}
 		self.texture = Some(texture);
@@ -287,6 +287,7 @@ impl VideoUi {
 			|| width * height > MAX_FRAME_PIXELS
 			|| width.max(height) > ctx.input(|i| i.max_texture_side)
 			|| rgba.len() != width * height * 4
+			|| rgba.len() > POSTER_BUDGET
 		{
 			return false;
 		}
@@ -412,11 +413,13 @@ impl VideoUi {
 		}
 		if let Some(texture) = self.texture.filter(|_| active) {
 			let size = texture.size;
-			let scale = (stage.width() / size.x).min(stage.height() / size.y);
-			let image_rect = egui::Rect::from_center_size(stage.center(), size * scale);
-			egui::Image::new(egui::load::SizedTexture::new(texture.id, image_rect.size()))
-				.corner_radius(CORNER)
-				.paint_at(ui, image_rect);
+			if size.x > 0.0 && size.y > 0.0 {
+				let scale = (stage.width() / size.x).min(stage.height() / size.y);
+				let image_rect = egui::Rect::from_center_size(stage.center(), size * scale);
+				egui::Image::new(egui::load::SizedTexture::new(texture.id, image_rect.size()))
+					.corner_radius(CORNER)
+					.paint_at(ui, image_rect);
+			}
 		}
 		let hovered = response.hovered() || ui.rect_contains_pointer(stage);
 		let show_controls = active
@@ -602,7 +605,7 @@ impl VideoUi {
 			);
 			controls_focused |= seek.response.has_focus();
 			if let Some(pointer) = seek.response.hover_pos().filter(|_| can_seek) {
-				let at = f64::from((pointer.x - seek_rect.left()) / seek_rect.width())
+				let at = f64::from((pointer.x - seek_rect.left()) / seek_rect.width().max(1.0))
 					.clamp(0.0, 1.0)
 					* duration;
 				let galley = ui.painter().layout_no_wrap(
@@ -758,7 +761,8 @@ impl VideoUi {
 			response |= screen;
 			let speed_enabled =
 				crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::MediaPlaybackSpeed);
-			if !speed_enabled && (self.playback_speed - 1.0).abs() > 0.005 {
+			if !speed_enabled && (self.playback_speed - 1.0).abs() > 0.005 && self.command.is_none()
+			{
 				self.set_playback_speed(1.0);
 			}
 			let right_edge = if speed_enabled {
@@ -1384,6 +1388,17 @@ mod tests {
 		assert!(!video.posters.contains_key(&Id(4)));
 		assert!(!video.poster_seen.contains(&Id(3)));
 		assert!(video.poster_bytes <= POSTER_BUDGET);
+		// A poster larger than POSTER_BUDGET is rejected without evicting cached posters.
+		let huge = vec![7; 2048 * 1025 * 4];
+		assert!(!video.accept_poster(&ctx, Id(6), 2048, 1025, &huge));
+		assert!(video.posters.contains_key(&Id(5)));
+		assert!(video.poster_bytes <= POSTER_BUDGET);
+		// Zero-dimension GPU frames are rejected before painting.
+		video.active = Some((Id(1), Id(2), attachment));
+		assert!(!video.show_frame(egui::load::SizedTexture::new(
+			egui::TextureId::default(),
+			egui::vec2(0.0, 100.0),
+		)));
 	}
 
 	#[test]

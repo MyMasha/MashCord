@@ -127,7 +127,7 @@ pub(crate) fn backdrop(style: &NameStyle, galley: &Arc<Galley>, pos: Pos2) -> Ve
 			})
 			.collect::<Vec<_>>()
 	};
-	let glow = rgb(style.colors[0]);
+	let glow = rgb(style.colors.first().copied().unwrap_or(0));
 	let shadow = rgb(style.colors.get(1).copied().unwrap_or(0));
 	match style.effect {
 		// Faint, so the halo lifts the name without smearing its letters.

@@ -358,6 +358,7 @@ impl MessagingUi {
 				self.voice_popout_open = false;
 				self.voice_pip_dismissed_call = None;
 				self.voice_pip_drag_pos = None;
+				self.voice_stream_muted_ids.clear();
 				self.voice_stage.clear_call_ephemeral();
 			}
 		}
@@ -4291,7 +4292,16 @@ impl MessagingUi {
 					.on_hover_text("Watch Stream")
 					.clicked()
 				{
-					self.watch_request = Some(WatchRequest::Start(entry.participant.user));
+					if state
+						.voice
+						.active
+						.as_ref()
+						.is_some_and(|call| call.channel == entry.channel)
+					{
+						self.watch_request = Some(WatchRequest::Start(entry.participant.user));
+					} else {
+						self.stream_preview_watch = Some((entry.channel, entry.participant.user));
+					}
 				}
 			}
 		}
@@ -5372,17 +5382,19 @@ impl MessagingUi {
 			let has_picture = texture.is_some();
 			if let Some(texture) = texture {
 				let size = texture.resolution_vec2();
-				let scale = (rect.width() / size.x).min(rect.height() / size.y);
-				egui::Image::new(texture)
-					.uv(egui::Rect::from_min_max(
-						egui::pos2(1.0, 0.0),
-						egui::pos2(0.0, 1.0),
-					))
-					.corner_radius(12)
-					.paint_at(
-						ui,
-						egui::Rect::from_center_size(rect.center(), size * scale),
-					);
+				if size.x > 0.0 && size.y > 0.0 {
+					let scale = (rect.width() / size.x).min(rect.height() / size.y);
+					egui::Image::new(texture)
+						.uv(egui::Rect::from_min_max(
+							egui::pos2(1.0, 0.0),
+							egui::pos2(0.0, 1.0),
+						))
+						.corner_radius(12)
+						.paint_at(
+							ui,
+							egui::Rect::from_center_size(rect.center(), size * scale),
+						);
+				}
 			}
 			if !has_picture || self.camera_test_requested {
 				let center = if has_picture {
@@ -10730,14 +10742,19 @@ mod tests {
 		);
 		assert!(state.voice.active.is_some());
 
-		// 4. Call ending automatically closes the pop-out; logout closes pop-out while preserving
-		//    the device-level OpenStreamsInPopout preference.
+		// 4. Call ending automatically closes the pop-out and clears per-stream mutes; logout
+		//    closes pop-out while preserving the device-level OpenStreamsInPopout preference.
 		view.open_voice_popout();
+		view.voice_stream_muted_ids.insert(Id(3));
 		state.voice.active = None;
 		view.sync_voice_popout_state(&state);
 		assert!(
 			!view.voice_popout_open,
 			"ending the call must close the pop-out window"
+		);
+		assert!(
+			view.voice_stream_muted_ids.is_empty(),
+			"ending the call must clear per-stream muted IDs"
 		);
 
 		view.voice_popout_open = true;

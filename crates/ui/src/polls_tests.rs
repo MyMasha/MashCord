@@ -205,4 +205,10 @@ fn selection_preview_and_pending_cards_preserve_vote_actions() {
 	assert!(matches!(action, Some(Action::Vote(ids)) if ids.is_empty()));
 	let selection = cards.selection.as_ref().unwrap();
 	assert!(selection.2.is_empty() && !selection.3);
+	message.poll.as_mut().unwrap().expiry = Some(i128::MIN);
+	let (_, _, text) = card_frame(&ctx, &mut cards, &state, &message, 500.0, vec![]);
+	assert!(
+		text.iter().any(|(label, _)| label.contains("results")),
+		"expired poll renders ended state without overflow: {text:?}"
+	);
 }
