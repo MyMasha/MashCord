@@ -67,14 +67,14 @@ impl H264Decoder {
 	}
 	pub fn new_timed(sink: super::TimedLiveSink) -> Result<Self, &'static str> {
 		let runtime = Runtime::open()?;
-		let (transform, device, context, manager) = open_transform(true)?;
+		let opened = open_transform(true)?;
 		let mut decoder = Self {
-			transform,
+			transform: opened.transform,
 			own_output: None,
 			staging: None,
-			context,
-			_manager: manager,
-			device,
+			context: opened.context,
+			_manager: opened.manager,
+			device: opened.device,
 			_runtime: runtime,
 			sink,
 			pictures: 0,
@@ -108,11 +108,11 @@ impl H264Decoder {
 		self.context = None;
 		self._manager = None;
 		self.device = None;
-		let (transform, device, context, manager) = open_transform(false)?;
-		self.transform = transform;
-		self.device = device;
-		self.context = context;
-		self._manager = manager;
+		let opened = open_transform(false)?;
+		self.transform = opened.transform;
+		self.device = opened.device;
+		self.context = opened.context;
+		self._manager = opened.manager;
 		self.output = None;
 		self.provides_samples = false;
 		self.start_transform()
@@ -459,17 +459,14 @@ impl H264Decoder {
 	}
 }
 
-fn open_transform(
-	prefer_hardware: bool,
-) -> Result<
-	(
-		IMFTransform,
-		Option<ID3D11Device>,
-		Option<ID3D11DeviceContext>,
-		Option<IMFDXGIDeviceManager>,
-	),
-	&'static str,
-> {
+struct OpenedTransform {
+	transform: IMFTransform,
+	device: Option<ID3D11Device>,
+	context: Option<ID3D11DeviceContext>,
+	manager: Option<IMFDXGIDeviceManager>,
+}
+
+fn open_transform(prefer_hardware: bool) -> Result<OpenedTransform, &'static str> {
 	// SAFETY: Plain COM/Media Foundation calls on the thread that initialized the runtime.
 	unsafe {
 		let transform: IMFTransform =
@@ -494,7 +491,12 @@ fn open_transform(
 		transform
 			.SetInputType(0, &input, 0)
 			.map_err(|_| UNSUPPORTED)?;
-		Ok((transform, device, context, manager))
+		Ok(OpenedTransform {
+			transform,
+			device,
+			context,
+			manager,
+		})
 	}
 }
 
