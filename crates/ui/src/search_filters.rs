@@ -178,9 +178,16 @@ pub fn channels(state: &State) -> Vec<&Channel> {
 
 /// The filter being typed at the end of the query: its start, key and partial value.
 pub fn active_token(query: &str) -> Option<(usize, &'static str, &str)> {
-	for key in ["from", "mentions", "in", "has", "pinned", "during"] {
-		let prefix = format!("{key}:");
-		if let Some(start) = query.rfind(&prefix) {
+	const PREFIXES: [(&str, &str); 6] = [
+		("from", "from:"),
+		("mentions", "mentions:"),
+		("in", "in:"),
+		("has", "has:"),
+		("pinned", "pinned:"),
+		("during", "during:"),
+	];
+	for (key, prefix) in PREFIXES {
+		if let Some(start) = query.rfind(prefix) {
 			if start > 0 && !query[..start].ends_with(char::is_whitespace) {
 				continue;
 			}
@@ -262,10 +269,11 @@ impl Labels {
 		self.0.push((kind, label.to_owned(), id));
 	}
 	fn id(&self, kind: &str, label: &str) -> Option<Id> {
+		let needle = label.to_lowercase();
 		self.0
 			.iter()
 			.rev()
-			.find(|(k, l, _)| *k == kind && l.to_lowercase() == label.to_lowercase())
+			.find(|(k, l, _)| *k == kind && l.to_lowercase() == needle)
 			.map(|(_, _, id)| *id)
 	}
 	fn label(&self, kind: &str, id: Id) -> Option<&str> {
@@ -582,7 +590,9 @@ fn replace(query: &mut String, key: &str, value: &str, multi: bool) {
 		if !next.is_empty() {
 			next.push(' ');
 		}
-		next.push_str(&format!("{key}:{value}"));
+		next.push_str(key);
+		next.push(':');
+		next.push_str(value);
 	}
 	// Keep the draft subject to the same byte, character and filter-count limits.
 	if next.is_empty() || model::search_terms(&next).is_ok() {
@@ -594,17 +604,17 @@ fn heading(ui: &mut egui::Ui, name: &str, help: &str) {
 	design::section(ui, name, Some(help));
 }
 
-fn caption(query: &str, key: &str, names: &[(Id, &str)], placeholder: &str) -> String {
-	let values: Vec<_> = query
+fn caption<'a>(
+	query: &'a str,
+	key: &str,
+	mut find_name: impl FnMut(Id) -> Option<&'a str>,
+	placeholder: &str,
+) -> String {
+	let values: Vec<&'a str> = query
 		.split_whitespace()
 		.filter_map(|token| {
 			let (k, value) = token.split_once(':')?;
-			(k == key).then(|| {
-				names
-					.iter()
-					.find(|(id, _)| id.to_string() == value)
-					.map_or_else(|| value.to_owned(), |(_, name)| (*name).to_owned())
-			})
+			(k == key).then(|| numeric(value).and_then(&mut find_name).unwrap_or(value))
 		})
 		.collect();
 	if values.is_empty() {
@@ -628,10 +638,12 @@ fn user_picker(
 		.selected_text(caption(
 			query,
 			key,
-			&users
-				.iter()
-				.map(|user| (user.id, user.name.as_str()))
-				.collect::<Vec<_>>(),
+			|target| {
+				users
+					.iter()
+					.find(|user| user.id == target)
+					.map(|u| u.name.as_str())
+			},
 			&crate::i18n::translate("search-filters-user-picker-choose-a-user"),
 		))
 		.show_ui(ui, |ui| {
@@ -643,10 +655,11 @@ fn user_picker(
 						"search-filters-user-picker-search-users",
 					)),
 			);
+			let needle = needle.to_lowercase();
 			let mut count = 0;
 			for user in users
 				.iter()
-				.filter(|user| user.name.to_lowercase().contains(&needle.to_lowercase()))
+				.filter(|user| needle.is_empty() || user.name.to_lowercase().contains(&needle))
 			{
 				count += 1;
 				let id = user.id.to_string();
@@ -674,10 +687,12 @@ fn channel_picker(
 		.selected_text(caption(
 			query,
 			"in",
-			&channels
-				.iter()
-				.map(|channel| (channel.id, channel.name.as_str()))
-				.collect::<Vec<_>>(),
+			|target| {
+				channels
+					.iter()
+					.find(|channel| channel.id == target)
+					.map(|c| c.name.as_str())
+			},
 			&crate::i18n::translate("search-filters-channel-picker-choose-a-channel"),
 		))
 		.show_ui(ui, |ui| {
@@ -696,7 +711,9 @@ fn channel_picker(
 				.show(ui, |ui| {
 					for channel in channels
 						.iter()
-						.filter(|channel| channel.name.to_lowercase().contains(&needle))
+						.filter(|channel| {
+							needle.is_empty() || channel.name.to_lowercase().contains(&needle)
+						})
 						.take(100)
 					{
 						count += 1;
@@ -727,16 +744,17 @@ fn choices(
 		.selected_text(caption(
 			query,
 			key,
-			&[],
+			|_| None,
 			&crate::i18n::translate_if_key(placeholder),
 		))
 		.show_ui(ui, |ui| {
 			if !multi
 				&& ui
 					.selectable_label(
-						!query
-							.split_whitespace()
-							.any(|t| t.starts_with(&format!("{key}:"))),
+						!query.split_whitespace().any(|t| {
+							t.strip_prefix(key)
+								.is_some_and(|rest| rest.starts_with(':'))
+						}),
 						crate::i18n::translate("search-filters-choices-any"),
 					)
 					.clicked()
@@ -1002,7 +1020,7 @@ impl Draft {
 				if !query.is_empty() {
 					query.push(' ');
 				}
-				query.push_str(&format!("{key}:{id}"));
+				let _ = std::fmt::Write::write_fmt(&mut query, format_args!("{key}:{id}"));
 			}
 		}
 		if !query.is_empty() {

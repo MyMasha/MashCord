@@ -297,18 +297,13 @@ fn row(
 			egui::Layout::left_to_right(egui::Align::Center),
 			|ui| {
 				ui.label(action.label());
-				if action.is_global() && bindings.global_enabled {
-					ui.label(
-						RichText::new(crate::i18n::translate("keybinds-row-global"))
-							.size(10.0)
-							.color(colors.accent),
-					);
-				}
-				if let Some(msg) = &conflict_text {
-					let text_color = colors.danger.gamma_multiply(fade_alpha);
-					ui.add_space(6.0);
-					ui.label(RichText::new(msg).size(11.0).color(text_color));
-				}
+				row_badges(
+					ui,
+					&colors,
+					action.is_global() && bindings.global_enabled,
+					conflict_text.as_deref(),
+					fade_alpha,
+				);
 			},
 		);
 		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -317,19 +312,51 @@ fn row(
 				if *capturing == Some(target) {
 					*capturing = None;
 				}
-				ui.data_mut(|data| {
-					data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-				});
+				clear_conflict_notice(ui);
 			}
 			if shortcut_button(ui, bindings.chord(action), active, blink_factor).clicked() {
-				*capturing = Some(target);
-				ui.data_mut(|data| {
-					data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-					data.insert_temp(capture_started_id(), CaptureStarted);
-				});
+				begin_capture(ui, capturing, target);
 			}
 		});
 	});
+}
+
+fn clear_conflict_notice(ui: &egui::Ui) {
+	ui.data_mut(|data| {
+		data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
+	});
+}
+
+fn begin_capture(ui: &egui::Ui, capturing: &mut Option<CaptureTarget>, target: CaptureTarget) {
+	*capturing = Some(target);
+	ui.data_mut(|data| {
+		data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
+		data.insert_temp(capture_started_id(), CaptureStarted);
+	});
+}
+
+fn row_badges(
+	ui: &mut egui::Ui,
+	colors: &design::Palette,
+	show_global: bool,
+	conflict_text: Option<&str>,
+	fade_alpha: f32,
+) {
+	if show_global {
+		ui.label(
+			RichText::new(crate::i18n::translate("keybinds-row-global"))
+				.size(10.0)
+				.color(colors.accent),
+		);
+	}
+	if let Some(msg) = conflict_text {
+		ui.add_space(6.0);
+		ui.label(
+			RichText::new(msg)
+				.size(11.0)
+				.color(colors.danger.gamma_multiply(fade_alpha)),
+		);
+	}
 }
 
 /// Final card: extra bindings the user adds on top of the fixed rows above.
@@ -373,9 +400,7 @@ fn custom_section(
 						action: KeybindAction::ALL[0],
 						chord: KeyChord::new("", 0),
 					});
-					ui.data_mut(|data| {
-						data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-					});
+					clear_conflict_notice(ui);
 				}
 			});
 			remove
@@ -390,9 +415,7 @@ fn custom_section(
 			}
 			other => other,
 		};
-		ui.data_mut(|data| {
-			data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-		});
+		clear_conflict_notice(ui);
 	}
 }
 
@@ -427,18 +450,13 @@ fn custom_row(
 							);
 						}
 					});
-				if action.is_global() && bindings.global_enabled {
-					ui.label(
-						RichText::new(crate::i18n::translate("keybinds-row-global"))
-							.size(10.0)
-							.color(colors.accent),
-					);
-				}
-				if let Some(msg) = &conflict_text {
-					let text_color = colors.danger.gamma_multiply(fade_alpha);
-					ui.add_space(6.0);
-					ui.label(RichText::new(msg).size(11.0).color(text_color));
-				}
+				row_badges(
+					ui,
+					&colors,
+					action.is_global() && bindings.global_enabled,
+					conflict_text.as_deref(),
+					fade_alpha,
+				);
 			},
 		);
 		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -448,11 +466,7 @@ fn custom_row(
 				remove = true;
 			}
 			if shortcut_button(ui, &bindings.custom[index].chord, active, blink_factor).clicked() {
-				*capturing = Some(target);
-				ui.data_mut(|data| {
-					data.remove_temp::<ConflictNotice>(egui::Id::unique("keybind_conflict"));
-					data.insert_temp(capture_started_id(), CaptureStarted);
-				});
+				begin_capture(ui, capturing, target);
 			}
 		});
 	});
@@ -654,19 +668,18 @@ fn shortcut_button(
 	}
 
 	let font = egui::FontId::new(11.0, design::medium_family(ui.ctx()));
-	let labels = chord_parts(chord);
-	let widths: Vec<f32> = labels
-		.iter()
+	let galleys: Vec<_> = chord_parts(chord)
+		.into_iter()
 		.map(|label| {
 			ui.painter()
-				.layout_no_wrap(label.clone(), font.clone(), colors.text_strong)
-				.size()
-				.x + 14.0
+				.layout_no_wrap(label, font.clone(), colors.text_strong)
 		})
 		.collect();
-	let total = widths.iter().sum::<f32>() + (widths.len().saturating_sub(1) as f32 * 4.0);
+	let total = galleys.iter().map(|g| g.size().x + 14.0).sum::<f32>()
+		+ (galleys.len().saturating_sub(1) as f32 * 4.0);
 	let mut x = rect.center().x - total * 0.5;
-	for (label, width) in labels.iter().zip(widths) {
+	for galley in galleys {
+		let width = galley.size().x + 14.0;
 		let key_rect = egui::Rect::from_min_size(
 			egui::pos2(x, rect.center().y - 12.0),
 			egui::vec2(width, 24.0),
@@ -687,9 +700,6 @@ fn shortcut_button(
 			egui::Stroke::new(1.0, colors.border),
 			egui::StrokeKind::Inside,
 		);
-		let galley = ui
-			.painter()
-			.layout_no_wrap(label.clone(), font.clone(), colors.text_strong);
 		ui.painter().galley(
 			face.center() - galley.size() * 0.5,
 			galley,

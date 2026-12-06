@@ -397,79 +397,59 @@ pub fn apply_text_replace(text: &str, rules: &[(String, String)]) -> String {
 	out
 }
 
-/// Renders the 1-click SilentMessageToggle composer button (`>= 24px` hitbox).
-pub(crate) fn silent_toggle_button(ui: &mut egui::Ui, active: bool) -> Response {
+fn toggle_icon_button(
+	ui: &mut egui::Ui,
+	active: bool,
+	tooltip: &str,
+	paint_glyph: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> Response {
 	let colors = design::palette(ui);
 	let size = 28.0_f32.max(icons::MIN_BUTTON_SIZE);
 	let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+	let hot = response.hovered() || response.has_focus();
 	if active {
-		let fill = if response.hovered() || response.has_focus() {
-			colors.accent.gamma_multiply(0.28)
-		} else {
-			colors.accent.gamma_multiply(0.18)
-		};
+		let fill = colors.accent.gamma_multiply(if hot { 0.28 } else { 0.18 });
 		ui.painter().rect_filled(rect, 6, fill);
-	} else if response.hovered() || response.has_focus() {
+	} else if hot {
 		ui.painter().rect_filled(rect, 6, colors.hover);
 	}
 	let color = if !ui.is_enabled() {
 		colors.muted.gamma_multiply(0.5)
 	} else if active {
 		colors.accent
-	} else if response.hovered() || response.has_focus() {
+	} else if hot {
 		colors.text_strong
 	} else {
 		colors.muted
 	};
 	let glyph_rect =
 		Rect::from_center_size(rect.center(), Vec2::splat(icons::button_glyph_size(size)));
-	icons::paint(ui.painter(), icons::Icon::Bell, glyph_rect, color);
-	if active {
-		ui.painter().line_segment(
-			[
-				glyph_rect.left_bottom() + Vec2::new(2.0, -2.0),
-				glyph_rect.right_top() + Vec2::new(-2.0, 2.0),
-			],
-			Stroke::new(1.75, color),
-		);
-	}
+	paint_glyph(ui.painter(), glyph_rect, color);
 	response.widget_info(|| {
-		egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, SILENT_TOOLTIP)
+		egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, tooltip)
 	});
-	response.on_hover_text(SILENT_TOOLTIP)
+	response.on_hover_text(tooltip)
+}
+
+/// Renders the 1-click SilentMessageToggle composer button (`>= 24px` hitbox).
+pub(crate) fn silent_toggle_button(ui: &mut egui::Ui, active: bool) -> Response {
+	toggle_icon_button(ui, active, SILENT_TOOLTIP, |painter, glyph_rect, color| {
+		icons::paint(painter, icons::Icon::Bell, glyph_rect, color);
+		if active {
+			painter.line_segment(
+				[
+					glyph_rect.left_bottom() + Vec2::new(2.0, -2.0),
+					glyph_rect.right_top() + Vec2::new(-2.0, 2.0),
+				],
+				Stroke::new(1.75, color),
+			);
+		}
+	})
 }
 
 /// Renders the 1-click PreviewMessage eye toggle button (`>= 24px` hitbox).
 pub(crate) fn preview_toggle_button(ui: &mut egui::Ui, active: bool) -> Response {
-	let colors = design::palette(ui);
-	let size = 28.0_f32.max(icons::MIN_BUTTON_SIZE);
-	let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-	if active {
-		let fill = if response.hovered() || response.has_focus() {
-			colors.accent.gamma_multiply(0.28)
-		} else {
-			colors.accent.gamma_multiply(0.18)
-		};
-		ui.painter().rect_filled(rect, 6, fill);
-	} else if response.hovered() || response.has_focus() {
-		ui.painter().rect_filled(rect, 6, colors.hover);
-	}
-	let color = if !ui.is_enabled() {
-		colors.muted.gamma_multiply(0.5)
-	} else if active {
-		colors.accent
-	} else if response.hovered() || response.has_focus() {
-		colors.text_strong
-	} else {
-		colors.muted
-	};
-	let glyph_rect =
-		Rect::from_center_size(rect.center(), Vec2::splat(icons::button_glyph_size(size)));
-	paint_eye_glyph(ui.painter(), glyph_rect, color);
-	response.widget_info(|| {
-		egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, PREVIEW_TOOLTIP)
-	});
-	response.on_hover_text(PREVIEW_TOOLTIP)
+	toggle_icon_button(ui, active, PREVIEW_TOOLTIP, paint_eye_glyph)
 }
 
 /// Renders the composer character counter, honoring [`PowerModuleId::PermanentCharCounter`]
@@ -506,7 +486,7 @@ pub(crate) fn char_counter_label(
 		};
 		ui.add(
 			egui::Label::new(
-				RichText::new(format!("{}", hard_limit.saturating_sub(count)))
+				RichText::new(hard_limit.saturating_sub(count).to_string())
 					.size(11.0)
 					.color(color),
 			)

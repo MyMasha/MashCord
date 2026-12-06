@@ -121,13 +121,10 @@ pub fn collect_unreads(state: &State) -> Vec<UnreadEntry> {
 		if !unread {
 			continue;
 		}
-		let guild_name = channel.guild.and_then(|gid| {
-			state
-				.guilds
-				.iter()
-				.find(|g| g.id == gid)
-				.map(|g| g.name.clone())
-		});
+		let guild_name = channel
+			.guild
+			.and_then(|gid| state.guild(gid))
+			.map(|g| g.name.clone());
 		entries.push(UnreadEntry {
 			channel_id: channel.id,
 			guild_id: channel.guild,
@@ -154,7 +151,7 @@ pub fn collect_mentions(state: &State) -> Vec<MentionEntry> {
 	let Some(me_id) = state.user.as_ref().map(|u| u.id) else {
 		return Vec::new();
 	};
-	let mut seen = BTreeSet::new();
+	let mut seen = std::collections::HashSet::new();
 	let mut mentions = Vec::new();
 	for message in state.loaded_messages() {
 		let hits_me = message.mention_everyone || message.mentions.iter().any(|u| u.id == me_id);
@@ -166,7 +163,7 @@ pub fn collect_mentions(state: &State) -> Vec<MentionEntry> {
 		let channel_label = match channel {
 			Some(c) if c.guild.is_some() => {
 				let guild_name = guild_id
-					.and_then(|gid| state.guilds.iter().find(|g| g.id == gid))
+					.and_then(|gid| state.guild(gid))
 					.map(|g| g.name.as_str());
 				match guild_name {
 					Some(gname) => format!("#{} · {gname}", state.conversation_name(c)),
@@ -232,6 +229,8 @@ pub struct InboxPopout {
 	bookmarks_revision: u64,
 	editing_note: Option<(Id, String)>,
 	pending_mutations: Vec<BookmarkMutation>,
+	unreads_cache: Option<(u64, u64, Vec<UnreadEntry>)>,
+	mentions_cache: Option<(u64, u64, Vec<MentionEntry>)>,
 }
 
 impl InboxPopout {
@@ -239,12 +238,16 @@ impl InboxPopout {
 		self.open = !self.open;
 		if !self.open {
 			self.editing_note = None;
+			self.unreads_cache = None;
+			self.mentions_cache = None;
 		}
 	}
 
 	pub fn close(&mut self) {
 		self.open = false;
 		self.editing_note = None;
+		self.unreads_cache = None;
+		self.mentions_cache = None;
 	}
 
 	pub fn bookmarks(&self) -> &[MessageBookmark] {
@@ -416,8 +419,29 @@ impl InboxPopout {
 			.max(bounds.left());
 		let y = (anchor.bottom() + 8.0).min(bounds.bottom() - 120.0);
 
-		let unreads = collect_unreads(state);
-		let mentions = collect_mentions(state);
+		let rail_rev = state.rail_revision();
+		if !self
+			.unreads_cache
+			.as_ref()
+			.is_some_and(|(g, r, _)| *g == state.generation && *r == rail_rev)
+		{
+			self.unreads_cache = Some((state.generation, rail_rev, collect_unreads(state)));
+		}
+		if !self
+			.mentions_cache
+			.as_ref()
+			.is_some_and(|(g, r, _)| *g == state.generation && *r == state.revision)
+		{
+			self.mentions_cache = Some((state.generation, state.revision, collect_mentions(state)));
+		}
+		let unreads = self
+			.unreads_cache
+			.as_ref()
+			.map_or(&[][..], |(_, _, entries)| entries.as_slice());
+		let mentions = self
+			.mentions_cache
+			.as_ref()
+			.map_or(&[][..], |(_, _, entries)| entries.as_slice());
 		let unread_count = unreads.len();
 		let mention_count = mentions.len();
 		let saved_count = self.bookmarks.len();
@@ -597,7 +621,7 @@ impl InboxPopout {
 												.auto_shrink([false, true])
 												.show(ui, |ui| {
 													ui.spacing_mut().item_spacing.y = 6.0;
-													for entry in &unreads {
+													for entry in unreads {
 														Self::unread_row(
 															ui,
 															entry,
@@ -631,7 +655,7 @@ impl InboxPopout {
 												.auto_shrink([false, true])
 												.show(ui, |ui| {
 													ui.spacing_mut().item_spacing.y = 8.0;
-													for entry in &mentions {
+													for entry in mentions {
 														Self::mention_card(
 															ui,
 															entry,
@@ -672,12 +696,26 @@ impl InboxPopout {
 											);
 										});
 										ui.add_space(8.0);
-										let filtered: Vec<MessageBookmark> = self
-											.filtered_bookmarks()
-											.into_iter()
-											.cloned()
+										let query = self.saved_query.trim();
+										let query_lower =
+											(!query.is_empty()).then(|| query.to_lowercase());
+										let filtered_indices: Vec<usize> = self
+											.bookmarks
+											.iter()
+											.enumerate()
+											.filter(|(_, b)| {
+												query_lower.as_deref().is_none_or(|q| {
+													b.author_name.to_lowercase().contains(q)
+														|| b.channel_name.to_lowercase().contains(q)
+														|| b.excerpt.to_lowercase().contains(q) || b
+														.reminder_note
+														.to_lowercase()
+														.contains(q)
+												})
+											})
+											.map(|(i, _)| i)
 											.collect();
-										if filtered.is_empty() {
+										if filtered_indices.is_empty() {
 											let (title, body) = if self.bookmarks.is_empty() {
 												(
 													"No saved messages yet",
@@ -697,10 +735,11 @@ impl InboxPopout {
 												.auto_shrink([false, true])
 												.show(ui, |ui| {
 													ui.spacing_mut().item_spacing.y = 8.0;
-													for bookmark in &filtered {
-														self.bookmark_card(
+													for idx in filtered_indices {
+														Self::bookmark_card(
 															ui,
-															bookmark,
+															&mut self.editing_note,
+															&self.bookmarks[idx],
 															&mut navigation,
 															&mut remove_bookmark_id,
 															&mut save_note,
@@ -932,16 +971,15 @@ impl InboxPopout {
 	}
 
 	fn bookmark_card(
-		&mut self,
 		ui: &mut egui::Ui,
+		editing_note: &mut Option<(Id, String)>,
 		bookmark: &MessageBookmark,
 		navigation: &mut Option<InboxNavigation>,
 		remove_bookmark_id: &mut Option<Id>,
 		save_note: &mut Option<(Id, String)>,
 	) {
 		let colors = design::palette(ui);
-		let is_editing = self
-			.editing_note
+		let is_editing = editing_note
 			.as_ref()
 			.is_some_and(|(id, _)| *id == bookmark.message_id);
 		ui.push_id(("inbox-bookmark", bookmark.message_id), |ui| {
@@ -982,7 +1020,7 @@ impl InboxPopout {
 					if is_editing {
 						ui.add_space(6.0);
 						let mut cancel_edit = false;
-						if let Some((_, draft)) = &mut self.editing_note {
+						if let Some((_, draft)) = editing_note {
 							let edit = ui.add(
 								egui::TextEdit::singleline(draft)
 									.hint_text("Reminder note (max 256 bytes)...")
@@ -1021,7 +1059,7 @@ impl InboxPopout {
 							});
 						}
 						if cancel_edit {
-							self.editing_note = None;
+							*editing_note = None;
 						}
 					} else if !bookmark.reminder_note.is_empty() {
 						ui.add_space(4.0);
@@ -1073,7 +1111,7 @@ impl InboxPopout {
 							.min_size(egui::vec2(66.0, 24.0)),
 						);
 						if note_btn.clicked() {
-							self.editing_note =
+							*editing_note =
 								Some((bookmark.message_id, bookmark.reminder_note.clone()));
 						}
 						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

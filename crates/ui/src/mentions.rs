@@ -184,7 +184,7 @@ pub fn known_users(state: &State, channel: Id) -> Vec<User> {
 	if let Some(owner) = &state.user {
 		add(owner);
 	}
-	if let Some(channel) = state.channels.iter().find(|c| c.id == channel) {
+	if let Some(channel) = state.channel(channel) {
 		for user in &channel.recipients {
 			add(user);
 		}

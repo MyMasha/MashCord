@@ -435,11 +435,9 @@ impl MessagingUi {
 								.selected_text(self.settings.page.label(self.language))
 								.width(ui.available_width())
 								.show_ui(ui, |ui| {
+									let query = self.settings.query.to_lowercase();
 									for page in Page::ALL {
-										if page.matches(
-											&self.settings.query.to_lowercase(),
-											self.language,
-										) {
+										if page.matches(&query, self.language) {
 											ui.selectable_value(
 												&mut self.settings.page,
 												page,

@@ -4,11 +4,21 @@ use client_core::{Command, State, channel_list::Change};
 use egui::RichText;
 use model::{Channel, Id};
 
+use std::collections::HashMap;
+
+struct CachedGroups {
+	guild: Id,
+	revision: u64,
+	query: String,
+	groups: Vec<(Option<Id>, Vec<Id>)>,
+}
+
 #[derive(Default)]
 pub(super) struct ChannelBrowser {
 	guild: Option<Id>,
 	generation: u64,
 	query: String,
+	cache: Option<CachedGroups>,
 }
 
 impl ChannelBrowser {
@@ -16,6 +26,7 @@ impl ChannelBrowser {
 		self.guild = Some(guild);
 		self.generation = state.generation;
 		self.query.clear();
+		self.cache = None;
 	}
 
 	pub fn show(
@@ -72,10 +83,25 @@ impl ChannelBrowser {
 					}));
 				}
 			});
+			let revision = state.channel_list_revision();
+			let cached = self.cache.as_ref().is_some_and(|cache| {
+				cache.guild == guild && cache.revision == revision && cache.query == self.query
+			});
+			if !cached {
+				self.cache = Some(CachedGroups {
+					guild,
+					revision,
+					query: self.query.clone(),
+					groups: groups(state, guild, &self.query),
+				});
+			}
 			body.scroll(220.0, |ui| {
 				ui.add_enabled_ui(enabled, |ui| {
-					for (category, channels) in groups(state, guild, &self.query) {
-						if let Some(category) = category
+					let Some(cache) = self.cache.as_ref() else {
+						return;
+					};
+					for (category_id, channels) in &cache.groups {
+						if let Some(category) = category_id.and_then(|id| state.channel(id))
 							&& let Some(listed) = category_row(ui, state, category)
 						{
 							change = Some(Change::List {
@@ -83,8 +109,10 @@ impl ChannelBrowser {
 								listed,
 							});
 						}
-						for channel in channels {
-							if let Some(listed) = channel_row(ui, state, channel) {
+						for &channel_id in channels {
+							if let Some(channel) = state.channel(channel_id)
+								&& let Some(listed) = channel_row(ui, state, channel)
+							{
 								change = Some(Change::List {
 									channel: channel.id,
 									listed,
@@ -108,48 +136,60 @@ impl ChannelBrowser {
 
 /// Viewable channels grouped like the sidebar: uncategorized first, then each category. A
 /// query keeps matching channels and categories whose name matches.
-fn groups<'a>(
-	state: &'a State,
-	guild: Id,
-	query: &str,
-) -> Vec<(Option<&'a Channel>, Vec<&'a Channel>)> {
-	let query = query.trim().to_lowercase();
+fn groups(state: &State, guild: Id, query: &str) -> Vec<(Option<Id>, Vec<Id>)> {
+	let query = query.trim();
+	let query_lower = (!query.is_empty()).then(|| query.to_lowercase());
 	let rank = |c: &&Channel| (matches!(c.kind, 2 | 13), c.position, c.id);
-	let mut categories: Vec<_> = state
-		.channels
-		.iter()
-		.filter(|c| c.guild == Some(guild) && c.kind == 4 && state.can_view(c.id))
-		.collect();
-	categories.sort_unstable_by_key(|c| (c.position, c.id));
-	let matches = |c: &Channel| query.is_empty() || c.name.to_lowercase().contains(&query);
-	let children = |parent: Option<Id>, all: bool| {
-		let mut list: Vec<_> = state
-			.channels
-			.iter()
-			.filter(|c| {
-				c.guild == Some(guild)
-					&& !matches!(c.kind, 4 | 10..=12)
-					&& state.can_view(c.id)
-					&& match parent {
-						Some(parent) => c.parent_id == Some(parent),
-						None => c
-							.parent_id
-							.is_none_or(|id| !categories.iter().any(|cat| cat.id == id)),
-					} && (all || matches(c))
-			})
-			.collect();
-		list.sort_unstable_by_key(rank);
-		list
+	let matches = |c: &Channel| {
+		query_lower
+			.as_deref()
+			.is_none_or(|needle| c.name.to_lowercase().contains(needle))
 	};
-	let mut groups = vec![(None, children(None, false))];
-	for category in &categories {
-		let list = children(Some(category.id), matches(category));
-		if !list.is_empty() || matches(category) {
-			groups.push((Some(*category), list));
+	let mut categories: Vec<&Channel> = Vec::new();
+	let mut children: Vec<&Channel> = Vec::new();
+	for c in &state.channels {
+		if c.guild != Some(guild) || !state.can_view(c.id) {
+			continue;
+		}
+		if c.kind == 4 {
+			categories.push(c);
+		} else if !matches!(c.kind, 10..=12) {
+			children.push(c);
 		}
 	}
-	groups.retain(|(category, list)| category.is_some() || !list.is_empty());
-	groups
+	categories.sort_unstable_by_key(|c| (c.position, c.id));
+	let mut cat_index: HashMap<Id, usize> = HashMap::with_capacity(categories.len());
+	let mut cat_matches: Vec<bool> = Vec::with_capacity(categories.len());
+	for (idx, category) in categories.iter().enumerate() {
+		cat_index.insert(category.id, idx);
+		cat_matches.push(matches(category));
+	}
+	let mut uncategorized: Vec<&Channel> = Vec::new();
+	let mut buckets: Vec<Vec<&Channel>> = vec![Vec::new(); categories.len()];
+	for channel in children {
+		if let Some(idx) = channel
+			.parent_id
+			.and_then(|parent| cat_index.get(&parent).copied())
+		{
+			if cat_matches[idx] || matches(channel) {
+				buckets[idx].push(channel);
+			}
+		} else if matches(channel) {
+			uncategorized.push(channel);
+		}
+	}
+	let mut result = Vec::with_capacity(categories.len() + usize::from(!uncategorized.is_empty()));
+	if !uncategorized.is_empty() {
+		uncategorized.sort_unstable_by_key(rank);
+		result.push((None, uncategorized.into_iter().map(|c| c.id).collect()));
+	}
+	for ((category, matched), mut list) in categories.into_iter().zip(cat_matches).zip(buckets) {
+		if !list.is_empty() || matched {
+			list.sort_unstable_by_key(rank);
+			result.push((Some(category.id), list.into_iter().map(|c| c.id).collect()));
+		}
+	}
+	result
 }
 
 fn checkbox(ui: &egui::Ui, rect: egui::Rect, on: bool) {

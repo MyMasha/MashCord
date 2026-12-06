@@ -1237,7 +1237,7 @@ impl MessagingUi {
 					ui.set_clip_rect(clip);
 					match *item {
 						Item::Server(id) => {
-							if let Some(guild) = state.guilds.iter().find(|g| g.id == id) {
+							if let Some(guild) = state.guild(id) {
 								self.avatars
 									.show_guild_sized(ui, guild, false, state.demo, RAIL_TILE);
 							}

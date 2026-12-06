@@ -1202,7 +1202,7 @@ impl MessagingUi {
 							inner.spacing_mut().item_spacing.x = if dm_list { 12.0 } else { 6.0 };
 							let mut glyph = None;
 							if channel.guild.is_none() {
-								if channel.kind == 3 {
+								let dm_avatar = if channel.kind == 3 {
 									let avatar = self
 										.avatars
 										.show_group(&mut inner, channel, 32.0, state.demo);
@@ -1223,24 +1223,7 @@ impl MessagingUi {
 											shortcuts_available,
 										),
 									);
-									if enabled {
-										self.preload.conversation(&avatar, || Some(channel.id));
-									}
-									if enabled && avatar.clicked() {
-										if ui.input(|i| i.modifiers.shift)
-											&& self
-												.power_modules
-												.is_enabled(model::PowerModuleId::DualChat)
-										{
-											self.split_view.open(
-												channel.id,
-												crate::split_view::SplitKind::DualChat,
-												state.generation,
-											);
-										} else {
-											selected = Some(channel.id);
-										}
-									}
+									Some(avatar)
 								} else if let Some(user) = channel.recipients.first() {
 									let avatar =
 										self.avatars.show(&mut inner, user, 32.0, state.demo);
@@ -1283,8 +1266,14 @@ impl MessagingUi {
 											)),
 										);
 									}
-									// The avatar is part of the row: clicking it opens the conversation,
-									// the profile stays behind the context menu and the header avatar.
+									Some(avatar)
+								} else {
+									design::avatar(&mut inner, &channel.name, 32.0);
+									None
+								};
+								// The avatar is part of the row: clicking it opens the conversation,
+								// the profile stays behind the context menu and the header avatar.
+								if let Some(avatar) = dm_avatar {
 									if enabled {
 										self.preload.conversation(&avatar, || Some(channel.id));
 									}
@@ -1303,8 +1292,6 @@ impl MessagingUi {
 											selected = Some(channel.id);
 										}
 									}
-								} else {
-									design::avatar(&mut inner, &channel.name, 32.0);
 								}
 							} else if !nested {
 								let icon = match channel.kind {

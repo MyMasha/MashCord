@@ -108,14 +108,16 @@ impl ThreadCreateUi {
 		.show(ctx, |d| {
 			d.content(|ui| {
 				let label = dialog::label(ui, "thread-create-show-thread-name");
-				dialog::input(
+				let input = dialog::input(
 					ui,
 					egui::TextEdit::singleline(&mut request.name)
 						.align(egui::Align2::LEFT_CENTER)
 						.char_limit(100),
 				)
 				.labelled_by(label.id);
-				request.name.shrink_to_fit();
+				if input.changed() {
+					request.name.shrink_to_fit();
+				}
 				if let Some(error) = state
 					.channel_action_status(channel)
 					.filter(|_| !state.channel_action_succeeded(channel))
