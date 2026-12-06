@@ -135,6 +135,7 @@ pub async fn run(
 ) {
 	let (enabled, custom_requests, registered) = sharing;
 	let registered = &registered;
+	let invite_count = std::sync::atomic::AtomicU64::new(0);
 	run_enabled(enabled, &activity, &report, &ctx, || async {
 		let _clear = ClearCurrent(&registered.current);
 		let service = Service {
@@ -152,7 +153,7 @@ pub async fn run(
 		let listener = listen(
 			&detected_send,
 			&detected_report_send,
-			&invites,
+			(&invites, &invite_count),
 			&ctx,
 			&user,
 			&service,
@@ -256,7 +257,10 @@ impl Drop for Abort {
 async fn listen<A: Applications>(
 	activity: &watch::Sender<Option<Activity>>,
 	report: &watch::Sender<Detection>,
-	invites: &watch::Sender<Option<(u64, String)>>,
+	(invites, invite_count): (
+		&watch::Sender<Option<(u64, String)>>,
+		&std::sync::atomic::AtomicU64,
+	),
 	ctx: &egui::Context,
 	user: &User,
 	service: &A,
@@ -276,7 +280,6 @@ async fn listen<A: Applications>(
 	let mut scanned = None;
 	let mut next_accept_ipc = Instant::now();
 	let mut next_accept_web = Instant::now();
-	let mut invite_count = 0;
 	let _scanner = Abort(tokio::spawn(scan(
 		service.clone(),
 		scan_send,
@@ -327,8 +330,8 @@ async fn listen<A: Applications>(
 				publish(&values, &scanned, activity, report, ctx);
 			},
 			Some(code) = invite_receive.recv() => {
-				invite_count += 1;
-				let _ = invites.send_replace(Some((invite_count, code)));
+				let seq = invite_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+				let _ = invites.send_replace(Some((seq, code)));
 				ctx.request_repaint();
 			},
 			Some(result) = workers.join_next(), if !workers.is_empty() => {

@@ -105,6 +105,17 @@ impl Desktop {
 		}
 	}
 	pub(crate) fn interaction_upload(&mut self, command: Command) {
+		if self
+			.interaction_files
+			.fields
+			.iter()
+			.any(|(_, uploads)| uploads.busy())
+		{
+			self.state.command_rejected(command);
+			self.state.interactions.error =
+				Some("Wait for the current attachment operation to finish");
+			return;
+		}
 		let channel = self.state.selected;
 		let mut sources = vec![];
 		if let Some(channel) = channel {

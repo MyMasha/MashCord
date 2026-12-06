@@ -150,11 +150,16 @@ impl Updater {
 			view.supported = true;
 			return false;
 		}
-		let supported = (cfg!(any(target_os = "macos", windows)) && !install::nix_session())
-			|| install::appimage_session();
+		let supported = (cfg!(any(target_os = "macos", windows))
+			&& cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+			&& !install::nix_session())
+			|| (cfg!(target_arch = "x86_64") && install::appimage_session());
 		view.supported = supported;
 		view.flatpak = install::flatpak_session();
-		view.linux_update_cmd = install::linux_package_manager_update_command().map(str::to_owned);
+		let linux_cmd = install::linux_package_manager_update_command();
+		if view.linux_update_cmd.as_deref() != linux_cmd {
+			view.linux_update_cmd = linux_cmd.map(str::to_owned);
+		}
 		if !enabled {
 			if let Some(job) = &self.job {
 				job.cancel.store(true, Ordering::Relaxed);
@@ -304,15 +309,12 @@ impl Updater {
 				self.status = "Preparing to restart…".into();
 			} else if supported
 				&& (download || (view.auto_update && self.auto_download))
-				&& self.package.is_some()
 				&& self.staged.is_none()
-			{
-				let package = self.package.as_ref().expect("checked package").clone();
-				let total = package
-					.archive
-					.as_ref()
-					.expect("a supported platform's checked package has a downloadable archive")
-					.size;
+				&& let Some((package, total)) = self.package.as_ref().and_then(|pkg| {
+					pkg.archive
+						.as_ref()
+						.map(|archive| (pkg.clone(), archive.size))
+				}) {
 				self.auto_download = false;
 				self.status = format!("Downloading MashCord {}…", package.version);
 				self.start(runtime, ctx, total, move |cancel, progress| {

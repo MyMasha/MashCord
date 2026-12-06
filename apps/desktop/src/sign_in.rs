@@ -39,6 +39,10 @@ impl Desktop {
 		self.uploads.cancel();
 		self.uploads.forget_parked();
 		self.login = None;
+		self.deferred_connect = None;
+		self.rpc_invite_seen = 0;
+		self.roster_failed = false;
+		self.cached_history_request = None;
 		self.state.interrupt_gif_favorites();
 		self.state.interrupt_emoji_frecency();
 		self.state.interrupt_preloads();
@@ -119,14 +123,26 @@ impl Desktop {
 		self.messaging.camera_test_requested = false;
 		self.messaging.camera_test_texture = None;
 		let was_demo = self.state.demo;
-		self.clear_avatars(ctx);
+		if intent.forgets() {
+			self.clear_avatars(ctx);
+		} else {
+			if let Some(worker) = self.avatars.take() {
+				self.avatar_cleanup = Some(worker.shutdown());
+			}
+			self.avatar_start_failed = false;
+			self.messaging.clear_avatars();
+		}
 		self.login = None;
+		self.deferred_connect = None;
 		self.connection = None;
 		self.pending_save = None;
 		self.pending_account_save = None;
 		let old_account = self.state.user.as_ref().filter(|_| !was_demo).map(|u| u.id);
 		self.switching = None;
 		self.roster_pending = false;
+		self.roster_failed = false;
+		self.rpc_invite_seen = 0;
+		self.cached_history_request = None;
 		self.message_logs_loaded_for = None;
 		self.state.logout();
 		if intent.forgets()
@@ -144,6 +160,9 @@ impl Desktop {
 			self.messaging
 				.accounts
 				.retain(|saved| Some(saved.id) != old_account);
+			if let Some(account) = old_account {
+				self.account_presences.remove(&account);
+			}
 		}
 		if let Err(error) = extension_logout {
 			self.messaging.extensions.status = error;
@@ -161,30 +180,34 @@ impl Desktop {
 			.apply_reading_preferences(ctx, self.reading.current);
 		ctx.clear_animations();
 		self.token_input = Zeroizing::new(String::new());
-		if !was_demo
-			&& intent.forgets()
-			&& let Some(store) = &self.store
-		{
-			self.forgetting = store
-				.send
-				.try_send((
-					self.state.generation,
-					credentials::Request::NONE,
-					credentials::Operation::Forget,
-				))
-				.is_ok();
-			if let Some(account) = old_account {
-				let _ = store.send.try_send((
-					self.state.generation,
-					credentials::Request::NONE,
-					credentials::Operation::ForgetAccount(account),
-				));
-			}
-			self.credential_status = if self.forgetting {
-				"Removing saved login…"
+		if !was_demo && intent.forgets() {
+			if let Some(store) = &self.store {
+				self.forgetting = store
+					.send
+					.try_send((
+						self.state.generation,
+						credentials::Request::NONE,
+						credentials::Operation::Forget,
+					))
+					.is_ok();
+				let account_ok = old_account.is_none_or(|account| {
+					store
+						.send
+						.try_send((
+							self.state.generation,
+							credentials::Request::NONE,
+							credentials::Operation::ForgetAccount(account),
+						))
+						.is_ok()
+				});
+				self.credential_status = if self.forgetting && account_ok {
+					"Removing saved login…"
+				} else {
+					"Credential queue unavailable; saved login may remain"
+				};
 			} else {
-				"Credential queue unavailable; saved login may remain"
-			};
+				self.credential_status = "Credential queue unavailable; saved login may remain";
+			}
 		} else if !was_demo {
 			self.credential_status = "Signed out of this account; its saved login is kept";
 		}
@@ -255,18 +278,29 @@ impl Desktop {
 			return;
 		}
 		self.messaging.accounts.retain(|saved| saved.id != account);
-		if let Some(store) = &self.store {
-			let _ = store.send.try_send((
-				self.state.generation,
-				credentials::Request::NONE,
-				credentials::Operation::ForgetAccount(account),
-			));
-		}
+		self.account_presences.remove(&account);
+		let forgot_token = self.store.as_ref().is_some_and(|store| {
+			store
+				.send
+				.try_send((
+					self.state.generation,
+					credentials::Request::NONE,
+					credentials::Operation::ForgetAccount(account),
+				))
+				.is_ok()
+		});
 		if self.queue_cache_for(account, cache::Operation::Forget) {
-			self.credential_status = "Saved account removed from this device";
+			self.credential_status = if forgot_token {
+				"Saved account removed from this device"
+			} else {
+				"Credential queue unavailable; saved login may remain"
+			};
 		} else {
 			self.cache_error = true;
 			self.cache_status = "Could not queue local account data removal";
+			if !forgot_token {
+				self.credential_status = "Credential queue unavailable; saved login may remain";
+			}
 		}
 	}
 	/// Keeps the switcher entry for the signed-in account current, without retrying failures.
@@ -345,8 +379,7 @@ impl Desktop {
 				"main-restoring-checking-your-saved-login",
 			));
 		}
-		self.connection
-			.is_some()
+		(self.connection.is_some() || self.deferred_connect.is_some())
 			.then(|| ui::i18n::translate("main-restoring-connecting-to-discord"))
 	}
 	/// Restore screen for returning accounts: no sign-in controls, just the stage,
@@ -451,6 +484,8 @@ impl Desktop {
 								if let Some(store) = &mut self.store {
 									store.cancel_load();
 								}
+								self.deferred_connect = None;
+								self.switching = None;
 								self.connection = None;
 								self.pending_save = None;
 								self.pending_account_save = None;
@@ -633,6 +668,8 @@ impl Desktop {
 			if let Some(store) = &mut self.store {
 				store.cancel_load();
 			}
+			self.deferred_connect = None;
+			self.switching = None;
 			self.credential_status = "Sign in through Discord; saved-login lookup stopped";
 			let wake = ctx.clone();
 			match platform::LoginView::open(self.window.clone(), move || wake.request_repaint()) {
@@ -655,7 +692,7 @@ impl Desktop {
 			ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
 		ui.painter().rect_filled(line, 0, p.border);
 		ui.add_space(8.0);
-		self.sign_in_disclosures(ui, &ctx);
+		self.sign_in_disclosures(ui, &ctx, idle);
 	}
 	/// App mark over a welcome line that adapts to whether this device already knows an account.
 	fn sign_in_header(&self, ui: &mut egui::Ui, returning: bool) {
@@ -936,6 +973,7 @@ impl Desktop {
 	#[cfg(feature = "demo")]
 	fn sign_in_preview(&mut self, ui: &mut egui::Ui) {
 		let p = ui::design::palette(ui);
+		let idle = self.state.auth != AuthState::Authenticating && !self.forgetting;
 		ui.add_space(24.0);
 		ui.horizontal(|ui| {
 			let y = ui.cursor().top() + 8.0;
@@ -966,15 +1004,21 @@ impl Desktop {
 			ui.allocate_space(egui::vec2(width, 16.0));
 		});
 		ui.add_space(16.0);
-		if ui::design::secondary_button(
-			ui,
-			&ui::i18n::translate("main-sign-in-preview-explore-the-offline-preview"),
-		)
-		.clicked()
+		if ui
+			.add_enabled_ui(idle, |ui| {
+				ui::design::secondary_button(
+					ui,
+					&ui::i18n::translate("main-sign-in-preview-explore-the-offline-preview"),
+				)
+			})
+			.inner
+			.clicked()
 		{
 			if let Some(store) = &mut self.store {
 				store.cancel_load();
 			}
+			self.deferred_connect = None;
+			self.switching = None;
 			self.connection = None;
 			self.pending_save = None;
 			self.pending_account_save = None;
@@ -998,7 +1042,7 @@ impl Desktop {
 		});
 	}
 	/// Secondary panels: what this client is, and the owner's own session token.
-	fn sign_in_disclosures(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+	fn sign_in_disclosures(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, idle: bool) {
 		let p = ui::design::palette(ui);
 		if ui::design::disclosure(
 			ui,
@@ -1034,7 +1078,17 @@ impl Desktop {
 					}
 					if !self.fixture_only {
 						ui.add_space(2.0);
-						if ui::design::button(ui, &ui::i18n::translate("main-sign-in-disclosures-forget-saved-login"), ui::design::ButtonKind::Outline)
+						if ui
+							.add_enabled_ui(idle, |ui| {
+								ui::design::button(
+									ui,
+									&ui::i18n::translate(
+										"main-sign-in-disclosures-forget-saved-login",
+									),
+									ui::design::ButtonKind::Outline,
+								)
+							})
+							.inner
 							.clicked()
 						{
 							self.logout(ctx);
@@ -1083,7 +1137,7 @@ impl Desktop {
 					);
 					ui.add_space(8.0);
 					let connect = ui
-						.add_enabled_ui(!self.token_input.is_empty(), |ui| {
+						.add_enabled_ui(idle && !self.token_input.is_empty(), |ui| {
 							ui::design::button(
 								ui,
 								&ui::i18n::translate(

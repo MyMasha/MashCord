@@ -154,12 +154,6 @@ impl Store {
 			}
 		}
 
-		if let Some((generation, _, deadline)) = self.loading
-			&& now >= deadline
-		{
-			self.loading = None;
-			return Some((generation, Outcome::Loaded(Err(CredentialError::TimedOut))));
-		}
 		for _ in 0..4 {
 			match self.receive.try_recv() {
 				Ok((generation, request, outcome)) => {
@@ -184,8 +178,14 @@ impl Store {
 						)
 					});
 				}
-				Err(mpsc::TryRecvError::Empty) => return None,
+				Err(mpsc::TryRecvError::Empty) => break,
 			}
+		}
+		if let Some((generation, _, deadline)) = self.loading
+			&& now >= deadline
+		{
+			self.loading = None;
+			return Some((generation, Outcome::Loaded(Err(CredentialError::TimedOut))));
 		}
 		None
 	}
@@ -300,10 +300,21 @@ mod tests {
 		assert!(loaded_status(&Ok(Some(synthetic()))).contains("found"));
 		assert!(loaded_status(&Err(CredentialError::Invalid)).contains("invalid"));
 		assert!(store.load(4, now));
+		let ready_at_deadline = request(&commands);
+		assert!(
+			events
+				.send((4, ready_at_deadline, Outcome::Loaded(Ok(Some(synthetic()))),))
+				.is_ok()
+		);
+		assert!(matches!(
+			store.poll(now + LOAD_TIMEOUT, None),
+			Some((4, Outcome::Loaded(Ok(Some(_)))))
+		));
+		assert!(store.load(5, now));
 		drop(events);
 		assert!(matches!(
 			store.poll(now, None),
-			Some((4, Outcome::Loaded(Err(CredentialError::Unavailable))))
+			Some((5, Outcome::Loaded(Err(CredentialError::Unavailable))))
 		));
 	}
 	#[test]

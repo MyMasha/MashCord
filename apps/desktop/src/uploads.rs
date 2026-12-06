@@ -743,6 +743,9 @@ impl Uploads {
 				let mut selected = Vec::with_capacity(paths.len());
 				let mut total = 0;
 				for path in paths {
+					if flag.load(Ordering::Acquire) {
+						return Ok(None);
+					}
 					let source = Source::inspect(path).await?;
 					total += source.size();
 					if total > discord_api::upload::MAX_TOTAL_BYTES {
@@ -750,10 +753,13 @@ impl Uploads {
 							"Attachments must total at most 500 MB; account limits may be lower",
 						);
 					}
+					if flag.load(Ordering::Acquire) {
+						return Ok(None);
+					}
 					let thumbnail = preview(&source).await;
 					selected.push((source, thumbnail));
 				}
-				Ok(Some(selected))
+				Ok((!flag.load(Ordering::Acquire)).then_some(selected))
 			}
 			.await;
 			let _ = send.send(result);

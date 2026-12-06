@@ -42,22 +42,28 @@ fn draft() -> Create {
 pub fn respond(state: &State, request: Request, synthetic_id: &mut u64) -> Event {
 	let result = match request.action {
 		Action::Create(create) => {
-			*synthetic_id += 1;
-			let mut message = test_support::message(*synthetic_id, request.channel);
-			message.content.clear();
-			message.author = state.user.clone().unwrap();
-			message.nonce = Some(request.nonce);
-			message.poll = Some(Box::new(create.fixture(now_ms())));
-			message.extra_content.poll = true;
-			Ok(message)
+			if let Some(author) = state.user.clone() {
+				*synthetic_id += 1;
+				let mut message = test_support::message(*synthetic_id, request.channel);
+				message.content.clear();
+				message.author = author;
+				message.nonce = Some(request.nonce);
+				message.poll = Some(Box::new(create.fixture(now_ms())));
+				message.extra_content.poll = true;
+				Ok(message)
+			} else {
+				Err(client_core::auth::Failure::Protocol)
+			}
 		}
-		action => state
-			.timeline
-			.get(request.message.unwrap())
-			.cloned()
+		action => request
+			.message
+			.and_then(|id| state.timeline.get(id).cloned())
 			.ok_or(client_core::auth::Failure::Protocol)
-			.map(|mut message| {
-				let poll = message.poll.as_mut().unwrap();
+			.and_then(|mut message| {
+				let poll = message
+					.poll
+					.as_mut()
+					.ok_or(client_core::auth::Failure::Protocol)?;
 				match action {
 					Action::Vote(ids) => {
 						for answer in &mut poll.answers {
@@ -78,7 +84,7 @@ pub fn respond(state: &State, request: Request, synthetic_id: &mut u64) -> Event
 					}
 					_ => {}
 				}
-				message
+				Ok(message)
 			}),
 	};
 	Event::Polls(client_core::polls::Event::Result {

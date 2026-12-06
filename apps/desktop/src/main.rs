@@ -1065,7 +1065,7 @@ struct Desktop {
 	download_close_pending: bool,
 	window: Arc<winit::window::Window>,
 	/// The recent-page request whose cached window was already asked for.
-	cached_history_request: Option<(model::Id, u64)>,
+	cached_history_request: Option<(u64, model::Id, u64)>,
 	/// The saved maximized state still has to be re-applied once the window is shown.
 	maximize_after_show: bool,
 	monitor_geometry: Option<MonitorKey>,
@@ -1274,7 +1274,12 @@ fn access_candidates(state: &State, event: &Event) -> Vec<model::Id> {
 			..
 		}) => (None, Some(*channel)),
 		Event::UserAction(client_core::user_actions::Event::Written {
-			action: client_core::user_actions::Action::CloseDm(channel),
+			action:
+				client_core::user_actions::Action::CloseDm(channel)
+				| client_core::user_actions::Action::MessageRequest {
+					channel,
+					accept: false,
+				},
 			result: Ok(()),
 			..
 		}) => (None, Some(*channel)),
@@ -1284,8 +1289,16 @@ fn access_candidates(state: &State, event: &Event) -> Vec<model::Id> {
 			..
 		}) => (None, Some(*channel)),
 		Event::ServerAction(client_core::server_actions::Event::Written {
-			action: client_core::server_actions::Action::Leave(guild),
+			action:
+				client_core::server_actions::Action::Leave(guild)
+				| client_core::server_actions::Action::Delete(guild),
 			result: Ok(None),
+			..
+		}) => (Some(vec![*guild]), None),
+		Event::ServerAdmin(client_core::server_admin::Event {
+			guild,
+			result:
+				Ok(model::server_admin::Result::Roles(_) | model::server_admin::Result::Member(_)),
 			..
 		}) => (Some(vec![*guild]), None),
 		Event::ThreadsSync { guild, .. } => (Some(vec![*guild]), None),
@@ -1364,13 +1377,13 @@ impl Desktop {
 	fn load_cached_history(&mut self) {
 		let (state, request) = (&self.state, self.state.request);
 		if let Some(channel) = state.selected
-			&& self.cached_history_request != Some((channel, request))
+			&& self.cached_history_request != Some((state.generation, channel, request))
 			&& state.history_before.is_none()
 			&& state.history_after.is_none()
 			&& !state.history_targeted
 			&& wants_cached_history(state, channel, request)
 		{
-			self.cached_history_request = Some((channel, request));
+			self.cached_history_request = Some((state.generation, channel, request));
 			self.queue_cache(cache::Operation::LoadChannel { channel, request });
 		}
 	}
@@ -2985,26 +2998,33 @@ impl Desktop {
 			});
 			self.diagnostics_save = Some(receive);
 		}
-		if let Some(receiver) = &self.diagnostics_save
-			&& let Ok(outcome) = receiver.try_recv()
-		{
-			match outcome {
-				Some(Ok(path)) => {
-					self.messaging.diagnostics_saved_path = Some(path.display().to_string());
-					diagnostics::record(
-						diagnostics::Category::App,
-						diagnostics::Level::Info,
-						"diagnostics saved",
-					);
+		if let Some(receiver) = &self.diagnostics_save {
+			match receiver.try_recv() {
+				Ok(outcome) => {
+					match outcome {
+						Some(Ok(path)) => {
+							self.messaging.diagnostics_saved_path =
+								Some(path.display().to_string());
+							diagnostics::record(
+								diagnostics::Category::App,
+								diagnostics::Level::Info,
+								"diagnostics saved",
+							);
+						}
+						Some(Err(())) => diagnostics::record(
+							diagnostics::Category::App,
+							diagnostics::Level::Warn,
+							"diagnostics not saved",
+						),
+						None => {}
+					}
+					self.diagnostics_save = None;
 				}
-				Some(Err(())) => diagnostics::record(
-					diagnostics::Category::App,
-					diagnostics::Level::Warn,
-					"diagnostics not saved",
-				),
-				None => {}
+				Err(std::sync::mpsc::TryRecvError::Empty) => {}
+				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+					self.diagnostics_save = None;
+				}
 			}
-			self.diagnostics_save = None;
 		}
 	}
 	fn save_app_preferences(&mut self) {
@@ -3062,11 +3082,18 @@ impl Desktop {
 				}
 			}
 		}
-		if let Some(families) = &self.font_families
-			&& let Ok(families) = families.try_recv()
-		{
-			self.font_families = None;
-			self.messaging.custom_font.families = Some(families);
+		if let Some(families) = &self.font_families {
+			match families.try_recv() {
+				Ok(families) => {
+					self.font_families = None;
+					self.messaging.custom_font.families = Some(families);
+				}
+				Err(std::sync::mpsc::TryRecvError::Empty) => {}
+				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+					self.font_families = None;
+					self.messaging.custom_font.families = Some(Vec::new());
+				}
+			}
 		}
 		// Listing is independent of a pending save, so it is never dropped while busy.
 		if matches!(
@@ -3163,24 +3190,28 @@ impl Desktop {
 			self.runtime.spawn(async move {
 				let outcome = match future.await {
 					None => Ok(None),
-					Some(path) => match std::fs::write(&path, request.content.as_bytes()) {
-						Ok(()) => {
-							let name = path
-								.file_name()
-								.and_then(|n| n.to_str())
-								.unwrap_or(&request.suggested_filename);
-							let note = if request.truncated {
-								" (truncated)"
-							} else {
-								""
-							};
-							Ok(Some(format!(
-								"Exported {} messages to {name}{note}.",
-								request.message_count
-							)))
+					Some(path) => tokio::task::spawn_blocking(move || {
+						match std::fs::write(&path, request.content.as_bytes()) {
+							Ok(()) => {
+								let name = path
+									.file_name()
+									.and_then(|n| n.to_str())
+									.unwrap_or(&request.suggested_filename);
+								let note = if request.truncated {
+									" (truncated)"
+								} else {
+									""
+								};
+								Ok(Some(format!(
+									"Exported {} messages to {name}{note}.",
+									request.message_count
+								)))
+							}
+							Err(err) => Err(format!("Could not export conversation: {err}")),
 						}
-						Err(err) => Err(format!("Could not export conversation: {err}")),
-					},
+					})
+					.await
+					.unwrap_or_else(|_| Err("Conversation export interrupted. Try again.".into())),
 				};
 				let _ = send.send(outcome);
 				ctx.request_repaint();
@@ -3200,7 +3231,7 @@ impl Desktop {
 					self.runtime.spawn(async move {
 						let outcome = match future.await {
 							None => Ok(None),
-							Some(path) => {
+							Some(path) => tokio::task::spawn_blocking(move || {
 								let name = path
 									.file_name()
 									.and_then(|n| n.to_str())
@@ -3209,11 +3240,11 @@ impl Desktop {
 								match std::fs::File::open(&path) {
 									Ok(file) => {
 										let mut buf = Vec::new();
-										let limit = (ui::css_theme::MAX_CSS_BYTES + 1) as u64;
-										match file.take(limit).read_to_end(&mut buf) {
-											Ok(_) => match String::from_utf8(buf) {
+										let limit = ui::css_theme::MAX_CSS_BYTES + 4;
+										match file.take(limit as u64).read_to_end(&mut buf) {
+											Ok(_) => match decode_bounded_utf8(buf, limit) {
 												Ok(text) => Ok(Some((name, text))),
-												Err(_) => {
+												Err(()) => {
 													Err("Selected file is not valid UTF-8 CSS."
 														.into())
 												}
@@ -3225,7 +3256,9 @@ impl Desktop {
 									}
 									Err(err) => Err(format!("Could not open CSS file: {err}")),
 								}
-							}
+							})
+							.await
+							.unwrap_or_else(|_| Err("CSS import interrupted. Try again.".into())),
 						};
 						let _ = send.send(outcome);
 						ctx.request_repaint();
@@ -3242,19 +3275,28 @@ impl Desktop {
 					);
 					let ctx = ctx.clone();
 					self.runtime.spawn(async move {
-						let outcome = match future.await {
-							None => Ok(None),
-							Some(path) => match std::fs::write(&path, content.as_bytes()) {
-								Ok(()) => {
-									let name = path
-										.file_name()
-										.and_then(|n| n.to_str())
-										.unwrap_or("mashcord-custom.theme.css");
-									Ok(Some(format!("Exported {name}.")))
-								}
-								Err(err) => Err(format!("Could not export CSS file: {err}")),
-							},
-						};
+						let outcome =
+							match future.await {
+								None => Ok(None),
+								Some(path) => tokio::task::spawn_blocking(move || {
+									match std::fs::write(&path, content.as_bytes()) {
+										Ok(()) => {
+											let name = path
+												.file_name()
+												.and_then(|n| n.to_str())
+												.unwrap_or("mashcord-custom.theme.css");
+											Ok(Some(format!("Exported {name}.")))
+										}
+										Err(err) => {
+											Err(format!("Could not export CSS file: {err}"))
+										}
+									}
+								})
+								.await
+								.unwrap_or_else(|_| {
+									Err("CSS export interrupted. Try again.".into())
+								}),
+							};
 						let _ = send.send(outcome);
 						ctx.request_repaint();
 					});
@@ -3312,23 +3354,24 @@ impl Desktop {
 		}
 
 		// Debounced persistence to SQLite so typing never spams disk writes.
-		if !self.fixture_only
-			&& !self.state.demo
-			&& !self.css_saving
-			&& self.messaging.custom_css.ready_to_persist(now)
-		{
-			let (enabled, css, active_theme_file) =
-				self.messaging.custom_css.take_persist_snapshot();
-			let payload = local_store::CustomCssSettings {
-				enabled,
-				css,
-				active_theme_file,
-			}
-			.clamped();
-			if self.queue_cache_for(model::Id(0), cache::Operation::SaveCustomCss(payload)) {
-				self.css_saving = true;
-			} else {
-				self.messaging.custom_css.dirty_persist = true;
+		if !self.fixture_only && !self.state.demo && !self.css_saving {
+			if self.messaging.custom_css.ready_to_persist(now) {
+				let (enabled, css, active_theme_file) =
+					self.messaging.custom_css.take_persist_snapshot();
+				let payload = local_store::CustomCssSettings {
+					enabled,
+					css,
+					active_theme_file,
+				}
+				.clamped();
+				if self.queue_cache_for(model::Id(0), cache::Operation::SaveCustomCss(payload)) {
+					self.css_saving = true;
+				} else {
+					self.messaging.custom_css.dirty_persist = true;
+				}
+			} else if self.messaging.custom_css.dirty_persist {
+				// Schedule a wakeup when live-apply is off so idle CSS edits still flush to disk.
+				ctx.request_repaint_after(Duration::from_millis(500));
 			}
 		}
 	}
@@ -3397,9 +3440,10 @@ impl Desktop {
 				.is_enabled(model::PowerModuleId::MessageLoggerPersist);
 		if persist_on && let Some(account) = self.state.user.as_ref().map(|u| u.id) {
 			let scope = (self.state.generation, account);
-			if self.message_logs_loaded_for != Some(scope) {
+			if self.message_logs_loaded_for != Some(scope)
+				&& (self.cache.is_none() || self.queue_cache(cache::Operation::LoadMessageLogs))
+			{
 				self.message_logs_loaded_for = Some(scope);
-				self.queue_cache(cache::Operation::LoadMessageLogs);
 			}
 			let pending = self.state.message_logger.take_pending_persist();
 			if !pending.is_empty() {
@@ -3421,10 +3465,13 @@ impl Desktop {
 		};
 		let scope = (self.state.generation, account);
 		if self.bookmarks_loaded_for != Some(scope) {
-			self.bookmarks_loaded_for = Some(scope);
 			self.messaging.clear_bookmarks();
-			if !self.fixture_only && !self.state.demo {
-				self.queue_cache(cache::Operation::LoadBookmarks);
+			if self.fixture_only
+				|| self.state.demo
+				|| self.cache.is_none()
+				|| self.queue_cache(cache::Operation::LoadBookmarks)
+			{
+				self.bookmarks_loaded_for = Some(scope);
 			}
 		}
 		let mutations = self.messaging.take_bookmark_mutations();
@@ -4449,17 +4496,20 @@ impl Desktop {
 					nonce,
 					request,
 				} => {
-					let channel = dm_demo::channel(&self.state, user).unwrap();
-					self.synthetic_id += 1;
-					let mut message = test_support::message(self.synthetic_id, channel.id);
-					message.author = self.state.user.clone().unwrap();
-					message.content = format!("https://discord.gg/{code}");
-					message.nonce = Some(nonce);
+					let result = dm_demo::channel(&self.state, user).and_then(|channel| {
+						let author = self.state.user.clone().ok_or(Failure::Protocol)?;
+						self.synthetic_id += 1;
+						let mut message = test_support::message(self.synthetic_id, channel.id);
+						message.author = author;
+						message.content = format!("https://discord.gg/{code}");
+						message.nonce = Some(nonce);
+						Ok(Box::new((channel, message)))
+					});
 					Event::ServerAction(client_core::server_actions::Event::InviteSent {
 						guild,
 						user,
 						request,
-						result: Ok(Box::new((channel, message))),
+						result,
 					})
 				}
 				Command::ServerAction { action, request } => {
@@ -5415,34 +5465,51 @@ impl Desktop {
 	}
 	fn poll(&mut self, ctx: &egui::Context) {
 		let mut cached = Vec::new();
-		let mut presence_cache_stopped = false;
+		let mut cache_stopped = false;
 		if let Some(cache) = &self.cache {
 			for _ in 0..16 {
 				match cache.receive.try_recv() {
 					Ok(value) => cached.push(value),
 					Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-						if self.messaging.custom_font.busy && self.font_picker.is_none() {
-							self.messaging.custom_font.busy = false;
-							self.messaging.custom_font.status =
-								"Local storage worker stopped. Restart MashCord to save fonts.";
-						}
-						if self.messaging.channel_preferences_reload
-							|| self.messaging.channel_preferences_load_pending
-						{
-							self.messaging.channel_preferences_reload = false;
-							self.messaging.channel_preferences_load_pending = false;
-							self.messaging.channel_preferences_status = "Local storage worker stopped; restart MashCord to restore channel preferences.";
-						}
-						presence_cache_stopped = self.presence_load_pending;
+						cache_stopped = true;
 						break;
 					}
 					Err(std::sync::mpsc::TryRecvError::Empty) => break,
 				}
 			}
 		}
-		if presence_cache_stopped {
-			self.presence_load_pending = false;
-			self.flush_deferred_connect(ctx);
+		if cache_stopped {
+			self.cache = None;
+			self.cache_pending = 0;
+			self.cache_clears = Default::default();
+			self.cache_error = true;
+			self.cache_status = "Local storage worker stopped; restart MashCord.";
+			self.css_saving = false;
+			self.roster_pending = false;
+			self.messaging.draft_restore_pending = false;
+			self.messaging.channel_preferences_save_pending = false;
+			self.app_settings.state.saving = false;
+			self.tray_setting.saving = false;
+			self.game_activity.saving = false;
+			if self.reading.needs_attention() {
+				self.reading.queued(false);
+			}
+			if self.messaging.custom_font.busy && self.font_picker.is_none() {
+				self.messaging.custom_font.busy = false;
+				self.messaging.custom_font.status =
+					"Local storage worker stopped. Restart MashCord to save fonts.";
+			}
+			if self.messaging.channel_preferences_reload
+				|| self.messaging.channel_preferences_load_pending
+			{
+				self.messaging.channel_preferences_reload = false;
+				self.messaging.channel_preferences_load_pending = false;
+				self.messaging.channel_preferences_status = "Local storage worker stopped; restart MashCord to restore channel preferences.";
+			}
+			if self.presence_load_pending {
+				self.presence_load_pending = false;
+				self.flush_deferred_connect(ctx);
+			}
 		}
 		for (generation, outcome, _reservation) in cached {
 			self.cache_pending = self.cache_pending.saturating_sub(1);
@@ -5613,6 +5680,7 @@ impl Desktop {
 					self.roster_pending = false;
 					// Pruning is already committed, so clean up regardless of the re-read.
 					for account in pruned {
+						self.account_presences.remove(account);
 						if let Some(store) = &self.store {
 							let _ = store.send.try_send((
 								self.state.generation,
@@ -5767,8 +5835,10 @@ impl Desktop {
 		}
 		for (generation, outcome) in results {
 			if generation != self.state.generation
-				&& !matches!(outcome, credentials::Outcome::Reconciled(..))
-			{
+				&& !matches!(
+					outcome,
+					credentials::Outcome::Reconciled(..) | credentials::Outcome::Forgotten(..)
+				) {
 				continue;
 			}
 			match outcome {
@@ -5852,14 +5922,16 @@ impl Desktop {
 				}
 				credentials::Outcome::Forgotten(result) => {
 					self.forgetting = false;
-					self.credential_status = match result {
-						Ok(()) => "Saved login removed",
-						// Nothing could have been saved without a credential store.
-						Err(platform::CredentialError::NoStore) => "",
-						Err(_) => {
-							"Could not remove the MashCord saved login in your OS credential manager"
-						}
-					};
+					if generation == self.state.generation {
+						self.credential_status = match result {
+							Ok(()) => "Saved login removed",
+							// Nothing could have been saved without a credential store.
+							Err(platform::CredentialError::NoStore) => "",
+							Err(_) => {
+								"Could not remove the MashCord saved login in your OS credential manager"
+							}
+						};
+					}
 				}
 			}
 		}
@@ -5868,10 +5940,15 @@ impl Desktop {
 		let mut expiry = None;
 		let mut stopped = None;
 		if let Some(connection) = &mut self.connection {
+			let mut events_disconnected = false;
 			for _ in 0..client_core::EVENT_SLOTS {
 				match connection.events.try_recv() {
 					Ok(event) => events.push(event),
-					Err(_) => break,
+					Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+					Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+						events_disconnected = true;
+						break;
+					}
 				}
 			}
 			// Collect reliable events first: their preceding typing signals are now queued.
@@ -5894,6 +5971,11 @@ impl Desktop {
 				events.push(failure);
 			}
 			terminal = *connection.terminal.borrow();
+			if terminal.is_none()
+				&& (events_disconnected || connection.terminal.has_changed().is_err())
+			{
+				terminal = Some(Failure::Protocol);
+			}
 			if terminal.is_some() {
 				let ready = connection.ready.load(std::sync::atomic::Ordering::Relaxed);
 				let gateway = connection.gateway_report.lock().ok().and_then(|slot| *slot);
@@ -6018,7 +6100,9 @@ impl Desktop {
 				&& (event.event.changes_access()
 					|| matches!(event.event, Event::Disconnected)
 					|| matches!(&event.event, Event::HistoryFailed { channel, request, failure: Failure::Forbidden }
-						if Some(*channel) == self.state.selected && *request == self.state.request && self.state.history_pending))
+						if Some(*channel) == self.state.selected
+							&& self.state.history_request(*request) == self.state.request
+							&& self.state.history_pending))
 			{
 				self.extensions.access_changed(&mut self.messaging);
 			}
@@ -7152,7 +7236,10 @@ impl eframe::App for Desktop {
 			self.extension_close_pending = true;
 			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
 		}
-		if self.extension_close_pending && !self.extensions.cleanup_pending() {
+		if self.extension_close_pending
+			&& !self.extensions.cleanup_pending()
+			&& (!self.confirming_close || self.close_approved)
+		{
 			self.extension_close_pending = false;
 			ctx.send_viewport_cmd(egui::ViewportCommand::Close);
 		}
@@ -7235,6 +7322,9 @@ impl eframe::App for Desktop {
 				|| self.avatar_cleanup.is_some()
 				|| self.cache_pending > 0
 				|| self.cache_clears.pending()
+				|| (!self.fixture_only
+					&& !self.state.demo
+					&& (self.messaging.custom_css.dirty_persist || self.css_saving))
 				|| (!self.fixture_only && self.app_settings.state.needs_attention())
 				|| (!self.fixture_only && self.reading.needs_attention())
 				|| (!self.fixture_only && self.game_activity.needs_attention())
@@ -7243,6 +7333,8 @@ impl eframe::App for Desktop {
 		{
 			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
 			self.confirming_close = true;
+			self.confirming_logout = false;
+			self.end_intent = SessionEnd::Logout;
 		}
 		if self.login.is_some() {
 			let p = ui::design::palette(ui);
@@ -7994,6 +8086,12 @@ impl eframe::App for Desktop {
 			if !self.fixture_only && self.tray_setting.needs_attention() {
 				notes.push(self.tray_setting.status());
 			}
+			if !self.fixture_only
+				&& !self.state.demo
+				&& (self.messaging.custom_css.dirty_persist || self.css_saving)
+			{
+				notes.push("Unsaved Custom CSS changes are still being written.");
+			}
 			let mut confirm = ui::dialog::Confirm::new(
 				"leave-session",
 				if self.confirming_logout && !self.end_intent.forgets() {
@@ -8017,6 +8115,7 @@ impl eframe::App for Desktop {
 			match confirm.show(&ctx) {
 				Some(ui::dialog::Choice::Confirmed) => {
 					if self.confirming_close {
+						self.confirming_close = false;
 						self.close_approved = true;
 						self.uploads.cancel();
 						if self.downloads.is_active() {
@@ -8050,6 +8149,21 @@ impl eframe::App for Desktop {
 		self.round_window_corners(&ctx, frame);
 		self.frame_metrics.reflows = self.messaging.timeline_reflows();
 		self.frame_metrics.finish();
+	}
+}
+
+/// Decodes a bounded read as UTF-8, trimming an incomplete trailing multi-byte sequence only
+/// when the buffer hit `limit` (a valid UTF-8 file cut mid-codepoint by `Read::take`).
+fn decode_bounded_utf8(buf: Vec<u8>, limit: usize) -> Result<String, ()> {
+	match String::from_utf8(buf) {
+		Ok(text) => Ok(text),
+		Err(err) if err.utf8_error().error_len().is_none() && err.as_bytes().len() == limit => {
+			let valid = err.utf8_error().valid_up_to();
+			let mut bytes = err.into_bytes();
+			bytes.truncate(valid);
+			String::from_utf8(bytes).map_err(|_| ())
+		}
+		Err(_) => Err(()),
 	}
 }
 
@@ -8472,5 +8586,91 @@ mod tests {
 				ids: vec![model::Id(1000)]
 			}
 		));
+	}
+	#[test]
+	fn access_candidates_cover_deleted_servers_declined_requests_and_admin_role_changes() {
+		let state = test_support::demo_state();
+		let guild = state.guilds[0].id;
+		let dm = state
+			.channels
+			.iter()
+			.find(|c| c.guild.is_none() && c.supports_text())
+			.unwrap()
+			.id;
+		let guild_channels: Vec<_> = state
+			.channels
+			.iter()
+			.filter(|c| c.guild == Some(guild) && c.supports_text())
+			.map(|c| c.id)
+			.collect();
+		assert!(!guild_channels.is_empty());
+		assert_eq!(
+			access_candidates(
+				&state,
+				&Event::ServerAction(client_core::server_actions::Event::Written {
+					action: client_core::server_actions::Action::Delete(guild),
+					request: 1,
+					result: Ok(None),
+				}),
+			),
+			guild_channels
+		);
+		assert_eq!(
+			access_candidates(
+				&state,
+				&Event::UserAction(client_core::user_actions::Event::Written {
+					action: client_core::user_actions::Action::MessageRequest {
+						channel: dm,
+						accept: false,
+					},
+					request: 1,
+					result: Ok(()),
+				}),
+			),
+			vec![dm]
+		);
+		assert!(
+			access_candidates(
+				&state,
+				&Event::UserAction(client_core::user_actions::Event::Written {
+					action: client_core::user_actions::Action::MessageRequest {
+						channel: dm,
+						accept: true,
+					},
+					request: 1,
+					result: Ok(()),
+				}),
+			)
+			.is_empty()
+		);
+		assert_eq!(
+			access_candidates(
+				&state,
+				&Event::ServerAdmin(client_core::server_admin::Event {
+					guild,
+					request: 1,
+					result: Ok(model::server_admin::Result::Roles(
+						model::server_roles::Result::Catalog {
+							catalog: model::server_roles::Catalog {
+								guild,
+								items: Vec::new(),
+								features: Vec::new(),
+							},
+							selected: None,
+						}
+					)),
+				}),
+			),
+			guild_channels
+		);
+	}
+	#[test]
+	fn decode_bounded_utf8_trims_trailing_multibyte_cut_only_at_limit() {
+		// "aé" is [0x61, 0xc3, 0xa9]; cutting to 2 bytes at limit=2 trims the partial 'é'.
+		assert_eq!(decode_bounded_utf8(vec![b'a', 0xc3], 2), Ok("a".into()));
+		// An incomplete sequence before hitting the limit is genuinely malformed UTF-8.
+		assert!(decode_bounded_utf8(vec![b'a', 0xc3], 4).is_err());
+		// Invalid bytes in the middle are always rejected even when hitting the limit.
+		assert!(decode_bounded_utf8(vec![0xff, b'a'], 2).is_err());
 	}
 }

@@ -526,6 +526,9 @@ impl AvatarWorker {
 	}
 	/// Applies new disk budgets; the worker evicts down to them before its next read.
 	pub fn set_limits(&self, limits: model::CachePreferences) {
+		if !limits.is_valid() {
+			return;
+		}
 		self.limits.send_if_modified(|current| {
 			let changed = *current != limits;
 			*current = limits;
@@ -1256,6 +1259,9 @@ async fn run(
 	let mut cooldown = Instant::now();
 	// Eight bounded loads overlap; each downloads and decodes off this loop, which owns the disk.
 	let mut jobs = tokio::task::JoinSet::new();
+	// Blocking disk reads outlive an aborted async waiter; hold a permit inside each read so
+	// shutdown waits for them before clear_directory removes the cache root.
+	let read_slots = Arc::new(Semaphore::new(JOBS));
 	// Each partition's clear generation. Every job carries the generation it began in, so a
 	// download started before a clear still reaches the UI but is not written back to disk.
 	let mut cleared = [0u64; 2];
@@ -1311,6 +1317,7 @@ async fn run(
 				url: primary,
 				fallback,
 				cache,
+				read_slots: read_slots.clone(),
 				error,
 				client: client.clone(),
 				cooldown,
@@ -1322,8 +1329,11 @@ async fn run(
 			biased;
 			_ = cancelled.changed() => break,
 			completed = jobs.join_next(), if !jobs.is_empty() => {
-				let Some(Ok(loaded)) = completed else { break };
-				loaded
+				match completed {
+					Some(Ok(loaded)) => loaded,
+					Some(Err(_)) => continue,
+					None => break,
+				}
 			},
 			key = requests.recv(), if viewer.len() + artwork.len() + inline.len() < QUEUED => {
 				let Some(key) = key else { break };
@@ -1405,6 +1415,8 @@ async fn run(
 		}
 	}
 	jobs.abort_all();
+	while jobs.join_next().await.is_some() {}
+	let _ = read_slots.acquire_many(JOBS as u32).await;
 }
 
 fn rasterize_emoji(source: &[u8], edge: u32) -> Option<egui::ColorImage> {
@@ -1470,6 +1482,7 @@ struct Job {
 	fallback: Option<String>,
 	budget: Budget,
 	cache: Option<DiskReader>,
+	read_slots: Arc<Semaphore>,
 	error: Option<&'static str>,
 	client: Option<wreq::Client>,
 	cooldown: Instant,
@@ -1493,6 +1506,7 @@ async fn load(job: Job) -> Loaded {
 		fallback,
 		budget,
 		cache,
+		read_slots,
 		mut error,
 		client,
 		cooldown,
@@ -1501,12 +1515,20 @@ async fn load(job: Job) -> Loaded {
 	let cached = match cache {
 		Some(cache) => {
 			let name = key.clone();
-			match tokio::task::spawn_blocking(move || cache.read(&name)).await {
-				Ok(Ok(bytes)) => bytes,
-				_ => {
-					error = Some(CACHE_ERROR);
-					None
-				}
+			match read_slots.acquire_owned().await {
+				Ok(permit) => match tokio::task::spawn_blocking(move || {
+					let _permit = permit;
+					cache.read(&name)
+				})
+				.await
+				{
+					Ok(Ok(bytes)) => bytes,
+					_ => {
+						error = Some(CACHE_ERROR);
+						None
+					}
+				},
+				Err(_) => None,
 			}
 		}
 		None => None,
@@ -2218,10 +2240,13 @@ impl Disk {
 		if cdn_url(key).is_none() || bytes.len() > encoded_limit(key) {
 			return Err(io::ErrorKind::InvalidInput.into());
 		}
+		if bytes.len() as u64 > self.limit.bytes || self.limit.files == 0 {
+			return Ok(());
+		}
 		let name = disk_key(key).ok_or(io::ErrorKind::InvalidInput)?;
 		let path = self.root.join(format!("{name}.png"));
-		if self.bytes + bytes.len() as u64 > self.limit.bytes
-			|| self.files + 1 > self.limit.files
+		if self.bytes.saturating_add(bytes.len() as u64) > self.limit.bytes
+			|| self.files.saturating_add(1) > self.limit.files
 			|| self.last_prune.elapsed() >= Duration::from_secs(24 * 60 * 60)
 		{
 			self.prune(bytes.len() as u64, 1)?;
@@ -2254,8 +2279,11 @@ impl Disk {
 			let _ = fs::remove_file(&temp);
 		}
 		result?;
-		self.bytes = self.bytes.saturating_sub(previous.unwrap_or(0)) + bytes.len() as u64;
-		self.files += usize::from(previous.is_none());
+		self.bytes = self
+			.bytes
+			.saturating_sub(previous.unwrap_or(0))
+			.saturating_add(bytes.len() as u64);
+		self.files = self.files.saturating_add(usize::from(previous.is_none()));
 		Ok(())
 	}
 	fn prune(&mut self, reserve_bytes: u64, reserve_files: usize) -> io::Result<()> {
@@ -2284,23 +2312,26 @@ impl Disk {
 					continue;
 				}
 				self.bytes = self.bytes.saturating_add(metadata.len());
-				self.files += 1;
+				self.files = self.files.saturating_add(1);
 				oldest.push((modified, entry.path(), metadata.len()));
 				if oldest.len() > 32 {
 					oldest.pop();
 				}
 			}
-			if self.bytes + reserve_bytes <= self.limit.bytes
-				&& self.files + reserve_files <= self.limit.files
+			if self.bytes.saturating_add(reserve_bytes) <= self.limit.bytes
+				&& self.files.saturating_add(reserve_files) <= self.limit.files
 			{
 				break;
+			}
+			if oldest.is_empty() {
+				return Err(io::ErrorKind::StorageFull.into());
 			}
 			for (_, path, bytes) in oldest.into_sorted_vec() {
 				fs::remove_file(path)?;
 				self.bytes = self.bytes.saturating_sub(bytes);
-				self.files -= 1;
-				if self.bytes + reserve_bytes <= self.limit.bytes
-					&& self.files + reserve_files <= self.limit.files
+				self.files = self.files.saturating_sub(1);
+				if self.bytes.saturating_add(reserve_bytes) <= self.limit.bytes
+					&& self.files.saturating_add(reserve_files) <= self.limit.files
 				{
 					break;
 				}
@@ -3444,6 +3475,11 @@ mod tests {
 		assert_eq!(disk.files, MAX_FILES);
 		disk.write("default-0", &bytes).unwrap();
 		assert_eq!(disk.files, MAX_FILES);
+		// Pruning with a reservation larger than the budget or a zero-file budget must not loop.
+		assert!(disk.prune(disk.limit.bytes + 1, 1).is_err());
+		disk.limit.files = 0;
+		assert!(disk.write("default-1", &bytes).is_ok());
+		assert_eq!(disk.files, 0);
 		drop(disk);
 		clear_directory(Some(&eviction)).unwrap();
 		assert!(!eviction.exists());

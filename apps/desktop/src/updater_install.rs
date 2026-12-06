@@ -55,54 +55,57 @@ pub(super) fn nix_session() -> bool {
 }
 
 pub(super) fn linux_package_manager_update_command() -> Option<&'static str> {
-	if !cfg!(target_os = "linux") || flatpak_session() || appimage_session() || nix_session() {
-		return None;
-	}
-	if let Ok(content) = fs::read_to_string("/etc/os-release") {
-		let mut id = String::new();
-		let mut id_like = String::new();
-		for line in content.lines() {
-			if let Some(val) = line.strip_prefix("ID=") {
-				id = val.trim_matches('"').to_ascii_lowercase();
-			} else if let Some(val) = line.strip_prefix("ID_LIKE=") {
-				id_like = val.trim_matches('"').to_ascii_lowercase();
+	static CMD: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+	*CMD.get_or_init(|| {
+		if !cfg!(target_os = "linux") || flatpak_session() || appimage_session() || nix_session() {
+			return None;
+		}
+		if let Ok(content) = fs::read_to_string("/etc/os-release") {
+			let mut id = String::new();
+			let mut id_like = String::new();
+			for line in content.lines() {
+				if let Some(val) = line.strip_prefix("ID=") {
+					id = val.trim_matches('"').to_ascii_lowercase();
+				} else if let Some(val) = line.strip_prefix("ID_LIKE=") {
+					id_like = val.trim_matches('"').to_ascii_lowercase();
+				}
+			}
+			if id == "fedora"
+				|| id == "rhel"
+				|| id == "centos"
+				|| id_like.contains("fedora")
+				|| id_like.contains("rhel")
+			{
+				return Some("sudo dnf upgrade mashcord");
+			}
+			if id == "ubuntu"
+				|| id == "debian"
+				|| id == "pop"
+				|| id == "linuxmint"
+				|| id_like.contains("debian")
+				|| id_like.contains("ubuntu")
+			{
+				return Some("sudo apt update && sudo apt install --only-upgrade mashcord");
+			}
+			if id == "arch" || id == "manjaro" || id == "endeavouros" || id_like.contains("arch") {
+				return Some("sudo pacman -Syu mashcord");
+			}
+			if id.contains("suse") || id_like.contains("suse") {
+				return Some("sudo zypper update mashcord");
 			}
 		}
-		if id == "fedora"
-			|| id == "rhel"
-			|| id == "centos"
-			|| id_like.contains("fedora")
-			|| id_like.contains("rhel")
-		{
-			return Some("sudo dnf upgrade mashcord");
+		if Path::new("/usr/bin/dnf").is_file() {
+			Some("sudo dnf upgrade mashcord")
+		} else if Path::new("/usr/bin/apt").is_file() {
+			Some("sudo apt update && sudo apt install --only-upgrade mashcord")
+		} else if Path::new("/usr/bin/pacman").is_file() {
+			Some("sudo pacman -Syu mashcord")
+		} else if Path::new("/usr/bin/zypper").is_file() {
+			Some("sudo zypper update mashcord")
+		} else {
+			None
 		}
-		if id == "ubuntu"
-			|| id == "debian"
-			|| id == "pop"
-			|| id == "linuxmint"
-			|| id_like.contains("debian")
-			|| id_like.contains("ubuntu")
-		{
-			return Some("sudo apt update && sudo apt install --only-upgrade mashcord");
-		}
-		if id == "arch" || id == "manjaro" || id == "endeavouros" || id_like.contains("arch") {
-			return Some("sudo pacman -Syu mashcord");
-		}
-		if id.contains("suse") || id_like.contains("suse") {
-			return Some("sudo zypper update mashcord");
-		}
-	}
-	if Path::new("/usr/bin/dnf").is_file() {
-		Some("sudo dnf upgrade mashcord")
-	} else if Path::new("/usr/bin/apt").is_file() {
-		Some("sudo apt update && sudo apt install --only-upgrade mashcord")
-	} else if Path::new("/usr/bin/pacman").is_file() {
-		Some("sudo pacman -Syu mashcord")
-	} else if Path::new("/usr/bin/zypper").is_file() {
-		Some("sudo zypper update mashcord")
-	} else {
-		None
-	}
+	})
 }
 
 fn appimage_header(header: &[u8]) -> bool {

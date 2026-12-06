@@ -137,14 +137,16 @@ impl Pending {
 		}
 	}
 }
-enum Notice {
-	TransportReady(u64),
-	CameraAvailable(bool),
+enum PhaseNotice {
 	WaitingForPeer,
 	Progress(Phase),
 	MediaReady(String),
-	DeviceReady,
-	RemoteAudio,
+}
+#[derive(Default)]
+struct NoticeState {
+	transport_ready: Option<u64>,
+	camera_available: Option<bool>,
+	phase: Option<PhaseNotice>,
 }
 struct Live {
 	generation: u64,
@@ -169,7 +171,7 @@ struct Live {
 	identity: Arc<discord_voice::Identity>,
 	audio: Audio,
 	controls: watch::Sender<Controls>,
-	events: mpsc::Receiver<Notice>,
+	events: Arc<std::sync::Mutex<NoticeState>>,
 	// Terminal errors must survive a full progress queue; retain the first safe reason.
 	failure: Arc<OnceLock<&'static str>>,
 	speakers: watch::Receiver<[u64; 64]>,
@@ -910,10 +912,11 @@ impl Voice {
 				rejoin.camera = false;
 				return state.set_call_camera(true);
 			}
-			if recovered.elapsed() >= REJOIN_STABLE {
+			let elapsed = recovered.elapsed();
+			if elapsed >= REJOIN_STABLE {
 				self.rejoin = None;
 			} else {
-				ctx.request_repaint_after(REJOIN_STABLE - recovered.elapsed());
+				ctx.request_repaint_after(REJOIN_STABLE - elapsed);
 			}
 			return None;
 		}
@@ -1210,56 +1213,57 @@ impl Voice {
 				live.devices = devices;
 				live.device_deadline = None;
 			}
-			for _ in 0..8 {
-				let Ok(event) = live.events.try_recv() else {
-					break;
-				};
-				match event {
-					Notice::CameraAvailable(available) => live.camera_negotiated = available,
-					Notice::TransportReady(revision) => {
-						command = live
-							.negotiation
-							.as_ref()
-							.and_then(|pending| pending.confirm_transport(revision));
+			if let Ok(mut guard) = live.events.lock() {
+				let notices = std::mem::take(&mut *guard);
+				drop(guard);
+				if let Some(available) = notices.camera_available {
+					live.camera_negotiated = available;
+				}
+				if let Some(revision) = notices.transport_ready {
+					command = live
+						.negotiation
+						.as_ref()
+						.and_then(|pending| pending.confirm_transport(revision));
+				}
+				if let Some(phase) = notices.phase {
+					match phase {
+						PhaseNotice::WaitingForPeer => {
+							live.waiting_for_peer = true;
+							ui.voice_privacy_code = None;
+							live.media_ready = true;
+							live.audio.set_ready(negotiated_media(
+								live.negotiation.is_none(),
+								live.media_ready,
+							));
+							live.device_deadline = None;
+							state.apply_voice(voice::Event::Progress {
+								channel: live.channel,
+								request: live.request,
+								phase: negotiated_phase(live.negotiation.is_none(), Phase::Waiting),
+							});
+						}
+						PhaseNotice::Progress(phase) => {
+							live.waiting_for_peer = false;
+							live.media_ready = false;
+							ui.voice_privacy_code = None;
+							live.audio.set_ready(false);
+							live.device_deadline = None;
+							state.apply_voice(voice::Event::Progress {
+								channel: live.channel,
+								request: live.request,
+								phase,
+							});
+						}
+						PhaseNotice::MediaReady(code) => {
+							live.waiting_for_peer = false;
+							ui.voice_privacy_code = Some(code);
+							live.media_ready = true;
+							live.audio.set_ready(negotiated_media(
+								live.negotiation.is_none(),
+								live.media_ready,
+							));
+						}
 					}
-					Notice::WaitingForPeer => {
-						live.waiting_for_peer = true;
-						ui.voice_privacy_code = None;
-						live.media_ready = true;
-						live.audio.set_ready(negotiated_media(
-							live.negotiation.is_none(),
-							live.media_ready,
-						));
-						live.device_deadline = None;
-						state.apply_voice(voice::Event::Progress {
-							channel: live.channel,
-							request: live.request,
-							phase: negotiated_phase(live.negotiation.is_none(), Phase::Waiting),
-						});
-					}
-					Notice::Progress(phase) => {
-						live.waiting_for_peer = false;
-						live.media_ready = false;
-						ui.voice_privacy_code = None;
-						live.audio.set_ready(false);
-						live.device_deadline = None;
-						state.apply_voice(voice::Event::Progress {
-							channel: live.channel,
-							request: live.request,
-							phase,
-						});
-					}
-					Notice::MediaReady(code) => {
-						live.waiting_for_peer = false;
-						ui.voice_privacy_code = Some(code);
-						live.media_ready = true;
-						live.audio.set_ready(negotiated_media(
-							live.negotiation.is_none(),
-							live.media_ready,
-						));
-					}
-					// Notices wake the UI; only the current device configuration can be ready.
-					Notice::DeviceReady | Notice::RemoteAudio => {}
 				}
 			}
 			if live.negotiation.is_none() && live.waiting_for_peer {
@@ -1903,12 +1907,12 @@ impl Voice {
 			mpsc::sync_channel(discord_voice::camera_video::MAX_QUEUED_FRAMES);
 		let (stream_audio, stream_audio_receive) = mpsc::sync_channel(8);
 		let (playback, playback_receive) = mpsc::sync_channel(8);
-		let (send, events) = mpsc::sync_channel(8);
+		let events = Arc::new(std::sync::Mutex::new(NoticeState::default()));
+		let status_events = Arc::downgrade(&events);
 		let failure = Arc::new(OnceLock::new());
 		let audio_failure = failure.clone();
 		let (speaking, speakers) = watch::channel([0; 64]);
 		let (latency_send, latency) = watch::channel(ui::VoiceLatency::default());
-		let audio_send = send.clone();
 		let wake = ctx.clone();
 		let devices = Devices {
 			input: ui.voice_input.clone(),
@@ -1919,13 +1923,8 @@ impl Voice {
 			capture_send,
 			playback_receive,
 			move |result| {
-				match result {
-					Ok(()) => {
-						let _ = audio_send.try_send(Notice::DeviceReady);
-					}
-					Err(error) => {
-						let _ = audio_failure.set(error);
-					}
+				if let Err(error) = result {
+					let _ = audio_failure.set(error);
 				}
 				wake.request_repaint();
 			},
@@ -1991,7 +1990,6 @@ impl Voice {
 		let transport_failure = failure.clone();
 		let wake = ctx.clone();
 		let task = runtime.spawn(async move {
-			let status = send.clone();
 			let status_wake = wake.clone();
 			let result = discord_voice::run_with_identity(
 				credentials,
@@ -2006,20 +2004,7 @@ impl Voice {
 				Some(sink),
 				Some(stream_audio_receive),
 				move |event| {
-					let notice = match event {
-						Status::TransportReady => Notice::TransportReady(negotiation_revision),
-						Status::CameraAvailable(available) => Notice::CameraAvailable(available),
-						Status::Connecting => Notice::Progress(Phase::ConnectingTransport),
-						Status::Discovering => Notice::Progress(Phase::Discovering),
-						Status::Securing => Notice::Progress(Phase::Securing),
-						Status::WaitingForPeer => Notice::WaitingForPeer,
-						Status::Ready { privacy_code } => {
-							if privacy_code.len() > 256 {
-								return Err(());
-							}
-							Notice::MediaReady(privacy_code)
-						}
-						Status::RemoteAudio => Notice::RemoteAudio,
+					match event {
 						Status::Latency(sample) => {
 							if let Some(sample) = sample {
 								latency_send.send_modify(|latency| latency.push(sample));
@@ -2034,8 +2019,47 @@ impl Voice {
 							status_wake.request_repaint();
 							return Ok(());
 						}
+						Status::RemoteAudio => {
+							if status_events.strong_count() == 0 {
+								return Err(());
+							}
+							status_wake.request_repaint();
+							return Ok(());
+						}
+						_ => {}
+					}
+					let Some(slot) = status_events.upgrade() else {
+						return Err(());
 					};
-					status.try_send(notice).map_err(|_| ())?;
+					let mut notices = slot.lock().map_err(|_| ())?;
+					match event {
+						Status::TransportReady => {
+							notices.transport_ready = Some(negotiation_revision);
+						}
+						Status::CameraAvailable(available) => {
+							notices.camera_available = Some(available);
+						}
+						Status::Connecting => {
+							notices.phase = Some(PhaseNotice::Progress(Phase::ConnectingTransport));
+						}
+						Status::Discovering => {
+							notices.phase = Some(PhaseNotice::Progress(Phase::Discovering));
+						}
+						Status::Securing => {
+							notices.phase = Some(PhaseNotice::Progress(Phase::Securing));
+						}
+						Status::WaitingForPeer => {
+							notices.phase = Some(PhaseNotice::WaitingForPeer);
+						}
+						Status::Ready { privacy_code } => {
+							if privacy_code.len() > 256 {
+								return Err(());
+							}
+							notices.phase = Some(PhaseNotice::MediaReady(privacy_code));
+						}
+						Status::RemoteAudio | Status::Latency(_) | Status::Speaking(_) => {}
+					}
+					drop(notices);
 					status_wake.request_repaint();
 					Ok(())
 				},
@@ -3093,7 +3117,7 @@ mod tests {
 		});
 		let transport = task.abort_handle();
 		let (controls, _control_events) = watch::channel(Controls::default());
-		let (_notices, events) = mpsc::sync_channel(8);
+		let events = Arc::new(std::sync::Mutex::new(NoticeState::default()));
 		let (_speaking, speakers) = watch::channel([0; 64]);
 		let (_latency, latency) = watch::channel(ui::VoiceLatency::default());
 		let (camera_frames, _camera_frames) = mpsc::sync_channel(1);
