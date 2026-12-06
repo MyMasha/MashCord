@@ -116,12 +116,21 @@ pub extern "system" fn Java_com_mymasha_mashcord_nativebridge_MashCordNative_nat
 	mode: jint,
 	attenuation_limit_db: jfloat,
 ) -> jlong {
+	let Ok(len) = env.get_array_length(&secret_key) else {
+		return 0;
+	};
+	if len != 32 {
+		return 0;
+	}
 	let Ok(key_vec) = env.convert_byte_array(&secret_key) else {
 		return 0;
 	};
-	let Ok(key_arr): Result<[u8; 32], _> = key_vec.try_into() else {
+	let key_vec = zeroize::Zeroizing::new(key_vec);
+	let mut key_arr = zeroize::Zeroizing::new([0_u8; 32]);
+	if key_vec.len() != 32 {
 		return 0;
-	};
+	}
+	key_arr.copy_from_slice(&key_vec);
 	let mode = MobileAudioPipeline::mode_from_i32(mode);
 	match MobileVoiceSession::new(ssrc as u32, &key_arr, mode, attenuation_limit_db) {
 		Ok(session) => Box::into_raw(Box::new(Mutex::new(session))) as jlong,
@@ -197,6 +206,12 @@ pub extern "system" fn Java_com_mymasha_mashcord_nativebridge_MashCordNative_nat
 	if handle == 0 {
 		return -1;
 	}
+	let Ok(len) = env.get_array_length(&udp_packet) else {
+		return -1;
+	};
+	if len <= 0 || len as usize > MAX_VOICE_PACKET_BYTES {
+		return -1;
+	}
 	let Ok(packet) = env.convert_byte_array(&udp_packet) else {
 		return -1;
 	};
@@ -242,8 +257,10 @@ pub extern "system" fn Java_com_mymasha_mashcord_nativebridge_MashCordNative_nat
 	packet: JByteArray<'_>,
 ) -> jstring {
 	let result = env
-		.convert_byte_array(&packet)
+		.get_array_length(&packet)
 		.ok()
+		.filter(|&len| len == 74)
+		.and_then(|_| env.convert_byte_array(&packet).ok())
 		.and_then(|bytes| parse_ip_discovery_response(&bytes))
 		.map(|(ip, port)| format!("{ip}:{port}"))
 		.unwrap_or_default();

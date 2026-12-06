@@ -774,11 +774,19 @@ impl LocalStore {
 		Ok(Self(connection))
 	}
 	pub fn app_preferences(&self) -> Result<AppPreferences> {
-		let value: Option<String> = self.0.query_row(
-            "SELECT CASE WHEN length(CAST(value AS BLOB))<=16384 THEN value ELSE NULL END FROM app_preferences WHERE singleton=1",
-            [], |row| row.get(0)).optional()?;
+		let value: Option<Option<String>> = self
+			.0
+			.query_row(
+				"SELECT CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=16384 THEN value ELSE NULL END FROM app_preferences WHERE singleton=1",
+				[],
+				|row| row.get(0),
+			)
+			.optional()?;
 		let value: AppPreferences = match value {
-			Some(value) => serde_json::from_str(&value).map_err(|_| StoreError::Incompatible)?,
+			Some(Some(value)) => {
+				serde_json::from_str(&value).map_err(|_| StoreError::Incompatible)?
+			}
+			Some(None) => return Err(StoreError::Incompatible),
 			None => AppPreferences::default(),
 		};
 		if !value.is_valid() {
@@ -894,6 +902,9 @@ impl LocalStore {
 			return Err(StoreError::Incompatible);
 		}
 		let value = serde_json::to_string(value).map_err(|_| StoreError::Incompatible)?;
+		if value.len() > 16384 {
+			return Err(StoreError::Capacity);
+		}
 		self.0.execute(
 			"INSERT INTO app_preferences VALUES(1,?1)
             ON CONFLICT(singleton) DO UPDATE SET value=excluded.value",
@@ -1037,6 +1048,9 @@ impl LocalStore {
 			"SELECT message_id,channel_id,guild_id,author_id,author_name,timestamp,kind,content,before_content,ghost_ping
              FROM message_logs
              WHERE account=?1
+               AND typeof(author_name)='text' AND length(CAST(author_name AS BLOB))<=128
+               AND typeof(content)='text' AND length(CAST(content AS BLOB))<=4096
+               AND (before_content IS NULL OR (typeof(before_content)='text' AND length(CAST(before_content AS BLOB))<=4096))
              ORDER BY seq DESC
              LIMIT ?2",
 		)?;
@@ -1125,6 +1139,10 @@ impl LocalStore {
 			"SELECT message_id,channel_id,guild_id,author_name,channel_name,excerpt,saved_at_unix_ms,reminder_note
              FROM message_bookmarks
              WHERE account=?1
+               AND typeof(author_name)='text' AND length(CAST(author_name AS BLOB))<=128
+               AND typeof(channel_name)='text' AND length(CAST(channel_name AS BLOB))<=128
+               AND typeof(excerpt)='text' AND length(CAST(excerpt AS BLOB))<=512
+               AND typeof(reminder_note)='text' AND length(CAST(reminder_note AS BLOB))<=256
              ORDER BY saved_at_unix_ms DESC, length(message_id) DESC, message_id DESC
              LIMIT ?2",
 		)?;
@@ -1453,14 +1471,19 @@ impl LocalStore {
 	}
 	/// Recolour preset key (see the UI crate's theme variants); `None` means the default.
 	pub fn theme_variant(&self) -> Result<Option<String>> {
-		Ok(self
+		let value: Option<Option<String>> = self
 			.0
 			.query_row(
-				"SELECT variant FROM theme_variant WHERE singleton=1",
+				"SELECT CASE WHEN typeof(variant)='text' AND length(CAST(variant AS BLOB)) BETWEEN 1 AND 32 THEN variant ELSE NULL END FROM theme_variant WHERE singleton=1",
 				[],
-				|r| r.get::<_, String>(0),
+				|r| r.get(0),
 			)
-			.optional()?)
+			.optional()?;
+		match value {
+			None => Ok(None),
+			Some(Some(variant)) => Ok(Some(variant)),
+			Some(None) => Err(StoreError::Incompatible),
+		}
 	}
 	pub fn save_theme_variant(&self, variant: Option<&str>) -> Result<()> {
 		match variant {
@@ -1725,7 +1748,11 @@ impl LocalStore {
 				transaction.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
 			let page_size: i64 =
 				transaction.pragma_query_value(None, "page_size", |row| row.get(0))?;
-			let bytes = if (page_count - free_pages) * page_size <= 48 * 1024 * 1024 {
+			let bytes = if page_count
+				.saturating_sub(free_pages)
+				.saturating_mul(page_size)
+				<= 48 * 1024 * 1024
+			{
 				0
 			} else {
 				transaction.query_row("SELECT coalesce(sum(length(CAST(content AS BLOB))+length(CAST(name AS BLOB))+length(CAST(original_flags AS BLOB))+length(CAST(components AS BLOB))+length(CAST(sticker_items AS BLOB))+coalesce(length(CAST(application_id AS BLOB)),0)+length(CAST(embeds AS BLOB))+length(CAST(attachments AS BLOB))+length(CAST(mentions AS BLOB))+length(CAST(author_roles AS BLOB))+coalesce(length(CAST(author_nick AS BLOB)),0)+coalesce(length(CAST(interaction AS BLOB)),0)+coalesce(length(CAST(reactions AS BLOB)),0)+256),0) FROM messages",[],|row|row.get(0))?
@@ -1733,11 +1760,16 @@ impl LocalStore {
 			if channels <= 20 && bytes <= 48 * 1024 * 1024 {
 				break;
 			}
-			let (a, c): (String, String) = transaction.query_row(
-				"SELECT account,channel FROM channels ORDER BY touched,account,channel LIMIT 1",
-				[],
-				|r| Ok((r.get(0)?, r.get(1)?)),
-			)?;
+			let Some((a, c)): Option<(String, String)> = transaction
+				.query_row(
+					"SELECT account,channel FROM channels ORDER BY touched,account,channel LIMIT 1",
+					[],
+					|r| Ok((r.get(0)?, r.get(1)?)),
+				)
+				.optional()?
+			else {
+				break;
+			};
 			transaction.execute(
 				"DELETE FROM messages WHERE account=?1 AND channel=?2",
 				params![a, c],
@@ -2030,17 +2062,20 @@ impl LocalStore {
 		Ok(())
 	}
 	pub fn load_drafts(&self, account: Id) -> Result<BTreeMap<Id, String>> {
-		let mut query = self
-			.0
-			.prepare("SELECT channel,content FROM drafts WHERE account=?1 LIMIT 64")?;
+		let mut query = self.0.prepare(
+			"SELECT channel, CASE WHEN typeof(content)='text' AND length(CAST(content AS BLOB))<=8192 THEN content ELSE NULL END FROM drafts WHERE account=?1 LIMIT 64",
+		)?;
 		let rows = query.query_map([account.to_string()], |r| {
-			Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+			Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
 		})?;
 		let mut drafts = BTreeMap::new();
-		let mut bytes = 0;
+		let mut bytes: usize = 0;
 		for row in rows {
 			let (id, content) = row?;
-			bytes += content.len();
+			let Some(content) = content else {
+				return Err(StoreError::Capacity);
+			};
+			bytes = bytes.saturating_add(content.len());
 			if bytes > 2 * 1024 * 1024 || content.len() > 8192 {
 				return Err(StoreError::Capacity);
 			}
@@ -2091,7 +2126,15 @@ impl LocalStore {
 	/// Saved GIF favorites for one account, newest first. Rejected rows are skipped.
 	pub fn gif_favorites(&self, account: Id) -> Result<Vec<model::Gif>> {
 		let mut statement = self.0.prepare(
-			"SELECT id,title,url,preview,width,height FROM gif_favorites WHERE account=?1 ORDER BY position LIMIT 100",
+			"SELECT id,title,url,preview,width,height
+             FROM gif_favorites
+             WHERE account=?1
+               AND typeof(id)='text' AND length(CAST(id AS BLOB))<=64
+               AND typeof(title)='text' AND length(CAST(title AS BLOB))<=1024
+               AND typeof(url)='text' AND length(CAST(url AS BLOB))<=512
+               AND typeof(preview)='text' AND length(CAST(preview AS BLOB))<=512
+             ORDER BY position
+             LIMIT 100",
 		)?;
 		let rows = statement.query_map([account.to_string()], |row| {
 			Ok(model::Gif {
@@ -2146,13 +2189,15 @@ impl LocalStore {
 	}
 	/// Switcher roster, most recently used first. Damaged rows are skipped, never fatal.
 	pub fn accounts(&self) -> Result<Vec<model::SavedAccount>> {
-		Ok(self.ordered_accounts()?.0)
+		Ok(Self::ordered_accounts_from(&self.0)?.0)
 	}
 	/// Valid rows newest first, bounded, plus the IDs of every row that cannot produce a
 	/// usable account. Filtering happens before the bound, so a row the switcher could never
 	/// offer — a damaged ID or avatar written outside this client — cannot hide a real one.
-	fn ordered_accounts(&self) -> Result<(Vec<model::SavedAccount>, Vec<String>)> {
-		let mut query = self.0.prepare(
+	fn ordered_accounts_from(
+		connection: &Connection,
+	) -> Result<(Vec<model::SavedAccount>, Vec<String>)> {
+		let mut query = connection.prepare(
 			"SELECT account,name,display,avatar,discriminator,has_token FROM accounts ORDER BY touched DESC,account",
 		)?;
 		let mut rows = query.query([])?;
@@ -2208,12 +2253,10 @@ impl LocalStore {
 				account.discriminator
 			],
 		)?;
-		transaction.commit()?;
 		// Keep the newest valid rows and drop everything else, damaged rows included, so a row
 		// that cannot be offered never costs a real account its place.
-		let (keep, damaged) = self.ordered_accounts()?;
+		let (keep, damaged) = Self::ordered_accounts_from(&transaction)?;
 		let keep: std::collections::BTreeSet<Id> = keep.into_iter().map(|a| a.id).collect();
-		let transaction = self.0.transaction()?;
 		let mut pruned = Vec::new();
 		{
 			let mut query = transaction.prepare("SELECT account FROM accounts")?;
@@ -4760,6 +4803,36 @@ mod component_storage_tests {
 		assert_eq!(capped.last().unwrap().message_id, Id(13));
 		let total_bytes: usize = capped.iter().map(model::MessageBookmark::bytes).sum();
 		assert!(total_bytes <= model::bookmarks::MAX_BOOKMARKS_TOTAL_BYTES);
+	}
+
+	#[test]
+	fn rejects_oversized_tampered_rows_and_zero_presence_expiry() {
+		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		// Tampered oversized app_preferences must classify as Incompatible, not Unavailable.
+		store
+			.0
+			.execute_batch(
+				"PRAGMA ignore_check_constraints=ON;
+				 INSERT INTO app_preferences VALUES(1, printf('%.*c', 16385, 'x'));
+				 INSERT INTO theme_variant VALUES(1, printf('%.*c', 33, 'x'));
+				 INSERT INTO drafts VALUES('1', '2', printf('%.*c', 8193, 'x'));
+				 PRAGMA ignore_check_constraints=OFF;",
+			)
+			.unwrap();
+		assert_eq!(store.app_preferences(), Err(StoreError::Incompatible));
+		assert_eq!(store.theme_variant(), Err(StoreError::Incompatible));
+		assert_eq!(store.load_drafts(Id(1)), Err(StoreError::Capacity));
+
+		// Zero expiry would be silently dropped by account_presences(), so save must reject it.
+		let bad_presence = model::OwnPresence {
+			status: model::PresenceStatus::Online,
+			custom_status: "Busy".into(),
+			expires_at_ms: Some(0),
+		};
+		assert_eq!(
+			store.save_account_presence(Id(1), &bad_presence),
+			Err(StoreError::Capacity)
+		);
 	}
 }
 

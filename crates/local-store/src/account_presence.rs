@@ -53,6 +53,7 @@ impl LocalStore {
 		}
 		let expires = match presence.expires_at_ms {
 			None => None,
+			Some(0) => return Err(StoreError::Capacity),
 			Some(expires) => Some(i64::try_from(expires).map_err(|_| StoreError::Capacity)?),
 		};
 		self.0.execute(

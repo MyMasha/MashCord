@@ -62,6 +62,13 @@ impl Handoff {
 		self.pending.set(false);
 		self.token.borrow_mut().take();
 	}
+
+	fn note_terminated(&self, crashed_reason: bool) {
+		if crashed_reason && self.active() {
+			self.crashed.set(true);
+		}
+		self.close();
+	}
 }
 
 pub struct LoginView {
@@ -297,10 +304,11 @@ impl LoginView {
 		});
 		let weak_state = Rc::downgrade(&state);
 		let notify = wake.clone();
-		view.connect_web_process_terminated(move |_, _| {
+		view.connect_web_process_terminated(move |_, reason| {
 			if let Some(state) = weak_state.upgrade() {
-				state.crashed.set(true);
-				state.close();
+				state.note_terminated(
+					reason != webkit6::WebProcessTerminationReason::TerminatedByApi,
+				);
 			}
 			notify();
 		});
@@ -506,5 +514,37 @@ mod tests {
 		assert!(state.token.borrow().is_none());
 		assert!(!state.pending.get());
 		assert!(!state.accept("https://discord.com/login", &valid));
+		// Termination after an explicit close never marks the login view as crashed.
+		state.note_terminated(true);
+		assert!(!state.crashed.get());
+		// API-initiated termination while active does not mark crashed, whereas a real crash does.
+		let active = Handoff {
+			opened,
+			closed: Cell::new(false),
+			crashed: Cell::new(false),
+			pending: Cell::new(false),
+			querying: Cell::new(false),
+			delivered: Cell::new(false),
+			last_query: Cell::new(opened),
+			token: RefCell::new(None),
+			capability: state.capability.clone(),
+		};
+		active.note_terminated(false);
+		assert!(!active.crashed.get());
+		assert!(!active.active());
+		let crashed = Handoff {
+			opened,
+			closed: Cell::new(false),
+			crashed: Cell::new(false),
+			pending: Cell::new(false),
+			querying: Cell::new(false),
+			delivered: Cell::new(false),
+			last_query: Cell::new(opened),
+			token: RefCell::new(None),
+			capability: state.capability,
+		};
+		crashed.note_terminated(true);
+		assert!(crashed.crashed.get());
+		assert!(!crashed.active());
 	}
 }

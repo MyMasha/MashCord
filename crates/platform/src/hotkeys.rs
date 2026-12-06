@@ -595,10 +595,14 @@ async fn portal(
 				};
 				match action {
 					KeybindAction::PushToTalk => {
-						ptt_held.fetch_or(1u64 << *bit, Ordering::Relaxed);
+						if let Some(mask) = 1u64.checked_shl(*bit) {
+							ptt_held.fetch_or(mask, Ordering::Relaxed);
+						}
 					}
 					KeybindAction::PushToMute => {
-						ptm_held.fetch_or(1u64 << *bit, Ordering::Relaxed);
+						if let Some(mask) = 1u64.checked_shl(*bit) {
+							ptm_held.fetch_or(mask, Ordering::Relaxed);
+						}
 					}
 					KeybindAction::ToggleMute => {
 						pending.fetch_xor(1, Ordering::Relaxed);
@@ -619,10 +623,14 @@ async fn portal(
 				};
 				match action {
 					KeybindAction::PushToTalk => {
-						ptt_held.fetch_and(!(1u64 << *bit), Ordering::Relaxed);
+						if let Some(mask) = 1u64.checked_shl(*bit) {
+							ptt_held.fetch_and(!mask, Ordering::Relaxed);
+						}
 					}
 					KeybindAction::PushToMute => {
-						ptm_held.fetch_and(!(1u64 << *bit), Ordering::Relaxed);
+						if let Some(mask) = 1u64.checked_shl(*bit) {
+							ptm_held.fetch_and(!mask, Ordering::Relaxed);
+						}
 					}
 					_ => continue,
 				}

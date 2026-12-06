@@ -92,7 +92,11 @@ impl CaptchaView {
 		session.set_tls_errors_policy(webkit6::TLSErrorsPolicy::Fail);
 		session.connect_download_started(|_, download| download.cancel());
 		if let Some(proxy) = proxy {
-			let uri = format!("http://{}:{}", proxy.host, proxy.port);
+			let uri = if proxy.host.contains(':') && !proxy.host.starts_with('[') {
+				format!("http://[{}]:{}", proxy.host, proxy.port)
+			} else {
+				format!("http://{}:{}", proxy.host, proxy.port)
+			};
 			session.set_proxy_settings(
 				webkit6::NetworkProxyMode::Custom,
 				Some(&webkit6::NetworkProxySettings::new(Some(&uri), &[])),
