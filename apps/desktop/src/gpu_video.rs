@@ -30,6 +30,28 @@ pub fn collect() {
 	}
 }
 
+/// Begins batching video conversions and mipmap passes into a single GPU command encoder
+/// for the current frame. Pair with [`flush`] before egui submits its render pass.
+pub fn begin_batch() {
+	if let Some(converter) = CONVERTER.get() {
+		let mut batch = converter.batch.lock();
+		if batch.is_none() {
+			*batch = Some(None);
+		}
+	}
+}
+
+/// Submits any batched GPU video conversions recorded since [`begin_batch`] in one queue
+/// submission, avoiding one `queue.submit` per stream/camera per frame.
+pub fn flush() {
+	if let Some(converter) = CONVERTER.get() {
+		let encoder = converter.batch.lock().take().flatten();
+		if let Some(encoder) = encoder {
+			converter.queue.submit([encoder.finish()]);
+		}
+	}
+}
+
 const SHADER: &str = r"
 struct Params {
 	rows: array<vec4<f32>, 3>,
@@ -106,20 +128,17 @@ fn vs_mip(@builtin(vertex_index) index: u32) -> Varyings {
 	return out;
 }
 
-// 4-tap rotated/box tent filter over the source mip level for crisp text and UI downscaling.
+// Single hardware bilinear tap at half-resolution center averages the exact 2x2 source block
+// on even video dimensions with 4x fewer texture fetches than a 4-tap tent shader.
 @fragment
 fn fs_mip(in: Varyings) -> @location(0) vec4<f32> {
-	let dims = vec2<f32>(textureDimensions(mip_source, 0));
-	let texel = vec2<f32>(0.5) / max(dims, vec2<f32>(1.0));
-	let a = textureSampleLevel(mip_source, mip_sampler, in.uv + vec2<f32>(-texel.x, -texel.y), 0.0);
-	let b = textureSampleLevel(mip_source, mip_sampler, in.uv + vec2<f32>( texel.x, -texel.y), 0.0);
-	let c = textureSampleLevel(mip_source, mip_sampler, in.uv + vec2<f32>(-texel.x,  texel.y), 0.0);
-	let d = textureSampleLevel(mip_source, mip_sampler, in.uv + vec2<f32>( texel.x,  texel.y), 0.0);
-	return (a + b + c + d) * 0.25;
+	return textureSampleLevel(mip_source, mip_sampler, in.uv, 0.0);
 }
 ";
 
-const MAX_VIDEO_MIPS: u32 = 4;
+// Two mip levels (full + half) preserve crisp downscaling for multi-stream tiles while cutting
+// per-frame GPU mipmap render passes from 3 down to 1 and reducing VRAM overhead.
+const MAX_VIDEO_MIPS: u32 = 2;
 
 fn video_mip_count(size: (u32, u32)) -> u32 {
 	let min_edge = size.0.min(size.1).max(1);
@@ -153,6 +172,8 @@ pub struct Converter {
 	sampler: wgpu::Sampler,
 	/// Dropped textures awaiting [`collect`]; at most one frame's worth.
 	retired: egui::mutex::Mutex<Vec<egui::TextureId>>,
+	/// Active per-frame command encoder batch, flushed once before egui renders.
+	batch: egui::mutex::Mutex<Option<Option<wgpu::CommandEncoder>>>,
 }
 
 impl Converter {
@@ -291,7 +312,28 @@ impl Converter {
 			mip_pipeline,
 			sampler,
 			retired: Default::default(),
+			batch: Default::default(),
 		})
+	}
+
+	fn record(&self, label: &str, encode: impl FnOnce(&mut wgpu::CommandEncoder)) {
+		let mut batch = self.batch.lock();
+		if let Some(slot) = batch.as_mut() {
+			let encoder = slot.get_or_insert_with(|| {
+				self.device
+					.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+						label: Some("video-frame-batch"),
+					})
+			});
+			encode(encoder);
+			return;
+		}
+		drop(batch);
+		let mut encoder = self
+			.device
+			.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+		encode(&mut encoder);
+		self.queue.submit([encoder.finish()]);
 	}
 
 	fn texture(
@@ -383,6 +425,7 @@ struct Planes {
 	luma: wgpu::Texture,
 	chroma: [wgpu::Texture; 2],
 	params: wgpu::Buffer,
+	last_params: Option<(platform::video::Color, u16)>,
 	bind_group: wgpu::BindGroup,
 }
 
@@ -542,11 +585,7 @@ impl VideoTexture {
 				converter.write(&gpu.output, &rgba, width * 4);
 			}
 			if !gpu.mip_bind_groups.is_empty() {
-				let mut encoder = converter
-					.device
-					.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(name) });
-				converter.encode_mipmaps(&mut encoder, gpu);
-				converter.queue.submit([encoder.finish()]);
+				converter.record(name, |encoder| converter.encode_mipmaps(encoder, gpu));
 			}
 			return;
 		}
@@ -558,7 +597,7 @@ impl VideoTexture {
 		{
 			gpu.planes = Some(planes(converter, picture.layout, size));
 		}
-		let planes = gpu.planes.as_ref().expect("planes allocated");
+		let planes = gpu.planes.as_mut().expect("planes allocated");
 		let (chroma_width, chroma_height) = picture.chroma_size();
 		let (luma, chroma) = picture.data.split_at((size.0 * size.1) as usize);
 		converter.write(&planes.luma, luma, size.0);
@@ -570,46 +609,49 @@ impl VideoTexture {
 				converter.write(&planes.chroma[1], cr, chroma_width);
 			}
 		}
-		let mut params = [0_u8; 64];
-		for (slot, value) in params
-			.as_chunks_mut::<4>()
-			.0
-			.iter_mut()
-			.zip(picture.color.coefficients().into_iter().flatten())
-		{
-			*slot = value.to_le_bytes();
+		let param_key = (picture.color, picture.rotation);
+		if planes.last_params != Some(param_key) {
+			let mut params = [0_u8; 64];
+			for (slot, value) in params
+				.as_chunks_mut::<4>()
+				.0
+				.iter_mut()
+				.zip(picture.color.coefficients().into_iter().flatten())
+			{
+				*slot = value.to_le_bytes();
+			}
+			params[48..52].copy_from_slice(&u32::from(picture.rotation).to_le_bytes());
+			converter.queue.write_buffer(&planes.params, 0, &params);
+			planes.last_params = Some(param_key);
 		}
-		params[48..52].copy_from_slice(&u32::from(picture.rotation).to_le_bytes());
-		converter.queue.write_buffer(&planes.params, 0, &params);
-		let mut encoder = converter
-			.device
-			.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(name) });
-		{
-			let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-				label: Some(name),
-				color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-					view: &gpu.mip_views[0],
-					depth_slice: None,
-					resolve_target: None,
-					ops: wgpu::Operations {
-						load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-						store: wgpu::StoreOp::Store,
-					},
-				})],
-				depth_stencil_attachment: None,
-				timestamp_writes: None,
-				occlusion_query_set: None,
-				multiview_mask: None,
-			});
-			pass.set_pipeline(match picture.layout {
-				Layout::Nv12 => &converter.nv12,
-				_ => &converter.i420,
-			});
-			pass.set_bind_group(0, &planes.bind_group, &[]);
-			pass.draw(0..3, 0..1);
-		}
-		converter.encode_mipmaps(&mut encoder, gpu);
-		converter.queue.submit([encoder.finish()]);
+		let planes = gpu.planes.as_ref().expect("planes allocated");
+		converter.record(name, |encoder| {
+			{
+				let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+					label: Some(name),
+					color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+						view: &gpu.mip_views[0],
+						depth_slice: None,
+						resolve_target: None,
+						ops: wgpu::Operations {
+							load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+							store: wgpu::StoreOp::Store,
+						},
+					})],
+					depth_stencil_attachment: None,
+					timestamp_writes: None,
+					occlusion_query_set: None,
+					multiview_mask: None,
+				});
+				pass.set_pipeline(match picture.layout {
+					Layout::Nv12 => &converter.nv12,
+					_ => &converter.i420,
+				});
+				pass.set_bind_group(0, &planes.bind_group, &[]);
+				pass.draw(0..3, 0..1);
+			}
+			converter.encode_mipmaps(encoder, gpu);
+		});
 	}
 }
 
@@ -673,6 +715,7 @@ fn planes(converter: &Converter, layout: Layout, size: (u32, u32)) -> Planes {
 		luma,
 		chroma,
 		params,
+		last_params: None,
 		bind_group,
 	}
 }

@@ -310,7 +310,15 @@ fn encode_loop(
 	#[cfg(target_os = "windows")]
 	let raw_pending = Arc::new(AtomicBool::new(false));
 	#[cfg(target_os = "windows")]
-	let raw_recycle: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+	let raw_recycle: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::with_capacity(2)));
+	#[cfg(target_os = "windows")]
+	struct PendingRelease<'a>(&'a AtomicBool);
+	#[cfg(target_os = "windows")]
+	impl Drop for PendingRelease<'_> {
+		fn drop(&mut self) {
+			self.0.store(false, Ordering::Release);
+		}
+	}
 	#[cfg(target_os = "windows")]
 	let _native = capture::Capture::start(
 		settings,
@@ -350,11 +358,7 @@ fn encode_loop(
 			return Err("The selected screen or window stopped sharing".into());
 		}
 		let frame = match raw.recv_timeout(Duration::from_millis(100)) {
-			Ok(frame) => {
-				#[cfg(target_os = "windows")]
-				raw_pending.store(false, Ordering::Release);
-				Some(frame)
-			}
+			Ok(frame) => Some(frame),
 			Err(_) if stop.load(Ordering::Acquire) || send.is_closed() => break,
 			Err(mpsc::RecvTimeoutError::Timeout)
 				if first_frame_deadline.is_none_or(|deadline| Instant::now() < deadline) =>
@@ -368,6 +372,10 @@ fn encode_loop(
 				);
 			}
 		};
+		// Keep raw_pending set until this iteration finishes encoding/dropping so WGC
+		// skips wasteful GPU-to-CPU staging readbacks while the encoder is busy.
+		#[cfg(target_os = "windows")]
+		let _pending_release = frame.is_some().then_some(PendingRelease(&raw_pending));
 		if stop.load(Ordering::Acquire) || send.is_closed() {
 			break;
 		}
@@ -384,9 +392,9 @@ fn encode_loop(
 					slot.take();
 				}
 			} else if resumed || now >= next_preview {
-				// Throttle local thumbnail preview to ~8 FPS at <= 640x360 so the UI thread
-				// and GPU are not forced to upload full 1080p/1440p textures 60 times/sec while gaming.
-				next_preview = now + Duration::from_millis(125);
+				// Throttle local thumbnail preview to ~6 FPS at <= 640x360 so the UI thread
+				// and GPU are not forced to upload textures rapidly while streaming/gaming.
+				next_preview = now + Duration::from_millis(166);
 				let image = preview_frame_scaled(frame)?;
 				if let Ok(mut slot) = preview.try_lock() {
 					*slot = Some(image);
@@ -396,7 +404,7 @@ fn encode_loop(
 		} else if resumed && let Some(frame) = &latest_frame {
 			// A change-driven capture does not emit again while the picture is still.
 			// The encode path already kept that frame.
-			next_preview = now + Duration::from_millis(125);
+			next_preview = now + Duration::from_millis(166);
 			let image = preview_frame_scaled(frame)?;
 			if let Ok(mut slot) = preview.try_lock() {
 				*slot = Some(image);
@@ -406,9 +414,10 @@ fn encode_loop(
 		#[cfg(target_os = "windows")]
 		if frame.is_some()
 			&& let Some(old) = latest_frame.take()
-			&& let Ok(mut slot) = raw_recycle.try_lock()
+			&& let Ok(mut pool) = raw_recycle.try_lock()
+			&& pool.len() < 2
 		{
-			*slot = Some(old.data);
+			pool.push(old.data);
 		}
 		let encode = retain_screen_frame(
 			&mut latest_frame,
@@ -469,10 +478,13 @@ fn encode_loop(
 			});
 		}
 		let force_keyframe = keyframe.swap(false, Ordering::AcqRel);
-		let (data, is_keyframe) = encoding.as_mut().expect("secure screen encoder").encode(
-			latest_frame.as_ref().expect("latest screen frame"),
-			force_keyframe,
-		)?;
+		let current = Arc::new(latest_frame.take().expect("latest screen frame"));
+		let encoded = encoding
+			.as_mut()
+			.expect("secure screen encoder")
+			.encode(&current, force_keyframe);
+		latest_frame = Arc::try_unwrap(current).ok();
+		let (data, is_keyframe) = encoded?;
 		if force_keyframe && (data.is_empty() || !is_keyframe) {
 			keyframe.store(true, Ordering::Release);
 		}
@@ -519,6 +531,7 @@ struct ScreenEncoder {
 	software: Option<Encoder>,
 	/// Reused I420 picture for openh264.
 	i420: Vec<u8>,
+	converter: convert::Converter,
 	hardware: Option<crate::video_encode::hardware::Encoder>,
 	settings: Settings,
 	bitrate: u32,
@@ -552,6 +565,7 @@ impl ScreenEncoder {
 			diagnostics: crate::diagnostics::EncoderRegistration::new(true, hardware.is_some()),
 			software,
 			i420: Vec::new(),
+			converter: convert::Converter::default(),
 			hardware,
 			settings,
 			bitrate,
@@ -589,7 +603,7 @@ impl ScreenEncoder {
 
 	fn encode(
 		&mut self,
-		frame: &RawFrame,
+		frame: &Arc<RawFrame>,
 		force_keyframe: bool,
 	) -> Result<(Vec<u8>, bool), &'static str> {
 		let (width, height) = (self.settings.width as usize, self.settings.height as usize);
@@ -598,9 +612,12 @@ impl ScreenEncoder {
 			#[cfg(target_os = "macos")]
 			let encoded = hardware.encode(&frame.data, (width, height), force_keyframe);
 			#[cfg(target_os = "windows")]
-			let encoded = hardware.encode_with(width * height * 3 / 2, force_keyframe, |picture| {
-				convert::bgra_to_yuv420(frame, width, height, convert::Chroma::Interleaved, picture)
-			});
+			let encoded = {
+				let converter = &mut self.converter;
+				hardware.encode_with(width * height * 3 / 2, force_keyframe, |picture| {
+					converter.convert(frame, width, height, convert::Chroma::Interleaved, picture)
+				})
+			};
 			if let Ok(encoded) = encoded {
 				return Ok(encoded);
 			}
@@ -612,7 +629,7 @@ impl ScreenEncoder {
 			software_force = true;
 		}
 		self.i420.resize(width * height * 3 / 2, 0);
-		convert::bgra_to_yuv420(
+		self.converter.convert(
 			frame,
 			width,
 			height,
@@ -671,7 +688,7 @@ pub(super) fn encoder(settings: Settings, bitrate: u32) -> Result<Encoder, &'sta
 		.max_frame_rate(FrameRate::from_hz(settings.fps as f32))
 		.usage_type(UsageType::ScreenContentRealTime)
 		.rate_control_mode(RateControlMode::Bitrate)
-		.complexity(Complexity::Medium)
+		.complexity(Complexity::Low)
 		.num_threads(encoder_threads())
 		.intra_frame_period(IntraFramePeriod::from_num_frames(settings.fps * 4));
 	Encoder::with_api_config(OpenH264API::from_source(), config)
@@ -776,30 +793,35 @@ fn preview_frame_scaled(frame: &RawFrame) -> Result<image::RgbaImage, &'static s
 	let step_y = step.min(frame.height) as usize;
 	let dst_w = frame.width / step_x as u32;
 	let dst_h = frame.height / step_y as u32;
-	let area = (step_x * step_y) as u32;
-	let half = area / 2;
 	let mut image = image::RgbaImage::new(dst_w, dst_h);
+	// Fast 2x2 corner-average within each cell avoids scanning all 36 pixels per thumbnail pixel
+	// on 4K sources while keeping preview text legible on the small local tile.
+	let dx_off = (step_x / 2) * 4;
+	let dy_off = (step_y / 2) * frame.stride;
 	for (dy, row) in image.chunks_mut(dst_w as usize * 4).enumerate() {
-		let y_base = dy * step_y;
+		let y_base = dy * step_y * frame.stride;
+		let src_row0 = &frame.data[y_base..];
+		let src_row1 = &frame.data[y_base + dy_off..];
 		let (dst_pixels, _) = row.as_chunks_mut::<4>();
 		for (dx, dst) in dst_pixels.iter_mut().enumerate() {
-			let x_base = dx * step_x * 4;
-			let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
-			for sy in 0..step_y {
-				let src_row = &frame.data[(y_base + sy) * frame.stride + x_base..];
-				for sx in 0..step_x {
-					let o = sx * 4;
-					b += u32::from(src_row[o]);
-					g += u32::from(src_row[o + 1]);
-					r += u32::from(src_row[o + 2]);
-				}
-			}
-			*dst = [
-				((r + half) / area) as u8,
-				((g + half) / area) as u8,
-				((b + half) / area) as u8,
-				255,
-			];
+			let x0 = dx * step_x * 4;
+			let x1 = x0 + dx_off;
+			let b = (u16::from(src_row0[x0])
+				+ u16::from(src_row0[x1])
+				+ u16::from(src_row1[x0])
+				+ u16::from(src_row1[x1])
+				+ 2) >> 2;
+			let g = (u16::from(src_row0[x0 + 1])
+				+ u16::from(src_row0[x1 + 1])
+				+ u16::from(src_row1[x0 + 1])
+				+ u16::from(src_row1[x1 + 1])
+				+ 2) >> 2;
+			let r = (u16::from(src_row0[x0 + 2])
+				+ u16::from(src_row0[x1 + 2])
+				+ u16::from(src_row1[x0 + 2])
+				+ u16::from(src_row1[x1 + 2])
+				+ 2) >> 2;
+			*dst = [r as u8, g as u8, b as u8, 255];
 		}
 	}
 	Ok(image)
