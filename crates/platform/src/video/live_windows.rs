@@ -26,6 +26,7 @@ const TICKS_PER_PICTURE: i64 = 333_333;
 // Field order: COM objects release before the runtime shuts down.
 pub struct H264Decoder {
 	transform: IMFTransform,
+	own_output: Option<(u32, IMFSample)>,
 	_manager: Option<IMFDXGIDeviceManager>,
 	_device: Option<ID3D11Device>,
 	_runtime: Runtime,
@@ -72,6 +73,7 @@ impl H264Decoder {
 				.map_err(|_| UNSUPPORTED)?;
 			let mut decoder = Self {
 				transform,
+				own_output: None,
 				_manager: manager,
 				_device: device,
 				_runtime: runtime,
@@ -233,6 +235,7 @@ impl H264Decoder {
 				& (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
 					| MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
 				!= 0;
+			self.own_output = None;
 			self.output = Some(OutputFormat {
 				width,
 				height,
@@ -249,7 +252,7 @@ impl H264Decoder {
 		loop {
 			let format = self.output.ok_or(INVALID)?;
 			// SAFETY: The output buffer struct is fully initialized; samples we allocate are
-			// released with the struct, samples the transform provides are taken over below.
+			// reused across calls, samples the transform provides are taken over below.
 			let sample = unsafe {
 				let own = if self.provides_samples {
 					None
@@ -261,9 +264,26 @@ impl H264Decoder {
 					if info.cbSize as usize > MAX_OUTPUT_BYTES {
 						return Err(INVALID);
 					}
-					let buffer = MFCreateMemoryBuffer(info.cbSize).map_err(|_| INVALID)?;
-					let sample = MFCreateSample().map_err(|_| INVALID)?;
-					sample.AddBuffer(&buffer).map_err(|_| INVALID)?;
+					let reuse = self
+						.own_output
+						.as_ref()
+						.filter(|(cap, _)| *cap >= info.cbSize)
+						.map(|(_, sample)| sample.clone());
+					let sample = match reuse {
+						Some(sample) => {
+							if let Ok(buffer) = sample.GetBufferByIndex(0) {
+								let _ = buffer.SetCurrentLength(0);
+							}
+							sample
+						}
+						None => {
+							let buffer = MFCreateMemoryBuffer(info.cbSize).map_err(|_| INVALID)?;
+							let sample = MFCreateSample().map_err(|_| INVALID)?;
+							sample.AddBuffer(&buffer).map_err(|_| INVALID)?;
+							self.own_output = Some((info.cbSize, sample.clone()));
+							sample
+						}
+					};
 					Some(sample)
 				};
 				let mut output = MFT_OUTPUT_DATA_BUFFER {
@@ -291,12 +311,9 @@ impl H264Decoder {
 			let Some(sample) = sample else {
 				return Ok(());
 			};
-			let bytes = sample_bytes(&sample)?;
+			let frame = crop_sample(&sample, format)?;
 			let tag = unsafe { sample.GetSampleTime() }.map_err(|_| INVALID)?;
-			(self.sink)(
-				crop_nv12(&bytes, format)?,
-				u64::try_from(tag).map_err(|_| INVALID)? / 10_000,
-			);
+			(self.sink)(frame, u64::try_from(tag).map_err(|_| INVALID)? / 10_000);
 		}
 	}
 }
@@ -327,9 +344,11 @@ unsafe fn hardware(
 	}
 }
 
-fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, &'static str> {
-	// SAFETY: Native length is checked before allocating; Lock's pointer is borrowed only
-	// until Unlock and the copy length is validated against the reported capacity. For DXGI
+/// Locks the sample's contiguous buffer and crops directly into the output `Frame`, avoiding
+/// an intermediate multi-megabyte allocation and copy per decoded picture.
+fn crop_sample(sample: &IMFSample, format: OutputFormat) -> Result<Frame, &'static str> {
+	// SAFETY: Native length is checked before borrowing; Lock's pointer is borrowed only
+	// until Unlock and the slice length is validated against the reported capacity. For DXGI
 	// buffers Media Foundation performs the GPU read-back inside Lock.
 	unsafe {
 		if sample.GetTotalLength().map_err(|_| INVALID)? as usize > MAX_OUTPUT_BYTES {
@@ -348,7 +367,8 @@ fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, &'static str> {
 		{
 			Err(INVALID)
 		} else {
-			Ok(std::slice::from_raw_parts(data, length as usize).to_vec())
+			let slice = std::slice::from_raw_parts(data, length as usize);
+			crop_nv12(slice, format)
 		};
 		buffer.Unlock().map_err(|_| INVALID)?;
 		result

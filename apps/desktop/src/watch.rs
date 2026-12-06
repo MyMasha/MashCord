@@ -12,8 +12,10 @@ use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
 use zeroize::Zeroizing;
 
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(30);
-// Eight UHD YUV pictures plus the displayed picture fit without increasing the item bound.
-const DECODED_BUDGET: usize = 128 * 1024 * 1024;
+// Four UHD YUV pictures plus the displayed picture fit cleanly while halving multi-stream RAM.
+const DECODED_BUDGET: usize = 64 * 1024 * 1024;
+const MAX_PENDING_PICTURES: usize = 4;
+const MAX_RECYCLED_BUFFERS: usize = 2;
 // Half-VSync lead so frames due within a few ms present on the current VSync instead of
 // missing by <1 ms and getting skipped 16 ms later.
 const PRESENT_LEAD: Duration = Duration::from_millis(4);
@@ -21,15 +23,15 @@ const PRESENT_LEAD: Duration = Duration::from_millis(4);
 /// Latest stream picture and whether the UI still has to upload it.
 type Slot = Option<(platform::video::Picture, bool)>;
 
-/// Replace the latest picture in place: a plain copy of the decoder's planes into one reused
-/// allocation. Colour conversion happens on the GPU when the UI uploads it.
-fn store_frame(slot: &mut Slot, frame: discord_voice::RemoteFrame<'_>) -> bool {
-	let picture = frame.picture;
-	if !picture.is_valid() {
-		return false;
-	}
-	let len = picture.data.len();
-	let mut data = slot.take().map(|(old, _)| old.data).unwrap_or_default();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakePlan {
+	None,
+	Now,
+	After(Duration),
+}
+
+fn copy_picture_bytes(mut data: Vec<u8>, source: &[u8]) -> Vec<u8> {
+	let len = source.len();
 	if data.capacity() > 1024 * 1024 && data.capacity() > len.saturating_mul(4) {
 		// Release a previous large resolution while keeping ordinary resize reuse.
 		data = Vec::new();
@@ -37,7 +39,22 @@ fn store_frame(slot: &mut Slot, frame: discord_voice::RemoteFrame<'_>) -> bool {
 	data.clear();
 	// Exact growth: never double a previous resolution's allocation beyond the frame.
 	data.reserve_exact(len);
-	data.extend_from_slice(picture.data);
+	data.extend_from_slice(source);
+	data
+}
+
+/// Replace the latest picture in place: a plain copy of the decoder's planes into one reused
+/// allocation. Colour conversion happens on the GPU when the UI uploads it.
+#[cfg(test)]
+fn store_frame(slot: &mut Slot, frame: discord_voice::RemoteFrame<'_>) -> bool {
+	let picture = frame.picture;
+	if !picture.is_valid() {
+		return false;
+	}
+	let data = copy_picture_bytes(
+		slot.take().map(|(old, _)| old.data).unwrap_or_default(),
+		picture.data,
+	);
 	*slot = Some((picture.with_data(data), true));
 	true
 }
@@ -47,40 +64,16 @@ fn store_frame(slot: &mut Slot, frame: discord_voice::RemoteFrame<'_>) -> bool {
 #[derive(Default)]
 struct Scheduled {
 	latest: Slot,
-	recycle: Option<Vec<u8>>,
+	recycle: Vec<Vec<u8>>,
 	pending: std::collections::VecDeque<(platform::video::Picture, discord_voice::Presentation)>,
 	bytes: usize,
 }
 impl Scheduled {
-	fn store(&mut self, frame: discord_voice::RemoteFrame<'_>) -> bool {
-		let Some(presentation) = frame.presentation.clone() else {
-			if self.latest.is_none()
-				&& let Some(buf) = self.recycle.take()
-			{
-				self.latest = Some((
-					platform::video::Picture {
-						width: 0,
-						height: 0,
-						layout: frame.picture.layout,
-						color: frame.picture.color,
-						rotation: 0,
-						data: buf,
-					},
-					false,
-				));
-			}
-			return store_frame(&mut self.latest, frame);
-		};
-		if !presentation.is_current() || !frame.picture.is_valid() {
-			return false;
-		}
-		let length = frame.picture.data.len();
-		if length > DECODED_BUDGET {
-			return false;
-		}
-		let mut data = self
-			.recycle
-			.take()
+	/// Takes a recycled buffer under a brief lock so the multi-megabyte frame copy runs
+	/// outside `Mutex<Scheduled>` without contending with the UI thread.
+	fn take_recycle(&mut self) -> Vec<u8> {
+		self.recycle
+			.pop()
 			.or_else(|| {
 				if self.latest.as_ref().is_some_and(|(_, fresh)| !*fresh) {
 					self.latest.take().map(|(picture, _)| picture.data)
@@ -88,32 +81,89 @@ impl Scheduled {
 					None
 				}
 			})
-			.unwrap_or_default();
-		if data.capacity() > length.saturating_mul(4) {
-			data = Vec::new();
+			.unwrap_or_default()
+	}
+
+	fn push_prepared(
+		&mut self,
+		picture: platform::video::Picture,
+		presentation: Option<discord_voice::Presentation>,
+		now: Instant,
+	) -> (bool, WakePlan) {
+		let Some(presentation) = presentation else {
+			if let Some((old, _)) = self.latest.replace((picture, true)) {
+				self.recycle_buffer(old.data);
+			}
+			return (true, WakePlan::Now);
+		};
+		if !presentation.is_current() {
+			self.recycle_buffer(picture.data);
+			return (false, WakePlan::None);
 		}
-		let required = data.capacity().max(length);
-		while self.pending.len() >= 8
+		let required = picture.data.capacity();
+		if required > DECODED_BUDGET {
+			return (false, WakePlan::None);
+		}
+		let prev_head_deadline = self.pending.front().map(|(_, stamp)| stamp.deadline(now));
+		while self.pending.len() >= MAX_PENDING_PICTURES
 			|| self.bytes
 				+ required + self
 				.latest
 				.as_ref()
-				.map_or(0, |(picture, _)| picture.data.capacity())
+				.map_or(0, |(latest, _)| latest.data.capacity())
 				> DECODED_BUDGET
 		{
 			let Some((old, _)) = self.pending.pop_front() else {
-				return false;
+				self.recycle_buffer(picture.data);
+				return (false, WakePlan::None);
 			};
 			self.bytes -= old.data.capacity();
+			self.recycle_buffer(old.data);
 		}
-		data.clear();
-		data.reserve_exact(length);
-		data.extend_from_slice(frame.picture.data);
-		self.bytes += data.capacity();
-		self.pending
-			.push_back((frame.picture.with_data(data), presentation));
-		true
+		self.bytes += required;
+		self.pending.push_back((picture, presentation));
+		let head_deadline = self.pending.front().expect("pushed frame").1.deadline(now);
+		let lead_now = now + PRESENT_LEAD;
+		let wake = if head_deadline <= lead_now {
+			WakePlan::Now
+		} else if prev_head_deadline.is_none_or(|prev| head_deadline < prev) {
+			WakePlan::After(
+				head_deadline
+					.saturating_duration_since(lead_now)
+					.max(Duration::from_millis(1)),
+			)
+		} else {
+			WakePlan::None
+		};
+		(true, wake)
 	}
+
+	#[cfg(test)]
+	fn store(&mut self, frame: discord_voice::RemoteFrame<'_>) -> bool {
+		self.store_at(frame, Instant::now()).0
+	}
+
+	#[cfg(test)]
+	fn store_at(
+		&mut self,
+		frame: discord_voice::RemoteFrame<'_>,
+		now: Instant,
+	) -> (bool, WakePlan) {
+		if !frame.picture.is_valid() || frame.picture.data.len() > DECODED_BUDGET {
+			return (false, WakePlan::None);
+		}
+		if frame
+			.presentation
+			.as_ref()
+			.is_some_and(|stamp| !stamp.is_current())
+		{
+			return (false, WakePlan::None);
+		}
+		let data = copy_picture_bytes(self.take_recycle(), frame.picture.data);
+		let picture = frame.picture.with_data(data);
+		self.push_prepared(picture, frame.presentation, now)
+	}
+
 	fn advance(&mut self, now: Instant) -> Option<Instant> {
 		while let Some((_, stamp)) = self.pending.front() {
 			if stamp.is_current() && stamp.deadline(now) > now {
@@ -139,9 +189,9 @@ impl Scheduled {
 		}
 	}
 	fn recycle_buffer(&mut self, mut data: Vec<u8>) {
-		if data.capacity() <= DECODED_BUDGET / 2 {
+		if self.recycle.len() < MAX_RECYCLED_BUFFERS && data.capacity() <= DECODED_BUDGET / 2 {
 			data.clear();
-			self.recycle = Some(data);
+			self.recycle.push(data);
 		}
 	}
 }
@@ -176,6 +226,7 @@ struct Live {
 	events: watch::Receiver<Option<Notice>>,
 	frames: Arc<Mutex<Scheduled>>,
 	muted: Arc<std::sync::atomic::AtomicBool>,
+	visible: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Default)]
@@ -610,6 +661,9 @@ impl Watch {
 		}
 
 		// 4. Advance pending negotiations, start transports, and upload fresh frames per stream.
+		let hidden = ctx.input(|input| {
+			input.viewport().minimized == Some(true) || input.viewport().occluded == Some(true)
+		});
 		for (&streamer, slot) in &mut self.slots {
 			if let Some(pending) = &slot.pending {
 				let elapsed = pending.started.elapsed();
@@ -652,6 +706,8 @@ impl Watch {
 			if let Some(live) = &mut slot.live {
 				live.muted
 					.store(is_muted, std::sync::atomic::Ordering::Release);
+				live.visible
+					.store(!hidden, std::sync::atomic::Ordering::Release);
 				match *live.events.borrow_and_update() {
 					Some(Notice::Status(status)) => slot.status = status,
 					Some(Notice::Failed(error)) => {
@@ -667,26 +723,37 @@ impl Watch {
 				let ready_picture = match live.frames.try_lock() {
 					Ok(mut queue) => {
 						let now = Instant::now();
-						if let Some(deadline) = queue.advance(now + PRESENT_LEAD) {
-							ctx.request_repaint_after(deadline.saturating_duration_since(now));
+						let lead_now = now + PRESENT_LEAD;
+						if let Some(deadline) = queue.advance(lead_now)
+							&& !hidden
+						{
+							ctx.request_repaint_after(
+								deadline
+									.saturating_duration_since(lead_now)
+									.max(Duration::from_millis(1)),
+							);
 						}
 						queue.take_fresh()
 					}
 					Err(_) => {
-						ctx.request_repaint();
+						if !hidden {
+							ctx.request_repaint();
+						}
 						None
 					}
 				};
 				if let Some(picture) = ready_picture {
-					if slot.label.is_empty() {
-						slot.label = format!("remote-stream-{}", streamer.0);
-					}
-					if slot
-						.texture
-						.upload(ctx, &slot.label, picture.borrow())
-						.is_some()
-					{
-						slot.status = "Watching the stream";
+					if !hidden {
+						if slot.label.is_empty() {
+							slot.label = format!("remote-stream-{}", streamer.0);
+						}
+						if slot
+							.texture
+							.upload(ctx, &slot.label, picture.borrow())
+							.is_some()
+						{
+							slot.status = "Watching the stream";
+						}
 					}
 					if let Ok(mut queue) = live.frames.lock() {
 						queue.recycle_buffer(picture.data);
@@ -759,15 +826,48 @@ fn start_slot(
 		request: pending.context.stream_request,
 	};
 	let frames = Arc::new(Mutex::new(Scheduled::default()));
+	let visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
 	let queue = frames.clone();
+	let sink_visible = visible.clone();
 	let wake = ctx.clone();
 	let streamer = pending.context.streamer.0;
 	let sink: discord_voice::VideoSink = Arc::new(move |frame: discord_voice::RemoteFrame| {
-		if frame.user != streamer {
+		if frame.user != streamer
+			|| !frame.picture.is_valid()
+			|| frame.picture.data.len() > DECODED_BUDGET
+		{
 			return;
 		}
-		if queue.lock().is_ok_and(|mut queue| queue.store(frame)) {
-			wake.request_repaint();
+		if frame
+			.presentation
+			.as_ref()
+			.is_some_and(|stamp| !stamp.is_current())
+		{
+			return;
+		}
+		// Copy the multi-megabyte YUV plane outside `Mutex<Scheduled>` so the UI thread's
+		// `try_lock()` never contends with decoder copies.
+		let recycled = match queue.lock() {
+			Ok(mut guard) => guard.take_recycle(),
+			Err(_) => return,
+		};
+		let data = copy_picture_bytes(recycled, frame.picture.data);
+		let picture = frame.picture.with_data(data);
+		let wake_plan = match queue.lock() {
+			Ok(mut guard) => {
+				guard
+					.push_prepared(picture, frame.presentation, Instant::now())
+					.1
+			}
+			Err(_) => return,
+		};
+		if !sink_visible.load(std::sync::atomic::Ordering::Acquire) {
+			return;
+		}
+		match wake_plan {
+			WakePlan::None => {}
+			WakePlan::Now => wake.request_repaint(),
+			WakePlan::After(wait) => wake.request_repaint_after(wait),
 		}
 	});
 	let (send, events) = watch::channel(None);
@@ -807,6 +907,7 @@ fn start_slot(
 		events,
 		frames,
 		muted,
+		visible,
 	});
 	Ok(())
 }
@@ -854,6 +955,7 @@ mod tests {
 						events,
 						frames: Arc::new(Mutex::new(Scheduled::default())),
 						muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+						visible: Arc::new(std::sync::atomic::AtomicBool::new(true)),
 					}),
 					ended: None,
 					ended_context: None,
@@ -985,23 +1087,34 @@ mod tests {
 		let now = Instant::now();
 		let mut queue = Scheduled::default();
 		let pixels = i420(3840, 2160, 4);
-		for n in 0..16 {
+		// First future frame schedules a delayed wakeup; subsequent later frames do not force
+		// redundant immediate repaints while the earlier head is pending.
+		let mut first = frame(3840, 2160, &pixels);
+		first.presentation = Some(discord_voice::Presentation::new(
+			now + Duration::from_millis(100),
+		));
+		let (stored, wake) = queue.store_at(first, now);
+		assert!(stored);
+		assert_eq!(wake, WakePlan::After(Duration::from_millis(96)));
+		for n in 1..16 {
 			let mut picture = frame(3840, 2160, &pixels);
 			picture.presentation = Some(discord_voice::Presentation::new(
 				now + Duration::from_millis(100 + n * 16),
 			));
-			assert!(queue.store(picture));
+			let (stored, wake) = queue.store_at(picture, now);
+			assert!(stored);
+			assert_eq!(wake, WakePlan::None);
 		}
-		assert_eq!(queue.pending.len(), 8);
+		assert_eq!(queue.pending.len(), MAX_PENDING_PICTURES);
 		assert!(queue.bytes <= DECODED_BUDGET);
 		assert!(queue.latest.is_none());
-		assert_eq!(queue.advance(now), Some(now + Duration::from_millis(228)));
-		queue.advance(now + Duration::from_millis(260));
-		assert_eq!(queue.pending.len(), 5);
+		assert_eq!(queue.advance(now), Some(now + Duration::from_millis(292)));
+		queue.advance(now + Duration::from_millis(324));
+		assert_eq!(queue.pending.len(), 1);
 		assert!(queue.latest.as_ref().unwrap().1);
 		assert!(queue.bytes + queue.latest.as_ref().unwrap().0.data.capacity() <= DECODED_BUDGET);
 		drop(queue);
-		// A backend's RGBA fallback reaches the byte bound before the eight-picture bound.
+		// A backend's RGBA fallback reaches the byte bound before the four-picture bound.
 		let mut queue = Scheduled::default();
 		let pixels = vec![4; 3840 * 2160 * 4];
 		for n in 0..16 {
@@ -1012,7 +1125,7 @@ mod tests {
 			));
 			assert!(queue.store(picture));
 		}
-		assert_eq!(queue.pending.len(), 4);
+		assert_eq!(queue.pending.len(), 2);
 		assert!(queue.bytes <= DECODED_BUDGET);
 		queue.advance(now + Duration::from_secs(1));
 		assert!(queue.pending.is_empty());

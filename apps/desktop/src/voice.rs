@@ -1360,8 +1360,11 @@ impl Voice {
 				}
 			}
 			// Uploading is a plane copy into GPU staging, so it runs under the slot lock
-			// instead of cloning each picture out first.
-			if let Ok(mut slot) = live.remote_video.try_lock() {
+			// instead of cloning each picture out first. Skip uploads while minimized/occluded.
+			let hidden = ctx.input(|input| {
+				input.viewport().minimized == Some(true) || input.viewport().occluded == Some(true)
+			});
+			if !hidden && let Ok(mut slot) = live.remote_video.try_lock() {
 				for (user, picture, dirty) in slot.iter_mut() {
 					if !std::mem::take(dirty) {
 						continue;
