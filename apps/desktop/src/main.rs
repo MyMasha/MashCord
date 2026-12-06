@@ -6554,7 +6554,9 @@ impl eframe::App for Desktop {
 			self.fixture_only || self.state.demo,
 		);
 		self.messaging.sync_reading_zoom(ctx);
+		gpu_video::begin_batch();
 		self.poll(ctx);
+		gpu_video::flush();
 		#[cfg(feature = "demo")]
 		if self.demo_loading {
 			self.hold_demo_loading();
@@ -6908,7 +6910,9 @@ impl eframe::App for Desktop {
 					&& input.viewport().minimized != Some(true)
 					&& input.viewport().occluded != Some(true)
 			}) {
-			ctx.request_repaint_after(self.frame_period().unwrap_or(Duration::from_millis(16)) / 2);
+			let interval = (self.frame_period().unwrap_or(Duration::from_millis(16)) / 2)
+				.max(Duration::from_millis(15));
+			ctx.request_repaint_after(interval);
 		}
 	}
 	fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

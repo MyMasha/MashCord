@@ -52,6 +52,7 @@ pub(crate) struct Encoder {
 	transform: IMFTransform,
 	events: IMFMediaEventGenerator,
 	codec: ICodecAPI,
+	own_output: Option<(u32, IMFSample)>,
 	_activate: Activated,
 	_runtime: Runtime,
 	frame: i64,
@@ -96,7 +97,8 @@ impl Encoder {
 				&CODECAPI_AVEncCommonRateControlMode,
 				&VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
 			);
-			let _ = codec.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(70_u32));
+			// Speed-oriented real-time preset minimizes GPU encoder/shader contention with games.
+			let _ = codec.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(35_u32));
 			let _ = codec.SetValue(
 				&CODECAPI_AVEncCommonMeanBitRate,
 				&VARIANT::from(config.bit_rate),
@@ -170,6 +172,7 @@ impl Encoder {
 				transform,
 				events,
 				codec,
+				own_output: None,
 				_activate: activate,
 				_runtime: runtime,
 				frame: 0,
@@ -287,9 +290,7 @@ impl Encoder {
 	}
 
 	fn wait_until(&mut self, ready: impl Fn(&Self) -> bool) -> Result<(), &'static str> {
-		let started = Instant::now();
-		let deadline = started + Duration::from_millis(250);
-		let yield_until = started + Duration::from_micros(500);
+		let deadline = Instant::now() + Duration::from_millis(250);
 		while !ready(self) {
 			// SAFETY: Event polling stays on the worker that owns this MFT.
 			let event = unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) };
@@ -306,15 +307,12 @@ impl Encoder {
 					}
 				},
 				Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => {
-					let now = Instant::now();
-					if now >= deadline {
+					if Instant::now() >= deadline {
 						return Err(FAILED);
 					}
-					if now < yield_until {
-						std::thread::yield_now();
-					} else {
-						std::thread::sleep(Duration::from_millis(1));
-					}
+					// The encoder thread holds timeBeginPeriod(1); sleeping immediately avoids
+					// hot-spinning a CPU core while the GPU video engine finishes the frame.
+					std::thread::sleep(Duration::from_millis(1));
 				}
 				Err(_) => return Err(FAILED),
 			}
@@ -322,18 +320,35 @@ impl Encoder {
 		Ok(())
 	}
 
-	fn take_output(&self) -> Result<(Vec<u8>, bool), &'static str> {
+	fn take_output(&mut self) -> Result<(Vec<u8>, bool), &'static str> {
 		// SAFETY: The output struct is fully initialized. We take ownership of either the
-		// transform-provided sample or our cloned sample before releasing its native fields.
+		// transform-provided sample or our reused sample before releasing its native fields.
 		unsafe {
 			let own = if self.provides_samples {
 				None
 			} else {
 				let info = self.transform.GetOutputStreamInfo(0).map_err(|_| FAILED)?;
 				let size = output_buffer_size(&info, self.max_buffer_bytes)?;
-				let buffer = MFCreateMemoryBuffer(size).map_err(|_| FAILED)?;
-				let sample = MFCreateSample().map_err(|_| FAILED)?;
-				sample.AddBuffer(&buffer).map_err(|_| FAILED)?;
+				let reuse = self
+					.own_output
+					.as_ref()
+					.filter(|(cap, _)| *cap >= size)
+					.map(|(_, sample)| sample.clone());
+				let sample = match reuse {
+					Some(sample) => {
+						if let Ok(buffer) = sample.GetBufferByIndex(0) {
+							let _ = buffer.SetCurrentLength(0);
+						}
+						sample
+					}
+					None => {
+						let buffer = MFCreateMemoryBuffer(size).map_err(|_| FAILED)?;
+						let sample = MFCreateSample().map_err(|_| FAILED)?;
+						sample.AddBuffer(&buffer).map_err(|_| FAILED)?;
+						self.own_output = Some((size, sample.clone()));
+						sample
+					}
+				};
 				Some(sample)
 			};
 			let mut output = MFT_OUTPUT_DATA_BUFFER {

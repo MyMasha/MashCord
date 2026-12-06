@@ -96,7 +96,7 @@ pub(crate) fn sources() -> Result<Vec<Source>, &'static str> {
 #[derive(Clone)]
 struct Flags {
 	frames: SyncSender<RawFrame>,
-	recycle: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+	recycle: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 	stop: Arc<AtomicBool>,
 	pending: Arc<AtomicBool>,
 	next_frame: Instant,
@@ -130,11 +130,13 @@ impl GraphicsCaptureApiHandler for Handler {
 		self.0.next_frame = (self.0.next_frame + self.0.interval).max(now + self.0.interval / 2);
 		let (width, height) = (frame.width(), frame.height());
 		let Some(row_bytes) = (width as usize).checked_mul(4) else {
+			self.0.pending.store(false, Ordering::Release);
 			self.0.stop.store(true, Ordering::Release);
 			control.stop();
 			return Err("Captured frame dimensions are invalid");
 		};
 		let Some(data_len) = row_bytes.checked_mul(height as usize) else {
+			self.0.pending.store(false, Ordering::Release);
 			self.0.stop.store(true, Ordering::Release);
 			control.stop();
 			return Err("Captured frame dimensions are invalid");
@@ -145,58 +147,69 @@ impl GraphicsCaptureApiHandler for Handler {
 			|| height > MAX_FRAME_HEIGHT
 			|| data_len > MAX_RAW_BYTES
 		{
+			self.0.pending.store(false, Ordering::Release);
 			self.0.stop.store(true, Ordering::Release);
 			control.stop();
 			return Err("Captured frame exceeds the 4K limit");
-		}
-		let mut buffer = frame.buffer().map_err(|_| {
-			self.0.stop.store(true, Ordering::Release);
-			"Captured frame could not be read"
-		})?;
-		let stride = buffer.row_pitch() as usize;
-		let Some(source_len) = stride.checked_mul(height as usize) else {
-			self.0.stop.store(true, Ordering::Release);
-			return Err("Captured frame stride is invalid");
-		};
-		if stride < row_bytes || source_len > MAX_RAW_BYTES {
-			self.0.stop.store(true, Ordering::Release);
-			return Err("Captured frame stride exceeds the 4K limit");
-		}
-		let source = buffer.as_raw_buffer();
-		if source.len() < source_len {
-			self.0.stop.store(true, Ordering::Release);
-			return Err("Captured frame buffer is incomplete");
 		}
 		let mut data = self
 			.0
 			.recycle
 			.try_lock()
 			.ok()
-			.and_then(|mut slot| slot.take())
+			.and_then(|mut pool| pool.pop())
 			.unwrap_or_default();
 		data.clear();
 		if data.capacity() < data_len {
 			data.reserve_exact(data_len);
 		}
-		if stride == row_bytes {
-			data.extend_from_slice(&source[..data_len]);
-		} else {
-			for row in source[..source_len].chunks_exact(stride) {
-				data.extend_from_slice(&row[..row_bytes]);
+		{
+			let mut buffer = frame.buffer().map_err(|_| {
+				self.0.pending.store(false, Ordering::Release);
+				self.0.stop.store(true, Ordering::Release);
+				"Captured frame could not be read"
+			})?;
+			let stride = buffer.row_pitch() as usize;
+			let Some(source_len) = stride.checked_mul(height as usize) else {
+				self.0.pending.store(false, Ordering::Release);
+				self.0.stop.store(true, Ordering::Release);
+				return Err("Captured frame stride is invalid");
+			};
+			if stride < row_bytes || source_len > MAX_RAW_BYTES {
+				self.0.pending.store(false, Ordering::Release);
+				self.0.stop.store(true, Ordering::Release);
+				return Err("Captured frame stride exceeds the 4K limit");
+			}
+			let source = buffer.as_raw_buffer();
+			if source.len() < source_len {
+				self.0.pending.store(false, Ordering::Release);
+				self.0.stop.store(true, Ordering::Release);
+				return Err("Captured frame buffer is incomplete");
+			}
+			if stride == row_bytes {
+				data.extend_from_slice(&source[..data_len]);
+			} else {
+				for row in source[..source_len].chunks_exact(stride) {
+					data.extend_from_slice(&row[..row_bytes]);
+				}
 			}
 		}
-		if self
-			.0
-			.frames
-			.try_send(RawFrame {
-				width,
-				height,
-				stride: row_bytes,
-				data,
-			})
-			.is_err()
-		{
+		if let Err(err) = self.0.frames.try_send(RawFrame {
+			width,
+			height,
+			stride: row_bytes,
+			data,
+		}) {
 			self.0.pending.store(false, Ordering::Release);
+			let returned = match err {
+				std::sync::mpsc::TrySendError::Full(frame)
+				| std::sync::mpsc::TrySendError::Disconnected(frame) => frame.data,
+			};
+			if let Ok(mut pool) = self.0.recycle.try_lock()
+				&& pool.len() < 2
+			{
+				pool.push(returned);
+			}
 		}
 		Ok(())
 	}
@@ -219,7 +232,7 @@ impl Capture {
 	pub(crate) fn start(
 		settings: CaptureSettings,
 		frames: SyncSender<RawFrame>,
-		recycle: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+		recycle: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 		audio: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
 		stop: Arc<AtomicBool>,
 		ready: Arc<AtomicBool>,
@@ -345,7 +358,7 @@ fn start_item<T>(
 	settings: CaptureSettings,
 	item: T,
 	frames: SyncSender<RawFrame>,
-	recycle: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+	recycle: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 	stop: Arc<AtomicBool>,
 	pending: Arc<AtomicBool>,
 	cancel: Arc<AtomicBool>,
@@ -381,14 +394,15 @@ where
 		} else {
 			CursorCaptureSettings::WithoutCursor
 		};
-	// Pace Windows Graphics Capture below the target frame interval (75%, min 4 ms) so DWM
-	// jitter never skips alternating 60Hz/120Hz VSyncs while still shielding 240Hz+ games.
-	let minimum_update =
-		if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
-			MinimumUpdateIntervalSettings::Custom((interval * 3 / 4).max(Duration::from_millis(4)))
-		} else {
-			MinimumUpdateIntervalSettings::Default
-		};
+	// Pace Windows Graphics Capture just below the target frame interval (85%, min 8 ms) so DWM
+	// jitter never skips alternating VSyncs while avoiding excess GPU capture copies on 144-240Hz displays.
+	let minimum_update = if GraphicsCaptureApi::is_minimum_update_interval_supported()
+		.unwrap_or(false)
+	{
+		MinimumUpdateIntervalSettings::Custom((interval * 85 / 100).max(Duration::from_millis(8)))
+	} else {
+		MinimumUpdateIntervalSettings::Default
+	};
 	let native = Settings::new(
 		item,
 		cursor,
