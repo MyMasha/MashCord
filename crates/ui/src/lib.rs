@@ -951,6 +951,36 @@ impl MessagingUi {
 			Err(error) => self.toasts.push(design::Level::Error, error),
 		}
 	}
+	fn open_profile_media(
+		&mut self,
+		generation: u64,
+		media: model::EmbedMedia,
+		filename_stem: &str,
+		description: String,
+		floor: attachments::Floor,
+	) {
+		let ext = media
+			.url
+			.as_deref()
+			.and_then(|u| u.split('?').next()?.rsplit_once('.').map(|(_, ext)| ext))
+			.unwrap_or("png");
+		self.profile_image = Some(ProfileImage {
+			generation,
+			attachment: model::Attachment {
+				id: Id(0),
+				filename: format!("{filename_stem}.{ext}"),
+				description: Some(description),
+				content_type: Some(format!("image/{ext}")),
+				size: 0,
+				media,
+				spoiler: false,
+				duration_ms: None,
+				waveform: Vec::new(),
+			},
+			floor,
+		});
+		self.profile.close();
+	}
 	#[allow(clippy::too_many_arguments)]
 	fn open_hd_image(
 		&mut self,
@@ -962,32 +992,18 @@ impl MessagingUi {
 		height: u32,
 		floor: attachments::Floor,
 	) {
-		let ext = url
-			.split('?')
-			.next()
-			.and_then(|base| base.rsplit_once('.').map(|(_, ext)| ext))
-			.unwrap_or("png");
-		self.profile_image = Some(ProfileImage {
+		self.open_profile_media(
 			generation,
-			attachment: model::Attachment {
-				id: Id(0),
-				filename: format!("{filename}.{ext}"),
-				description: Some(description),
-				content_type: Some(format!("image/{ext}")),
-				size: 0,
-				media: model::EmbedMedia {
-					url: Some(url),
-					width,
-					height,
-					..Default::default()
-				},
-				spoiler: false,
-				duration_ms: None,
-				waveform: Vec::new(),
+			model::EmbedMedia {
+				url: Some(url),
+				width,
+				height,
+				..Default::default()
 			},
+			&filename,
+			description,
 			floor,
-		});
-		self.profile.close();
+		);
 	}
 	fn queue_chat_export(
 		&mut self,
@@ -2361,9 +2377,11 @@ impl MessagingUi {
 					};
 					match slot {
 						Some(model::MemberSlot::Group(id)) => {
-							let name = match id.as_str() {
-								"online" => language.text("status-online"),
-								"offline" => language.text("status-offline"),
+							let name: std::borrow::Cow<'_, str> = match id.as_str() {
+								"online" => std::borrow::Cow::Owned(language.text("status-online")),
+								"offline" => {
+									std::borrow::Cow::Owned(language.text("status-offline"))
+								}
 								_ => {
 									let role = id.parse::<u64>().ok().and_then(|role_id| {
 										guild.and_then(|guild| {
@@ -2373,18 +2391,20 @@ impl MessagingUi {
 										})
 									});
 									match role {
-										Some(role) if !role.name.is_empty() => role.name.clone(),
-										_ => language.text("role"),
+										Some(role) if !role.name.is_empty() => {
+											std::borrow::Cow::Borrowed(role.name.as_str())
+										}
+										_ => std::borrow::Cow::Owned(language.text("role")),
 									}
 								}
 							};
-							let text = list
+							let text: std::borrow::Cow<'_, str> = list
 								.groups
 								.iter()
 								.find(|(group_id, _)| group_id == id)
 								.map(|(_, count)| *count)
 								.or_else(|| thread_rows.as_ref().and_then(|rows| rows[index].1))
-								.map(|count| format!("{name} - {count}"))
+								.map(|count| std::borrow::Cow::Owned(format!("{name} - {count}")))
 								.unwrap_or(name);
 							let (rect, _) = ui.allocate_exact_size(
 								egui::vec2(ui.available_width(), MEMBER_ROW),
@@ -2412,7 +2432,7 @@ impl MessagingUi {
 									))
 									.truncate(),
 								)
-								.on_hover_text(&text);
+								.on_hover_text(text.as_ref());
 						}
 						Some(model::MemberSlot::Person(member)) => {
 							let name = member
@@ -2424,7 +2444,6 @@ impl MessagingUi {
 								profiles::member_presence(state, member, guild);
 							let subtitle = profiles::subtitle(custom, activities);
 							let in_voice = voice_users.contains(&member.user.id);
-							let voice_label = in_voice.then(|| language.text("member-in-voice"));
 							let online =
 								status.is_some_and(|s| matches!(s, "online" | "idle" | "dnd"));
 							let (rect, response) = ui.allocate_exact_size(
@@ -2432,6 +2451,8 @@ impl MessagingUi {
 								egui::Sense::click(),
 							);
 							response.widget_info(|| {
+								let voice_label =
+									in_voice.then(|| language.text("member-in-voice"));
 								egui::WidgetInfo::labeled(
 									egui::Role::Button,
 									true,
@@ -3681,12 +3702,14 @@ impl MessagingUi {
 					self.pins_anchor =
 						(self.search.open && self.search.pins()).then_some(pins.rect);
 					let (inbox_unreads, inbox_mentions) = inbox::unread_summary(state);
-					let inbox_label = if inbox_mentions > 0 {
-						format!("Inbox ({inbox_unreads} unread, {inbox_mentions} mentions)")
+					let inbox_label: std::borrow::Cow<'static, str> = if inbox_mentions > 0 {
+						std::borrow::Cow::Owned(format!(
+							"Inbox ({inbox_unreads} unread, {inbox_mentions} mentions)"
+						))
 					} else if inbox_unreads > 0 {
-						format!("Inbox ({inbox_unreads} unread)")
+						std::borrow::Cow::Owned(format!("Inbox ({inbox_unreads} unread)"))
 					} else {
-						"Inbox".to_owned()
+						std::borrow::Cow::Borrowed("Inbox")
 					};
 					let inbox_btn =
 						icons::toggle(ui, icons::Icon::Inbox, 32.0, self.inbox.open, &inbox_label);
@@ -3713,10 +3736,12 @@ impl MessagingUi {
 						.is_enabled(model::PowerModuleId::MessageLogger)
 					{
 						let unread_ghosts = state.message_logger.unread_ghost_pings();
-						let label = if unread_ghosts > 0 {
-							format!("Message Logs ({unread_ghosts} ghost ping)")
+						let label: std::borrow::Cow<'static, str> = if unread_ghosts > 0 {
+							std::borrow::Cow::Owned(format!(
+								"Message Logs ({unread_ghosts} ghost ping)"
+							))
 						} else {
-							"Message Logs (Ctrl+Shift+L)".to_owned()
+							std::borrow::Cow::Borrowed("Message Logs (Ctrl+Shift+L)")
 						};
 						let logs_btn = icons::toggle(
 							ui,
@@ -5771,53 +5796,25 @@ impl MessagingUi {
 				points,
 				grid,
 			} => {
-				let ext = media
-					.url
-					.as_deref()
-					.and_then(|u| u.split('?').next()?.rsplit_once('.').map(|(_, ext)| ext))
-					.unwrap_or("png");
-				self.profile_image = Some(ProfileImage {
-					generation: state.generation,
-					attachment: model::Attachment {
-						id: Id(0),
-						filename: format!("avatar.{ext}"),
-						description: Some(format!("{}’s profile picture", user.name)),
-						content_type: Some(format!("image/{ext}")),
-						size: 0,
-						media,
-						spoiler: false,
-						duration_ms: None,
-						waveform: Vec::new(),
-					},
-					floor: attachments::Floor::Thumbnail(attachments::Thumbnail {
+				self.open_profile_media(
+					state.generation,
+					media,
+					"avatar",
+					format!("{}’s profile picture", user.name),
+					attachments::Floor::Thumbnail(attachments::Thumbnail {
 						longest_side_points: points,
 						grid,
 					}),
-				});
-				self.profile.close();
+				);
 			}
 			profiles::Action::Banner(media) => {
-				let ext = media
-					.url
-					.as_deref()
-					.and_then(|u| u.split('?').next()?.rsplit_once('.').map(|(_, ext)| ext))
-					.unwrap_or("png");
-				self.profile_image = Some(ProfileImage {
-					generation: state.generation,
-					attachment: model::Attachment {
-						id: Id(0),
-						filename: format!("banner.{ext}"),
-						description: Some(format!("{}’s banner", user.name)),
-						content_type: Some(format!("image/{ext}")),
-						size: 0,
-						media,
-						spoiler: false,
-						duration_ms: None,
-						waveform: Vec::new(),
-					},
-					floor: attachments::Floor::Fit,
-				});
-				self.profile.close();
+				self.open_profile_media(
+					state.generation,
+					media,
+					"banner",
+					format!("{}’s banner", user.name),
+					attachments::Floor::Fit,
+				);
 			}
 			profiles::Action::AddFriend(id) => {
 				if let Some(command) = state.add_profile_friend(id) {
@@ -6717,51 +6714,47 @@ impl MessagingUi {
 		if let Some(guild) = self.server_menu.message_logs_requested.take() {
 			self.message_logger_modal.open_for_guild(guild);
 		}
-		if let Some(guild_id) = self.server_menu.view_icon_requested.take()
-			&& let Some(guild) = state.guild(guild_id)
-			&& let Some(hash) = guild
-				.icon
-				.as_deref()
+		for (guild_id, kind, path, label, height) in [
+			(
+				self.server_menu.view_icon_requested.take(),
+				true,
+				"icons",
+				"icon",
+				2048u32,
+			),
+			(
+				self.server_menu.view_banner_requested.take(),
+				false,
+				"banners",
+				"banner",
+				1024u32,
+			),
+		] {
+			if let Some(guild_id) = guild_id
+				&& let Some(guild) = state.guild(guild_id)
+				&& let Some(hash) = (if kind {
+					guild.icon.as_deref()
+				} else {
+					guild.banner.as_deref()
+				})
 				.filter(|hash| model::valid_avatar_hash(hash))
-		{
-			let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-			let url = format!(
-				"https://cdn.discordapp.com/icons/{}/{hash}.{ext}?size=2048",
-				guild.id
-			);
-			let name = guild.name.clone();
-			self.open_hd_image(
-				state.generation,
-				format!("server-icon-{}", guild.id),
-				format!("{name}’s server icon"),
-				url,
-				2048,
-				2048,
-				attachments::Floor::Fit,
-			);
-		}
-		if let Some(guild_id) = self.server_menu.view_banner_requested.take()
-			&& let Some(guild) = state.guild(guild_id)
-			&& let Some(hash) = guild
-				.banner
-				.as_deref()
-				.filter(|hash| model::valid_avatar_hash(hash))
-		{
-			let ext = if hash.starts_with("a_") { "gif" } else { "png" };
-			let url = format!(
-				"https://cdn.discordapp.com/banners/{}/{hash}.{ext}?size=2048",
-				guild.id
-			);
-			let name = guild.name.clone();
-			self.open_hd_image(
-				state.generation,
-				format!("server-banner-{}", guild.id),
-				format!("{name}’s server banner"),
-				url,
-				2048,
-				1024,
-				attachments::Floor::Fit,
-			);
+			{
+				let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+				let url = format!(
+					"https://cdn.discordapp.com/{path}/{}/{hash}.{ext}?size=2048",
+					guild.id
+				);
+				let name = guild.name.as_str();
+				self.open_hd_image(
+					state.generation,
+					format!("server-{label}-{}", guild.id),
+					format!("{name}’s server {label}"),
+					url,
+					2048,
+					height,
+					attachments::Floor::Fit,
+				);
+			}
 		}
 		if let Some((channel_id, format)) = self
 			.channel_menu

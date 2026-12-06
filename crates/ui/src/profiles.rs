@@ -258,7 +258,7 @@ pub(crate) fn server_tag(
 	demo: bool,
 ) -> egui::Response {
 	let colors = design::palette(ui);
-	egui::Frame::new()
+	let response = egui::Frame::new()
 		.fill(colors.raised)
 		.corner_radius(4)
 		.inner_margin(egui::Margin::symmetric(4, 1))
@@ -269,13 +269,15 @@ pub(crate) fn server_tag(
 			}
 			ui.add(egui::Label::new(RichText::new(&tag.tag).size(10.0).strong()).selectable(false));
 		})
-		.response
-		.on_hover_text(format!(
-			"{} · {} {}",
+		.response;
+	let guild = tag.guild;
+	design::LazyHover::on_hover_text_with(response, || {
+		format!(
+			"{} · {} {guild}",
 			crate::i18n::translate("profiles-server-tag-server-tag"),
 			crate::i18n::translate("profiles-server-tag-server"),
-			tag.guild
-		))
+		)
+	})
 }
 
 pub enum Action {
@@ -878,7 +880,7 @@ fn clan_chip(
 	clan: &model::ClanTag,
 	demo: bool,
 ) {
-	egui::Frame::new()
+	let response = egui::Frame::new()
 		.fill(theme.chip)
 		.corner_radius(6)
 		.inner_margin(egui::Margin::symmetric(6, 2))
@@ -887,13 +889,15 @@ fn clan_chip(
 			avatars.show_icon(ui, clan.badge_key(), 14.0, demo, "Server tag badge");
 			ui.add(egui::Label::new(RichText::new(&clan.tag).size(12.0).strong()).extend());
 		})
-		.response
-		.on_hover_text(format!(
-			"{} · {} {}",
+		.response;
+	let guild = clan.guild;
+	design::LazyHover::on_hover_text_with(response, || {
+		format!(
+			"{} · {} {guild}",
 			crate::i18n::translate("profiles-show-server-tag"),
 			crate::i18n::translate("profiles-show-server"),
-			clan.guild
-		));
+		)
+	});
 }
 /// Discord's official support request form. No supported in-app reporting API is used.
 const REPORT_URL: &str = "https://support.discord.com/hc/en-us/requests/new";
@@ -4252,23 +4256,11 @@ fn card_view(
 							)
 						})
 						.flatten();
-						if full {
-							// Username, pronouns, server tag and badges share one wrapping row.
-							ui.horizontal_wrapped(|ui| {
-								ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-								ui.label(RichText::new(identity.join(" • ")).size(15.0));
-								if show_platforms {
-									crate::identity_tools::platform_indicators(ui, clients, status);
-								}
-								if let Some(remaining) = timeout_remaining.as_deref() {
-									crate::identity_tools::timeout_pill(ui, remaining);
-								}
-								if let Some(clan) = clan {
-									clan_chip(ui, &theme, avatars, clan, state.demo);
-								}
+						let mut show_badges =
+							|ui: &mut egui::Ui, avatars: &mut Avatars, size: f32| {
 								for badge in &icon_badges {
 									let response = crate::badges::badge_icon(
-										ui, avatars, badge, catalog, 22.0, state.demo,
+										ui, avatars, badge, catalog, size, state.demo,
 									);
 									if response.clicked() {
 										badge_click =
@@ -4286,30 +4278,40 @@ fn card_view(
 										badge_click = Some((response.rect.left_bottom(), None));
 									}
 								}
+							};
+						if full {
+							// Username, pronouns, server tag and badges share one wrapping row.
+							ui.horizontal_wrapped(|ui| {
+								ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+								ui.label(RichText::new(identity.join(" • ")).size(15.0));
+								if show_platforms {
+									crate::identity_tools::platform_indicators(ui, clients, status);
+								}
+								if let Some(remaining) = timeout_remaining.as_deref() {
+									crate::identity_tools::timeout_pill(ui, remaining);
+								}
+								if let Some(clan) = clan {
+									clan_chip(ui, &theme, avatars, clan, state.demo);
+								}
+								show_badges(ui, avatars, 22.0);
 							});
 						} else {
+							let identity_label = || {
+								egui::Label::new(
+									RichText::new(identity.join(" • "))
+										.size(14.0)
+										.color(theme.muted),
+								)
+								.truncate()
+							};
 							if show_platforms {
 								ui.horizontal(|ui| {
 									ui.spacing_mut().item_spacing.x = 6.0;
-									ui.add(
-										egui::Label::new(
-											RichText::new(identity.join(" • "))
-												.size(14.0)
-												.color(theme.muted),
-										)
-										.truncate(),
-									);
+									ui.add(identity_label());
 									crate::identity_tools::platform_indicators(ui, clients, status);
 								});
 							} else {
-								ui.add(
-									egui::Label::new(
-										RichText::new(identity.join(" • "))
-											.size(14.0)
-											.color(theme.muted),
-									)
-									.truncate(),
-								);
+								ui.add(identity_label());
 							}
 							if let Some(remaining) = timeout_remaining.as_deref() {
 								crate::identity_tools::timeout_pill(ui, remaining);
@@ -4317,26 +4319,7 @@ fn card_view(
 							if thought.is_some() && (!icon_badges.is_empty() || manage_badges) {
 								ui.horizontal_wrapped(|ui| {
 									ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-									for badge in &icon_badges {
-										let response = crate::badges::badge_icon(
-											ui, avatars, badge, catalog, 20.0, state.demo,
-										);
-										if response.clicked() {
-											badge_click =
-												Some((response.rect.left_bottom(), badge.number()));
-										}
-									}
-									if manage_badges {
-										let response = icons::button(
-											ui,
-											Icon::Sparkle,
-											24.0,
-											&crate::i18n::translate("badges-manage"),
-										);
-										if response.clicked() {
-											badge_click = Some((response.rect.left_bottom(), None));
-										}
-									}
+									show_badges(ui, avatars, 20.0);
 								});
 							}
 						}

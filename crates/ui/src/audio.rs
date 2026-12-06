@@ -336,13 +336,15 @@ impl AudioUi {
 									crate::i18n::translate("audio-show-volume"),
 								)
 							});
-							if volume
-								.on_hover_text(format!(
+							let volume_level = self.volume;
+							if crate::design::LazyHover::on_hover_text_with(volume, || {
+								format!(
 									"{}: {:.0}%",
 									crate::i18n::translate("audio-show-volume"),
-									self.volume * 100.0
-								))
-								.changed()
+									volume_level * 100.0
+								)
+							})
+							.changed()
 							{
 								self.command = Some(AudioCommand::Volume(self.volume));
 							}

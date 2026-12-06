@@ -450,18 +450,22 @@ pub fn external_url(input: &str) -> Option<String> {
 }
 
 pub(super) fn discord_url(channel: &model::Channel, message: Option<Id>) -> Option<String> {
+	use std::fmt::Write as _;
 	if channel.id.0 == 0 || message.is_some_and(|id| id.0 == 0) {
 		return None;
 	}
-	let scope = match channel.guild {
-		Some(guild) if guild.0 != 0 && !matches!(channel.kind, 1 | 3) => guild.to_string(),
-		None if matches!(channel.kind, 1 | 3) => "@me".into(),
+	let mut url = String::with_capacity(72);
+	url.push_str("https://discord.com/channels/");
+	match channel.guild {
+		Some(guild) if guild.0 != 0 && !matches!(channel.kind, 1 | 3) => {
+			let _ = write!(url, "{guild}");
+		}
+		None if matches!(channel.kind, 1 | 3) => url.push_str("@me"),
 		_ => return None,
-	};
-	let mut url = format!("https://discord.com/channels/{scope}/{}", channel.id);
+	}
+	let _ = write!(url, "/{}", channel.id);
 	if let Some(message) = message {
-		url.push('/');
-		url.push_str(&message.to_string());
+		let _ = write!(url, "/{message}");
 	}
 	Some(url)
 }
@@ -1031,10 +1035,18 @@ impl Formatted {
 						}
 						Tag::List(start) => lists.push(start),
 						Tag::Item => {
-							output.push(&"  ".repeat(lists.len().saturating_sub(1)), style);
+							for _ in 1..lists.len() {
+								output.push("  ", style);
+							}
 							match lists.last_mut() {
 								Some(Some(number)) => {
-									output.push(&format!("{number}. "), style);
+									use std::io::Write as _;
+									let mut buf = [0u8; 24];
+									let mut cursor = std::io::Cursor::new(&mut buf[..]);
+									let _ = write!(cursor, "{number}. ");
+									let len = cursor.position() as usize;
+									let prefix = std::str::from_utf8(&buf[..len]).expect("ascii");
+									output.push(prefix, style);
 									*number = number.saturating_add(1);
 								}
 								_ => output.push("• ", style),
@@ -2156,7 +2168,7 @@ impl Formatted {
 					}
 					let gutter_width = if shiki_on {
 						let line_count = display.split('\n').count().max(1);
-						let digits = line_count.to_string().len().max(2);
+						let digits = (line_count.ilog10() as usize + 1).max(2);
 						let sample = "0".repeat(digits);
 						let num_width = ui
 							.painter()
@@ -2828,10 +2840,11 @@ impl Formatted {
 				job.append(&text[start..], 0.0, format);
 			}
 		}
-		if !query.is_empty() {
+		if !query.is_empty() && job.text.contains(query) {
 			let highlight = crate::design::palette(ui).search_highlight();
-			let mut sections = Vec::new();
-			for section in &job.sections {
+			let old_sections = std::mem::take(&mut job.sections);
+			let mut sections = Vec::with_capacity(old_sections.len() + 2);
+			for mut section in old_sections {
 				let mut start = section.byte_range.start;
 				for (offset, matched) in job.text
 					[section.byte_range.start.0..section.byte_range.end.0]
@@ -2847,9 +2860,8 @@ impl Formatted {
 					sections.push(highlighted);
 					start = from + matched.len();
 				}
-				let mut tail = section.clone();
-				tail.byte_range = start..section.byte_range.end;
-				sections.push(tail);
+				section.byte_range = start..section.byte_range.end;
+				sections.push(section);
 			}
 			job.sections = sections;
 		}

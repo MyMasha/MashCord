@@ -781,7 +781,7 @@ fn thread_card(
 				egui::FontSelection::Default,
 			)
 		});
-		let time = card.latest.filter(|id| id.0 != 0).map(|id| {
+		let mut time = card.latest.filter(|id| id.0 != 0).map(|id| {
 			egui::WidgetText::from(
 				RichText::new(crate::local_time::ago(timestamp(id)))
 					.size(12.0)
@@ -853,28 +853,31 @@ fn thread_card(
 			_ => 0.0,
 		};
 		if let Some(title) = title {
+			let title_size = title.size();
 			ui.painter()
-				.galley(egui::pos2(left, title_y), title.clone(), colors.text_strong);
+				.galley(egui::pos2(left, title_y), title, colors.text_strong);
 			if let Some(count) = count {
+				let count_size = count.size();
 				ui.painter().galley(
 					egui::pos2(
-						left + title.size().x + 8.0,
-						title_y + (title.size().y - count.size().y) / 2.0,
+						left + title_size.x + 8.0,
+						title_y + (title_size.y - count_size.y) / 2.0,
 					),
-					count.clone(),
+					count,
 					colors.link,
 				);
 			}
 			// A card whose preview has not landed yet still shows when the thread was last used.
 			if last.is_none()
-				&& let Some(time) = &time
+				&& let Some(time) = time.take()
 			{
+				let time_size = time.size();
 				ui.painter().galley(
 					egui::pos2(
-						right - time.size().x,
-						title_y + (title.size().y - time.size().y) / 2.0,
+						right - time_size.x,
+						title_y + (title_size.y - time_size.y) / 2.0,
 					),
-					time.clone(),
+					time,
 					colors.muted,
 				);
 			}
@@ -889,51 +892,44 @@ fn thread_card(
 			);
 			let baseline = preview_y + (20.0 - author.size().y) / 2.0;
 			ui.painter()
-				.galley(egui::pos2(left + 28.0, baseline), author.clone(), color);
-			ui.painter().galley(
-				egui::pos2(left + text_left, baseline),
-				text.clone(),
-				colors.muted,
-			);
+				.galley(egui::pos2(left + 28.0, baseline), author, color);
+			ui.painter()
+				.galley(egui::pos2(left + text_left, baseline), text, colors.muted);
 			if let Some(time) = time {
+				let time_size = time.size();
 				ui.painter().galley(
-					egui::pos2(
-						right - time.size().x,
-						preview_y + (20.0 - time.size().y) / 2.0,
-					),
-					time.clone(),
+					egui::pos2(right - time_size.x, preview_y + (20.0 - time_size.y) / 2.0),
+					time,
 					colors.muted,
 				);
 			}
 		}
 	}
-	let label = card.name.map_or_else(
-		|| crate::i18n::translate("timeline-thread-activity-thread"),
-		str::to_owned,
-	);
 	// The card is painted, so its parts exist only as shapes; name them for screen readers.
-	let mut named = Vec::new();
-	if let Some(name) = card.name {
-		named.push(name.to_owned());
-	}
-	if let Some(count) = card.count {
-		named.push(thread_count(count));
-	}
-	if let (Some(last), Some(text)) = (card.last, card.text) {
-		named.push(format!("{}: {text}", state.message_author_name(last)));
-	}
-	if let Some(latest) = card.latest {
-		named.push(crate::local_time::ago(timestamp(latest)));
-	}
-	let named = named.join(" · ");
 	response.widget_info(|| {
-		egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), named.clone())
+		let mut named = Vec::with_capacity(4);
+		if let Some(name) = card.name {
+			named.push(name.to_owned());
+		}
+		if let Some(count) = card.count {
+			named.push(thread_count(count));
+		}
+		if let (Some(last), Some(text)) = (card.last, card.text) {
+			named.push(format!("{}: {text}", state.message_author_name(last)));
+		}
+		if let Some(latest) = card.latest {
+			named.push(crate::local_time::ago(timestamp(latest)));
+		}
+		egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), named.join(" · "))
 	});
 	(
-		response.on_hover_text(crate::i18n::translate_args(
-			"timeline-open-thread",
-			&[("thread", &label)],
-		)),
+		response.on_hover_text_with(|| {
+			let label = card.name.map_or_else(
+				|| crate::i18n::translate("timeline-thread-activity-thread"),
+				str::to_owned,
+			);
+			crate::i18n::translate_args("timeline-open-thread", &[("thread", &label)])
+		}),
 		visible,
 	)
 }
@@ -2236,6 +2232,70 @@ fn overlay_bar(
 	bar.spacing_mut().item_spacing.x = 8.0;
 	add(&mut bar);
 }
+#[allow(clippy::too_many_arguments)]
+fn finish_author_name(
+	ui: &egui::Ui,
+	author: &egui::Response,
+	underline: bool,
+	name_color: egui::Color32,
+	state: &State,
+	user: &model::User,
+	quick_mention_on: bool,
+	profile: &mut crate::profiles::ProfileSession,
+	user_action: &mut Option<crate::user_menu::Action>,
+	surface: &mut crate::select::Surface,
+) {
+	if underline {
+		ui.painter().hline(
+			author.rect.x_range(),
+			author.rect.bottom() - 1.0,
+			egui::Stroke::new(1.0, name_color),
+		);
+	}
+	crate::user_menu::show(
+		author,
+		state,
+		user,
+		crate::user_menu::Place::Open,
+		profile,
+		user_action,
+	);
+	let shift_mention =
+		quick_mention_on && !user.webhook && author.clicked() && ui.input(|i| i.modifiers.shift);
+	if shift_mention {
+		*user_action = Some(crate::user_menu::Action::Mention(user.clone()));
+	} else {
+		profile.person_click(ui, author, None, user);
+	}
+	surface.keep(author);
+}
+
+fn hover_toolbar_ui(
+	ui: &mut egui::Ui,
+	toolbar_rect: egui::Rect,
+	colors: &crate::design::Palette,
+) -> egui::Ui {
+	let mut toolbar = ui.new_child(
+		egui::UiBuilder::new()
+			.id_salt("hover-actions")
+			.max_rect(toolbar_rect)
+			.layout(egui::Layout::left_to_right(egui::Align::Center)),
+	);
+	toolbar.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+	toolbar.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
+	toolbar.spacing_mut().interact_size.y = 28.0;
+	toolbar
+		.painter()
+		.rect_filled(toolbar_rect, 6.0, colors.raised);
+	toolbar.painter().rect_stroke(
+		toolbar_rect,
+		6.0,
+		egui::Stroke::new(1.0, colors.border),
+		egui::StrokeKind::Inside,
+	);
+	toolbar
+}
+
 /// "Back to the live edge" control floating over the bottom-right of the conversation: a round
 /// arrow, or an accent pill naming the messages that arrived below while the reader was away.
 fn present_control(
@@ -2302,9 +2362,9 @@ fn present_control(
 	} else {
 		colors.text_strong
 	};
-	let arrow_center = if let Some(galley) = &galley {
+	let arrow_center = if let Some(galley) = galley {
 		let text_pos = egui::pos2(rect.left() + 16.0, rect.center().y - galley.size().y / 2.0);
-		painter.galley(text_pos, galley.clone(), color);
+		painter.galley(text_pos, galley, color);
 		egui::pos2(rect.right() - 12.0 - 9.0, rect.center().y)
 	} else {
 		rect.center()
@@ -2323,14 +2383,22 @@ fn present_control(
 			egui::StrokeKind::Outside,
 		);
 	}
-	let name = crate::i18n::translate("timeline-present-control-jump-to-present");
-	let name = new_below.map_or(name.clone(), |label| format!("{label} · {name}"));
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+	response.widget_info(|| {
+		let name = crate::i18n::translate("timeline-present-control-jump-to-present");
+		let name = match new_below {
+			Some(label) => format!("{label} · {name}"),
+			None => name,
+		};
+		egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+	});
+	let has_new = unread || new_below.is_some();
 	let clicked = response
-		.on_hover_text(if unread || new_below.is_some() {
-			crate::i18n::translate("timeline-present-control-new-messages-below-jump-to-present")
-		} else {
-			crate::i18n::translate("timeline-present-control-jump-to-present")
+		.on_hover_text_with(|| {
+			crate::i18n::translate(if has_new {
+				"timeline-present-control-new-messages-below-jump-to-present"
+			} else {
+				"timeline-present-control-jump-to-present"
+			})
 		})
 		.clicked();
 	(rect, clicked)
@@ -2527,10 +2595,12 @@ fn show_system(
 						let response = ui
 							.add(egui::Label::new(text).sense(egui::Sense::click()))
 							.on_hover_cursor(egui::CursorIcon::PointingHand)
-							.on_hover_text(crate::i18n::translate_args(
-								"timeline-open-thread",
-								&[("thread", &segment.text)],
-							));
+							.on_hover_text_with(|| {
+								crate::i18n::translate_args(
+									"timeline-open-thread",
+									&[("thread", &segment.text)],
+								)
+							});
 						surface.keep(&response);
 						if response.clicked() {
 							if ui.input(|i| i.modifiers.shift) {
@@ -2848,7 +2918,7 @@ impl TimelineView {
 			let restored = state.selected.and_then(|id| state.reading(id));
 			let following = restored.is_none_or(|cursor| cursor.message.is_none());
 			*self = Self {
-				extension_actions: self.extension_actions.clone(),
+				extension_actions: std::mem::take(&mut self.extension_actions),
 				quick_reactions: self.quick_reactions,
 				double_click_reaction: self.double_click_reaction,
 				compact_messages: self.compact_messages,
@@ -4218,39 +4288,18 @@ impl TimelineView {
 												},
 											)
 											.on_hover_cursor(egui::CursorIcon::PointingHand);
-											if author.hovered() {
-												ui.painter().hline(
-													author.rect.x_range(),
-													author.rect.bottom() - 1.0,
-													egui::Stroke::new(1.0, name_color),
-												);
-											}
-											crate::user_menu::show(
+											finish_author_name(
+												ui,
 												&author,
+												author.hovered(),
+												name_color,
 												state,
 												&message.author,
-												crate::user_menu::Place::Open,
+												quick_mention_on,
 												profile,
 												&mut self.user_action,
+												&mut surface,
 											);
-											let shift_mention = quick_mention_on
-												&& !message.author.webhook
-												&& author.clicked() && ui
-												.input(|i| i.modifiers.shift);
-											if shift_mention {
-												self.user_action =
-													Some(crate::user_menu::Action::Mention(
-														message.author.clone(),
-													));
-											} else {
-												profile.person_click(
-													ui,
-													&author,
-													None,
-													&message.author,
-												);
-											}
-											surface.keep(&author);
 										},
 									);
 									ui.spacing_mut().item_spacing.x = body_spacing;
@@ -4391,40 +4440,18 @@ impl TimelineView {
 													},
 												)
 												.on_hover_cursor(egui::CursorIcon::PointingHand);
-												if avatar_hot || author.hovered() {
-													let line = author.rect.bottom() - 1.0;
-													ui.painter().hline(
-														author.rect.x_range(),
-														line,
-														egui::Stroke::new(1.0, name_color),
-													);
-												}
-												crate::user_menu::show(
+												finish_author_name(
+													ui,
 													&author,
+													avatar_hot || author.hovered(),
+													name_color,
 													state,
 													&message.author,
-													crate::user_menu::Place::Open,
+													quick_mention_on,
 													profile,
 													&mut self.user_action,
+													&mut surface,
 												);
-												let shift_mention = quick_mention_on
-													&& !message.author.webhook
-													&& author.clicked() && ui
-													.input(|i| i.modifiers.shift);
-												if shift_mention {
-													self.user_action =
-														Some(crate::user_menu::Action::Mention(
-															message.author.clone(),
-														));
-												} else {
-													profile.person_click(
-														ui,
-														&author,
-														None,
-														&message.author,
-													);
-												}
-												surface.keep(&author);
 												if !message.author.webhook
 													&& crate::power_modules::enabled(
 														ui.ctx(),
@@ -5670,24 +5697,7 @@ impl TimelineView {
 								egui::pos2(rect.right() - 46.0, toolbar_top),
 								egui::vec2(36.0, 28.0),
 							);
-							let mut toolbar = ui.new_child(
-								egui::UiBuilder::new()
-									.id_salt("hover-actions")
-									.max_rect(toolbar_rect)
-									.layout(egui::Layout::left_to_right(egui::Align::Center)),
-							);
-							toolbar.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
-							toolbar.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
-							toolbar.spacing_mut().interact_size.y = 28.0;
-							toolbar
-								.painter()
-								.rect_filled(toolbar_rect, 6.0, colors.raised);
-							toolbar.painter().rect_stroke(
-								toolbar_rect,
-								6.0,
-								egui::Stroke::new(1.0, colors.border),
-								egui::StrokeKind::Inside,
-							);
+							let mut toolbar = hover_toolbar_ui(ui, toolbar_rect, &colors);
 							let menu = action_button(
 								&mut toolbar,
 								crate::icons::Icon::More,
@@ -5783,24 +5793,7 @@ impl TimelineView {
 								egui::vec2(width, 28.0),
 							);
 							// A child overlay keeps hover from changing wrapping or cached row heights.
-							let mut toolbar = ui.new_child(
-								egui::UiBuilder::new()
-									.id_salt("hover-actions")
-									.max_rect(toolbar_rect)
-									.layout(egui::Layout::left_to_right(egui::Align::Center)),
-							);
-							toolbar.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
-							toolbar.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
-							toolbar.spacing_mut().interact_size.y = 28.0;
-							toolbar
-								.painter()
-								.rect_filled(toolbar_rect, 6.0, colors.raised);
-							toolbar.painter().rect_stroke(
-								toolbar_rect,
-								6.0,
-								egui::Stroke::new(1.0, colors.border),
-								egui::StrokeKind::Inside,
-							);
+							let mut toolbar = hover_toolbar_ui(ui, toolbar_rect, &colors);
 							let pinned = state.is_pinned(message.channel, id);
 							if expanded {
 								if dev_mode {

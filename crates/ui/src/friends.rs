@@ -36,6 +36,20 @@ enum Tab {
 	Restricted,
 	Add,
 }
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+	if needle.is_empty() {
+		return true;
+	}
+	if haystack.is_ascii() && needle.is_ascii() {
+		haystack
+			.as_bytes()
+			.windows(needle.len())
+			.any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+	} else {
+		haystack.to_lowercase().contains(needle)
+	}
+}
+
 impl Friends {
 	fn matches(&self, state: &State, user: &model::User, query: &str) -> bool {
 		if self.tab == Tab::Online {
@@ -44,6 +58,9 @@ impl Friends {
 				return false;
 			}
 		}
+		if query.is_empty() {
+			return true;
+		}
 		let username = if self.tab == Tab::Restricted {
 			state
 				.restricted_user(user.id)
@@ -51,10 +68,9 @@ impl Friends {
 		} else {
 			state.friend_username(user.id)
 		};
-		query.is_empty()
-			|| user.name.to_lowercase().contains(query)
-			|| state.user_display_name(user).to_lowercase().contains(query)
-			|| username.is_some_and(|name| name.to_lowercase().contains(query))
+		contains_ignore_case(&user.name, query)
+			|| contains_ignore_case(state.user_display_name(user), query)
+			|| username.is_some_and(|name| contains_ignore_case(name, query))
 	}
 	fn sync_list(&mut self, state: &State) -> bool {
 		let key = ListKey {
@@ -255,8 +271,8 @@ impl MessagingUi {
 					.pending_friends()
 					.filter(|(user, name, incoming)| {
 						*incoming != self.friends.outgoing
-							&& (user.name.to_lowercase().contains(&query)
-								|| name.to_lowercase().contains(&query))
+							&& (contains_ignore_case(&user.name, &query)
+								|| contains_ignore_case(name, &query))
 					})
 					.collect();
 				rows.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name).then(a.0.id.cmp(&b.0.id)));

@@ -81,6 +81,7 @@ pub(crate) struct Avatars {
 	#[cfg(any(test, feature = "demo"))]
 	pub hold_demo_images: bool,
 	animations: HashMap<String, Animation>,
+	animation_bytes: usize,
 	no_animations: HashSet<String>,
 	/// Animated keys whose frames were released or declined; they reload only when they would play.
 	released: HashSet<String>,
@@ -269,7 +270,7 @@ impl Avatars {
 		self.effect_reloaded.clear();
 		self.media.set_animation(enabled);
 		if !enabled {
-			self.animations.clear();
+			self.clear_animations();
 			self.textures.retain(|key, (_, texture)| {
 				if key.starts_with("anim:") {
 					self.bytes -= texture.byte_size();
@@ -280,6 +281,15 @@ impl Avatars {
 			});
 			self.attempts.retain(|key, _| !key.starts_with("anim:"));
 			self.requests.retain(|key| !key.starts_with("anim:"));
+		}
+	}
+	fn clear_animations(&mut self) {
+		self.animations.clear();
+		self.animation_bytes = 0;
+	}
+	fn remove_animation(&mut self, key: &str) {
+		if let Some(removed) = self.animations.remove(key) {
+			self.animation_bytes = self.animation_bytes.saturating_sub(removed.bytes);
 		}
 	}
 	pub fn accept_animation(&mut self, key: String, frames: GifFrames) {
@@ -324,8 +334,14 @@ impl Avatars {
 			return;
 		}
 		// Reserve the playback texture too; the shared still stays unchanged for other widgets.
-		let frame_bytes = || frames.iter().map(|(_, image)| image.pixels().len() * 4);
-		let bytes = frame_bytes().sum::<usize>() + frame_bytes().max().unwrap_or(0);
+		let (sum_bytes, max_frame_bytes) =
+			frames
+				.iter()
+				.fold((0usize, 0usize), |(sum, max), (_, img)| {
+					let b = img.pixels().len() * 4;
+					(sum + b, max.max(b))
+				});
+		let bytes = sum_bytes + max_frame_bytes;
 		let edge = if key.starts_with("effect-") {
 			EFFECT_EDGE as usize
 		} else {
@@ -339,8 +355,8 @@ impl Avatars {
 			}) {
 			return;
 		}
-		while self.animations.len() >= ANIMATIONS
-			|| self.animations.values().map(|a| a.bytes).sum::<usize>() + bytes > ANIMATION_BYTES
+		self.remove_animation(&key);
+		while self.animations.len() >= ANIMATIONS || self.animation_bytes + bytes > ANIMATION_BYTES
 		{
 			let Some(oldest) = self
 				.animations
@@ -350,8 +366,9 @@ impl Avatars {
 			else {
 				break;
 			};
-			self.animations.remove(&oldest);
+			self.remove_animation(&oldest);
 		}
+		self.animation_bytes += bytes;
 		self.animations.insert(
 			key,
 			Animation {
@@ -387,7 +404,7 @@ impl Avatars {
 			.map(|(key, _)| key.clone())
 			.collect();
 		for key in idle {
-			self.animations.remove(&key);
+			self.remove_animation(&key);
 			self.release(key);
 		}
 		if self.wanted.len() > REQUESTS {
@@ -403,7 +420,9 @@ impl Avatars {
 				}
 				*bytes -= texture.byte_size();
 				self.revision += 1;
-				self.animations.remove(key);
+				if let Some(removed) = self.animations.remove(key) {
+					self.animation_bytes = self.animation_bytes.saturating_sub(removed.bytes);
+				}
 				self.released.remove(key);
 				self.wanted.remove(key);
 				if let Some(image) = self.sources.remove(key) {
@@ -705,7 +724,9 @@ impl Avatars {
 				.min_by_key(|(_, (age, _))| *age)
 				.map(|(key, _)| key.clone())
 				.expect("texture cache over budget");
-			self.animations.remove(&oldest);
+			if let Some(removed) = self.animations.remove(&oldest) {
+				self.animation_bytes = self.animation_bytes.saturating_sub(removed.bytes);
+			}
 			if let Some(image) = self.sources.remove(&oldest) {
 				self.source_bytes = self.source_bytes.saturating_sub(image.pixels().len() * 4);
 			}
@@ -731,7 +752,13 @@ impl Avatars {
 	}
 	/// Read-only admission hint; this never queues an image request or changes recency.
 	pub(crate) fn custom_image_cached(&self, id: model::Id) -> bool {
-		self.emoji_textures.contains_key(&format!("emoji-{id}"))
+		use std::io::Write as _;
+		let mut buf = [0u8; 32];
+		let mut cursor = std::io::Cursor::new(&mut buf[..]);
+		let _ = write!(cursor, "emoji-{id}");
+		let len = cursor.position() as usize;
+		let key = std::str::from_utf8(&buf[..len]).expect("ascii key");
+		self.emoji_textures.contains_key(key)
 	}
 	pub(crate) fn unicode_image(
 		&mut self,
@@ -1406,15 +1433,17 @@ impl Avatars {
 		if hash.is_empty() || hash.len() > model::MAX_PLACEHOLDER_BYTES {
 			return false;
 		}
-		let mut key = String::with_capacity(6 + hash.len() * 2);
-		key.push_str("thumb:");
-		for byte in hash {
-			use std::fmt::Write;
-			let _ = write!(key, "{byte:02x}");
+		const HEX: &[u8; 16] = b"0123456789abcdef";
+		let mut buf = [0u8; 6 + model::MAX_PLACEHOLDER_BYTES * 2];
+		buf[..6].copy_from_slice(b"thumb:");
+		for (i, &byte) in hash.iter().enumerate() {
+			buf[6 + i * 2] = HEX[(byte >> 4) as usize];
+			buf[6 + i * 2 + 1] = HEX[(byte & 0x0f) as usize];
 		}
-		if !self.textures.contains_key(&key) {
-			if self.failed.contains(&key)
-				|| self.attempts.get(&key).is_some_and(|(_, failed)| *failed)
+		let key = std::str::from_utf8(&buf[..6 + hash.len() * 2]).expect("ascii hex key");
+		if !self.textures.contains_key(key) {
+			if self.failed.contains(key)
+				|| self.attempts.get(key).is_some_and(|(_, failed)| *failed)
 			{
 				return false;
 			}
@@ -1434,10 +1463,11 @@ impl Avatars {
 					return false;
 				}
 			}
-			self.attempts.insert(key.clone(), (now, false));
-			self.accept(ui.ctx(), key.clone(), crate::thumbhash::decode(hash));
+			let owned = key.to_owned();
+			self.attempts.insert(owned.clone(), (now, false));
+			self.accept(ui.ctx(), owned, crate::thumbhash::decode(hash));
 		}
-		self.paint_fitted(ui, &key, rect, radius, cover)
+		self.paint_fitted(ui, key, rect, radius, cover)
 	}
 	fn paint_fitted(
 		&mut self,
@@ -2407,7 +2437,7 @@ mod tests {
 		assert!(played.is_some() && played == frames);
 		assert!(images.take_requests().is_empty());
 		// Frames evicted by the shared pool are fetched again while the emoji stays visible.
-		images.animations.remove("anim:emoji-42");
+		images.remove_animation("anim:emoji-42");
 		assert!(images.custom_emoji(&ctx, id, true, 20.0, false).is_some());
 		assert_eq!(images.take_requests(), vec!["anim:emoji-42"]);
 
@@ -3281,8 +3311,9 @@ mod tests {
 			}
 		};
 		let retained = |images: &Avatars| {
-			(images.media.bytes() + images.animations.values().map(|a| a.bytes).sum::<usize>())
-				as f64 / (1024.0 * 1024.0)
+			let summed: usize = images.animations.values().map(|a| a.bytes).sum();
+			assert_eq!(images.animation_bytes, summed);
+			(images.media.bytes() + images.animation_bytes) as f64 / (1024.0 * 1024.0)
 		};
 		let start = rss();
 		let mut peak = (0.0f64, 0.0f64);

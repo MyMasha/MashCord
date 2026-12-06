@@ -804,11 +804,14 @@ impl VideoUi {
 					)
 				});
 				controls_focused |= speed_resp.has_focus();
-				let speed_resp = speed_resp
-					.on_hover_cursor(egui::CursorIcon::PointingHand)
-					.on_hover_text(format!(
-						"Playback speed: {speed_label} (click to cycle, right-click to reset)"
-					));
+				let speed_resp = crate::design::LazyHover::on_hover_text_with(
+					speed_resp.on_hover_cursor(egui::CursorIcon::PointingHand),
+					|| {
+						format!(
+							"Playback speed: {speed_label} (click to cycle, right-click to reset)"
+						)
+					},
+				);
 				if speed_resp.clicked() && !context_click {
 					self.set_playback_speed(crate::audio::next_playback_speed(self.playback_speed));
 				} else if speed_resp.secondary_clicked() {
