@@ -466,7 +466,14 @@ pub(crate) fn compact_header(
 	let header = ui
 		.painter()
 		.layout_no_wrap(" ".into(), font, egui::Color32::TRANSPARENT);
-	let offset = body.rows[0].glyphs[0].pos.y - header.rows[0].glyphs[0].pos.y;
+	let baseline = |galley: &egui::Galley| {
+		galley
+			.rows
+			.first()
+			.and_then(|row| row.glyphs.first())
+			.map_or(0.0, |glyph| glyph.pos.y)
+	};
+	let offset = baseline(&body) - baseline(&header);
 	let at = ui.next_widget_position();
 	let mut header_ui = ui.new_child(
 		egui::UiBuilder::new()
@@ -3053,13 +3060,14 @@ impl TimelineView {
 			self.text_size = text_size;
 			self.font_revision = font_revision;
 			self.scale = scale;
-			let row_ids: Vec<_> = intro
+			let mut row_ids: Vec<_> = intro
 				.as_ref()
 				.map(|_| INTRO)
 				.into_iter()
 				.chain(starter_id)
 				.chain(display_rows(state, hide_blocked, hide_ignored).map(|message| message.id))
 				.collect();
+			row_ids.sort_unstable();
 			self.heights
 				.retain(|id, _| row_ids.binary_search(id).is_ok());
 			self.suppressed_deleted_highlight
@@ -3539,8 +3547,7 @@ impl TimelineView {
 						OLDER_ROWS,
 						None,
 					);
-					// Keep one result per row: visible height updates below zip by index.
-					measurements.push((id, 0, response.rect.height()));
+					measurements.push((index, id, 0, response.rect.height()));
 					continue;
 				}
 				if id == INTRO
@@ -3562,7 +3569,7 @@ impl TimelineView {
 							}
 						})
 						.response;
-					measurements.push((id, intro_key(intro, state), response.rect.height()));
+					measurements.push((index, id, intro_key(intro, state), response.rect.height()));
 					continue;
 				}
 				if Some(id) == self.starter_row
@@ -3574,6 +3581,7 @@ impl TimelineView {
 						})
 						.response;
 					measurements.push((
+						index,
 						id,
 						row_height_key(
 							starter,
@@ -3635,8 +3643,7 @@ impl TimelineView {
 						== row_height_key(message, previous, self.unread_boundary, state, deleted)
 				{
 					ui.add_space(height);
-					// Keep one result per row: visible height updates below zip by index.
-					measurements.push((id, key, height));
+					measurements.push((index, id, key, height));
 					continue;
 				}
 				#[cfg(test)]
@@ -5765,7 +5772,7 @@ impl TimelineView {
 									(if react { 4 } else { 1 })
 										+ 2 + usize::from(translate) + usize::from(can_quick_mention)
 										+ usize::from(view_raw_on) + usize::from(hide_media_action)
-										+ usize::from(own)
+										+ usize::from(own) + usize::from(row_bookmarked)
 								};
 							let width = buttons as f32 * 30.0;
 							let toolbar_rect = egui::Rect::from_min_size(
@@ -6173,6 +6180,7 @@ impl TimelineView {
 					}
 				});
 				measurements.push((
+					index,
 					id,
 					row_height_key(message, previous, self.unread_boundary, state, deleted),
 					response.response.rect.height(),
@@ -6255,9 +6263,9 @@ impl TimelineView {
 			ui.add_space(end_padding);
 			// Visible rows occupy their measured height immediately; leading overscan
 			// still occupies its old height until the next anchored pass.
-			for (index, (_, _, height)) in (first..end).zip(&measurements) {
+			for &(index, _, _, height) in &measurements {
 				if index >= anchor {
-					self.rows[index].1 = *height;
+					self.rows[index].1 = height;
 				}
 			}
 			viewport.min.y
@@ -6385,7 +6393,7 @@ impl TimelineView {
 		if let Some(action) = intro_action {
 			self.user_action = Some(action);
 		}
-		for (id, key, height) in measurements {
+		for (_, id, key, height) in measurements {
 			if id == OLDER && older_row {
 				// The placeholder has a fixed height and nothing to settle.
 				continue;
@@ -6650,9 +6658,12 @@ impl TimelineView {
 			let allowed = !state.timeline.is_deleted(*message)
 				&& display_message(state, *message).is_some_and(|source| {
 					!source.embeds_suppressed
-						&& !(self.hidden_blocked
-							&& state.user_blocked(source.author.id) == Some(true))
-						&& Revealed::fingerprint(source) == *fingerprint
+						&& message_visible(
+							state,
+							source.author.id,
+							self.hidden_blocked,
+							hide_ignored,
+						) && Revealed::fingerprint(source) == *fingerprint
 						&& (!crate::embeds::has_embed_spoilers(source)
 							|| self
 								.revealed
@@ -6691,8 +6702,8 @@ impl TimelineView {
 						.iter()
 						.find(|message| message.id == message_id)
 				})
-				// A viewer closes with its row when the tweak hides a blocked author.
-				.filter(|m| !(self.hidden_blocked && state.user_blocked(m.author.id) == Some(true)))
+				// A viewer closes with its row when the filter hides a blocked or ignored author.
+				.filter(|m| message_visible(state, m.author.id, self.hidden_blocked, hide_ignored))
 				.filter(|m| {
 					if let Some(identity) = self.component_viewing {
 						identity
@@ -12412,6 +12423,172 @@ mod tests {
 				"opening onto loaded history walked the tail {arrived:?}, settled at {settled}"
 			);
 		}
+	}
+
+	#[test]
+	fn bookmarked_collapsed_toolbar_fits_more_button() {
+		let mut state = loading_unread_channel(false);
+		state.freshness = model::Freshness::Fresh;
+		let id = Id(10_000_000_000_000_001);
+		let mut message = text_message(id.0);
+		message.content = "bookmark-width-check".into();
+		state.timeline.insert(message, false, false).unwrap();
+
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut view = TimelineView {
+			quick_reactions: Some(["🚀", "👍", "😂"]),
+			..Default::default()
+		};
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut scroll = crate::scroll::Session::default();
+		let mut time = 0.0;
+		let menu_id = egui::Id::unique(("message-menu", state.generation, id));
+		let mut render = |view: &mut TimelineView, events: Vec<egui::Event>| {
+			time += 1.0 / 60.0;
+			let mut output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 600.0),
+					)),
+					time: Some(time),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					view.show_with_scroll(
+						ui,
+						&mut state,
+						&mut None,
+						&mut None,
+						(
+							&mut avatars,
+							&mut crate::profiles::ProfileSession::default(),
+						),
+						None,
+						&mut scroll,
+					);
+				},
+			);
+			output.textures_delta.clear();
+			output.shapes.iter().find_map(|shape| match &shape.shape {
+				egui::Shape::Text(text) if text.galley.text() == "bookmark-width-check" => {
+					Some(text.pos.y + text.galley.size().y * 0.5)
+				}
+				_ => None,
+			})
+		};
+
+		let mut row_y = None;
+		for _ in 0..4 {
+			row_y = render(&mut view, vec![]);
+		}
+		let pos = egui::pos2(200.0, row_y.expect("rendered message"));
+		render(&mut view, vec![egui::Event::PointerMoved(pos)]);
+		let unbookmarked_width = view.toolbar.expect("toolbar without bookmark").1.width();
+
+		let mut bookmarked = std::collections::BTreeSet::new();
+		bookmarked.insert(id);
+		view.sync_bookmarks(&bookmarked, 1);
+		render(&mut view, vec![egui::Event::PointerMoved(pos)]);
+		let bookmarked_rect = view.toolbar.expect("toolbar with bookmark").1;
+		assert!(
+			bookmarked_rect.width() >= unbookmarked_width + 29.0,
+			"bookmarked collapsed toolbar must grow by one button width: before={unbookmarked_width}, after={}",
+			bookmarked_rect.width()
+		);
+
+		let more = bookmarked_rect.right_center() - egui::vec2(14.0, 0.0);
+		render(&mut view, vec![egui::Event::PointerMoved(more)]);
+		for pressed in [true, false] {
+			render(
+				&mut view,
+				vec![egui::Event::PointerButton {
+					pos: more,
+					button: egui::PointerButton::Primary,
+					pressed,
+					modifiers: egui::Modifiers::NONE,
+				}],
+			);
+		}
+		assert!(
+			egui::Popup::is_id_open(&ctx, menu_id),
+			"More button must remain clickable inside the bookmarked collapsed toolbar"
+		);
+	}
+
+	#[test]
+	fn ignored_author_filter_closes_media_viewer() {
+		let mut state = loading_unread_channel(false);
+		state.demo = false;
+		state.freshness = model::Freshness::Fresh;
+		let mut ignored = text_message(2);
+		ignored.author.id = Id(3);
+		ignored.attachments.push(model::Attachment {
+			id: Id(99),
+			filename: "photo.png".into(),
+			description: None,
+			content_type: Some("image/png".into()),
+			size: 100,
+			media: model::EmbedMedia {
+				url: Some("https://cdn.discordapp.com/attachments/1/99/photo.png".into()),
+				width: 100,
+				height: 100,
+				..Default::default()
+			},
+			spoiler: false,
+			duration_ms: None,
+			waveform: Vec::new(),
+		});
+		let ignored_author = ignored.author.clone();
+		state.timeline.insert(ignored, false, false).unwrap();
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::UserAction(client_core::user_actions::Event::Restrictions(
+				Some(vec![(ignored_author, "Ignored".into(), true)]),
+			)),
+		});
+
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut view = TimelineView {
+			hide_blocked_messages: true,
+			hide_ignored_messages: true,
+			viewing: Some((Id(2), Id(99))),
+			..Default::default()
+		};
+
+		let mut avatars = crate::avatars::Avatars::default();
+		let mut scroll = crate::scroll::Session::default();
+		let mut out = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(900.0, 600.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				view.show_with_scroll(
+					ui,
+					&mut state,
+					&mut None,
+					&mut None,
+					(
+						&mut avatars,
+						&mut crate::profiles::ProfileSession::default(),
+					),
+					None,
+					&mut scroll,
+				);
+			},
+		);
+		out.textures_delta.clear();
+		assert_eq!(
+			view.viewing, None,
+			"attachment viewer must close when hide_ignored_messages hides the author's row"
+		);
 	}
 }
 
