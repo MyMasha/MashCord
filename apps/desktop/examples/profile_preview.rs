@@ -1,9 +1,9 @@
 //! Offline native framebuffer capture; no account, filesystem cache, or network adapters.
 use eframe::egui;
-#[path = "../src/server_settings_demo.rs"]
+#[path = "../src/demo/server_settings.rs"]
 mod server_settings_demo;
 #[allow(dead_code)] // The shared fixture's CLI check is called by the desktop binary.
-#[path = "../src/slash_demo.rs"]
+#[path = "../src/demo/slash.rs"]
 mod slash_demo;
 use std::{
 	path::PathBuf,

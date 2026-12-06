@@ -1,64 +1,38 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-#[cfg(feature = "demo")]
-mod access_marks_demo;
 mod app_settings;
+mod asset_pickers;
 mod audio;
 mod avatars;
 mod cache;
-#[cfg(all(debug_assertions, feature = "demo"))]
-mod camera_gateway_demo;
 mod captcha;
-#[cfg(feature = "demo")]
-mod channel_demo;
 mod clipboard;
-#[cfg(feature = "demo")]
-mod components_demo;
 mod connection;
 mod credentials;
 #[cfg(feature = "demo")]
-mod dm_demo;
+mod demo;
 mod downloads;
-mod emoji_upload;
 mod extension_app;
 mod extension_bridge;
-mod extension_data_events;
-mod extension_events;
-mod extension_forum_data;
-mod extension_member_details;
-mod extension_message_content;
+mod extension_data;
 mod extensions;
 mod font_import;
 mod game_activity;
 mod game_mentions;
 mod gpu;
 mod gpu_video;
-mod group_icon;
 mod interaction_uploads;
 mod notification_runtime;
 mod notification_sounds;
-#[cfg(feature = "demo")]
-mod onboarding_demo;
 mod pointer;
-#[cfg(feature = "demo")]
-mod polls_demo;
-#[cfg(feature = "demo")]
-mod post_menu_demo;
 mod proxy_auth;
 mod reading_settings;
 mod registered_games;
-#[cfg(feature = "demo")]
-mod rendering_demo;
 #[cfg(target_os = "linux")]
 mod round_corners;
 mod screen;
-#[cfg(feature = "demo")]
-mod server_settings_demo;
 mod sign_in;
-#[cfg(feature = "demo")]
-mod slash_demo;
 mod spotify;
 mod startup;
-mod sticker_upload;
 mod toggle_setting;
 mod tray_window;
 mod updater;
@@ -97,7 +71,7 @@ fn main() -> eframe::Result {
 				std::process::exit(2);
 			}
 			if camera_gateway_check {
-				camera_gateway_demo::check();
+				demo::camera_gateway::check();
 				return Ok(());
 			}
 			let output = args
@@ -109,7 +83,7 @@ fn main() -> eframe::Result {
 					eprintln!("Evidence output path must not be empty.");
 					std::process::exit(2);
 				});
-			return camera_gateway_demo::capture(output);
+			return demo::camera_gateway::capture(output);
 		}
 		#[cfg(not(all(debug_assertions, feature = "demo")))]
 		{
@@ -274,7 +248,7 @@ fn main() -> eframe::Result {
 	if std::env::args().any(|arg| arg == "--demo")
 		&& std::env::args().any(|arg| arg == "--demo-check-components")
 	{
-		components_demo::check();
+		demo::components::check();
 		return Ok(());
 	}
 	#[cfg(all(debug_assertions, feature = "demo"))]
@@ -420,32 +394,32 @@ fn main() -> eframe::Result {
 		});
 	#[cfg(feature = "demo")]
 	if demo && std::env::args().any(|arg| arg == "--demo-check-polls") {
-		polls_demo::check();
+		demo::polls::check();
 		return Ok(());
 	}
 	#[cfg(feature = "demo")]
 	if demo && std::env::args().any(|arg| arg == "--demo-check-access-marks") {
-		access_marks_demo::check();
+		demo::access_marks::check();
 		return Ok(());
 	}
 	#[cfg(feature = "demo")]
 	if demo && std::env::args().any(|arg| arg == "--demo-check-switcher") {
-		dm_demo::check();
+		demo::dm::check();
 		return Ok(());
 	}
 	#[cfg(feature = "demo")]
 	if demo && std::env::args().any(|arg| arg == "--demo-check-slash-commands") {
-		slash_demo::check();
+		demo::slash::check();
 		return Ok(());
 	}
 	#[cfg(feature = "demo")]
 	if demo && std::env::args().any(|arg| arg == "--demo-check-forum-sidebar") {
-		post_menu_demo::check_sidebar();
+		demo::post_menu::check_sidebar();
 		return Ok(());
 	}
 	#[cfg(feature = "demo")]
 	if demo && std::env::args().any(|arg| arg == "--demo-check-post-menu") {
-		post_menu_demo::check();
+		demo::post_menu::check();
 		return Ok(());
 	}
 	#[cfg(all(debug_assertions, feature = "demo"))]
@@ -1053,14 +1027,14 @@ struct Desktop {
 	notification_runtime: notification_runtime::Runtime,
 	uploads: uploads::Uploads,
 	interaction_files: interaction_uploads::Files,
-	group_icon: group_icon::GroupIcon,
-	create_server_icon: group_icon::GroupIcon,
-	profile_avatar: group_icon::GroupIcon,
-	server_icon: group_icon::GroupIcon,
-	role_icon: group_icon::GroupIcon,
+	group_icon: asset_pickers::IconPicker,
+	create_server_icon: asset_pickers::IconPicker,
+	profile_avatar: asset_pickers::IconPicker,
+	server_icon: asset_pickers::IconPicker,
+	role_icon: asset_pickers::IconPicker,
 	role_icon_scope: Option<(u64, model::Id, model::Id, u64)>,
-	emoji_upload: emoji_upload::EmojiUpload,
-	sticker_upload: sticker_upload::StickerUpload,
+	emoji_upload: asset_pickers::EmojiUpload,
+	sticker_upload: asset_pickers::StickerUpload,
 	clipboard: Option<clipboard::Paste>,
 	download_close_pending: bool,
 	window: Arc<winit::window::Window>,
@@ -1076,7 +1050,7 @@ struct Desktop {
 	/// A sampled placement waiting to remain unchanged for the rest interval.
 	geometry_rest: app_settings::GeometryRest,
 	#[cfg(feature = "demo")]
-	rendering_demo: Option<rendering_demo::RenderingDemo>,
+	rendering_demo: Option<demo::rendering::RenderingDemo>,
 	avatars: Option<avatars::AvatarWorker>,
 	avatar_start_failed: bool,
 	avatar_clear_account: Option<model::Id>,
@@ -1725,11 +1699,11 @@ impl Desktop {
 		if demo {
 			state = {
 				if std::env::args().any(|arg| arg == "--demo-slash-commands") {
-					slash_demo::preview()
+					demo::slash::preview()
 				} else if std::env::args().any(|arg| arg == "--demo-polls") {
-					polls_demo::preview()
+					demo::polls::preview()
 				} else if std::env::args().any(|arg| arg == "--demo-components") {
-					components_demo::preview()
+					demo::components::preview()
 				} else if std::env::args().any(|arg| arg == "--demo-forwarded") {
 					test_support::forwarded_demo_state()
 				} else if std::env::args()
@@ -2498,7 +2472,7 @@ impl Desktop {
 		}
 		#[cfg(feature = "demo")]
 		if demo && std::env::args().any(|arg| arg.starts_with("--demo-onboarding")) {
-			onboarding_demo::open(&mut state);
+			demo::onboarding::open(&mut state);
 		}
 		#[cfg(feature = "demo")]
 		if demo
@@ -2512,7 +2486,7 @@ impl Desktop {
 		}
 		#[cfg(feature = "demo")]
 		if demo && std::env::args().any(|arg| arg == "--demo-server-settings") {
-			server_settings_demo::open(&mut state, &mut messaging);
+			demo::server_settings::open(&mut state, &mut messaging);
 		}
 		#[cfg(feature = "demo")]
 		if demo
@@ -2646,14 +2620,14 @@ impl Desktop {
 			},
 			uploads: uploads::Uploads::default(),
 			interaction_files: Default::default(),
-			group_icon: group_icon::GroupIcon::default(),
-			create_server_icon: group_icon::GroupIcon::default(),
-			profile_avatar: group_icon::GroupIcon::default(),
-			server_icon: group_icon::GroupIcon::default(),
-			role_icon: group_icon::GroupIcon::default(),
+			group_icon: asset_pickers::IconPicker::default(),
+			create_server_icon: asset_pickers::IconPicker::default(),
+			profile_avatar: asset_pickers::IconPicker::default(),
+			server_icon: asset_pickers::IconPicker::default(),
+			role_icon: asset_pickers::IconPicker::default(),
 			role_icon_scope: None,
-			emoji_upload: emoji_upload::EmojiUpload::default(),
-			sticker_upload: sticker_upload::StickerUpload::default(),
+			emoji_upload: asset_pickers::EmojiUpload::default(),
+			sticker_upload: asset_pickers::StickerUpload::default(),
 			clipboard: None,
 			download_close_pending: false,
 			window_blur: transparency_available
@@ -2668,7 +2642,7 @@ impl Desktop {
 			geometry_rest: app_settings::GeometryRest::default(),
 			#[cfg(feature = "demo")]
 			rendering_demo: (demo && std::env::args().any(|arg| arg == "--demo-rendering"))
-				.then(rendering_demo::RenderingDemo::default),
+				.then(demo::rendering::RenderingDemo::default),
 			avatars: None,
 			avatar_cleanup: None,
 			avatar_start_failed: false,
@@ -4369,20 +4343,20 @@ impl Desktop {
 				} => Event::ApplicationCommands {
 					channel,
 					request,
-					result: Ok(slash_demo::catalog(guild)),
+					result: Ok(demo::slash::catalog(guild)),
 				},
 				Command::Interaction(request) => {
 					if matches!(
 						&request.data,
 						client_core::interactions::Data::ApplicationCommand { .. }
 					) {
-						slash_demo::respond(&mut self.state, request);
+						demo::slash::respond(&mut self.state, request);
 						return;
 					}
 					if std::env::args().any(|arg| arg == "--demo-components") {
 						self.state.apply(Envelope {
 							generation: self.state.generation,
-							event: components_demo::respond(request),
+							event: demo::components::respond(request),
 						});
 						return;
 					}
@@ -4430,7 +4404,7 @@ impl Desktop {
 					channel,
 					request,
 					action,
-				} => channel_demo::execute(
+				} => demo::channel::execute(
 					&self.state,
 					guild,
 					channel,
@@ -4442,17 +4416,17 @@ impl Desktop {
 					guild,
 					request,
 					action,
-				} => server_settings_demo::execute_admin(&self.state, guild, request, *action),
+				} => demo::server_settings::execute_admin(&self.state, guild, request, *action),
 				Command::ServerSettings {
 					guild,
 					request,
 					edit,
-				} => server_settings_demo::execute(&self.state, guild, request, edit),
+				} => demo::server_settings::execute(&self.state, guild, request, edit),
 				Command::Onboarding {
 					guild,
 					request,
 					action,
-				} => onboarding_demo::execute(guild, request, action),
+				} => demo::onboarding::execute(guild, request, action),
 				Command::GuildFolders(settings) => Event::GuildFolders(Ok(settings
 					.map(|(_, settings)| settings)
 					.unwrap_or_default())),
@@ -4463,7 +4437,7 @@ impl Desktop {
 					nonce,
 					request,
 				} => {
-					let result = dm_demo::channel(&self.state, user).and_then(|channel| {
+					let result = demo::dm::channel(&self.state, user).and_then(|channel| {
 						let author = self.state.user.clone().ok_or(Failure::Protocol)?;
 						self.synthetic_id += 1;
 						let mut message = test_support::message(self.synthetic_id, channel.id);
@@ -4480,7 +4454,7 @@ impl Desktop {
 					})
 				}
 				Command::ServerAction { action, request } => {
-					server_settings_demo::execute_action(&mut self.state, action, request)
+					demo::server_settings::execute_action(&mut self.state, action, request)
 				}
 				// Synthetic settings writes are confirmed as sent.
 				Command::ChannelList { request, write, .. } => {
@@ -4497,14 +4471,14 @@ impl Desktop {
 				} => Event::UserAction(client_core::user_actions::Event::DmOpened {
 					user,
 					request,
-					result: dm_demo::channel(&self.state, user).map(Box::new),
+					result: demo::dm::channel(&self.state, user).map(Box::new),
 				}),
 				Command::UserAction {
 					action: client_core::user_actions::Action::CreateGroup { recipients },
 					request,
 					..
 				} => Event::UserAction(client_core::user_actions::Event::GroupCreated {
-					result: dm_demo::group(&self.state, &recipients, request).map(Box::new),
+					result: demo::dm::group(&self.state, &recipients, request).map(Box::new),
 					recipients,
 					request,
 				}),
@@ -4587,7 +4561,7 @@ impl Desktop {
 					})
 				}
 				Command::Polls(request) => {
-					polls_demo::respond(&self.state, request, &mut self.synthetic_id)
+					demo::polls::respond(&self.state, request, &mut self.synthetic_id)
 				}
 				Command::Reactions(command) => {
 					use client_core::reactions::{Command as R, Event as E};
@@ -5997,9 +5971,9 @@ impl Desktop {
 				)) {
 				self.notifications.dismiss();
 			}
-			let data_changes = extension_data_events::Changes::capture(&self.state, &event);
+			let data_changes = extension_data::data_events::Changes::capture(&self.state, &event);
 			let extension_events = if self.extensions.has_message_events(&self.state) {
-				extension_events::capture(&self.state, &event.event)
+				extension_data::events::capture(&self.state, &event.event)
 			} else {
 				Vec::new()
 			};
