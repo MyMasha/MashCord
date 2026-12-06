@@ -54,6 +54,7 @@ impl Playback {
 		} else {
 			1.0
 		};
+		let step = (f64::from(self.rate) / f64::from(rate)) * f64::from(speed);
 		for output in data.chunks_exact_mut(channels) {
 			// Acquire EOF before examining the queue to observe all final producer writes.
 			let eof = self.controls.eof.load(Ordering::Acquire);
@@ -78,7 +79,6 @@ impl Playback {
 				Err(_) if eof => left,
 				Err(_) => return,
 			};
-			let step = (f64::from(self.rate) / f64::from(rate)) * f64::from(speed);
 			let available = 1.0 + self.frames.slots() as f64 - self.phase;
 			if !eof && step > available {
 				return;

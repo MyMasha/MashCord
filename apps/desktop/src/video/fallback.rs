@@ -47,10 +47,11 @@ pub(super) fn open(
 	.ok_or("This video needs FFmpeg for playback. Install FFmpeg and try again.")?;
 	let mut random = [0; 16];
 	getrandom::fill(&mut random).map_err(|_| FAILED)?;
-	let name = random
-		.iter()
-		.map(|byte| format!("{byte:02x}"))
-		.collect::<String>();
+	let mut name = String::with_capacity(32);
+	for byte in random {
+		use std::fmt::Write as _;
+		let _ = write!(name, "{byte:02x}");
+	}
 	let directory = std::env::temp_dir().join(format!("mashcord-video-{name}"));
 	fs::DirBuilder::new()
 		.mode(0o700)

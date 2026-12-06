@@ -187,6 +187,8 @@ struct StreamSlot {
 	/// Context kept when `pending` failed to start so Step 2 still sends `StopWatching`.
 	ended_context: Option<Context>,
 	status: &'static str,
+	/// Cached texture upload label for this streamer.
+	label: String,
 	/// GPU texture behind this streamer's tile in `ui.voice_stream_views`.
 	texture: crate::gpu_video::VideoTexture,
 }
@@ -308,8 +310,8 @@ impl StreamAudioMixer {
 							break;
 						}
 						let mut mixed: Option<discord_voice::PlaybackFrame> = None;
-						let mut disconnected = Vec::new();
-						for (idx, lane) in guard.lanes.iter_mut().enumerate() {
+						guard.lanes.retain_mut(|lane| {
+							let mut alive = true;
 							for _ in 0..8 {
 								match lane.rx.try_recv() {
 									Ok(frame) => {
@@ -320,7 +322,7 @@ impl StreamAudioMixer {
 									}
 									Err(std::sync::mpsc::TryRecvError::Empty) => break,
 									Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-										disconnected.push(idx);
+										alive = false;
 										break;
 									}
 								}
@@ -336,10 +338,8 @@ impl StreamAudioMixer {
 									mixed = Some(frame);
 								}
 							}
-						}
-						for idx in disconnected.into_iter().rev() {
-							guard.lanes.remove(idx);
-						}
+							alive
+						});
 						mixed
 					};
 					if let Some(frame) = mixed
@@ -454,24 +454,25 @@ impl Watch {
 		call: Option<super::screen::Call<'_>>,
 		audio: Option<std::sync::mpsc::SyncSender<discord_voice::PlaybackFrame>>,
 	) -> Option<Command> {
-		let active_call = state.voice.active.as_ref().and_then(|active| {
-			// The separate stream transport survives call rekeys and voice resumption.
-			(active.phase != voice::Phase::Failed).then_some((
-				state.generation,
-				active.channel,
-				active.request,
-				active.watching.clone(),
-			))
-		});
-		let mut wanted_streamers: Vec<Id> =
-			active_call
-				.as_ref()
-				.map_or_else(Vec::new, |(_, _, _, list)| {
-					list.iter()
-						.copied()
-						.take(voice::MAX_WATCHED_STREAMS)
-						.collect()
-				});
+		let active_call = state
+			.voice
+			.active
+			.as_ref()
+			.filter(|active| active.phase != voice::Phase::Failed)
+			.map(|active| (state.generation, active.channel, active.request));
+		let mut wanted_streamers: Vec<Id> = state
+			.voice
+			.active
+			.as_ref()
+			.filter(|active| active.phase != voice::Phase::Failed)
+			.map_or_else(Vec::new, |active| {
+				active
+					.watching
+					.iter()
+					.copied()
+					.take(voice::MAX_WATCHED_STREAMS)
+					.collect()
+			});
 
 		// 1. Stop any slot that is no longer wanted or belongs to an earlier call.
 		let stale: Vec<Id> =
@@ -480,13 +481,11 @@ impl Watch {
 				.filter_map(|(&streamer, slot)| {
 					let context = slot.context()?;
 					let keep = !state.demo
-						&& active_call
-							.as_ref()
-							.is_some_and(|(generation, ch, req, list)| {
-								*generation == context.generation
-									&& *ch == context.channel && *req == context.request
-									&& list.contains(&streamer)
-							});
+						&& active_call.is_some_and(|(generation, ch, req)| {
+							generation == context.generation
+								&& ch == context.channel && req == context.request
+								&& wanted_streamers.contains(&streamer)
+						});
 					(!keep).then_some(streamer)
 				})
 				.collect();
@@ -557,7 +556,7 @@ impl Watch {
 
 		// 3. Open new watch negotiations for newly selected streamers.
 		let mut unavailable_status = None;
-		if let Some((generation, channel, request, _)) = &active_call {
+		if let Some((generation, channel, request)) = active_call {
 			for &streamer in &wanted_streamers {
 				if self.slots.contains_key(&streamer)
 					|| self.slots.len() >= voice::MAX_WATCHED_STREAMS
@@ -565,18 +564,18 @@ impl Watch {
 					continue;
 				}
 				let Some(call_ref) = call.as_ref().filter(|call| {
-					call.generation == *generation
-						&& call.channel == *channel
-						&& call.request == *request
+					call.generation == generation
+						&& call.channel == channel
+						&& call.request == request
 				}) else {
 					unavailable_status = Some("Connect the call before watching a stream");
 					continue;
 				};
 				self.sequence = self.sequence.wrapping_add(1).max(1);
 				let context = Context {
-					generation: *generation,
-					channel: *channel,
-					request: *request,
+					generation,
+					channel,
+					request,
 					stream_request: self.sequence,
 					streamer,
 				};
@@ -596,13 +595,14 @@ impl Watch {
 					ended: None,
 					ended_context: None,
 					status: "Requesting the stream…",
+					label: format!("remote-stream-{}", streamer.0),
 					texture: Default::default(),
 				};
 				self.slots.insert(streamer, slot);
 				self.pending_commands
 					.push_back(Command::Voice(voice::Command::WatchStream {
-						channel: *channel,
-						request: *request,
+						channel,
+						request,
 						stream_request: context.stream_request,
 						streamer,
 					}));
@@ -610,32 +610,29 @@ impl Watch {
 		}
 
 		// 4. Advance pending negotiations, start transports, and upload fresh frames per stream.
-		let active_ids: Vec<Id> = self.slots.keys().copied().collect();
-		for streamer in active_ids {
-			let mut ready_pending = None;
-			if let Some(slot) = self.slots.get_mut(&streamer) {
-				if let Some(pending) = &slot.pending {
-					if pending.started.elapsed() >= SIGNAL_TIMEOUT {
-						slot.ended = Some((
-							ui::design::Level::Warning,
-							"Discord did not provide the stream connection; try again",
-						));
-						ctx.request_repaint();
-					} else {
-						ctx.request_repaint_after(
-							SIGNAL_TIMEOUT.saturating_sub(pending.started.elapsed()),
-						);
-					}
-				}
-				if slot.ended.is_none()
-					&& slot
-						.pending
-						.as_ref()
-						.is_some_and(|pending| pending.rtc.is_some() && pending.server.is_some())
-				{
-					ready_pending = slot.pending.take();
+		for (&streamer, slot) in &mut self.slots {
+			if let Some(pending) = &slot.pending {
+				let elapsed = pending.started.elapsed();
+				if elapsed >= SIGNAL_TIMEOUT {
+					slot.ended = Some((
+						ui::design::Level::Warning,
+						"Discord did not provide the stream connection; try again",
+					));
+					ctx.request_repaint();
+				} else {
+					ctx.request_repaint_after(SIGNAL_TIMEOUT.saturating_sub(elapsed));
 				}
 			}
+			let ready_pending = if slot.ended.is_none()
+				&& slot
+					.pending
+					.as_ref()
+					.is_some_and(|pending| pending.rtc.is_some() && pending.server.is_some())
+			{
+				slot.pending.take()
+			} else {
+				None
+			};
 			if let Some(pending) = ready_pending {
 				let context = pending.context;
 				let muted = Arc::new(std::sync::atomic::AtomicBool::new(
@@ -645,57 +642,58 @@ impl Watch {
 					.audio
 					.clone()
 					.map(|out| self.mixer.add_lane(runtime, streamer, muted.clone(), out));
-				if let Some(slot) = self.slots.get_mut(&streamer)
-					&& let Err(error) = start_slot(slot, runtime, pending, lane_audio, muted, ctx)
-				{
+				if let Err(error) = start_slot(slot, runtime, pending, lane_audio, muted, ctx) {
 					slot.ended_context = Some(context);
 					slot.ended = Some((ui::design::Level::Warning, error));
 					ctx.request_repaint();
 				}
 			}
-			if let Some(slot) = self.slots.get_mut(&streamer) {
-				let is_muted = ui.voice_stream_muted_ids.contains(&streamer);
-				if let Some(live) = &mut slot.live {
-					live.muted
-						.store(is_muted, std::sync::atomic::Ordering::Release);
-					match *live.events.borrow_and_update() {
-						Some(Notice::Status(status)) => slot.status = status,
-						Some(Notice::Failed(error)) => {
-							slot.ended = Some((ui::design::Level::Warning, error));
-							ctx.request_repaint();
-						}
-						None => {}
-					}
-					if live.task.is_finished() && slot.ended.is_none() {
-						slot.ended =
-							Some((ui::design::Level::Warning, "The stream connection ended"));
+			let is_muted = ui.voice_stream_muted_ids.contains(&streamer);
+			if let Some(live) = &mut slot.live {
+				live.muted
+					.store(is_muted, std::sync::atomic::Ordering::Release);
+				match *live.events.borrow_and_update() {
+					Some(Notice::Status(status)) => slot.status = status,
+					Some(Notice::Failed(error)) => {
+						slot.ended = Some((ui::design::Level::Warning, error));
 						ctx.request_repaint();
 					}
-					let ready_picture = match live.frames.try_lock() {
-						Ok(mut queue) => {
-							let now = Instant::now();
-							if let Some(deadline) = queue.advance(now + PRESENT_LEAD) {
-								ctx.request_repaint_after(deadline.saturating_duration_since(now));
-							}
-							queue.take_fresh()
-						}
-						Err(_) => {
-							ctx.request_repaint();
-							None
-						}
-					};
-					if let Some(picture) = ready_picture {
-						let label = format!("remote-stream-{}", streamer.0);
-						if slot.texture.upload(ctx, &label, picture.borrow()).is_some() {
-							slot.status = "Watching the stream";
-						}
-						if let Ok(mut queue) = live.frames.lock() {
-							queue.recycle_buffer(picture.data);
-						}
-					}
-				} else {
-					slot.texture = Default::default();
+					None => {}
 				}
+				if live.task.is_finished() && slot.ended.is_none() {
+					slot.ended = Some((ui::design::Level::Warning, "The stream connection ended"));
+					ctx.request_repaint();
+				}
+				let ready_picture = match live.frames.try_lock() {
+					Ok(mut queue) => {
+						let now = Instant::now();
+						if let Some(deadline) = queue.advance(now + PRESENT_LEAD) {
+							ctx.request_repaint_after(deadline.saturating_duration_since(now));
+						}
+						queue.take_fresh()
+					}
+					Err(_) => {
+						ctx.request_repaint();
+						None
+					}
+				};
+				if let Some(picture) = ready_picture {
+					if slot.label.is_empty() {
+						slot.label = format!("remote-stream-{}", streamer.0);
+					}
+					if slot
+						.texture
+						.upload(ctx, &slot.label, picture.borrow())
+						.is_some()
+					{
+						slot.status = "Watching the stream";
+					}
+					if let Ok(mut queue) = live.frames.lock() {
+						queue.recycle_buffer(picture.data);
+					}
+				}
+			} else {
+				slot.texture = Default::default();
 			}
 		}
 
@@ -860,6 +858,7 @@ mod tests {
 					ended: None,
 					ended_context: None,
 					status: "",
+					label: String::new(),
 					texture: Default::default(),
 				},
 			);
