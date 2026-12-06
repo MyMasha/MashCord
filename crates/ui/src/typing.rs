@@ -166,7 +166,7 @@ pub(super) fn overlay(
 	// this window has focus. A background window, or a static-indicator tweak, paints them at
 	// rest and asks for frames only at expiry.
 	let animate = ui.input(|input| input.focused)
-		&& !crate::interface_tweaks::on(
+		&& !crate::power_modules::tweak_on(
 			ui.ctx(),
 			extensions::InterfaceTweak::StaticTypingIndicator,
 		) && !crate::power_modules::reduced_motion(ui.ctx());
@@ -253,6 +253,68 @@ pub(super) fn overlay(
 		ui.ctx()
 			.request_repaint_after(if animate { delay.min(frame) } else { delay });
 	}
+}
+
+/// Whole seconds still to wait for slowmode, as `m:ss` or `h:mm:ss`.
+fn slowmode_countdown(left: std::time::Duration) -> String {
+	let seconds = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+	let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+	if hours > 0 {
+		format!("{hours}:{minutes:02}:{seconds:02}")
+	} else {
+		format!("{minutes}:{seconds:02}")
+	}
+}
+
+/// Paints the slowmode notice right-aligned in `rect` and returns the width it took, zero when
+/// this account is not held to a slowmode here.
+pub(crate) fn slowmode_overlay(
+	ui: &mut egui::Ui,
+	rect: egui::Rect,
+	state: &State,
+	channel: Id,
+	now: Instant,
+) -> f32 {
+	const CLOCK: f32 = 13.0;
+	const GAP: f32 = 6.0;
+	if state.slowmode(channel).is_none() || !state.can_compose(channel) {
+		return 0.0;
+	}
+	let colors = crate::design::palette(ui);
+	let remaining = state.slowmode_remaining(channel, now);
+	let notice = crate::i18n::translate("slowmode-enabled");
+	let text = remaining.map_or_else(|| notice.clone(), slowmode_countdown);
+	let galley =
+		ui.painter()
+			.layout_no_wrap(text.clone(), egui::FontId::proportional(12.5), colors.muted);
+	let width = (galley.size().x + GAP + CLOCK).min(rect.width());
+	let area = egui::Rect::from_min_max(egui::pos2(rect.right() - width, rect.top()), rect.max);
+	let response = ui.interact(
+		area,
+		ui.make_persistent_id("slowmode-indicator"),
+		egui::Sense::hover(),
+	);
+	let painter = ui.painter_at(area);
+	painter.galley(
+		egui::pos2(area.left(), area.center().y - galley.size().y / 2.0),
+		galley,
+		colors.muted,
+	);
+	let center = egui::pos2(area.right() - CLOCK / 2.0, area.center().y);
+	let stroke = egui::Stroke::new(1.3, colors.muted);
+	painter.circle_stroke(center, CLOCK / 2.0 - 0.75, stroke);
+	painter.line_segment([center, center - egui::vec2(0.0, 3.5)], stroke);
+	painter.line_segment([center, center + egui::vec2(2.6, 0.0)], stroke);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
+	if let Some(left) = remaining {
+		crate::icons::immediate_tooltip(response, &notice);
+		// One frame per shown second, and one as the wait ends.
+		ui.ctx()
+			.request_repaint_after(std::time::Duration::from_nanos(
+				u64::from(left.subsec_nanos()) + 1_000_000,
+			));
+	}
+	width
 }
 
 #[cfg(test)]
@@ -450,7 +512,7 @@ mod tests {
 					..Default::default()
 				},
 				|ui| {
-					crate::interface_tweaks::publish(ui.ctx(), &tweaks(on));
+					crate::power_modules::publish_tweaks(ui.ctx(), &tweaks(on));
 					let rect = egui::Rect::from_min_size(
 						egui::pos2(0.0, 100.0 - OVERLAY_HEIGHT),
 						egui::vec2(400.0, OVERLAY_HEIGHT),

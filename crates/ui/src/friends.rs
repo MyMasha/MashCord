@@ -463,7 +463,7 @@ impl MessagingUi {
 							})
 							.filter(|count| {
 								*count > 0
-									&& !crate::interface_tweaks::on(
+									&& !crate::power_modules::tweak_on(
 										ui.ctx(),
 										extensions::InterfaceTweak::HiddenRequestCounts,
 									)

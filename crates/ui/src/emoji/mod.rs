@@ -1,11 +1,15 @@
 //! Bundled Twemoji: an inline atlas and bounded scalable artwork decoded by the media worker.
+pub(crate) mod details;
+pub(crate) mod emoticons;
+pub(crate) mod picker;
+
 use egui::{Context, Image, TextureHandle};
 use image::ImageDecoder;
 use std::sync::OnceLock;
 
-const ATLAS: &[u8] = include_bytes!("../../../assets/twemoji/atlas.png");
-const INDEX: &str = include_str!("../../../assets/twemoji/index.tsv");
-const VECTORS: &[u8] = include_bytes!("../../../assets/twemoji/vectors.bin");
+const ATLAS: &[u8] = include_bytes!("../../../../assets/twemoji/atlas.png");
+const INDEX: &str = include_str!("../../../../assets/twemoji/index.tsv");
+const VECTORS: &[u8] = include_bytes!("../../../../assets/twemoji/vectors.bin");
 const VECTOR_COUNT: usize = 4009;
 const VECTOR_HEADER: usize = (VECTOR_COUNT + 1) * 4;
 

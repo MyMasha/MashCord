@@ -1,12 +1,55 @@
 #![allow(clippy::items_after_test_module)]
 //! Bounded local suggestions plus on-demand guild member search results.
 use crate::avatars::Avatars;
-use client_core::State;
+use client_core::{Command, State};
 use model::{Id, User};
 use std::{
 	hash::{Hash, Hasher},
 	ops::Range,
 };
+
+#[derive(Default)]
+pub(crate) struct MemberSearch {
+	pub text: String,
+	key: Option<(u64, Id, String)>,
+	changed: f64,
+	sent: bool,
+}
+
+impl MemberSearch {
+	pub fn sync(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		channel: Id,
+		slot: usize,
+		commands: &mut Vec<Command>,
+	) {
+		let now = ctx.input(|input| input.time);
+		let text = self.text.trim();
+		let key = (state.generation, channel, text.to_owned());
+		if self.key.as_ref() != Some(&key) {
+			self.key = Some(key);
+			self.changed = now;
+			self.sent = false;
+			state.member_search[slot] = Default::default();
+		}
+		if self.sent && state.gateway_connected && state.member_search[slot].request.is_none() {
+			self.sent = false;
+		}
+		if text.is_empty() || self.sent || state.channel(channel).and_then(|c| c.guild).is_none() {
+			return;
+		}
+		if now - self.changed >= 0.35 {
+			if let Some(command) = state.search_members(channel, text, slot) {
+				commands.push(command);
+				self.sent = true;
+			}
+		} else {
+			ctx.request_repaint_after(std::time::Duration::from_millis(350));
+		}
+	}
+}
 
 /// Rows shown for people and channels, like Discord's short member list.
 const SHORT_LIMIT: usize = 8;
@@ -440,11 +483,11 @@ pub fn insert(draft: &mut String, pick: Pick, editing: bool, remaining: usize) -
 	);
 	let leading_silent =
 		!editing && pick.range.start == 0 && matches!(pick.candidate, Candidate::Silent);
-	let limit = crate::emoji_picker::composer_limit(
+	let limit = crate::emoji::picker::composer_limit(
 		if leading_silent { "@silent " } else { draft },
 		editing,
 	);
-	crate::emoji_picker::insert_with_limit(
+	crate::emoji::picker::insert_with_limit(
 		draft,
 		&pick.candidate.token(),
 		Some(range),
@@ -704,12 +747,12 @@ impl Menu {
 						}
 					}
 				}
-				for (index, ((text, _), code)) in crate::emoji_picker::standard()
+				for (index, ((text, _), code)) in crate::emoji::picker::standard()
 					.iter()
-					.zip(crate::emoji_picker::shortcodes())
+					.zip(crate::emoji::picker::shortcodes())
 					.enumerate()
 				{
-					let rank = crate::emoji_picker::discord_names()[index]
+					let rank = crate::emoji::picker::discord_names()[index]
 						.2
 						.split(',')
 						.filter_map(|alias| rank(&query, alias, Id(0)))

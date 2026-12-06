@@ -1,5 +1,5 @@
 //! One bounded role draft backed by the existing server administration request lane.
-use crate::{avatars::Avatars, design, dialog, emoji_picker::Picker, icons};
+use crate::{avatars::Avatars, design, dialog, emoji::picker::Picker, icons};
 use client_core::{Command, State};
 use egui::{Color32, RichText};
 use model::{

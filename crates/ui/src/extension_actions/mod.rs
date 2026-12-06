@@ -1,15 +1,34 @@
 //! Approved messaging proposals use the same state transitions as native controls.
+mod account;
+mod admin;
+
 use crate::MessagingUi;
 use client_core::{Command, State, channel_actions::Action};
 use extensions::{AppAction, ArchiveQueryKind, MessagingSettingsChange, ServerAdminPage};
 use model::{Id, ReactionEmoji};
 
-fn id(value: &str) -> Result<Id, String> {
+pub(super) const ACTION_UNAVAILABLE: &str =
+	"This action is unavailable with the current permissions, data or pending operation";
+
+pub(super) fn id(value: &str) -> Result<Id, String> {
 	value
 		.parse::<Id>()
 		.ok()
 		.filter(|id| id.0 != 0)
 		.ok_or_else(|| "Invalid identifier".into())
+}
+
+pub(super) fn queue_or(
+	command: Option<Command>,
+	commands: &mut Vec<Command>,
+	error: &str,
+) -> Result<(), String> {
+	commands.push(command.ok_or(error)?);
+	Ok(())
+}
+
+pub(super) fn queue(command: Option<Command>, commands: &mut Vec<Command>) -> Result<(), String> {
+	queue_or(command, commands, ACTION_UNAVAILABLE)
 }
 
 fn selected_channel(state: &State, value: &str) -> Result<Id, String> {
@@ -416,10 +435,7 @@ impl MessagingUi {
 			}
 			other => return self.apply_extension_account_action(state, other, commands),
 		};
-		commands.push(command.ok_or(
-			"This action is unavailable with the current permissions, data or pending operation",
-		)?);
-		Ok(())
+		queue(command, commands)
 	}
 }
 
@@ -439,6 +455,17 @@ mod tests {
 		message.content = "Original".into();
 		state.timeline.insert(message, false, false).unwrap();
 		state
+	}
+
+	#[test]
+	fn shared_id_and_queue_reject_zero_and_missing_commands() {
+		assert_eq!(id("42").unwrap(), Id(42));
+		for invalid in ["", "0", "-1", "abc"] {
+			assert!(id(invalid).is_err());
+		}
+		let mut commands = Vec::new();
+		assert!(queue(None, &mut commands).is_err());
+		assert!(commands.is_empty());
 	}
 
 	#[test]

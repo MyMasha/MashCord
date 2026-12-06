@@ -1401,7 +1401,7 @@ pub(crate) fn shown_theme_colors(
 ) -> Option<[u32; 2]> {
 	profile
 		.theme_colors
-		.filter(|_| !crate::interface_tweaks::on(ctx, extensions::InterfaceTweak::PlainProfiles))
+		.filter(|_| !crate::power_modules::tweak_on(ctx, extensions::InterfaceTweak::PlainProfiles))
 }
 
 /// Discord's typing badge: the status disc stretched leftward into a pill of the status
@@ -1419,9 +1419,10 @@ pub(crate) fn typing_badge(ui: &mut egui::Ui, rect: Rect, status: Option<&str>, 
 	painter.rect_filled(pill.expand(ring_width), radius + ring_width, ring);
 	painter.rect_filled(pill, radius, fill);
 	let time = ui.input(|input| input.time);
-	let animate =
-		!crate::interface_tweaks::on(ui.ctx(), extensions::InterfaceTweak::StaticTypingIndicator)
-			&& !crate::power_modules::reduced_motion(ui.ctx());
+	let animate = !crate::power_modules::tweak_on(
+		ui.ctx(),
+		extensions::InterfaceTweak::StaticTypingIndicator,
+	) && !crate::power_modules::reduced_motion(ui.ctx());
 	for dot in 0..3 {
 		// Each dot brightens a third of a 1.2 s cycle after the previous one.
 		let phase = (time / 1.2 - f64::from(dot) / 3.0).rem_euclid(1.0);
@@ -2452,8 +2453,9 @@ pub(crate) fn role_chips(
 		})
 		.collect();
 	let expanded_id = ui.make_persistent_id(("profile-roles-expanded", guild.guild, user));
-	let expanded = crate::interface_tweaks::on(ui.ctx(), extensions::InterfaceTweak::ExpandedRoles)
-		|| ui.data(|data| data.get_temp::<bool>(expanded_id).unwrap_or(false));
+	let expanded =
+		crate::power_modules::tweak_on(ui.ctx(), extensions::InterfaceTweak::ExpandedRoles)
+			|| ui.data(|data| data.get_temp::<bool>(expanded_id).unwrap_or(false));
 	let fits = |widths: &[f32]| {
 		let mut rows = 1;
 		let mut used = 0.0;
@@ -4513,7 +4515,7 @@ fn card_view(
 										ui,
 										&mut sections,
 										full,
-										!own && !crate::interface_tweaks::on(
+										!own && !crate::power_modules::tweak_on(
 											ui.ctx(),
 											extensions::InterfaceTweak::HiddenProfileNotes,
 										),
@@ -4697,7 +4699,7 @@ fn card_view(
 									// Discord keeps the private note at the bottom of the profile.
 									if !own
 										&& !user.webhook && !data.private
-										&& !crate::interface_tweaks::on(
+										&& !crate::power_modules::tweak_on(
 											ui.ctx(),
 											extensions::InterfaceTweak::HiddenProfileNotes,
 										) {
@@ -5355,7 +5357,10 @@ mod tests {
 	}
 
 	fn tweaks(ctx: &egui::Context, on: &[extensions::InterfaceTweak]) {
-		crate::interface_tweaks::publish(ctx, &std::sync::Arc::new(on.iter().copied().collect()));
+		crate::power_modules::publish_tweaks(
+			ctx,
+			&std::sync::Arc::new(on.iter().copied().collect()),
+		);
 	}
 
 	/// Checks that the plain-profiles tweak hides a member's profile theme colors.

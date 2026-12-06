@@ -2617,7 +2617,7 @@ impl Formatted {
 								format!("Show emoji details: {}", object.text),
 							)
 						});
-						crate::emoji_details::show(ui, &hit, &object.text, image, render.guilds);
+						crate::emoji::details::show(ui, &hit, &object.text, image, render.guilds);
 						render.surface.through(&hit);
 					}
 				}
@@ -3064,14 +3064,14 @@ impl Formatted {
 								images.unicode_image(
 									ui.ctx(),
 									cell,
-									crate::emoji_details::HOVER_ART,
+									crate::emoji::details::HOVER_ART,
 								)
 							})
 							.or_else(|| image.clone());
-						hit = crate::emoji_details::hover_card(
+						hit = crate::emoji::details::hover_card(
 							hit,
 							art,
-							&crate::emoji_details::name(&inline.text, guilds),
+							&crate::emoji::details::name(&inline.text, guilds),
 							true,
 						);
 					}
@@ -3082,7 +3082,7 @@ impl Formatted {
 							format!("Show emoji details: {}", inline.text),
 						)
 					});
-					crate::emoji_details::show(ui, &hit, &inline.text, image, guilds);
+					crate::emoji::details::show(ui, &hit, &inline.text, image, guilds);
 					surface.through(&hit);
 				}
 			}
@@ -3098,8 +3098,10 @@ impl Formatted {
 		};
 		// Emoji outside links have their own hover card; links keep only the name.
 		if link && let Some(index) = response.hover_pos().and_then(slot_at) {
-			response = response
-				.on_hover_text_at_pointer(crate::emoji_details::name(&inlines[index].text, guilds));
+			response = response.on_hover_text_at_pointer(crate::emoji::details::name(
+				&inlines[index].text,
+				guilds,
+			));
 		}
 		let menu = response.id.with("emoji-menu");
 		if response.secondary_clicked() {

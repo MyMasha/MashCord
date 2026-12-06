@@ -23,7 +23,7 @@ pub(crate) struct Components {
 	channel: Option<Id>,
 	revealed: std::collections::BTreeSet<u64>,
 	text_revealed: std::collections::BTreeMap<u64, u32>,
-	pub(crate) search: crate::member_search::Search,
+	pub(crate) search: crate::mentions::MemberSearch,
 	pub(crate) remote_search: bool,
 	select: Option<(egui::Id, Vec<String>)>,
 	modal: Option<(u64, Id, Vec<Component>)>,

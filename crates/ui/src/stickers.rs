@@ -388,10 +388,10 @@ pub(crate) fn message(
 				id: sticker.id,
 				format_type: sticker.format_type,
 			},
-			crate::emoji_details::HOVER_ART,
+			crate::emoji::details::HOVER_ART,
 			state.demo,
 		);
-		response = crate::emoji_details::hover_card(response, art, &sticker.name, true);
+		response = crate::emoji::details::hover_card(response, art, &sticker.name, true);
 	}
 	if response.clicked() {
 		*request = Some(sticker.id);

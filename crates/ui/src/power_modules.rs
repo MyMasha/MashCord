@@ -62,6 +62,27 @@ pub fn role_dot_mode(ctx: &egui::Context) -> RoleDotMode {
 	}
 }
 
+const TWEAKS_KEY: &str = "interface-tweaks";
+
+/// Publishes this frame's plugin interface tweaks for [`tweak_on`] to read.
+pub(crate) fn publish_tweaks(
+	ctx: &egui::Context,
+	tweaks: &Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>,
+) {
+	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(TWEAKS_KEY), tweaks.clone()));
+}
+
+/// Whether an enabled plugin or native module toggle switched `tweak` on.
+pub(crate) fn tweak_on(ctx: &egui::Context, tweak: extensions::InterfaceTweak) -> bool {
+	let plugin_on = ctx.data(|data| {
+		data.get_temp::<Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>>(
+			egui::Id::unique(TWEAKS_KEY),
+		)
+		.is_some_and(|tweaks| tweaks.contains(&tweak))
+	});
+	plugin_on || native_module_for_tweak(tweak).is_some_and(|module| enabled(ctx, module))
+}
+
 /// Maps each host [`extensions::InterfaceTweak`] to its immediate native Rust module toggle.
 /// `HiddenBlockedMessages` is already controlled natively by Chat's blocked-message preference.
 pub(crate) const fn native_module_for_tweak(
@@ -740,7 +761,7 @@ mod tests {
 				PowerModuleId::HideProfileNotes,
 			),
 		] {
-			assert!(!crate::interface_tweaks::on(&ctx, tweak));
+			assert!(!tweak_on(&ctx, tweak));
 			assert!(!view.interface_tweak_on(tweak));
 			assert!(!enabled(&ctx, module));
 		}
@@ -752,40 +773,46 @@ mod tests {
 		view.set_power_module_enabled(PowerModuleId::OnePingPerDM, true);
 		frame(&mut view);
 
-		assert!(crate::interface_tweaks::on(
-			&ctx,
-			InterfaceTweak::ExpandedRoles
-		));
-		assert!(crate::interface_tweaks::on(
-			&ctx,
-			InterfaceTweak::PlainProfiles
-		));
-		assert!(crate::interface_tweaks::on(
-			&ctx,
-			InterfaceTweak::StaticTypingIndicator
-		));
-		assert!(crate::interface_tweaks::on(
-			&ctx,
-			InterfaceTweak::OnePingPerDirectMessage
-		));
+		assert!(tweak_on(&ctx, InterfaceTweak::ExpandedRoles));
+		assert!(tweak_on(&ctx, InterfaceTweak::PlainProfiles));
+		assert!(tweak_on(&ctx, InterfaceTweak::StaticTypingIndicator));
+		assert!(tweak_on(&ctx, InterfaceTweak::OnePingPerDirectMessage));
 		assert!(view.interface_tweak_on(InterfaceTweak::OnePingPerDirectMessage));
-		assert!(!crate::interface_tweaks::on(
-			&ctx,
-			InterfaceTweak::HiddenProfileNotes
-		));
+		assert!(!tweak_on(&ctx, InterfaceTweak::HiddenProfileNotes));
 		assert!(config(&ctx).is_enabled(PowerModuleId::AlwaysExpandRoles));
 
 		// Switching off turns the bridged InterfaceTweak off on the next frame.
 		view.set_power_module_enabled(PowerModuleId::AlwaysExpandRoles, false);
 		frame(&mut view);
-		assert!(!crate::interface_tweaks::on(
-			&ctx,
-			InterfaceTweak::ExpandedRoles
-		));
-		assert!(crate::interface_tweaks::on(
-			&ctx,
-			InterfaceTweak::PlainProfiles
-		));
+		assert!(!tweak_on(&ctx, InterfaceTweak::ExpandedRoles));
+		assert!(tweak_on(&ctx, InterfaceTweak::PlainProfiles));
+	}
+
+	/// Checks that tweaks set on the client reach widgets through a full frame, and that
+	/// clearing them switches them off on the next frame.
+	#[test]
+	fn client_frame_publishes_and_clears_plugin_tweaks() {
+		let ctx = egui::Context::default();
+		let mut view = crate::MessagingUi::default();
+		let mut state = test_support::demo_state();
+		let mut frame = |view: &mut crate::MessagingUi| {
+			let output = ctx.run_ui(Default::default(), |ui| {
+				view.show(ui, &mut state);
+			});
+			output.drop_without_applying_deltas();
+		};
+		frame(&mut view);
+		assert!(!tweak_on(&ctx, InterfaceTweak::ExpandedRoles));
+		view.set_interface_tweaks(
+			[InterfaceTweak::ExpandedRoles, InterfaceTweak::PlainProfiles].into(),
+		);
+		frame(&mut view);
+		assert!(tweak_on(&ctx, InterfaceTweak::ExpandedRoles));
+		assert!(tweak_on(&ctx, InterfaceTweak::PlainProfiles));
+		assert!(!tweak_on(&ctx, InterfaceTweak::StaticTypingIndicator));
+		view.set_interface_tweaks(std::collections::BTreeSet::new());
+		frame(&mut view);
+		assert!(!tweak_on(&ctx, InterfaceTweak::ExpandedRoles));
 	}
 
 	#[test]

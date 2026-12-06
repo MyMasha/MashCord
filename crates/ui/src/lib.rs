@@ -41,13 +41,9 @@ pub mod css_theme;
 pub mod custom_css_ui;
 pub mod design;
 mod embeds;
-mod extension_account_actions;
 mod extension_actions;
-mod extension_admin_actions;
 mod extension_app;
-mod extension_server_actions;
 mod extensions_ui;
-mod interface_tweaks;
 mod new_message;
 pub mod proxy_auth;
 mod rich_presence;
@@ -55,9 +51,6 @@ mod theme_editor;
 mod thread_create;
 pub use extensions_ui::{ExtensionContext, ExtensionEntry, ExtensionRequest, ExtensionUi};
 pub mod emoji;
-mod emoji_details;
-mod emoji_picker;
-mod emoticons;
 pub mod fonts;
 pub mod i18n;
 #[cfg(all(debug_assertions, feature = "demo"))]
@@ -79,7 +72,6 @@ pub mod inspect_tools;
 mod invites;
 pub mod local_time;
 mod markdown;
-mod member_search;
 mod mentions;
 pub mod message_logger_ui;
 mod messaging_permissions;
@@ -124,11 +116,8 @@ pub mod select;
 mod server_admin;
 mod server_audit_log;
 mod server_integrations;
-mod server_invite;
 mod server_invites;
 mod server_menu;
-#[cfg(test)]
-mod server_notification_tests;
 mod server_notifications;
 mod server_roles;
 mod server_settings;
@@ -137,7 +126,6 @@ mod settings;
 mod setup;
 mod shortcuts;
 mod skeleton;
-mod slowmode;
 mod spotify_bar;
 mod switcher;
 mod text_menu;
@@ -703,9 +691,9 @@ pub struct MessagingUi {
 	timestamp_picker: timestamp_picker::Picker,
 	slash_commands: slash_commands::Menu,
 	slash_direct: Option<slash_builtin::PendingMessage>,
-	mention_lookup: member_search::Search,
-	emoji_picker: emoji_picker::Picker,
-	reaction_picker: emoji_picker::Picker,
+	mention_lookup: mentions::MemberSearch,
+	emoji_picker: emoji::picker::Picker,
+	reaction_picker: emoji::picker::Picker,
 	/// Set when the user picks a theme preset; the host persists it.
 	pub theme_variant_changed: Option<design::Variant>,
 	pub primary_color: Option<[u8; 3]>,
@@ -3027,7 +3015,7 @@ impl MessagingUi {
 			));
 			match art {
 				Ok(texture) => {
-					let uv = avatars::cover_uv(texture.resolution_vec2(), frame.size());
+					let uv = design::cover_uv(texture.resolution_vec2(), frame.size());
 					listed.set(
 						under_list,
 						egui::Shape::image(texture.id(), frame, uv, egui::Color32::WHITE),
@@ -4461,7 +4449,7 @@ impl MessagingUi {
 			let raw_draft = state.drafts.get(&channel).map_or("", String::as_str);
 			let (raw_effective, _) = model::message_options::content(raw_draft);
 			let mut preview_text = if self.convert_emoticons {
-				emoticons::convert(raw_effective)
+				emoji::emoticons::convert(raw_effective)
 			} else {
 				raw_effective.to_owned()
 			};
@@ -4739,7 +4727,7 @@ impl MessagingUi {
 		let max_content = state.content_limit();
 		let split_limit = split_module.then(|| composer_tools::split_composer_limit(max_content));
 		let composer_max_content = split_limit.unwrap_or(max_content);
-		emoji_picker::set_content_limit(composer_max_content);
+		emoji::picker::set_content_limit(composer_max_content);
 		let new_content_valid = model::message_options::valid(
 			composer_content,
 			composer_max_content,
@@ -5049,15 +5037,15 @@ impl MessagingUi {
                             self.reaction_picker.dismiss(state, commands);
                         }
                         let pick = match pick {
-                            Some(emoji_picker::Pick::Insert(text)) => Some(text),
-                            Some(emoji_picker::Pick::React(_, _) | emoji_picker::Pick::Choose(_)) => None,
-                            Some(emoji_picker::Pick::Sticker(sticker)) => {
+                            Some(emoji::picker::Pick::Insert(text)) => Some(text),
+                            Some(emoji::picker::Pick::React(_, _) | emoji::picker::Pick::Choose(_)) => None,
+                            Some(emoji::picker::Pick::Sticker(sticker)) => {
                                 if editing_here { state.status = "Finish or cancel the edit before sending a sticker."; }
                                 else if self.upload_busy { state.status = "Wait for the upload before sending a sticker."; }
                                 else if let Some(command) = state.prepare_sticker_send(&sticker) { self.timeline.follow_latest(state); commands.push(command); }
                                 None
                             },
-                            Some(emoji_picker::Pick::Send(url)) => {
+                            Some(emoji::picker::Pick::Send(url)) => {
                                 if editing_here {
                                     state.status = "Finish or cancel the edit before sending a GIF.";
                                 } else if self.upload_busy || !state.can_send(channel) {
@@ -5154,7 +5142,7 @@ impl MessagingUi {
                             let mut edit_state =
                                 egui::text_edit::TextEditState::load(ctx, composer_id).unwrap_or_default();
                             let range = edit_state.cursor.char_range();
-                            if let Some(cursor) = emoji_picker::insert(draft, &pick, range, remaining, editing_here) {
+                            if let Some(cursor) = emoji::picker::insert(draft, &pick, range, remaining, editing_here) {
                                 edit_state
                                     .cursor
                                     .set_char_range(Some(egui::text::CCursorRange::one(
@@ -5190,7 +5178,7 @@ impl MessagingUi {
 						if mention_enabled
 							&& let Some(cursor) = cursor
 							&& let Some(cursor) =
-								emoji_picker::complete_shortcode(draft, cursor, remaining, editing_here)
+								emoji::picker::complete_shortcode(draft, cursor, remaining, editing_here)
 						{
 							let mut edit_state = egui::text_edit::TextEditState::load(ctx, composer_id)
 								.unwrap_or_default();
@@ -5447,7 +5435,7 @@ impl MessagingUi {
                                     self.deleting = Some((*edit_channel, *message));
                                 } else if state.freshness == Freshness::Fresh
                                     && let Some(command) = state.prepare_edit(*edit_channel, *message,
-                                        if self.convert_emoticons { emoticons::convert(content) } else { content.clone() })
+                                        if self.convert_emoticons { emoji::emoticons::convert(content) } else { content.clone() })
                                 {
                                     if let Command::Edit { content: submitted, .. } = &command {
                                         self.edit_sent = Some(SubmittedEdit {
@@ -5679,7 +5667,7 @@ impl MessagingUi {
 				.is_some_and(|c| !c.is_whitespace());
 		let token = mentions::user_mention_token(user_id);
 		let token = if glue { format!(" {token}") } else { token };
-		let Some(cursor) = emoji_picker::insert(draft, &token, range, remaining, editing) else {
+		let Some(cursor) = emoji::picker::insert(draft, &token, range, remaining, editing) else {
 			return Some(MentionWrite::DidNotFit);
 		};
 		edit_state
@@ -6084,7 +6072,7 @@ impl MessagingUi {
 	/// Draws one frame of the signed-in client and returns the commands it produced for the
 	/// service layer.
 	pub fn show(&mut self, ui: &mut egui::Ui, state: &mut State) -> Vec<Command> {
-		interface_tweaks::publish(ui.ctx(), &self.interface_tweaks);
+		power_modules::publish_tweaks(ui.ctx(), &self.interface_tweaks);
 		self.sync_power_modules_runtime(ui.ctx());
 		if !self.screen.sharing {
 			self.streamer_mode_stream_dismissed = false;
@@ -13234,7 +13222,7 @@ pub fn debug_image_sharing(state: &mut State) -> (Vec<model::ImageShare>, String
 	let mut view = MessagingUi::default();
 	let mut commands = Vec::new();
 	let picked = mentions::debug_image_completion(state);
-	assert_eq!(picked, emoji_picker::debug_fallback_choice(state));
+	assert_eq!(picked, emoji::picker::debug_fallback_choice(state));
 	let sticker = model::ImageShare::Sticker {
 		id: Id(9201),
 		format_type: 1,
@@ -13476,7 +13464,7 @@ pub fn debug_pr565(mut state: State, mut user: model::User) {
 		view.profile_image.is_some(),
 		"webhook avatar still opens its image"
 	);
-	emoji_picker::debug_gif_retry(&mut state);
+	emoji::picker::debug_gif_retry(&mut state);
 	println!(
 		"Profile avatar navigation, connections, username fallback, GIF retry and Markdown checks passed."
 	);

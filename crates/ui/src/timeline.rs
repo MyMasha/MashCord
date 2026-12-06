@@ -50,7 +50,7 @@ pub struct TimelineView {
 	/// A failed own row the reader dismissed this frame.
 	pub(super) dismiss_pending: Option<String>,
 	pub(super) cancel_upload: bool,
-	pending_heights: BTreeMap<String, f32>,
+	pub(super) pending_heights: BTreeMap<String, f32>,
 	pub(super) hide_media_links: bool,
 	pub(super) instant_scrolling: bool,
 	applied_hide_media_links: bool,
@@ -144,16 +144,16 @@ pub struct TimelineView {
 	pub(super) consecutive_reflows: u64,
 	width: f32,
 	rows: Vec<(Id, f32)>,
-	revision: u64,
+	pub(super) revision: u64,
 	layout_fingerprint: u64,
 	/// Whether the last layout left out blocked users' messages.
 	hidden_blocked: bool,
 	/// Relationship view the last layout filtered with; pending blocks change it too.
 	relationship_view: u64,
 	channel: Option<Id>,
-	anchor: Option<(Id, f32)>,
+	pub(super) anchor: Option<(Id, f32)>,
 	scroll_offset: f32,
-	following: bool,
+	pub(super) following: bool,
 	formatted: FormatCache,
 	pending_formatted: FormatCache,
 	// A fingerprint of the revealed content prevents a reload that resets model revisions from
@@ -2685,8 +2685,10 @@ impl TimelineView {
 	pub(super) fn show_fullscreen_video(&mut self, ctx: &egui::Context, state: &State) -> bool {
 		if self.video.is_fullscreen() {
 			// Runs before the timeline lays out, so the tweak is read directly.
-			let hide_blocked =
-				crate::interface_tweaks::on(ctx, extensions::InterfaceTweak::HiddenBlockedMessages);
+			let hide_blocked = crate::power_modules::tweak_on(
+				ctx,
+				extensions::InterfaceTweak::HiddenBlockedMessages,
+			);
 			let current = self
 				.video
 				.active
@@ -3051,7 +3053,7 @@ impl TimelineView {
 		// plugin can only turn blocked rows off, and only the preference widens it to ignored
 		// authors.
 		let hide_blocked = self.hide_blocked_messages
-			|| crate::interface_tweaks::on(
+			|| crate::power_modules::tweak_on(
 				ui.ctx(),
 				extensions::InterfaceTweak::HiddenBlockedMessages,
 			);
@@ -5536,7 +5538,7 @@ impl TimelineView {
 							&& ui.is_enabled()
 					});
 					if double_click.is_some()
-						&& crate::interface_tweaks::on(
+						&& crate::power_modules::tweak_on(
 							ui.ctx(),
 							extensions::InterfaceTweak::DoubleClickReplyEdit,
 						) {
@@ -6505,7 +6507,7 @@ impl TimelineView {
 		);
 		if let Some(channel) = slowmode {
 			// The typing line stops short of the slowmode notice at the strip's end.
-			let taken = crate::slowmode::overlay(ui, strip, state, channel, now);
+			let taken = crate::typing::slowmode_overlay(ui, strip, state, channel, now);
 			strip.max.x = (strip.max.x - taken - 12.0).max(strip.min.x);
 		}
 		if let Some(channel) = typing {
@@ -6916,9 +6918,6 @@ pub fn debug_unread_navigation_check(state: &mut State) {
 	);
 }
 
-#[cfg(test)]
-#[path = "pending_tests.rs"]
-mod pending_tests;
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -8523,7 +8522,7 @@ mod tests {
 						..Default::default()
 					},
 					|ui| {
-						crate::interface_tweaks::publish(
+						crate::power_modules::publish_tweaks(
 							ui.ctx(),
 							&std::sync::Arc::new(
 								hide.then_some(extensions::InterfaceTweak::HiddenBlockedMessages)
@@ -11156,7 +11155,7 @@ mod tests {
 						..Default::default()
 					},
 					|ui| {
-						crate::interface_tweaks::publish(
+						crate::power_modules::publish_tweaks(
 							ui.ctx(),
 							&std::sync::Arc::new(
 								hide.then_some(extensions::InterfaceTweak::HiddenBlockedMessages)
@@ -11247,7 +11246,7 @@ mod tests {
 					..Default::default()
 				},
 				|ui| {
-					crate::interface_tweaks::publish(
+					crate::power_modules::publish_tweaks(
 						ui.ctx(),
 						&std::sync::Arc::new(
 							[extensions::InterfaceTweak::DoubleClickReplyEdit].into(),

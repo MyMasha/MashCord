@@ -28,7 +28,7 @@ fn reacting_names<'a>(names: impl Iterator<Item = &'a str>, count: u32) -> Strin
 /// Reaction summaries name default emoji by their Discord shortcode, as custom emoji are.
 fn summary_name(emoji: &ReactionEmoji) -> String {
 	match (emoji.id, emoji.name.as_deref()) {
-		(None, Some(name)) => crate::emoji_details::shortcode(name),
+		(None, Some(name)) => crate::emoji::details::shortcode(name),
 		_ => emoji.label(),
 	}
 }
