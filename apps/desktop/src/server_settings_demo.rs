@@ -310,7 +310,7 @@ pub fn execute_admin(
 		| Action::SetNickname { user, .. }
 		| Action::Timeout { user, .. } => {
 			// Context menus act on live member rows without the settings member page.
-			let mut member = state
+			let Some(mut member) = state
 				.server_admin
 				.members
 				.as_ref()
@@ -338,7 +338,13 @@ pub fn execute_admin(
 							_ => None,
 						})
 				})
-				.expect("fixture target member");
+			else {
+				return Event::ServerAdmin(client_core::server_admin::Event {
+					guild,
+					request,
+					result: Err(client_core::auth::Failure::Protocol),
+				});
+			};
 			match action {
 				Action::SetRole { role, assigned, .. } => {
 					member.roles.retain(|id| *id != role);
@@ -758,8 +764,7 @@ fn execute_integrations(
 		.channels
 		.iter()
 		.find(|channel| channel.guild == Some(guild) && channel.kind == 0)
-		.unwrap()
-		.id;
+		.map(|channel| channel.id);
 	let mut page = state.server_admin.integrations.clone().unwrap_or(Snapshot {
 		guild,
 		channel: None,
@@ -807,7 +812,7 @@ fn execute_integrations(
 				.map(|index| Webhook {
 					id: Id(9900 + index),
 					guild,
-					channel: Some(channel),
+					channel,
 					kind: if index == 2 { 2 } else { 1 },
 					name: Some(
 						["Build updates", "Support updates", "Community news"][index as usize]
@@ -884,15 +889,14 @@ fn execute_integrations(
 			name,
 		} => {
 			page.channel = scope;
-			let hook = page
+			if let Some(hook) = page
 				.webhooks
 				.as_mut()
-				.unwrap()
-				.iter_mut()
-				.find(|hook| hook.id == webhook)
-				.unwrap();
-			hook.channel = Some(channel);
-			hook.name = Some(name);
+				.and_then(|hooks| hooks.iter_mut().find(|hook| hook.id == webhook))
+			{
+				hook.channel = Some(channel);
+				hook.name = Some(name);
+			}
 			page.integrations = None;
 		}
 		Action::DeleteWebhook { webhook, scope } => {
@@ -939,8 +943,14 @@ fn execute_audit_log(
 		.channels
 		.iter()
 		.find(|channel| channel.guild == Some(guild) && channel.kind == 0)
-		.unwrap()
-		.id;
+		.or_else(|| {
+			state
+				.channels
+				.iter()
+				.find(|channel| channel.guild == Some(guild))
+		})
+		.map(|channel| channel.id)
+		.unwrap_or(guild);
 	let entries: Vec<_> = (0..75)
 		.map(|index| {
 			let action_type = [30, 61, 60, 1, 40, 40, 50, 31, 72][index % 9];

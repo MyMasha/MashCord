@@ -185,7 +185,7 @@ impl Audio {
 			voice_message: attachment.is_voice_message(),
 			duration: Duration::from_millis(u64::from(attachment.duration_ms.unwrap_or(0))),
 		}));
-		worker.wake.notify_one();
+		worker.wake.notify_waiters();
 		Ok(())
 	}
 	pub fn poll(&mut self) -> Status {
@@ -218,7 +218,7 @@ impl Audio {
 	pub fn pause(&mut self, paused: bool) {
 		self.gate.paused.store(paused, Ordering::Release);
 		if let Some(worker) = &self.worker {
-			worker.wake.notify_one();
+			worker.wake.notify_waiters();
 		}
 	}
 	pub fn seek(&mut self, position: Duration) {
@@ -230,7 +230,7 @@ impl Audio {
 			.store(millis * rate / 1000, Ordering::Release);
 		self.gate.seek_millis.store(millis, Ordering::Release);
 		if let Some(worker) = &self.worker {
-			worker.wake.notify_one();
+			worker.wake.notify_waiters();
 		}
 	}
 	pub fn volume(&mut self, volume: f32) {
@@ -255,7 +255,7 @@ impl Audio {
 		self.gate.clear_downloads();
 		if let Some(worker) = &self.worker {
 			worker.requests.send_replace(None);
-			worker.wake.notify_one();
+			worker.wake.notify_waiters();
 		}
 		self.status = Status::default();
 	}

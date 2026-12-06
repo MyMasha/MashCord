@@ -598,9 +598,14 @@ impl ExtensionHost {
 	}
 
 	pub fn cancel(&mut self) {
+		self.generation.fetch_add(1, Ordering::AcqRel);
 		self.wake_cancel.notify_waiters();
-		self.queue
-			.retain(|(_, job)| !matches!(job, Job::Invoke { .. } | Job::Preview { .. }));
+		self.queue.retain(|(_, job)| {
+			!matches!(
+				job,
+				Job::Invoke { .. } | Job::Preview { .. } | Job::RefreshCatalog
+			)
+		});
 	}
 
 	pub fn submit(&mut self, job: Job, context: &eframe::egui::Context) -> Result<u64, String> {
@@ -1962,9 +1967,13 @@ fn download(raw: &str, limit: usize, gate: &Gate, timeout: Duration) -> Result<V
 		.build()
 		.map_err(|_| "Extension downloader unavailable")?
 		.block_on(async {
+			let cancelled = gate.wake_cancel.notified();
+			tokio::pin!(cancelled);
+			cancelled.as_mut().enable();
+			gate.check()?;
 			tokio::select! {
 				biased;
-				_ = gate.wake_cancel.notified() => Err("Extension operation cancelled".into()),
+				_ = cancelled => Err("Extension operation cancelled".into()),
 				result = tokio::time::timeout(timeout, download_https(raw, limit, gate)) => result.map_err(|_| "Extension download timed out")?,
 			}
 		})
@@ -2681,6 +2690,23 @@ mod tests {
 		cancelled.generation.fetch_add(1, Ordering::Release);
 		assert!(atomic_write(&profile.0.join("cancelled.json"), b"no", &cancelled).is_err());
 		assert!(!profile.0.join("cancelled.json").exists());
+	}
+
+	#[test]
+	fn cancel_advances_generation_and_drops_refresh_catalog() {
+		let profile = Profile::new();
+		let mut host = ExtensionHost::new(profile.0.join("extensions"));
+		let active_gate = Gate {
+			generation: host.generation.clone(),
+			wake_cancel: host.wake_cancel.clone(),
+			epoch: host.generation.load(Ordering::Acquire),
+		};
+		host.queue.push_back((0, Job::RefreshCatalog));
+		host.queue.push_back((1, Job::Logout));
+		host.cancel();
+		assert!(active_gate.check().is_err());
+		assert_eq!(host.queue.len(), 1);
+		assert!(matches!(host.queue.front(), Some((1, Job::Logout))));
 	}
 
 	#[test]

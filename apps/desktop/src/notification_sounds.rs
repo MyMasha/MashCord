@@ -6,7 +6,6 @@ use std::{
 	sync::{
 		Arc,
 		atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-		mpsc::{self, SyncSender},
 	},
 	time::{Duration, Instant},
 };
@@ -15,9 +14,60 @@ use std::{
 pub const RING_INTERVAL: Duration = Duration::from_secs(6);
 pub const OUTGOING_RING_INTERVAL: Duration = Duration::from_secs(3);
 
+struct Slot {
+	pending: std::sync::Mutex<Option<(u64, Sound, u8)>>,
+	wake: std::sync::Condvar,
+	closed: AtomicBool,
+}
+impl Slot {
+	fn new() -> Self {
+		Self {
+			pending: std::sync::Mutex::new(None),
+			wake: std::sync::Condvar::new(),
+			closed: AtomicBool::new(false),
+		}
+	}
+	fn push(&self, item: (u64, Sound, u8)) {
+		if let Ok(mut pending) = self.pending.lock() {
+			*pending = Some(item);
+			self.wake.notify_one();
+		}
+	}
+	fn wake(&self) {
+		self.wake.notify_one();
+	}
+	fn close(&self) {
+		if let Ok(mut pending) = self.pending.lock() {
+			*pending = None;
+			self.closed.store(true, Ordering::Release);
+			self.wake.notify_one();
+		}
+	}
+	fn take_blocking(&self) -> Option<(u64, Sound, u8)> {
+		let mut pending = self.pending.lock().ok()?;
+		loop {
+			if let Some(item) = pending.take() {
+				return Some(item);
+			}
+			if self.closed.load(Ordering::Acquire) {
+				return None;
+			}
+			pending = self.wake.wait(pending).ok()?;
+		}
+	}
+	fn wait_until_changed(&self, generation: &AtomicU64, request: u64, timeout: Duration) {
+		if let Ok(pending) = self.pending.lock()
+			&& generation.load(Ordering::Acquire) == request
+			&& !self.closed.load(Ordering::Acquire)
+		{
+			let _ = self.wake.wait_timeout(pending, timeout);
+		}
+	}
+}
+
 #[derive(Default)]
 pub struct Sounds {
-	send: Option<SyncSender<(u64, Sound, u8)>>,
+	slot: Option<Arc<Slot>>,
 	generation: Arc<AtomicU64>,
 	status: Arc<AtomicU8>,
 }
@@ -40,17 +90,21 @@ impl Sounds {
 	pub fn stop(&mut self) {
 		self.generation.fetch_add(1, Ordering::AcqRel);
 		self.status.store(0, Ordering::Release);
+		if let Some(slot) = &self.slot {
+			slot.wake();
+		}
 	}
 	pub fn play(&mut self, sound: Sound, volume: u8, ctx: &eframe::egui::Context) {
-		if self.send.is_none() {
-			let (send, receive) = mpsc::sync_channel::<(u64, Sound, u8)>(1);
+		if self.slot.is_none() {
+			let slot = Arc::new(Slot::new());
+			let worker_slot = slot.clone();
 			let generation = self.generation.clone();
 			let status = self.status.clone();
 			let context = ctx.clone();
 			if std::thread::Builder::new()
 				.name("mashcord-notification-audio".into())
 				.spawn(move || {
-					while let Ok((request, sound, volume)) = receive.recv() {
+					while let Some((request, sound, volume)) = worker_slot.take_blocking() {
 						if generation.load(Ordering::Acquire) != request {
 							continue;
 						}
@@ -70,7 +124,11 @@ impl Sounds {
 									if generation.load(Ordering::Acquire) != request {
 										break;
 									}
-									std::thread::sleep(Duration::from_millis(20));
+									worker_slot.wait_until_changed(
+										&generation,
+										request,
+										Duration::from_millis(20),
+									);
 								}
 								drop(stream);
 								if generation.load(Ordering::Acquire) == request {
@@ -100,24 +158,22 @@ impl Sounds {
 				self.status.store(2, Ordering::Release);
 				return;
 			}
-			self.send = Some(send);
+			self.slot = Some(slot);
 		}
 		let request = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
 		self.status.store(1, Ordering::Release);
-		if self
-			.send
+		self.slot
 			.as_ref()
 			.expect("worker started")
-			.try_send((request, sound, volume))
-			.is_err()
-		{
-			self.status.store(0, Ordering::Release);
-		}
+			.push((request, sound, volume));
 	}
 }
 impl Drop for Sounds {
 	fn drop(&mut self) {
 		self.stop();
+		if let Some(slot) = &self.slot {
+			slot.close();
+		}
 	}
 }
 
@@ -207,6 +263,9 @@ fn open(
 	)
 	.map_err(|_| ())?;
 	let config = supported.config();
+	if !(1..=8).contains(&config.channels) {
+		return Err(());
+	}
 	let samples = samples(sound, config.sample_rate, &|| {
 		generation.load(Ordering::Acquire) == request
 	})?;
@@ -453,5 +512,16 @@ mod tests {
 		}
 		assert!(samples(Sound::Message, 48000, &|| false).is_err());
 		assert!(samples(Sound::Message, 0, &|| true).is_err());
+	}
+
+	#[test]
+	fn slot_coalesces_bursts_to_latest_request_and_wakes_on_close() {
+		let slot = Slot::new();
+		slot.push((1, Sound::Message, 50));
+		slot.push((2, Sound::Mute, 75));
+		slot.push((3, Sound::Unmute, 100));
+		assert_eq!(slot.take_blocking(), Some((3, Sound::Unmute, 100)));
+		slot.close();
+		assert_eq!(slot.take_blocking(), None);
 	}
 }

@@ -506,26 +506,37 @@ impl Bridge {
 	pub fn logout(&mut self, ctx: &egui::Context) -> Result<(), String> {
 		self.message_events.clear();
 		self.app_key = None;
+		self.extended_key = None;
 		self.app_context_changed = false;
 		self.data_changes = Default::default();
 		self.data_key = None;
 		self.connection_observed = false;
 		self.connection_interrupted = false;
+		for entry in &mut self.installed {
+			entry.preserve_deleted_messages = false;
+			entry.image_sharing = false;
+			entry.rich_presence = None;
+			entry.interface_tweaks.clear();
+		}
+		self.rich_presence_changed = true;
 		self.picker = None;
 		self.theme_picker = None;
 		self.theme_preview = None;
+		self.ticks.clear();
+		self.transitions.clear();
 		self.pending
 			.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
+		let previous_scope = self.scope.take();
 		if let Some(host) = &mut self.host {
 			host.cancel();
-			if let Some((generation, Some(_))) = &self.scope {
+			if let Some((generation, Some(_))) = previous_scope {
 				let token = host.submit(Job::Logout, ctx)?;
 				self.pending.insert(
 					token,
 					Pending {
 						catalog: false,
 						theme_save: false,
-						generation: *generation,
+						generation,
 						cleanup: true,
 						reconcile: false,
 						preview: None,

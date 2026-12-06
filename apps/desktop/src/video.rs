@@ -707,8 +707,12 @@ fn play_decoded(
 					}
 					Ready(None) => {
 						video_ended = true;
-						if preview_needed && let Some(frame) = seek_preview.take() {
-							frames.push_back(frame);
+						if preview_needed {
+							if let Some(frame) = seek_preview.take() {
+								frames.push_back(frame);
+							} else {
+								preview_needed = false;
+							}
 						}
 					}
 					Pending => {}

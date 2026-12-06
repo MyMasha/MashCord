@@ -184,6 +184,8 @@ struct StreamSlot {
 	live: Option<Live>,
 	/// The streamer stopped or Discord failed this view; cleared on the next poll.
 	ended: Option<(ui::design::Level, &'static str)>,
+	/// Context kept when `pending` failed to start so Step 2 still sends `StopWatching`.
+	ended_context: Option<Context>,
 	status: &'static str,
 	/// GPU texture behind this streamer's tile in `ui.voice_stream_views`.
 	texture: crate::gpu_video::VideoTexture,
@@ -193,6 +195,7 @@ impl StreamSlot {
 	fn stop(&mut self) {
 		self.pending = None;
 		self.ended = None;
+		self.ended_context = None;
 		if let Some(live) = self.live.take() {
 			live.task.abort();
 		}
@@ -203,6 +206,7 @@ impl StreamSlot {
 			.as_ref()
 			.map(|pending| pending.context)
 			.or_else(|| self.live.as_ref().map(|live| live.context))
+			.or(self.ended_context)
 	}
 }
 
@@ -220,8 +224,14 @@ struct AudioLane {
 }
 
 #[derive(Default)]
+struct MixerState {
+	lanes: Vec<AudioLane>,
+	running: bool,
+}
+
+#[derive(Default)]
 struct StreamAudioMixer {
-	lanes: Arc<Mutex<Vec<AudioLane>>>,
+	state: Arc<Mutex<MixerState>>,
 	task: Option<JoinHandle<()>>,
 }
 
@@ -230,15 +240,21 @@ impl StreamAudioMixer {
 		if let Some(task) = self.task.take() {
 			task.abort();
 		}
-		if let Ok(mut lanes) = self.lanes.lock() {
-			lanes.clear();
+		if let Ok(mut state) = self.state.lock() {
+			state.lanes.clear();
+			state.running = false;
 		}
 	}
 
 	fn remove(&mut self, streamer: Id) {
-		let empty = if let Ok(mut lanes) = self.lanes.lock() {
-			lanes.retain(|lane| lane.streamer != streamer);
-			lanes.is_empty()
+		let empty = if let Ok(mut state) = self.state.lock() {
+			state.lanes.retain(|lane| lane.streamer != streamer);
+			if state.lanes.is_empty() {
+				state.running = false;
+				true
+			} else {
+				false
+			}
 		} else {
 			false
 		};
@@ -255,38 +271,45 @@ impl StreamAudioMixer {
 		output: std::sync::mpsc::SyncSender<discord_voice::PlaybackFrame>,
 	) -> std::sync::mpsc::SyncSender<discord_voice::PlaybackFrame> {
 		let (tx, rx) = std::sync::mpsc::sync_channel(8);
-		if let Ok(mut lanes) = self.lanes.lock() {
-			lanes.retain(|lane| lane.streamer != streamer);
-			if lanes.len() < voice::MAX_WATCHED_STREAMS {
-				lanes.push(AudioLane {
+		let needs_task = if let Ok(mut state) = self.state.lock() {
+			state.lanes.retain(|lane| lane.streamer != streamer);
+			if state.lanes.len() < voice::MAX_WATCHED_STREAMS {
+				state.lanes.push(AudioLane {
 					streamer,
 					rx,
 					queue: std::collections::VecDeque::with_capacity(4),
 					muted,
 				});
 			}
-		}
-		let needs_task = self
-			.task
-			.as_ref()
-			.is_none_or(tokio::task::JoinHandle::is_finished);
+			let spawn = !state.lanes.is_empty() && !state.running;
+			if spawn {
+				state.running = true;
+			}
+			spawn
+		} else {
+			false
+		};
 		if needs_task {
-			let lanes = self.lanes.clone();
+			if let Some(old) = self.task.take() {
+				old.abort();
+			}
+			let state = self.state.clone();
 			self.task = Some(runtime.spawn(async move {
 				let mut tick = tokio::time::interval(Duration::from_millis(20));
 				tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 				loop {
 					tick.tick().await;
 					let mixed = {
-						let Ok(mut guard) = lanes.lock() else {
+						let Ok(mut guard) = state.lock() else {
 							break;
 						};
-						if guard.is_empty() {
+						if guard.lanes.is_empty() {
+							guard.running = false;
 							break;
 						}
 						let mut mixed: Option<discord_voice::PlaybackFrame> = None;
 						let mut disconnected = Vec::new();
-						for (idx, lane) in guard.iter_mut().enumerate() {
+						for (idx, lane) in guard.lanes.iter_mut().enumerate() {
 							for _ in 0..8 {
 								match lane.rx.try_recv() {
 									Ok(frame) => {
@@ -315,7 +338,7 @@ impl StreamAudioMixer {
 							}
 						}
 						for idx in disconnected.into_iter().rev() {
-							guard.remove(idx);
+							guard.lanes.remove(idx);
 						}
 						mixed
 					};
@@ -324,6 +347,9 @@ impl StreamAudioMixer {
 							output.try_send(frame),
 							Err(std::sync::mpsc::TrySendError::Disconnected(_))
 						) {
+						if let Ok(mut guard) = state.lock() {
+							guard.running = false;
+						}
 						break;
 					}
 				}
@@ -530,6 +556,7 @@ impl Watch {
 		}
 
 		// 3. Open new watch negotiations for newly selected streamers.
+		let mut unavailable_status = None;
 		if let Some((generation, channel, request, _)) = &active_call {
 			for &streamer in &wanted_streamers {
 				if self.slots.contains_key(&streamer)
@@ -542,7 +569,7 @@ impl Watch {
 						&& call.channel == *channel
 						&& call.request == *request
 				}) else {
-					ui.voice_stream_status = "Connect the call before watching a stream";
+					unavailable_status = Some("Connect the call before watching a stream");
 					continue;
 				};
 				self.sequence = self.sequence.wrapping_add(1).max(1);
@@ -567,6 +594,7 @@ impl Watch {
 					}),
 					live: None,
 					ended: None,
+					ended_context: None,
 					status: "Requesting the stream…",
 					texture: Default::default(),
 				};
@@ -599,15 +627,17 @@ impl Watch {
 						);
 					}
 				}
-				if slot
-					.pending
-					.as_ref()
-					.is_some_and(|pending| pending.rtc.is_some() && pending.server.is_some())
+				if slot.ended.is_none()
+					&& slot
+						.pending
+						.as_ref()
+						.is_some_and(|pending| pending.rtc.is_some() && pending.server.is_some())
 				{
 					ready_pending = slot.pending.take();
 				}
 			}
 			if let Some(pending) = ready_pending {
+				let context = pending.context;
 				let muted = Arc::new(std::sync::atomic::AtomicBool::new(
 					ui.voice_stream_muted_ids.contains(&streamer),
 				));
@@ -618,7 +648,9 @@ impl Watch {
 				if let Some(slot) = self.slots.get_mut(&streamer)
 					&& let Err(error) = start_slot(slot, runtime, pending, lane_audio, muted, ctx)
 				{
+					slot.ended_context = Some(context);
 					slot.ended = Some((ui::design::Level::Warning, error));
+					ctx.request_repaint();
 				}
 			}
 			if let Some(slot) = self.slots.get_mut(&streamer) {
@@ -630,12 +662,14 @@ impl Watch {
 						Some(Notice::Status(status)) => slot.status = status,
 						Some(Notice::Failed(error)) => {
 							slot.ended = Some((ui::design::Level::Warning, error));
+							ctx.request_repaint();
 						}
 						None => {}
 					}
 					if live.task.is_finished() && slot.ended.is_none() {
 						slot.ended =
 							Some((ui::design::Level::Warning, "The stream connection ended"));
+						ctx.request_repaint();
 					}
 					let ready_picture = match live.frames.try_lock() {
 						Ok(mut queue) => {
@@ -674,6 +708,8 @@ impl Watch {
 					ui.voice_stream_views.push((streamer, tex));
 				}
 				ui.voice_stream_statuses.push((streamer, slot.status));
+			} else if let Some(status) = unavailable_status {
+				ui.voice_stream_statuses.push((streamer, status));
 			}
 		}
 		ui.voice_stream_view = wanted_streamers
@@ -688,6 +724,7 @@ impl Watch {
 		ui.voice_stream_status = wanted_streamers
 			.last()
 			.and_then(|primary| self.slots.get(primary).map(|slot| slot.status))
+			.or(unavailable_status)
 			.unwrap_or("");
 		self.next_command(ctx)
 	}
@@ -821,6 +858,7 @@ mod tests {
 						muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 					}),
 					ended: None,
+					ended_context: None,
 					status: "",
 					texture: Default::default(),
 				},

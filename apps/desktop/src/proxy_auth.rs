@@ -90,26 +90,33 @@ impl Authentication {
 				Some(ApiProxy::Automatic)
 			}
 			extensions::ApiProxyConfig::Url { url } => {
-				let Ok(url) = endpoint(&url) else {
-					form.status = "Invalid proxy URL".into();
-					return None;
-				};
-				if self.endpoint.as_ref() != Some(&url) {
+				if let Ok(url) = endpoint(&url) {
+					if self.endpoint.as_ref() != Some(&url) {
+						self.route = None;
+					}
+					if self.endpoint.as_ref() != Some(&url) && self.pending.is_none() {
+						self.endpoint = Some(url.clone());
+						self.route = None;
+						let _ = self.start(url, runtime, ctx, move || {
+							if demo {
+								return Ok(None);
+							}
+							match platform::proxy_credentials::load() {
+								Ok(value) => Ok(value),
+								Err(platform::CredentialError::NoStore) => Ok(None),
+								Err(_) => Err("OS credential store unavailable. API routing is paused; retry saving or removing credentials."),
+							}
+						});
+					}
+					self.route.clone()
+				} else {
+					self.endpoint = None;
 					self.route = None;
+					if form.status != "Invalid proxy URL" {
+						form.status = "Invalid proxy URL".into();
+					}
+					None
 				}
-				if self.endpoint.as_ref() != Some(&url) && self.pending.is_none() {
-					self.endpoint = Some(url.clone());
-					self.route = None;
-					let _ = self.start(url, runtime, ctx, move || {
-                        if demo { return Ok(None); }
-                        match platform::proxy_credentials::load() {
-                            Ok(value) => Ok(value),
-                            Err(platform::CredentialError::NoStore) => Ok(None),
-                            Err(_) => Err("OS credential store unavailable. API routing is paused; retry saving or removing credentials."),
-                        }
-                    });
-				}
-				self.route.clone()
 			}
 		};
 		if let Some(request) = form.request.take() {
@@ -249,5 +256,30 @@ mod tests {
 			Some(ApiProxy::Direct)
 		));
 		assert!(auth.route.is_none() && auth.pending.is_none());
+		// Invalid URL clears stale route/endpoint, drains form requests, and clears busy.
+		auth.endpoint = Some("http://old.invalid/".into());
+		auth.route = Some(ApiProxy::Url {
+			url: "http://old.invalid/".into(),
+		});
+		form.busy = true;
+		form.request = Some(ui::proxy_auth::Request {
+			endpoint: "http://old.invalid/".into(),
+			credentials: None,
+		});
+		assert!(
+			auth.tick(
+				extensions::ApiProxyConfig::Url {
+					url: "http://user:pass@bad.invalid/".into()
+				},
+				&mut form,
+				&runtime,
+				&ctx,
+				false
+			)
+			.is_none()
+		);
+		assert!(auth.endpoint.is_none() && auth.route.is_none());
+		assert!(!form.busy && form.request.is_none());
+		assert!(!form.status.is_empty());
 	}
 }
