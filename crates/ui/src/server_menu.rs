@@ -1,5 +1,5 @@
 //! Server actions start from explicit menu choices, with one session-scoped dialog.
-use crate::{avatars::Avatars, design, dialog, icons, server_invite::InviteDialog};
+use crate::{avatars::Avatars, design, dialog, icons, server_invites::InviteDialog};
 use client_core::{Command, State};
 use model::Id;
 

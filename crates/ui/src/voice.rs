@@ -208,14 +208,9 @@ impl VideoScaleMode {
 			return (container, default_uv);
 		}
 		match self {
-			Self::Fit => (fit_rect(container, image), default_uv),
+			Self::Fit => (design::fit_rect(container, image), default_uv),
 			Self::Cover => {
-				let scale = (container.width() / image.x).max(container.height() / image.y);
-				let shown = egui::vec2(
-					(container.width() / (image.x * scale)).min(1.0),
-					(container.height() / (image.y * scale)).min(1.0),
-				);
-				let mut uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), shown);
+				let mut uv = design::cover_uv(image, container.size());
 				if mirror {
 					std::mem::swap(&mut uv.min.x, &mut uv.max.x);
 				}
@@ -1177,7 +1172,7 @@ impl MessagingUi {
 					);
 					ui.painter().rect_filled(preview_rect, 8, colors.base);
 					if let Some(tex) = pip_stream_tex {
-						let content = fit_rect(preview_rect, tex.size);
+						let content = design::fit_rect(preview_rect, tex.size);
 						ui.put(
 							content,
 							egui::Image::from_texture((tex.id, content.size())).corner_radius(8),
@@ -1204,19 +1199,19 @@ impl MessagingUi {
 						&& self.screen.busy
 						&& let Some(tex) = self.screen.preview.as_ref()
 					{
-						let content = fit_rect(preview_rect, tex.resolution_vec2());
+						let content = design::fit_rect(preview_rect, tex.resolution_vec2());
 						ui.put(
 							content,
 							egui::Image::from_texture((tex.id(), content.size())).corner_radius(8),
 						);
 					} else if let Some((_, tex)) = self.voice_remote_video.first() {
-						let content = fit_rect(preview_rect, tex.size);
+						let content = design::fit_rect(preview_rect, tex.size);
 						ui.put(
 							content,
 							egui::Image::from_texture((tex.id, content.size())).corner_radius(8),
 						);
 					} else if local_camera && let Some(tex) = self.voice_camera_preview.as_ref() {
-						let content = fit_rect(preview_rect, tex.resolution_vec2());
+						let content = design::fit_rect(preview_rect, tex.resolution_vec2());
 						ui.put(
 							content,
 							egui::Image::from_texture((tex.id(), content.size())).corner_radius(8),
@@ -2136,7 +2131,7 @@ impl MessagingUi {
 	) {
 		let target = (entry.guild, entry.channel, entry.participant.user);
 		// A large-preview tweak doubles the image; the popup grows around it.
-		let scale: f32 = if crate::interface_tweaks::on(
+		let scale: f32 = if crate::power_modules::tweak_on(
 			ui.ctx(),
 			extensions::InterfaceTweak::LargeStreamPreview,
 		) {
@@ -5359,17 +5354,13 @@ impl MessagingUi {
 			if let Some(texture) = texture {
 				let size = texture.resolution_vec2();
 				if size.x > 0.0 && size.y > 0.0 {
-					let scale = (rect.width() / size.x).min(rect.height() / size.y);
 					egui::Image::new(texture)
 						.uv(egui::Rect::from_min_max(
 							egui::pos2(1.0, 0.0),
 							egui::pos2(0.0, 1.0),
 						))
 						.corner_radius(12)
-						.paint_at(
-							ui,
-							egui::Rect::from_center_size(rect.center(), size * scale),
-						);
+						.paint_at(ui, design::fit_rect(rect, size));
 				}
 			}
 			if !has_picture || self.camera_test_requested {
@@ -7733,15 +7724,6 @@ fn best_fit(count: usize, area: egui::Vec2, cap: f32) -> (usize, egui::Vec2) {
 	best
 }
 
-/// The largest centred rectangle of the image's aspect ratio inside `rect`.
-fn fit_rect(rect: egui::Rect, image: egui::Vec2) -> egui::Rect {
-	if image.x <= 0.0 || image.y <= 0.0 {
-		return rect;
-	}
-	let size = image * (rect.width() / image.x).min(rect.height() / image.y);
-	egui::Rect::from_center_size(rect.center(), size)
-}
-
 /// Paints a video/stream texture inside `rect` according to [`VideoScaleMode`], `pan`, and `mirror`.
 fn paint_scaled_video(
 	ui: &mut egui::Ui,
@@ -9785,7 +9767,7 @@ mod tests {
 						..Default::default()
 					},
 					|ui| {
-						crate::interface_tweaks::publish(ui.ctx(), &messaging.interface_tweaks);
+						crate::power_modules::publish_tweaks(ui.ctx(), &messaging.interface_tweaks);
 						ui.set_width(190.0);
 						messaging.voice_participant(ui, &state, &state.voice.roster[0]);
 					},

@@ -7,12 +7,12 @@ use client_core::{
 use model::Id;
 
 #[derive(Default)]
-pub(super) struct InviteDialog {
+pub(crate) struct InviteDialog {
 	search: String,
 	settings: Option<InviteOptions>,
 	options: InviteOptions,
 	generate: bool,
-	pub(super) copied: bool,
+	pub(crate) copied: bool,
 }
 
 impl InviteDialog {
@@ -83,60 +83,53 @@ impl InviteDialog {
 		let colors = design::palette(ui);
 		ui.add_space(2.0);
 		let before = *channel;
-		ui.add_enabled_ui(
-			!state.server_action_pending() && !state.server_invite_pending(),
-			|ui| {
-				let (layout, height) = if ui.available_width() < 420.0 {
-					(egui::Layout::top_down(egui::Align::Min), 0.0)
-				} else {
-					// A row height lets the label centre on the taller channel picker.
-					(egui::Layout::left_to_right(egui::Align::Center), 34.0)
-				};
-				ui.allocate_ui_with_layout(
-					egui::vec2(ui.available_width(), height),
-					layout,
-					|ui| {
-						ui.label(
-							egui::RichText::new(crate::i18n::translate(
-								"server-invite-picker-recipients-will-land-in",
-							))
-							.size(14.0)
-							.color(colors.muted),
-						);
-						let current = channel.and_then(|id| state.channel(id));
-						let name = current.map_or_else(
-							|| crate::i18n::translate("server-invite-picker-no-eligible-channel"),
-							|channel| channel.name.clone(),
-						);
-						crate::design::Select::from_id_salt("invite-channel")
-							.icon(crate::icons::channel(current.map_or(0, |c| c.kind)))
-							.selected_text(name)
-							.width(ui.available_width().min(260.0))
-							.height(220.0)
-							.show_ui(ui, |ui| {
-								for c in state
-									.channels
-									.iter()
-									.filter(|c| state.can_create_server_invite(guild, c.id))
-								{
-									ui.selectable_value(
-										channel,
-										Some(c.id),
-										(
-											crate::icons::atom(
-												crate::icons::channel(c.kind),
-												16.0,
-												colors.muted,
-											),
-											c.name.as_str(),
-										),
-									);
-								}
-							});
-					},
+		ui.add_enabled_ui(!super::invite_busy(state), |ui| {
+			let (layout, height) = if ui.available_width() < 420.0 {
+				(egui::Layout::top_down(egui::Align::Min), 0.0)
+			} else {
+				// A row height lets the label centre on the taller channel picker.
+				(egui::Layout::left_to_right(egui::Align::Center), 34.0)
+			};
+			ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height), layout, |ui| {
+				ui.label(
+					egui::RichText::new(crate::i18n::translate(
+						"server-invite-picker-recipients-will-land-in",
+					))
+					.size(14.0)
+					.color(colors.muted),
 				);
-			},
-		);
+				let current = channel.and_then(|id| state.channel(id));
+				let name = current.map_or_else(
+					|| crate::i18n::translate("server-invite-picker-no-eligible-channel"),
+					|channel| channel.name.clone(),
+				);
+				crate::design::Select::from_id_salt("invite-channel")
+					.icon(crate::icons::channel(current.map_or(0, |c| c.kind)))
+					.selected_text(name)
+					.width(ui.available_width().min(260.0))
+					.height(220.0)
+					.show_ui(ui, |ui| {
+						for c in state
+							.channels
+							.iter()
+							.filter(|c| state.can_create_server_invite(guild, c.id))
+						{
+							ui.selectable_value(
+								channel,
+								Some(c.id),
+								(
+									crate::icons::atom(
+										crate::icons::channel(c.kind),
+										16.0,
+										colors.muted,
+									),
+									c.name.as_str(),
+								),
+							);
+						}
+					});
+			});
+		});
 		if *channel != before {
 			state.clear_server_action_result(guild);
 			self.copied = false;
@@ -181,9 +174,7 @@ impl InviteDialog {
 		let list_height =
 			(ui.ctx().content_rect().height() - (ui.cursor().top() - ui.min_rect().top()) - 380.0)
 				.clamp(40.0, 240.0);
-		let enabled = state.created_invite(guild).is_some()
-			&& !state.server_invite_pending()
-			&& !state.server_action_pending();
+		let enabled = state.created_invite(guild).is_some() && !super::invite_busy(state);
 		let mut send = None;
 		let spacing = ui.spacing().item_spacing.y;
 		ui.spacing_mut().item_spacing.y = 0.0;
@@ -368,7 +359,7 @@ impl InviteDialog {
 			);
 			if ui
 				.add_enabled(
-					!state.server_action_pending() && !state.server_invite_pending(),
+					!super::invite_busy(state),
 					egui::Button::new(
 						egui::RichText::new(crate::i18n::translate(
 							"server-invite-picker-edit-link",
@@ -542,20 +533,17 @@ impl InviteDialog {
 				back = true;
 			}
 			if ui
-				.add_enabled_ui(
-					!pending && !state.server_invite_pending() && channel.is_some(),
-					|ui| {
-						design::button(
-							ui,
-							&crate::i18n::translate_if_key(if pending {
-								"server-invite-settings-generating"
-							} else {
-								"server-invite-settings-generate-a-new-link"
-							}),
-							design::ButtonKind::Primary,
-						)
-					},
-				)
+				.add_enabled_ui(!super::invite_busy(state) && channel.is_some(), |ui| {
+					design::button(
+						ui,
+						&crate::i18n::translate_if_key(if pending {
+							"server-invite-settings-generating"
+						} else {
+							"server-invite-settings-generate-a-new-link"
+						}),
+						design::ButtonKind::Primary,
+					)
+				})
 				.inner
 				.clicked() && let Some(channel) = channel
 				&& let Some(command) =

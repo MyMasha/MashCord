@@ -114,7 +114,7 @@ pub fn prepare_outgoing_chunks(
 	let is_silent = draft_silent || silent_toggle_on;
 
 	let mut text = if convert_emoticons {
-		crate::emoticons::convert(effective)
+		crate::emoji::emoticons::convert(effective)
 	} else {
 		effective.to_owned()
 	};

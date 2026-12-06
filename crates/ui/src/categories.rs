@@ -856,7 +856,7 @@ impl MessagingUi {
 						}
 						CachedRow::Requests(count, collapsed) => {
 							// A plugin may hide request counts: badge, tooltip and label alike.
-							let hidden = crate::interface_tweaks::on(
+							let hidden = crate::power_modules::tweak_on(
 								ui.ctx(),
 								extensions::InterfaceTweak::HiddenRequestCounts,
 							);

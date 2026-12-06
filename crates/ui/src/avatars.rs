@@ -175,10 +175,8 @@ fn paint_texture(
 	}
 	let image = egui::Image::new(texture).tint(tint);
 	if cover {
-		let scale = (rect.width() / source.x).max(rect.height() / source.y);
-		let uv_size = rect.size() / (source * scale);
 		image
-			.uv(egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size))
+			.uv(crate::design::cover_uv(source, rect.size()))
 			.corner_radius(egui::CornerRadius {
 				nw: radius,
 				ne: radius,
@@ -188,20 +186,10 @@ fn paint_texture(
 			.paint_at(ui, rect);
 		rect
 	} else {
-		let scale = (rect.width() / source.x).min(rect.height() / source.y);
-		let fitted = egui::Rect::from_center_size(rect.center(), source * scale);
+		let fitted = crate::design::fit_rect(rect, source);
 		image.corner_radius(radius).paint_at(ui, fitted);
 		fitted
 	}
-}
-
-/// The centred part of a `source`-sized image that covers `size` without distortion.
-pub(crate) fn cover_uv(source: egui::Vec2, size: egui::Vec2) -> egui::Rect {
-	if source.x <= 0.0 || source.y <= 0.0 || size.x <= 0.0 || size.y <= 0.0 {
-		return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-	}
-	let scale = (size.x / source.x).max(size.y / source.y);
-	egui::Rect::from_center_size(egui::pos2(0.5, 0.5), size / (source * scale))
 }
 
 /// Playback key for an animated custom emoji, or `None` when it should show its still.
@@ -1151,7 +1139,10 @@ impl Avatars {
 			&& let Some(texture) = self.banner_texture(ui.ctx(), key, true, color, demo)
 		{
 			egui::Image::new(&texture)
-				.uv(cover_uv(texture.resolution_vec2(), rect.size()))
+				.uv(crate::design::cover_uv(
+					texture.resolution_vec2(),
+					rect.size(),
+				))
 				.corner_radius(corner)
 				.paint_at(ui, rect);
 		}
@@ -3523,9 +3514,9 @@ mod tests {
 
 	#[test]
 	fn zero_dimensions_and_overflowing_frame_delays_are_handled_safely() {
-		let zero_uv = cover_uv(egui::Vec2::ZERO, egui::vec2(100.0, 100.0));
+		let zero_uv = crate::design::cover_uv(egui::Vec2::ZERO, egui::vec2(100.0, 100.0));
 		assert!(zero_uv.min.x.is_finite() && zero_uv.max.y.is_finite());
-		let empty_uv = cover_uv(egui::vec2(100.0, 100.0), egui::Vec2::ZERO);
+		let empty_uv = crate::design::cover_uv(egui::vec2(100.0, 100.0), egui::Vec2::ZERO);
 		assert!(empty_uv.min.x.is_finite() && empty_uv.max.y.is_finite());
 		assert_eq!(media::fit_edge(0, 0, 0), (1, 1));
 

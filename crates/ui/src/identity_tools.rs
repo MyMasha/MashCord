@@ -543,7 +543,7 @@ pub fn cached_pronouns(state: &State, guild: Option<Id>, user: Id) -> Option<Str
 /// Paints a subtle 3-dot typing indicator inside `rect` for a sidebar channel row.
 pub fn paint_channel_typing_dots(ui: &mut Ui, rect: egui::Rect, color: Color32) {
 	let animate = ui.input(|input| input.focused)
-		&& !crate::interface_tweaks::on(
+		&& !crate::power_modules::tweak_on(
 			ui.ctx(),
 			extensions::InterfaceTweak::StaticTypingIndicator,
 		) && !crate::power_modules::reduced_motion(ui.ctx());

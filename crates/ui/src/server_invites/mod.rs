@@ -1,5 +1,9 @@
 //! Visible, bounded invite directory using the shared administration and creation lanes.
-use crate::{avatars::Avatars, design, dialog, icons, server_invite::InviteDialog};
+mod dialog;
+
+pub(crate) use dialog::InviteDialog;
+
+use crate::{avatars::Avatars, design, dialog as ui_dialog, icons};
 use client_core::{Command, State};
 use egui::{RichText, Vec2};
 use model::{
@@ -7,8 +11,18 @@ use model::{
 	server_invites::{Action, Invite},
 };
 
+/// Whether any server invite creation or send request is currently in flight.
+pub(super) fn invite_busy(state: &State) -> bool {
+	state.server_action_pending() || state.server_invite_pending()
+}
+
+/// Canonical shareable invite link for a Discord invite code.
+pub(super) fn invite_url(code: &str) -> String {
+	format!("https://discord.gg/{code}")
+}
+
 #[derive(Default)]
-pub(super) struct InvitesUi {
+pub(crate) struct InvitesUi {
 	create: Option<InviteDialog>,
 	channel: Option<Id>,
 	creation_pending: bool,
@@ -356,10 +370,7 @@ impl InvitesUi {
 												))
 												.clicked()
 											{
-												ui.ctx().copy_text(format!(
-													"https://discord.gg/{}",
-													invite.code
-												));
+												ui.ctx().copy_text(invite_url(&invite.code));
 												self.copied = Some((
 													invite.code.clone(),
 													ui.input(|input| input.time) + 2.0,
@@ -514,7 +525,7 @@ impl InvitesUi {
 				self.revoke = None;
 				return;
 			}
-			let mut confirm = dialog::Confirm::new(
+			let mut confirm = ui_dialog::Confirm::new(
 				"revoke-server-invite",
 				"server-invites-revoke-title",
 				crate::i18n::translate_args("server-invites-revoke-message", &[("code", code)]),
@@ -523,10 +534,10 @@ impl InvitesUi {
 			.confirm_label("server-invites-show-revoke-invite")
 			.enabled(!state.server_admin.pending && !state.server_admin.needs_refresh);
 			if let Some(error) = state.server_admin.error {
-				confirm = confirm.note(dialog::Level::Error, error);
+				confirm = confirm.note(ui_dialog::Level::Error, error);
 			}
 			let choice = confirm.show(ctx);
-			if choice == Some(dialog::Choice::Confirmed)
+			if choice == Some(ui_dialog::Choice::Confirmed)
 				&& let Some(command) = state.request_server_admin(
 					guild,
 					server_admin::Action::Invites(Action::Revoke { code: code.clone() }),
@@ -534,7 +545,7 @@ impl InvitesUi {
 				commands.push(command);
 				self.revoking = true;
 			}
-			if choice == Some(dialog::Choice::Cancelled) && !state.server_admin.saving {
+			if choice == Some(ui_dialog::Choice::Cancelled) && !state.server_admin.saving {
 				self.revoke = None;
 			}
 		}

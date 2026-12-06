@@ -4,8 +4,8 @@ use client_core::{Command, State};
 use model::Id;
 use std::sync::OnceLock;
 
-const NAMES: &str = include_str!("../../../assets/twemoji/names.tsv");
-const DISCORD_NAMES: &str = include_str!("../../../assets/twemoji/discord-shortcodes.tsv");
+const NAMES: &str = include_str!("../../../../assets/twemoji/names.tsv");
+const DISCORD_NAMES: &str = include_str!("../../../../assets/twemoji/discord-shortcodes.tsv");
 const CELL: f32 = 40.0;
 
 thread_local! {
@@ -2353,29 +2353,16 @@ fn gif_placeholder(ui: &mut egui::Ui, label: &str, count: Option<usize>) {
 	);
 }
 
-/// Object-fit cover: the part of the texture that fills `rect` without distortion.
-fn cover_uv(texture: [usize; 2], rect: egui::Rect) -> egui::Rect {
-	if rect.width() <= 0.0 || rect.height() <= 0.0 {
-		return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-	}
-	let (tw, th) = (texture[0].max(1) as f32, texture[1].max(1) as f32);
-	let scale = (rect.width() / tw).max(rect.height() / th);
-	let (vw, vh) = (rect.width() / scale / tw, rect.height() / scale / th);
-	egui::Rect::from_min_size(
-		egui::pos2((1.0 - vw) / 2.0, (1.0 - vh) / 2.0),
-		egui::vec2(vw, vh),
-	)
-}
-
 pub(crate) fn paint_cover(
 	ui: &egui::Ui,
 	rect: egui::Rect,
 	texture: (egui::TextureId, [usize; 2]),
 	radius: u8,
 ) {
+	let source = egui::vec2(texture.1[0] as f32, texture.1[1] as f32);
 	ui.painter().add(
 		egui::epaint::RectShape::filled(rect, radius, egui::Color32::WHITE)
-			.with_texture(texture.0, cover_uv(texture.1, rect)),
+			.with_texture(texture.0, crate::design::cover_uv(source, rect.size())),
 	);
 }
 
@@ -3568,9 +3555,9 @@ mod tests {
 		assert_eq!(upper, "❤️");
 		let mut literal_emoji = ":😀:".to_owned();
 		assert!(complete_shortcode(&mut literal_emoji, 3, 64, false).is_none());
-		assert_eq!(crate::emoji_details::shortcode("❤"), ":heart:");
-		assert_eq!(crate::emoji_details::shortcode("❤️"), ":heart:");
-		assert_eq!(crate::emoji_details::shortcode("heart"), "heart");
+		assert_eq!(crate::emoji::details::shortcode("❤"), ":heart:");
+		assert_eq!(crate::emoji::details::shortcode("❤️"), ":heart:");
+		assert_eq!(crate::emoji::details::shortcode("heart"), "heart");
 		assert!(model::message_options::valid(
 			&shortcode,
 			client_core::MAX_CONTENT,
@@ -3620,7 +3607,7 @@ mod tests {
 
 	#[test]
 	fn palette_search_preserves_complete_sequences_and_is_bounded() {
-		let atlas = include_str!("../../../assets/twemoji/index.tsv");
+		let atlas = include_str!("../../../../assets/twemoji/index.tsv");
 		let atlas: std::collections::BTreeSet<_> = atlas
 			.lines()
 			.map(|l| l.split_once('\t').unwrap().0)
@@ -3764,7 +3751,7 @@ mod tests {
 	fn empty_needle_and_zero_rect_cover_uv_are_safe() {
 		assert!(contains_ignore_case("hello", ""));
 		assert!(contains_ignore_case("", ""));
-		let uv = cover_uv([120, 80], egui::Rect::ZERO);
+		let uv = crate::design::cover_uv(egui::vec2(120.0, 80.0), egui::Rect::ZERO.size());
 		assert!(
 			uv.min.x.is_finite()
 				&& uv.min.y.is_finite()

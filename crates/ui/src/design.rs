@@ -1198,6 +1198,47 @@ pub fn paint_background_image(
 			Color32::from_white_alpha((u16::from(background.opacity) * 255 / 100) as u8),
 		);
 }
+
+/// Centred UV rectangle of a `source`-sized image that covers `target` without distortion.
+/// Returns the full `[0, 1]` UV rect if any input dimension is non-positive or non-finite.
+pub(crate) fn cover_uv(source: egui::Vec2, target: egui::Vec2) -> egui::Rect {
+	if !source.x.is_finite()
+		|| !source.y.is_finite()
+		|| !target.x.is_finite()
+		|| !target.y.is_finite()
+		|| source.x <= 0.0
+		|| source.y <= 0.0
+		|| target.x <= 0.0
+		|| target.y <= 0.0
+	{
+		return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+	}
+	let scale = (target.x / source.x).max(target.y / source.y);
+	let uv_size = egui::vec2(
+		(target.x / (source.x * scale)).min(1.0),
+		(target.y / (source.y * scale)).min(1.0),
+	);
+	egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size)
+}
+
+/// Largest centred rectangle of `source`'s aspect ratio that fits inside `container`.
+/// Returns `container` unchanged if any dimension is non-positive or non-finite.
+pub(crate) fn fit_rect(container: egui::Rect, source: egui::Vec2) -> egui::Rect {
+	if !source.x.is_finite()
+		|| !source.y.is_finite()
+		|| !container.width().is_finite()
+		|| !container.height().is_finite()
+		|| source.x <= 0.0
+		|| source.y <= 0.0
+		|| container.width() <= 0.0
+		|| container.height() <= 0.0
+	{
+		return container;
+	}
+	let scale = (container.width() / source.x).min(container.height() / source.y);
+	egui::Rect::from_center_size(container.center(), source * scale)
+}
+
 fn recolor(mut palette: Palette, theme: ExtensionPalette) -> Palette {
 	for (destination, color) in [
 		&mut palette.base,
@@ -4844,5 +4885,61 @@ mod sign_in_widget_tests {
 		}
 		assert!(value.is_finite(), "narrow slider must not write NaN");
 		assert!((0.0..=1.0).contains(&value));
+	}
+
+	#[test]
+	fn cover_uv_crops_excess_axis_and_handles_degenerate_inputs() {
+		let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+		// Wide 2:1 source into 1:1 target crops left/right symmetrically to [0.25, 0.75].
+		let wide = cover_uv(egui::vec2(200.0, 100.0), egui::vec2(100.0, 100.0));
+		assert!((wide.min.x - 0.25).abs() < 1e-5 && (wide.max.x - 0.75).abs() < 1e-5);
+		assert!((wide.min.y - 0.0).abs() < 1e-5 && (wide.max.y - 1.0).abs() < 1e-5);
+		// Tall 1:2 source into 1:1 target crops top/bottom symmetrically to [0.25, 0.75].
+		let tall = cover_uv(egui::vec2(100.0, 200.0), egui::vec2(100.0, 100.0));
+		assert!((tall.min.x - 0.0).abs() < 1e-5 && (tall.max.x - 1.0).abs() < 1e-5);
+		assert!((tall.min.y - 0.25).abs() < 1e-5 && (tall.max.y - 0.75).abs() < 1e-5);
+		// Matching aspect fills full UV range.
+		assert_eq!(
+			cover_uv(egui::vec2(160.0, 90.0), egui::vec2(320.0, 180.0)),
+			full
+		);
+		// Degenerate zero, negative, or non-finite inputs fall back safely without NaN/Inf.
+		for (source, target) in [
+			(egui::Vec2::ZERO, egui::vec2(100.0, 100.0)),
+			(egui::vec2(100.0, 100.0), egui::Vec2::ZERO),
+			(egui::vec2(-10.0, 100.0), egui::vec2(100.0, 100.0)),
+			(egui::vec2(f32::NAN, 100.0), egui::vec2(100.0, 100.0)),
+			(egui::vec2(100.0, 100.0), egui::vec2(f32::INFINITY, 100.0)),
+		] {
+			assert_eq!(cover_uv(source, target), full);
+		}
+	}
+
+	#[test]
+	fn fit_rect_preserves_aspect_ratio_and_handles_degenerate_inputs() {
+		let container = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(200.0, 100.0));
+		// Square source inside 200x100 container -> 100x100 centered at (110, 70).
+		let fitted = fit_rect(container, egui::vec2(50.0, 50.0));
+		assert!((fitted.width() - 100.0).abs() < 1e-4);
+		assert!((fitted.height() - 100.0).abs() < 1e-4);
+		assert_eq!(fitted.center(), container.center());
+		// Very wide 4:1 source inside 200x100 container -> 200x50 centered.
+		let wide = fit_rect(container, egui::vec2(400.0, 100.0));
+		assert!((wide.width() - 200.0).abs() < 1e-4);
+		assert!((wide.height() - 50.0).abs() < 1e-4);
+		assert_eq!(wide.center(), container.center());
+		// Degenerate inputs return container unchanged.
+		for source in [
+			egui::Vec2::ZERO,
+			egui::vec2(10.0, -5.0),
+			egui::vec2(f32::NAN, 10.0),
+			egui::vec2(10.0, f32::INFINITY),
+		] {
+			assert_eq!(fit_rect(container, source), container);
+		}
+		assert_eq!(
+			fit_rect(egui::Rect::ZERO, egui::vec2(10.0, 10.0)),
+			egui::Rect::ZERO
+		);
 	}
 }

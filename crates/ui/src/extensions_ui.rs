@@ -889,33 +889,15 @@ impl ExtensionUi {
 			if let Some(texture) = &preview.texture {
 				ui.painter().rect_filled(rect, radius, colors.base);
 				if entry.cover_image.is_some() {
-					let source = texture.resolution_vec2();
-					let source_ratio = source.x / source.y;
-					let target_ratio = rect.width() / rect.height();
-					let uv = if source_ratio > target_ratio {
-						let inset = (1.0 - target_ratio / source_ratio) / 2.0;
-						egui::Rect::from_min_max(
-							egui::pos2(inset, 0.0),
-							egui::pos2(1.0 - inset, 1.0),
-						)
-					} else {
-						let inset = (1.0 - source_ratio / target_ratio) / 2.0;
-						egui::Rect::from_min_max(
-							egui::pos2(0.0, inset),
-							egui::pos2(1.0, 1.0 - inset),
-						)
-					};
+					let uv = design::cover_uv(texture.resolution_vec2(), rect.size());
 					egui::Image::new(texture)
 						.uv(uv)
 						.corner_radius(radius)
 						.paint_at(ui, rect);
 				} else {
-					let fit = texture.resolution_vec2()
-						* (rect.width() / texture.resolution_vec2().x)
-							.min(rect.height() / texture.resolution_vec2().y);
 					egui::Image::new(texture)
 						.corner_radius(radius)
-						.paint_at(ui, egui::Rect::from_center_size(rect.center(), fit));
+						.paint_at(ui, design::fit_rect(rect, texture.resolution_vec2()));
 				}
 				let response = ui.interact(
 					rect,

@@ -390,8 +390,7 @@ impl VideoUi {
 					// Contain, like playback: the decoded aspect can differ
 					// from the attachment metadata, and cover would paint
 					// outside the allocated stage over nearby content.
-					let scale = (stage.width() / size.x).min(stage.height() / size.y);
-					let rect = egui::Rect::from_center_size(stage.center(), size * scale);
+					let rect = crate::design::fit_rect(stage, size);
 					egui::Image::new(egui::load::SizedTexture::new(poster.id(), rect.size()))
 						.corner_radius(CORNER)
 						.paint_at(ui, rect);
@@ -414,8 +413,7 @@ impl VideoUi {
 		if let Some(texture) = self.texture.filter(|_| active) {
 			let size = texture.size;
 			if size.x > 0.0 && size.y > 0.0 {
-				let scale = (stage.width() / size.x).min(stage.height() / size.y);
-				let image_rect = egui::Rect::from_center_size(stage.center(), size * scale);
+				let image_rect = crate::design::fit_rect(stage, size);
 				egui::Image::new(egui::load::SizedTexture::new(texture.id, image_rect.size()))
 					.corner_radius(CORNER)
 					.paint_at(ui, image_rect);

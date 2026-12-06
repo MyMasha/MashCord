@@ -67,7 +67,7 @@ pub struct ForumUi {
 	tags: Vec<Id>,
 	match_all: bool,
 	draft: Option<Draft>,
-	emoji: crate::emoji_picker::Picker,
+	emoji: crate::emoji::picker::Picker,
 	/// A field whose context menu asked to paste from the system clipboard.
 	pub(crate) paste: Option<egui::Id>,
 	list_cache: Option<ForumListCache>,
@@ -831,7 +831,7 @@ impl ForumUi {
 							emoji.unicode_button_with(ui, &mut inserted, false);
 							if let Some(text) = inserted {
 								// This composer tracks no caret, so a pick lands at the end.
-								crate::emoji_picker::insert(
+								crate::emoji::picker::insert(
 									&mut draft.body,
 									&text,
 									None,
@@ -1180,7 +1180,7 @@ fn media_tile(ui: &egui::Ui, rect: egui::Rect, staged: &Staged<'_>, index: usize
 	let file = &staged.files[index];
 	match staged.textures.get(index).and_then(Option::as_ref) {
 		Some(texture) => {
-			crate::emoji_picker::paint_cover(ui, rect, (texture.id(), texture.resolution()), 10);
+			crate::emoji::picker::paint_cover(ui, rect, (texture.id(), texture.resolution()), 10);
 		}
 		None => {
 			ui.painter().rect(

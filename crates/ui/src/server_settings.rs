@@ -90,7 +90,7 @@ pub(super) struct Editor {
 	form_error: Option<&'static str>,
 	delete: bool,
 	delete_name: String,
-	emoji_picker: crate::emoji_picker::Picker,
+	emoji_picker: crate::emoji::picker::Picker,
 	pub(super) admin: crate::server_admin::Admin,
 	stickers: crate::server_stickers::StickersUi,
 	roles: crate::server_roles::RolesUi,
@@ -1681,7 +1681,7 @@ fn banner_swatch(
 
 fn trait_cell(
 	ui: &mut egui::Ui,
-	picker: &mut crate::emoji_picker::Picker,
+	picker: &mut crate::emoji::picker::Picker,
 	entry: &mut Trait,
 	cell_width: f32,
 	colors: &design::Palette,

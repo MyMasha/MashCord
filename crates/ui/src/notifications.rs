@@ -512,7 +512,7 @@ impl MessagingUi {
 					colors.text.lerp_to_gamma(colors.accent_text, lit),
 				);
 				rail_indicator_columns(ui, response.id, rect, home, hovered, false, columns);
-				let (friends, messages) = if crate::interface_tweaks::on(
+				let (friends, messages) = if crate::power_modules::tweak_on(
 					ui.ctx(),
 					extensions::InterfaceTweak::HiddenRequestCounts,
 				) {

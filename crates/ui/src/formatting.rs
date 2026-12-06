@@ -108,7 +108,7 @@ pub fn apply(
 
 	let wrapped = format!("{prefix}{selected}{suffix}");
 	let range = Some(CCursorRange::two(CCursor::new(start), CCursor::new(end)));
-	crate::emoji_picker::insert(draft, &wrapped, range, remaining, editing)?;
+	crate::emoji::picker::insert(draft, &wrapped, range, remaining, editing)?;
 	let inner_start = start + prefix_len;
 	Some(CCursorRange::two(
 		CCursor::new(inner_start),

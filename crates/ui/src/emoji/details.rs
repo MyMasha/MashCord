@@ -1,5 +1,6 @@
 //! Emoji information uses the already-loaded server catalog and artwork.
-use crate::{design, emoji, emoji_picker};
+use super::picker;
+use crate::{design, emoji};
 
 /// Edge of the artwork in emoji and sticker hover cards.
 pub(crate) const HOVER_ART: f32 = 40.0;
@@ -18,9 +19,9 @@ pub(crate) fn shortcode(text: &str) -> String {
 				.unwrap_or("emoji")
 		);
 	}
-	emoji_picker::standard_index(text).map_or_else(
+	picker::standard_index(text).map_or_else(
 		|| text.to_owned(),
-		|index| emoji_picker::shortcodes()[index].clone(),
+		|index| picker::shortcodes()[index].clone(),
 	)
 }
 

@@ -1,24 +1,11 @@
+//! Account, friend, presence, and media extension actions.
+use super::{id, queue_or};
 use crate::MessagingUi;
 use client_core::{Command, State};
 use extensions::AppAction;
-use model::{
-	Id,
-	voice_settings::{InputProfile, NoiseSuppression},
-};
+use model::voice_settings::{InputProfile, NoiseSuppression};
 
-fn id(value: &str) -> Result<Id, String> {
-	value
-		.parse::<u64>()
-		.ok()
-		.filter(|value| *value != 0)
-		.map(Id)
-		.ok_or_else(|| "Invalid identifier".into())
-}
-
-fn queue(command: Option<Command>, commands: &mut Vec<Command>) -> Result<(), String> {
-	commands.push(command.ok_or("This action is no longer available; refresh the app data")?);
-	Ok(())
-}
+const ACCOUNT_ACTION_UNAVAILABLE: &str = "This action is no longer available; refresh the app data";
 
 impl MessagingUi {
 	pub fn extension_audio_settings(&self) -> extensions::AudioSettingsSnapshot {
@@ -85,19 +72,30 @@ impl MessagingUi {
 				self.guild = None;
 				self.search.open = false;
 			}
-			AppAction::SetFriendNickname { user_id, text } => {
-				queue(state.set_friend_nickname(id(&user_id)?, text), commands)?
-			}
-			AppAction::SetUserNote { user_id, text } => {
-				queue(state.set_user_note(id(&user_id)?, text), commands)?
-			}
-			AppAction::AddFriend { username } => queue(state.add_friend(&username), commands)?,
-			AppAction::RemoveFriend { user_id } => {
-				queue(state.remove_friend(id(&user_id)?), commands)?
-			}
-			AppAction::ResolveFriendRequest { user_id, accept } => queue(
+			AppAction::SetFriendNickname { user_id, text } => queue_or(
+				state.set_friend_nickname(id(&user_id)?, text),
+				commands,
+				ACCOUNT_ACTION_UNAVAILABLE,
+			)?,
+			AppAction::SetUserNote { user_id, text } => queue_or(
+				state.set_user_note(id(&user_id)?, text),
+				commands,
+				ACCOUNT_ACTION_UNAVAILABLE,
+			)?,
+			AppAction::AddFriend { username } => queue_or(
+				state.add_friend(&username),
+				commands,
+				ACCOUNT_ACTION_UNAVAILABLE,
+			)?,
+			AppAction::RemoveFriend { user_id } => queue_or(
+				state.remove_friend(id(&user_id)?),
+				commands,
+				ACCOUNT_ACTION_UNAVAILABLE,
+			)?,
+			AppAction::ResolveFriendRequest { user_id, accept } => queue_or(
 				state.resolve_friend_request(id(&user_id)?, accept),
 				commands,
+				ACCOUNT_ACTION_UNAVAILABLE,
 			)?,
 			AppAction::SetUserBlocked { user_id, blocked } => {
 				let user = id(&user_id)?;
@@ -120,7 +118,11 @@ impl MessagingUi {
 				if !known {
 					return Err("This user is not available in the current session".into());
 				}
-				queue(state.set_user_blocked(user, blocked), commands)?;
+				queue_or(
+					state.set_user_blocked(user, blocked),
+					commands,
+					ACCOUNT_ACTION_UNAVAILABLE,
+				)?;
 			}
 			AppAction::SetOwnProfile { profile } => {
 				let changes = model::ProfileEdit {
@@ -138,7 +140,11 @@ impl MessagingUi {
 					},
 					avatar: None,
 				};
-				queue(state.save_own_profile(changes), commands)?;
+				queue_or(
+					state.save_own_profile(changes),
+					commands,
+					ACCOUNT_ACTION_UNAVAILABLE,
+				)?;
 			}
 			AppAction::SetOwnPresence { presence } => {
 				let mut value = self.own_presence.clone();
@@ -354,7 +360,7 @@ impl MessagingUi {
 				if state.voice.incoming != Some(id(&channel_id)?) {
 					return Err("This incoming call is no longer available".into());
 				}
-				queue(state.decline_call(), commands)?;
+				queue_or(state.decline_call(), commands, ACCOUNT_ACTION_UNAVAILABLE)?;
 			}
 			other => return self.apply_extension_admin_action(state, other, commands),
 		}
