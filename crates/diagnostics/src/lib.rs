@@ -15,7 +15,7 @@ use std::{
 	io::Write,
 	path::{Path, PathBuf},
 	sync::{
-		Condvar, Mutex, MutexGuard, OnceLock,
+		Arc, Condvar, Mutex, MutexGuard, OnceLock,
 		atomic::{AtomicU8, Ordering},
 	},
 	time::{Duration, Instant},
@@ -92,10 +92,13 @@ impl Level {
 	}
 
 	fn from_code(code: u8) -> Self {
-		Self::ALL
-			.into_iter()
-			.find(|level| level.code() == code)
-			.unwrap_or(Self::Off)
+		match code {
+			1 => Self::Error,
+			2 => Self::Warn,
+			3 => Self::Info,
+			4 => Self::Debug,
+			_ => Self::Off,
+		}
 	}
 }
 
@@ -319,8 +322,7 @@ fn attempt_failure(error: &Option<std::io::Error>) -> &'static str {
 	match error.as_ref().map(|error| error.kind()) {
 		Some(std::io::ErrorKind::NotFound) => "the log folder does not exist",
 		Some(std::io::ErrorKind::PermissionDenied) => "the log folder is not writable",
-		Some(_) => "the log folder could not be created",
-		None => "the log folder could not be created",
+		_ => "the log folder could not be created",
 	}
 }
 
@@ -461,15 +463,26 @@ pub fn path() -> Option<PathBuf> {
 /// The most recent formatted lines, newest last, for the copy button.
 pub fn recent(max_lines: usize) -> String {
 	let shared = sink().lock();
-	let mut lines: Vec<&str> = shared
+	let skip = shared.ring.len().saturating_sub(max_lines);
+	let count = shared.ring.len() - skip;
+	if count == 0 {
+		return String::new();
+	}
+	let total_bytes: usize = shared
 		.ring
 		.iter()
-		.rev()
-		.take(max_lines)
-		.map(String::as_str)
-		.collect();
-	lines.reverse();
-	lines.join("\n")
+		.skip(skip)
+		.map(|line| line.len())
+		.sum::<usize>()
+		+ count.saturating_sub(1);
+	let mut out = String::with_capacity(total_bytes);
+	for (index, line) in shared.ring.iter().skip(skip).enumerate() {
+		if index > 0 {
+			out.push('\n');
+		}
+		out.push_str(line);
+	}
+	out
 }
 
 /// Waits for queued lines to reach the file, so an orderly exit does not lose the tail.
@@ -504,7 +517,9 @@ pub fn record_fields(
 	if !sink.enabled(level) {
 		return;
 	}
-	sink.push(format_line(&clock(), category, level, label, fields));
+	let stamp = clock();
+	let stamp = std::str::from_utf8(&stamp).expect("ascii clock");
+	sink.push(format_line(stamp, category, level, label, fields));
 }
 
 fn sink() -> &'static Sink {
@@ -562,17 +577,19 @@ fn writer(sink: &'static Sink) {
 	}
 }
 
+type InstallRequest = (u64, Level, PathBuf);
+
 struct Shared {
-	queue: VecDeque<String>,
+	queue: VecDeque<Arc<str>>,
 	queue_bytes: usize,
-	ring: VecDeque<String>,
+	ring: VecDeque<Arc<str>>,
 	ring_bytes: usize,
 	/// Lines taken by the writer and not yet on disk, so `flush` can wait for the file too.
 	pending: usize,
 	directory: Option<PathBuf>,
 	/// Bumped by every install, so the writer notices a destination it has not opened yet.
 	destination: u64,
-	install: Option<(u64, Level, PathBuf)>,
+	install: Option<InstallRequest>,
 	status: InstallStatus,
 }
 
@@ -632,6 +649,7 @@ impl Sink {
 	}
 
 	fn push(&self, line: String) {
+		let line: Arc<str> = Arc::from(line);
 		{
 			let mut shared = self.lock();
 			let Shared {
@@ -645,7 +663,7 @@ impl Sink {
 			let dropped = push_bounded(
 				queue,
 				queue_bytes,
-				line.clone(),
+				Arc::clone(&line),
 				MAX_QUEUE_LINES,
 				MAX_QUEUE_BYTES,
 			);
@@ -657,7 +675,7 @@ impl Sink {
 	}
 
 	/// Blocks until a line or setup request is queued, then hands the writer bounded work.
-	fn take_work(&self) -> (Vec<String>, Option<(u64, Level, PathBuf)>) {
+	fn take_work(&self) -> (Vec<Arc<str>>, Option<InstallRequest>) {
 		let mut shared = self.lock();
 		while shared.queue.is_empty() && shared.install.is_none() {
 			shared = self
@@ -665,7 +683,7 @@ impl Sink {
 				.wait(shared)
 				.unwrap_or_else(|poisoned| poisoned.into_inner());
 		}
-		let mut batch = Vec::with_capacity(MAX_QUEUE_LINES);
+		let mut batch = Vec::with_capacity(shared.queue.len().min(MAX_QUEUE_LINES));
 		let mut bytes = 0;
 		while let Some(line) = shared.queue.front() {
 			if !batch.is_empty() && bytes + line.len() > MAX_QUEUE_BYTES {
@@ -690,9 +708,9 @@ impl Sink {
 /// Keeps the newest lines: an overflow drops the oldest, never the newest. Returns how many lines
 /// the queue gave up, which keeps the writer's outstanding count honest.
 fn push_bounded(
-	queue: &mut VecDeque<String>,
+	queue: &mut VecDeque<Arc<str>>,
 	bytes: &mut usize,
-	line: String,
+	line: Arc<str>,
 	max_lines: usize,
 	max_bytes: usize,
 ) -> usize {
@@ -738,12 +756,13 @@ impl FileSink {
 		self.run_bytes
 	}
 
-	fn write(&mut self, lines: &[String]) -> usize {
+	fn write(&mut self, lines: &[impl AsRef<str>]) -> usize {
 		if self.stopped {
 			return 0;
 		}
 		let mut written = 0;
 		for line in lines {
+			let line = line.as_ref();
 			let bytes = line.len() as u64;
 			if self.run_bytes.saturating_add(bytes) > MAX_RUN_BYTES {
 				// The run's budget is spent; the tail stays in the copyable ring.
@@ -755,21 +774,19 @@ impl FileSink {
 				self.stopped = true;
 				break;
 			}
-			if self.file_bytes.saturating_add(bytes) > MAX_FILE_BYTES && !self.rotate() {
-				// Another program holds the old file: stop rather than append past the cap.
+			if self.file_bytes.saturating_add(bytes) > MAX_FILE_BYTES
+				&& (!self.rotate() || self.handle().is_none())
+			{
+				// Another program holds the old file, or the replacement cannot be opened.
 				self.stopped = true;
 				break;
 			}
-			if self.handle().is_none() {
-				self.stopped = true;
-				break;
-			}
+			// Reserve even a failed/partial write against the process budget.
+			self.run_bytes = self.run_bytes.saturating_add(bytes);
 			let Some(file) = self.file.as_mut() else {
 				self.stopped = true;
 				break;
 			};
-			// Reserve even a failed/partial write against the process budget.
-			self.run_bytes = self.run_bytes.saturating_add(bytes);
 			if file.write_all(line.as_bytes()).is_err() {
 				// A full or removed file must not stop the client; the ring stays usable.
 				self.file = None;
@@ -822,7 +839,7 @@ fn create_private(directory: &Path) -> std::io::Result<()> {
 }
 
 /// The wall clock of the machine, read once per run; a log line correlates an action with a time.
-fn clock() -> String {
+fn clock() -> [u8; 12] {
 	static OFFSET: OnceLock<Option<time::UtcOffset>> = OnceLock::new();
 	let utc = time::OffsetDateTime::now_utc();
 	let at = match OFFSET
@@ -831,13 +848,21 @@ fn clock() -> String {
 		Some(offset) => utc.to_offset(*offset),
 		None => utc,
 	};
-	format!(
-		"{:02}:{:02}:{:02}.{:03}",
-		at.hour(),
-		at.minute(),
-		at.second(),
-		at.millisecond()
-	)
+	let (h, m, s, ms) = (at.hour(), at.minute(), at.second(), at.millisecond());
+	[
+		b'0' + h / 10,
+		b'0' + h % 10,
+		b':',
+		b'0' + m / 10,
+		b'0' + m % 10,
+		b':',
+		b'0' + s / 10,
+		b'0' + s % 10,
+		b'.',
+		b'0' + (ms / 100) as u8,
+		b'0' + ((ms / 10) % 10) as u8,
+		b'0' + (ms % 10) as u8,
+	]
 }
 
 fn format_line(
@@ -989,7 +1014,7 @@ mod tests {
 		let (batch, _) = sink.take_work();
 		assert!(!batch.is_empty());
 		assert!(batch.len() <= MAX_QUEUE_LINES);
-		assert!(batch.iter().map(String::len).sum::<usize>() <= MAX_QUEUE_BYTES);
+		assert!(batch.iter().map(|line| line.len()).sum::<usize>() <= MAX_QUEUE_BYTES);
 	}
 
 	#[test]
@@ -1099,10 +1124,10 @@ mod tests {
 		let path = blocker.join(LOG_FILE);
 		let spent = MAX_RUN_BYTES - 5;
 		let mut broken = FileSink::new(path.clone(), spent);
-		assert_eq!(broken.write(&["abc\n".into()]), 0);
+		assert_eq!(broken.write(&["abc\n"]), 0);
 		std::fs::remove_file(&blocker).unwrap();
 		let mut repaired = FileSink::new(path.clone(), broken.spent());
-		assert_eq!(repaired.write(&["abc\n".into(), "def\n".into()]), 1);
+		assert_eq!(repaired.write(&["abc\n", "def\n"]), 1);
 		assert!(repaired.stopped);
 		assert_eq!(std::fs::read(path).unwrap(), b"abc\n");
 	}
@@ -1118,10 +1143,7 @@ mod tests {
 		let path = logs.join(LOG_FILE);
 		std::os::unix::fs::symlink(&target, &path).unwrap();
 		assert!(prepare(&logs).is_some());
-		assert_eq!(
-			FileSink::new(path.clone(), 0).write(&["private\n".into()]),
-			0
-		);
+		assert_eq!(FileSink::new(path.clone(), 0).write(&["private\n"]), 0);
 		assert_eq!(std::fs::read(&target).unwrap(), b"unchanged");
 		#[cfg(all(unix, not(target_os = "macos")))]
 		{
@@ -1129,7 +1151,7 @@ mod tests {
 			std::fs::remove_file(&path).unwrap();
 			mkfifoat(CWD, &path, Mode::from_raw_mode(0o600)).unwrap();
 			assert!(prepare(&logs).is_some());
-			assert_eq!(FileSink::new(path, 0).write(&["private\n".into()]), 0);
+			assert_eq!(FileSink::new(path, 0).write(&["private\n"]), 0);
 		}
 	}
 	#[test]

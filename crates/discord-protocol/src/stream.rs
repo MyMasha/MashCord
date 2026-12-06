@@ -81,6 +81,58 @@ pub struct Update {
 fn deserialize_viewers<'de, D: serde::Deserializer<'de>>(
 	deserializer: D,
 ) -> Result<Viewers, D::Error> {
+	struct ViewerId(Option<Id>);
+	impl<'de> Deserialize<'de> for ViewerId {
+		fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+			struct IdOrIgnore;
+			impl<'de> serde::de::Visitor<'de> for IdOrIgnore {
+				type Value = ViewerId;
+				fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+					f.write_str("a viewer ID")
+				}
+				fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+					Ok(ViewerId(parse_id(v)))
+				}
+				fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+					Ok(ViewerId((v != 0).then_some(Id(v))))
+				}
+				fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+					Ok(ViewerId(None))
+				}
+				fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+					Ok(ViewerId(None))
+				}
+				fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+					Ok(ViewerId(None))
+				}
+				fn visit_unit<E>(self) -> Result<Self::Value, E> {
+					Ok(ViewerId(None))
+				}
+				fn visit_none<E>(self) -> Result<Self::Value, E> {
+					Ok(ViewerId(None))
+				}
+				fn visit_seq<A: serde::de::SeqAccess<'de>>(
+					self,
+					mut seq: A,
+				) -> Result<Self::Value, A::Error> {
+					while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+					Ok(ViewerId(None))
+				}
+				fn visit_map<A: serde::de::MapAccess<'de>>(
+					self,
+					mut map: A,
+				) -> Result<Self::Value, A::Error> {
+					while map
+						.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+						.is_some()
+					{}
+					Ok(ViewerId(None))
+				}
+			}
+			d.deserialize_any(IdOrIgnore)
+		}
+	}
+
 	struct ViewerVisitor;
 	impl<'de> serde::de::Visitor<'de> for ViewerVisitor {
 		type Value = Viewers;
@@ -96,20 +148,17 @@ fn deserialize_viewers<'de, D: serde::Deserializer<'de>>(
 		fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Viewers, A::Error> {
 			let mut count = 0u16;
 			let mut ids = Vec::new();
-			while let Some(raw) = seq.next_element::<serde_json::Value>()? {
+			while ids.len() < MAX_STREAM_VIEWER_IDS {
+				let Some(ViewerId(parsed)) = seq.next_element()? else {
+					return Ok(Viewers { count, ids });
+				};
 				count = count.saturating_add(1);
-				if ids.len() < MAX_STREAM_VIEWER_IDS {
-					let parsed = match &raw {
-						serde_json::Value::String(text) => parse_id(text),
-						serde_json::Value::Number(num) => {
-							num.as_u64().filter(|id| *id != 0).map(Id)
-						}
-						_ => None,
-					};
-					if let Some(id) = parsed {
-						ids.push(id);
-					}
+				if let Some(id) = parsed {
+					ids.push(id);
 				}
+			}
+			while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+				count = count.saturating_add(1);
 			}
 			Ok(Viewers { count, ids })
 		}

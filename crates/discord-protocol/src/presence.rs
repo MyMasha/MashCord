@@ -145,15 +145,14 @@ impl Activity {
 		let assets = self.assets.as_ref().map(|assets| &assets.0);
 		// A small image is a corner badge. When no large image resolves, Discord falls back
 		// to the application icon rather than blowing the badge up into the artwork.
-		let primary = assets
+		let large = assets
 			.and_then(|assets| assets.large_image.as_ref())
-			.and_then(image)
-			.or_else(|| application.map(ActivityImage::Application));
+			.and_then(image);
+		let has_large = large.is_some();
+		let primary = large.or_else(|| application.map(ActivityImage::Application));
 		let small = assets.and_then(|assets| match &assets.small_image {
 			Some(asset) => image(asset),
-			None if assets.large_image.as_ref().and_then(image).is_some() => {
-				application.map(ActivityImage::Application)
-			}
+			None if has_large => application.map(ActivityImage::Application),
 			None => None,
 		});
 		let small = small.filter(|small| primary.as_ref() != Some(small));
@@ -164,15 +163,20 @@ impl Activity {
 			return None;
 		}
 		let normalize = |text: &Text<4096>| {
-			let text: String = text
+			let mut cleaned: String = text
 				.0
 				.trim()
 				.chars()
 				.filter(|c| !c.is_control())
 				.take(128)
 				.collect();
-			let text = text.trim();
-			(!text.is_empty()).then(|| text.to_owned())
+			let trimmed_len = cleaned.trim_end().len();
+			cleaned.truncate(trimmed_len);
+			let lead = cleaned.len() - cleaned.trim_start().len();
+			if lead > 0 {
+				cleaned.drain(..lead);
+			}
+			(!cleaned.is_empty()).then_some(cleaned)
 		};
 		let (image, small_image) = self.images();
 		Some(RichActivity {
@@ -205,7 +209,7 @@ impl Activity {
 			.map(|name| name.0.as_str())
 			.filter(|name| name.chars().count() <= 8);
 		let state = self.state.as_ref().map(|s| s.0.trim()).unwrap_or_default();
-		let text: String = emoji
+		let mut text: String = emoji
 			.into_iter()
 			.flat_map(str::chars)
 			.chain((emoji.is_some() && !state.is_empty()).then_some(' '))
@@ -213,8 +217,13 @@ impl Activity {
 			.filter(|c| !c.is_control())
 			.take(128)
 			.collect();
-		let text = text.trim();
-		(!text.is_empty()).then(|| text.to_owned())
+		let trimmed_len = text.trim_end().len();
+		text.truncate(trimmed_len);
+		let lead = text.len() - text.trim_start().len();
+		if lead > 0 {
+			text.drain(..lead);
+		}
+		(!text.is_empty()).then_some(text)
 	}
 }
 impl<'de> Deserialize<'de> for Activities {
@@ -228,27 +237,20 @@ impl<'de> Deserialize<'de> for Activities {
 			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Activities, A::Error> {
 				let mut custom = None;
 				let mut rich: Vec<RichActivity> = Vec::new();
+				let image_rank = |image: &Option<ActivityImage>| match image {
+					Some(
+						ActivityImage::Asset { .. }
+						| ActivityImage::Proxy(_)
+						| ActivityImage::Spotify(_),
+					) => 2,
+					Some(ActivityImage::Application(_)) => 1,
+					None => 0,
+				};
 				let richness = |activity: &RichActivity| {
 					(
 						u8::from(activity.details.is_some()) + u8::from(activity.state.is_some()),
-						match &activity.image {
-							Some(
-								ActivityImage::Asset { .. }
-								| ActivityImage::Proxy(_)
-								| ActivityImage::Spotify(_),
-							) => 2,
-							Some(ActivityImage::Application(_)) => 1,
-							None => 0,
-						},
-						match &activity.small_image {
-							Some(
-								ActivityImage::Asset { .. }
-								| ActivityImage::Proxy(_)
-								| ActivityImage::Spotify(_),
-							) => 2,
-							Some(ActivityImage::Application(_)) => 1,
-							None => 0,
-						},
+						image_rank(&activity.image),
+						image_rank(&activity.small_image),
 						activity.started_at.is_some(),
 					)
 				};
@@ -347,17 +349,16 @@ struct PresenceDto {
 
 pub fn decode(bytes: &[u8]) -> Result<PresenceUpdate, DecodeError> {
 	let presence: PresenceDto = crate::decode(bytes)?;
-	let avatar = match presence
-		.user
-		.as_ref()
-		.map_or(Patch::Absent, |u| u.avatar.clone())
-	{
+	let (embedded, raw_avatar) = match presence.user {
+		Some(user) => (Some(user.id), user.avatar),
+		None => (None, Patch::Absent),
+	};
+	let avatar = match raw_avatar {
 		Patch::Value(hash) if model::valid_avatar_hash(&hash) => Patch::Value(hash),
 		Patch::Value(_) => Patch::Absent,
 		Patch::Null => Patch::Null,
 		Patch::Absent => Patch::Absent,
 	};
-	let embedded = presence.user.map(|user| user.id);
 	if embedded.zip(presence.user_id).is_some_and(|(a, b)| a != b) {
 		return Err(DecodeError);
 	}

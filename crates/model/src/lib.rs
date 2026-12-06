@@ -97,7 +97,19 @@ impl FromStr for Id {
 }
 impl Serialize for Id {
 	fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-		s.serialize_str(&self.to_string())
+		let mut buf = [0u8; 20];
+		let mut n = self.0;
+		let mut pos = buf.len();
+		loop {
+			pos -= 1;
+			buf[pos] = b'0' + (n % 10) as u8;
+			n /= 10;
+			if n == 0 {
+				break;
+			}
+		}
+		let text = std::str::from_utf8(&buf[pos..]).expect("ascii digits");
+		s.serialize_str(text)
 	}
 }
 impl<'de> Deserialize<'de> for Id {
