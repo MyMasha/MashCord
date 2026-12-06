@@ -1,14 +1,6 @@
 use eframe::egui;
 use model::Id;
 
-fn labels(shape: &egui::Shape, output: &mut Vec<String>) {
-	match shape {
-		egui::Shape::Text(text) => output.push(text.galley.job.text.clone()),
-		egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| labels(shape, output)),
-		_ => {}
-	}
-}
-
 pub fn check() {
 	let ctx = egui::Context::default();
 	ui::fonts::install(&ctx);
@@ -32,7 +24,7 @@ pub fn check() {
 	);
 	let mut text = Vec::new();
 	for shape in &output.shapes {
-		labels(&shape.shape, &mut text);
+		super::collect_text_labels(&shape.shape, &mut text);
 	}
 	output.drop_without_applying_deltas();
 	for name in [
@@ -45,12 +37,12 @@ pub fn check() {
 		"hangout",
 	] {
 		assert!(
-			text.iter().any(|label| label == name),
+			text.iter().any(|(label, _)| label == name),
 			"missing {name}: {text:?}"
 		);
 	}
 	assert!(
-		!text.iter().any(|label| label.contains("hidden")),
+		!text.iter().any(|(label, _)| label.contains("hidden")),
 		"visible name still says hidden: {text:?}"
 	);
 	let staff = state.channel_access(Id(61));

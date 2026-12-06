@@ -1,7 +1,8 @@
 //! Admit bounded live events only after the state reducer accepts their timeline changes.
+use super::is_public_message;
 use client_core::{Event, State, auth::AuthState};
 use extensions::{MAX_EVENT_CONTENT_BYTES, MessageEvent, MessageEventKind};
-use model::{Freshness, Id, Message, Patch};
+use model::{Freshness, Id, Patch};
 
 pub fn available(state: &State) -> bool {
 	state.user.as_ref().is_some_and(|user| user.id.0 != 0)
@@ -14,10 +15,6 @@ pub fn available(state: &State) -> bool {
 					.channel(channel)
 					.is_some_and(|channel| channel.supports_text())
 		})
-}
-
-fn public(message: &Message) -> bool {
-	!message.ephemeral && message.flags & 64 == 0
 }
 
 pub struct Candidate {
@@ -36,7 +33,7 @@ pub fn capture(state: &State, event: &Event) -> Vec<Candidate> {
 	}
 	let (kind, channel, ids, content) = match event {
 		Event::Message(message)
-			if public(message)
+			if is_public_message(message)
 				&& message.author.id.0 != 0
 				&& message.content.len() <= MAX_EVENT_CONTENT_BYTES =>
 		{
@@ -78,7 +75,7 @@ pub fn capture(state: &State, event: &Event) -> Vec<Candidate> {
 		let previous = state
 			.timeline
 			.get(id)
-			.filter(|message| message.channel == channel && public(message));
+			.filter(|message| message.channel == channel && is_public_message(message));
 		if id.0 == 0
 			|| (kind != MessageEventKind::Create && previous.is_none())
 			|| candidates.iter().any(|candidate| candidate.id == id)
@@ -115,7 +112,7 @@ impl Candidate {
 		} else {
 			let message = state.timeline.get(self.id)?;
 			if message.channel != self.channel
-				|| !public(message)
+				|| !is_public_message(message)
 				|| message.author.id.0 == 0
 				|| self.revision == Some(message.revision)
 				|| (self.content && message.content.len() > MAX_EVENT_CONTENT_BYTES)

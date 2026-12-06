@@ -3,17 +3,6 @@ use client_core::{Command, Envelope};
 use eframe::egui;
 use model::Id;
 
-fn labels(shape: &egui::Shape, found: &mut Vec<(String, egui::Rect)>) {
-	match shape {
-		egui::Shape::Text(text) => found.push((
-			text.galley.job.text.clone(),
-			text.galley.rect.translate(text.pos.to_vec2()),
-		)),
-		egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| labels(shape, found)),
-		_ => {}
-	}
-}
-
 /// Offline check of unopened forum loading and parent/post read cursors.
 pub fn check_sidebar() {
 	let mut sidebar = test_support::demo_state();
@@ -370,7 +359,7 @@ pub fn check() {
 		);
 		let mut text = vec![];
 		for shape in &output.shapes {
-			labels(&shape.shape, &mut text);
+			super::collect_text_labels(&shape.shape, &mut text);
 		}
 		let copied = output.platform_output.commands.iter().any(
 			|c| matches!(c, egui::OutputCommand::CopyText(value) if value == &post.id.to_string()),
@@ -392,9 +381,8 @@ pub fn check() {
 					action,
 					client_core::channel_actions::Action::PostFollow(true)
 				);
-				let event = crate::channel_demo::execute(
-					&state, guild, channel, request, action, &mut 9_000,
-				);
+				let event =
+					super::channel::execute(&state, guild, channel, request, action, &mut 9_000);
 				state.apply(Envelope {
 					generation: state.generation,
 					event,

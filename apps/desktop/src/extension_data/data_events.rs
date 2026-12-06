@@ -1,4 +1,5 @@
 //! Bounded invalidation hints for granted app data, never copied account payloads.
+use super::{is_ordinary_loaded_message, is_public_message, thread_parent_id};
 use client_core::{Envelope, Event, State};
 use extensions::{AppEventKind, Capability};
 use model::Id;
@@ -73,9 +74,7 @@ impl Changes {
 			| Event::SendResult {
 				result: Ok(message),
 				..
-			} if readable(message.channel) && !message.ephemeral && message.flags & 64 == 0 => {
-				changes.0[1] = true
-			}
+			} if readable(message.channel) && is_public_message(message) => changes.0[1] = true,
 			Event::History {
 				channel, request, ..
 			} if readable(*channel) && *request == state.request => changes.0[1] = true,
@@ -207,10 +206,7 @@ impl Changes {
 		changes.0[5] |= message_details_changed(state, &envelope.event);
 		if changes.0[5] {
 			let ordinary = |m: &model::Message| {
-				state.selected == Some(m.channel)
-					&& !m.ephemeral && m.flags & 64 == 0
-					&& m.author.id.0 != 0
-					&& !state.timeline.is_deleted(m.id)
+				state.selected == Some(m.channel) && is_ordinary_loaded_message(state, m)
 			};
 			let has_reactions = |id| {
 				state
@@ -304,12 +300,7 @@ fn message_details_changed(state: &State, event: &Event) -> bool {
 				.channel(channel)
 				.is_some_and(|channel| channel.supports_text())
 	};
-	let ordinary = |message: &model::Message| {
-		!message.ephemeral
-			&& message.flags & 64 == 0
-			&& message.author.id.0 != 0
-			&& !state.timeline.is_deleted(message.id)
-	};
+	let ordinary = |message: &model::Message| is_ordinary_loaded_message(state, message);
 	// History may be completing a loading state. Dispatch still collects only fresh data.
 	if let Event::History {
 		channel,
@@ -428,11 +419,7 @@ impl DataKey {
 			.and_then(|channel| channel.guild);
 		let parent = selected
 			.and_then(|id| state.channel(id))
-			.and_then(|channel| match channel.kind {
-				0 | 5 | 15 | 16 => Some(channel.id),
-				10..=12 => channel.parent_id,
-				_ => None,
-			});
+			.and_then(thread_parent_id);
 		Self {
 			pins: state
 				.search
