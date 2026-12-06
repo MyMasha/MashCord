@@ -260,7 +260,11 @@ fn is_twitter_or_x(host: Option<&str>) -> bool {
 }
 
 fn is_tracking_param(host: Option<&str>, key: &str) -> bool {
-	if key.len() >= 4 && key[..4].eq_ignore_ascii_case("utm_") {
+	if key
+		.as_bytes()
+		.get(..4)
+		.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"utm_"))
+	{
 		return true;
 	}
 	let lower = key.to_ascii_lowercase();
@@ -315,6 +319,15 @@ mod tests {
 		assert_eq!(
 			clear_urls(with_code),
 			"Inline `https://example.com/?utm_source=inline&fbclid=1` and\n```txt\nhttps://youtu.be/abc?si=codeblock&gclid=2\n```\nOutside: https://example.com/"
+		);
+		// Multi-byte UTF-8 query parameter keys crossing byte index 4 must never panic.
+		assert_eq!(
+			clear_urls("https://example.com/?a🦀=1&utm_source=share"),
+			"https://example.com/?a🦀=1"
+		);
+		assert_eq!(
+			clear_urls("https://example.com/?a%F0%9F%A6%80=1&utm_medium=chat"),
+			"https://example.com/?a%F0%9F%A6%80=1"
 		);
 	}
 
