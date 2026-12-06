@@ -261,6 +261,9 @@ fn server_rail_index(row: usize, current: Option<usize>) -> usize {
 /// Case-insensitive substring test against an already lowercased `needle`. ASCII names
 /// (Discord permits only `[A-Za-z0-9_]`) compare in place; only non-ASCII server names allocate.
 fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+	if needle.is_empty() {
+		return true;
+	}
 	if haystack.is_ascii() && needle.is_ascii() {
 		haystack
 			.as_bytes()
@@ -1734,8 +1737,15 @@ impl Picker {
 														for index in
 															(row * columns..count).take(columns)
 														{
-															let custom_emoji =
-																custom.get(state, index);
+															let custom_emoji = (index
+																< custom.len())
+															.then(|| custom.get(state, index))
+															.flatten();
+															if index < custom.len()
+																&& custom_emoji.is_none()
+															{
+																continue;
+															}
 															let (
 																image,
 																name,
@@ -1765,8 +1775,11 @@ impl Picker {
 																	emoji.markup(),
 																)
 															} else {
-																let standard_index =
-																	unicode[index - custom.len()];
+																let Some(&standard_index) = unicode
+																	.get(index - custom.len())
+																else {
+																	continue;
+																};
 																let (text, _) =
 																	standard()[standard_index];
 																(
@@ -2301,6 +2314,9 @@ fn gif_placeholder(ui: &mut egui::Ui, label: &str, count: Option<usize>) {
 
 /// Object-fit cover: the part of the texture that fills `rect` without distortion.
 fn cover_uv(texture: [usize; 2], rect: egui::Rect) -> egui::Rect {
+	if rect.width() <= 0.0 || rect.height() <= 0.0 {
+		return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+	}
 	let (tw, th) = (texture[0].max(1) as f32, texture[1].max(1) as f32);
 	let scale = (rect.width() / tw).max(rect.height() / th);
 	let (vw, vh) = (rect.width() / scale / tw, rect.height() / scale / th);
@@ -3693,6 +3709,19 @@ mod tests {
 		output.textures_delta.clear();
 		assert!(!picker.open && picker.server.is_none() && picker.query.is_empty());
 		assert_eq!(picker.custom.len(), 0);
+	}
+
+	#[test]
+	fn empty_needle_and_zero_rect_cover_uv_are_safe() {
+		assert!(contains_ignore_case("hello", ""));
+		assert!(contains_ignore_case("", ""));
+		let uv = cover_uv([120, 80], egui::Rect::ZERO);
+		assert!(
+			uv.min.x.is_finite()
+				&& uv.min.y.is_finite()
+				&& uv.max.x.is_finite()
+				&& uv.max.y.is_finite()
+		);
 	}
 }
 

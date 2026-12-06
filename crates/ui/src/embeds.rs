@@ -422,7 +422,11 @@ pub fn poll_result(ui: &mut egui::Ui, message: &Message, can_open: bool) -> bool
 	let (title, detail) = match winner {
 		Some(text) => {
 			let votes = number("victor_answer_votes").unwrap_or(0).min(total);
-			let percent = (votes * 100 + total / 2).checked_div(total).unwrap_or(0);
+			let percent = if total == 0 {
+				0
+			} else {
+				((u128::from(votes) * 100 + u128::from(total) / 2) / u128::from(total)) as u64
+			};
 			// Custom emoji images are not resolved here; Unicode emoji carry no id.
 			let emoji = embed
 				.field("victor_answer_emoji_name")
@@ -1013,6 +1017,50 @@ pub fn estimated_height(embeds: &[Embed]) -> f32 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn poll_result_handles_large_vote_counts_without_overflow() {
+		let mut message = test_support::message(1, model::Id(2));
+		message.embeds = vec![Embed {
+			kind: "poll_result".into(),
+			fields: vec![
+				model::EmbedField {
+					name: "total_votes".into(),
+					value: u64::MAX.to_string(),
+					inline: false,
+				},
+				model::EmbedField {
+					name: "victor_answer_votes".into(),
+					value: u64::MAX.to_string(),
+					inline: false,
+				},
+				model::EmbedField {
+					name: "victor_answer_text".into(),
+					value: "Synthetic winner".into(),
+					inline: false,
+				},
+			],
+			..Default::default()
+		}];
+		let ctx = egui::Context::default();
+		let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+			poll_result(ui, &message, false);
+		});
+		let mut painted = String::new();
+		fn collect(shape: &egui::Shape, out: &mut String) {
+			match shape {
+				egui::Shape::Text(t) => out.push_str(t.galley.text()),
+				egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+				_ => {}
+			}
+		}
+		output
+			.shapes
+			.iter()
+			.for_each(|s| collect(&s.shape, &mut painted));
+		output.drop_without_applying_deltas();
+		assert!(painted.contains("100%"), "expected 100%, got {painted:?}");
+	}
 
 	/// A link that resolves to a hosted clip carries no poster; the card paints the clip.
 	#[test]

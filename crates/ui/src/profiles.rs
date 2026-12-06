@@ -3194,6 +3194,7 @@ impl ProfileSession {
 		if self.open.as_ref().is_some_and(|open| open.id != user.id) {
 			self.pending.push(ProfileEffect::ClearCore);
 		}
+		self.badges.close();
 		self.reset_card_input();
 		self.full = !user.webhook
 			&& crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::AlwaysExpandProfiles);
@@ -5745,6 +5746,44 @@ mod tests {
 		session.hide();
 		assert!(session.message_draft.is_empty());
 		assert!(!session.message_pending);
+		let mut first = test_support::message(1, Id(22)).author;
+		first.id = Id(2);
+		let mut second = first.clone();
+		second.id = Id(3);
+		session.command_open(first.clone());
+		session.preview_badges(first.id, None, pos2(100.0, 100.0));
+		assert!(session.badges.is_open());
+		let ctx = egui::Context::default();
+		let mut pos = Pos2::ZERO;
+		ctx.run_ui(input(vec2(200.0, 100.0), vec![]), |ui| {
+			let resp = ui.button("Open");
+			pos = resp.rect.center();
+			session.person_click(ui, &resp, None, &second);
+		})
+		.drop_without_applying_deltas();
+		for pressed in [true, false] {
+			ctx.run_ui(
+				input(
+					vec2(200.0, 100.0),
+					vec![
+						egui::Event::PointerMoved(pos),
+						egui::Event::PointerButton {
+							pos,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				),
+				|ui| {
+					let resp = ui.button("Open");
+					session.person_click(ui, &resp, None, &second);
+				},
+			)
+			.drop_without_applying_deltas();
+		}
+		assert_eq!(session.open_user().map(|u| u.id), Some(second.id));
+		assert!(!session.badges.is_open());
 	}
 
 	#[test]

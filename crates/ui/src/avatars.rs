@@ -169,6 +169,9 @@ fn paint_texture(
 ) -> egui::Rect {
 	let rect = rect.round_to_pixels(ui.pixels_per_point());
 	let source = texture.resolution_vec2();
+	if source.x <= 0.0 || source.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+		return rect;
+	}
 	let image = egui::Image::new(texture).tint(tint);
 	if cover {
 		let scale = (rect.width() / source.x).max(rect.height() / source.y);
@@ -193,6 +196,9 @@ fn paint_texture(
 
 /// The centred part of a `source`-sized image that covers `size` without distortion.
 pub(crate) fn cover_uv(source: egui::Vec2, size: egui::Vec2) -> egui::Rect {
+	if source.x <= 0.0 || source.y <= 0.0 || size.x <= 0.0 || size.y <= 0.0 {
+		return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+	}
 	let scale = (size.x / source.x).max(size.y / source.y);
 	egui::Rect::from_center_size(egui::pos2(0.5, 0.5), size / (source * scale))
 }
@@ -308,7 +314,12 @@ impl Avatars {
 			return;
 		}
 		self.released.remove(&key);
-		let total: Duration = frames.iter().map(|(delay, _)| *delay).sum();
+		let Some(total) = frames
+			.iter()
+			.try_fold(Duration::ZERO, |acc, (delay, _)| acc.checked_add(*delay))
+		else {
+			return;
+		};
 		if total.is_zero() {
 			return;
 		}
@@ -435,6 +446,12 @@ impl Avatars {
 		let now = Instant::now();
 		self.attempts
 			.retain(|_, (at, failed)| !*failed || now.duration_since(*at) < RETRY);
+		if self.attempts.len() >= ATTEMPTS {
+			// Failed ThumbHash placeholders are local decode markers and must never starve
+			// real image loads while waiting for RETRY to expire.
+			self.attempts
+				.retain(|k, (_, failed)| !(*failed && k.starts_with("thumb:")));
+		}
 		if key.len() <= 2054
 			&& self.attempts.len() < ATTEMPTS
 			&& self.requests.len() < REQUESTS
@@ -1396,10 +1413,28 @@ impl Avatars {
 			let _ = write!(key, "{byte:02x}");
 		}
 		if !self.textures.contains_key(&key) {
-			if self.attempts.get(&key).is_some_and(|(_, failed)| *failed) {
+			if self.failed.contains(&key)
+				|| self.attempts.get(&key).is_some_and(|(_, failed)| *failed)
+			{
 				return false;
 			}
-			self.attempts.insert(key.clone(), (Instant::now(), false));
+			let now = Instant::now();
+			self.attempts
+				.retain(|_, (at, failed)| !*failed || now.duration_since(*at) < RETRY);
+			if self.attempts.len() >= ATTEMPTS {
+				if let Some(evict) = self
+					.attempts
+					.iter()
+					.filter(|(k, (_, failed))| *failed && k.starts_with("thumb:"))
+					.min_by_key(|(_, (at, _))| *at)
+					.map(|(k, _)| k.clone())
+				{
+					self.attempts.remove(&evict);
+				} else {
+					return false;
+				}
+			}
+			self.attempts.insert(key.clone(), (now, false));
 			self.accept(ui.ctx(), key.clone(), crate::thumbhash::decode(hash));
 		}
 		self.paint_fitted(ui, &key, rect, radius, cover)
@@ -3431,5 +3466,69 @@ mod tests {
 			.collect();
 		avatars.accept_animation("effect-c-test".into(), frames);
 		assert!(avatars.animations.contains_key("effect-c-test"));
+	}
+
+	#[test]
+	fn invalid_thumbhashes_stay_bounded_and_do_not_starve_image_requests() {
+		let ctx = egui::Context::default();
+		let mut avatars = Avatars::default();
+		let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+		ctx.run_ui(egui::RawInput::default(), |ui| {
+			for i in 0..(ATTEMPTS + 128) as u32 {
+				let mut hash = [0xffu8; 6];
+				hash[..4].copy_from_slice(&i.to_le_bytes());
+				assert!(!avatars.paint_placeholder(ui, &hash, rect, 4, false));
+			}
+		})
+		.drop_without_applying_deltas();
+		assert!(
+			avatars.attempts.len() <= ATTEMPTS,
+			"attempts grew to {}",
+			avatars.attempts.len()
+		);
+		avatars.request("avatar-real-user".into());
+		assert_eq!(avatars.take_requests(), vec!["avatar-real-user"]);
+	}
+
+	#[test]
+	fn zero_dimensions_and_overflowing_frame_delays_are_handled_safely() {
+		let zero_uv = cover_uv(egui::Vec2::ZERO, egui::vec2(100.0, 100.0));
+		assert!(zero_uv.min.x.is_finite() && zero_uv.max.y.is_finite());
+		let empty_uv = cover_uv(egui::vec2(100.0, 100.0), egui::Vec2::ZERO);
+		assert!(empty_uv.min.x.is_finite() && empty_uv.max.y.is_finite());
+		assert_eq!(media::fit_edge(0, 0, 0), (1, 1));
+
+		let mut avatars = Avatars::default();
+		avatars.set_animation(true);
+		let overflow_frames: crate::avatars::GifFrames = (0..2)
+			.map(|_| {
+				(
+					Duration::MAX,
+					Arc::new(ColorImage::filled([4, 4], egui::Color32::WHITE)),
+				)
+			})
+			.collect();
+		avatars.accept_animation("anim:overflow".into(), overflow_frames);
+		assert!(!avatars.animations.contains_key("anim:overflow"));
+
+		let ctx = egui::Context::default();
+		let zero_width_gif = model::Gif {
+			id: "1".into(),
+			title: "Synthetic".into(),
+			url: "https://media.tenor.com/synthetic.gif".into(),
+			preview: "https://media.tenor.com/synthetic.gif".into(),
+			width: 0,
+			height: 200,
+		};
+		ctx.run_ui(egui::RawInput::default(), |ui| {
+			let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(120.0, 90.0));
+			avatars.paint_gif_media(ui, &zero_width_gif, rect, false);
+		})
+		.drop_without_applying_deltas();
+		let requests = avatars.take_requests();
+		assert!(
+			requests.iter().all(|req| !req.contains(":x1x")),
+			"zero-width GIF must not request a 1xH exact rendition: {requests:?}"
+		);
 	}
 }

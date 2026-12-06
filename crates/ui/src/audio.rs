@@ -234,6 +234,7 @@ impl AudioUi {
 						self.command = Some(match state {
 							AudioState::Loading => {
 								self.active = None;
+								self.state = AudioState::Idle;
 								AudioCommand::Stop
 							}
 							AudioState::Playing => AudioCommand::Pause(true),
@@ -293,7 +294,10 @@ impl AudioUi {
 						ui.ctx(),
 						model::PowerModuleId::MediaPlaybackSpeed,
 					);
-					if !speed_enabled && (self.playback_speed - 1.0).abs() > 0.005 {
+					if !speed_enabled
+						&& (self.playback_speed - 1.0).abs() > 0.005
+						&& self.command.is_none()
+					{
 						self.set_playback_speed(1.0);
 					}
 					let position = if active { self.position } else { 0.0 };

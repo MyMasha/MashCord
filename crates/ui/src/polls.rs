@@ -105,7 +105,9 @@ impl Cards {
 					}
 				}
 				ui.add_space(8.0);
-				let remaining = poll.expiry.map(|e| (e - now_ms()).max(0) / 60000);
+				let remaining = poll
+					.expiry
+					.map(|e| e.saturating_sub(now_ms()).max(0) / 60000);
 				let footer = if ended {
 					translate(if poll.finalized {
 						"polls-card-final-results"
