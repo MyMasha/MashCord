@@ -30,7 +30,7 @@ impl DiscordApi {
 				(Kind::JoinedPrivate, Cursor::Id(id)) if id.0 > 0 => id.to_string(),
 				_ => return Err(Failure::Protocol),
 			};
-			let encoded: String = cursor.bytes().map(|byte| format!("%{byte:02X}")).collect();
+			let encoded = crate::percent_encode(&cursor);
 			path.push_str(&format!("&before={encoded}"));
 		}
 		let bytes = self

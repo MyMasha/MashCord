@@ -1,8 +1,8 @@
 //! AOM AV1 RTP v1.0.0, single spatial layer. Rebuild the final size-less OBU exactly
 //! as DAVE expects; only authenticated plaintext is inspected or normalized for decode.
-use super::video_receive::MAX_FRAME_BYTES;
+use super::{Bits, MAX_FRAME_BYTES, reserve_bounded};
 
-pub(super) fn leb(data: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn leb(data: &[u8]) -> Option<(usize, usize)> {
 	let mut value = 0u32;
 	for (i, &byte) in data.iter().take(8).enumerate() {
 		let low = u32::from(byte & 127);
@@ -51,17 +51,13 @@ fn body(obu: &[u8]) -> Option<(usize, &[u8])> {
 	}
 	Some((h, &obu[h + count..]))
 }
-fn reserve(out: &mut Vec<u8>, required: usize) {
-	if required > out.capacity() && out.capacity().saturating_mul(2) > MAX_FRAME_BYTES {
-		out.reserve_exact(required - out.len());
-	}
-}
 fn write_obu(obu: &[u8], omit_size: bool, out: &mut Vec<u8>) -> Option<()> {
 	let (h, payload) = body(obu)?;
-	if out.len().checked_add(h + 8 + payload.len())? > MAX_FRAME_BYTES {
+	let additional = h + 8 + payload.len();
+	if out.len().checked_add(additional)? > MAX_FRAME_BYTES {
 		return None;
 	}
-	reserve(out, out.len() + h + 8 + payload.len());
+	reserve_bounded(out, additional, MAX_FRAME_BYTES);
 	out.push(if omit_size { obu[0] & !2 } else { obu[0] | 2 });
 	out.extend_from_slice(&obu[1..h]);
 	if !omit_size {
@@ -72,7 +68,7 @@ fn write_obu(obu: &[u8], omit_size: bool, out: &mut Vec<u8>) -> Option<()> {
 }
 
 #[derive(Default)]
-pub(super) struct Fragments {
+pub(crate) struct Fragments {
 	partial: Vec<u8>,
 	units: usize,
 }
@@ -121,8 +117,7 @@ impl Fragments {
 			if !continues && self.pending() {
 				return Err(());
 			}
-			let required = self.partial.len() + element.len();
-			reserve(&mut self.partial, required);
+			reserve_bounded(&mut self.partial, element.len(), MAX_FRAME_BYTES);
 			self.partial.extend_from_slice(element);
 			if at == data.len() && y {
 				continue;
@@ -182,7 +177,7 @@ pub(super) fn inspect(data: &[u8]) -> Option<Info> {
 }
 /// GStreamer's TU-aligned obu-stream needs a temporal delimiter, omitted by RTP,
 /// and explicit sizes, including on the final plaintext OBU. Normalize after DAVE.
-pub(super) fn normalize(mut data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn normalize(mut data: &[u8]) -> Option<Vec<u8>> {
 	let mut result = Vec::new();
 	if (data.first()? >> 3) & 15 != 2 {
 		result.extend_from_slice(&[0x12, 0]); // Empty, explicitly sized temporal delimiter.
@@ -204,10 +199,7 @@ pub(super) fn normalize(mut data: &[u8]) -> Option<Vec<u8>> {
 // AV1 5.5 sequence_header_obu: validate profile, maximum surface and colour before
 // native submission. Decode only Main profile's 8/10-bit, non-monochrome 4:2:0.
 fn sequence(data: &[u8]) -> Option<bool> {
-	let mut b = Bits {
-		data: data.get(..data.len().min(4096))?,
-		at: 0,
-	};
+	let mut b = Bits::new(data.get(..data.len().min(4096))?)?;
 	if b.read(3)? != 0 {
 		return None;
 	}
@@ -283,41 +275,6 @@ fn sequence(data: &[u8]) -> Option<bool> {
 	}
 	b.skip(1 + 2 + 1 + 1)?; // range, chroma position, separate UV, film grain
 	Some(reduced)
-}
-struct Bits<'a> {
-	data: &'a [u8],
-	at: usize,
-}
-impl Bits<'_> {
-	fn skip(&mut self, n: usize) -> Option<()> {
-		if n > self.data.len().checked_mul(8)?.checked_sub(self.at)? {
-			return None;
-		}
-		self.at += n;
-		Some(())
-	}
-	fn read(&mut self, n: usize) -> Option<u32> {
-		if n > 32 {
-			return None;
-		}
-		let mut value = 0;
-		for _ in 0..n {
-			value =
-				(value << 1) | u32::from((self.data.get(self.at / 8)? >> (7 - self.at % 8)) & 1);
-			self.at += 1;
-		}
-		Some(value)
-	}
-	fn uvlc(&mut self) -> Option<()> {
-		let mut n = 0;
-		while self.read(1)? == 0 {
-			n += 1;
-			if n >= 32 {
-				return Some(());
-			}
-		}
-		self.skip(n)
-	}
 }
 
 #[cfg(test)]

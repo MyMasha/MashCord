@@ -1,4 +1,4 @@
-use crate::{DiscordApi, Failure};
+use crate::{DiscordApi, Failure, reconcile_failure, write_failure};
 use discord_protocol::{server_admin as members_wire, server_roles as wire};
 use model::{
 	Id,
@@ -35,7 +35,7 @@ impl DiscordApi {
 		}
 		Ok(catalog)
 	}
-	pub(super) async fn server_role_action(
+	pub(crate) async fn server_role_action(
 		&self,
 		guild: Id,
 		action: &Action,
@@ -200,20 +200,6 @@ impl DiscordApi {
 			return Err(Failure::Ambiguous);
 		}
 		Ok(Outcome::Catalog { catalog, selected })
-	}
-}
-fn write_failure(failure: Failure) -> Failure {
-	if failure == Failure::Capacity {
-		Failure::Ambiguous
-	} else {
-		failure
-	}
-}
-fn reconcile_failure(failure: Failure) -> Failure {
-	if failure.ends_session() {
-		failure
-	} else {
-		Failure::Ambiguous
 	}
 }
 

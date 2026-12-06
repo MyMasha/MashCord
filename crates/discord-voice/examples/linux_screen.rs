@@ -29,17 +29,11 @@ mod portal_linux;
 mod video;
 // The shared screen module reaches the platform encoders' keyframe check through this path.
 #[cfg(target_os = "linux")]
-#[path = "../src/video_av1.rs"]
-mod video_av1;
-#[cfg(target_os = "linux")]
-#[path = "../src/video_codec.rs"]
+#[path = "../src/video_codec/mod.rs"]
 mod video_codec;
 #[cfg(target_os = "linux")]
-#[path = "../src/video_encode.rs"]
+#[path = "../src/video_encode/mod.rs"]
 mod video_encode;
-#[cfg(target_os = "linux")]
-#[path = "../src/video_hevc.rs"]
-mod video_hevc;
 #[cfg(target_os = "linux")]
 #[path = "../src/video_receive.rs"]
 mod video_receive;

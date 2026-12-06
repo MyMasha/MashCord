@@ -219,25 +219,7 @@ fn make(name: &str) -> Result<gst::Element, &'static str> {
 
 /// Sets a numeric property when the element declares it with a matching integer type.
 fn set_number(element: &gst::Element, name: &str, value: i64) {
-	let Some(spec) = element.find_property(name) else {
-		return;
-	};
-	let kind = spec.value_type();
-	if kind == glib::Type::I32
-		&& let Ok(value) = i32::try_from(value)
-	{
-		element.set_property(name, value);
-	} else if kind == glib::Type::U32
-		&& let Ok(value) = u32::try_from(value)
-	{
-		element.set_property(name, value);
-	} else if kind == glib::Type::I64 {
-		element.set_property(name, value);
-	} else if kind == glib::Type::U64
-		&& let Ok(value) = u64::try_from(value)
-	{
-		element.set_property(name, value);
-	}
+	let _ = crate::video_encode::set_gst_int_property(element, name, value, false);
 }
 
 /// Sets a boolean property when the element declares it as one.

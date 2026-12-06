@@ -10,13 +10,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use wreq::Method;
 
 const MAX_CHANNEL_BYTES: usize = 64 * 1024;
-fn write_failure(failure: Failure) -> Failure {
-	if matches!(failure, Failure::Capacity | Failure::Protocol) {
-		Failure::Ambiguous
-	} else {
-		failure
-	}
-}
 fn decode_value(bytes: &[u8]) -> Result<Value, Failure> {
 	discord_protocol::decode(bytes).map_err(|_| Failure::Protocol)
 }
@@ -545,7 +538,7 @@ impl DiscordApi {
 					64,
 				)
 				.await
-				.map_err(write_failure)?;
+				.map_err(crate::write_failure)?;
 			return if bytes.is_empty() {
 				Ok(Outcome::Moved)
 			} else {
@@ -625,9 +618,9 @@ impl DiscordApi {
 						client_core::channel_actions::THREAD_ALREADY_OPENED,
 					));
 				}
-				Err(failure) => return Err(write_failure(failure)),
+				Err(failure) => return Err(crate::write_failure(failure)),
 			};
-			return created_thread_result(&bytes, guild, channel).map_err(write_failure);
+			return created_thread_result(&bytes, guild, channel).map_err(|_| Failure::Ambiguous);
 		}
 		let (method, path, body) = match action {
 			Action::Reference => unreachable!("handled before channel settings validation"),
@@ -761,14 +754,15 @@ impl DiscordApi {
 		let bytes = self
 			.request_limited(method, &path, body, MAX_CHANNEL_BYTES)
 			.await
-			.map_err(write_failure)?;
+			.map_err(crate::write_failure)?;
 		if matches!(action, Action::Delete) {
-			let deleted = decode_value(&bytes).map_err(write_failure)?;
-			validated_channel_dto(&deleted, guild, Some(channel)).map_err(write_failure)?;
+			let deleted = decode_value(&bytes).map_err(|_| Failure::Ambiguous)?;
+			validated_channel_dto(&deleted, guild, Some(channel))
+				.map_err(|_| Failure::Ambiguous)?;
 			return Ok(Outcome::Deleted);
 		}
 		let expected = matches!(action, Action::Edit { .. }).then_some(channel);
-		let outcome = channel_result(&bytes, guild, expected).map_err(write_failure)?;
+		let outcome = channel_result(&bytes, guild, expected).map_err(|_| Failure::Ambiguous)?;
 		if let Action::Edit { before, after } = action
 			&& before.overwrites != after.overwrites
 		{
@@ -932,16 +926,16 @@ impl DiscordApi {
 		let response = self
 			.request_limited(method, &write_path, body, MAX_CHANNEL_BYTES)
 			.await
-			.map_err(write_failure)?;
+			.map_err(crate::write_failure)?;
 		if matches!(action, Action::Delete) {
-			thread_reference_result(&response, guild, channel).map_err(write_failure)?;
+			thread_reference_result(&response, guild, channel).map_err(|_| Failure::Ambiguous)?;
 			return Ok(Outcome::Deleted);
 		}
 		let refreshed = self
 			.request_limited(Method::GET, &path, None, MAX_CHANNEL_BYTES)
 			.await
-			.map_err(write_failure)?;
-		let outcome = post_result(&refreshed, guild, channel).map_err(write_failure)?;
+			.map_err(crate::reconcile_failure)?;
+		let outcome = post_result(&refreshed, guild, channel).map_err(|_| Failure::Ambiguous)?;
 		if let (Action::PostMute(mute), Outcome::Post { details, .. }) = (action, &outcome)
 			&& *mute != Mute::Unmute
 			&& details.mute_until != requested_until
@@ -965,7 +959,7 @@ impl DiscordApi {
 					512 * 1024,
 				)
 				.await
-				.map_err(write_failure)?;
+				.map_err(crate::write_failure)?;
 			let setting: discord_protocol::notifications::Setting =
 				discord_protocol::decode(&bytes).map_err(|_| Failure::Ambiguous)?;
 			if setting.guild_id != Some(guild) || setting.hide_muted_channels != Some(*hide) {
@@ -1006,7 +1000,7 @@ impl DiscordApi {
 				512 * 1024,
 			)
 			.await
-			.map_err(write_failure)?;
+			.map_err(crate::write_failure)?;
 		let setting: discord_protocol::notifications::Setting =
 			discord_protocol::decode(&bytes).map_err(|_| Failure::Ambiguous)?;
 		if setting.guild_id != Some(guild) {

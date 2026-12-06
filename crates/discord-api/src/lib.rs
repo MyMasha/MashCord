@@ -1,37 +1,26 @@
 // Origin-fixed REST adapter. No redirects, logging or bot SDK; the only persistence is the
 // bounded Discord device state in `device`.
-mod activity_sharing;
 mod admission;
 mod archives;
-mod badges;
 mod channel_actions;
-mod collectibles;
 pub mod detectable;
 pub mod device;
 pub mod external_assets;
 mod forum;
 mod gif_favorites;
 mod group_actions;
-mod guild_folders;
 mod interactions;
 mod message_options;
-mod messaging_permissions;
 mod onboarding;
+mod profile_cosmetics;
 mod profile_edit;
 mod restrictions;
 #[cfg(debug_assertions)]
 pub use profile_edit::debug_profile_board_request_check;
 pub mod proxy;
-#[cfg(test)]
-mod proxy_tests;
 pub mod rpc;
-mod server_actions;
-mod server_admin;
-mod server_audit_log;
-mod server_integrations;
-mod server_invites;
-mod server_roles;
-mod server_settings;
+mod server;
+mod settings_proto;
 pub mod spotify;
 pub mod upload;
 mod user_actions;
@@ -121,7 +110,7 @@ pub struct DiscordApi {
 	requests: Semaphore,
 	terminal: tokio::sync::watch::Sender<Option<Failure>>,
 	expiry: ExpirySlot,
-	catalog: std::sync::Mutex<collectibles::Catalog>,
+	catalog: std::sync::Mutex<profile_cosmetics::Catalog>,
 	#[cfg(test)]
 	base: String,
 	#[cfg(test)]
@@ -159,10 +148,27 @@ fn sample_unix_millis() -> i64 {
 		.duration_since(std::time::UNIX_EPOCH)
 		.map_or(0, |value| value.as_millis().min(i64::MAX as u128) as i64)
 }
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+fn push_percent_byte(out: &mut String, byte: u8) {
+	out.push('%');
+	out.push(char::from(HEX[(byte >> 4) as usize]));
+	out.push(char::from(HEX[(byte & 0x0f) as usize]));
+}
+
+/// Percent-encodes every UTF-8 byte as uppercase `%XX` using one pre-allocated buffer.
+/// Encoding every byte prevents user-supplied values from injecting path or query delimiters.
+pub(crate) fn percent_encode(value: &str) -> String {
+	let mut out = String::with_capacity(value.len().saturating_mul(3));
+	for byte in value.bytes() {
+		push_percent_byte(&mut out, byte);
+	}
+	out
+}
+
 /// Percent-encodes `X-Audit-Log-Reason` per RFC 3986 unreserved characters, strictly capped at
 /// 512 encoded bytes without splitting a multi-byte UTF-8 character or `%XX` escape sequence.
 pub(crate) fn percent_encode_audit_reason(reason: &str) -> String {
-	const HEX: &[u8; 16] = b"0123456789ABCDEF";
 	let max_bytes = model::server_admin::MAX_AUDIT_LOG_REASON_BYTES;
 	let mut out = String::with_capacity(reason.len().min(max_bytes));
 	let mut buf = [0u8; 4];
@@ -188,9 +194,7 @@ pub(crate) fn percent_encode_audit_reason(reason: &str) -> String {
 			if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
 				out.push(char::from(b));
 			} else {
-				out.push('%');
-				out.push(char::from(HEX[(b >> 4) as usize]));
-				out.push(char::from(HEX[(b & 0x0f) as usize]));
+				push_percent_byte(&mut out, b);
 			}
 		}
 	}
@@ -357,6 +361,23 @@ fn api_client(route: &proxy::ApiProxy) -> Result<Client, Failure> {
 /// Capacity ends a session elsewhere, but here it only describes one optional or post-write read.
 pub(crate) fn ends_optional_session(failure: Failure) -> bool {
 	failure.ends_session() && !matches!(failure, Failure::Capacity | Failure::CapacityAt(_))
+}
+/// A response exceeding admission bounds can still belong to a completed write.
+pub(crate) fn write_failure(failure: Failure) -> Failure {
+	if failure == Failure::Capacity {
+		Failure::Ambiguous
+	} else {
+		failure
+	}
+}
+/// Post-write reconciliation preserves only true session termination; capacity or transient
+/// failures report an ambiguous write instead of ending the session.
+pub(crate) fn reconcile_failure(failure: Failure) -> Failure {
+	if ends_optional_session(failure) {
+		failure
+	} else {
+		Failure::Ambiguous
+	}
 }
 /// How long a profile card waits for its optional board-game names and collectible artwork;
 /// a card without them is still complete, so it opens rather than waiting on a slow read.
@@ -2346,10 +2367,7 @@ impl DiscordApi {
 		let mut path = format!("/channels/{channel}/messages/pins?limit=25");
 		if let Some(cursor) = before {
 			let timestamp = pins::format_cursor(cursor).map_err(|_| Failure::Protocol)?;
-			let encoded: String = timestamp
-				.bytes()
-				.map(|byte| format!("%{byte:02X}"))
-				.collect();
+			let encoded = percent_encode(&timestamp);
 			path.push_str(&format!("&before={encoded}"));
 		}
 		let bytes = self
@@ -2375,7 +2393,7 @@ impl DiscordApi {
 		}
 		let (content, filters) = model::search_terms(query).map_err(|_| Failure::Protocol)?;
 		// Encode values separately; user input cannot add arbitrary query parameters.
-		let encoded: String = content.bytes().map(|b| format!("%{b:02X}")).collect();
+		let encoded = percent_encode(&content);
 		// Server searches span every readable channel unless `in:` narrows them.
 		let mut path = match guild {
 			Some(guild) => format!("/guilds/{guild}/messages/search?"),
@@ -2409,7 +2427,7 @@ impl DiscordApi {
 					_ => return Err(Failure::Protocol),
 				}
 			} else {
-				let encoded: String = value.bytes().map(|b| format!("%{b:02X}")).collect();
+				let encoded = percent_encode(&value);
 				path.push_str(&format!("&{key}={encoded}"));
 			}
 		}
@@ -2454,7 +2472,7 @@ impl DiscordApi {
 				if !model::valid_search_query(query) {
 					return Err(Failure::Protocol);
 				}
-				let encoded: String = query.bytes().map(|b| format!("%{b:02X}")).collect();
+				let encoded = percent_encode(query);
 				let bytes = self
 					.request_limited(
 						Method::GET,
@@ -2671,7 +2689,7 @@ fn reaction_path(
 		.id
 		.map_or_else(|| name.clone(), |id| format!("{name}:{id}"));
 	// Encode the complete emoji as one path component, including custom-name separators.
-	let encoded: String = value.bytes().map(|byte| format!("%{byte:02X}")).collect();
+	let encoded = percent_encode(&value);
 	Some(format!(
 		"/channels/{channel}/messages/{message}/reactions/{encoded}/@me"
 	))
@@ -4715,5 +4733,47 @@ mod mention_tests {
 			super::allowed_mentions("@here", None),
 			serde_json::json!({"parse":["everyone"],"users":[],"roles":[],"replied_user":false})
 		);
+	}
+
+	#[test]
+	fn percent_encode_escapes_all_utf8_bytes_uppercase() {
+		assert_eq!(super::percent_encode(""), "");
+		assert_eq!(super::percent_encode("a&b=1/2"), "%61%26%62%3D%31%2F%32");
+		assert_eq!(
+			super::percent_encode("2026-09-10T12:00:00Z"),
+			"%32%30%32%36%2D%30%39%2D%31%30%54%31%32%3A%30%30%3A%30%30%5A"
+		);
+		// Multi-byte UTF-8 emoji encodes every raw UTF-8 byte in uppercase hex.
+		assert_eq!(super::percent_encode("🔥"), "%F0%9F%94%A5");
+		assert_eq!(super::percent_encode("\0\x0f"), "%00%0F");
+	}
+
+	#[test]
+	fn write_and_reconcile_failures_never_end_session_on_capacity() {
+		use super::{Failure, reconcile_failure, write_failure};
+		assert_eq!(write_failure(Failure::Capacity), Failure::Ambiguous);
+		assert_eq!(write_failure(Failure::Forbidden), Failure::Forbidden);
+		assert_eq!(write_failure(Failure::Expired), Failure::Expired);
+		// Reconcile preserves true session termination and converts Capacity/CapacityAt/transient errors to Ambiguous.
+		assert_eq!(reconcile_failure(Failure::Expired), Failure::Expired);
+		assert_eq!(reconcile_failure(Failure::Challenged), Failure::Challenged);
+		assert_eq!(
+			reconcile_failure(Failure::AccountRestricted),
+			Failure::AccountRestricted
+		);
+		for non_session in [
+			Failure::Capacity,
+			Failure::CapacityAt("reconcile"),
+			Failure::Network,
+			Failure::Protocol,
+			Failure::Forbidden,
+			Failure::RateLimited,
+		] {
+			assert_eq!(
+				reconcile_failure(non_session),
+				Failure::Ambiguous,
+				"{non_session:?}"
+			);
+		}
 	}
 }

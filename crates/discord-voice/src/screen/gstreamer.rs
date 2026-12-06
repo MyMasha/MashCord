@@ -325,26 +325,12 @@ impl Capture {
 		let Some(encoder) = self.pipeline.by_name("encoder") else {
 			return false;
 		};
-		let Some(property) = encoder.find_property("bitrate") else {
-			return false;
-		};
-		if !property.flags().contains(gst::PARAM_FLAG_MUTABLE_PLAYING) {
-			return false;
-		}
-		let kbps = bitrate / 1000;
-		match property.value_type() {
-			gst::glib::Type::I32 => {
-				let Ok(value) = i32::try_from(kbps) else {
-					return false;
-				};
-				encoder.set_property("bitrate", value);
-			}
-			gst::glib::Type::U32 => encoder.set_property("bitrate", kbps),
-			gst::glib::Type::I64 => encoder.set_property("bitrate", i64::from(kbps)),
-			gst::glib::Type::U64 => encoder.set_property("bitrate", u64::from(kbps)),
-			_ => return false,
-		}
-		true
+		crate::video_encode::set_gst_int_property(
+			&encoder,
+			"bitrate",
+			i64::from(bitrate / 1000),
+			true,
+		)
 	}
 
 	pub(super) fn set_preview_visible(&self, visible: bool) {

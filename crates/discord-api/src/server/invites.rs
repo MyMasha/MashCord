@@ -1,4 +1,4 @@
-use crate::{DiscordApi, Failure};
+use crate::{DiscordApi, Failure, reconcile_failure, write_failure};
 use discord_protocol::server_invites as wire;
 use model::{
 	Id,
@@ -34,7 +34,7 @@ impl DiscordApi {
 			)
 		})
 	}
-	pub(super) async fn server_invite_action(
+	pub(crate) async fn server_invite_action(
 		&self,
 		guild: Id,
 		action: &Action,
@@ -84,26 +84,16 @@ impl DiscordApi {
 				}
 			}
 		}
-		let page = self.invite_snapshot(guild).await.map_err(|failure| {
-			if failure.ends_session() {
-				failure
-			} else {
-				Failure::Ambiguous
-			}
-		})?;
+		let page = self
+			.invite_snapshot(guild)
+			.await
+			.map_err(reconcile_failure)?;
 		if matches!(action, Action::Revoke { code } if page.items.iter().any(|invite| invite.code == *code))
 			|| matches!(action, Action::SetPaused { paused } if page.paused() != *paused)
 		{
 			return Err(Failure::Ambiguous);
 		}
 		Ok(page)
-	}
-}
-fn write_failure(failure: Failure) -> Failure {
-	if failure == Failure::Capacity {
-		Failure::Ambiguous
-	} else {
-		failure
 	}
 }
 

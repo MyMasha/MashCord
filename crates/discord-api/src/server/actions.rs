@@ -1,9 +1,9 @@
-use crate::{DiscordApi, Failure};
+use crate::{DiscordApi, Failure, write_failure};
 use client_core::server_actions::Action;
 use wreq::Method;
 
 impl DiscordApi {
-	pub(super) async fn send_server_invite(
+	pub(crate) async fn send_server_invite(
 		&self,
 		user: model::Id,
 		code: &str,
@@ -30,7 +30,7 @@ impl DiscordApi {
 	/// Unofficial normal-user route (discord-userdoccers, Modify User Guild Settings). The body
 	/// is built after admission from the newest known settings, so only the planned opt-in bits
 	/// change, and the acknowledgement must echo every flag sent, or the outcome is ambiguous.
-	pub(super) async fn channel_list_write(
+	pub(crate) async fn channel_list_write(
 		&self,
 		planned: &client_core::channel_list::Write,
 		latest: &client_core::channel_list::Latest,
@@ -104,7 +104,7 @@ impl DiscordApi {
 		Ok(write)
 	}
 	// Documented developer API routes; normal-user interoperability remains unverified.
-	pub(super) async fn server_action(&self, action: Action) -> Result<Option<String>, Failure> {
+	pub(crate) async fn server_action(&self, action: Action) -> Result<Option<String>, Failure> {
 		if action.guild().0 == 0 {
 			return Err(Failure::Protocol);
 		}
@@ -243,14 +243,6 @@ impl DiscordApi {
 				.map_err(|_| Failure::Ambiguous)
 			}
 		}
-	}
-}
-fn write_failure(failure: Failure) -> Failure {
-	// A response exceeding admission bounds can still belong to a completed write.
-	if failure == Failure::Capacity {
-		Failure::Ambiguous
-	} else {
-		failure
 	}
 }
 

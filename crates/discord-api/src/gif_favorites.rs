@@ -44,12 +44,7 @@ impl DiscordApi {
 		let patch = gif_favorites::encode_patch(&current, &gif, favorite)
 			.map_err(|_| Failure::ProtocolAt("gif-favorites-sync-unsupported"))?;
 		let bytes = self
-			.request_limited(
-				Method::PATCH,
-				"/users/@me/settings-proto/2",
-				Some(serde_json::json!({"settings":patch,"required_data_version":current.version})),
-				MAX_RESPONSE,
-			)
+			.patch_settings_proto(2, patch, u64::from(current.version), MAX_RESPONSE)
 			.await?;
 		let saved = gif_favorites::decode_response(&bytes)
 			.map_err(|_| Failure::ProtocolAt("gif-favorites-sync-unconfirmed"))?;
@@ -101,12 +96,7 @@ impl DiscordApi {
 		let patch = emoji_frecency::encode_uses(&current, &uses, now)
 			.map_err(|_| Failure::ProtocolAt("emoji-frecency-sync-unsupported"))?;
 		let bytes = self
-			.request_limited(
-				Method::PATCH,
-				"/users/@me/settings-proto/2",
-				Some(serde_json::json!({"settings":patch,"required_data_version":current.version})),
-				MAX_RESPONSE,
-			)
+			.patch_settings_proto(2, patch, u64::from(current.version), MAX_RESPONSE)
 			.await?;
 		let saved = gif_favorites::decode_response(&bytes)
 			.ok()
