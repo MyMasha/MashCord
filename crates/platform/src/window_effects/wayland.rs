@@ -103,7 +103,9 @@ impl Blur {
 					.as_ref()
 					.expect("bound compositor")
 					.create_region(&self.queue.handle(), ());
-				if let Some([width, height, radius]) = self.shape {
+				if let Some([width, height, radius]) = self.shape
+					&& width > 0 && height > 0
+				{
 					// Rounded window: one scanline per corner row, so the blur stops at the edge.
 					let radius = radius.clamp(0, width.min(height) / 2);
 					for row in 0..radius {

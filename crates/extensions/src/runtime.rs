@@ -215,32 +215,42 @@ mod tests {
 		let engine = engine();
 		let compiled = module(&engine, &package.wasm).expect("valid module");
 
+		// Entry-count cap + LRU touch with small keys (well below MAX_CACHED_MODULE_BYTES).
 		let mut cache = ModuleCache::default();
-		for id in 0..=(MAX_CACHED_MODULES as u8 + 2) {
-			let mut key = package.wasm.clone();
-			key.push(id);
+		for id in 0..=(MAX_CACHED_MODULES + 2) {
+			let key = (id as u32).to_le_bytes();
 			cache.insert(&key, engine.clone(), compiled.clone());
 			assert!(cache.entries.len() <= MAX_CACHED_MODULES);
 			assert!(cache.bytes <= MAX_CACHED_MODULE_BYTES);
 		}
-		// Touch the oldest surviving key so it moves to the back of the LRU queue.
-		let oldest_surviving = {
-			let mut key = package.wasm.clone();
-			key.push(3);
-			key
-		};
+		assert_eq!(cache.entries.len(), MAX_CACHED_MODULES);
+		// Entries 0, 1, 2 were evicted; 3 is the oldest surviving entry.
+		assert!(cache.get(&0_u32.to_le_bytes()).is_none());
+		let oldest_surviving = 3_u32.to_le_bytes();
 		assert!(cache.get(&oldest_surviving).is_some());
-		let mut replacement = package.wasm.clone();
-		replacement.push(99);
-		cache.insert(&replacement, engine.clone(), compiled.clone());
+		cache.insert(&u32::MAX.to_le_bytes(), engine.clone(), compiled.clone());
 		assert!(
 			cache.get(&oldest_surviving).is_some(),
-			"recently accessed module should survive eviction"
+			"recently accessed module should survive entry-count eviction"
 		);
 
+		// Byte-budget cap + LRU eviction with larger keys.
+		let mut byte_cache = ModuleCache::default();
+		let chunk = (MAX_CACHED_MODULE_BYTES / 3).max(package.wasm.len());
+		let mut keys = Vec::new();
+		for id in 0..5_u8 {
+			let mut key = vec![id; chunk];
+			key[0] = id;
+			byte_cache.insert(&key, engine.clone(), compiled.clone());
+			assert!(byte_cache.bytes <= MAX_CACHED_MODULE_BYTES);
+			keys.push(key);
+		}
+		assert!(byte_cache.get(&keys[0]).is_none());
+		assert!(byte_cache.get(&keys[4]).is_some());
+
 		let oversized = vec![0_u8; MAX_CACHED_MODULE_BYTES + 1];
-		let before_bytes = cache.bytes;
-		cache.insert(&oversized, engine, compiled);
-		assert_eq!(cache.bytes, before_bytes);
+		let before_bytes = byte_cache.bytes;
+		byte_cache.insert(&oversized, engine, compiled);
+		assert_eq!(byte_cache.bytes, before_bytes);
 	}
 }

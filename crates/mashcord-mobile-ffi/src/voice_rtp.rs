@@ -15,7 +15,6 @@ use chacha20poly1305::{
 };
 use mashcord_noise_suppressor::{FRAME_SAMPLES, FrameTelemetry, SuppressorMode};
 use opus2::{Application, Channels, Decoder, Encoder};
-use zeroize::Zeroize;
 
 use crate::audio::MobileAudioPipeline;
 
@@ -71,17 +70,10 @@ pub fn parse_ip_discovery_response(packet: &[u8]) -> Option<(String, u16)> {
 /// Authenticated RTP transport cipher (`aead_xchacha20_poly1305_rtpsize`).
 pub struct MobileVoiceCrypto {
 	cipher: XChaCha20Poly1305,
-	key_copy: [u8; 32],
 	nonce_counter: u32,
 	ssrc: u32,
 	sequence: u16,
 	timestamp: u32,
-}
-
-impl Drop for MobileVoiceCrypto {
-	fn drop(&mut self) {
-		self.key_copy.zeroize();
-	}
 }
 
 /// One authenticated, decrypted incoming RTP Opus packet.
@@ -98,7 +90,6 @@ impl MobileVoiceCrypto {
 	pub fn new(ssrc: u32, key: &[u8; 32]) -> Self {
 		Self {
 			cipher: XChaCha20Poly1305::new(key.into()),
-			key_copy: *key,
 			nonce_counter: 0,
 			ssrc,
 			sequence: 0,

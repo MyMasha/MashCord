@@ -451,7 +451,8 @@ fn feed(src: &gst_app::AppSrc, shared: &Shared, hint: u32) {
 	} else {
 		(hint as usize).clamp(1, MAX_CHUNK)
 	};
-	let count = want.min((shared.length - position) as usize);
+	let remaining = usize::try_from(shared.length - position).unwrap_or(usize::MAX);
+	let count = want.min(remaining);
 	let mut bytes = vec![0; count];
 	let read = shared.source.lock().map_err(|_| ()).and_then(|mut source| {
 		source

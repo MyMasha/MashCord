@@ -245,9 +245,13 @@ fn vault_key(directory: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>, Cred
 				.take(65)
 				.read_to_string(&mut hex)
 				.map_err(|_| CredentialError::Invalid)?;
-			let bytes = decode_hex(hex.trim())?;
-			let raw: [u8; 32] = bytes.try_into().map_err(|_| CredentialError::Invalid)?;
-			Ok(Zeroizing::new(raw))
+			let bytes = Zeroizing::new(decode_hex(hex.trim())?);
+			if bytes.len() != 32 {
+				return Err(CredentialError::Invalid);
+			}
+			let mut raw = Zeroizing::new([0_u8; 32]);
+			raw.copy_from_slice(&bytes);
+			Ok(raw)
 		}
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
 			let mut raw = Zeroizing::new([0_u8; 32]);
@@ -449,11 +453,18 @@ pub(crate) fn forget(directory: &Path, name: &str) -> Result<(), CredentialError
 		return Ok(());
 	}
 	cleanup_temporary(directory)?;
-	let _ = std::fs::remove_file(directory.join(enc_filename(name)));
-	match std::fs::remove_file(directory.join(name)) {
-		Ok(()) => sync_directory(directory),
-		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-		Err(_) => Err(CredentialError::Unavailable),
+	let mut removed = false;
+	for path in [directory.join(enc_filename(name)), directory.join(name)] {
+		match std::fs::remove_file(path) {
+			Ok(()) => removed = true,
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+			Err(_) => return Err(CredentialError::Unavailable),
+		}
+	}
+	if removed {
+		sync_directory(directory)
+	} else {
+		Ok(())
 	}
 }
 pub(crate) fn keyring_current(directory: &Path, name: &str) -> Result<(), CredentialError> {
@@ -546,7 +557,13 @@ mod tests {
 		std::fs::write(directory.join(".pending-crash"), b"SYNTHETIC").unwrap();
 		forget(&directory, crate::ACCOUNT).unwrap();
 		assert!(!directory.join(".pending-crash").exists());
+		assert!(!directory.join(enc_filename(crate::ACCOUNT)).exists());
 		assert!(load(&directory, crate::ACCOUNT).unwrap().is_none());
+		assert!(
+			load_encrypted_token(&directory, crate::ACCOUNT)
+				.unwrap()
+				.is_none()
+		);
 		assert!(keyring_stale(&directory, crate::ACCOUNT).unwrap());
 		save(&directory, crate::ACCOUNT, &secret).unwrap();
 		for id in 1..MAX_ENTRIES {
