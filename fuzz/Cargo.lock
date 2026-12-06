@@ -49,7 +49,7 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "client-core"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "iana-time-zone",
  "model",
@@ -73,7 +73,7 @@ checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 
 [[package]]
 name = "discord-protocol"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "base64",
  "model",
@@ -330,6 +330,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "mashcord-fuzz"
+version = "0.0.0"
+dependencies = [
+ "client-core",
+ "discord-protocol",
+ "libfuzzer-sys",
+ "model",
+ "session-cache",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -337,7 +348,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "model"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "serde",
  "zeroize",
@@ -461,19 +472,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "mashcord-fuzz"
-version = "0.0.0"
-dependencies = [
- "client-core",
- "discord-protocol",
- "libfuzzer-sys",
- "model",
- "session-cache",
-]
-
-[[package]]
 name = "session-cache"
-version = "0.4.5"
+version = "0.4.6"
 dependencies = [
  "model",
 ]
