@@ -1707,7 +1707,6 @@ dependencies = [
  "tokio",
  "url",
  "wreq",
- "wreq-util",
  "zeroize",
 ]
 
@@ -4310,7 +4309,6 @@ dependencies = [
  "chacha20poly1305",
  "jni 0.21.1",
  "mashcord-noise-suppressor",
- "model",
  "opus2",
  "zeroize",
 ]
@@ -9831,10 +9829,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 name = "xtask"
 version = "0.4.3"
 dependencies = [
- "client-core",
- "model",
  "serde_json",
- "test-support",
 ]
 
 [[package]]

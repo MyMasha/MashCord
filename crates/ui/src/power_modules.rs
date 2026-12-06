@@ -1123,7 +1123,7 @@ mod tests {
 		let state = test_support::demo_state();
 		let friend = state.friends().next().unwrap().clone();
 		let guild = state.guilds.first().unwrap().id;
-		let server_menu = crate::server_menu::ServerMenu::default();
+		let server_menu = crate::server::menu::ServerMenu::default();
 
 		let menu_texts = |dev_on: bool| -> Vec<String> {
 			let mut cfg = PowerModulesConfig::default();

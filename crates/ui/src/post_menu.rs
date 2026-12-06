@@ -1,5 +1,5 @@
 //! Forum post menus share the bounded channel action worker and local favorites.
-use crate::{channel_menu::row, design, dialog, shortcuts::ShortcutView, user_menu};
+use crate::{channel::menu::row, design, dialog, shortcuts::ShortcutView, user_menu};
 use client_core::{
 	Command, State,
 	channel_actions::{Action, Mute},

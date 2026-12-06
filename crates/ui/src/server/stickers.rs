@@ -4,7 +4,7 @@ use client_core::{Command, State};
 use egui::RichText;
 use model::{Id, server_admin::Action};
 
-pub(super) type PreparedSticker = (String, String, Vec<u8>, egui::ColorImage);
+pub(crate) type PreparedSticker = (String, String, Vec<u8>, egui::ColorImage);
 
 struct Upload {
 	name: String,
@@ -29,7 +29,7 @@ enum Dialog {
 }
 
 #[derive(Default)]
-pub(super) struct StickersUi {
+pub(crate) struct StickersUi {
 	pub request: u64,
 	choosing: bool,
 	request_started: bool,
@@ -167,7 +167,7 @@ impl StickersUi {
 		}
 		// A first load shows placeholder cards where the catalog will be listed.
 		let placeholder =
-			crate::server_admin::first_load(state, state.server_admin.stickers.is_some());
+			crate::server::admin::first_load(state, state.server_admin.stickers.is_some());
 		if state.server_admin.pending && !placeholder {
 			ui.horizontal(|ui| {
 				ui.spinner();

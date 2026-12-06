@@ -24,12 +24,7 @@ mod categories;
 pub use categories::debug_thread_navigation_check;
 #[cfg(feature = "demo")]
 pub use timeline::debug_unread_navigation_check;
-mod channel_browser;
-mod channel_marks;
-mod channel_menu;
-mod channel_permissions;
-#[cfg(test)]
-mod channel_welcome_tests;
+mod channel;
 mod components;
 mod composer_text;
 pub mod composer_tools;
@@ -55,9 +50,8 @@ pub mod fonts;
 pub mod i18n;
 #[cfg(all(debug_assertions, feature = "demo"))]
 pub fn debug_channel_creation(state: client_core::State) {
-	channel_menu::debug_creation(state);
+	channel::menu::debug_creation(state);
 }
-mod channel_pill;
 mod formatting;
 mod forum;
 mod forum_settings;
@@ -113,15 +107,7 @@ mod search;
 #[cfg(test)]
 mod search_navigation_tests;
 pub mod select;
-mod server_admin;
-mod server_audit_log;
-mod server_integrations;
-mod server_invites;
-mod server_menu;
-mod server_notifications;
-mod server_roles;
-mod server_settings;
-mod server_stickers;
+mod server;
 mod settings;
 mod setup;
 mod shortcuts;
@@ -321,9 +307,9 @@ pub struct MessagingUi {
 	pub own_presence_changed: bool,
 	pub own_presence_status: &'static str,
 	group_menu: group_menu::GroupMenu,
-	server_menu: server_menu::ServerMenu,
-	channel_menu: channel_menu::ChannelMenu,
-	channel_browser: channel_browser::ChannelBrowser,
+	server_menu: server::menu::ServerMenu,
+	channel_menu: channel::menu::ChannelMenu,
+	channel_browser: channel::browser::ChannelBrowser,
 	pub channel_preferences: model::ChannelPreferences,
 	pub channel_preferences_changed: bool,
 	pub channel_preferences_loaded: bool,
@@ -350,7 +336,7 @@ pub struct MessagingUi {
 	pub(crate) split_view: split_view::SplitViewUi,
 	pending_split_thread: Option<Id>,
 	settings: settings::Settings,
-	server_settings: server_settings::Editor,
+	server_settings: server::settings::Editor,
 	server_icon_sequence: u64,
 	server_emoji_sequence: u64,
 	server_sticker_sequence: u64,

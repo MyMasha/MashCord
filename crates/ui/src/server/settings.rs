@@ -73,7 +73,7 @@ impl Page {
 }
 
 #[derive(Default)]
-pub(super) struct Editor {
+pub(crate) struct Editor {
 	scope: Option<(u64, Id)>,
 	page: Page,
 	draft: Option<Settings>,
@@ -91,12 +91,12 @@ pub(super) struct Editor {
 	delete: bool,
 	delete_name: String,
 	emoji_picker: crate::emoji::picker::Picker,
-	pub(super) admin: crate::server_admin::Admin,
-	stickers: crate::server_stickers::StickersUi,
-	roles: crate::server_roles::RolesUi,
-	invites: crate::server_invites::InvitesUi,
-	integrations: crate::server_integrations::IntegrationsUi,
-	audit_log: crate::server_audit_log::AuditLogUi,
+	pub(crate) admin: crate::server::admin::Admin,
+	stickers: crate::server::stickers::StickersUi,
+	roles: crate::server::roles::RolesUi,
+	invites: crate::server::invites::InvitesUi,
+	integrations: crate::server::integrations::IntegrationsUi,
+	audit_log: crate::server::audit_log::AuditLogUi,
 }
 
 impl MessagingUi {
@@ -198,9 +198,9 @@ impl MessagingUi {
 			self.server_settings.stickers.load(state, guild)
 		} else {
 			let tab = match page {
-				Page::Members => crate::server_admin::AdminTab::Members,
-				Page::Bans => crate::server_admin::AdminTab::Bans,
-				_ => crate::server_admin::AdminTab::Emoji,
+				Page::Members => crate::server::admin::AdminTab::Members,
+				Page::Bans => crate::server::admin::AdminTab::Bans,
+				_ => crate::server::admin::AdminTab::Emoji,
 			};
 			self.server_settings.admin.load(state, guild, tab)
 		}
@@ -221,7 +221,7 @@ impl MessagingUi {
 		&mut self,
 		ctx: &egui::Context,
 		scope: (u64, Id, u64),
-		result: Result<Option<crate::server_stickers::PreparedSticker>, &'static str>,
+		result: Result<Option<crate::server::stickers::PreparedSticker>, &'static str>,
 	) {
 		if self.server_settings.scope == Some((scope.0, scope.1))
 			&& self.server_settings.stickers.request == scope.2
@@ -443,12 +443,12 @@ impl Editor {
 			} else {
 				Page::AuditLog
 			};
-			self.admin = crate::server_admin::Admin::default();
-			self.stickers = crate::server_stickers::StickersUi::default();
-			self.roles = crate::server_roles::RolesUi::default();
-			self.invites = crate::server_invites::InvitesUi::default();
-			self.integrations = crate::server_integrations::IntegrationsUi::default();
-			self.audit_log = crate::server_audit_log::AuditLogUi::default();
+			self.admin = crate::server::admin::Admin::default();
+			self.stickers = crate::server::stickers::StickersUi::default();
+			self.roles = crate::server::roles::RolesUi::default();
+			self.invites = crate::server::invites::InvitesUi::default();
+			self.integrations = crate::server::integrations::IntegrationsUi::default();
+			self.audit_log = crate::server::audit_log::AuditLogUi::default();
 			state.close_server_admin();
 		}
 		self.invites.sync(state, guild);
@@ -475,9 +475,9 @@ impl Editor {
 		}
 		if matches!(self.page, Page::Emoji | Page::Members | Page::Bans) {
 			let tab = match self.page {
-				Page::Members => crate::server_admin::AdminTab::Members,
-				Page::Bans => crate::server_admin::AdminTab::Bans,
-				_ => crate::server_admin::AdminTab::Emoji,
+				Page::Members => crate::server::admin::AdminTab::Members,
+				Page::Bans => crate::server::admin::AdminTab::Bans,
+				_ => crate::server::admin::AdminTab::Emoji,
 			};
 			if let Some(command) = self.admin.load(state, guild, tab) {
 				commands.push(command);
@@ -888,9 +888,9 @@ impl Editor {
 			}
 			Page::Emoji | Page::Members | Page::Bans => {
 				let tab = match self.page {
-					Page::Members => crate::server_admin::AdminTab::Members,
-					Page::Bans => crate::server_admin::AdminTab::Bans,
-					_ => crate::server_admin::AdminTab::Emoji,
+					Page::Members => crate::server::admin::AdminTab::Members,
+					Page::Bans => crate::server::admin::AdminTab::Bans,
+					_ => crate::server::admin::AdminTab::Emoji,
 				};
 				self.admin
 					.show(ui, state, guild, tab, avatars, profile, commands);
@@ -2076,7 +2076,7 @@ mod tests {
 			"navigate_away must guard unsaved sticker uploads"
 		);
 
-		view.server_settings.stickers = crate::server_stickers::StickersUi::default();
+		view.server_settings.stickers = crate::server::stickers::StickersUi::default();
 		view.server_settings.icon_pending = true;
 		assert!(view.has_server_settings_changes());
 		assert!(

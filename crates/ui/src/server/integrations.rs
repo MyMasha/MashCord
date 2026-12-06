@@ -32,7 +32,7 @@ struct Deletion {
 	name: String,
 }
 #[derive(Default)]
-pub(super) struct IntegrationsUi {
+pub(crate) struct IntegrationsUi {
 	page: Page,
 	channel: Option<Id>,
 	draft: Option<Draft>,
@@ -258,7 +258,7 @@ impl IntegrationsUi {
 			.is_some_and(|snapshot| snapshot.guild == guild && snapshot.channel == self.channel);
 		// The overview's first load is sketched in place; saves and reloads keep this line, as
 		// does an overview with neither webhooks nor apps to sketch.
-		let first_load = crate::server_admin::first_load(state, loaded)
+		let first_load = crate::server::admin::first_load(state, loaded)
 			&& self.page == Page::Overview
 			&& (self.can_manage_webhooks(state, guild)
 				|| self.channel.is_none() && state.can_manage_guild(guild));

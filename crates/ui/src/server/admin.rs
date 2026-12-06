@@ -14,7 +14,7 @@ struct Upload {
 	texture: egui::TextureHandle,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum AdminTab {
+pub(crate) enum AdminTab {
 	Emoji,
 	Members,
 	Bans,
@@ -47,7 +47,7 @@ enum Dialog {
 	},
 }
 #[derive(Default)]
-pub(super) struct Admin {
+pub(crate) struct Admin {
 	pub request: u64,
 	files: Option<Vec<std::path::PathBuf>>,
 	preparing: bool,

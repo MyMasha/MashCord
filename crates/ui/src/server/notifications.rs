@@ -21,7 +21,7 @@ fn duration_label(seconds: Option<u32>) -> &'static str {
 }
 
 #[derive(Default)]
-pub(super) struct Editor {
+pub(crate) struct Editor {
 	edits: NotificationOptions,
 	mute_duration: Option<u32>,
 	submitted: bool,
