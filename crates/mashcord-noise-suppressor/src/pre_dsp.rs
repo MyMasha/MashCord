@@ -31,7 +31,12 @@ impl BiquadHighPass {
 	/// Constructs a 2nd-order Butterworth (`Q = 1 / sqrt(2)`) high-pass filter.
 	pub fn new(sample_rate: u32, cutoff_hz: f32) -> Self {
 		let sr = (sample_rate.max(8_000)) as f64;
-		let fc = f64::from(cutoff_hz).clamp(20.0, sr * 0.45);
+		let cutoff = if cutoff_hz.is_finite() {
+			f64::from(cutoff_hz)
+		} else {
+			f64::from(DEFAULT_HPF_CUTOFF_HZ)
+		};
+		let fc = cutoff.clamp(20.0, sr * 0.45);
 		let w0 = 2.0 * std::f64::consts::PI * fc / sr;
 		let cos_w0 = w0.cos();
 		let sin_w0 = w0.sin();
@@ -238,6 +243,7 @@ impl MonoResampler {
 				input = &input[take..];
 			}
 
+			let prev_in_len = self.in_len;
 			loop {
 				let needed = match &self.inner {
 					ResamplerBackend::Passthrough => unreachable!(),
@@ -276,7 +282,25 @@ impl MonoResampler {
 					break;
 				}
 			}
+			if take == 0 && self.in_len == prev_in_len {
+				return Err("Resampler made no progress");
+			}
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn high_pass_non_finite_cutoff_falls_back_without_nan_poisoning() {
+		for cutoff in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+			let mut filter = BiquadHighPass::new(SAMPLE_RATE, cutoff);
+			for sample in [0.5, -0.25, 0.75, 0.0] {
+				assert!(filter.process_sample(sample).is_finite());
+			}
+		}
 	}
 }
