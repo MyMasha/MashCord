@@ -3905,20 +3905,7 @@ impl MessagingUi {
 		ui.painter().rect_filled(rect, 8, PILL_FILL);
 		let name = participant_user(state, channel, streamer)
 			.map_or("Participant", |user| user.name.as_str());
-		let (pill, font, margin) = if compact {
-			(egui::vec2(30.0, 15.0), 9.0, 5.0)
-		} else {
-			(egui::vec2(40.0, 20.0), 11.0, 8.0)
-		};
-		let live = egui::Rect::from_min_size(rect.left_top() + egui::Vec2::splat(margin), pill);
-		ui.painter().rect_filled(live, 4, colors.badge_fill());
-		ui.painter().text(
-			live.center(),
-			egui::Align2::CENTER_CENTER,
-			"LIVE",
-			egui::FontId::new(font, design::medium_family(ui.ctx())),
-			egui::Color32::WHITE,
-		);
+		paint_live_pill(ui, rect, compact, colors.badge_fill());
 		let enabled = self.can_watch(state, channel, streamer);
 		if !compact {
 			self.watch_stream_button(ui, rect, name, enabled);
@@ -4244,9 +4231,12 @@ impl MessagingUi {
 			} else {
 				"voice-recipient-not-in-call"
 			});
-			let status = format!("{name} · {label}");
-			avatar.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &status));
-			avatar.clone().on_hover_text(status);
+			avatar.widget_info(|| {
+				egui::WidgetInfo::labeled(egui::Role::Image, true, format!("{name} · {label}"))
+			});
+			avatar
+				.clone()
+				.on_hover_text_with(|| format!("{name} · {label}"));
 			// Plates keep a small corner status; the frameless DM stage relies on the ring.
 			if !frameless && !compact {
 				ui.put(
@@ -4264,21 +4254,7 @@ impl MessagingUi {
 		// Discord's LIVE pill marks a streamer on every tile size; strip tiles get a small one
 		// so it never covers the avatar. Clicking a remote streamer's LIVE pill starts watching.
 		if entry.participant.streaming {
-			let (pill, font) = if compact {
-				(egui::vec2(30.0, 15.0), 9.0)
-			} else {
-				(egui::vec2(40.0, 20.0), 11.0)
-			};
-			let margin = if compact { 5.0 } else { 8.0 };
-			let live = egui::Rect::from_min_size(rect.left_top() + egui::Vec2::splat(margin), pill);
-			ui.painter().rect_filled(live, 4, colors.badge_fill());
-			ui.painter().text(
-				live.center(),
-				egui::Align2::CENTER_CENTER,
-				"LIVE",
-				egui::FontId::new(font, design::medium_family(ui.ctx())),
-				egui::Color32::WHITE,
-			);
+			let live = paint_live_pill(ui, rect, compact, colors.badge_fill());
 			let can_watch = !own && self.can_watch(state, entry.channel, entry.participant.user);
 			if can_watch {
 				let live_resp = ui.interact(
@@ -5906,10 +5882,12 @@ impl MessagingUi {
 			if response.clicked() {
 				self.toggle_voice(deafen);
 			}
-			return response.on_hover_text(format!(
-				"{label}; {}",
-				crate::i18n::translate("voice-mute-toggle-applies-to-your-next-call")
-			));
+			return response.on_hover_text_with(|| {
+				format!(
+					"{label}; {}",
+					crate::i18n::translate("voice-mute-toggle-applies-to-your-next-call")
+				)
+			});
 		};
 		let channel = call.channel;
 		let can_speak = state.can_speak(channel);
@@ -7785,6 +7763,29 @@ fn paint_scaled_video(
 			.corner_radius(8),
 	);
 	dest
+}
+
+fn paint_live_pill(
+	ui: &egui::Ui,
+	rect: egui::Rect,
+	compact: bool,
+	fill: egui::Color32,
+) -> egui::Rect {
+	let (pill, font, margin) = if compact {
+		(egui::vec2(30.0, 15.0), 9.0, 5.0)
+	} else {
+		(egui::vec2(40.0, 20.0), 11.0, 8.0)
+	};
+	let live = egui::Rect::from_min_size(rect.left_top() + egui::Vec2::splat(margin), pill);
+	ui.painter().rect_filled(live, 4, fill);
+	ui.painter().text(
+		live.center(),
+		egui::Align2::CENTER_CENTER,
+		"LIVE",
+		egui::FontId::new(font, design::medium_family(ui.ctx())),
+		egui::Color32::WHITE,
+	);
+	live
 }
 
 /// Fill the tile edge to edge, cropping the overflow (Discord's camera framing).

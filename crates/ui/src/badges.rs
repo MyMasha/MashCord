@@ -434,17 +434,22 @@ fn customize_menu(
 									egui::StrokeKind::Outside,
 								);
 							}
-							let hint = if !hideable(*id) {
-								translate("badges-always-visible")
-							} else if *hidden {
-								translate("badges-click-show")
-							} else {
-								translate("badges-click-hide")
-							};
+							let id_val = *id;
+							let is_hidden = *hidden;
+							let badge_name = entry.name.as_str();
 							let response =
-								response.on_hover_text(format!("{}\n{hint}", entry.name));
-							if response.clicked() && hideable(*id) {
-								toggle = Some((*id, !hidden));
+								crate::design::LazyHover::on_hover_text_with(response, || {
+									let hint = if !hideable(id_val) {
+										translate("badges-always-visible")
+									} else if is_hidden {
+										translate("badges-click-show")
+									} else {
+										translate("badges-click-hide")
+									};
+									format!("{badge_name}\n{hint}")
+								});
+							if response.clicked() && hideable(id_val) {
+								toggle = Some((id_val, !is_hidden));
 							}
 						}
 					});

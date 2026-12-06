@@ -4,7 +4,7 @@
 //! (the cool MashCord neutrals, deep black, blue-grey, or a gradient recolour). Gradient
 //! variants paint a backdrop under translucent surfaces; see [`paint_backdrop`].
 use egui::{Color32, FontFamily, FontId, RichText, Stroke, epaint::FontColorTransferFunction};
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Tooltip text that is only formatted while the tooltip is actually shown.
 ///
@@ -186,6 +186,7 @@ static UI_DENSITY: AtomicU8 = AtomicU8::new(UiDensity::Default as u8);
 static SATURATION_PERCENT: AtomicU8 = AtomicU8::new(model::power_modules::MAX_SATURATION_PERCENT);
 static CUSTOM_GRADIENT: std::sync::OnceLock<std::sync::RwLock<CustomGradient>> =
 	std::sync::OnceLock::new();
+static CUSTOM_GRADIENT_REV: AtomicU64 = AtomicU64::new(0);
 
 fn custom_gradient_lock() -> &'static std::sync::RwLock<CustomGradient> {
 	CUSTOM_GRADIENT.get_or_init(|| std::sync::RwLock::new(CustomGradient::default()))
@@ -287,6 +288,7 @@ pub fn set_custom_gradient(gradient: CustomGradient) {
 	let clamped = gradient.clamped();
 	if let Ok(mut guard) = custom_gradient_lock().write() {
 		*guard = clamped;
+		CUSTOM_GRADIENT_REV.fetch_add(1, Ordering::Release);
 	}
 }
 
@@ -702,11 +704,28 @@ struct ExtensionPalette {
 	backdrop: Option<[Color32; 2]>,
 	background: Option<extensions::Background>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaletteCacheKey {
+	variant: Variant,
+	primary: u32,
+	saturation: u8,
+	custom_gradient_rev: u64,
+	extension_theme_rev: u64,
+	css_rev: u64,
+}
+#[derive(Clone, Copy)]
+struct PaletteCacheEntry {
+	key: PaletteCacheKey,
+	resolved: Palette,
+	control: Palette,
+}
 thread_local! {
 	static EXTENSION_THEME: std::cell::Cell<Option<[ExtensionPalette; 2]>> = const { std::cell::Cell::new(None) };
+	static EXTENSION_THEME_REV: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 	static EXTENSION_STYLE: std::cell::Cell<extensions::ThemeStyle> = std::cell::Cell::new(extensions::ThemeStyle::default());
 	static WINDOW_EFFECTS: std::cell::Cell<(bool, u8, u8)> = const { std::cell::Cell::new((false, 15, 50)) };
 	static BACKGROUND_IMAGE: std::cell::RefCell<Option<(std::sync::Arc<egui::ColorImage>, egui::TextureHandle)>> = const { std::cell::RefCell::new(None) };
+	static PALETTE_CACHE: std::cell::RefCell<[Option<PaletteCacheEntry>; 2]> = const { std::cell::RefCell::new([None, None]) };
 }
 
 /// Transparency always covers every surface: rail, sidebars, headers, chat and composer.
@@ -790,6 +809,7 @@ pub fn set_extension_theme(theme: Option<&extensions::Theme>) {
 		])
 	});
 	EXTENSION_THEME.set(palettes);
+	EXTENSION_THEME_REV.set(EXTENSION_THEME_REV.get().wrapping_add(1));
 	EXTENSION_STYLE.set(theme.map_or_else(extensions::ThemeStyle::default, |theme| theme.style));
 	if theme.is_none() {
 		BACKGROUND_IMAGE.with(|image| *image.borrow_mut() = None);
@@ -1270,8 +1290,19 @@ pub(crate) fn apply_palette_saturation(mut palette: Palette, percent: u8) -> Pal
 	palette
 }
 
+fn palette_cache_key(variant: Variant) -> PaletteCacheKey {
+	PaletteCacheKey {
+		variant,
+		primary: PRIMARY_COLOR.load(Ordering::Relaxed),
+		saturation: saturation_percent(),
+		custom_gradient_rev: CUSTOM_GRADIENT_REV.load(Ordering::Acquire),
+		extension_theme_rev: EXTENSION_THEME_REV.get(),
+		css_rev: crate::css_theme::active_css_revision(),
+	}
+}
+
 /// Resolve theme and accent colors before applying desktop opacity.
-fn resolved_colors(dark: bool, variant: Variant) -> Palette {
+fn compute_resolved_colors(dark: bool, variant: Variant) -> Palette {
 	let mut palette = builtin_colors(dark, variant);
 	let mut themed_accent = false;
 	if let Some(palettes) = EXTENSION_THEME.get() {
@@ -1284,6 +1315,41 @@ fn resolved_colors(dark: bool, variant: Variant) -> Palette {
 	}
 	crate::css_theme::apply_active_overlay(&mut palette, dark);
 	apply_palette_saturation(palette, saturation_percent())
+}
+
+fn cached_palette(dark: bool, variant: Variant, control: bool) -> Palette {
+	let slot = usize::from(dark);
+	let key = palette_cache_key(variant);
+	if let Some(cached) = PALETTE_CACHE.with(|cache| {
+		cache.borrow()[slot]
+			.filter(|entry| entry.key == key)
+			.map(|entry| {
+				if control {
+					entry.control
+				} else {
+					entry.resolved
+				}
+			})
+	}) {
+		return cached;
+	}
+	let resolved = compute_resolved_colors(dark, variant);
+	let control_palette = opaque_surfaces(resolved);
+	// Only populate the cache if no concurrent global revision change raced with resolution.
+	if palette_cache_key(variant) == key {
+		PALETTE_CACHE.with(|cache| {
+			cache.borrow_mut()[slot] = Some(PaletteCacheEntry {
+				key,
+				resolved,
+				control: control_palette,
+			});
+		});
+	}
+	if control { control_palette } else { resolved }
+}
+
+fn resolved_colors(dark: bool, variant: Variant) -> Palette {
+	cached_palette(dark, variant, false)
 }
 pub fn colors(dark: bool, variant: Variant) -> Palette {
 	let mut palette = resolved_colors(dark, variant);
@@ -1366,7 +1432,7 @@ pub fn palette_for(ctx: &egui::Context) -> Palette {
 /// Resolve them before desktop transparency: fully transparent premultiplied colors
 /// have already lost their RGB, so restoring their alpha would create black controls.
 pub(crate) fn control_colors(dark: bool, variant: Variant) -> Palette {
-	opaque_surfaces(resolved_colors(dark, variant))
+	cached_palette(dark, variant, true)
 }
 /// Main surfaces preserve gradient presets; widgets and popouts use opaque surfaces.
 pub fn window_palette(ui: &egui::Ui) -> Palette {

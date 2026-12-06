@@ -18,18 +18,10 @@ pub(crate) fn shortcode(text: &str) -> String {
 				.unwrap_or("emoji")
 		);
 	}
-	emoji_picker::standard()
-		.iter()
-		.position(|(value, _)| {
-			value
-				.chars()
-				.filter(|c| *c != '\u{fe0f}')
-				.eq(text.chars().filter(|c| *c != '\u{fe0f}'))
-		})
-		.map_or_else(
-			|| text.to_owned(),
-			|index| emoji_picker::shortcodes()[index].clone(),
-		)
+	emoji_picker::standard_index(text).map_or_else(
+		|| text.to_owned(),
+		|index| emoji_picker::shortcodes()[index].clone(),
+	)
 }
 
 /// The joined server whose catalog holds a custom emoji, with its current catalog entry.

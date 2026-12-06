@@ -109,16 +109,7 @@ pub(crate) fn complete_shortcode(
 	if !(1..=64).contains(&name.chars().count()) {
 		return None;
 	}
-	let emoji =
-		standard()
-			.iter()
-			.zip(discord_names())
-			.find_map(|((emoji, _), (_, _, aliases))| {
-				aliases
-					.split(',')
-					.any(|alias| alias.eq_ignore_ascii_case(name))
-					.then_some(*emoji)
-			})?;
+	let emoji = standard()[alias_index(name)?].0;
 	let start = draft[..start].chars().count();
 	insert(
 		draft,
@@ -156,23 +147,73 @@ pub(crate) fn discord_names() -> &'static [(&'static str, &'static str, &'static
 	})
 }
 
+struct CatalogIndex {
+	by_text: std::collections::HashMap<std::borrow::Cow<'static, str>, usize>,
+	by_alias: std::collections::HashMap<&'static str, usize>,
+}
+
+fn strip_fe0f<'a>(text: &'a str, scratch: &'a mut [u8; 128]) -> std::borrow::Cow<'a, str> {
+	if !text.contains('\u{fe0f}') {
+		return std::borrow::Cow::Borrowed(text);
+	}
+	if text.len() <= scratch.len() {
+		let mut len = 0;
+		for c in text.chars().filter(|c| *c != '\u{fe0f}') {
+			len += c.encode_utf8(&mut scratch[len..]).len();
+		}
+		std::borrow::Cow::Borrowed(std::str::from_utf8(&scratch[..len]).expect("normalized UTF-8"))
+	} else {
+		std::borrow::Cow::Owned(text.chars().filter(|c| *c != '\u{fe0f}').collect())
+	}
+}
+
+fn catalog_indices() -> &'static CatalogIndex {
+	static INDEX: OnceLock<CatalogIndex> = OnceLock::new();
+	INDEX.get_or_init(|| {
+		let entries = standard();
+		let names = discord_names();
+		let mut by_text = std::collections::HashMap::with_capacity(entries.len());
+		let mut by_alias = std::collections::HashMap::with_capacity(names.len() * 2);
+		for (position, ((text, _), (_, primary, aliases))) in entries.iter().zip(names).enumerate()
+		{
+			let normalized = if text.contains('\u{fe0f}') {
+				std::borrow::Cow::Owned(text.chars().filter(|c| *c != '\u{fe0f}').collect())
+			} else {
+				std::borrow::Cow::Borrowed(*text)
+			};
+			by_text.entry(normalized).or_insert(position);
+			for key in std::iter::once(*primary).chain(aliases.split(',')) {
+				by_alias.entry(key).or_insert(position);
+			}
+		}
+		CatalogIndex { by_text, by_alias }
+	})
+}
+
+/// Catalog index for a standard Unicode emoji, ignoring U+FE0F variation selectors.
+pub(crate) fn standard_index(text: &str) -> Option<usize> {
+	let mut scratch = [0u8; 128];
+	let key = strip_fe0f(text, &mut scratch);
+	catalog_indices().by_text.get(key.as_ref()).copied()
+}
+
+/// Catalog index by Discord shortcode alias (case-insensitive ASCII).
+fn alias_index(name: &str) -> Option<usize> {
+	let by_alias = &catalog_indices().by_alias;
+	if name.bytes().any(|b| b.is_ascii_uppercase()) {
+		by_alias.get(name.to_ascii_lowercase().as_str()).copied()
+	} else {
+		by_alias.get(name).copied()
+	}
+}
+
 /// Catalog index by Unicode text or Discord name, for frecency keys synced from the account.
 fn catalog_index(key: &str) -> Option<usize> {
-	static INDEX: OnceLock<std::collections::HashMap<&'static str, usize>> = OnceLock::new();
-	INDEX
-		.get_or_init(|| {
-			let mut index = std::collections::HashMap::new();
-			for (position, ((text, _), (_, primary, aliases))) in
-				standard().iter().zip(discord_names()).enumerate()
-			{
-				for key in [*text, *primary].into_iter().chain(aliases.split(',')) {
-					index.entry(key).or_insert(position);
-				}
-			}
-			index
-		})
+	catalog_indices()
+		.by_alias
 		.get(key)
 		.copied()
+		.or_else(|| standard_index(key))
 }
 
 /// The account frecency key: a custom emoji id or, unverified, the Discord name.
@@ -3522,6 +3563,14 @@ mod tests {
 		let mut single = "no :x:".to_owned();
 		assert!(complete_shortcode(&mut single, 6, 64, false).is_some());
 		assert_eq!(single, "no ❌");
+		let mut upper = ":HEART:".to_owned();
+		assert!(complete_shortcode(&mut upper, 7, 64, false).is_some());
+		assert_eq!(upper, "❤️");
+		let mut literal_emoji = ":😀:".to_owned();
+		assert!(complete_shortcode(&mut literal_emoji, 3, 64, false).is_none());
+		assert_eq!(crate::emoji_details::shortcode("❤"), ":heart:");
+		assert_eq!(crate::emoji_details::shortcode("❤️"), ":heart:");
+		assert_eq!(crate::emoji_details::shortcode("heart"), "heart");
 		assert!(model::message_options::valid(
 			&shortcode,
 			client_core::MAX_CONTENT,

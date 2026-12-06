@@ -878,31 +878,66 @@ impl MediaLibrary {
 
 	fn evict(&mut self, pool: Pool, keep: (&Source, Motion, Size)) {
 		let (byte_limit, count_limit) = pool.limits();
-		loop {
-			let (mut bytes, mut count) = (0, 0);
-			let mut oldest: Option<(u64, &Source, usize)> = None;
-			for (source, slot) in &self.slots {
-				for (index, held) in slot.held.iter().enumerate() {
-					if held.pool() != pool {
-						continue;
-					}
-					bytes += held.bytes();
-					count += 1;
-					let kept = source == keep.0 && held.motion == keep.1 && held.size == keep.2;
-					if !kept && oldest.is_none_or(|(used, ..)| held.used < used) {
-						oldest = Some((held.used, source, index));
-					}
+		let (mut bytes, mut count) = (0usize, 0usize);
+		let mut oldest: Option<(u64, usize, &Source, usize)> = None;
+		for (source, slot) in &self.slots {
+			for (index, held) in slot.held.iter().enumerate() {
+				if held.pool() != pool {
+					continue;
+				}
+				let held_bytes = held.bytes();
+				bytes += held_bytes;
+				count += 1;
+				let kept = source == keep.0 && held.motion == keep.1 && held.size == keep.2;
+				if !kept && oldest.is_none_or(|(used, ..)| held.used < used) {
+					oldest = Some((held.used, held_bytes, source, index));
 				}
 			}
-			if bytes <= byte_limit && count <= count_limit {
-				return;
-			}
-			let Some((_, source, index)) = oldest else {
-				return;
-			};
-			let source = source.clone();
+		}
+		if bytes <= byte_limit && count <= count_limit {
+			return;
+		}
+		let Some((_, oldest_bytes, oldest_source, oldest_index)) = oldest else {
+			return;
+		};
+		// Fast path: evicting a single oldest entry satisfies both limits without allocating a Vec.
+		if bytes.saturating_sub(oldest_bytes) <= byte_limit && count - 1 <= count_limit {
+			let source = oldest_source.clone();
 			if let Some(slot) = self.slots.get_mut(&source) {
+				slot.held.remove(oldest_index);
+			}
+			return;
+		}
+		// Bulk eviction: gather evictable entries in one pass, sort once by recency, and trim.
+		let mut candidates: Vec<(u64, usize, Source, Motion, Size)> = Vec::with_capacity(count);
+		for (source, slot) in &self.slots {
+			for held in &slot.held {
+				if held.pool() != pool {
+					continue;
+				}
+				let kept = source == keep.0 && held.motion == keep.1 && held.size == keep.2;
+				if !kept {
+					candidates.push((
+						held.used,
+						held.bytes(),
+						source.clone(),
+						held.motion,
+						held.size,
+					));
+				}
+			}
+		}
+		candidates.sort_unstable_by_key(|(used, ..)| *used);
+		for (_, held_bytes, source, motion, size) in candidates {
+			if bytes <= byte_limit && count <= count_limit {
+				break;
+			}
+			if let Some(slot) = self.slots.get_mut(&source)
+				&& let Some(index) = slot.index(motion, size)
+			{
 				slot.held.remove(index);
+				bytes = bytes.saturating_sub(held_bytes);
+				count -= 1;
 			}
 		}
 	}
