@@ -4,6 +4,7 @@ use client_core::channel_actions::{
 	Action, Edit, ForumEdit, Mute, Outcome, PostDetails, REQUIRE_TAG, VoiceEdit,
 };
 use model::{Id, permissions};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 use wreq::Method;
@@ -16,10 +17,15 @@ fn write_failure(failure: Failure) -> Failure {
 		failure
 	}
 }
-fn channel_value(bytes: &[u8], guild: Id, channel: Option<Id>) -> Result<Value, Failure> {
-	let value: Value = discord_protocol::decode(bytes).map_err(|_| Failure::Protocol)?;
-	let dto: discord_protocol::ChannelDto =
-		discord_protocol::decode(bytes).map_err(|_| Failure::Protocol)?;
+fn decode_value(bytes: &[u8]) -> Result<Value, Failure> {
+	discord_protocol::decode(bytes).map_err(|_| Failure::Protocol)
+}
+fn validated_channel_dto(
+	value: &Value,
+	guild: Id,
+	channel: Option<Id>,
+) -> Result<discord_protocol::ChannelDto, Failure> {
+	let dto = discord_protocol::ChannelDto::deserialize(value).map_err(|_| Failure::Protocol)?;
 	if dto.id.0 == 0
 		|| dto.guild_id != Some(guild)
 		|| channel.is_some_and(|id| dto.id != id)
@@ -34,13 +40,14 @@ fn channel_value(bytes: &[u8], guild: Id, channel: Option<Id>) -> Result<Value, 
 	{
 		return Err(Failure::Protocol);
 	}
-	Ok(value)
+	Ok(dto)
 }
-fn channel_result(bytes: &[u8], guild: Id, channel: Option<Id>) -> Result<Outcome, Failure> {
-	let value = channel_value(bytes, guild, channel)?;
-	let dto: discord_protocol::ChannelDto =
-		discord_protocol::decode(bytes).map_err(|_| Failure::Protocol)?;
-	let overwrites = overwrites_from_value(&value)?;
+fn channel_outcome(
+	value: &Value,
+	dto: discord_protocol::ChannelDto,
+	guild: Id,
+) -> Result<Outcome, Failure> {
+	let overwrites = overwrites_from_value(value)?;
 	let metadata = overwrites.map(|overwrites| permissions::Channel {
 		id: dto.id,
 		guild,
@@ -51,9 +58,16 @@ fn channel_result(bytes: &[u8], guild: Id, channel: Option<Id>) -> Result<Outcom
 		permissions: metadata,
 	})
 }
-fn thread_reference_result(bytes: &[u8], guild: Id, channel: Id) -> Result<Outcome, Failure> {
-	let dto: discord_protocol::ChannelDto =
-		discord_protocol::decode(bytes).map_err(|_| Failure::Protocol)?;
+fn channel_result(bytes: &[u8], guild: Id, channel: Option<Id>) -> Result<Outcome, Failure> {
+	let value = decode_value(bytes)?;
+	let dto = validated_channel_dto(&value, guild, channel)?;
+	channel_outcome(&value, dto, guild)
+}
+fn validate_thread_reference(
+	dto: discord_protocol::ChannelDto,
+	guild: Id,
+	channel: Id,
+) -> Result<model::Channel, Failure> {
 	if dto.id != channel
 		|| dto.guild_id != Some(guild)
 		|| dto.is_obfuscated()
@@ -64,8 +78,12 @@ fn thread_reference_result(bytes: &[u8], guild: Id, channel: Id) -> Result<Outco
 	{
 		return Err(Failure::Protocol);
 	}
-	let channel =
-		discord_protocol::threads::into_thread(dto, guild).map_err(|_| Failure::Protocol)?;
+	discord_protocol::threads::into_thread(dto, guild).map_err(|_| Failure::Protocol)
+}
+fn thread_reference_result(bytes: &[u8], guild: Id, channel: Id) -> Result<Outcome, Failure> {
+	let dto: discord_protocol::ChannelDto =
+		discord_protocol::decode(bytes).map_err(|_| Failure::Protocol)?;
+	let channel = validate_thread_reference(dto, guild, channel)?;
 	Ok(Outcome::Channel {
 		channel: Box::new(channel),
 		permissions: None,
@@ -92,22 +110,15 @@ fn created_thread_result(bytes: &[u8], guild: Id, parent: Id) -> Result<Outcome,
 	})
 }
 // GET channel includes the current user's member object for joined threads.
-fn post_result(bytes: &[u8], guild: Id, channel: Id) -> Result<Outcome, Failure> {
-	let Outcome::Channel {
-		channel: target, ..
-	} = thread_reference_result(bytes, guild, channel)?
-	else {
-		unreachable!()
-	};
+fn post_result_from_value(value: &Value, guild: Id, channel: Id) -> Result<Outcome, Failure> {
+	let dto = discord_protocol::ChannelDto::deserialize(value).map_err(|_| Failure::Protocol)?;
+	let target = validate_thread_reference(dto, guild, channel)?;
 	if !matches!(target.kind, 10..=12) {
 		return Err(Failure::Protocol);
 	}
-	let value: Value = discord_protocol::decode(bytes).map_err(|_| Failure::Protocol)?;
 	let owner = match value.get("owner_id") {
 		None | Some(Value::Null) => None,
-		Some(value) => {
-			Some(serde_json::from_value::<Id>(value.clone()).map_err(|_| Failure::Protocol)?)
-		}
+		Some(value) => Some(Id::deserialize(value).map_err(|_| Failure::Protocol)?),
 	};
 	if owner.is_some_and(|id| id.0 == 0) {
 		return Err(Failure::Protocol);
@@ -124,7 +135,7 @@ fn post_result(bytes: &[u8], guild: Id, channel: Id) -> Result<Outcome, Failure>
 	if let Some(member) = member
 		&& let Some(id) = member.get("id")
 	{
-		let id: Id = serde_json::from_value(id.clone()).map_err(|_| Failure::Protocol)?;
+		let id = Id::deserialize(id).map_err(|_| Failure::Protocol)?;
 		if id != channel {
 			return Err(Failure::Protocol);
 		}
@@ -147,13 +158,13 @@ fn post_result(bytes: &[u8], guild: Id, channel: Id) -> Result<Outcome, Failure>
 		.and_then(|m| m.get("mute_config"))
 		.filter(|v| !v.is_null())
 		.map(|v| {
-			serde_json::from_value::<discord_protocol::notifications::MuteConfig>(v.clone())
+			discord_protocol::notifications::MuteConfig::deserialize(v)
 				.map_err(|_| Failure::Protocol)
 		})
 		.transpose()?
 		.and_then(|m| m.until());
 	Ok(Outcome::Post {
-		channel: target,
+		channel: Box::new(target),
 		details: PostDetails {
 			owner,
 			archived: value["thread_metadata"]["archived"]
@@ -170,6 +181,10 @@ fn post_result(bytes: &[u8], guild: Id, channel: Id) -> Result<Outcome, Failure>
 		},
 	})
 }
+fn post_result(bytes: &[u8], guild: Id, channel: Id) -> Result<Outcome, Failure> {
+	let value = decode_value(bytes)?;
+	post_result_from_value(&value, guild, channel)
+}
 fn overwrites_from_value(value: &Value) -> Result<Option<Vec<permissions::Overwrite>>, Failure> {
 	value
 		.get("permission_overwrites")
@@ -180,8 +195,7 @@ fn overwrites_from_value(value: &Value) -> Result<Option<Vec<permissions::Overwr
 				.ok_or(Failure::Protocol)?;
 			let mut result = Vec::with_capacity(rows.len());
 			for row in rows {
-				let id: Id =
-					serde_json::from_value(row["id"].clone()).map_err(|_| Failure::Protocol)?;
+				let id = Id::deserialize(&row["id"]).map_err(|_| Failure::Protocol)?;
 				let kind = row["type"]
 					.as_u64()
 					.filter(|n| *n <= 1)
@@ -545,6 +559,7 @@ impl DiscordApi {
 		if *action == Action::Reference {
 			return thread_reference_result(&bytes, guild, channel);
 		}
+		let source = decode_value(&bytes)?;
 		if matches!(
 			action,
 			Action::PostLoad
@@ -556,15 +571,13 @@ impl DiscordApi {
 				| Action::PostMute(_)
 				| Action::PostNotifications(_)
 		) || (matches!(action, Action::Delete)
-			&& serde_json::from_slice::<Value>(&bytes)
-				.ok()
-				.is_some_and(|v| matches!(v["type"].as_u64(), Some(10..=12))))
+			&& matches!(source["type"].as_u64(), Some(10..=12)))
 		{
-			return self.post_action(guild, channel, action, &bytes).await;
+			return self.post_action(guild, channel, action, &source).await;
 		}
-		let source = channel_value(&bytes, guild, Some(channel))?;
 		// Validate full overwrite metadata before copying it to a creation request.
-		channel_result(&bytes, guild, Some(channel))?;
+		let dto = validated_channel_dto(&source, guild, Some(channel))?;
+		let initial_outcome = channel_outcome(&source, dto, guild)?;
 		if let Action::CreateThread { name, message } = action {
 			if !matches!(source["type"].as_u64(), Some(0 | 5)) {
 				return Err(Failure::Protocol);
@@ -584,9 +597,8 @@ impl DiscordApi {
 			let bytes = match response {
 				Ok(bytes) => bytes,
 				Err(Failure::ProtocolAt(client_core::channel_actions::THREAD_ALREADY_OPENED))
-					if message.is_some() =>
+					if let Some(thread_id) = *message =>
 				{
-					let thread_id = message.unwrap();
 					let thread_path = format!("/channels/{thread_id}");
 					match self
 						.request_limited(Method::GET, &thread_path, None, MAX_CHANNEL_BYTES)
@@ -692,7 +704,7 @@ impl DiscordApi {
 					voice_body(&mut body, before, after);
 				}
 				if body.as_object().is_some_and(|o| o.is_empty()) {
-					return channel_result(&bytes, guild, Some(channel));
+					return Ok(initial_outcome);
 				}
 				(Method::PATCH, path, Some(body))
 			}
@@ -710,10 +722,10 @@ impl DiscordApi {
 				};
 				let mut body = json!({"name":name,"type":kind.wire_kind(),"parent_id":parent});
 				if !parent.is_null() {
-					let parent_id: Id =
-						serde_json::from_value(parent).map_err(|_| Failure::Protocol)?;
+					let parent_id = Id::deserialize(&parent).map_err(|_| Failure::Protocol)?;
+					let fetched;
 					let category = if parent_id == channel {
-						source.clone()
+						&source
 					} else {
 						let bytes = self
 							.request_limited(
@@ -723,8 +735,10 @@ impl DiscordApi {
 								MAX_CHANNEL_BYTES,
 							)
 							.await?;
-						channel_result(&bytes, guild, Some(parent_id))?;
-						channel_value(&bytes, guild, Some(parent_id))?
+						fetched = decode_value(&bytes)?;
+						validated_channel_dto(&fetched, guild, Some(parent_id))?;
+						overwrites_from_value(&fetched)?;
+						&fetched
 					};
 					if category["type"] != 4 || !category["permission_overwrites"].is_array() {
 						return Err(Failure::Protocol);
@@ -749,7 +763,8 @@ impl DiscordApi {
 			.await
 			.map_err(write_failure)?;
 		if matches!(action, Action::Delete) {
-			channel_value(&bytes, guild, Some(channel)).map_err(write_failure)?;
+			let deleted = decode_value(&bytes).map_err(write_failure)?;
+			validated_channel_dto(&deleted, guild, Some(channel)).map_err(write_failure)?;
 			return Ok(Outcome::Deleted);
 		}
 		let expected = matches!(action, Action::Edit { .. }).then_some(channel);
@@ -799,9 +814,9 @@ impl DiscordApi {
 		guild: Id,
 		channel: Id,
 		action: &Action,
-		bytes: &[u8],
+		source: &Value,
 	) -> Result<Outcome, Failure> {
-		let initial = post_result(bytes, guild, channel)?;
+		let initial = post_result_from_value(source, guild, channel)?;
 		let Outcome::Post {
 			channel: target,
 			details,
@@ -818,14 +833,14 @@ impl DiscordApi {
 				MAX_CHANNEL_BYTES,
 			)
 			.await?;
-		let parent_value = channel_value(&parent_bytes, guild, Some(parent))?;
+		let parent_value = decode_value(&parent_bytes)?;
+		validated_channel_dto(&parent_value, guild, Some(parent))?;
 		if !matches!(parent_value["type"].as_u64(), Some(0 | 5 | 15 | 16)) {
 			return Err(Failure::Protocol);
 		}
 		if matches!(action, Action::PostLoad) {
 			return Ok(initial);
 		}
-		let source: Value = discord_protocol::decode(bytes).map_err(|_| Failure::Protocol)?;
 		let path = format!("/channels/{channel}");
 		let (method, write_path, body) = match action {
 			Action::PostFollow(follow) => {
@@ -909,10 +924,8 @@ impl DiscordApi {
 			.as_ref()
 			.and_then(|body| body.get("mute_config"))
 			.map(|config| {
-				serde_json::from_value::<discord_protocol::notifications::MuteConfig>(
-					config.clone(),
-				)
-				.map_err(|_| Failure::Protocol)
+				discord_protocol::notifications::MuteConfig::deserialize(config)
+					.map_err(|_| Failure::Protocol)
 			})
 			.transpose()?
 			.and_then(|config| config.until());

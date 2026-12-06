@@ -27,10 +27,8 @@ impl State {
 			&& self.can_read_history(parent)
 			&& (kind != Kind::Private
 				|| self.permission(parent, model::permissions::MANAGE_THREADS) == Some(true))
-			&& self.channels.iter().any(|c| {
-				c.id == parent
-					&& c.guild
-						.is_some_and(|guild| self.guilds.iter().any(|g| g.id == guild))
+			&& self.channel(parent).is_some_and(|c| {
+				c.guild.is_some_and(|guild| self.guild(guild).is_some())
 					&& match kind {
 						Kind::Public => matches!(c.kind, 0 | 5 | 15 | 16),
 						Kind::Private | Kind::JoinedPrivate => c.kind == 0,
@@ -102,10 +100,9 @@ impl State {
 			|| !view.loading
 			|| self.search.is_some()
 			|| !self.can_archive(parent, view.kind)
-			|| !self
-				.channels
-				.iter()
-				.any(|c| c.id == parent && c.guild == Some(view.guild))
+			|| self
+				.channel(parent)
+				.is_none_or(|c| c.guild != Some(view.guild))
 		{
 			return;
 		}
@@ -227,7 +224,7 @@ impl State {
 		let is_thread =
 			|c: &&Channel| matches!(c.kind, 10..=12) && c.parent_id == Some(message.channel);
 		if message.flags & model::HAS_THREAD != 0
-			&& let Some(thread) = self.channels.iter().find(|c| c.id == message.id)
+			&& let Some(thread) = self.channel(message.id)
 			&& is_thread(&thread)
 		{
 			return Some(thread);

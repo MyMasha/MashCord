@@ -537,7 +537,7 @@ impl State {
 		self.auth == AuthState::Authenticated
 			&& self.gateway_connected
 			&& self.read_state.pending.is_none()
-			&& self.guilds.iter().any(|g| g.id == guild)
+			&& self.guild(guild).is_some()
 			&& self.channels.iter().any(|channel| {
 				channel.guild == Some(guild) && self.unread(channel.id) == Some(true)
 			})

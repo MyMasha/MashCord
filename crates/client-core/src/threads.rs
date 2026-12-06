@@ -11,7 +11,7 @@ impl State {
 		mut threads: Vec<Channel>,
 		removed: Vec<Id>,
 	) -> Result<(), &'static str> {
-		if !self.guilds.iter().any(|g| g.id == guild) {
+		if self.guild(guild).is_none() {
 			return Ok(());
 		}
 		if threads.len() + removed.len() > MAX_NAV

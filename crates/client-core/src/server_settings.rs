@@ -204,7 +204,9 @@ impl State {
 				self.server_settings.needs_refresh = true;
 				return Ok(());
 			}
-			if let Some(guild) = self.guilds.iter_mut().find(|guild| guild.id == event.guild) {
+			if let Some(index) = self.guild_index(event.guild)
+				&& let Some(guild) = self.guilds.get_mut(index)
+			{
 				guild.name.clone_from(&snapshot.name);
 				guild.icon.clone_from(&snapshot.icon);
 				if !self.server_settings.notification_default_changed {

@@ -188,10 +188,25 @@ pub struct State {
 	pub(crate) dm_ringing: Vec<(Id, Vec<Id>)>,
 	pub ring_error: Option<(Id, u64, &'static str)>,
 	pub roster: Vec<RosterEntry>,
+	roster_bytes: Option<(usize, usize, usize)>,
 	pub preview: Option<StreamPreview>,
 	sequence: u64,
 }
 impl State {
+	fn roster_bytes(&mut self) -> usize {
+		let stamp = (self.roster.as_ptr() as usize, self.roster.len());
+		if let Some((ptr, len, bytes)) = self.roster_bytes
+			&& (ptr, len) == stamp
+		{
+			return bytes;
+		}
+		let bytes = self.roster.iter().map(RosterEntry::bytes).sum();
+		self.roster_bytes = Some((stamp.0, stamp.1, bytes));
+		bytes
+	}
+	fn set_roster_bytes(&mut self, bytes: usize) {
+		self.roster_bytes = Some((self.roster.as_ptr() as usize, self.roster.len(), bytes));
+	}
 	/// Bounded, retained private-call membership across conversations.
 	pub fn dm_call_participants(&self) -> impl Iterator<Item = (Id, &[Participant])> {
 		self.dm_participants
@@ -573,12 +588,11 @@ impl ClientState {
 			channel,
 			model::permissions::VIEW_CHANNEL | model::permissions::CONNECT,
 		) == Some(true)
-			&& self.channels.iter().any(|c| {
-				c.id == channel
-					&& ((c.guild.is_some() && c.kind == 2)
-						|| (c.guild.is_none()
-							&& ((c.kind == 1 && c.recipients.len() == 1)
-								|| (c.kind == 3 && c.recipients.len() < MAX_PARTICIPANTS))))
+			&& self.channel(channel).is_some_and(|c| {
+				(c.guild.is_some() && c.kind == 2)
+					|| (c.guild.is_none()
+						&& ((c.kind == 1 && c.recipients.len() == 1)
+							|| (c.kind == 3 && c.recipients.len() < MAX_PARTICIPANTS)))
 			})
 	}
 	fn dm_call_participant(&self, channel: Id, user: Id) -> bool {
@@ -913,6 +927,7 @@ impl ClientState {
 					self.voice
 						.roster
 						.retain(|r| Some(r.guild) != guild && guild.is_some());
+					self.voice.roster_bytes = None;
 				}
 				for entry in participants {
 					if guild.is_some_and(|guild| entry.guild != guild) {
@@ -1033,6 +1048,7 @@ impl ClientState {
 							});
 						}
 					}
+					self.remember_dm_participants(channel, &participants);
 					if let Some(call) = &mut self.voice.active
 						&& call.channel == channel
 					{
@@ -1043,12 +1059,11 @@ impl ClientState {
 						}) {
 							self.voice.outgoing = None;
 						}
-						call.participants = participants.clone();
 						call.watching.retain(|user| {
 							participants.iter().any(|p| p.user == *user && p.streaming)
 						});
+						call.participants = participants;
 					}
-					self.remember_dm_participants(channel, participants);
 				}
 			}
 			Event::Deleted { channel } => self.end_voice_channel(channel),
@@ -1095,15 +1110,7 @@ impl ClientState {
 					streaming,
 				};
 				if let Some(guild) = guild {
-					let previous = self
-						.voice
-						.roster
-						.iter()
-						.find(|r| r.guild == guild && r.participant.user == user)
-						.and_then(|r| r.member.clone());
-					self.voice
-						.roster
-						.retain(|r| r.guild != guild || r.participant.user != user);
+					let previous = self.remove_roster_entry(guild, user);
 					if let Some(channel) = channel {
 						self.update_roster(RosterEntry {
 							guild,
@@ -1152,7 +1159,7 @@ impl ClientState {
 							.iter()
 							.any(|(id, _)| *id == channel)
 					{
-						self.remember_dm_participants(channel, vec![participant]);
+						self.remember_dm_participants(channel, &[participant]);
 					}
 				}
 				if self.voice.preview.as_ref().is_some_and(|preview| {
@@ -1306,32 +1313,42 @@ impl ClientState {
 			| Event::Watch { .. } => {} // The desktop consumes negotiation material; core never retains it.
 		}
 	}
+	fn remove_roster_entry(&mut self, guild: Id, user: Id) -> Option<Member> {
+		let mut bytes = self.voice.roster_bytes();
+		let mut previous = None;
+		let mut i = 0;
+		while i < self.voice.roster.len() {
+			if self.voice.roster[i].guild == guild && self.voice.roster[i].participant.user == user
+			{
+				let removed = self.voice.roster.remove(i);
+				bytes = bytes.saturating_sub(removed.bytes());
+				if previous.is_none() {
+					previous = removed.member;
+				}
+			} else {
+				i += 1;
+			}
+		}
+		self.voice.set_roster_bytes(bytes);
+		previous
+	}
 	fn update_roster(&mut self, entry: RosterEntry) -> bool {
-		if !self
-			.channels
-			.iter()
-			.any(|c| c.id == entry.channel && c.guild == Some(entry.guild) && c.kind == 2)
+		if self
+			.channel(entry.channel)
+			.is_none_or(|c| c.guild != Some(entry.guild) || c.kind != 2)
 		{
 			return true;
 		}
-		self.voice
-			.roster
-			.retain(|r| r.guild != entry.guild || r.participant.user != entry.participant.user);
-		if self.voice.roster.len() >= MAX_ROSTER
-			|| self
-				.voice
-				.roster
-				.iter()
-				.map(RosterEntry::bytes)
-				.sum::<usize>()
-				+ entry.bytes()
-				> MAX_ROSTER_BYTES
-		{
+		let _ = self.remove_roster_entry(entry.guild, entry.participant.user);
+		let bytes = self.voice.roster_bytes();
+		let entry_bytes = entry.bytes();
+		if self.voice.roster.len() >= MAX_ROSTER || bytes + entry_bytes > MAX_ROSTER_BYTES {
 			self.disconnect_voice("Voice roster exceeds safe capacity; reconnect to refresh");
 			self.status = "Voice roster exceeds safe capacity; reconnect to refresh";
 			return false;
 		}
 		self.voice.roster.push(entry);
+		self.voice.set_roster_bytes(bytes + entry_bytes);
 		true
 	}
 	fn refresh_voice_participants(&mut self) {
@@ -1363,7 +1380,7 @@ impl ClientState {
 			}
 		}
 	}
-	fn remember_dm_participants(&mut self, channel: Id, participants: Vec<Participant>) {
+	fn remember_dm_participants(&mut self, channel: Id, participants: &[Participant]) {
 		if participants.len() > MAX_PARTICIPANTS || !self.voice.has_dm_call(channel) {
 			return;
 		}
@@ -1373,7 +1390,7 @@ impl ClientState {
 		}
 		// Fixed capacity bounds every retained private-call roster by both items and bytes.
 		let mut retained = Vec::with_capacity(MAX_PARTICIPANTS);
-		retained.extend(participants);
+		retained.extend_from_slice(participants);
 		self.voice.dm_participants.push((channel, retained));
 	}
 	pub(crate) fn end_voice_channel(&mut self, channel: Id) {
@@ -1391,6 +1408,7 @@ impl ClientState {
 		self.voice.dm_participants.retain(|(id, _)| *id != channel);
 		self.voice.dm_ringing.retain(|(id, _)| *id != channel);
 		self.voice.roster.retain(|r| r.channel != channel);
+		self.voice.roster_bytes = None;
 		if self
 			.voice
 			.preview
@@ -1418,6 +1436,7 @@ impl ClientState {
 		self.voice.dm_ringing.clear();
 		self.voice.ring_error = None;
 		self.voice.roster.clear();
+		self.voice.roster_bytes = None;
 		self.voice.preview = None;
 		self.voice.incoming = None;
 		if let Some(call) = &mut self.voice.active {

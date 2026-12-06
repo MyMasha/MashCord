@@ -469,4 +469,29 @@ mod tests {
 		let state = admission.state.lock().unwrap();
 		assert!(state.routes.len() <= MAX_ENTRIES && state.slots.len() <= MAX_ENTRIES);
 	}
+
+	#[tokio::test]
+	async fn queued_route_waiters_do_not_starve_unrelated_routes() {
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = "http://127.0.0.1:9".into();
+		let _held = api
+			.admission
+			.acquire(&Method::GET, "/channels/1/messages", false)
+			.await
+			.unwrap();
+		let mut waiters = Vec::new();
+		for _ in 0..4 {
+			let mut fut = Box::pin(api.request(Method::GET, "/channels/1/messages", None));
+			assert!(pending(fut.as_mut()).await);
+			waiters.push(fut);
+		}
+		assert_eq!(api.requests.available_permits(), 4);
+		api.stop_with(Failure::AccountRestricted);
+		for waiter in waiters {
+			assert_eq!(waiter.await, Err(Failure::AccountRestricted));
+		}
+	}
 }

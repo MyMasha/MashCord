@@ -257,71 +257,15 @@ impl State {
 				self.direct_presence_lossy = true;
 				continue;
 			}
-			let mut channels_avatar_changed = false;
-			match &update.avatar {
-				Patch::Absent => {}
-				Patch::Null => {
-					for channel in &mut self.channels {
-						for recipient in &mut channel.recipients {
-							if recipient.id == update.user && recipient.avatar.is_some() {
-								recipient.avatar = None;
-								membership_changed = true;
-								channels_avatar_changed = true;
-							}
-						}
-					}
-					if let Some(list) = &mut self.members {
-						let mut avatar_changed = false;
-						for slot in list.slots.iter_mut().flatten() {
-							if let model::MemberSlot::Person(member) = slot
-								&& member.user.id == update.user
-								&& member.user.avatar.is_some()
-							{
-								member.user.avatar = None;
-								membership_changed = true;
-								avatar_changed = true;
-							}
-						}
-						if avatar_changed && list.lazy {
-							self.member_chunks.merge(list);
-							self.member_chunks.evict(&list.ranges);
-						}
-					}
-				}
+			let next_avatar = match &update.avatar {
+				Patch::Null => Some(None),
 				Patch::Value(avatar) if model::valid_avatar_hash(avatar) => {
-					for channel in &mut self.channels {
-						for recipient in &mut channel.recipients {
-							if recipient.id == update.user
-								&& recipient.avatar.as_deref() != Some(avatar)
-							{
-								recipient.avatar = Some(avatar.as_str().to_owned());
-								membership_changed = true;
-								channels_avatar_changed = true;
-							}
-						}
-					}
-					if let Some(list) = &mut self.members {
-						let mut avatar_changed = false;
-						for slot in list.slots.iter_mut().flatten() {
-							if let model::MemberSlot::Person(member) = slot
-								&& member.user.id == update.user
-								&& member.user.avatar.as_deref() != Some(avatar)
-							{
-								member.user.avatar = Some(avatar.as_str().to_owned());
-								membership_changed = true;
-								avatar_changed = true;
-							}
-						}
-						if avatar_changed && list.lazy {
-							self.member_chunks.merge(list);
-							self.member_chunks.evict(&list.ranges);
-						}
-					}
+					Some(Some(avatar.as_str()))
 				}
-				Patch::Value(_) => {}
-			}
-			if channels_avatar_changed {
-				self.navigation_index.bytes.set(None);
+				Patch::Absent | Patch::Value(_) => None,
+			};
+			if let Some(next_avatar) = next_avatar {
+				membership_changed |= self.apply_user_avatar(update.user, next_avatar);
 			}
 			if !shared {
 				self.shared_presence_users.remove(&update.user);
@@ -406,6 +350,40 @@ impl State {
 			}
 		}
 	}
+	fn apply_user_avatar(&mut self, user: Id, next_avatar: Option<&str>) -> bool {
+		let mut changed = false;
+		let mut channels_avatar_changed = false;
+		for channel in &mut self.channels {
+			for recipient in &mut channel.recipients {
+				if recipient.id == user && recipient.avatar.as_deref() != next_avatar {
+					recipient.avatar = next_avatar.map(str::to_owned);
+					changed = true;
+					channels_avatar_changed = true;
+				}
+			}
+		}
+		if channels_avatar_changed {
+			self.navigation_index.bytes.set(None);
+		}
+		if let Some(list) = &mut self.members {
+			let mut avatar_changed = false;
+			for slot in list.slots.iter_mut().flatten() {
+				if let model::MemberSlot::Person(member) = slot
+					&& member.user.id == user
+					&& member.user.avatar.as_deref() != next_avatar
+				{
+					member.user.avatar = next_avatar.map(str::to_owned);
+					changed = true;
+					avatar_changed = true;
+				}
+			}
+			if avatar_changed && list.lazy {
+				self.member_chunks.merge(list);
+				self.member_chunks.evict(&list.ranges);
+			}
+		}
+		changed
+	}
 	pub(crate) fn prune_direct_presence(&mut self) {
 		self.direct_presence_bytes = None;
 		let old = std::mem::take(&mut self.direct_presences);
@@ -446,9 +424,10 @@ impl State {
 		if !self.gateway_connected
 			|| self.selected != Some(channel)
 			|| !self.can_view(channel)
-			|| !self.channels.iter().any(|known| {
-				known.id == channel && known.guild == Some(guild) && known.supports_text()
-			}) || updates.len() > 100
+			|| self
+				.channel(channel)
+				.is_none_or(|known| known.guild != Some(guild) || !known.supports_text())
+			|| updates.len() > 100
 			|| updates.iter().enumerate().any(|(index, update)| {
 				!update.valid()
 					|| updates[..index]
