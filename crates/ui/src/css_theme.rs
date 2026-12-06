@@ -28,6 +28,12 @@ pub const MAX_RULES: usize = 512;
 pub const MAX_CUSTOM_PROPERTIES: usize = 512;
 /// Maximum `var()` expansion recursion depth.
 pub const MAX_VAR_DEPTH: usize = 8;
+/// Maximum byte length of a single resolved CSS variable expression.
+const MAX_RESOLVED_VAR_BYTES: usize = 4096;
+/// Maximum total `var()` substitutions performed while resolving one CSS expression.
+const MAX_VAR_EXPANSIONS: usize = 64;
+/// Maximum number of pending surface declarations retained per stylesheet parse.
+const MAX_SURFACE_DECLS: usize = 2048;
 /// Maximum number of diagnostics recorded per parse.
 pub const MAX_DIAGNOSTICS: usize = 128;
 /// Maximum character length of each metadata header field.
@@ -976,12 +982,10 @@ fn expand_imports(
 		}
 		if brace_depth == 0
 			&& b == b'@'
-			&& stripped[i..].len() >= 7
-			&& stripped[i..i + 7].eq_ignore_ascii_case("@import")
-			&& stripped
-				.as_bytes()
-				.get(i + 7)
-				.is_none_or(|next| !is_ident_char(*next))
+			&& bytes[i..]
+				.get(..7)
+				.is_some_and(|s| s.eq_ignore_ascii_case(b"@import"))
+			&& bytes.get(i + 7).is_none_or(|next| !is_ident_char(*next))
 		{
 			let stmt_line = line;
 			let end = scan_until_semicolon(&stripped, i + 7, &mut line);
@@ -1162,7 +1166,11 @@ fn extract_import_target(body: &str) -> Option<String> {
 		let end = rest.find('\'')?;
 		return Some(rest[..end].trim().to_owned());
 	}
-	if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("url(") {
+	if trimmed
+		.as_bytes()
+		.get(..4)
+		.is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"url("))
+	{
 		let inner = &trimmed[4..];
 		let close = inner.find(')')?;
 		let raw = inner[..close].trim();
@@ -1318,7 +1326,7 @@ struct PendingSurfaceDecl {
 	scope: ThemeScope,
 	property: String,
 	value: String,
-	local_vars: BTreeMap<String, (String, usize)>,
+	local_vars: Arc<BTreeMap<String, (String, usize)>>,
 	line: usize,
 }
 
@@ -1331,6 +1339,7 @@ struct ParseState {
 	total_var_inserts: usize,
 	warned_rule_limit: bool,
 	warned_var_limit: bool,
+	warned_surface_decl_limit: bool,
 	diagnostics: Vec<CssDiagnostic>,
 }
 
@@ -1345,6 +1354,7 @@ impl ParseState {
 			total_var_inserts: 0,
 			warned_rule_limit: false,
 			warned_var_limit: false,
+			warned_surface_decl_limit: false,
 			diagnostics,
 		}
 	}
@@ -1602,6 +1612,7 @@ fn parse_items(
 				rule_local_vars.insert(prop.clone(), (val.clone(), *decl_line));
 			}
 		}
+		let rule_local_vars = Arc::new(rule_local_vars);
 
 		for target in targets {
 			for (prop, val, decl_line) in &declarations {
@@ -1610,12 +1621,26 @@ fn parse_items(
 						state.insert_var(target.scope, prop.clone(), val.clone(), *decl_line);
 					}
 				} else if let Some(surface) = target.surface {
+					if state.surface_decls.len() >= MAX_SURFACE_DECLS {
+						if !state.warned_surface_decl_limit {
+							state.warned_surface_decl_limit = true;
+							push_diag(
+								&mut state.diagnostics,
+								*decl_line,
+								DiagnosticSeverity::Warning,
+								format!(
+									"Maximum surface declaration limit ({MAX_SURFACE_DECLS}) reached; remaining surface overrides ignored"
+								),
+							);
+						}
+						continue;
+					}
 					state.surface_decls.push(PendingSurfaceDecl {
 						surface,
 						scope: target.scope,
 						property: prop.clone(),
 						value: val.clone(),
-						local_vars: rule_local_vars.clone(),
+						local_vars: Arc::clone(&rule_local_vars),
 						line: *decl_line,
 					});
 				}
@@ -1940,7 +1965,7 @@ fn compile_overlay(state: &mut ParseState) -> CssThemeOverlay {
 					decl.line,
 					&mut state.diagnostics,
 				);
-				if decl.value.contains("var(") || decl.value.contains("VAR(") {
+				if contains_var_fn(&decl.value) {
 					let val_dark = resolve_var_expr(
 						&decl.value,
 						&decl.local_vars,
@@ -2065,6 +2090,7 @@ fn resolve_var_table(
 	for (name, (raw, line)) in primary {
 		let mut visiting = BTreeSet::new();
 		visiting.insert(name.clone());
+		let mut remaining_expansions = MAX_VAR_EXPANSIONS;
 		if let Some(resolved) = resolve_var_recursive(
 			raw,
 			&empty,
@@ -2072,6 +2098,7 @@ fn resolve_var_table(
 			fallback,
 			0,
 			&mut visiting,
+			&mut remaining_expansions,
 			*line,
 			diagnostics,
 		) {
@@ -2091,6 +2118,7 @@ fn resolve_shared_with_mode(
 	for (name, (raw, line)) in shared {
 		let mut visiting = BTreeSet::new();
 		visiting.insert(name.clone());
+		let mut remaining_expansions = MAX_VAR_EXPANSIONS;
 		if let Some(resolved) = resolve_var_recursive(
 			raw,
 			&empty,
@@ -2098,6 +2126,7 @@ fn resolve_shared_with_mode(
 			shared,
 			0,
 			&mut visiting,
+			&mut remaining_expansions,
 			*line,
 			diagnostics,
 		) {
@@ -2105,6 +2134,13 @@ fn resolve_shared_with_mode(
 		}
 	}
 	out
+}
+
+fn contains_var_fn(input: &str) -> bool {
+	input
+		.as_bytes()
+		.windows(4)
+		.any(|window| window.eq_ignore_ascii_case(b"var("))
 }
 
 fn resolve_var_expr(
@@ -2116,6 +2152,7 @@ fn resolve_var_expr(
 	diagnostics: &mut Vec<CssDiagnostic>,
 ) -> String {
 	let mut visiting = BTreeSet::new();
+	let mut remaining_expansions = MAX_VAR_EXPANSIONS;
 	resolve_var_recursive(
 		raw,
 		local,
@@ -2123,6 +2160,7 @@ fn resolve_var_expr(
 		fallback,
 		0,
 		&mut visiting,
+		&mut remaining_expansions,
 		line,
 		diagnostics,
 	)
@@ -2137,19 +2175,32 @@ fn resolve_var_recursive(
 	fallback: &BTreeMap<String, (String, usize)>,
 	depth: usize,
 	visiting: &mut BTreeSet<String>,
+	remaining_expansions: &mut usize,
 	line: usize,
 	diagnostics: &mut Vec<CssDiagnostic>,
 ) -> Option<String> {
-	if !input.contains("var(") && !input.contains("VAR(") && !input.contains("Var(") {
-		return Some(input.trim().to_owned());
+	if !contains_var_fn(input) {
+		let trimmed = input.trim();
+		if trimmed.len() > MAX_RESOLVED_VAR_BYTES {
+			push_diag(
+				diagnostics,
+				line,
+				DiagnosticSeverity::Warning,
+				format!(
+					"CSS var() expansion exceeded maximum size ({MAX_RESOLVED_VAR_BYTES} bytes)"
+				),
+			);
+			return None;
+		}
+		return Some(trimmed.to_owned());
 	}
-	let mut out = String::with_capacity(input.len());
+	let mut out = String::with_capacity(input.len().min(MAX_RESOLVED_VAR_BYTES));
 	let bytes = input.as_bytes();
 	let mut i = 0usize;
 
 	while i < bytes.len() {
 		if i + 4 <= bytes.len()
-			&& input[i..i + 4].eq_ignore_ascii_case("var(")
+			&& bytes[i..i + 4].eq_ignore_ascii_case(b"var(")
 			&& (i == 0 || !is_ident_char(bytes[i - 1]))
 		{
 			let open_paren = i + 3;
@@ -2157,6 +2208,19 @@ fn resolve_var_recursive(
 				let inner = &input[open_paren + 1..close_paren];
 				let (var_name_raw, fallback_raw) = split_var_args(inner);
 				let var_name = var_name_raw.trim().to_ascii_lowercase();
+
+				if *remaining_expansions == 0 {
+					push_diag(
+						diagnostics,
+						line,
+						DiagnosticSeverity::Warning,
+						format!(
+							"CSS var() expansion budget ({MAX_VAR_EXPANSIONS}) exceeded for \"{var_name}\""
+						),
+					);
+					return None;
+				}
+				*remaining_expansions -= 1;
 
 				let resolved_piece = if depth >= MAX_VAR_DEPTH {
 					push_diag(
@@ -2183,6 +2247,7 @@ fn resolve_var_recursive(
 							fallback,
 							depth + 1,
 							visiting,
+							remaining_expansions,
 							line,
 							diagnostics,
 						)
@@ -2200,11 +2265,15 @@ fn resolve_var_recursive(
 						fallback,
 						depth + 1,
 						visiting,
+						remaining_expansions,
 						line,
 						diagnostics,
 					);
 					visiting.remove(&var_name);
 					expanded.or_else(|| {
+						if *remaining_expansions == 0 {
+							return None;
+						}
 						fallback_raw.and_then(|fb| {
 							resolve_var_recursive(
 								fb,
@@ -2213,6 +2282,7 @@ fn resolve_var_recursive(
 								fallback,
 								depth + 1,
 								visiting,
+								remaining_expansions,
 								line,
 								diagnostics,
 							)
@@ -2227,6 +2297,7 @@ fn resolve_var_recursive(
 							fallback,
 							depth + 1,
 							visiting,
+							remaining_expansions,
 							line,
 							diagnostics,
 						)
@@ -2234,12 +2305,34 @@ fn resolve_var_recursive(
 				};
 
 				let piece = resolved_piece?;
+				if out.len().saturating_add(piece.len()) > MAX_RESOLVED_VAR_BYTES {
+					push_diag(
+						diagnostics,
+						line,
+						DiagnosticSeverity::Warning,
+						format!(
+							"CSS var() expansion exceeded maximum size ({MAX_RESOLVED_VAR_BYTES} bytes) for \"{var_name}\""
+						),
+					);
+					return None;
+				}
 				out.push_str(&piece);
 				i = close_paren + 1;
 				continue;
 			}
 		}
 		let ch = input[i..].chars().next().unwrap_or(' ');
+		if out.len().saturating_add(ch.len_utf8()) > MAX_RESOLVED_VAR_BYTES {
+			push_diag(
+				diagnostics,
+				line,
+				DiagnosticSeverity::Warning,
+				format!(
+					"CSS var() expansion exceeded maximum size ({MAX_RESOLVED_VAR_BYTES} bytes)"
+				),
+			);
+			return None;
+		}
 		out.push(ch);
 		i += ch.len_utf8();
 	}
@@ -3469,6 +3562,70 @@ mod tests {
 		assert_eq!(
 			design::colors(true, design::Variant::Standard).warning,
 			baseline
+		);
+	}
+
+	#[test]
+	fn multibyte_utf8_near_import_url_and_var_never_panics() {
+		// Multi-byte UTF-8 sequences positioned so fixed ASCII lookahead offsets (4 and 7)
+		// would fall inside a character if sliced as &str instead of &[u8].
+		let css = concat!(
+			"@😀😀 { --unused: #111111; }\n",
+			"@import a😀;\n",
+			":root {\n",
+			"  --accent-src: #44aa88;\n",
+			"  --prefixed: a😀 var(--accent-src);\n",
+			"  --brand-experiment: vAr(--accent-src);\n",
+			"}\n",
+		);
+		let bundle = parse_css_theme(css);
+		assert_eq!(
+			bundle.overlay.effective_palette_overrides(true).accent,
+			Some(Color32::from_rgb(0x44, 0xaa, 0x88))
+		);
+	}
+
+	#[test]
+	fn exponential_var_expansion_and_surface_decl_fanout_are_bounded() {
+		// Classic billion-laughs chain within MAX_VAR_DEPTH that would explode exponentially
+		// without expansion count and output byte budgets.
+		let mut bomb = String::from(":root {\n  --v0: #112233;\n");
+		for level in 1..=7 {
+			let prev = level - 1;
+			bomb.push_str(&format!("  --v{level}:"));
+			for _ in 0..8 {
+				bomb.push_str(&format!(" var(--v{prev})"));
+			}
+			bomb.push_str(";\n");
+		}
+		bomb.push_str("  --brand-experiment: var(--v7);\n}\n");
+		let bundle = parse_css_theme(&bomb);
+		assert!(
+			bundle
+				.diagnostics
+				.iter()
+				.any(|d| d.message.contains("expansion budget")
+					|| d.message.contains("maximum size")),
+			"expected var() expansion bound diagnostic, got: {:?}",
+			bundle.diagnostics
+		);
+
+		// Quadratic selector × declaration fanout must stay bounded by MAX_SURFACE_DECLS.
+		let selectors = std::iter::repeat_n("[data-surface=\"chat\"]", 120)
+			.collect::<Vec<_>>()
+			.join(", ");
+		let decls = std::iter::repeat_n("border-radius: 6px;", 30)
+			.collect::<Vec<_>>()
+			.join(" ");
+		let fanout = format!("{selectors} {{ {decls} }}");
+		let fanout_bundle = parse_css_theme(&fanout);
+		assert!(
+			fanout_bundle
+				.diagnostics
+				.iter()
+				.any(|d| d.message.contains("surface declaration limit")),
+			"expected surface declaration cap diagnostic, got: {:?}",
+			fanout_bundle.diagnostics
 		);
 	}
 }

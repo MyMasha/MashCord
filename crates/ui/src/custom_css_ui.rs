@@ -253,6 +253,9 @@ impl CustomCssState {
 		self.enabled = enabled;
 		self.css = css;
 		self.clamp_css();
+		if self.active_theme_file != active_theme_file {
+			self.file_bundle = None;
+		}
 		self.active_theme_file = active_theme_file;
 		self.active_theme_file_changed = self.active_theme_file.is_some();
 		self.dirty_persist = false;
@@ -955,13 +958,13 @@ impl CustomCssState {
 				});
 			}
 
-			if let Some(next_file) = select_file {
+			if let Some(next_file) = select_file
+				&& self.active_theme_file != next_file
+			{
 				self.active_theme_file = next_file;
 				self.active_theme_file_changed = true;
-				if self.active_theme_file.is_none() {
-					self.file_bundle = None;
-					self.recompute_active_overlay(ui.ctx());
-				}
+				self.file_bundle = None;
+				self.recompute_active_overlay(ui.ctx());
 				self.dirty_persist = true;
 				self.pending_save_at = Some(now);
 			}
@@ -1130,6 +1133,52 @@ mod tests {
 		assert!(
 			!ui_app.custom_css.css.is_empty(),
 			"emergency reset keeps the editor buffer so the user can fix broken CSS"
+		);
+	}
+
+	#[test]
+	fn switching_theme_file_clears_stale_file_bundle_and_diagnostics() {
+		let _lock = css_theme::TEST_ACTIVE_CSS_LOCK
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		struct ClearGuard;
+		impl Drop for ClearGuard {
+			fn drop(&mut self) {
+				css_theme::clear_active_css();
+			}
+		}
+		let _guard = ClearGuard;
+
+		let ctx = egui::Context::default();
+		let mut state = CustomCssState {
+			active_theme_file: Some("first.theme.css".into()),
+			..Default::default()
+		};
+		let bad_bundle = css_theme::parse_css_theme(
+			"@import url(\"https://example.com/a.css\");\n:root { --brand-experiment: #112233; }",
+		);
+		state.receive_file_bundle(&ctx, "first.theme.css", bad_bundle, false);
+		assert!(state.file_bundle.is_some());
+		assert!(
+			state
+				.all_diagnostics()
+				.iter()
+				.any(|(src, _)| src == "first.theme.css")
+		);
+
+		// Restoring with a different active theme file must drop the previous file's bundle.
+		state.restore(&ctx, false, String::new(), Some("second.theme.css".into()));
+		assert!(
+			state.file_bundle.is_none(),
+			"stale file_bundle must be cleared when switching active_theme_file"
+		);
+		assert!(
+			state.all_diagnostics().is_empty(),
+			"diagnostics from previous file must not be attributed to the new file"
+		);
+		assert!(
+			css_theme::active_css_overlay().is_none(),
+			"stale file overlay must not remain active after switching files"
 		);
 	}
 }

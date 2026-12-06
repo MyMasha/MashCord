@@ -4279,14 +4279,17 @@ pub fn slider<T: egui::emath::Numeric>(
 		id,
 		egui::Sense::click_and_drag(),
 	);
+	let track_left = rect.left() + 9.0;
+	let track_right = (rect.right() - readout_width - 9.0).max(track_left);
 	let track = egui::Rect::from_min_max(
-		egui::pos2(rect.left() + 9.0, rect.center().y - 3.0),
-		egui::pos2(rect.right() - readout_width - 9.0, rect.center().y + 3.0),
+		egui::pos2(track_left, rect.center().y - 3.0),
+		egui::pos2(track_right, rect.center().y + 3.0),
 	);
 	let enabled = ui.is_enabled();
 	let mut current = value.to_f64();
 	if enabled {
 		if (response.dragged() || response.clicked() || response.drag_started())
+			&& track.width() > 0.0
 			&& let Some(pointer) = response.interact_pointer_pos()
 		{
 			let t = ((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64;
@@ -4323,7 +4326,7 @@ pub fn slider<T: egui::emath::Numeric>(
 		format!("{current:.1}{suffix}")
 	};
 	response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), current, readout.clone()));
-	let t = ((current - min) / span) as f32;
+	let t = ((current - min) / span).clamp(0.0, 1.0) as f32;
 	let knob = egui::pos2(track.left() + track.width() * t, track.center().y);
 	let hot = enabled && (response.hovered() || response.dragged() || response.has_focus());
 	let alpha = if enabled { 1.0 } else { 0.4 };
@@ -4724,5 +4727,56 @@ mod sign_in_widget_tests {
 			.drop_without_applying_deltas();
 		}
 		set_extension_theme(None);
+	}
+
+	#[test]
+	fn narrow_slider_drag_does_not_produce_nan() {
+		let ctx = egui::Context::default();
+		let mut value = 0.5_f32;
+		let mut hit = egui::Pos2::ZERO;
+		let mut out = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(70.0, 60.0),
+				)),
+				..Default::default()
+			},
+			|ui| {
+				egui::CentralPanel::default().show(ui, |ui| {
+					let resp = slider(ui, &mut value, 0.0..=1.0, "");
+					hit = resp.rect.center();
+				});
+			},
+		);
+		out.textures_delta.clear();
+		for pressed in [true, false] {
+			let mut out = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(70.0, 60.0),
+					)),
+					events: vec![
+						egui::Event::PointerMoved(hit),
+						egui::Event::PointerButton {
+							pos: hit,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+					..Default::default()
+				},
+				|ui| {
+					egui::CentralPanel::default().show(ui, |ui| {
+						slider(ui, &mut value, 0.0..=1.0, "");
+					});
+				},
+			);
+			out.textures_delta.clear();
+		}
+		assert!(value.is_finite(), "narrow slider must not write NaN");
+		assert!((0.0..=1.0).contains(&value));
 	}
 }

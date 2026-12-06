@@ -368,8 +368,9 @@ pub(crate) mod form {
 		columns: usize,
 		cell: egui::Vec2,
 	) -> Response {
-		let rows = count.div_ceil(columns.max(1));
-		let height = rows as f32 * (cell.y + 8.0) - 8.0;
+		let columns = columns.max(1);
+		let rows = count.div_ceil(columns);
+		let height = (rows as f32 * (cell.y + 8.0) - 8.0).max(0.0);
 		skeleton::custom(
 			ui,
 			label,
