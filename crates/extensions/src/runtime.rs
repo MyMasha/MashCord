@@ -9,41 +9,77 @@ const FUEL: u64 = 10_000_000;
 const MAX_CACHED_MODULES: usize = crate::MAX_PLUGINS;
 const MAX_CACHED_MODULE_BYTES: usize = 2 * 1024 * 1024;
 
+struct CachedModule {
+	fingerprint: u64,
+	wasm: Box<[u8]>,
+	engine: Engine,
+	module: Module,
+}
+
+fn fingerprint(bytes: &[u8]) -> u64 {
+	let mut hash = (bytes.len() as u64) ^ 0xcbf2_9ce4_8422_2325;
+	let mut mix = |slice: &[u8]| {
+		for &byte in slice {
+			hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+		}
+	};
+	if bytes.len() <= 24 {
+		mix(bytes);
+	} else {
+		let mid = bytes.len() / 2;
+		mix(&bytes[..8]);
+		mix(&bytes[mid - 4..mid + 4]);
+		mix(&bytes[bytes.len() - 8..]);
+	}
+	hash
+}
+
 #[derive(Default)]
 struct ModuleCache {
-	entries: std::collections::VecDeque<(Box<[u8]>, Engine, Module)>,
+	entries: std::collections::VecDeque<CachedModule>,
 	bytes: usize,
 }
 
 impl ModuleCache {
-	fn get(&mut self, wasm: &[u8]) -> Option<(Engine, Module)> {
-		let index = self
-			.entries
-			.iter()
-			.position(|(cached, _, _)| cached.as_ref() == wasm)?;
-		let entry = self.entries.remove(index)?;
-		let result = (entry.1.clone(), entry.2.clone());
-		self.entries.push_back(entry);
-		Some(result)
+	fn touch(&mut self, fp: u64, wasm: &[u8]) -> Option<&CachedModule> {
+		let index = self.entries.iter().rposition(|entry| {
+			entry.fingerprint == fp && entry.wasm.len() == wasm.len() && entry.wasm.as_ref() == wasm
+		})?;
+		if index + 1 < self.entries.len() {
+			let entry = self.entries.remove(index)?;
+			self.entries.push_back(entry);
+		}
+		self.entries.back()
+	}
+
+	fn get(&mut self, wasm: &[u8]) -> Option<(&Engine, &Module)> {
+		let entry = self.touch(fingerprint(wasm), wasm)?;
+		Some((&entry.engine, &entry.module))
 	}
 
 	fn insert(&mut self, wasm: &[u8], engine: Engine, module: Module) {
 		if wasm.len() > MAX_CACHED_MODULE_BYTES {
 			return;
 		}
-		if self.get(wasm).is_some() {
+		let fp = fingerprint(wasm);
+		if self.touch(fp, wasm).is_some() {
 			return;
 		}
 		while self.entries.len() >= MAX_CACHED_MODULES
 			|| self.bytes + wasm.len() > MAX_CACHED_MODULE_BYTES
 		{
-			let Some((evicted, _, _)) = self.entries.pop_front() else {
+			let Some(evicted) = self.entries.pop_front() else {
 				break;
 			};
-			self.bytes = self.bytes.saturating_sub(evicted.len());
+			self.bytes = self.bytes.saturating_sub(evicted.wasm.len());
 		}
 		self.bytes += wasm.len();
-		self.entries.push_back((wasm.into(), engine, module));
+		self.entries.push_back(CachedModule {
+			fingerprint: fp,
+			wasm: wasm.into(),
+			engine,
+			module,
+		});
 	}
 }
 
@@ -86,8 +122,13 @@ fn instantiate_cached(bytes: &[u8]) -> Result<(Store<StoreLimits>, Instance), Er
 	if bytes.len() > MAX_MODULE_BYTES {
 		return Err(Error::Limit);
 	}
-	if let Some((engine, module)) = MODULE_CACHE.with(|cache| cache.borrow_mut().get(bytes)) {
-		return instantiate(&engine, &module);
+	if let Some(result) = MODULE_CACHE.with(|cache| {
+		cache
+			.borrow_mut()
+			.get(bytes)
+			.map(|(engine, module)| instantiate(engine, module))
+	}) {
+		return result;
 	}
 	let engine = engine();
 	let module = module(&engine, bytes)?;

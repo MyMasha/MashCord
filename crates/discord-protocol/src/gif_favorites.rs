@@ -180,7 +180,7 @@ impl Decoded {
 				.then_with(|| b.order.cmp(&a.order))
 				.then_with(|| a.url.cmp(b.url))
 		});
-		let mut favorites = Vec::with_capacity(MAX_GIF_FAVORITES);
+		let mut favorites = Vec::with_capacity(entries.len().min(MAX_GIF_FAVORITES));
 		for entry in entries {
 			if !model::valid_gif_favorite_url(entry.url) {
 				continue;
@@ -290,7 +290,13 @@ pub fn encode_patch(current: &Decoded, gif: &Gif, favorite: bool) -> Result<Stri
 	if !gif.valid() {
 		return Err(DecodeError);
 	}
-	let mut subtree = Vec::with_capacity(MAX_SUBTREE);
+	let extra = if favorite {
+		gif.url.len() + gif.preview.len() + 64
+	} else {
+		0
+	};
+	let mut subtree =
+		Vec::with_capacity(current.subtree.len().saturating_add(extra).min(MAX_SUBTREE));
 	let mut count = 0;
 	let mut highest_order = None::<u32>;
 	for field in fields(&current.subtree)? {
@@ -311,13 +317,13 @@ pub fn encode_patch(current: &Decoded, gif: &Gif, favorite: bool) -> Result<Stri
 		let order = highest_order
 			.map_or(Some(0), |order| order.checked_add(1))
 			.ok_or(DecodeError)?;
-		let mut value = Vec::new();
+		let mut value = Vec::with_capacity(gif.preview.len() + 32);
 		integer(1, format(&gif.preview), &mut value);
 		message(2, gif.preview.as_bytes(), &mut value);
 		integer(3, gif.width, &mut value);
 		integer(4, gif.height, &mut value);
 		integer(5, order, &mut value);
-		let mut encoded = Vec::new();
+		let mut encoded = Vec::with_capacity(gif.url.len() + value.len() + 16);
 		message(1, gif.url.as_bytes(), &mut encoded);
 		message(2, &value, &mut encoded);
 		message(1, &encoded, &mut subtree);
@@ -325,7 +331,7 @@ pub fn encode_patch(current: &Decoded, gif: &Gif, favorite: bool) -> Result<Stri
 	if subtree.len() > MAX_SUBTREE {
 		return Err(DecodeError);
 	}
-	let mut patch = Vec::new();
+	let mut patch = Vec::with_capacity(subtree.len() + 8);
 	message(2, &subtree, &mut patch);
 	Ok(STANDARD.encode(patch))
 }

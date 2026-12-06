@@ -11,7 +11,7 @@ use std::net::Ipv4Addr;
 
 use chacha20poly1305::{
 	KeyInit, XChaCha20Poly1305, XNonce,
-	aead::{Aead, Payload},
+	aead::{Aead, AeadInPlace, Payload},
 };
 use mashcord_noise_suppressor::{FRAME_SAMPLES, FrameTelemetry, SuppressorMode};
 use opus2::{Application, Channels, Decoder, Encoder};
@@ -107,6 +107,7 @@ impl MobileVoiceCrypto {
 			.checked_add(1)
 			.ok_or("Voice transport nonce exhausted; rejoin the call")?;
 
+		let mut out = Vec::with_capacity(12 + opus_frame.len() + 16 + 4);
 		let mut header = [0_u8; 12];
 		header[0] = 0x80; // RTP v2, no padding, no extension, 0 CSRC
 		header[1] = OPUS_PAYLOAD_TYPE;
@@ -116,22 +117,16 @@ impl MobileVoiceCrypto {
 		self.sequence = self.sequence.wrapping_add(1);
 		self.timestamp = self.timestamp.wrapping_add(OPUS_FRAME_SAMPLES as u32);
 
+		out.extend_from_slice(&header);
+		out.extend_from_slice(opus_frame);
+
 		let mut nonce = [0_u8; 24];
 		nonce[..4].copy_from_slice(&self.nonce_counter.to_be_bytes());
-		let ciphertext = self
+		let tag = self
 			.cipher
-			.encrypt(
-				XNonce::from_slice(&nonce),
-				Payload {
-					msg: opus_frame,
-					aad: &header,
-				},
-			)
+			.encrypt_in_place_detached(XNonce::from_slice(&nonce), &header, &mut out[12..])
 			.map_err(|_| "Voice RTP encryption failed")?;
-
-		let mut out = Vec::with_capacity(header.len() + ciphertext.len() + 4);
-		out.extend_from_slice(&header);
-		out.extend_from_slice(&ciphertext);
+		out.extend_from_slice(&tag);
 		out.extend_from_slice(&nonce[..4]);
 		Ok(out)
 	}
@@ -269,22 +264,21 @@ impl MobileVoiceSession {
 		}
 		self.decode_tick = self.decode_tick.wrapping_add(1);
 		let tick = self.decode_tick;
-		if !self.decoders.contains_key(&rtp.ssrc) {
-			if self.decoders.len() >= MAX_REMOTE_DECODERS {
-				// Evict least-recently-used participant decoder to keep memory strictly bounded.
-				if let Some((&oldest_ssrc, _)) = self
+		let entry = if let Some(existing) = self.decoders.get_mut(&rtp.ssrc) {
+			existing.0 = tick;
+			existing
+		} else {
+			if self.decoders.len() >= MAX_REMOTE_DECODERS
+				&& let Some((&oldest_ssrc, _)) = self
 					.decoders
 					.iter()
 					.min_by_key(|(_, (last_used, _))| *last_used)
-				{
-					self.decoders.remove(&oldest_ssrc);
-				}
+			{
+				self.decoders.remove(&oldest_ssrc);
 			}
 			let decoder = Decoder::new(48_000, Channels::Mono).ok()?;
-			self.decoders.insert(rtp.ssrc, (tick, decoder));
-		}
-		let entry = self.decoders.get_mut(&rtp.ssrc)?;
-		entry.0 = tick;
+			self.decoders.entry(rtp.ssrc).or_insert((tick, decoder))
+		};
 		let decoded = entry.1.decode(&rtp.opus_payload, out_pcm960, false).ok()?;
 		Some((rtp.ssrc, decoded))
 	}

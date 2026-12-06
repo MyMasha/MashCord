@@ -189,138 +189,133 @@ fn build_compat_theme(text: &str, meta: ExternalMeta) -> Result<Package, Error> 
 		.source
 		.unwrap_or_else(|| "https://github.com/MyMasha/MashCord".to_owned());
 
+	const DARK_SLOTS: [(&str, &[&str], &str); 14] = [
+		(
+			"accent",
+			&[
+				"--brand-experiment",
+				"--brand-500",
+				"--main-color",
+				"--accent-color",
+				"--accent",
+				"--rgb-highlight",
+			],
+			"#7c3aed",
+		),
+		(
+			"base",
+			&[
+				"--background-tertiary",
+				"--bg-overlay-3",
+				"--background-color",
+				"--bg-3",
+				"--base",
+			],
+			"#0d0f17",
+		),
+		(
+			"sidebar",
+			&[
+				"--background-secondary",
+				"--background-secondary-alt",
+				"--bg-overlay-2",
+				"--bg-2",
+				"--sidebar",
+			],
+			"#131622",
+		),
+		(
+			"chat",
+			&[
+				"--background-primary",
+				"--bg-overlay-1",
+				"--chat-background",
+				"--bg-1",
+				"--chat",
+			],
+			"#181c2b",
+		),
+		(
+			"raised",
+			&[
+				"--background-floating",
+				"--channeltextarea-background",
+				"--background-secondary-alt",
+				"--raised",
+			],
+			"#1f2437",
+		),
+		(
+			"hover",
+			&["--background-modifier-hover", "--hover-color", "--hover"],
+			"#262c42",
+		),
+		(
+			"selected",
+			&[
+				"--background-modifier-selected",
+				"--background-modifier-active",
+				"--selected",
+			],
+			"#313956",
+		),
+		(
+			"border",
+			&["--background-modifier-accent", "--border"],
+			"#2c334d",
+		),
+		(
+			"text_strong",
+			&["--header-primary", "--text-strong", "--interactive-active"],
+			"#f8fafc",
+		),
+		(
+			"text",
+			&[
+				"--text-normal",
+				"--text-primary",
+				"--interactive-normal",
+				"--text",
+			],
+			"#e2e8f0",
+		),
+		(
+			"muted",
+			&[
+				"--text-muted",
+				"--header-secondary",
+				"--interactive-muted",
+				"--muted",
+			],
+			"#94a3b8",
+		),
+		(
+			"positive",
+			&["--status-positive", "--green-360", "--positive"],
+			"#22c55e",
+		),
+		(
+			"warning",
+			&["--status-warning", "--yellow-360", "--warning"],
+			"#f59e0b",
+		),
+		(
+			"danger",
+			&["--status-danger", "--red-400", "--danger"],
+			"#ef4444",
+		),
+	];
+
 	let mut dark = BTreeMap::new();
-	let accent = pick_color(
-		&vars,
-		&[
-			"--brand-experiment",
-			"--brand-500",
-			"--main-color",
-			"--accent-color",
-			"--accent",
-			"--rgb-highlight",
-		],
-	)
-	.unwrap_or_else(|| "#7c3aed".to_owned());
-
-	let base = pick_color(
-		&vars,
-		&[
-			"--background-tertiary",
-			"--bg-overlay-3",
-			"--background-color",
-			"--bg-3",
-			"--base",
-		],
-	)
-	.unwrap_or_else(|| "#0d0f17".to_owned());
-
-	let sidebar = pick_color(
-		&vars,
-		&[
-			"--background-secondary",
-			"--background-secondary-alt",
-			"--bg-overlay-2",
-			"--bg-2",
-			"--sidebar",
-		],
-	)
-	.unwrap_or_else(|| "#131622".to_owned());
-
-	let chat = pick_color(
-		&vars,
-		&[
-			"--background-primary",
-			"--bg-overlay-1",
-			"--chat-background",
-			"--bg-1",
-			"--chat",
-		],
-	)
-	.unwrap_or_else(|| "#181c2b".to_owned());
-
-	let raised = pick_color(
-		&vars,
-		&[
-			"--background-floating",
-			"--channeltextarea-background",
-			"--background-secondary-alt",
-			"--raised",
-		],
-	)
-	.unwrap_or_else(|| "#1f2437".to_owned());
-
-	let hover = pick_color(
-		&vars,
-		&["--background-modifier-hover", "--hover-color", "--hover"],
-	)
-	.unwrap_or_else(|| "#262c42".to_owned());
-
-	let selected = pick_color(
-		&vars,
-		&[
-			"--background-modifier-selected",
-			"--background-modifier-active",
-			"--selected",
-		],
-	)
-	.unwrap_or_else(|| "#313956".to_owned());
-
-	let border = pick_color(&vars, &["--background-modifier-accent", "--border"])
-		.unwrap_or_else(|| "#2c334d".to_owned());
-
-	let text_strong = pick_color(
-		&vars,
-		&["--header-primary", "--text-strong", "--interactive-active"],
-	)
-	.unwrap_or_else(|| "#f8fafc".to_owned());
-
-	let text_col = pick_color(
-		&vars,
-		&[
-			"--text-normal",
-			"--text-primary",
-			"--interactive-normal",
-			"--text",
-		],
-	)
-	.unwrap_or_else(|| "#e2e8f0".to_owned());
-
-	let muted = pick_color(
-		&vars,
-		&[
-			"--text-muted",
-			"--header-secondary",
-			"--interactive-muted",
-			"--muted",
-		],
-	)
-	.unwrap_or_else(|| "#94a3b8".to_owned());
-
-	let link = pick_color(&vars, &["--text-link", "--link"]).unwrap_or_else(|| accent.clone());
-	let positive = pick_color(&vars, &["--status-positive", "--green-360", "--positive"])
-		.unwrap_or_else(|| "#22c55e".to_owned());
-	let warning = pick_color(&vars, &["--status-warning", "--yellow-360", "--warning"])
-		.unwrap_or_else(|| "#f59e0b".to_owned());
-	let danger = pick_color(&vars, &["--status-danger", "--red-400", "--danger"])
-		.unwrap_or_else(|| "#ef4444".to_owned());
-
-	dark.insert("base".into(), base.clone());
-	dark.insert("sidebar".into(), sidebar);
-	dark.insert("chat".into(), chat.clone());
-	dark.insert("raised".into(), raised);
-	dark.insert("hover".into(), hover);
-	dark.insert("selected".into(), selected);
-	dark.insert("border".into(), border);
-	dark.insert("text_strong".into(), text_strong);
-	dark.insert("text".into(), text_col);
-	dark.insert("muted".into(), muted);
+	for (slot, candidates, fallback) in DARK_SLOTS {
+		let color = pick_color(&vars, candidates).unwrap_or_else(|| fallback.to_owned());
+		dark.insert(slot.into(), color);
+	}
+	let link =
+		pick_color(&vars, &["--text-link", "--link"]).unwrap_or_else(|| dark["accent"].clone());
 	dark.insert("link".into(), link);
-	dark.insert("accent".into(), accent.clone());
 	dark.insert("accent_text".into(), "#ffffff".into());
-	dark.insert("positive".into(), positive);
-	dark.insert("warning".into(), warning);
-	dark.insert("danger".into(), danger);
+	let backdrop = Some([dark["base"].clone(), dark["chat"].clone()]);
 
 	let package = Package {
 		manifest: Manifest {
@@ -340,7 +335,7 @@ fn build_compat_theme(text: &str, meta: ExternalMeta) -> Result<Package, Error> 
 			dark: ThemePalette {
 				background: None,
 				colors: dark,
-				backdrop: Some([base, chat]),
+				backdrop,
 			},
 			style: ThemeStyle::default(),
 		}),
@@ -370,39 +365,28 @@ fn parse_css_variables(css: &str) -> BTreeMap<String, String> {
 }
 
 fn pick_color(vars: &BTreeMap<String, String>, candidates: &[&str]) -> Option<String> {
-	for key in candidates {
-		if let Some(val) = vars.get(*key) {
-			return Some(val.clone());
-		}
-	}
-	None
+	candidates.iter().find_map(|key| vars.get(*key).cloned())
 }
 
 fn normalize_css_color(raw: &str) -> Option<String> {
 	let raw = raw.trim();
 	if let Some(hex) = raw.strip_prefix('#') {
 		let hex = hex.split_whitespace().next().unwrap_or(hex);
+		if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+			return None;
+		}
 		match hex.len() {
-			3 if hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
-				let chars: Vec<char> = hex.chars().collect();
-				return Some(
-					format!("#{0}{0}{1}{1}{2}{2}", chars[0], chars[1], chars[2])
-						.to_ascii_lowercase(),
-				);
+			3 | 4 => {
+				let mut out = String::with_capacity(1 + hex.len() * 2);
+				out.push('#');
+				for b in hex.bytes() {
+					let c = b.to_ascii_lowercase() as char;
+					out.push(c);
+					out.push(c);
+				}
+				return Some(out);
 			}
-			4 if hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
-				let chars: Vec<char> = hex.chars().collect();
-				return Some(
-					format!(
-						"#{0}{0}{1}{1}{2}{2}{3}{3}",
-						chars[0], chars[1], chars[2], chars[3]
-					)
-					.to_ascii_lowercase(),
-				);
-			}
-			6 | 8 if hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
-				return Some(format!("#{}", hex.to_ascii_lowercase()));
-			}
+			6 | 8 => return Some(format!("#{}", hex.to_ascii_lowercase())),
 			_ => return None,
 		}
 	}
@@ -436,7 +420,7 @@ fn normalize_css_color(raw: &str) -> Option<String> {
 
 fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error> {
 	let lower = text.to_ascii_lowercase();
-	let framework = if text.contains("Equicord") || lower.contains("equicord") {
+	let framework = if lower.contains("equicord") {
 		"Equicord"
 	} else if text.contains("definePlugin(") || lower.contains("vencord") {
 		"Vencord"
@@ -458,46 +442,38 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 		format!("Imported via MashCord {framework} native Wasm compatibility bridge.")
 	});
 
-	let preserve_deleted = lower.contains("messagelogger")
-		|| lower.contains("antidelete")
-		|| lower.contains("deleted")
-		|| lower.contains("preserve_deleted");
+	let preserve_deleted = ["messagelogger", "antidelete", "deleted", "preserve_deleted"]
+		.iter()
+		.any(|needle| lower.contains(needle));
 
-	let mut tweaks = Vec::new();
-	if lower.contains("typing") {
-		tweaks.push(InterfaceTweak::StaticTypingIndicator);
-	}
-	if lower.contains("role") || lower.contains("showallroles") {
-		tweaks.push(InterfaceTweak::ExpandedRoles);
-	}
-	if lower.contains("plainprofile")
-		|| lower.contains("profiletheme")
-		|| lower.contains("fakenitro")
-	{
-		tweaks.push(InterfaceTweak::PlainProfiles);
-	}
-	if lower.contains("blocked") {
-		tweaks.push(InterfaceTweak::HiddenBlockedMessages);
-	}
-	if lower.contains("note") || lower.contains("hidenotes") || lower.contains("profilenotes") {
-		tweaks.push(InterfaceTweak::HiddenProfileNotes);
-	}
-	if lower.contains("pending")
-		|| lower.contains("requestcount")
-		|| lower.contains("friendrequest")
-	{
-		tweaks.push(InterfaceTweak::HiddenRequestCounts);
-	}
-	if lower.contains("stream") || lower.contains("preview") {
-		tweaks.push(InterfaceTweak::LargeStreamPreview);
-	}
-	if lower.contains("doubleclick") || lower.contains("quickreply") || lower.contains("quickedit")
-	{
-		tweaks.push(InterfaceTweak::DoubleClickReplyEdit);
-	}
-	if lower.contains("ping") || lower.contains("dm") {
-		tweaks.push(InterfaceTweak::OnePingPerDirectMessage);
-	}
+	const TWEAK_RULES: [(&[&str], InterfaceTweak); 9] = [
+		(&["typing"], InterfaceTweak::StaticTypingIndicator),
+		(&["role", "showallroles"], InterfaceTweak::ExpandedRoles),
+		(
+			&["plainprofile", "profiletheme", "fakenitro"],
+			InterfaceTweak::PlainProfiles,
+		),
+		(&["blocked"], InterfaceTweak::HiddenBlockedMessages),
+		(
+			&["note", "hidenotes", "profilenotes"],
+			InterfaceTweak::HiddenProfileNotes,
+		),
+		(
+			&["pending", "requestcount", "friendrequest"],
+			InterfaceTweak::HiddenRequestCounts,
+		),
+		(&["stream", "preview"], InterfaceTweak::LargeStreamPreview),
+		(
+			&["doubleclick", "quickreply", "quickedit"],
+			InterfaceTweak::DoubleClickReplyEdit,
+		),
+		(&["ping", "dm"], InterfaceTweak::OnePingPerDirectMessage),
+	];
+	let mut tweaks: Vec<InterfaceTweak> = TWEAK_RULES
+		.iter()
+		.filter(|(needles, _)| needles.iter().any(|needle| lower.contains(needle)))
+		.map(|(_, tweak)| *tweak)
+		.collect();
 	if tweaks.is_empty() && !preserve_deleted {
 		tweaks.push(InterfaceTweak::ExpandedRoles);
 		tweaks.push(InterfaceTweak::LargeStreamPreview);
@@ -508,6 +484,7 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 		capabilities.push(Capability::DeletedMessages);
 	}
 
+	let tweak_count = tweaks.len();
 	let activate_output = Output {
 		preserve_deleted_messages: preserve_deleted,
 		interface_tweaks: Some(tweaks.clone()),
@@ -515,7 +492,7 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 	};
 	let panel_output = Output {
 		preserve_deleted_messages: false,
-		interface_tweaks: Some(tweaks.clone()),
+		interface_tweaks: Some(tweaks),
 		panel: vec![
 			Element::Heading {
 				text: format!("{name} ({framework} Bridge)"),
@@ -524,9 +501,8 @@ fn build_compat_plugin(text: &str, meta: ExternalMeta) -> Result<Package, Error>
 			Element::Separator,
 			Element::Text {
 				text: format!(
-					"Active inside MashCord Wasm sandbox • Deleted message retention: {} • Interface tweaks active: {}",
+					"Active inside MashCord Wasm sandbox • Deleted message retention: {} • Interface tweaks active: {tweak_count}",
 					if preserve_deleted { "Enabled" } else { "Off" },
-					tweaks.len()
 				),
 			},
 		],

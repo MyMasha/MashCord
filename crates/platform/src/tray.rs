@@ -648,24 +648,26 @@ mod native {
 		};
 		let atlas = atlas_image.into_rgba8();
 
-		let extract = |cell: usize, rgb: [u8; 3]| -> Option<HICON> {
-			let col = cell % 8;
-			let row = cell / 8;
-			let base_x = (col * 64) as u32;
-			let base_y = (row * 64) as u32;
+		fn render_cell(
+			atlas: &image::RgbaImage,
+			cell: usize,
+			color: impl Fn(usize, usize) -> [u8; 3],
+		) -> Option<HICON> {
+			let base_x = ((cell % 8) * 64) as u32;
+			let base_y = ((cell / 8) * 64) as u32;
 			let mut bgra = [0u8; ICON_SIZE * ICON_SIZE * 4];
-			let [cr, cg, cb] = rgb;
 
 			for dy in 0..ICON_SIZE {
 				for dx in 0..ICON_SIZE {
 					let sx = base_x + (dx as u32) * 2;
 					let sy = base_y + (dy as u32) * 2;
-					let a00 = atlas.get_pixel(sx, sy)[3] as u32;
-					let a01 = atlas.get_pixel(sx + 1, sy)[3] as u32;
-					let a10 = atlas.get_pixel(sx, sy + 1)[3] as u32;
-					let a11 = atlas.get_pixel(sx + 1, sy + 1)[3] as u32;
-					let alpha = ((a00 + a01 + a10 + a11 + 2) / 4) as u8;
+					let alpha = ((atlas.get_pixel(sx, sy)[3] as u32
+						+ atlas.get_pixel(sx + 1, sy)[3] as u32
+						+ atlas.get_pixel(sx, sy + 1)[3] as u32
+						+ atlas.get_pixel(sx + 1, sy + 1)[3] as u32
+						+ 2) / 4) as u8;
 
+					let [cr, cg, cb] = color(dx, dy);
 					let idx = (dy * ICON_SIZE + dx) * 4;
 					let a = alpha as u16;
 					bgra[idx] = ((cb as u16 * a) / 255) as u8;
@@ -675,51 +677,27 @@ mod native {
 				}
 			}
 			unsafe { create_hicon_from_bgra(ICON_SIZE as u32, ICON_SIZE as u32, &bgra) }
+		}
+
+		let solid = |rgb: [u8; 3]| move |_, _| rgb;
+		let gradient = |top_left: [u8; 3], bottom_right: [u8; 3]| {
+			move |dx: usize, dy: usize| {
+				// Diagonal interpolation factor across 32x32: dx + dy in 0..=62
+				let t = (dx + dy) as u32;
+				let lerp = |a: u8, b: u8| ((a as u32 * (62 - t) + b as u32 * t) / 62) as u8;
+				[
+					lerp(top_left[0], bottom_right[0]),
+					lerp(top_left[1], bottom_right[1]),
+					lerp(top_left[2], bottom_right[2]),
+				]
+			}
 		};
 
-		let extract_gradient =
-			|cell: usize, top_left: [u8; 3], bottom_right: [u8; 3]| -> Option<HICON> {
-				let col = cell % 8;
-				let row = cell / 8;
-				let base_x = (col * 64) as u32;
-				let base_y = (row * 64) as u32;
-				let mut bgra = [0u8; ICON_SIZE * ICON_SIZE * 4];
-
-				for dy in 0..ICON_SIZE {
-					for dx in 0..ICON_SIZE {
-						let sx = base_x + (dx as u32) * 2;
-						let sy = base_y + (dy as u32) * 2;
-						let a00 = atlas.get_pixel(sx, sy)[3] as u32;
-						let a01 = atlas.get_pixel(sx + 1, sy)[3] as u32;
-						let a10 = atlas.get_pixel(sx, sy + 1)[3] as u32;
-						let a11 = atlas.get_pixel(sx + 1, sy + 1)[3] as u32;
-						let alpha = ((a00 + a01 + a10 + a11 + 2) / 4) as u8;
-
-						// Diagonal interpolation factor across 32x32: dx + dy in 0..=62
-						let t = (dx + dy) as u32;
-						let cr = ((top_left[0] as u32 * (62 - t) + bottom_right[0] as u32 * t) / 62)
-							as u16;
-						let cg = ((top_left[1] as u32 * (62 - t) + bottom_right[1] as u32 * t) / 62)
-							as u16;
-						let cb = ((top_left[2] as u32 * (62 - t) + bottom_right[2] as u32 * t) / 62)
-							as u16;
-
-						let idx = (dy * ICON_SIZE + dx) * 4;
-						let a = alpha as u16;
-						bgra[idx] = ((cb * a) / 255) as u8;
-						bgra[idx + 1] = ((cg * a) / 255) as u8;
-						bgra[idx + 2] = ((cr * a) / 255) as u8;
-						bgra[idx + 3] = alpha;
-					}
-				}
-				unsafe { create_hicon_from_bgra(ICON_SIZE as u32, ICON_SIZE as u32, &bgra) }
-			};
-
 		[
-			extract(58, [215, 218, 224]),
-			extract_gradient(58, [100, 165, 255], [120, 50, 230]),
-			extract(4, [242, 63, 67]),
-			extract(6, [242, 63, 67]),
+			render_cell(&atlas, 58, solid([215, 218, 224])),
+			render_cell(&atlas, 58, gradient([100, 165, 255], [120, 50, 230])),
+			render_cell(&atlas, 4, solid([242, 63, 67])),
+			render_cell(&atlas, 6, solid([242, 63, 67])),
 		]
 	}
 

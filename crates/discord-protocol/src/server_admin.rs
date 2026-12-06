@@ -91,9 +91,13 @@ pub fn emojis(bytes: &[u8]) -> Result<Emojis, DecodeError> {
 	if result.items.iter().any(|row| !ids.insert(row.emoji.id)) {
 		return Err(DecodeError);
 	}
-	if !m::Result::Emojis(result.clone()).valid() {
+	let wrapped = m::Result::Emojis(result);
+	if !wrapped.valid() {
 		return Err(DecodeError);
 	}
+	let m::Result::Emojis(result) = wrapped else {
+		unreachable!();
+	};
 	Ok(result)
 }
 pub fn emoji(bytes: &[u8]) -> Result<Emoji, DecodeError> {
@@ -123,15 +127,17 @@ impl StickerWire {
 			sticker,
 			uploader: self.user.map(UserDto::into_model),
 		};
-		if !m::Result::Stickers(m::Stickers {
-			items: vec![row.clone()],
+		let wrapped = m::Result::Stickers(m::Stickers {
+			items: vec![row],
 			limit: None,
-		})
-		.valid()
-		{
+		});
+		if !wrapped.valid() {
 			return Err(DecodeError);
 		}
-		Ok(row)
+		let m::Result::Stickers(mut stickers) = wrapped else {
+			unreachable!();
+		};
+		stickers.items.pop().ok_or(DecodeError)
 	}
 }
 pub fn stickers(bytes: &[u8], guild: Id) -> Result<m::Stickers, DecodeError> {
@@ -145,11 +151,16 @@ pub fn stickers(bytes: &[u8], guild: Id) -> Result<m::Stickers, DecodeError> {
 		limit: None,
 	};
 	let mut ids = std::collections::BTreeSet::new();
-	if result.items.iter().any(|row| !ids.insert(row.sticker.id))
-		|| !m::Result::Stickers(result.clone()).valid()
-	{
+	if result.items.iter().any(|row| !ids.insert(row.sticker.id)) {
 		return Err(DecodeError);
 	}
+	let wrapped = m::Result::Stickers(result);
+	if !wrapped.valid() {
+		return Err(DecodeError);
+	}
+	let m::Result::Stickers(result) = wrapped else {
+		unreachable!();
+	};
 	Ok(result)
 }
 pub fn sticker(bytes: &[u8], guild: Id) -> Result<m::Sticker, DecodeError> {
@@ -255,9 +266,13 @@ pub fn members(bytes: &[u8], guild: Id, metadata: GuildMetadata) -> Result<Membe
 		features,
 		show_in_channel_list,
 	};
-	if !m::Result::Members(result.clone()).valid() {
+	let wrapped = m::Result::Members(result);
+	if !wrapped.valid() {
 		return Err(DecodeError);
 	}
+	let m::Result::Members(result) = wrapped else {
+		unreachable!();
+	};
 	Ok(result)
 }
 pub fn query(query: &Query, now_millis: i64) -> Result<Value, DecodeError> {
@@ -265,11 +280,12 @@ pub fn query(query: &Query, now_millis: i64) -> Result<Value, DecodeError> {
 		return Err(DecodeError);
 	}
 	let mut value = json!({"limit":m::PAGE_SIZE,"sort":query.sort});
-	if !query.search.trim().is_empty() {
-		value["or_query"] = if let Ok(user) = query.search.trim().parse::<Id>() {
+	let search = query.search.trim();
+	if !search.is_empty() {
+		value["or_query"] = if let Ok(user) = search.parse::<Id>() {
 			json!({"user_id":{"or_query":[user]}})
 		} else {
-			json!({"usernames":{"or_query":[query.search.trim()]}})
+			json!({"usernames":{"or_query":[search]}})
 		};
 	}
 	if query.recent {
@@ -355,13 +371,16 @@ pub fn valid_sticker_file(filename: &str, content_type: &str, bytes: &[u8]) -> b
 			let number = |key| value.get(key).and_then(Value::as_f64);
 			matches!(number("w"), Some(320.0))
 				&& matches!(number("h"), Some(320.0))
-				&& number("fr").is_some_and(|value| value.is_finite() && value > 0.0)
-				&& number("ip").is_some_and(f64::is_finite)
-				&& number("op").is_some_and(f64::is_finite)
-				&& number("op")
-					.zip(number("ip"))
-					.zip(number("fr"))
-					.is_some_and(|((end, start), rate)| end >= start && end - start <= rate * 5.0)
+				&& matches!(
+					(number("fr"), number("ip"), number("op")),
+					(Some(rate), Some(start), Some(end))
+						if rate.is_finite()
+							&& rate > 0.0
+							&& start.is_finite()
+							&& end.is_finite()
+							&& end >= start
+							&& end - start <= rate * 5.0
+				)
 		}
 		_ => false,
 	}
