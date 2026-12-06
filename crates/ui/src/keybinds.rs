@@ -81,12 +81,23 @@ pub(super) fn show(
 		bindings,
 		capturing,
 	);
-	show_voice(ui, bindings, capturing, global_status);
+	show_voice_body(ui, bindings, capturing, global_status);
 	ui.add_space(10.0);
 	custom_section(ui, bindings, capturing);
+	capture(ui, bindings, capturing);
 }
 
 pub(super) fn show_voice(
+	ui: &mut egui::Ui,
+	bindings: &mut Keybinds,
+	capturing: &mut Option<CaptureTarget>,
+	global_status: &str,
+) {
+	show_voice_body(ui, bindings, capturing, global_status);
+	capture(ui, bindings, capturing);
+}
+
+fn show_voice_body(
 	ui: &mut egui::Ui,
 	bindings: &mut Keybinds,
 	capturing: &mut Option<CaptureTarget>,
@@ -109,7 +120,6 @@ pub(super) fn show_voice(
 	if bindings.global_enabled {
 		design::hint(ui, global_status);
 	}
-	capture(ui, bindings, capturing);
 }
 
 fn voice_section(
@@ -1152,5 +1162,92 @@ mod tests {
 			Some(CaptureTarget::BuiltIn(KeybindAction::PushToTalk))
 		);
 		assert_eq!(bindings, Keybinds::default());
+	}
+
+	#[test]
+	fn custom_keybind_captures_first_key_press_after_click() {
+		let mut bindings = Keybinds::default();
+		bindings.custom.push(CustomBinding {
+			action: KeybindAction::ALL[0],
+			chord: KeyChord::new("F9", 0),
+		});
+		let mut capturing = None;
+		let ctx = egui::Context::default();
+		let run =
+			|bindings: &mut Keybinds, capturing: &mut Option<CaptureTarget>, events: Vec<Event>| {
+				let mut rects = Vec::new();
+				let output = ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(800.0, 4000.0),
+						)),
+						events,
+						focused: true,
+						..Default::default()
+					},
+					|ui| {
+						egui::CentralPanel::default().show(ui, |ui| {
+							show(ui, bindings, capturing, "");
+						});
+					},
+				);
+				fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+					match shape {
+						egui::Shape::Text(text) => {
+							out.push((text.galley.job.text.clone(), text.visual_bounding_rect()))
+						}
+						egui::Shape::Vec(shapes) => {
+							for shape in shapes {
+								collect(shape, out);
+							}
+						}
+						_ => {}
+					}
+				}
+				for clipped in &output.shapes {
+					collect(&clipped.shape, &mut rects);
+				}
+				output.drop_without_applying_deltas();
+				rects
+			};
+		run(&mut bindings, &mut capturing, vec![]);
+		let rects = run(&mut bindings, &mut capturing, vec![]);
+		let pos = rects
+			.iter()
+			.rfind(|(label, _)| label == "F9")
+			.expect("custom keybind chord badge")
+			.1
+			.center();
+		for pressed in [true, false] {
+			run(
+				&mut bindings,
+				&mut capturing,
+				vec![
+					Event::PointerMoved(pos),
+					Event::PointerButton {
+						pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: Modifiers::NONE,
+					},
+				],
+			);
+		}
+		assert_eq!(capturing, Some(CaptureTarget::Custom(0)));
+		// The very next frame's key press must be captured rather than dropped by a stale CaptureStarted flag.
+		run(
+			&mut bindings,
+			&mut capturing,
+			vec![Event::Key {
+				key: Key::F6,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: Modifiers::NONE,
+			}],
+		);
+		assert_eq!(capturing, None);
+		assert_eq!(bindings.custom[0].chord, KeyChord::new("F6", 0));
 	}
 }

@@ -81,9 +81,13 @@ impl ForumSettingsUi {
 		}
 		ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
 			ui.label(
-				RichText::new((4096 - draft.topic.chars().count()).to_string())
-					.size(12.0)
-					.color(design::palette(ui).muted),
+				RichText::new(
+					4096usize
+						.saturating_sub(draft.topic.chars().count())
+						.to_string(),
+				)
+				.size(12.0)
+				.color(design::palette(ui).muted),
 			);
 		});
 

@@ -555,6 +555,7 @@ impl ExtensionUi {
 			self.queue(ui.ctx(), request);
 		}
 		if close {
+			self.gallery_preview = None;
 			if editor.preview {
 				self.queue(
 					ui.ctx(),
@@ -582,7 +583,18 @@ impl ExtensionUi {
 		for request in requests {
 			self.queue(ui.ctx(), request);
 		}
-		if !close {
+		if close {
+			self.gallery_preview = None;
+			if editor.preview {
+				self.queue(
+					ui.ctx(),
+					ExtensionRequest::PreviewTheme {
+						theme: None,
+						image: None,
+					},
+				);
+			}
+		} else {
 			self.theme_editor = Some(editor);
 		}
 	}
@@ -2918,7 +2930,11 @@ fn draw_native_preview(
 		|| design::palette(ui),
 		|theme| design::theme_preview_palette(ui, theme),
 	);
-	let painter = ui.painter().with_clip_rect(rect);
+	let clip = rect.intersect(ui.clip_rect());
+	if !clip.is_positive() {
+		return;
+	}
+	let painter = ui.painter().with_clip_rect(clip);
 	let at = |x: f32, y: f32| rect.min + egui::vec2(rect.width() * x, rect.height() * y);
 	let box_rect =
 		|x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_max(at(x, y), at(x + w, y + h));
@@ -5000,10 +5016,10 @@ mod tests {
 	#[test]
 	fn queued_actions_and_closed_results_are_bounded() {
 		let mut extensions = ExtensionUi::default();
-		for _ in 0..10 {
+		for _ in 0..70 {
 			extensions.queue(&egui::Context::default(), ExtensionRequest::RefreshCatalog);
 		}
-		assert_eq!(extensions.requests.len(), 4);
+		assert_eq!(extensions.requests.len(), 64);
 		assert!(!extensions.status.is_empty());
 		extensions.reset_runtime();
 		assert!(extensions.requests.is_empty());
@@ -5019,6 +5035,32 @@ mod tests {
 			},
 		);
 		assert!(extensions.requests.is_empty());
+	}
+
+	#[test]
+	fn native_preview_stays_within_parent_scroll_clip_rect() {
+		let ctx = egui::Context::default();
+		let scroll_clip = egui::Rect::from_min_max(egui::pos2(0.0, 50.0), egui::pos2(400.0, 200.0));
+		let preview_rect =
+			egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(240.0, 135.0));
+		let plugin = entry();
+		let output = ctx.run_ui(Default::default(), |ui| {
+			ui.set_clip_rect(scroll_clip);
+			draw_native_preview(ui, preview_rect, &plugin, egui::CornerRadius::same(8));
+		});
+		assert!(
+			!output.shapes.is_empty(),
+			"partially visible preview should still paint"
+		);
+		for clipped in &output.shapes {
+			assert!(
+				scroll_clip.contains_rect(clipped.clip_rect),
+				"preview clip {:?} escaped parent scroll clip {:?}",
+				clipped.clip_rect,
+				scroll_clip
+			);
+		}
+		output.drop_without_applying_deltas();
 	}
 	#[test]
 	fn proposal_requires_unchanged_account_conversation_and_draft() {
