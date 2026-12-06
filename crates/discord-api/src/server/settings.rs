@@ -1,4 +1,4 @@
-use crate::{DiscordApi, Failure};
+use crate::{DiscordApi, Failure, reconcile_failure, write_failure};
 use client_core::server_settings::Event;
 use discord_protocol::server_settings::{self as wire, MAX_SETTINGS_WIRE};
 use model::{
@@ -32,7 +32,7 @@ impl DiscordApi {
 			.map(Box::new)
 			.map_err(|_| Failure::ProtocolAt("Server settings response was unsupported"))
 	}
-	pub(super) async fn server_settings(
+	pub(crate) async fn server_settings(
 		&self,
 		guild: Id,
 		request: u64,
@@ -99,22 +99,17 @@ impl DiscordApi {
 						Failure::ProtocolAt(
 							"Some settings may have saved; review the refreshed server before retrying",
 						)
-					} else if failure == Failure::Capacity {
-						Failure::Ambiguous
 					} else {
-						failure
+						write_failure(failure)
 					}
 				})?;
 			written = true;
 			wire::confirm_guild(&bytes, guild).map_err(|_| Failure::Ambiguous)?;
 		}
-		let saved = self.load_server_settings(guild).await.map_err(|failure| {
-			if crate::ends_optional_session(failure) {
-				failure
-			} else {
-				Failure::Ambiguous
-			}
-		})?;
+		let saved = self
+			.load_server_settings(guild)
+			.await
+			.map_err(reconcile_failure)?;
 		if !matches_edit(edit, &saved) {
 			return Err(Failure::ProtocolAt(
 				"Server settings changed while saving; review the refreshed values",

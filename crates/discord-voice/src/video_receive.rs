@@ -17,7 +17,7 @@ use crate::video_codec::Codec;
 pub(crate) type Lost = Arc<Mutex<Vec<u64>>>;
 
 /// Largest reassembled (still DAVE-encrypted) access unit accepted from one remote sender.
-pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024 + 64 * 1024;
+pub const MAX_FRAME_BYTES: usize = crate::video_codec::MAX_FRAME_BYTES;
 /// Remote video senders tracked per transport; Discord forwards at most a few at once.
 pub const MAX_SOURCES: usize = 16;
 /// Decoders kept alive at once; each holds reference pictures for one remote user.
@@ -118,7 +118,7 @@ pub(crate) fn is_keyframe(frame: &[u8]) -> bool {
 pub(crate) struct Assembler {
 	codec: Codec,
 	fragment_header: Option<[u8; 2]>,
-	av1: crate::video_av1::Fragments,
+	av1: crate::video_codec::av1::Fragments,
 	timestamp: u32,
 	next_sequence: Option<u16>,
 	frame: Vec<u8>,
@@ -195,11 +195,7 @@ impl Assembler {
 		if self.frame.len() + total > MAX_FRAME_BYTES {
 			return Err(());
 		}
-		if self.frame.len() + total > self.frame.capacity()
-			&& self.frame.capacity().saturating_mul(2) > MAX_FRAME_BYTES
-		{
-			self.frame.reserve_exact(MAX_FRAME_BYTES - self.frame.len());
-		}
+		crate::video_codec::reserve_bounded(&mut self.frame, total, MAX_FRAME_BYTES);
 		for part in parts {
 			self.frame.extend_from_slice(part);
 		}
@@ -1230,7 +1226,7 @@ impl Worker {
 			return;
 		}
 		if frame.codec == Codec::Av1 {
-			let Some(data) = crate::video_av1::normalize(&frame.data) else {
+			let Some(data) = crate::video_codec::av1::normalize(&frame.data) else {
 				counters.errors.fetch_add(1, Ordering::Relaxed);
 				participant.decoder = None;
 				participant.mark_broken(user, lost);

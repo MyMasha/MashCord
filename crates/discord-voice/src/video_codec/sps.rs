@@ -1,5 +1,6 @@
 //! Normalize SPS before DAVE so WebRTC's receive-side VUI rewrite preserves authentication.
 //! H.264 sections 7.3.2.1 and E.1; WebRTC common_video/h264/sps_vui_rewriter.cc.
+use super::{Bits, scan_annex_b};
 use std::borrow::Cow;
 
 const INVALID: &str = "Invalid H264 sequence parameter set";
@@ -10,26 +11,7 @@ pub(crate) fn normalize(frame: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
 	if frame.len() > MAX_FRAME {
 		return Err(INVALID);
 	}
-	let mut starts = Vec::new();
-	let mut at = 0;
-	while at + 3 <= frame.len() {
-		let size = if frame[at..].starts_with(&[0, 0, 0, 1]) {
-			4
-		} else if frame[at..].starts_with(&[0, 0, 1]) {
-			3
-		} else {
-			at += 1;
-			continue;
-		};
-		if starts.len() == 2048 {
-			return Err(INVALID);
-		}
-		starts.push((at, at + size));
-		at += size;
-	}
-	if starts.first().is_none_or(|&(start, _)| start != 0) {
-		return Err(INVALID);
-	}
+	let starts = scan_annex_b(frame, 2048).map_err(|_| INVALID)?;
 	let mut output = Vec::new();
 	let mut copied = 0;
 	for (index, &(_, start)) in starts.iter().enumerate() {
@@ -62,57 +44,19 @@ pub(crate) fn normalize(frame: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
 	}
 }
 
-struct Bits {
-	data: Vec<bool>,
-	at: usize,
-}
-impl Bits {
-	fn read(&mut self, count: usize) -> Result<u32, &'static str> {
-		if count > 32 || count > self.data.len().saturating_sub(self.at) {
-			return Err(INVALID);
-		}
-		let mut value = 0;
-		for _ in 0..count {
-			value = (value << 1) | u32::from(self.data[self.at]);
-			self.at += 1;
-		}
-		Ok(value)
+fn hrd(bits: &mut Bits<'_>) -> Option<()> {
+	let count = bits.ue()?;
+	if count > 31 {
+		return None;
 	}
-	fn flag(&mut self) -> Result<bool, &'static str> {
-		Ok(self.read(1)? != 0)
+	bits.read(8)?;
+	for _ in 0..=count {
+		bits.ue()?;
+		bits.ue()?;
+		bits.read(1)?;
 	}
-	fn ue(&mut self) -> Result<u32, &'static str> {
-		let mut zeros = 0;
-		while !self.flag()? {
-			zeros += 1;
-			if zeros > 31 {
-				return Err(INVALID);
-			}
-		}
-		Ok(((1u32 << zeros) - 1) + self.read(zeros)?)
-	}
-	fn se(&mut self) -> Result<i64, &'static str> {
-		let code = i64::from(self.ue()?);
-		Ok(if code & 1 == 0 {
-			-(code / 2)
-		} else {
-			(code + 1) / 2
-		})
-	}
-	fn hrd(&mut self) -> Result<(), &'static str> {
-		let count = self.ue()?;
-		if count > 31 {
-			return Err(INVALID);
-		}
-		self.read(8)?;
-		for _ in 0..=count {
-			self.ue()?;
-			self.ue()?;
-			self.read(1)?;
-		}
-		self.read(20)?;
-		Ok(())
-	}
+	bits.read(20)?;
+	Some(())
 }
 
 fn ue(bits: &mut Vec<bool>, value: u32) {
@@ -139,44 +83,36 @@ fn rewrite(escaped: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
 		bytes.push(byte);
 		zeros = if byte == 0 { zeros + 1 } else { 0 };
 	}
-	let mut bits = Bits {
-		data: bytes
-			.iter()
-			.flat_map(|byte| (0..8).rev().map(move |bit| byte & (1 << bit) != 0))
-			.collect(),
-		at: 0,
-	};
 	// Exclude rbsp_stop_one_bit and padding from the parser's readable input.
-	let stop = bits.data.iter().rposition(|&bit| bit).ok_or(INVALID)?;
-	bits.data.truncate(stop);
-	let profile = bits.read(8)?;
-	bits.read(16)?;
-	if bits.ue()? > 31 {
+	let mut bits = Bits::from_rbsp(&bytes).ok_or(INVALID)?;
+	let profile = bits.read(8).ok_or(INVALID)?;
+	bits.read(16).ok_or(INVALID)?;
+	if bits.ue().ok_or(INVALID)? > 31 {
 		return Err(INVALID);
 	}
 	if matches!(
 		profile,
 		100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
 	) {
-		let chroma = bits.ue()?;
+		let chroma = bits.ue().ok_or(INVALID)?;
 		if chroma > 3 {
 			return Err(INVALID);
 		}
 		if chroma == 3 {
-			bits.read(1)?;
+			bits.read(1).ok_or(INVALID)?;
 		}
-		if bits.ue()? > 6 || bits.ue()? > 6 {
+		if bits.ue().ok_or(INVALID)? > 6 || bits.ue().ok_or(INVALID)? > 6 {
 			return Err(INVALID);
 		}
-		bits.read(1)?;
-		if bits.flag()? {
+		bits.read(1).ok_or(INVALID)?;
+		if bits.flag().ok_or(INVALID)? {
 			for index in 0..if chroma == 3 { 12 } else { 8 } {
-				if bits.flag()? {
+				if bits.flag().ok_or(INVALID)? {
 					let mut last = 8i64;
 					let mut next = 8i64;
 					for _ in 0..if index < 6 { 16 } else { 64 } {
 						if next != 0 {
-							next = (last + bits.se()?).rem_euclid(256);
+							next = (last + bits.se().ok_or(INVALID)?).rem_euclid(256);
 						}
 						if next != 0 {
 							last = next;
@@ -188,92 +124,92 @@ fn rewrite(escaped: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
 	} else if !matches!(profile, 66 | 77 | 88) {
 		return Err(INVALID);
 	}
-	if bits.ue()? > 12 {
+	if bits.ue().ok_or(INVALID)? > 12 {
 		return Err(INVALID);
 	}
-	match bits.ue()? {
+	match bits.ue().ok_or(INVALID)? {
 		0 => {
-			if bits.ue()? > 12 {
+			if bits.ue().ok_or(INVALID)? > 12 {
 				return Err(INVALID);
 			}
 		}
 		1 => {
-			bits.read(1)?;
-			bits.se()?;
-			bits.se()?;
-			let cycle = bits.ue()?;
+			bits.read(1).ok_or(INVALID)?;
+			bits.se().ok_or(INVALID)?;
+			bits.se().ok_or(INVALID)?;
+			let cycle = bits.ue().ok_or(INVALID)?;
 			if cycle > 255 {
 				return Err(INVALID);
 			}
 			for _ in 0..cycle {
-				bits.se()?;
+				bits.se().ok_or(INVALID)?;
 			}
 		}
 		2 => {}
 		_ => return Err(INVALID),
 	}
-	let refs = bits.ue()?;
+	let refs = bits.ue().ok_or(INVALID)?;
 	if refs > 16 {
 		return Err(INVALID);
 	}
-	bits.read(1)?;
-	bits.ue()?;
-	bits.ue()?;
-	if !bits.flag()? {
-		bits.read(1)?;
+	bits.read(1).ok_or(INVALID)?;
+	bits.ue().ok_or(INVALID)?;
+	bits.ue().ok_or(INVALID)?;
+	if !bits.flag().ok_or(INVALID)? {
+		bits.read(1).ok_or(INVALID)?;
 	}
-	bits.read(1)?;
-	if bits.flag()? {
+	bits.read(1).ok_or(INVALID)?;
+	if bits.flag().ok_or(INVALID)? {
 		for _ in 0..4 {
-			bits.ue()?;
+			bits.ue().ok_or(INVALID)?;
 		}
 	}
-	let mut start = bits.at;
+	let mut start = bits.pos();
 	let mut replacement = vec![true];
-	if bits.flag()? {
-		if bits.flag()? && bits.read(8)? == 255 {
-			bits.read(32)?;
+	if bits.flag().ok_or(INVALID)? {
+		if bits.flag().ok_or(INVALID)? && bits.read(8).ok_or(INVALID)? == 255 {
+			bits.read(32).ok_or(INVALID)?;
 		}
-		if bits.flag()? {
-			bits.read(1)?;
+		if bits.flag().ok_or(INVALID)? {
+			bits.read(1).ok_or(INVALID)?;
 		}
-		if bits.flag()? {
-			bits.read(4)?;
-			if bits.flag()? {
-				bits.read(24)?;
+		if bits.flag().ok_or(INVALID)? {
+			bits.read(4).ok_or(INVALID)?;
+			if bits.flag().ok_or(INVALID)? {
+				bits.read(24).ok_or(INVALID)?;
 			}
 		}
-		if bits.flag()? {
-			bits.ue()?;
-			bits.ue()?;
+		if bits.flag().ok_or(INVALID)? {
+			bits.ue().ok_or(INVALID)?;
+			bits.ue().ok_or(INVALID)?;
 		}
-		if bits.flag()? {
-			bits.read(32)?;
-			bits.read(32)?;
-			bits.read(1)?;
+		if bits.flag().ok_or(INVALID)? {
+			bits.read(32).ok_or(INVALID)?;
+			bits.read(32).ok_or(INVALID)?;
+			bits.read(1).ok_or(INVALID)?;
 		}
-		let nal_hrd = bits.flag()?;
+		let nal_hrd = bits.flag().ok_or(INVALID)?;
 		if nal_hrd {
-			bits.hrd()?;
+			hrd(&mut bits).ok_or(INVALID)?;
 		}
-		let vcl_hrd = bits.flag()?;
+		let vcl_hrd = bits.flag().ok_or(INVALID)?;
 		if vcl_hrd {
-			bits.hrd()?;
+			hrd(&mut bits).ok_or(INVALID)?;
 		}
 		if nal_hrd || vcl_hrd {
-			bits.read(1)?;
+			bits.read(1).ok_or(INVALID)?;
 		}
-		bits.read(1)?;
-		start = bits.at;
-		if bits.flag()? {
-			bits.read(1)?;
+		bits.read(1).ok_or(INVALID)?;
+		start = bits.pos();
+		if bits.flag().ok_or(INVALID)? {
+			bits.read(1).ok_or(INVALID)?;
 			for _ in 0..4 {
-				bits.ue()?;
+				bits.ue().ok_or(INVALID)?;
 			}
-			let values_start = bits.at;
-			let reorder = bits.ue()?;
-			let buffering = bits.ue()?;
-			if bits.at != bits.data.len() {
+			let values_start = bits.pos();
+			let reorder = bits.ue().ok_or(INVALID)?;
+			let buffering = bits.ue().ok_or(INVALID)?;
+			if !bits.is_exhausted() {
 				return Err(INVALID);
 			}
 			if reorder == 0 && buffering <= refs {
@@ -291,15 +227,18 @@ fn rewrite(escaped: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
 		replacement.push(true);
 		restrictions(&mut replacement, refs);
 	}
-	if bits.at != bits.data.len() {
+	if !bits.is_exhausted() {
 		return Err(INVALID);
 	}
-	bits.data.truncate(start);
-	bits.data.extend(replacement);
-	bits.data.push(true);
-	let mut result = Vec::new();
+	let mut out_bits = Vec::with_capacity(start + replacement.len() + 1);
+	for bit_index in 0..start {
+		out_bits.push((bytes[bit_index / 8] >> (7 - bit_index % 8)) & 1 != 0);
+	}
+	out_bits.extend(replacement);
+	out_bits.push(true);
+	let mut result = Vec::with_capacity(out_bits.len().div_ceil(8) + 8);
 	zeros = 0;
-	for chunk in bits.data.chunks(8) {
+	for chunk in out_bits.chunks(8) {
 		let byte = chunk
 			.iter()
 			.enumerate()
@@ -318,5 +257,37 @@ fn restrictions(bits: &mut Vec<bool>, refs: u32) {
 	bits.push(true); // motion_vectors_over_pic_boundaries_flag
 	for value in [2, 1, 16, 16, 0, refs] {
 		ue(bits, value);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn normalizes_baseline_sps_vui_idempotently_and_rejects_malformed_frames() {
+		let expected = [
+			0, 0, 0, 1, 0x67, 0x42, 0, 0x1f, 0xda, 0x05, 0x07, 0xe8, 0x06, 0xd0, 0x44, 0x23, 0x50,
+		];
+		for tail in [
+			&[0xe4][..],
+			&[0xe8, 0x02],
+			&[0xe8, 0x06, 0xd0, 0x44, 0x22, 0x42, 0xc0],
+		] {
+			let frame = [
+				&[0, 0, 0, 1, 0x67, 0x42, 0, 0x1f, 0xda, 0x05, 0x07][..],
+				tail,
+			]
+			.concat();
+			assert_eq!(normalize(&frame).unwrap().as_ref(), expected);
+		}
+		assert!(matches!(normalize(&expected).unwrap(), Cow::Borrowed(b) if b == expected));
+		for invalid in [
+			&[][..],
+			&[1, 0, 0, 1, 0x67, 0x42, 0, 0x1f],
+			&[0, 0, 0, 1, 0x67, 0, 0, 0],
+		] {
+			assert!(normalize(invalid).is_err());
+		}
 	}
 }

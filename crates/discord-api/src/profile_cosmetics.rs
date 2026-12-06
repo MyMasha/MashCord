@@ -1,7 +1,10 @@
-//! Read-only catalog details for equipped profile effects and frames.
+//! Optional read-only profile enrichment (badges and collectibles) plus own badge settings write.
 use crate::{DiscordApi, Failure};
-use discord_protocol::collectibles;
-use model::{Id, ProfileEffect, ProfileFrame};
+use discord_protocol::{badges, collectibles};
+use model::{
+	Id, ProfileEffect, ProfileFrame,
+	badges::{BadgeCatalog, BadgeSettings},
+};
 use std::sync::Arc;
 use wreq::Method;
 
@@ -38,6 +41,45 @@ impl Catalog {
 }
 
 impl DiscordApi {
+	/// Optional catalog beside a profile. Failures other than a lost session leave the
+	/// profile with its own badge list.
+	pub(super) async fn load_badge_catalog(
+		&self,
+		user: Id,
+		own: bool,
+	) -> Result<Option<BadgeCatalog>, Failure> {
+		match self
+			.request_limited(
+				Method::GET,
+				&catalog_path(user, own),
+				None,
+				badges::MAX_CATALOG_WIRE,
+			)
+			.await
+		{
+			Ok(bytes) => Ok(badges::decode_catalog(&bytes).ok()),
+			// An oversized optional response must not discard the already loaded profile.
+			Err(failure) if crate::ends_optional_session(failure) => Err(failure),
+			Err(_) => Ok(None),
+		}
+	}
+
+	/// One explicitly requested write, without retries.
+	pub(super) async fn save_badge_settings(
+		&self,
+		settings: BadgeSettings,
+	) -> Result<BadgeSettings, Failure> {
+		let body = badges::encode_settings(&settings).map_err(|_| Failure::Protocol)?;
+		self.request_limited(
+			Method::PATCH,
+			"/users/@me/badges/settings",
+			Some(body),
+			64 * 1024,
+		)
+		.await?;
+		Ok(settings)
+	}
+
 	async fn collectible_product(&self, sku: Id, effect: bool) -> Result<Product, Failure> {
 		if let Some(product) = self.catalog.lock().ok().and_then(|mut c| c.get(sku)) {
 			return Ok(product);
@@ -69,6 +111,7 @@ impl DiscordApi {
 		self.remember(sku, product.clone());
 		Ok(product)
 	}
+
 	fn remember(&self, sku: Id, product: Product) {
 		if let Ok(mut catalog) = self.catalog.lock() {
 			catalog.insert(sku, product);
@@ -89,7 +132,7 @@ impl DiscordApi {
 			};
 			match self.collectible_product(sku, effect).await {
 				Ok(product) => Ok(Some(product)),
-				Err(failure) if ends_profile(failure) => Err(failure),
+				Err(failure) if crate::ends_optional_session(failure) => Err(failure),
 				Err(_) => Ok(None),
 			}
 		};
@@ -106,9 +149,13 @@ impl DiscordApi {
 	}
 }
 
-/// Capacity ends a session elsewhere, but here it only describes one optional product.
-fn ends_profile(failure: Failure) -> bool {
-	failure.ends_session() && !matches!(failure, Failure::Capacity | Failure::CapacityAt(_))
+/// The official client reads the account's own catalog through `@me`.
+fn catalog_path(user: Id, own: bool) -> String {
+	if own {
+		"/users/@me/badges".into()
+	} else {
+		format!("/users/{user}/badges")
+	}
 }
 
 #[cfg(test)]
@@ -130,8 +177,8 @@ mod tests {
 
 	#[test]
 	fn only_a_lost_session_fails_the_profile() {
-		assert!(ends_profile(Failure::Expired));
-		assert!(ends_profile(Failure::Challenged));
+		assert!(crate::ends_optional_session(Failure::Expired));
+		assert!(crate::ends_optional_session(Failure::Challenged));
 		for optional in [
 			Failure::Capacity,
 			Failure::CapacityAt("catalog"),
@@ -139,7 +186,7 @@ mod tests {
 			Failure::Network,
 			Failure::RateLimited,
 		] {
-			assert!(!ends_profile(optional), "{optional:?}");
+			assert!(!crate::ends_optional_session(optional), "{optional:?}");
 		}
 	}
 }

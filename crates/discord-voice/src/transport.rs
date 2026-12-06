@@ -693,7 +693,7 @@ async fn run_inner(
 							   json_send(&mut ws,video.announcement(ssrc,true,control.camera_rate)).await?;
 							   video.announced=true;
 						   }
-						   let normalized=crate::video_sps::normalize(&frame.data)?;
+						   let normalized=crate::video_codec::sps::normalize(&frame.data)?;
 						   let encrypted=dave.session.encrypt(davey::MediaType::VIDEO,davey::Codec::H264,&normalized).map_err(|_|"DAVE camera encryption failed")?;
 						   video.packetize(&encrypted,frame.timestamp,encryption.as_mut().ok_or("Missing camera transport key")?)?;
 					   }
@@ -1778,7 +1778,7 @@ async fn run_stream_inner(
 				if !secure {awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);continue;}
 				if awaiting_keyframe && !frame.keyframe {continue;}
 				let start=metrics.start();
-				let normalized=crate::video_sps::normalize(&frame.data)?;
+				let normalized=crate::video_codec::sps::normalize(&frame.data)?;
 				let encrypted=dave.session.encrypt(davey::MediaType::VIDEO,davey::Codec::H264,&normalized).map_err(|_|"DAVE H264 encryption failed")?;
 				let packets=crate::video::packetize(&encrypted,&mut sequence,frame.timestamp,video_ssrc)?;
 				outgoing.queue(packets,Instant::now());

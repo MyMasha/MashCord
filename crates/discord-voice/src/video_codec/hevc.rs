@@ -14,7 +14,7 @@ fn parse(nal: &[u8]) -> Option<()> {
 		rbsp.push(byte);
 		zeros = if byte == 0 { zeros + 1 } else { 0 };
 	}
-	let mut bits = Bits { data: &rbsp, at: 0 };
+	let mut bits = super::Bits::new(&rbsp)?;
 	bits.read(4)?;
 	let layers = bits.read(3)? as usize;
 	if layers > 6 {
@@ -79,41 +79,6 @@ fn parse(nal: &[u8]) -> Option<()> {
 		return None;
 	}
 	Some(())
-}
-struct Bits<'a> {
-	data: &'a [u8],
-	at: usize,
-}
-impl Bits<'_> {
-	fn skip(&mut self, count: usize) -> Option<()> {
-		if count > self.data.len().checked_mul(8)?.checked_sub(self.at)? {
-			return None;
-		}
-		self.at += count;
-		Some(())
-	}
-	fn read(&mut self, count: usize) -> Option<u32> {
-		if count > 32 {
-			return None;
-		}
-		let mut result = 0;
-		for _ in 0..count {
-			result =
-				(result << 1) | u32::from((*self.data.get(self.at / 8)? >> (7 - self.at % 8)) & 1);
-			self.at += 1;
-		}
-		Some(result)
-	}
-	fn ue(&mut self) -> Option<u32> {
-		let mut zeros = 0;
-		while self.read(1)? == 0 {
-			zeros += 1;
-			if zeros > 31 {
-				return None;
-			}
-		}
-		((1u32 << zeros) - 1).checked_add(self.read(zeros)?)
-	}
 }
 
 #[cfg(test)]

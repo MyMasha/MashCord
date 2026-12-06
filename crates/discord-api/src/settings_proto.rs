@@ -1,8 +1,38 @@
+//! Fresh version-guarded reads and writes for Discord's `settings-proto/1` account preferences:
+//! activity sharing, account presence, idle timeout, guild folders, and messaging permissions.
 use crate::{DiscordApi, Extras, Failure};
-use discord_protocol::activity_sharing::{self, MAX_SETTINGS_RESPONSE, Settings};
+use discord_protocol::{
+	activity_sharing::{self, MAX_SETTINGS_RESPONSE, Settings},
+	guild_folders,
+	messaging_permissions::{self as messaging_wire, MAX_SETTINGS_RESPONSE as MAX_MESSAGING_WIRE},
+};
+use model::{
+	guild_folders::Settings as GuildFolderSettings,
+	messaging_permissions::{Change, Snapshot},
+};
 use wreq::Method;
 
 impl DiscordApi {
+	/// Sends one version-guarded `PATCH /users/@me/settings-proto/{proto}` write.
+	pub(crate) async fn patch_settings_proto(
+		&self,
+		proto: u8,
+		patch: String,
+		required_data_version: u64,
+		max_bytes: usize,
+	) -> Result<Vec<u8>, Failure> {
+		self.request_limited(
+			Method::PATCH,
+			&format!("/users/@me/settings-proto/{proto}"),
+			Some(serde_json::json!({
+				"settings": patch,
+				"required_data_version": required_data_version,
+			})),
+			max_bytes,
+		)
+		.await
+	}
+
 	async fn read_activity_sharing(&self) -> Result<Settings, Failure> {
 		self.read_settings(false).await
 	}
@@ -40,12 +70,7 @@ impl DiscordApi {
 		let patch =
 			activity_sharing::encode_patch(&current, enabled).map_err(|_| Failure::Protocol)?;
 		let bytes = self
-			.request_limited(
-				Method::PATCH,
-				"/users/@me/settings-proto/1",
-				Some(serde_json::json!({"settings":patch,"required_data_version":current.version})),
-				MAX_SETTINGS_RESPONSE,
-			)
+			.patch_settings_proto(1, patch, current.version, MAX_SETTINGS_RESPONSE)
 			.await?;
 		let saved = activity_sharing::decode_response(&bytes).map_err(|_| {
 			Failure::ProtocolAt(
@@ -89,12 +114,7 @@ impl DiscordApi {
 		let patch =
 			activity_sharing::encode_afk_timeout(&current, secs).map_err(|_| Failure::Protocol)?;
 		let bytes = self
-			.request_limited(
-				Method::PATCH,
-				"/users/@me/settings-proto/1",
-				Some(serde_json::json!({"settings":patch,"required_data_version":current.version})),
-				MAX_SETTINGS_RESPONSE,
-			)
+			.patch_settings_proto(1, patch, current.version, MAX_SETTINGS_RESPONSE)
 			.await?;
 		match activity_sharing::decode_response(&bytes) {
 			Ok(saved) if saved.afk_timeout == Some(secs) => Ok(()),
@@ -119,12 +139,7 @@ impl DiscordApi {
 		let patch = activity_sharing::encode_account_presence(&current, presence)
 			.map_err(|_| Failure::Protocol)?;
 		let bytes = self
-			.request_limited(
-				Method::PATCH,
-				"/users/@me/settings-proto/1",
-				Some(serde_json::json!({"settings":patch,"required_data_version":current.version})),
-				MAX_SETTINGS_RESPONSE,
-			)
+			.patch_settings_proto(1, patch, current.version, MAX_SETTINGS_RESPONSE)
 			.await?;
 		let saved = activity_sharing::decode_response(&bytes).map_err(|_| {
 			Failure::ProtocolAt("Discord status was not confirmed; refresh before retrying")
@@ -139,6 +154,110 @@ impl DiscordApi {
 			));
 		}
 		Ok(())
+	}
+
+	async fn read_guild_folders(&self) -> Result<guild_folders::Decoded, Failure> {
+		let bytes = self
+			.request_limited(
+				Method::GET,
+				"/users/@me/settings-proto/1",
+				None,
+				guild_folders::MAX_SETTINGS_RESPONSE,
+			)
+			.await?;
+		guild_folders::decode_response(&bytes).map_err(|_| {
+			Failure::ProtocolAt("Server folder settings are unavailable or unsupported")
+		})
+	}
+
+	pub async fn guild_folders(&self) -> Result<GuildFolderSettings, Failure> {
+		self.read_guild_folders()
+			.await
+			.map(|response| response.settings)
+	}
+
+	/// Saves only if Discord still has `base`'s folders. The data version also moves for
+	/// status and every other account setting, so it only guards the read-to-write window.
+	pub async fn save_guild_folders(
+		&self,
+		base: GuildFolderSettings,
+		settings: GuildFolderSettings,
+	) -> Result<GuildFolderSettings, Failure> {
+		if !settings.valid() {
+			return Err(Failure::Protocol);
+		}
+		let current = self.read_guild_folders().await?;
+		if current.settings.folders != base.folders {
+			return Err(Failure::ProtocolAt(
+				"Server folders changed elsewhere; refresh folders and try again",
+			));
+		}
+		let patch =
+			guild_folders::encode_patch(&current, &settings).map_err(|_| Failure::Protocol)?;
+		let bytes = self
+			.patch_settings_proto(
+				1,
+				patch,
+				current.settings.version,
+				guild_folders::MAX_SETTINGS_RESPONSE,
+			)
+			.await?;
+		let saved = guild_folders::decode_response(&bytes)
+			.map_err(|_| {
+				Failure::ProtocolAt(
+					"Server folder save was not confirmed; refresh folders before retrying",
+				)
+			})?
+			.settings;
+		if saved.folders != settings.folders {
+			return Err(Failure::ProtocolAt(
+				"Server folder save was not confirmed; refresh folders before retrying",
+			));
+		}
+		Ok(saved)
+	}
+
+	pub async fn account_messaging_permissions(
+		&self,
+		change: Option<Change>,
+	) -> Result<Snapshot, Failure> {
+		if change.as_ref().is_some_and(|v| !v.valid()) {
+			return Err(Failure::Protocol);
+		}
+		let unavailable =
+			Failure::ProtocolAt("Discord messaging permissions are unavailable or unsupported");
+		let unconfirmed =
+			Failure::ProtocolAt("Messaging permissions were not confirmed; reload before retrying");
+		let bytes = self
+			.request_limited(
+				Method::GET,
+				"/users/@me/settings-proto/1",
+				None,
+				MAX_MESSAGING_WIRE,
+			)
+			.await?;
+		let current = messaging_wire::decode_response(&bytes).map_err(|_| unavailable)?;
+		let Some(change) = change else {
+			return Ok(current.snapshot);
+		};
+		let mut wanted = current.snapshot.clone();
+		change.apply(&mut wanted);
+		if !wanted.valid() {
+			return Err(Failure::Protocol);
+		}
+		if wanted == current.snapshot {
+			return Ok(wanted);
+		}
+		let patch =
+			messaging_wire::encode_patch(&current, &change).map_err(|_| Failure::Protocol)?;
+		let bytes = self
+			.patch_settings_proto(1, patch, current.version, MAX_MESSAGING_WIRE)
+			.await?;
+		let saved = messaging_wire::decode_response(&bytes).map_err(|_| unconfirmed)?;
+		if saved.snapshot != wanted {
+			return Err(unconfirmed);
+		}
+		Ok(saved.snapshot)
 	}
 }
 

@@ -1,4 +1,4 @@
-use crate::{DiscordApi, Failure};
+use crate::{DiscordApi, Failure, reconcile_failure, write_failure};
 use discord_protocol::server_integrations as wire;
 use model::{
 	Id,
@@ -7,7 +7,7 @@ use model::{
 use serde_json::json;
 use wreq::Method;
 impl DiscordApi {
-	pub(super) async fn copy_webhook_url(
+	pub(crate) async fn copy_webhook_url(
 		&self,
 		guild: Id,
 		webhook: Id,
@@ -89,7 +89,7 @@ impl DiscordApi {
 			.await?;
 		wire::channel_scope(&bytes, guild, channel).map_err(|_| Failure::Forbidden)
 	}
-	pub(super) async fn server_integration_action(
+	pub(crate) async fn server_integration_action(
 		&self,
 		guild: Id,
 		action: &Action,
@@ -245,20 +245,6 @@ impl DiscordApi {
 			return Err(Failure::Ambiguous);
 		}
 		Ok(page)
-	}
-}
-fn write_failure(failure: Failure) -> Failure {
-	if failure == Failure::Capacity {
-		Failure::Ambiguous
-	} else {
-		failure
-	}
-}
-fn reconcile_failure(failure: Failure) -> Failure {
-	if failure.ends_session() {
-		failure
-	} else {
-		Failure::Ambiguous
 	}
 }
 

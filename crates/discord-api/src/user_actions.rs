@@ -27,13 +27,7 @@ impl DiscordApi {
 				challenge,
 			)
 			.await
-			.map_err(|failure| {
-				if failure == Failure::Capacity {
-					Failure::Ambiguous
-				} else {
-					failure
-				}
-			})?;
+			.map_err(crate::write_failure)?;
 		let channel: discord_protocol::ChannelDto =
 			discord_protocol::decode(&bytes).map_err(|_| Failure::Ambiguous)?;
 		let channel = channel.into_model();
@@ -68,13 +62,7 @@ impl DiscordApi {
 				64 * 1024,
 			)
 			.await
-			.map_err(|failure| {
-				if failure == Failure::Capacity {
-					Failure::Ambiguous
-				} else {
-					failure
-				}
-			})?;
+			.map_err(crate::write_failure)?;
 		let channel: discord_protocol::ChannelDto =
 			discord_protocol::decode(&bytes).map_err(|_| Failure::Ambiguous)?;
 		let channel = channel.into_model();

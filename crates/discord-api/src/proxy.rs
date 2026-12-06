@@ -190,4 +190,201 @@ mod tests {
 			ApiProxy::Automatic
 		));
 	}
+
+	async fn headers(stream: &mut tokio::net::TcpStream) -> String {
+		use tokio::io::AsyncReadExt;
+		let mut bytes = Vec::new();
+		while !bytes.ends_with(b"\r\n\r\n") {
+			assert!(bytes.len() < 4096);
+			bytes.push(stream.read_u8().await.unwrap());
+		}
+		String::from_utf8(bytes).unwrap()
+	}
+
+	fn api(receiver: tokio::sync::watch::Receiver<Option<ApiProxy>>) -> crate::DiscordApi {
+		crate::DiscordApi::with_proxy(
+			std::sync::Arc::new(
+				crate::SessionSecret::from_owner_input("SYNTHETIC_PROXY_TOKEN".into()).unwrap(),
+			),
+			receiver,
+		)
+		.unwrap()
+	}
+
+	#[tokio::test]
+	async fn waits_for_configuration_then_routes_future_requests_and_rejects_invalid_changes() {
+		use std::time::Duration;
+		use tokio::{io::AsyncWriteExt, net::TcpListener, sync::watch, time::timeout};
+		let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let (route, receive) = watch::channel(None);
+		let mut api = api(receive);
+		api.base = "http://synthetic-api.invalid/api/v10".into();
+		assert!(
+			timeout(Duration::from_millis(25), api.rest_client())
+				.await
+				.is_err()
+		);
+		route.send_replace(Some(ApiProxy::Url {
+			url: format!("http://{}", proxy.local_addr().unwrap()),
+		}));
+		let server = tokio::spawn(async move {
+			let (mut stream, _) = proxy.accept().await.unwrap();
+			let request = headers(&mut stream).await;
+			assert!(
+				request
+					.starts_with("GET http://synthetic-api.invalid/api/v10/synthetic HTTP/1.1\r\n")
+			);
+			assert!(
+				request
+					.to_ascii_lowercase()
+					.contains("authorization: synthetic_proxy_token\r\n")
+			);
+			stream
+				.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+				.await
+				.unwrap();
+		});
+		assert_eq!(
+			api.request(wreq::Method::GET, "/synthetic", None)
+				.await
+				.unwrap(),
+			b"{}"
+		);
+		server.await.unwrap();
+		route.send_replace(Some(ApiProxy::Url {
+			url: "http://user:secret@proxy.invalid".into(),
+		}));
+		assert!(api.rest_client().await.is_err());
+		// Rejected settings cannot reuse the old connection; disabling restores direct routing.
+		route.send_replace(Some(ApiProxy::Direct));
+		let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		api.base = format!("http://{}", origin.local_addr().unwrap());
+		let server = tokio::spawn(async move {
+			let (mut stream, _) = origin.accept().await.unwrap();
+			assert!(
+				headers(&mut stream)
+					.await
+					.starts_with("GET /synthetic HTTP/1.1\r\n")
+			);
+			stream
+				.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+				.await
+				.unwrap();
+		});
+		assert_eq!(
+			api.request(wreq::Method::GET, "/synthetic", None)
+				.await
+				.unwrap(),
+			b"{}"
+		);
+		server.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn rejected_connect_does_not_expose_discord_token_or_fall_back_direct() {
+		use std::time::Duration;
+		use tokio::{io::AsyncWriteExt, net::TcpListener, sync::watch, time::timeout};
+		let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let (_, receive) = watch::channel(Some(ApiProxy::Url {
+			url: format!("http://{}", proxy.local_addr().unwrap()),
+		}));
+		let mut api = api(receive);
+		api.base = format!("https://{}", origin.local_addr().unwrap());
+		let server = tokio::spawn(async move {
+			let (mut stream, _) = proxy.accept().await.unwrap();
+			let request = headers(&mut stream).await;
+			assert!(request.starts_with("CONNECT 127.0.0.1:"));
+			assert!(!request.to_ascii_lowercase().contains("authorization:"));
+			assert!(!request.contains("SYNTHETIC_PROXY_TOKEN"));
+			stream
+				.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				.await
+				.unwrap();
+		});
+		assert_eq!(
+			timeout(
+				Duration::from_secs(3),
+				api.request(wreq::Method::GET, "/synthetic", None)
+			)
+			.await
+			.unwrap(),
+			Err(crate::Failure::Network)
+		);
+		server.await.unwrap();
+		assert!(
+			timeout(Duration::from_millis(50), origin.accept())
+				.await
+				.is_err()
+		);
+	}
+
+	#[tokio::test]
+	async fn authenticated_connect_sends_only_proxy_credentials_and_never_falls_back() {
+		use std::time::Duration;
+		use tokio::{io::AsyncWriteExt, net::TcpListener, sync::watch, time::timeout};
+		let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let (_, receive) = watch::channel(Some(ApiProxy::Authenticated {
+			url: format!("http://{}", proxy.local_addr().unwrap()),
+			username: std::sync::Arc::new(zeroize::Zeroizing::new("owner".into())),
+			password: std::sync::Arc::new(zeroize::Zeroizing::new("synthetic-password".into())),
+		}));
+		let mut api = api(receive);
+		api.base = format!("https://{}", origin.local_addr().unwrap());
+		let server = tokio::spawn(async move {
+			let (mut stream, _) = proxy.accept().await.unwrap();
+			let request = headers(&mut stream).await;
+			assert!(request.starts_with("CONNECT 127.0.0.1:"));
+			assert!(
+				request
+					.to_ascii_lowercase()
+					.contains("proxy-authorization: basic b3duzxi6c3ludghldgljlxbhc3n3b3jk\r\n")
+			);
+			assert!(!request.to_ascii_lowercase().contains("\r\nauthorization:"));
+			assert!(!request.contains("SYNTHETIC_PROXY_TOKEN"));
+			stream
+				.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				.await
+				.unwrap();
+		});
+		assert_eq!(
+			timeout(
+				Duration::from_secs(3),
+				api.request(wreq::Method::GET, "/synthetic", None)
+			)
+			.await
+			.unwrap(),
+			Err(crate::Failure::Network)
+		);
+		server.await.unwrap();
+		assert!(
+			timeout(Duration::from_millis(50), origin.accept())
+				.await
+				.is_err()
+		);
+	}
+
+	#[tokio::test]
+	async fn ensure_installation_does_not_block_on_waiting_rest_client_and_stop_wakes_it() {
+		use std::{sync::Arc, time::Duration};
+		use tokio::{sync::watch, time::timeout};
+		let (_route, receive) = watch::channel(None);
+		let api = Arc::new(api(receive));
+		let waiter = tokio::spawn({
+			let api = api.clone();
+			async move { api.rest_client().await }
+		});
+		// Let the waiter enter receiver.changed().await before probing ensure_installation().
+		tokio::task::yield_now().await;
+		timeout(Duration::from_millis(200), api.ensure_installation())
+			.await
+			.expect("ensure_installation blocked behind rest_client waiting for proxy config");
+		api.stop_with(crate::Failure::Expired);
+		let result = timeout(Duration::from_millis(200), waiter)
+			.await
+			.expect("stop_with did not wake rest_client waiting on None proxy")
+			.unwrap();
+		assert_eq!(result.err(), Some(crate::Failure::Expired));
+	}
 }
