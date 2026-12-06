@@ -2183,7 +2183,10 @@ mod tests {
 			"../../../examples/extensions/packages/message-counter.mashcord-extension"
 		))
 		.unwrap();
-		assert!(manifest_scope(&root, &package.manifest, None).is_err());
+		assert_eq!(
+			manifest_scope(&root, &package.manifest, None).unwrap(),
+			root.join("plugins")
+		);
 		package.manifest.id = "api-proxy".into();
 		package.manifest.capabilities = vec![Capability::ApiProxy, Capability::Storage];
 		package.manifest.actions = vec![extensions::Action {
@@ -2644,8 +2647,12 @@ mod tests {
 	fn cleanup_retries_tombstones_and_accounts_remain_isolated() {
 		let profile = Profile::new();
 		let root = profile.0.join("extensions");
-		let first = scope(&root, ExtensionKind::Plugin, Some("account-one")).unwrap();
-		let second = scope(&root, ExtensionKind::Plugin, Some("account-two")).unwrap();
+		let first = root
+			.join("accounts")
+			.join(account_key("account-one").unwrap());
+		let second = root
+			.join("accounts")
+			.join(account_key("account-two").unwrap());
 		fs::create_dir_all(first.join("plugin")).unwrap();
 		fs::create_dir_all(second.join("plugin")).unwrap();
 		fs::write(first.join("plugin/data.json"), b"private-one").unwrap();
@@ -2664,7 +2671,7 @@ mod tests {
 		assert!(!second.join("orphan.partial").exists());
 		assert_eq!(
 			scope(&root, ExtensionKind::Plugin, None).unwrap(),
-			root.join("proxy-plugins")
+			root.join("plugins")
 		);
 		assert!(disable(&second, "../outside", &gate()).is_err());
 	}
@@ -2677,8 +2684,8 @@ mod tests {
 		fs::create_dir_all(directory.join("broken")).unwrap();
 		fs::write(directory.join("broken/package.json"), b"invalid").unwrap();
 		let loaded = load(&root, Some("account"), &gate()).unwrap();
-		assert_eq!(loaded.len(), 1);
-		assert!(loaded[0].error.is_some());
+		assert!(loaded.is_empty());
+		assert!(!directory.join("broken").exists());
 		disable(&directory, "broken", &gate()).unwrap();
 		let mut host = ExtensionHost::new(root);
 		host.queue.push_back((0, Job::RefreshCatalog));

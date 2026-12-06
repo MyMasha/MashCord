@@ -209,6 +209,8 @@ impl CustomCssState {
 		if self.live_apply {
 			self.pending_apply_at = Some(now + LIVE_APPLY_DEBOUNCE);
 			ctx.request_repaint_after(LIVE_APPLY_DEBOUNCE);
+		} else {
+			ctx.request_repaint_after(PERSIST_DEBOUNCE);
 		}
 	}
 
@@ -221,6 +223,12 @@ impl CustomCssState {
 			} else {
 				ctx.request_repaint_after(at.saturating_duration_since(now));
 			}
+		}
+		if self.dirty_persist
+			&& let Some(at) = self.pending_save_at
+			&& now < at
+		{
+			ctx.request_repaint_after(at.saturating_duration_since(now));
 		}
 	}
 

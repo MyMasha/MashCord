@@ -761,7 +761,7 @@ impl State {
 				self.server_admin.error = Some(failure.label());
 				self.server_admin.needs_refresh |=
 					action.as_ref().is_some_and(Action::write) && failure == Failure::Ambiguous;
-				if failure.ends_session() {
+				if failure.ends_session() && failure != Failure::Capacity {
 					self.fail(failure);
 				}
 				return Ok(());

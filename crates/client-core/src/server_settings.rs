@@ -186,7 +186,7 @@ impl State {
 		let (snapshot, error) = match event.result {
 			Ok(snapshot) => (Some(snapshot), None),
 			Err(failure) => {
-				if failure.ends_session() {
+				if failure.ends_session() && failure != Failure::Capacity {
 					self.fail(failure);
 					return Ok(());
 				}
