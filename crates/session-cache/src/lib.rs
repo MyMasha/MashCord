@@ -55,17 +55,27 @@ impl Timeline {
 		if user.0 == 0 {
 			return false;
 		}
+		let roles = (!roles.is_empty()
+			&& roles.len() <= model::permissions::MAX_MEMBER_ROLES
+			&& roles.iter().all(|role| role.0 != 0))
+		.then_some(roles);
+		let nick = nick
+			.filter(|n| !n.is_empty())
+			.map(|n| n.char_indices().nth(128).map_or(n, |(end, _)| &n[..end]));
+		if roles.is_none() && nick.is_none() {
+			return false;
+		}
 		let mut any = false;
 		for message in self.messages.values_mut().flatten() {
 			if message.author.id != user || message.author.webhook {
 				continue;
 			}
-			let next_roles =
-				(!roles.is_empty() && message.author_roles != roles).then(|| roles.to_vec());
-			let next_nick = nick.filter(|n| !n.is_empty()).and_then(|n| {
-				(message.author_nick.as_deref() != Some(n))
-					.then(|| n.chars().take(128).collect::<String>())
-			});
+			let next_roles = roles
+				.filter(|roles| message.author_roles.as_slice() != *roles)
+				.map(<[Id]>::to_vec);
+			let next_nick = nick
+				.filter(|n| message.author_nick.as_deref() != Some(*n))
+				.map(str::to_owned);
 			if next_roles.is_none() && next_nick.is_none() {
 				continue;
 			}
@@ -232,9 +242,6 @@ impl Timeline {
 		if self.deleted.contains(&message.id) {
 			return Ok(());
 		}
-		if live {
-			self.remember(message.id)?;
-		}
 		let mut message = message;
 		let mut bytes_dirty = false;
 		message.reply_deleted |= matches!(message.kind, 19 | 23)
@@ -282,11 +289,19 @@ impl Timeline {
 						|| previous.author_nick != message.author_nick,
 				);
 		}
-		self.bytes += if bytes_dirty {
-			message.bytes()
+		let final_bytes = if bytes_dirty {
+			let bytes = message.bytes();
+			if !Self::valid_message_with_bytes(&message, bytes) {
+				return Err("Message exceeds safe capacity");
+			}
+			bytes
 		} else {
 			initial_bytes
 		};
+		if live {
+			self.remember(message.id)?;
+		}
+		self.bytes += final_bytes;
 		match self.messages.insert(message.id, Some(message)) {
 			Some(Some(old)) => self.bytes -= old.bytes(),
 			_ => self.payload_count += 1,
@@ -423,16 +438,22 @@ impl Timeline {
 		{
 			return Err("Message patch exceeds capacity");
 		}
-		self.remember(patch.id)?;
-		if let Some(Some(mut message)) = self.messages.remove(&patch.id) {
-			self.bytes -= message.bytes();
-			self.payload_count -= 1;
+		if let Some(Some(existing)) = self.messages.get(&patch.id) {
+			let mut updated = existing.clone();
+			apply_patch(&mut updated, &patch);
+			if !Self::valid_message(&updated) {
+				return Err("Message exceeds safe capacity");
+			}
+			self.remember(patch.id)?;
+			if let Some(Some(old)) = self.messages.remove(&patch.id) {
+				self.bytes -= old.bytes();
+				self.payload_count -= 1;
+			}
 			// Once hydrated, changed protects this record from the in-flight history page.
 			if let Some(old) = self.patches.remove(&patch.id) {
 				self.patch_bytes -= patch_bytes(&old);
 			}
-			apply_patch(&mut message, &patch);
-			self.insert(message, true, false)?;
+			self.insert(updated, true, false)?;
 		} else if self.loading {
 			let (merged, replaced) = if let Some(previous) = self.patches.get(&patch.id) {
 				if matches!(
@@ -485,10 +506,16 @@ impl Timeline {
 				(patch, 0)
 			};
 			let merged_bytes = patch_bytes(&merged);
-			if self.patch_bytes - replaced + merged_bytes > 1024 * 1024 {
+			let Some(next_bytes) = self
+				.patch_bytes
+				.saturating_sub(replaced)
+				.checked_add(merged_bytes)
+				.filter(|bytes| *bytes <= 1024 * 1024)
+			else {
 				return Err("Pending patch byte budget exceeded; reload required");
-			}
-			self.patch_bytes = self.patch_bytes - replaced + merged_bytes;
+			};
+			self.remember(merged.id)?;
+			self.patch_bytes = next_bytes;
 			self.patches.insert(merged.id, merged);
 		}
 		Ok(())
@@ -541,14 +568,20 @@ impl Timeline {
 		};
 		let old = message.bytes();
 		let new = reactions.as_ref().map_or(0, |r| {
-			model::reaction_bytes(r)
-				+ r.capacity().saturating_sub(r.len()) * size_of::<model::Reaction>()
+			model::reaction_bytes(r).saturating_add(
+				r.capacity()
+					.saturating_sub(r.len())
+					.saturating_mul(size_of::<model::Reaction>()),
+			)
 		});
 		let previous = message.reactions.as_ref().map_or(0, |r| {
-			model::reaction_bytes(r)
-				+ r.capacity().saturating_sub(r.len()) * size_of::<model::Reaction>()
+			model::reaction_bytes(r).saturating_add(
+				r.capacity()
+					.saturating_sub(r.len())
+					.saturating_mul(size_of::<model::Reaction>()),
+			)
 		});
-		if retained - previous + new > MAX_BYTES {
+		if retained.saturating_sub(previous).saturating_add(new) > MAX_BYTES {
 			return Err("Reaction data exceeds timeline capacity");
 		}
 		message.reactions = reactions;
@@ -1744,5 +1777,69 @@ mod tests {
 		t.seed_cache(vec![message(1), message(2)]).unwrap();
 		t.finish_page(vec![message(2)], false).unwrap();
 		assert!(t.get(Id(1)).is_none());
+	}
+
+	#[test]
+	fn author_membership_is_bounded_and_idempotent_on_long_nicks() {
+		let mut t = Timeline::default();
+		let mut msg = message(1);
+		msg.author.id = Id(42);
+		t.insert(msg, false, false).unwrap();
+		let long_nick = "é".repeat(160);
+		assert!(t.apply_author_membership(Id(42), &[Id(7)], Some(&long_nick)));
+		assert!(!t.apply_author_membership(Id(42), &[Id(7)], Some(&long_nick)));
+		assert_eq!(
+			t.get(Id(1)).unwrap().author_nick.as_deref(),
+			Some("é".repeat(128).as_str())
+		);
+		let too_many_roles: Vec<Id> = (1..=(model::permissions::MAX_MEMBER_ROLES as u64 + 1))
+			.map(Id)
+			.collect();
+		assert!(!t.apply_author_membership(Id(42), &too_many_roles, None));
+		assert!(!t.apply_author_membership(Id(42), &[Id(0)], None));
+		assert_eq!(t.get(Id(1)).unwrap().author_roles, vec![Id(7)]);
+		assert!(Timeline::valid_message(t.get(Id(1)).unwrap()));
+	}
+
+	#[test]
+	fn failed_patch_leaves_changed_set_and_hydrated_message_intact() {
+		let empty_patch = |id: Id, content: String| MessagePatch {
+			poll: Patch::Absent,
+			flags: Patch::Absent,
+			sticker_items: Patch::Absent,
+			components: Patch::Absent,
+			application_id: Patch::Absent,
+			extra_content: Default::default(),
+			reactions: Patch::Absent,
+			id,
+			channel: Id(1),
+			content: Patch::Value(content),
+			edited: Patch::Absent,
+			embeds: Patch::Absent,
+			mentions: Patch::Absent,
+			embeds_suppressed: Patch::Absent,
+			attachments: Patch::Absent,
+		};
+		let mut t = Timeline::default();
+		t.begin_page(false);
+		let mut huge_cap = String::with_capacity(1024 * 1024 + 1);
+		huge_cap.push_str("hi");
+		assert!(t.patch(empty_patch(Id(9), huge_cap)).is_err());
+		t.finish_page(vec![message(9)], false).unwrap();
+		assert!(
+			t.get(Id(9)).is_some(),
+			"Rejected pending patch must not mark id as changed and drop it from finish_page"
+		);
+
+		let mut t = Timeline::default();
+		let mut near_limit = message(10);
+		near_limit.author.name = "a".repeat(MAX_BYTES - 4096);
+		t.insert(near_limit, false, false).unwrap();
+		assert!(t.patch(empty_patch(Id(10), "x".repeat(8192))).is_err());
+		assert_eq!(
+			t.get(Id(10)).map(|m| m.content.as_str()),
+			Some("before"),
+			"Rejected patch on hydrated message must preserve original row"
+		);
 	}
 }

@@ -40,11 +40,14 @@ pub(crate) fn placeholder(value: Option<String>, version: Option<u32>) -> Vec<u8
 	}
 	let mut bytes = [0u8; model::MAX_PLACEHOLDER_BYTES];
 	value
-		.filter(|value| value.len() <= model::MAX_PLACEHOLDER_BYTES / 3 * 4)
+		.filter(|value| value.len() <= model::MAX_PLACEHOLDER_BYTES.div_ceil(3) * 4)
 		.and_then(|value| {
-			base64::engine::general_purpose::STANDARD
-				.decode_slice(value.trim_end_matches('='), &mut bytes)
-				.ok()
+			if value.ends_with('=') {
+				base64::engine::general_purpose::STANDARD.decode_slice(&value, &mut bytes)
+			} else {
+				base64::engine::general_purpose::STANDARD_NO_PAD.decode_slice(&value, &mut bytes)
+			}
+			.ok()
 		})
 		.filter(|len| *len >= 5)
 		.map_or_else(Vec::new, |len| bytes[..len].to_vec())
@@ -226,14 +229,24 @@ mod tests {
 			assert_eq!(attachments[0].media.height, 16);
 		}
 		{
+			let padded_25 = base64::engine::general_purpose::STANDARD.encode([0x5au8; 25]);
+			let unpadded_23 = base64::engine::general_purpose::STANDARD_NO_PAD.encode([0xa5u8; 23]);
+			let max_64 = base64::engine::general_purpose::STANDARD
+				.encode([0x11u8; model::MAX_PLACEHOLDER_BYTES]);
+			let over_65 = base64::engine::general_purpose::STANDARD
+				.encode([0x22u8; model::MAX_PLACEHOLDER_BYTES + 1]);
 			let message = json!({"id":"1","channel_id":"2","author":{"id":"3","username":"Synthetic"},
 	            "attachments":[
 	                {"id":"4","filename":"a.png","placeholder":"1QcSHQRnh493V4dIh4eXh1h4kJUI","placeholder_version":1},
+	                {"id":"10","filename":"padded25.png","placeholder":padded_25,"placeholder_version":1},
+	                {"id":"11","filename":"unpadded23.png","placeholder":unpadded_23,"placeholder_version":1},
+	                {"id":"12","filename":"max64.png","placeholder":max_64,"placeholder_version":1},
 	                {"id":"5","filename":"b.png","placeholder":"1QcSHQRnh493V4dIh4eXh1h4kJUI","placeholder_version":2},
 	                {"id":"6","filename":"c.png","placeholder":"1QcSHQRnh493V4dIh4eXh1h4kJUI"},
 	                {"id":"7","filename":"d.png","placeholder":"AAAA","placeholder_version":1},
-	                {"id":"8","filename":"e.png","placeholder":"QUFB".repeat(40),"placeholder_version":1},
-	                {"id":"9","filename":"f.png","placeholder":"not base64!","placeholder_version":1}],
+	                {"id":"8","filename":"e.png","placeholder":over_65,"placeholder_version":1},
+	                {"id":"9","filename":"f.png","placeholder":"not base64!","placeholder_version":1},
+	                {"id":"13","filename":"g.png","placeholder":"1QcSHQRnh493V4dIh4eXh1h4kJUI=","placeholder_version":1}],
 	            "embeds":[{"type":"image","thumbnail":{"url":"https://example.com/a.png","width":4,"height":2,
 	                "placeholder":"1QcSHQRnh493V4dIh4eXh1h4kJUI","placeholder_version":1}}]});
 			let model = crate::decode::<crate::MessageDto>(message.to_string().as_bytes())
@@ -242,7 +255,13 @@ mod tests {
 			let placeholder = &model.attachments[0].media.placeholder;
 			assert_eq!(placeholder.len(), 21);
 			assert_eq!(placeholder[..3], [0xd5, 0x07, 0x12]);
-			for attachment in &model.attachments[1..] {
+			assert_eq!(model.attachments[1].media.placeholder, [0x5au8; 25]);
+			assert_eq!(model.attachments[2].media.placeholder, [0xa5u8; 23]);
+			assert_eq!(
+				model.attachments[3].media.placeholder,
+				[0x11u8; model::MAX_PLACEHOLDER_BYTES]
+			);
+			for attachment in &model.attachments[4..] {
 				assert!(
 					attachment.media.placeholder.is_empty(),
 					"{}",

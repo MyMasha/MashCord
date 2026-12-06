@@ -1053,8 +1053,9 @@ impl MessageDto {
 			.filter(|id| id.0 > 0 && id.0 < self.id.0);
 		let unsupported_reference =
 			self.message_reference.is_some() && reply_to.is_none() && !forwarded;
-		let reply_deleted =
-			reply_to.is_some() && matches!(self.referenced_message, model::Patch::Null);
+		let reply_deleted = matches!(self.kind, 19 | 23)
+			&& reply_to.is_some()
+			&& matches!(self.referenced_message, model::Patch::Null);
 		let interaction = match (self.interaction.take(), self.interaction_metadata.take()) {
 			(Some(legacy), Some(metadata)) if metadata.user.is_some() => {
 				metadata.into_model(legacy.name)
@@ -1531,6 +1532,12 @@ mod tests {
 				assert_eq!(deleted.reply_to, Some(Id(50)));
 				assert!(deleted.reply_deleted && !deleted.unsupported);
 			}
+			let mut poll_result = wire();
+			poll_result["type"] = 46.into();
+			poll_result["referenced_message"] = serde_json::Value::Null;
+			let poll_result = read(poll_result);
+			assert_eq!(poll_result.reply_to, Some(Id(50)));
+			assert!(!poll_result.reply_deleted);
 			let mut value = wire();
 			// Nested bodies are deliberately discarded, never rendered or cached as another message.
 			value["referenced_message"] = serde_json::json!({"content":"nested secret marker", "referenced_message":{"content":"nested"}});

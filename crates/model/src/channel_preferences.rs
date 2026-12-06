@@ -47,6 +47,7 @@ impl ChannelPreferences {
 				.saturating_add(self.pinned.capacity())
 				.saturating_add(self.collapsed_categories.capacity())
 				<= Self::MAX_ENTRIES * 3
+			&& self.last_channels.len() <= Self::MAX_LAST_CHANNELS
 			&& self.last_channels.capacity() <= Self::MAX_LAST_CHANNELS * 2
 			&& self
 				.last_channels
@@ -162,5 +163,22 @@ impl ChannelPreferences {
 		self.collapsed_categories.retain(|id| *id != channel);
 		self.last_channels.retain(|(_, id)| *id != channel);
 		before != count(self)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn is_valid_rejects_excess_last_channels_within_capacity() {
+		let mut prefs = ChannelPreferences::default();
+		for i in 1..=(ChannelPreferences::MAX_LAST_CHANNELS as u64 + 1) {
+			prefs.last_channels.push((Id(i), Id(i + 1000)));
+		}
+		assert!(prefs.last_channels.capacity() <= ChannelPreferences::MAX_LAST_CHANNELS * 2);
+		assert!(!prefs.is_valid());
+		prefs.last_channels.pop();
+		assert!(prefs.is_valid());
 	}
 }

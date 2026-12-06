@@ -166,6 +166,7 @@ impl ThreadListSync {
 			return Err(DecodeError);
 		}
 		let mut ids = BTreeSet::new();
+		let mut visible = BTreeSet::new();
 		let mut bytes = self
 			.channel_ids
 			.as_ref()
@@ -193,6 +194,7 @@ impl ThreadListSync {
 			if hidden {
 				removed.push(thread.id);
 			} else {
+				visible.insert(thread.id);
 				changes.extend(change);
 				threads.push(thread);
 			}
@@ -201,7 +203,9 @@ impl ThreadListSync {
 			self.members
 				.iter()
 				.filter_map(|member| ThreadMember::deserialize(member).ok())
-				.filter_map(|member| Some(member.change(member.id.filter(|id| ids.contains(id))?))),
+				.filter_map(|member| {
+					Some(member.change(member.id.filter(|id| visible.contains(id))?))
+				}),
 		);
 		Ok(Sync {
 			guild: self.guild_id,
@@ -241,9 +245,10 @@ mod tests {
 	fn snapshots_preserve_scope_and_reject_cross_guild_duplicates_and_limits() {
 		let hidden = br#"{"id":"3","parent_id":"2","type":11,"flags":131072}"#;
 		assert!(into_thread(decode(hidden).unwrap(), Id(1)).is_err());
-		let hidden = decode::<ThreadListSync>(br#"{"guild_id":"1","channel_ids":["2"],"threads":[{"id":"3","parent_id":"2","type":11,"flags":131072}]}"#).unwrap().into_model().unwrap();
+		let hidden = decode::<ThreadListSync>(br#"{"guild_id":"1","channel_ids":["2"],"threads":[{"id":"3","parent_id":"2","type":11,"flags":131072}],"members":[{"id":"3","join_timestamp":"2026-01-01T00:00:00Z"}]}"#).unwrap().into_model().unwrap();
 		assert_eq!(hidden.parents, Some(vec![Id(2)]));
 		assert_eq!(hidden.removed, vec![Id(3)]);
+		assert!(hidden.changes.is_empty());
 		assert!(
 			hidden.threads.is_empty(),
 			"An authoritative empty scope revokes a previously loaded hidden thread"

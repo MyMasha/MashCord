@@ -27,7 +27,7 @@ impl Key {
 	}
 }
 fn parse_id(value: &str) -> Option<Id> {
-	value.parse::<u64>().ok().filter(|id| *id != 0).map(Id)
+	value.parse::<Id>().ok()
 }
 
 #[derive(Deserialize)]
@@ -142,6 +142,7 @@ mod tests {
 			"call:2:0",
 			"guild:1:2:x",
 			"guild:-1:2:3",
+			"guild:+1:2:3",
 			"dm:2:3",
 		] {
 			assert_eq!(target(invalid), None, "{invalid}");

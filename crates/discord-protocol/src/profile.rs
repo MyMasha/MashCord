@@ -151,7 +151,11 @@ pub fn apply_board_games(
 	if games.limited {
 		return Err(DecodeError);
 	}
-	let Some(board) = profile.board.as_mut() else {
+	if profile.board.is_none() {
+		return Ok(());
+	}
+	let mut candidate = profile.clone();
+	let Some(board) = candidate.board.as_mut() else {
 		return Ok(());
 	};
 	for game in games.items {
@@ -180,9 +184,10 @@ pub fn apply_board_games(
 			entry.cover = cover.clone();
 		}
 	}
-	if !profile.valid() {
+	if !candidate.valid() {
 		return Err(DecodeError);
 	}
+	*profile = candidate;
 	Ok(())
 }
 #[derive(Deserialize)]
@@ -746,5 +751,18 @@ mod tests {
 			.unwrap()
 			.limited
 		);
+		let mut capped = decode_profile(
+			br#"{"user":{"id":"1","username":"User"},"widgets":[{"data":{"type":"current_games","games":[{"game_id":"2"}]}}]}"#,
+			None,
+			true,
+		)
+		.unwrap();
+		capped.bio = "a".repeat(model::MAX_PROFILE_BYTES);
+		assert!(!capped.valid());
+		assert!(
+			apply_board_games(&mut capped, br#"[{"id":"2","name":"Synthetic"}]"#, &[Id(2)])
+				.is_err()
+		);
+		assert!(capped.board.as_ref().unwrap()[0].games[0].name.is_none());
 	}
 }
