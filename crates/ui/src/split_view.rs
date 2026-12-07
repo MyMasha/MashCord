@@ -32,7 +32,11 @@ pub(crate) fn clamped_pane_bounds(
 	default_width: f32,
 	min_remainder: f32,
 ) -> (f32, RangeInclusive<f32>) {
-	let avail = available_width.max(1.0);
+	let avail = if available_width.is_finite() {
+		available_width.max(1.0)
+	} else {
+		default_width.max(1.0)
+	};
 	let ceiling = (avail - min_remainder).max(avail * 0.35).min(avail);
 	let max = max_width.min(ceiling).max(1.0);
 	let min = min_width.min(max);
@@ -44,7 +48,11 @@ pub(crate) fn clamped_pane_bounds(
 /// is open beside it, keeping the Text-in-Voice chat split bounded within `280..=640px` while
 /// ensuring `voice-stage` itself never collapses below `280px` (or overflows on narrow windows).
 pub(crate) fn voice_stage_split_bounds(available_width: f32) -> (f32, RangeInclusive<f32>) {
-	let avail = available_width.max(1.0);
+	let avail = if available_width.is_finite() {
+		available_width.max(1.0)
+	} else {
+		(VOICE_STAGE_MIN_WIDTH + VOICE_CHAT_MIN_WIDTH).max(1.0)
+	};
 	let max = (avail - VOICE_CHAT_MIN_WIDTH)
 		.max(avail * 0.5)
 		.min(avail)
@@ -166,7 +174,11 @@ impl SplitViewUi {
 		let Some(pane) = self.active.clone() else {
 			return Action::None;
 		};
-		let Some(channel) = state.channel(pane.channel_id).cloned() else {
+		let Some(channel) = state
+			.channel(pane.channel_id)
+			.filter(|channel| channel.supports_text() && state.can_view(channel.id))
+			.cloned()
+		else {
 			self.close();
 			return Action::Closed;
 		};
@@ -340,11 +352,9 @@ impl SplitViewUi {
 	) -> bool {
 		let channel_id = pane.channel_id;
 		let mut promote = false;
-		let has_resident = state
-			.resident_messages(channel_id)
-			.is_some_and(|timeline| !timeline.is_empty());
+		let resident_loaded = state.resident_messages(channel_id).is_some();
 
-		if !has_resident
+		if !resident_loaded
 			&& self.preload_attempted != Some(channel_id)
 			&& let Some(command) =
 				state.preload_split_channel(channel_id, std::time::Instant::now())
@@ -405,8 +415,18 @@ impl SplitViewUi {
 				if !rendered_any {
 					ui.add_space(20.0);
 					ui.vertical_centered(|ui| {
-						let status = if self.preload_attempted == Some(channel_id) {
+						let loading =
+							!resident_loaded && self.preload_attempted == Some(channel_id);
+						if loading {
+							ui.add(egui::Spinner::new().size(18.0).color(colors.muted));
+							ui.add_space(6.0);
+						}
+						let status = if loading {
 							"Loading messages…"
+						} else if resident_loaded {
+							"No messages in this conversation yet."
+						} else if !state.can_read_history(channel_id) {
+							"Message history is unavailable in this conversation."
 						} else {
 							"No loaded messages in this pane yet."
 						};
@@ -636,10 +656,10 @@ fn render_pending_message(
 	colors: &design::Palette,
 ) {
 	let author = state.user.as_ref().map_or("You", |user| user.name.as_str());
-	let status = match pending.delivery {
-		Delivery::Sending => "Sending…",
-		Delivery::Rejected | Delivery::Ambiguous => "Failed to send",
-		Delivery::Confirmed => "",
+	let (status, status_color) = match pending.delivery {
+		Delivery::Sending => ("Sending…", colors.muted),
+		Delivery::Rejected | Delivery::Ambiguous => ("Failed to send", colors.danger),
+		Delivery::Confirmed => ("", colors.muted),
 	};
 	ui.vertical(|ui| {
 		ui.spacing_mut().item_spacing.y = 2.0;
@@ -647,7 +667,7 @@ fn render_pending_message(
 			ui.spacing_mut().item_spacing.x = 6.0;
 			ui.label(design::semibold(ui, author, 13.0).color(colors.muted));
 			if !status.is_empty() {
-				ui.label(RichText::new(status).size(11.0).color(colors.muted));
+				ui.label(RichText::new(status).size(11.0).color(status_color));
 			}
 		});
 		if !pending.content.is_empty() {

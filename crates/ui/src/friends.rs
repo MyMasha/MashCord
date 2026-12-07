@@ -1542,6 +1542,14 @@ fn search(ui: &mut egui::Ui, query: &mut String, id: egui::Id, hint: &str) -> eg
 						.frame(egui::Frame::NONE)
 						.desired_width((ui.available_width() - 32.0).max(40.0)),
 				);
+				if edit.has_focus()
+					&& !query.is_empty()
+					&& !egui::Popup::is_any_open(ui.ctx())
+					&& ui.input_mut(|input| {
+						input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+					}) {
+					query.clear();
+				}
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 					if query.is_empty() {
 						icons::inline(ui, Icon::Search, 18.0, colors.muted);
@@ -1554,6 +1562,7 @@ fn search(ui: &mut egui::Ui, query: &mut String, id: egui::Id, hint: &str) -> eg
 					.clicked()
 					{
 						query.clear();
+						edit.request_focus();
 					}
 				});
 				edit

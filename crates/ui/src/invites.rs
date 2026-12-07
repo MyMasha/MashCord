@@ -393,7 +393,8 @@ fn server_card(
 							)
 							.truncate()
 							.selectable(false),
-						);
+						)
+						.on_hover_text(title);
 						ui.add_space(2.0);
 						match status {
 							Some(status) => {
@@ -607,7 +608,8 @@ fn voice_card(
 							)
 							.truncate()
 							.selectable(false),
-						);
+						)
+						.on_hover_text(&status.text);
 					} else if roster.is_empty() {
 						ui.label(
 							egui::RichText::new(crate::i18n::translate(

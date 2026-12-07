@@ -55,12 +55,11 @@ pub struct Embed {
 	pub video: Option<EmbedMedia>,
 	pub limited: bool,
 }
-fn string_bytes(value: &Option<String>) -> usize {
-	value.as_ref().map_or(0, String::capacity)
-}
 impl EmbedMedia {
 	pub fn bytes(&self) -> usize {
-		string_bytes(&self.url) + string_bytes(&self.proxy_url) + self.placeholder.capacity()
+		crate::validation::opt_str_capacity(&self.url)
+			+ crate::validation::opt_str_capacity(&self.proxy_url)
+			+ self.placeholder.capacity()
 	}
 	pub fn valid(&self) -> bool {
 		[&self.url, &self.proxy_url]
@@ -72,7 +71,7 @@ impl EmbedMedia {
 impl EmbedAuthor {
 	fn bytes(&self) -> usize {
 		self.name.capacity()
-			+ string_bytes(&self.url)
+			+ crate::validation::opt_str_capacity(&self.url)
 			+ self.icon.as_ref().map_or(0, EmbedMedia::bytes)
 	}
 	fn valid(&self) -> bool {
@@ -87,7 +86,7 @@ impl Embed {
 			+ self.kind.capacity()
 			+ [&self.title, &self.description, &self.url, &self.timestamp]
 				.into_iter()
-				.map(string_bytes)
+				.map(crate::validation::opt_str_capacity)
 				.sum::<usize>()
 			+ [&self.author, &self.provider]
 				.into_iter()
@@ -153,28 +152,9 @@ pub fn valid_embeds(embeds: &[Embed]) -> bool {
 pub fn deserialize_embed_fields<'de, D: serde::Deserializer<'de>>(
 	deserializer: D,
 ) -> Result<Vec<EmbedField>, D::Error> {
-	struct Visitor;
-	impl<'de> serde::de::Visitor<'de> for Visitor {
-		type Value = Vec<EmbedField>;
-		fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-			f.write_str("at most 25 embed fields")
-		}
-		fn visit_seq<A: serde::de::SeqAccess<'de>>(
-			self,
-			mut sequence: A,
-		) -> Result<Self::Value, A::Error> {
-			let mut fields = Vec::new();
-			for _ in 0..25 {
-				match sequence.next_element()? {
-					Some(field) => fields.push(field),
-					None => return Ok(fields),
-				}
-			}
-			if sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {
-				return Err(serde::de::Error::custom("embed field limit"));
-			}
-			Ok(fields)
-		}
-	}
-	deserializer.deserialize_seq(Visitor)
+	crate::validation::deserialize_bounded_seq::<_, EmbedField, 25>(
+		deserializer,
+		"at most 25 embed fields",
+		"embed field limit",
+	)
 }

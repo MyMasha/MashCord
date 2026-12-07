@@ -50,8 +50,8 @@ impl DateOrder {
 	fn current() -> Self {
 		let value = DATE_ORDER.load(Ordering::Relaxed);
 		Self::ALL
-			.into_iter()
-			.find(|order| *order as u8 == value)
+			.get(value as usize)
+			.copied()
 			.unwrap_or(Self::MonthDayYear)
 	}
 
@@ -131,20 +131,21 @@ fn clock_with(at: time::OffsetDateTime, seconds: bool) -> String {
 }
 
 fn format_clock(at: time::OffsetDateTime, seconds: bool, twelve: bool) -> String {
-	let seconds = if seconds {
-		format!(":{:02}", at.second())
-	} else {
-		String::new()
-	};
 	if twelve {
 		let hour = match at.hour() % 12 {
 			0 => 12,
 			hour => hour,
 		};
 		let suffix = if at.hour() < 12 { "AM" } else { "PM" };
-		format!("{hour}:{:02}{seconds} {suffix}", at.minute())
+		if seconds {
+			format!("{hour}:{:02}:{:02} {suffix}", at.minute(), at.second())
+		} else {
+			format!("{hour}:{:02} {suffix}", at.minute())
+		}
+	} else if seconds {
+		format!("{:02}:{:02}:{:02}", at.hour(), at.minute(), at.second())
 	} else {
-		format!("{:02}:{:02}{seconds}", at.hour(), at.minute())
+		format!("{:02}:{:02}", at.hour(), at.minute())
 	}
 }
 
@@ -168,6 +169,10 @@ pub fn format_custom(at: time::OffsetDateTime, format_str: &str) -> String {
 			}
 			out.push(ch);
 		}
+	};
+	let push_two_digits = |out: &mut String, value: u8| {
+		let buf = [b'0' + (value / 10) % 10, b'0' + value % 10];
+		push_str_bounded(out, std::str::from_utf8(&buf).expect("ascii digits"));
 	};
 	let date = at.date();
 	let hour24 = at.hour();
@@ -193,14 +198,28 @@ pub fn format_custom(at: time::OffsetDateTime, format_str: &str) -> String {
 			break;
 		};
 		match spec {
-			'H' => push_str_bounded(&mut out, &format!("{hour24:02}")),
-			'I' => push_str_bounded(&mut out, &format!("{hour12:02}")),
-			'M' => push_str_bounded(&mut out, &format!("{:02}", at.minute())),
-			'S' => push_str_bounded(&mut out, &format!("{:02}", at.second())),
+			'H' => push_two_digits(&mut out, hour24),
+			'I' => push_two_digits(&mut out, hour12),
+			'M' => push_two_digits(&mut out, at.minute()),
+			'S' => push_two_digits(&mut out, at.second()),
 			'p' => push_str_bounded(&mut out, if hour24 < 12 { "AM" } else { "PM" }),
-			'Y' => push_str_bounded(&mut out, &format!("{:04}", date.year())),
-			'm' => push_str_bounded(&mut out, &format!("{:02}", u8::from(date.month()))),
-			'd' => push_str_bounded(&mut out, &format!("{:02}", date.day())),
+			'Y' => {
+				let year = date.year();
+				if (0..=9999).contains(&year) {
+					let y = year as u32;
+					let buf = [
+						b'0' + ((y / 1000) % 10) as u8,
+						b'0' + ((y / 100) % 10) as u8,
+						b'0' + ((y / 10) % 10) as u8,
+						b'0' + (y % 10) as u8,
+					];
+					push_str_bounded(&mut out, std::str::from_utf8(&buf).expect("ascii digits"));
+				} else {
+					push_str_bounded(&mut out, &format!("{year:04}"));
+				}
+			}
+			'm' => push_two_digits(&mut out, u8::from(date.month())),
+			'd' => push_two_digits(&mut out, date.day()),
 			'%' => push_str_bounded(&mut out, "%"),
 			other => {
 				push_str_bounded(&mut out, "%");
@@ -251,29 +270,31 @@ fn format_discord_timestamp(
 	twelve: bool,
 ) -> String {
 	let date = at.date();
-	let clock = format_clock(at, false, twelve);
 	match style {
-		b't' => clock,
+		b't' => format_clock(at, false, twelve),
 		b'T' => format_clock(at, true, twelve),
 		b'd' => order.date(date),
 		b's' | b'S' => format!(
 			"{}, {}",
 			order.date(date),
-			if style == b'S' {
-				format_clock(at, true, twelve)
-			} else {
-				clock
-			}
+			format_clock(at, style == b'S', twelve)
 		),
 		b'D' => format!("{} {}, {}", date.month(), date.day(), date.year()),
 		b'F' => format!(
-			"{}, {} {}, {} {clock}",
+			"{}, {} {}, {} {}",
 			date.weekday(),
 			date.month(),
 			date.day(),
-			date.year()
+			date.year(),
+			format_clock(at, false, twelve)
 		),
-		_ => format!("{} {}, {} {clock}", date.month(), date.day(), date.year()),
+		_ => format!(
+			"{} {}, {} {}",
+			date.month(),
+			date.day(),
+			date.year(),
+			format_clock(at, false, twelve)
+		),
 	}
 }
 /// A message header's time as Discord writes it: just the time today, "Yesterday at 11:22", and
@@ -378,33 +399,29 @@ fn relative(delta: time::Duration) -> String {
 	let days = (hours + 12) / 24;
 	let months = (days + 15) / 30;
 	let years = (days + 182) / 365;
-	let amount = if seconds < 45 {
-		"a few seconds".to_owned()
+	let (prefix, suffix) = if ahead { ("in ", "") } else { ("", " ago") };
+	if seconds < 45 {
+		format!("{prefix}a few seconds{suffix}")
 	} else if seconds < 90 {
-		"a minute".to_owned()
+		format!("{prefix}a minute{suffix}")
 	} else if minutes < 45 {
-		format!("{minutes} minutes")
+		format!("{prefix}{minutes} minutes{suffix}")
 	} else if minutes < 90 {
-		"an hour".to_owned()
+		format!("{prefix}an hour{suffix}")
 	} else if hours < 22 {
-		format!("{hours} hours")
+		format!("{prefix}{hours} hours{suffix}")
 	} else if hours < 36 {
-		"a day".to_owned()
+		format!("{prefix}a day{suffix}")
 	} else if days < 26 {
-		format!("{days} days")
+		format!("{prefix}{days} days{suffix}")
 	} else if days < 46 {
-		"a month".to_owned()
+		format!("{prefix}a month{suffix}")
 	} else if days < 320 {
-		format!("{months} months")
+		format!("{prefix}{months} months{suffix}")
 	} else if days < 548 {
-		"a year".to_owned()
+		format!("{prefix}a year{suffix}")
 	} else {
-		format!("{years} years")
-	};
-	if ahead {
-		format!("in {amount}")
-	} else {
-		format!("{amount} ago")
+		format!("{prefix}{years} years{suffix}")
 	}
 }
 

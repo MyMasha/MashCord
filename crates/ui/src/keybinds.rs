@@ -49,6 +49,20 @@ pub(super) fn show(
 	capturing: &mut Option<CaptureTarget>,
 	global_status: &str,
 ) {
+	let reset_id = egui::Id::unique("keybinds-confirm-reset-all");
+	let mut confirm_reset = ui.data(|data| data.get_temp::<bool>(reset_id).unwrap_or(false));
+	if *bindings != Keybinds::default() {
+		ui.horizontal(|ui| {
+			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+				if design::button(ui, "Reset all to defaults", design::ButtonKind::Outline)
+					.clicked()
+				{
+					*capturing = None;
+					confirm_reset = true;
+				}
+			});
+		});
+	}
 	section(
 		ui,
 		"Navigation",
@@ -84,7 +98,37 @@ pub(super) fn show(
 	show_voice_body(ui, bindings, capturing, global_status);
 	ui.add_space(10.0);
 	custom_section(ui, bindings, capturing);
-	capture(ui, bindings, capturing);
+	if confirm_reset {
+		match crate::dialog::Confirm::new(
+			"keybinds-reset-all",
+			"Reset all keybinds?",
+			"All keyboard shortcuts and custom bindings will be restored to their defaults.",
+		)
+		.confirm_label("Reset all")
+		.danger()
+		.show(ui.ctx())
+		{
+			Some(crate::dialog::Choice::Confirmed) => {
+				*bindings = Keybinds::default();
+				*capturing = None;
+				clear_conflict_notice(ui);
+				confirm_reset = false;
+			}
+			Some(crate::dialog::Choice::Cancelled) => {
+				confirm_reset = false;
+			}
+			None => {}
+		}
+	} else {
+		capture(ui, bindings, capturing);
+	}
+	ui.data_mut(|data| {
+		if confirm_reset {
+			data.insert_temp(reset_id, true);
+		} else {
+			data.remove_temp::<bool>(reset_id);
+		}
+	});
 }
 
 pub(super) fn show_voice(
@@ -306,19 +350,49 @@ fn row(
 				);
 			},
 		);
+		let default_chord = Keybinds::default().chord(action).clone();
+		let is_default = bindings.chord(action) == &default_chord;
 		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-			if design::text_action(ui, &crate::i18n::translate("keybinds-row-reset")).clicked() {
-				*bindings.chord_mut(action) = Keybinds::default().chord(action).clone();
-				if *capturing == Some(target) {
-					*capturing = None;
+			ui.add_enabled_ui(!is_default, |ui| {
+				if design::text_action(ui, &crate::i18n::translate("keybinds-row-reset")).clicked()
+				{
+					if !default_chord.key.is_empty()
+						&& let Some(other) = bindings.conflict(&default_chord, Some(action), None)
+					{
+						record_conflict_notice(ui, target, other);
+					} else {
+						*bindings.chord_mut(action) = default_chord;
+						if *capturing == Some(target) {
+							*capturing = None;
+						}
+						clear_conflict_notice(ui);
+					}
 				}
-				clear_conflict_notice(ui);
-			}
+			});
 			if shortcut_button(ui, bindings.chord(action), active, blink_factor).clicked() {
-				begin_capture(ui, capturing, target);
+				if active {
+					*capturing = None;
+				} else {
+					begin_capture(ui, capturing, target);
+				}
 			}
 		});
 	});
+}
+
+fn record_conflict_notice(ui: &egui::Ui, target: CaptureTarget, conflicting_action: KeybindAction) {
+	let now = ui.input(|input| input.time);
+	ui.data_mut(|data| {
+		data.insert_temp(
+			egui::Id::unique("keybind_conflict"),
+			ConflictNotice {
+				target,
+				conflicting_action,
+				time: now,
+			},
+		);
+	});
+	ui.ctx().request_repaint();
 }
 
 fn clear_conflict_notice(ui: &egui::Ui) {
@@ -466,7 +540,11 @@ fn custom_row(
 				remove = true;
 			}
 			if shortcut_button(ui, &bindings.custom[index].chord, active, blink_factor).clicked() {
-				begin_capture(ui, capturing, target);
+				if active {
+					*capturing = None;
+				} else {
+					begin_capture(ui, capturing, target);
+				}
 			}
 		});
 	});
@@ -664,11 +742,13 @@ fn shortcut_button(
 			egui::FontId::new(12.0, design::medium_family(ui.ctx())),
 			colors.text_strong,
 		);
-		return response;
+		return response.on_hover_text("Press a key or mouse button, or press Esc to cancel");
 	}
 
+	let parts = chord_parts(chord);
+	let hover = format!("{} · Click to rebind", parts.join(" + "));
 	let font = egui::FontId::new(11.0, design::medium_family(ui.ctx()));
-	let galleys: Vec<_> = chord_parts(chord)
+	let galleys: Vec<_> = parts
 		.into_iter()
 		.map(|label| {
 			ui.painter()
@@ -677,6 +757,9 @@ fn shortcut_button(
 		.collect();
 	let total = galleys.iter().map(|g| g.size().x + 14.0).sum::<f32>()
 		+ (galleys.len().saturating_sub(1) as f32 * 4.0);
+	let painter = ui
+		.painter()
+		.with_clip_rect(rect.shrink(2.0).intersect(ui.clip_rect()));
 	let mut x = rect.center().x - total * 0.5;
 	for galley in galleys {
 		let width = galley.size().x + 14.0;
@@ -684,7 +767,7 @@ fn shortcut_button(
 			egui::pos2(x, rect.center().y - 12.0),
 			egui::vec2(width, 24.0),
 		);
-		ui.painter().rect_filled(
+		painter.rect_filled(
 			egui::Rect::from_min_max(
 				key_rect.left_top(),
 				key_rect.right_bottom() + egui::vec2(0.0, 2.0),
@@ -693,21 +776,21 @@ fn shortcut_button(
 			colors.border,
 		);
 		let face = key_rect.translate(egui::vec2(0.0, -1.0));
-		ui.painter().rect(
+		painter.rect(
 			face,
 			4,
 			colors.chat,
 			egui::Stroke::new(1.0, colors.border),
 			egui::StrokeKind::Inside,
 		);
-		ui.painter().galley(
+		painter.galley(
 			face.center() - galley.size() * 0.5,
 			galley,
 			colors.text_strong,
 		);
 		x += width + 4.0;
 	}
-	response
+	response.on_hover_text(hover)
 }
 
 fn display_key(name: &str) -> String {
@@ -1259,5 +1342,110 @@ mod tests {
 		);
 		assert_eq!(capturing, None);
 		assert_eq!(bindings.custom[0].chord, KeyChord::new("F6", 0));
+	}
+
+	#[test]
+	fn reset_refuses_to_create_duplicate_conflict_and_reclicking_active_button_cancels_capture() {
+		let mut bindings = Keybinds::default();
+		let default_mute = bindings.chord(KeybindAction::ToggleMute).clone();
+		*bindings.chord_mut(KeybindAction::ToggleMute) = KeyChord::new("F7", 0);
+		*bindings.chord_mut(KeybindAction::ToggleDeafen) = default_mute.clone();
+		let mut capturing = None;
+		let ctx = egui::Context::default();
+
+		let run =
+			|bindings: &mut Keybinds, capturing: &mut Option<CaptureTarget>, events: Vec<Event>| {
+				let mut rects = Vec::new();
+				let output = ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(800.0, 4000.0),
+						)),
+						events,
+						focused: true,
+						..Default::default()
+					},
+					|ui| {
+						egui::CentralPanel::default().show(ui, |ui| {
+							row(ui, KeybindAction::ToggleMute, bindings, capturing);
+						});
+					},
+				);
+				fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+					match shape {
+						egui::Shape::Text(text) => {
+							out.push((text.galley.job.text.clone(), text.visual_bounding_rect()))
+						}
+						egui::Shape::Vec(shapes) => {
+							for shape in shapes {
+								collect(shape, out);
+							}
+						}
+						_ => {}
+					}
+				}
+				for clipped in &output.shapes {
+					collect(&clipped.shape, &mut rects);
+				}
+				output.drop_without_applying_deltas();
+				rects
+			};
+
+		let click_at =
+			|bindings: &mut Keybinds, capturing: &mut Option<CaptureTarget>, pos: egui::Pos2| {
+				for pressed in [true, false] {
+					run(
+						bindings,
+						capturing,
+						vec![
+							Event::PointerMoved(pos),
+							Event::PointerButton {
+								pos,
+								button: egui::PointerButton::Primary,
+								pressed,
+								modifiers: Modifiers::NONE,
+							},
+						],
+					);
+				}
+			};
+
+		let rects = run(&mut bindings, &mut capturing, vec![]);
+		let reset_pos = rects
+			.iter()
+			.find(|(label, _)| label == "Reset")
+			.expect("Reset action")
+			.1
+			.center();
+		click_at(&mut bindings, &mut capturing, reset_pos);
+		assert_eq!(
+			bindings.chord(KeybindAction::ToggleMute),
+			&KeyChord::new("F7", 0),
+			"Reset must not overwrite with a chord already bound to another action"
+		);
+
+		let badge_pos = rects
+			.iter()
+			.find(|(label, _)| label == "F7")
+			.expect("F7 badge")
+			.1
+			.center();
+		click_at(&mut bindings, &mut capturing, badge_pos);
+		assert_eq!(
+			capturing,
+			Some(CaptureTarget::BuiltIn(KeybindAction::ToggleMute))
+		);
+
+		// Clicking the active recording badge again cancels capture.
+		let rects = run(&mut bindings, &mut capturing, vec![]);
+		let active_pos = rects
+			.iter()
+			.find(|(label, _)| label == "Press keys…")
+			.expect("active recording badge")
+			.1
+			.center();
+		click_at(&mut bindings, &mut capturing, active_pos);
+		assert_eq!(capturing, None);
 	}
 }

@@ -44,6 +44,68 @@ impl Settings {
 	}
 	/// Marks changed, valid device preferences for asynchronous persistence.
 	pub fn observe(&mut self, ui: &ui::MessagingUi) {
+		let current = &self.current;
+		let voice_noise_suppression = ui.voice_processing.effective().suppression
+			!= model::voice_settings::NoiseSuppression::Off;
+		let custom_gradient = ui.custom_gradient.clamped();
+		let server_columns = ui.effective_server_columns();
+		let unchanged = current.language.as_deref() == ui.language.preference()
+			&& current.notifications_enabled == ui.notifications_enabled
+			&& current.auto_update == ui.updates.auto_update
+			&& current.update_nightly == ui.updates.nightly
+			&& current.notification_options == ui.notification_options
+			&& current.show_hidden_channels == ui.show_hidden_channels
+			&& current.hide_nitro_emojis == ui.hide_nitro_emojis
+			&& current.convert_emoticons == ui.convert_emoticons
+			&& current.hide_blocked_messages == ui.hide_blocked_messages
+			&& current.hide_ignored_messages == ui.hide_ignored_messages
+			&& current.preload_on_hover == ui.preload_on_hover
+			&& current.auto_idle == ui.auto_idle
+			&& current.hide_title_bar == ui.hide_title_bar
+			&& current.message_requests_collapsed == ui.message_requests_collapsed
+			&& current.hide_window_decorations == ui.hide_window_decorations
+			&& current.custom_title_bar == ui.custom_title_bar
+			&& current.gpu_preference == ui.gpu_preference
+			&& current.graphics_api == ui.graphics_api
+			&& current.steady_refresh_rate == ui.steady_refresh_rate
+			&& current.steady_refresh_prompted == ui.steady_refresh_prompted
+			&& current.primary_color == ui.primary_color
+			&& current.ui_density == ui.ui_density
+			&& current.custom_gradient == custom_gradient
+			&& current.minimal_mode == ui.minimal_mode
+			&& current.voice_mode == ui.voice_mode
+			&& current.server_columns == server_columns
+			&& current.transparency_blur == ui.transparency_blur
+			&& current.transparency == ui.transparency
+			&& current.blur == ui.blur
+			&& current.voice_noise_suppression == voice_noise_suppression
+			&& current.voice_processing == Some(ui.voice_processing)
+			&& current.voice_push_to_talk == ui.voice_push_to_talk
+			&& current.voice_muted == ui.voice_muted
+			&& current.voice_deafened == ui.voice_deafened
+			&& current.voice_open_streams_in_popout == ui.voice_open_streams_in_popout
+			&& current.voice_input == ui.voice_input
+			&& current.voice_output == ui.voice_output
+			&& current.input_percent == ui.voice_gain.input_percent
+			&& current.output_percent == ui.voice_gain.output_percent
+			&& current.keybinds == ui.keybinds
+			&& current.expanded_folders == ui.expanded_folders
+			&& current.muted_users == ui.voice_user_mutes()
+			&& current.cosmetics == ui.cosmetics
+			&& current.image_cache == ui.image_cache
+			&& current.time_format == ui.time_format
+			&& current.diagnostics_log == ui.diagnostics_log
+			&& current.setup_done == !ui.setup_pending
+			&& current.custom_folder_icons == ui.custom_folder_icons
+			&& model::custom_folder_icons_valid(&ui.custom_folder_icons)
+			&& ui
+				.custom_folder_icons
+				.iter()
+				.all(|(k, v)| k.trim() == k && v.trim() == v)
+			&& current.user_volumes == ui.voice_user_volume_overrides();
+		if unchanged {
+			return;
+		}
 		let value = AppPreferences {
 			window_geometry: self.current.window_geometry,
 			language: ui.language.preference().map(str::to_owned),
@@ -68,16 +130,15 @@ impl Settings {
 			steady_refresh_prompted: ui.steady_refresh_prompted,
 			primary_color: ui.primary_color,
 			ui_density: ui.ui_density,
-			custom_gradient: ui.custom_gradient.clamped(),
+			custom_gradient,
 			minimal_mode: ui.minimal_mode,
 			voice_mode: ui.voice_mode,
-			server_columns: ui.effective_server_columns(),
+			server_columns,
 			custom_folder_icons: model::sanitize_custom_folder_icons(&ui.custom_folder_icons),
 			transparency_blur: ui.transparency_blur,
 			transparency: ui.transparency,
 			blur: ui.blur,
-			voice_noise_suppression: ui.voice_processing.effective().suppression
-				!= model::voice_settings::NoiseSuppression::Off,
+			voice_noise_suppression,
 			voice_processing: Some(ui.voice_processing),
 			voice_push_to_talk: ui.voice_push_to_talk,
 			voice_muted: ui.voice_muted,

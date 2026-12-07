@@ -98,7 +98,9 @@ impl Playout {
 				return Err(user);
 			}
 		}
-		if self.queue.len() >= MAX_FRAMES || timed.frame.data.capacity() > MAX_BYTES - self.bytes {
+		if self.queue.len() >= MAX_FRAMES
+			|| timed.frame.data.capacity() > MAX_BYTES.saturating_sub(self.bytes)
+		{
 			self.stats.pressure += 1;
 			self.clear();
 			return Err(user);
@@ -140,7 +142,9 @@ impl Playout {
 		if now < due {
 			return Ok(None);
 		}
-		let pending = self.queue.front().expect("deadline has a picture");
+		let Some(pending) = self.queue.front() else {
+			return Ok(None);
+		};
 		let target = pending
 			.presentation
 			.as_ref()
@@ -151,8 +155,10 @@ impl Playout {
 			self.clear();
 			return Err(user);
 		}
-		let pending = self.queue.pop_front().expect("front is ready");
-		self.bytes -= pending.frame.data.capacity();
+		let Some(pending) = self.queue.pop_front() else {
+			return Ok(None);
+		};
+		self.bytes = self.bytes.saturating_sub(pending.frame.data.capacity());
 		Ok(Some((pending.frame, pending.presentation)))
 	}
 	#[cfg(test)]

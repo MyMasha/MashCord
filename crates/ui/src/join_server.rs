@@ -220,7 +220,7 @@ impl JoinDialog {
 		))
 		.width(460.0)
 		.show(ctx, |d| {
-			let (ready, member, loading, accepted, parsed) =
+			let (ready, member, loading, accepted, parsed, enter) =
 				d.scroll(260.0, |ui| self.body(ui, state, avatars));
 			d.footer(|ui| {
 				let busy = loading || state.invite_join.pending;
@@ -232,11 +232,18 @@ impl JoinDialog {
 				} else {
 					"Check Invite"
 				};
+				let mut submit = enter && enabled;
 				ui.add_enabled_ui(enabled, |ui| {
 					if dialog::action(ui, text, dialog::Action::Primary).clicked() {
-						self.submit(state, parsed.clone(), ready, commands);
+						submit = true;
 					}
 				});
+				if submit {
+					self.submit(state, parsed.clone(), ready, commands);
+				}
+				if busy {
+					ui.add(egui::Spinner::new().size(16.0));
+				}
 				if dialog::action(
 					ui,
 					if self.picker {
@@ -398,6 +405,7 @@ impl JoinDialog {
 		state: &mut State,
 		commands: &mut Vec<Command>,
 	) {
+		let mut enter_create = false;
 		d.scroll(275.0, |ui| {
 			let colors = design::palette(ui);
 			ui.vertical_centered(|ui| {
@@ -447,6 +455,15 @@ impl JoinDialog {
 					self.icon_pending = true;
 					self.icon_error = None;
 				}
+				if self.icon.is_some()
+					&& !self.icon_pending
+					&& design::text_action(ui, &crate::i18n::translate("profile-edit-form-remove"))
+						.clicked()
+				{
+					self.icon = None;
+					self.icon_preview = None;
+					self.icon_error = None;
+				}
 			});
 			ui.add_space(18.0);
 			let label = design::label(
@@ -467,6 +484,8 @@ impl JoinDialog {
 			if input.changed() {
 				self.status = "";
 			}
+			enter_create = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+			design::hint(ui, &format!("{} / 100", self.name.chars().count()));
 			if let Some(error) = self.icon_error {
 				ui.add_space(10.0);
 				design::notice(ui, design::Level::Error, error);
@@ -512,7 +531,9 @@ impl JoinDialog {
 			let name = self.name.trim();
 			let valid =
 				(2..=100).contains(&name.chars().count()) && !name.chars().any(char::is_control);
-			ui.add_enabled_ui(!state.demo && !busy && !accepted && valid, |ui| {
+			let can_create = !state.demo && !busy && !accepted && valid;
+			let mut create = enter_create && can_create;
+			ui.add_enabled_ui(can_create, |ui| {
 				if dialog::action(
 					ui,
 					if busy {
@@ -524,16 +545,22 @@ impl JoinDialog {
 				)
 				.clicked()
 				{
-					match state.create_guild(name.to_owned(), self.icon.clone()) {
-						Some(command) => {
-							commands.push(command);
-							self.submitted = true;
-							self.status = "";
-						}
-						None => self.status = "Unable to create this server right now.",
-					}
+					create = true;
 				}
 			});
+			if create {
+				match state.create_guild(name.to_owned(), self.icon.clone()) {
+					Some(command) => {
+						commands.push(command);
+						self.submitted = true;
+						self.status = "";
+					}
+					None => self.status = "Unable to create this server right now.",
+				}
+			}
+			if busy {
+				ui.add(egui::Spinner::new().size(16.0));
+			}
 			if dialog::action(ui, "join-server-customize-back", dialog::Action::Neutral).clicked() {
 				self.page = Page::Audience;
 			}
@@ -546,7 +573,7 @@ impl JoinDialog {
 		ui: &mut egui::Ui,
 		state: &State,
 		avatars: &mut crate::avatars::Avatars,
-	) -> (bool, bool, bool, bool, Option<String>) {
+	) -> (bool, bool, bool, bool, Option<String>, bool) {
 		let colors = design::palette(ui);
 		let label = ui.label(design::eyebrow(
 			ui,
@@ -559,6 +586,7 @@ impl JoinDialog {
 		if input.changed() {
 			self.status = "";
 		}
+		let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 		ui.add_space(10.0);
 		ui.add(
 			egui::Label::new(
@@ -732,7 +760,7 @@ impl JoinDialog {
 				state.demo.then_some("join-server-status-offline-preview"),
 				false,
 			),
-			((!self.status.is_empty()).then_some(self.status), false),
+			((!self.status.is_empty()).then_some(self.status), true),
 		] {
 			let Some(text) = text else { continue };
 			let text = crate::i18n::translate_if_key(text);
@@ -775,7 +803,7 @@ impl JoinDialog {
 					"https://discord.com/servers",
 				);
 			});
-		(ready, member, loading, accepted, parsed)
+		(ready, member, loading, accepted, parsed, enter)
 	}
 
 	/// Look the invite up, or join once a preview is on screen; never both in one click.

@@ -52,51 +52,54 @@ impl Store {
 	pub fn start(ctx: egui::Context) -> Self {
 		let (send, commands) = mpsc::sync_channel::<(u64, Request, Operation)>(4);
 		let (events, receive) = mpsc::sync_channel(4);
-		std::thread::spawn(move || {
-			if let Some(directory) = platform::plaintext_login::configuration() {
-				let _ = platform::plaintext_login::cleanup_temporary(&directory);
-			}
-			// Saved entries remain protected until a later committed roster acknowledges
-			// them. A delayed older snapshot must not erase an incoming account's token.
-			let mut unacknowledged = std::collections::BTreeSet::new();
-			while let Ok((generation, request, operation)) = commands.recv() {
-				let outcome = match operation {
-					Operation::Load => Outcome::Loaded(platform::load_session()),
-					Operation::Save(secret) => Outcome::Saved(platform::save_session(&secret)),
-					Operation::Forget => Outcome::Forgotten(platform::forget_session()),
-					Operation::LoadAccount(account) => {
-						Outcome::Loaded(platform::load_account_session(account))
-					}
-					Operation::SaveAccount(account, secret) => {
-						let result =
-							if unacknowledged.len() >= 10 && !unacknowledged.contains(&account) {
+		let _ = std::thread::Builder::new()
+			.name("mashcord-credentials".into())
+			.spawn(move || {
+				if let Some(directory) = platform::plaintext_login::configuration() {
+					let _ = platform::plaintext_login::cleanup_temporary(&directory);
+				}
+				// Saved entries remain protected until a later committed roster acknowledges
+				// them. A delayed older snapshot must not erase an incoming account's token.
+				let mut unacknowledged = std::collections::BTreeSet::new();
+				while let Ok((generation, request, operation)) = commands.recv() {
+					let outcome = match operation {
+						Operation::Load => Outcome::Loaded(platform::load_session()),
+						Operation::Save(secret) => Outcome::Saved(platform::save_session(&secret)),
+						Operation::Forget => Outcome::Forgotten(platform::forget_session()),
+						Operation::LoadAccount(account) => {
+							Outcome::Loaded(platform::load_account_session(account))
+						}
+						Operation::SaveAccount(account, secret) => {
+							let result = if unacknowledged.len() >= 10
+								&& !unacknowledged.contains(&account)
+							{
 								Err(CredentialError::Unavailable)
 							} else {
 								platform::save_account_session(account, &secret)
 							};
-						if result.is_ok() {
-							unacknowledged.insert(account);
+							if result.is_ok() {
+								unacknowledged.insert(account);
+							}
+							Outcome::AccountSaved(account, result)
 						}
-						Outcome::AccountSaved(account, result)
+						Operation::ForgetAccount(account) => {
+							unacknowledged.remove(&account);
+							Outcome::AccountForgotten(platform::forget_account_session(account))
+						}
+						Operation::RetainAccounts(accounts, active) => {
+							let accounts = cleanup_accounts(accounts, active, &mut unacknowledged);
+							let directory = platform::plaintext_login::configuration();
+							Outcome::Reconciled(directory.map_or(Ok(()), |directory| {
+								platform::plaintext_login::retain_accounts(&directory, &accounts)
+							}))
+						}
+					};
+					if events.send((generation, request, outcome)).is_err() {
+						break;
 					}
-					Operation::ForgetAccount(account) => {
-						unacknowledged.remove(&account);
-						Outcome::AccountForgotten(platform::forget_account_session(account))
-					}
-					Operation::RetainAccounts(accounts, active) => {
-						let accounts = cleanup_accounts(accounts, active, &mut unacknowledged);
-						let directory = platform::plaintext_login::configuration();
-						Outcome::Reconciled(directory.map_or(Ok(()), |directory| {
-							platform::plaintext_login::retain_accounts(&directory, &accounts)
-						}))
-					}
-				};
-				if events.send((generation, request, outcome)).is_err() {
-					break;
+					ctx.request_repaint();
 				}
-				ctx.request_repaint();
-			}
-		});
+			});
 		Self {
 			send,
 			receive,
@@ -135,6 +138,16 @@ impl Store {
 	}
 	pub fn cancel_load(&mut self) {
 		self.loading = None;
+	}
+	pub fn forget(&self, generation: u64) -> bool {
+		self.send
+			.try_send((generation, Request::NONE, Operation::Forget))
+			.is_ok()
+	}
+	pub fn forget_account(&self, generation: u64, account: model::Id) -> bool {
+		self.send
+			.try_send((generation, Request::NONE, Operation::ForgetAccount(account)))
+			.is_ok()
 	}
 	pub fn remaining(&self, now: Instant) -> Option<Duration> {
 		self.loading

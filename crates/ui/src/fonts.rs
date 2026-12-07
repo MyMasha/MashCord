@@ -175,13 +175,13 @@ impl Settings {
 			return;
 		};
 		let default = crate::i18n::translate("fonts-show-inter-default");
-		let current = self.name.clone().unwrap_or_else(|| default.clone());
+		let current = self.name.as_deref().unwrap_or(default.as_str());
 		let (rect, button) = ui.allocate_exact_size(
 			egui::vec2(ui.available_width(), SELECT),
 			egui::Sense::click(),
 		);
 		button.widget_info(|| {
-			egui::WidgetInfo::labeled(egui::Role::ComboBox, button.enabled(), &current)
+			egui::WidgetInfo::labeled(egui::Role::ComboBox, button.enabled(), current)
 		});
 		let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&button));
 		let stroke = if open {
@@ -196,7 +196,7 @@ impl Settings {
 		ui.painter().text(
 			rect.left_center() + egui::vec2(12.0, 0.0),
 			egui::Align2::LEFT_CENTER,
-			&current,
+			current,
 			egui::FontId::proportional(15.0),
 			colors.text_strong,
 		);

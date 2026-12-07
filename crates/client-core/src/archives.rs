@@ -107,7 +107,9 @@ impl State {
 			return;
 		}
 		let expected_kind = self.archive_thread_kind(parent, view.kind);
-		let view = self.archives.as_mut().unwrap();
+		let Some(view) = self.archives.as_mut() else {
+			return;
+		};
 		view.loading = false;
 		match result {
 			Ok(page)
@@ -158,14 +160,21 @@ impl State {
 			.filter(|c| Some(c.id) != self.archived_thread);
 		let guild_bytes = self.guilds.iter().map(model::Guild::bytes).sum::<usize>();
 		let final_len = retained.clone().count() + 1;
-		if final_len + self.guilds.len() > MAX_NAV
-			|| retained.map(Channel::bytes).sum::<usize>()
-				+ guild_bytes
-				+ thread.bytes()
-				+ self.permissions.bytes()
-				+ self.channels.capacity().saturating_sub(final_len) * size_of::<Channel>()
-				+ (self.guilds.capacity() - self.guilds.len()) * size_of::<model::Guild>()
-				> model::account::MAX_BYTES
+		let budget_bytes = retained
+			.map(Channel::bytes)
+			.sum::<usize>()
+			.saturating_add(guild_bytes)
+			.saturating_add(thread.bytes())
+			.saturating_add(self.permissions.bytes())
+			.saturating_add(
+				self.channels.capacity().saturating_sub(final_len) * size_of::<Channel>(),
+			)
+			.saturating_add(
+				self.guilds.capacity().saturating_sub(self.guilds.len())
+					* size_of::<model::Guild>(),
+			);
+		if final_len.saturating_add(self.guilds.len()) > MAX_NAV
+			|| budget_bytes > model::account::MAX_BYTES
 		{
 			self.archives.as_mut()?.error = Some("Thread exceeds the navigation budget");
 			return None;

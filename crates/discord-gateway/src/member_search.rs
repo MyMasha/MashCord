@@ -65,11 +65,7 @@ impl Search {
 	) -> Result<Option<Frame>, Failure> {
 		let now = Instant::now();
 		for active in &mut self.active {
-			if active
-				.as_ref()
-				.is_some_and(|(_, deadline)| now >= *deadline)
-			{
-				let (request, _) = active.take().unwrap();
+			if let Some((request, _)) = active.take_if(|(_, deadline)| now >= *deadline) {
 				emit(Event::MemberSearch {
 					request,
 					result: Err(Failure::ProtocolAt("Member search timed out; try again")),
@@ -79,10 +75,14 @@ impl Search {
 		if now < self.next_send {
 			return Ok(None);
 		}
-		let Some(slot) = self.queued.iter().position(Option::is_some) else {
+		let Some((slot, request)) = self
+			.queued
+			.iter_mut()
+			.enumerate()
+			.find_map(|(slot, entry)| entry.take().map(|request| (slot, request)))
+		else {
 			return Ok(None);
 		};
-		let request = self.queued[slot].take().unwrap();
 		if !request.valid() {
 			return Ok(None);
 		}

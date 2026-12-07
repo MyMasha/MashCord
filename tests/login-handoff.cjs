@@ -104,4 +104,15 @@ for (const options of [{origin: 'https://evil.test'}, {frame: true}]) {
   assert.equal(take(), null);
   assert.deepEqual(messages, [true]);
 }
+for (const invalidHeader of ['\u00e9'.repeat(16), 'SYNTHETIC_CTRL\x01_TOKEN']) {
+  const { context, messages, take } = linuxSetup();
+  const xhr = new context.XMLHttpRequest();
+  xhr.open('GET', '/api/v10/users/@me');
+  xhr.setRequestHeader('Authorization', invalidHeader);
+  assert.equal(messages.length, 0);
+  assert.equal(take(), null);
+  xhr.setRequestHeader('Authorization', 'SYNTHETIC_REAL_TOKEN');
+  assert.deepEqual(messages, [true]);
+  assert.equal(take(), linuxCapability + 'SYNTHETIC_REAL_TOKEN');
+}
 console.log('Linux bridge: main-frame origin, ASCII byte cap, protected one-shot slot, expiry and token-free wake checks passed (synthetic only).');

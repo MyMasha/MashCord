@@ -8,7 +8,9 @@ if not exist "%ROOT%mashcord.exe" (
 	echo Put this file next to mashcord.exe.
 	exit /b 1
 )
-if not exist "%ROOT%data" mkdir "%ROOT%data"
+if not exist "%ROOT%data" (
+	mkdir "%ROOT%data" || exit /b 1
+)
 set "MASHCORD_DATA_DIR=%ROOT%data"
 start "" "%ROOT%mashcord.exe" %*
 endlocal

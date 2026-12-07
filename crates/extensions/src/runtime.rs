@@ -27,9 +27,15 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 		mix(bytes);
 	} else {
 		let mid = bytes.len() / 2;
-		mix(&bytes[..8]);
-		mix(&bytes[mid - 4..mid + 4]);
-		mix(&bytes[bytes.len() - 8..]);
+		if let Some(head) = bytes.get(..8) {
+			mix(head);
+		}
+		if let Some(middle) = bytes.get(mid - 4..mid + 4) {
+			mix(middle);
+		}
+		if let Some(tail) = bytes.get(bytes.len() - 8..) {
+			mix(tail);
+		}
 	}
 	hash
 }
@@ -66,7 +72,7 @@ impl ModuleCache {
 			return;
 		}
 		while self.entries.len() >= MAX_CACHED_MODULES
-			|| self.bytes + wasm.len() > MAX_CACHED_MODULE_BYTES
+			|| self.bytes.saturating_add(wasm.len()) > MAX_CACHED_MODULE_BYTES
 		{
 			let Some(evicted) = self.entries.pop_front() else {
 				break;
@@ -122,13 +128,14 @@ fn instantiate_cached(bytes: &[u8]) -> Result<(Store<StoreLimits>, Instance), Er
 	if bytes.len() > MAX_MODULE_BYTES {
 		return Err(Error::Limit);
 	}
-	if let Some(result) = MODULE_CACHE.with(|cache| {
+	let cached = MODULE_CACHE.with(|cache| {
 		cache
 			.borrow_mut()
 			.get(bytes)
-			.map(|(engine, module)| instantiate(engine, module))
-	}) {
-		return result;
+			.map(|(engine, module)| (engine.clone(), module.clone()))
+	});
+	if let Some((engine, module)) = cached {
+		return instantiate(&engine, &module);
 	}
 	let engine = engine();
 	let module = module(&engine, bytes)?;
@@ -175,11 +182,46 @@ fn instantiate(engine: &Engine, module: &Module) -> Result<(Store<StoreLimits>, 
 	Ok((store, instance))
 }
 
+fn bounded_json_vec(value: &impl serde::Serialize, limit: usize) -> Result<Vec<u8>, Error> {
+	struct BoundedVec {
+		buf: Vec<u8>,
+		limit: usize,
+	}
+	impl std::io::Write for BoundedVec {
+		fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+			if bytes.len() > self.limit.saturating_sub(self.buf.len()) {
+				return Err(std::io::ErrorKind::WriteZero.into());
+			}
+			self.buf.extend_from_slice(bytes);
+			Ok(bytes.len())
+		}
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+	let mut writer = BoundedVec {
+		buf: Vec::new(),
+		limit,
+	};
+	serde_json::to_writer(&mut writer, value).map_err(|error| {
+		if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+			Error::InputLimit
+		} else {
+			Error::Input
+		}
+	})?;
+	Ok(writer.buf)
+}
+
 /// Execute once, on the host worker. All Wasm state is dropped before returning.
 /// ABI: `mashcord_alloc(i32) -> i32`, `mashcord_invoke(i32, i32) -> i64`.
 /// The result packs the output pointer in its high 32 bits and byte length in its low 32 bits.
 pub fn invoke(package: &Package, input: &Invocation) -> Result<Output, Error> {
-	if package.manifest.kind != ExtensionKind::Plugin || package.theme.is_some() {
+	if package.manifest.kind != ExtensionKind::Plugin
+		|| package.theme.is_some()
+		|| !package.background_image.is_empty()
+		|| !package.cover_image.is_empty()
+	{
 		return Err(Error::Invalid);
 	}
 	package.manifest.validate()?;
@@ -196,14 +238,14 @@ pub fn invoke(package: &Package, input: &Invocation) -> Result<Output, Error> {
 		input: &'a Invocation,
 		host: crate::HostInfo,
 	}
-	let bytes = serde_json::to_vec(&HostInvocation {
-		input,
-		host: crate::HostInfo::current(),
-	})
-	.map_err(|_| Error::Input)?;
-	if bytes.len() > MAX_IO_BYTES {
-		return Err(Error::InputLimit);
-	}
+	let bytes = bounded_json_vec(
+		&HostInvocation {
+			input,
+			host: crate::HostInfo::current(),
+		},
+		MAX_IO_BYTES,
+	)?;
+	let input_len = i32::try_from(bytes.len()).map_err(|_| Error::InputLimit)?;
 	let (mut store, instance) = instantiate_cached(&package.wasm)?;
 	let memory = instance.get_memory(&store, "memory").ok_or(Error::Module)?;
 	let alloc = instance
@@ -212,27 +254,28 @@ pub fn invoke(package: &Package, input: &Invocation) -> Result<Output, Error> {
 	let run = instance
 		.get_typed_func::<(i32, i32), i64>(&store, "mashcord_invoke")
 		.map_err(|_| Error::Module)?;
-	let pointer = alloc
-		.call(&mut store, bytes.len() as i32)
-		.map_err(execution_error)?;
+	let pointer = alloc.call(&mut store, input_len).map_err(execution_error)?;
+	let input_offset = usize::try_from(pointer as u32).map_err(|_| Error::Trap)?;
 	memory
-		.write(&mut store, pointer as u32 as usize, &bytes)
+		.write(&mut store, input_offset, &bytes)
 		.map_err(|_| Error::Trap)?;
 	let packed = run
-		.call(&mut store, (pointer, bytes.len() as i32))
+		.call(&mut store, (pointer, input_len))
 		.map_err(execution_error)? as u64;
-	let length = packed as u32 as usize;
+	let length = usize::try_from(packed as u32).map_err(|_| Error::OutputLimit)?;
 	if length == 0 {
 		return Err(Error::Handler);
 	}
 	if length > MAX_IO_BYTES {
 		return Err(Error::OutputLimit);
 	}
-	let mut bytes = vec![0; length];
+	let output_offset = usize::try_from(packed >> 32).map_err(|_| Error::Output)?;
+	output_offset.checked_add(length).ok_or(Error::Output)?;
+	let mut output_bytes = vec![0; length];
 	memory
-		.read(&store, (packed >> 32) as usize, &mut bytes)
+		.read(&store, output_offset, &mut output_bytes)
 		.map_err(|_| Error::Output)?;
-	let output: Output = serde_json::from_slice(&bytes).map_err(|_| Error::Output)?;
+	let output: Output = serde_json::from_slice(&output_bytes).map_err(|_| Error::Output)?;
 	output
 		.validate(&package.manifest, input)
 		.map_err(|error| match error {

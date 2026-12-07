@@ -175,7 +175,9 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &State, avatars: &mut Avatars) -> O
 			});
 
 			let now_ms = crate::inspect_tools::current_unix_ms();
-			if let (Some(start_ms), Some(end_ms)) = (activity.started_at, activity.ends_at) {
+			if let (Some(start_ms), Some(end_ms)) = (activity.started_at, activity.ends_at)
+				&& end_ms > start_ms
+			{
 				let ratio = progress_ratio(start_ms, end_ms, now_ms);
 				let duration_ms = end_ms.saturating_sub(start_ms);
 				let elapsed_ms = now_ms.saturating_sub(start_ms).min(duration_ms);

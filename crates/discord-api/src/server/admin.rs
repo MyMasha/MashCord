@@ -90,8 +90,8 @@ impl DiscordApi {
 					serde_json::from_slice(&bytes).map_err(|_| Failure::Ambiguous)?;
 				if member["user"]["id"]
 					.as_str()
-					.and_then(|id| id.parse::<u64>().ok())
-					!= Some(user.0) || matches!(change, VoiceChange::Mute(muted) if member["mute"].as_bool() != Some(*muted))
+					.and_then(|id| id.parse::<Id>().ok())
+					!= Some(*user) || matches!(change, VoiceChange::Mute(muted) if member["mute"].as_bool() != Some(*muted))
 					|| matches!(change, VoiceChange::Deafen(deafened) if member["deaf"].as_bool() != Some(*deafened))
 				{
 					return Err(Failure::Ambiguous);
@@ -499,13 +499,21 @@ fn sticker_multipart(
 	file_content_type: &str,
 	file: &[u8],
 ) -> Result<(String, Vec<u8>), Failure> {
+	if file.len() > model::server_admin::MAX_STICKER_FILE_BYTES
+		|| filename
+			.chars()
+			.any(|c| c.is_control() || matches!(c, '"' | '\\'))
+		|| file_content_type.chars().any(char::is_control)
+	{
+		return Err(Failure::Protocol);
+	}
 	let mut suffix = 0u32;
 	let boundary = loop {
 		let candidate = format!("----------------mashcord-sticker-{suffix:x}");
 		if !file
 			.windows(candidate.len())
 			.any(|window| window == candidate.as_bytes())
-			&& [name, description, tags]
+			&& [name, description, tags, filename, file_content_type]
 				.into_iter()
 				.all(|value| !value.contains(&candidate))
 		{

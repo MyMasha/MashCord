@@ -112,6 +112,7 @@ pub(crate) struct PageState {
 	new_replace_find: String,
 	new_replace_with: String,
 	new_keyword: String,
+	confirm_reset: bool,
 }
 
 /// Case-insensitive matcher across a module's display name, description, key, origin and category.
@@ -183,8 +184,7 @@ pub(crate) fn show_settings_page(
 					.inner
 					.clicked()
 				{
-					config.reset_all();
-					changed = true;
+					state.confirm_reset = true;
 				}
 			});
 		});
@@ -237,46 +237,75 @@ pub(crate) fn show_settings_page(
 			"No matching modules",
 			"Try a different keyword or switch back to All categories.",
 		);
-		return changed;
+		if !state.query.is_empty() || state.category.is_some() {
+			ui.vertical_centered(|ui| {
+				if filter_pill(ui, "Reset filters", false, colors).clicked() {
+					state.query.clear();
+					state.category = None;
+				}
+			});
+		}
+	} else {
+		let categories: Vec<ModuleCategory> = match state.category {
+			Some(category) => vec![category],
+			None => ModuleCategory::ALL.to_vec(),
+		};
+
+		for category in categories {
+			let group: Vec<PowerModuleId> = visible
+				.iter()
+				.copied()
+				.filter(|id| id.category() == category)
+				.collect();
+			if group.is_empty() {
+				continue;
+			}
+			let group_active = group.iter().filter(|&&id| config.is_enabled(id)).count();
+			let heading = if group_active > 0 {
+				format!("{} · {group_active}/{}", category.label(), group.len())
+			} else {
+				format!("{} · {}", category.label(), group.len())
+			};
+			ui.add_space(4.0);
+			ui.label(design::eyebrow(ui, heading, colors.muted));
+			design::card(ui, |ui| {
+				for (index, id) in group.iter().copied().enumerate() {
+					if index > 0 {
+						design::card_divider(ui);
+					}
+					let mut on = config.is_enabled(id);
+					if module_toggle_row(ui, id, &mut on, colors).changed() {
+						config.set_enabled(id, on);
+						changed = true;
+					}
+					if on && show_inline_module_options(ui, state, id, config, colors) {
+						changed = true;
+					}
+				}
+			});
+		}
 	}
 
-	let categories: Vec<ModuleCategory> = match state.category {
-		Some(category) => vec![category],
-		None => ModuleCategory::ALL.to_vec(),
-	};
-
-	for category in categories {
-		let group: Vec<PowerModuleId> = visible
-			.iter()
-			.copied()
-			.filter(|id| id.category() == category)
-			.collect();
-		if group.is_empty() {
-			continue;
-		}
-		let group_active = group.iter().filter(|&&id| config.is_enabled(id)).count();
-		let heading = if group_active > 0 {
-			format!("{} · {group_active}/{}", category.label(), group.len())
-		} else {
-			format!("{} · {}", category.label(), group.len())
-		};
-		ui.add_space(4.0);
-		ui.label(design::eyebrow(ui, heading, colors.muted));
-		design::card(ui, |ui| {
-			for (index, id) in group.iter().copied().enumerate() {
-				if index > 0 {
-					design::card_divider(ui);
-				}
-				let mut on = config.is_enabled(id);
-				if module_toggle_row(ui, id, &mut on, colors).changed() {
-					config.set_enabled(id, on);
-					changed = true;
-				}
-				if on && show_inline_module_options(ui, state, id, config, colors) {
-					changed = true;
-				}
+	if state.confirm_reset {
+		match crate::dialog::Confirm::new(
+			"confirm-reset-power-modules",
+			"Reset all modules to defaults?",
+			"All native module toggles, custom timestamp format, replacement rules, and keyword patterns will be restored to defaults.",
+		)
+		.confirm_label("Reset all")
+		.danger()
+		.show(ui.ctx())
+		{
+			Some(crate::dialog::Choice::Confirmed) => {
+				config.reset_all();
+				state.confirm_reset = false;
+				changed = true;
 			}
-		});
+			Some(crate::dialog::Choice::Cancelled) => {
+				state.confirm_reset = false;
+			}
+			None => {}
+		}
 	}
 
 	changed
@@ -537,7 +566,7 @@ fn show_inline_module_options(
 		}
 		PowerModuleId::CustomTimestamps => {
 			ui.indent(("module-opt", id.key()), |ui| {
-				ui.horizontal(|ui| {
+				ui.horizontal_wrapped(|ui| {
 					ui.label(RichText::new("Format").size(13.0).color(colors.muted));
 					if design::input(
 						ui,
@@ -548,6 +577,23 @@ fn show_inline_module_options(
 					)
 					.changed()
 					{
+						changed = true;
+					}
+					let preview = crate::local_time::format_custom(
+						crate::local_time::now(),
+						&config.custom_timestamp_format,
+					);
+					ui.label(
+						RichText::new(format!("Preview: {preview}"))
+							.size(12.0)
+							.color(colors.muted),
+					);
+					if config.custom_timestamp_format
+						!= model::power_modules::DEFAULT_TIMESTAMP_FORMAT
+						&& design::text_action(ui, "Reset").clicked()
+					{
+						config.custom_timestamp_format =
+							model::power_modules::DEFAULT_TIMESTAMP_FORMAT.to_owned();
 						changed = true;
 					}
 				});
@@ -614,31 +660,55 @@ fn show_inline_module_options(
 					changed = true;
 				}
 				if config.text_replace_rules.len() < model::power_modules::MAX_TEXT_REPLACE_RULES {
+					let duplicate = !state.new_replace_find.is_empty()
+						&& config
+							.text_replace_rules
+							.iter()
+							.any(|(existing, _)| existing == &state.new_replace_find);
+					let can_add = !state.new_replace_find.is_empty() && !duplicate;
+					let mut submit = false;
 					ui.horizontal(|ui| {
-						design::input(
+						let find_resp = design::input(
 							ui,
 							egui::TextEdit::singleline(&mut state.new_replace_find)
 								.char_limit(model::power_modules::MAX_TEXT_REPLACE_BYTES)
 								.hint_text("Find")
 								.desired_width(140.0),
 						);
-						design::input(
+						let with_resp = design::input(
 							ui,
 							egui::TextEdit::singleline(&mut state.new_replace_with)
 								.char_limit(model::power_modules::MAX_TEXT_REPLACE_BYTES)
 								.hint_text("Replace with")
 								.desired_width(140.0),
 						);
-						if filter_pill(ui, "Add", false, colors).clicked()
-							&& !state.new_replace_find.is_empty()
+						if (find_resp.lost_focus() || with_resp.lost_focus())
+							&& ui.input(|input| input.key_pressed(egui::Key::Enter))
 						{
-							config.text_replace_rules.push((
-								std::mem::take(&mut state.new_replace_find),
-								std::mem::take(&mut state.new_replace_with),
-							));
-							changed = true;
+							submit = true;
+						}
+						if ui
+							.add_enabled_ui(can_add, |ui| filter_pill(ui, "Add", false, colors))
+							.inner
+							.clicked()
+						{
+							submit = true;
 						}
 					});
+					if duplicate {
+						ui.label(
+							RichText::new("A rule with this Find text already exists.")
+								.size(11.5)
+								.color(colors.warning),
+						);
+					}
+					if submit && can_add {
+						config.text_replace_rules.push((
+							std::mem::take(&mut state.new_replace_find),
+							std::mem::take(&mut state.new_replace_with),
+						));
+						changed = true;
+					}
 				}
 			});
 		}
@@ -668,23 +738,61 @@ fn show_inline_module_options(
 				}
 				if config.keyword_notify_patterns.len() < model::power_modules::MAX_KEYWORD_PATTERNS
 				{
+					let (only_wildcards, duplicate, can_add) = {
+						let trimmed = state.new_keyword.trim();
+						let only_wildcards =
+							!trimmed.is_empty() && trimmed.chars().all(|c| c == '*');
+						let duplicate = !trimmed.is_empty()
+							&& config
+								.keyword_notify_patterns
+								.iter()
+								.any(|existing| existing.trim().eq_ignore_ascii_case(trimmed));
+						let can_add = !trimmed.is_empty() && !only_wildcards && !duplicate;
+						(only_wildcards, duplicate, can_add)
+					};
+					let mut submit = false;
 					ui.horizontal(|ui| {
-						design::input(
+						let resp = design::input(
 							ui,
 							egui::TextEdit::singleline(&mut state.new_keyword)
 								.char_limit(model::power_modules::MAX_KEYWORD_PATTERN_BYTES)
-								.hint_text("Keyword")
+								.hint_text("Keyword (supports * and ?)")
 								.desired_width(180.0),
 						);
-						if filter_pill(ui, "Add", false, colors).clicked()
-							&& !state.new_keyword.is_empty()
+						if resp.lost_focus()
+							&& ui.input(|input| input.key_pressed(egui::Key::Enter))
 						{
-							config
-								.keyword_notify_patterns
-								.push(std::mem::take(&mut state.new_keyword));
-							changed = true;
+							submit = true;
+						}
+						if ui
+							.add_enabled_ui(can_add, |ui| filter_pill(ui, "Add", false, colors))
+							.inner
+							.clicked()
+						{
+							submit = true;
 						}
 					});
+					if only_wildcards {
+						ui.label(
+							RichText::new("Include at least one non-wildcard character or '?'.")
+								.size(11.5)
+								.color(colors.warning),
+						);
+					} else if duplicate {
+						ui.label(
+							RichText::new("This keyword pattern is already added.")
+								.size(11.5)
+								.color(colors.warning),
+						);
+					}
+					if submit && can_add {
+						let pattern = state.new_keyword.trim().to_owned();
+						if !pattern.is_empty() {
+							state.new_keyword.clear();
+							config.keyword_notify_patterns.push(pattern);
+							changed = true;
+						}
+					}
 				}
 			});
 		}

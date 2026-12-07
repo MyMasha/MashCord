@@ -32,14 +32,16 @@ impl State {
 			self.status = "Forward unavailable: check destinations, connection and message limits";
 			return Vec::new();
 		}
-		let source = self.timeline.get(message).unwrap().channel;
+		let Some(source) = self.timeline.get(message).map(|m| m.channel) else {
+			return Vec::new();
+		};
 		let guild = self.channel(source).and_then(|c| c.guild);
 		let mut commands = Vec::with_capacity(count);
 		for &channel in targets {
 			for content in
 				std::iter::once(None).chain((!note.trim().is_empty()).then_some(Some(note)))
 			{
-				self.send_sequence += 1;
+				self.send_sequence = self.send_sequence.wrapping_add(1);
 				let epoch = std::time::SystemTime::now()
 					.duration_since(std::time::UNIX_EPOCH)
 					.unwrap_or_default()

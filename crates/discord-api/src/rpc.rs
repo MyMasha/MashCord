@@ -40,6 +40,7 @@ pub fn client() -> Result<Client, &'static str> {
 		.https_only(true)
 		.no_proxy()
 		.redirect(wreq::redirect::Policy::none())
+		.retry(wreq::retry::Policy::never())
 		.timeout(Duration::from_secs(10))
 		.connect_timeout(Duration::from_secs(5))
 		.pool_max_idle_per_host(1)
@@ -52,6 +53,9 @@ pub async fn metadata(
 	cooldown: &mut Instant,
 	id: Id,
 ) -> Result<Metadata, &'static str> {
+	if id.0 == 0 {
+		return Err("Game application metadata is invalid.");
+	}
 	let bytes = download(
 		client,
 		cooldown,
@@ -71,6 +75,9 @@ pub async fn assets(
 	cooldown: &mut Instant,
 	id: Id,
 ) -> Result<Vec<Asset>, &'static str> {
+	if id.0 == 0 {
+		return Err("Game artwork metadata is invalid.");
+	}
 	let bytes = download(
 		client,
 		cooldown,
@@ -104,10 +111,11 @@ pub(crate) async fn download(
 			.and_then(|v| v.to_str().ok())
 			.and_then(|v| v.parse::<f64>().ok())
 			.filter(|v| v.is_finite() && *v >= 0.0)
-			.unwrap_or(60.0);
-		*cooldown = Instant::now()
-			.checked_add(Duration::try_from_secs_f64(seconds.max(1.0)).unwrap_or(Duration::MAX))
-			.unwrap_or_else(|| Instant::now() + Duration::from_secs(100 * 365 * 24 * 60 * 60));
+			.unwrap_or(60.0)
+			.clamp(1.0, 86400.0);
+		if let Some(next) = Instant::now().checked_add(Duration::from_secs_f64(seconds)) {
+			*cooldown = (*cooldown).max(next);
+		}
 		return Err("Game application lookup is rate limited. Try again later.");
 	}
 	if !response.status().is_success() {

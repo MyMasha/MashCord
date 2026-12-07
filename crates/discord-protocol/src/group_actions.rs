@@ -9,9 +9,9 @@ fn valid_png(png: &[u8]) -> bool {
 		&& png.len() <= MAX_GROUP_ICON_PNG_BYTES
 		&& png.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
 		&& [16, 20].into_iter().all(|offset| {
-			(1..=256).contains(&u32::from_be_bytes(
-				png[offset..offset + 4].try_into().unwrap(),
-			))
+			png.get(offset..offset + 4)
+				.and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+				.is_some_and(|bytes| (1..=256).contains(&u32::from_be_bytes(bytes)))
 		})
 }
 

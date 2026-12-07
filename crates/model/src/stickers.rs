@@ -79,10 +79,8 @@ pub fn sticker_bytes(items: &Vec<Sticker>) -> usize {
 pub fn valid_stickers(items: &Vec<Sticker>, max: usize) -> bool {
 	items.len() <= max
 		&& sticker_bytes(items) <= MAX_STICKER_BYTES
-		&& items
-			.iter()
-			.enumerate()
-			.all(|(i, s)| s.valid() && !items[..i].iter().any(|other| other.id == s.id))
+		&& items.iter().all(Sticker::valid)
+		&& crate::validation::all_unique_by(items, |s| s.id)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StickerPack {

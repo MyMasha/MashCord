@@ -382,18 +382,23 @@ impl ThemeEditor {
 					.theme
 					.as_ref()
 					.is_some_and(|theme| theme.validate().is_ok());
-				ui.add_enabled_ui(valid, |ui| {
-					if dialog::action(
-						ui,
-						"theme-editor-toolbar-preview-in-app",
-						dialog::Action::Outline,
-					)
-					.clicked()
-					{
-						self.preview = true;
-						requests.push(self.preview_request());
-					}
-				});
+				let preview_btn = ui
+					.add_enabled_ui(valid, |ui| {
+						dialog::action(
+							ui,
+							"theme-editor-toolbar-preview-in-app",
+							dialog::Action::Outline,
+						)
+					})
+					.inner;
+				if !valid {
+					preview_btn.on_disabled_hover_text(crate::i18n::translate(
+						"theme-editor-color-override-use-rrggbb-or-rrggbbaa",
+					));
+				} else if preview_btn.clicked() {
+					self.preview = true;
+					requests.push(self.preview_request());
+				}
 				if dialog::action(
 					ui,
 					"theme-editor-toolbar-save-and-apply",
@@ -531,11 +536,7 @@ impl ThemeEditor {
 					);
 					self.image_card(ui, requests, &mut changed);
 					if !self.package.background_image.is_empty() {
-						let theme = self
-							.package
-							.theme
-							.as_mut()
-							.expect("theme editor always holds a theme");
+						let theme = self.package.theme.get_or_insert_with(Theme::default);
 						let palette = if self.dark {
 							&mut theme.dark
 						} else {
@@ -647,11 +648,7 @@ impl ThemeEditor {
 							"theme-editor-show-click-a-swatch-to-choose-a-color-or-enter-its",
 						)),
 					);
-					let theme = self
-						.package
-						.theme
-						.as_mut()
-						.expect("theme editor always holds a theme");
+					let theme = self.package.theme.get_or_insert_with(Theme::default);
 					let palette = if self.dark {
 						&mut theme.dark
 					} else {
@@ -688,11 +685,7 @@ impl ThemeEditor {
 						)),
 					);
 					{
-						let theme = self
-							.package
-							.theme
-							.as_mut()
-							.expect("theme editor always holds a theme");
+						let theme = self.package.theme.get_or_insert_with(Theme::default);
 						let palette = if self.dark {
 							&mut theme.dark
 						} else {
@@ -793,6 +786,34 @@ impl ThemeEditor {
 								);
 								let style = &mut theme.style;
 								let defaults = design::default_window_effects();
+								let overridden = style.transparency_blur.is_some()
+									|| style.transparency.is_some()
+									|| style.blur.is_some();
+								if overridden {
+									ui.horizontal(|ui| {
+										ui.with_layout(
+											egui::Layout::right_to_left(egui::Align::Center),
+											|ui| {
+												if design::text_action(
+													ui,
+													&crate::i18n::translate(
+														"theme-editor-metric-label-reset",
+													),
+												)
+												.on_hover_text(crate::i18n::translate(
+													"theme-editor-metric-label-use-the-built-in-value",
+												))
+												.clicked()
+												{
+													style.transparency_blur = None;
+													style.transparency = None;
+													style.blur = None;
+													changed = true;
+												}
+											},
+										);
+									});
+								}
 								let mut transparency =
 									style.transparency_blur.unwrap_or(defaults.0);
 								if design::switch(
@@ -1333,15 +1354,36 @@ fn section_controls(
 			});
 		design::hint(ui, selected.description_key());
 		ui.add_space(12.0);
+		let mut default_sections = SectionOpacity::default();
+		let default_opacity = *selected.opacity(&mut default_sections);
+		let opacity = selected.opacity(sections);
 		changed = design::slider_row(
 			ui,
 			"theme-editor-section-controls-surface-opacity",
 			None,
-			selected.opacity(sections),
+			opacity,
 			0..=100,
 			"%",
 		)
 		.changed();
+		if *opacity != default_opacity {
+			ui.horizontal(|ui| {
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if design::text_action(
+						ui,
+						&crate::i18n::translate("theme-editor-metric-label-reset"),
+					)
+					.on_hover_text(crate::i18n::translate(
+						"theme-editor-metric-label-use-the-built-in-value",
+					))
+					.clicked()
+					{
+						*opacity = default_opacity;
+						changed = true;
+					}
+				});
+			});
+		}
 		design::hint(
 			ui,
 			&crate::i18n::translate(

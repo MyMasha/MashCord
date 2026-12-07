@@ -695,6 +695,8 @@ pub struct MessagingUi {
 	minimal_sidebar_applied: bool,
 	/// Tracks the last applied ServerColumns rail width so toggling resets the navigation panel width cleanly.
 	reading_rail_applied: Option<f32>,
+	/// Tracks the last layout-module state synced from `power_modules` (`MinimalMode`, `VoiceMode`, `ServerColumns`, column count).
+	synced_power_layout: Option<(bool, bool, bool, u8)>,
 	pub transparency_blur: bool,
 	pub transparency: u8,
 	pub blur: u8,
@@ -1982,9 +1984,10 @@ impl MessagingUi {
 								galley,
 								colors.accent,
 							);
-							if response
-								.on_hover_text(crate::i18n::translate_if_key(&self.updates.status))
-								.clicked()
+							if design::LazyHover::on_hover_text_with(response, || {
+								crate::i18n::translate_if_key(&self.updates.status)
+							})
+							.clicked()
 							{
 								self.open_update_settings();
 							}
@@ -1992,7 +1995,7 @@ impl MessagingUi {
 							design::build_badge(ui, self.build);
 						}
 						if state.demo && !self.updates.available && !self.updates.ready {
-							egui::Frame::new()
+							let response = egui::Frame::new()
 								.stroke(egui::Stroke::new(1.0, colors.border))
 								.corner_radius(10)
 								.inner_margin(egui::Margin::symmetric(8, 3))
@@ -2006,10 +2009,12 @@ impl MessagingUi {
 										.color(colors.muted),
 									);
 								})
-								.response
-								.on_hover_text(crate::i18n::translate(
+								.response;
+							design::LazyHover::on_hover_text_with(response, || {
+								crate::i18n::translate(
 									"lib-title-bar-synthetic-data-no-network-or-local-storage",
-								));
+								)
+							});
 						}
 						if !state.demo
 							&& state.auth != client_core::auth::AuthState::Authenticated
@@ -2329,6 +2334,12 @@ impl MessagingUi {
 		if reset_scroll {
 			area = area.vertical_scroll_offset(0.0);
 		}
+		let staff_tag_on = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::StaffTag);
+		let platform_indicators_on =
+			crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::PlatformIndicators);
+		let show_timeout_on =
+			crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::ShowTimeoutDuration);
+		let now_unix = show_timeout_on.then(identity_tools::now_unix_secs);
 		let output = self
 			.scroll
 			.attach(ui, ("people", guild_or_channel, list.request), area)
@@ -2520,39 +2531,28 @@ impl MessagingUi {
 									guild,
 									member.user.id,
 								);
-								let staff_tier = crate::power_modules::enabled(
-									ui.ctx(),
-									model::PowerModuleId::StaffTag,
-								)
-								.then(|| {
-									guild.and_then(|guild_id| {
-										identity_tools::member_staff_tier(
-											state,
-											guild_id,
-											Some(channel),
-											member.user.id,
-											&member.roles,
-										)
+								let staff_tier = staff_tag_on
+									.then(|| {
+										guild.and_then(|guild_id| {
+											identity_tools::member_staff_tier(
+												state,
+												guild_id,
+												Some(channel),
+												member.user.id,
+												&member.roles,
+											)
+										})
 									})
-								})
-								.flatten();
-								let show_platforms = crate::power_modules::enabled(
-									ui.ctx(),
-									model::PowerModuleId::PlatformIndicators,
-								) && clients.any();
-								let timeout_remaining = crate::power_modules::enabled(
-									ui.ctx(),
-									model::PowerModuleId::ShowTimeoutDuration,
-								)
-								.then(|| {
+									.flatten();
+								let show_platforms = platform_indicators_on && clients.any();
+								let timeout_remaining = now_unix.and_then(|unix| {
 									identity_tools::member_timeout_remaining(
 										state,
 										guild,
 										member.user.id,
-										identity_tools::now_unix_secs(),
+										unix,
 									)
-								})
-								.flatten();
+								});
 								let mut show_name = |ui: &mut egui::Ui| {
 									ui.allocate_ui_with_layout(
 										egui::vec2(ui.available_width(), 18.0),
@@ -2858,8 +2858,8 @@ impl MessagingUi {
 					// Search and Friends share one row; Friends is the compact glyph beside it.
 					ui.horizontal(|ui| {
 						ui.spacing_mut().item_spacing.x = 6.0;
-						let find = ui
-							.add_enabled_ui(
+						let find = design::LazyHover::on_hover_text_with(
+							ui.add_enabled_ui(
 								!self.ime_active
 									&& !ctx.input(|input| {
 										input
@@ -2875,8 +2875,9 @@ impl MessagingUi {
 									)
 								},
 							)
-							.inner
-							.on_hover_text(language.text("find-conversation-tooltip"));
+							.inner,
+							|| language.text("find-conversation-tooltip"),
+						);
 						find.widget_info(|| {
 							egui::WidgetInfo::labeled(
 								egui::Role::Button,
@@ -2920,7 +2921,11 @@ impl MessagingUi {
 								language.text("friends"),
 							)
 						});
-						if response.on_hover_text(language.text("friends")).clicked() {
+						if design::LazyHover::on_hover_text_with(response, || {
+							language.text("friends")
+						})
+						.clicked()
+						{
 							state.open_home();
 							self.guild = None;
 							self.search.open = false;
@@ -3157,18 +3162,16 @@ impl MessagingUi {
 									ring,
 								);
 								anchor =
-									Some(avatar.on_hover_text(language.text("profile-and-status")));
+									Some(design::LazyHover::on_hover_text_with(avatar, || {
+										language.text("profile-and-status")
+									}));
 							}
 							ui.with_layout(
 								egui::Layout::right_to_left(egui::Align::Center),
 								|ui| {
 									ui.spacing_mut().item_spacing.x = 2.0;
-									let settings = icons::button(
-										ui,
-										icons::Icon::Gear,
-										32.0,
-										&language.text("user-settings"),
-									);
+									let settings =
+										icons::button(ui, icons::Icon::Gear, 32.0, "user-settings");
 									if settings.clicked() {
 										self.settings.open = true;
 										egui::Popup::close_all(ui.ctx());
@@ -3253,10 +3256,19 @@ impl MessagingUi {
 											let identity = ui
 												.vertical(|ui| {
 													ui.spacing_mut().item_spacing.y = 0.0;
-													let name = state.user.as_ref().map_or_else(
-														|| language.text("your-account"),
-														|u| u.name.clone(),
-													);
+													let name: std::borrow::Cow<'_, str> =
+														state.user.as_ref().map_or_else(
+															|| {
+																std::borrow::Cow::Owned(
+																	language.text("your-account"),
+																)
+															},
+															|u| {
+																std::borrow::Cow::Borrowed(
+																	u.name.as_str(),
+																)
+															},
+														);
 													name_styles::label(
 														ui,
 														state
@@ -3274,47 +3286,57 @@ impl MessagingUi {
 														egui::Sense::hover(),
 														true,
 													);
+													let status_line: std::borrow::Cow<'_, str> =
+														if !self
+															.own_presence
+															.custom_status
+															.is_empty()
+														{
+															std::borrow::Cow::Borrowed(
+																self.own_presence
+																	.custom_status
+																	.as_str(),
+															)
+														} else if let Some(game) = self
+															.own_game
+															.as_deref()
+															.filter(|_| self.share_game_activity)
+														{
+															std::borrow::Cow::Borrowed(game)
+														} else if state.demo {
+															std::borrow::Cow::Owned(
+																language.text("offline-preview"),
+															)
+														} else if state.gateway_connected {
+															std::borrow::Cow::Owned(language.text(
+																account_menu::presence_status_key(
+																	self.shown_presence_status(),
+																),
+															))
+														} else {
+															std::borrow::Cow::Owned(
+																language.text("reconnecting"),
+															)
+														};
 													ui.add(
 														egui::Label::new(
-															RichText::new(
-																if !self
-																	.own_presence
-																	.custom_status
-																	.is_empty()
-																{
-																	self.own_presence
-																		.custom_status
-																		.clone()
-																} else if let Some(game) = self
-																	.own_game
-																	.as_deref()
-																	.filter(|_| {
-																		self.share_game_activity
-																	}) {
-																	game.to_owned()
-																} else if state.demo {
-																	language.text("offline-preview")
-																} else if state.gateway_connected {
-																	language.text(account_menu::presence_status_key(self.shown_presence_status()))
-																} else {
-																	language.text("reconnecting")
-																},
-															)
-															.size(12.0)
-															.color(colors.muted),
+															RichText::new(status_line.as_ref())
+																.size(12.0)
+																.color(colors.muted),
 														)
 														.truncate()
 														.selectable(false),
 													);
 												})
 												.response;
-											let identity = ui
-												.interact(
+											let identity = design::LazyHover::on_hover_text_with(
+												ui.interact(
 													identity.rect,
 													ui.scope_id().with("account-identity"),
 													egui::Sense::click(),
-												)
-												.on_hover_text(language.text("profile-and-status"));
+												),
+												|| language.text("profile-and-status"),
+											);
 											identity.widget_info(|| {
 												egui::WidgetInfo::labeled(
 													egui::Role::Button,
@@ -3471,19 +3493,22 @@ impl MessagingUi {
 	) {
 		let colors = design::palette(ui);
 		let language = self.language;
-		let channel = state.selected.and_then(|id| state.channel(id)).cloned();
-		let dm = channel
-			.as_ref()
-			.is_some_and(|c| c.kind == 1 && c.guild.is_none());
+		let (dm, is_group_dm, supports_text, archive_channel, is_call_dm) = state
+			.selected
+			.and_then(|id| state.channel(id))
+			.map_or((false, false, false, None, false), |c| {
+				(
+					c.kind == 1 && c.guild.is_none(),
+					c.guild.is_none() && c.kind == 3,
+					c.supports_text(),
+					(c.guild.is_some() && matches!(c.kind, 0 | 5 | 15 | 16)).then_some(c.id),
+					c.guild.is_none() && matches!(c.kind, 1 | 3),
+				)
+			});
 		let shortcuts_available = self.shortcuts_available(state);
 		ui.horizontal_centered(|ui| {
 			ui.spacing_mut().item_spacing.x = 8.0;
-			let voice_chat_label = language.text(if self.voice_chat_open {
-				"hide-chat"
-			} else {
-				"show-chat"
-			});
-			match channel.as_ref() {
+			match state.selected.and_then(|id| state.channel(id)) {
 				Some(c) if c.guild.is_none() && c.kind == 3 => {
 					let avatar = self.avatars.show_group(ui, c, 24.0, state.demo);
 					self.group_menu.context(
@@ -3552,17 +3577,18 @@ impl MessagingUi {
 						icons::Icon::Forum,
 						32.0,
 						self.voice_chat_open,
-						&voice_chat_label,
+						if self.voice_chat_open {
+							"hide-chat"
+						} else {
+							"show-chat"
+						},
 					)
 					.clicked()
 				{
 					self.voice_chat_open = !self.voice_chat_open;
 					self.focus_switched_composer = self.voice_chat_open;
 				}
-				if let Some(c) = channel
-					.as_ref()
-					.filter(|c| c.guild.is_none() && c.kind == 3)
-				{
+				if is_group_dm && let Some(c) = state.selected.and_then(|id| state.channel(id)) {
 					self.group_menu.dropdown(
 						ui,
 						state,
@@ -3615,9 +3641,10 @@ impl MessagingUi {
 							pill_text,
 						);
 						if enabled
-							&& response
-								.on_hover_text(language.text("search-conversation"))
-								.clicked()
+							&& design::LazyHover::on_hover_text_with(response, || {
+								language.text("search-conversation")
+							})
+							.clicked()
 						{
 							if state.archives.is_some() {
 								commands.push(state.clear_archives());
@@ -3634,13 +3661,13 @@ impl MessagingUi {
 						// Narrow windows keep the member dialog for every conversation.
 						&& wide_members;
 					let (icon, label) = if !direct {
-						(icons::Icon::People, language.text("show-member-list"))
+						(icons::Icon::People, "show-member-list")
 					} else if show_members {
-						(icons::Icon::Profile, language.text("hide-user-profile"))
+						(icons::Icon::Profile, "hide-user-profile")
 					} else {
-						(icons::Icon::Profile, language.text("show-user-profile"))
+						(icons::Icon::Profile, "show-user-profile")
 					};
-					if icons::toggle(ui, icon, 32.0, show_members, &label).clicked() {
+					if icons::toggle(ui, icon, 32.0, show_members, label).clicked() {
 						if wide_members {
 							if self.minimal_mode {
 								self.minimal_members_override = Some(!show_members);
@@ -3655,13 +3682,7 @@ impl MessagingUi {
 					let pins_open = self.search.open && self.search.pins();
 					let pins = ui
 						.add_enabled_ui(state.can_search() || pins_open, |ui| {
-							icons::toggle(
-								ui,
-								icons::Icon::Pin,
-								32.0,
-								pins_open,
-								&language.text("pinned-messages"),
-							)
+							icons::toggle(ui, icons::Icon::Pin, 32.0, pins_open, "pinned-messages")
 						})
 						.inner;
 					if pins.clicked() {
@@ -3740,35 +3761,27 @@ impl MessagingUi {
 					if self
 						.power_modules
 						.is_enabled(model::PowerModuleId::DualChat)
-						&& let Some(c) = channel.as_ref().filter(|c| c.supports_text())
+						&& supports_text && let Some(channel_id) = state.selected
 					{
-						let split_active = self.split_view.channel_id() == Some(c.id);
+						let split_active = self.split_view.channel_id() == Some(channel_id);
 						let label = if split_active {
 							"Close Split view"
 						} else {
 							"Split view"
 						};
 						if split_view::header_split_button(ui, split_active, label).clicked() {
-							self.split_view.toggle_header(c.id, state.generation);
+							self.split_view.toggle_header(channel_id, state.generation);
 						}
 					}
-					if let Some(c) = channel
-						.as_ref()
-						.filter(|c| c.guild.is_some() && matches!(c.kind, 0 | 5 | 15 | 16))
-					{
-						let allowed = state.can_archive(c.id, model::archives::Kind::Public);
+					if let Some(channel_id) = archive_channel {
+						let allowed = state.can_archive(channel_id, model::archives::Kind::Public);
 						let archive = ui
 							.add_enabled_ui(allowed, |ui| {
-								icons::button(
-									ui,
-									icons::Icon::Thread,
-									32.0,
-									&language.text("threads"),
-								)
+								icons::button(ui, icons::Icon::Thread, 32.0, "threads")
 							})
 							.inner;
 						if archive.clicked() {
-							self.archive_parent = Some(c.id);
+							self.archive_parent = Some(channel_id);
 						}
 					}
 					let can_reload = state.selected.is_some_and(|id| {
@@ -3782,12 +3795,7 @@ impl MessagingUi {
 						&& !state.gateway_connected;
 					let reload = ui
 						.add_enabled_ui(can_reload || can_reconnect, |ui| {
-							icons::button(
-								ui,
-								icons::Icon::Reload,
-								32.0,
-								&language.text("reload-history"),
-							)
+							icons::button(ui, icons::Icon::Reload, 32.0, "reload-history")
 						})
 						.inner;
 					if reload.clicked() {
@@ -3821,22 +3829,18 @@ impl MessagingUi {
 						}
 					}
 				}
-				if let Some(channel) = state.selected.filter(|_| {
-					channel
-						.as_ref()
-						.is_some_and(|c| c.guild.is_none() && matches!(c.kind, 1 | 3))
-				}) {
+				if is_call_dm && let Some(channel) = state.selected {
 					self.voice_settings(ui, state.demo, state.voice.active.is_some());
 					self.call_button(ui, state, channel, commands);
 				}
+				let channel = state.selected.and_then(|id| state.channel(id));
 				ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
 					// Centre the name block in the fixed-height header even without a subtitle.
-					let name = channel.as_ref().map_or_else(
+					let name = channel.map_or_else(
 						|| language.text("direct-messages"),
 						|c| state.conversation_name(c).to_owned(),
 					);
 					let subtitle = channel
-						.as_ref()
 						.filter(|_| dm)
 						.and_then(|c| c.recipients.first())
 						.and_then(|user| {
@@ -3855,7 +3859,6 @@ impl MessagingUi {
 					// The "In a call" label beside the name already says it while we share the call.
 					let in_voice = !in_call
 						&& channel
-							.as_ref()
 							.filter(|_| dm)
 							.and_then(|channel| channel.recipients.first())
 							.is_some_and(|user| profiles::user_in_voice(state, user.id));
@@ -4003,19 +4006,33 @@ impl MessagingUi {
 		if self.upload_busy || self.image_share_requested.is_some() || !state.can_send(channel) {
 			return;
 		}
-		let modules = power_modules::config(ctx);
-		if modules.is_enabled(model::PowerModuleId::MentionEveryoneWarning)
+		if self
+			.power_modules
+			.is_enabled(model::PowerModuleId::MentionEveryoneWarning)
 			&& let Some(ch) = state.channel(channel)
 			&& ch.guild.is_some()
 			&& let Some(draft) = state.drafts.get(&channel)
-			&& markdown::contains_mass_mention(draft)
 		{
-			self.mention_everyone_confirm = Some(MentionEveryoneConfirm {
-				generation: state.generation,
-				channel,
-				channel_name: ch.name.clone(),
-			});
-			return;
+			let (effective, _) = model::message_options::content(draft);
+			let checked = if self
+				.power_modules
+				.is_enabled(model::PowerModuleId::TextReplace)
+			{
+				std::borrow::Cow::Owned(composer_tools::apply_text_replace(
+					effective,
+					&self.power_modules.text_replace_rules,
+				))
+			} else {
+				std::borrow::Cow::Borrowed(effective)
+			};
+			if markdown::contains_mass_mention(&checked) {
+				self.mention_everyone_confirm = Some(MentionEveryoneConfirm {
+					generation: state.generation,
+					channel,
+					channel_name: ch.name.clone(),
+				});
+				return;
+			}
 		}
 		self.submit_composer_confirmed(state, ctx, commands);
 	}
@@ -4045,7 +4062,7 @@ impl MessagingUi {
 				Some((state.generation, channel, assets, draft.to_owned()));
 			return;
 		}
-		let modules = power_modules::config(ctx);
+		let modules = std::sync::Arc::clone(&self.power_modules);
 		let clear_urls = modules.is_enabled(model::PowerModuleId::ClearUrls);
 		let silent_toggle_on = modules.is_enabled(model::PowerModuleId::SilentMessageToggle)
 			&& self.composer_tools.silent_mode;
@@ -4203,15 +4220,6 @@ impl MessagingUi {
 			&& !self.switcher_frame
 			&& !self.switcher.is_open()
 			&& ctx.memory(|memory| memory.top_modal_layer().is_none());
-		fn ime_updates_text(event: &egui::Event) -> bool {
-			match event {
-				egui::Event::Ime(
-					egui::ImeEvent::Preedit { text, .. } | egui::ImeEvent::Commit(text),
-				) => !text.is_empty(),
-				egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { .. }) => true,
-				_ => false,
-			}
-		}
 		if keyboard_enabled
 			&& self.editing.is_none()
 			&& !self.ime_active
@@ -4491,7 +4499,7 @@ impl MessagingUi {
 						ui,
 						icons::Icon::Close,
 						22.0,
-						&crate::i18n::translate("lib-ime-updates-text-cancel-edit"),
+						"lib-ime-updates-text-cancel-edit",
 					)
 					.clicked();
 					if unavailable
@@ -4530,7 +4538,7 @@ impl MessagingUi {
 						ui,
 						icons::Icon::Close,
 						22.0,
-						&crate::i18n::translate("lib-ime-updates-text-cancel-reply"),
+						"lib-ime-updates-text-cancel-reply",
 					)
 					.clicked()
 					{
@@ -4814,22 +4822,6 @@ impl MessagingUi {
 					.chords(model::KeybindAction::SendMessage)
 					.any(|chord| crate::keybinds::pressed_exact(i, chord))
 			});
-		let placeholder = state.channel(channel).map_or_else(
-			|| crate::i18n::translate("composer-placeholder"),
-			|c| {
-				if c.guild.is_some() {
-					crate::i18n::translate_args(
-						"composer-placeholder-channel",
-						&[("channel", &c.name)],
-					)
-				} else {
-					crate::i18n::translate_args(
-						"composer-placeholder-direct",
-						&[("name", state.conversation_name(c))],
-					)
-				}
-			},
-		);
 		let can_attach = !editing_here
 			&& self.slash_commands.active.is_none()
 			&& state.can_attach(channel)
@@ -4926,12 +4918,13 @@ impl MessagingUi {
                     let attach = if !editing_here && self.slash_commands.composer_badge(ui, state, &mut self.avatars) {
                         None
                     } else {
-                        Some(ui
-                            .add_enabled_ui(can_attach || can_create_poll, |ui| {
-                                icons::button(ui, icons::Icon::Attach, 28.0, &crate::i18n::translate("lib-ime-updates-text-attach-files"))
+                        Some(design::LazyHover::on_hover_text_with(
+                            ui.add_enabled_ui(can_attach || can_create_poll, |ui| {
+                                icons::button(ui, icons::Icon::Attach, 28.0, "lib-ime-updates-text-attach-files")
                             })
-                            .inner
-                            .on_hover_text(crate::i18n::translate("lib-ime-updates-text-choose-drop-or-paste-files-ctrl-cmd-option-v-up")))
+                            .inner,
+                            || crate::i18n::translate("lib-ime-updates-text-choose-drop-or-paste-files-ctrl-cmd-option-v-up"),
+                        ))
                     };
                     if !editing_here {
                         self.extensions.composer_menu(ui, state);
@@ -4972,7 +4965,13 @@ impl MessagingUi {
                                     ui,
                                     icons::Icon::Send,
                                     28.0,
-                                    &crate::i18n::translate_if_key(if editing_here { "lib-ime-updates-text-save-edit" } else if application_command { "lib-ime-updates-text-send-command" } else { "lib-ime-updates-text-send-message" }),
+                                    if editing_here {
+                                        "lib-ime-updates-text-save-edit"
+                                    } else if application_command {
+                                        "lib-ime-updates-text-send-command"
+                                    } else {
+                                        "lib-ime-updates-text-send-message"
+                                    },
                                 )
                             })
                             .inner;
@@ -5082,6 +5081,7 @@ impl MessagingUi {
                             }).response;
                         }
                         let composer_escape = keyboard_enabled
+                            && !self.scroll.holding()
                             && !self.ime_active
                             && !ime_this_frame
                             && !egui::Popup::is_any_open(ctx)
@@ -5257,8 +5257,24 @@ impl MessagingUi {
                                 // Multiline edits wrap their hint; a pre-laid galley keeps a
                                 // long channel name on one elided line.
                                 let hint = if draft.is_empty() {
+                                    let placeholder = state.channel(channel).map_or_else(
+                                        || crate::i18n::translate("composer-placeholder"),
+                                        |c| {
+                                            if c.guild.is_some() {
+                                                crate::i18n::translate_args(
+                                                    "composer-placeholder-channel",
+                                                    &[("channel", &c.name)],
+                                                )
+                                            } else {
+                                                crate::i18n::translate_args(
+                                                    "composer-placeholder-direct",
+                                                    &[("name", state.conversation_name(c))],
+                                                )
+                                            }
+                                        },
+                                    );
                                     let mut job = egui::text::LayoutJob::simple_singleline(
-                                        placeholder.clone(),
+                                        placeholder,
                                         egui::TextStyle::Body.resolve(ui.style()),
                                         ui.visuals().weak_text_color(),
                                     );
@@ -5950,6 +5966,7 @@ impl MessagingUi {
 		if *self.power_modules != config {
 			self.power_modules = std::sync::Arc::new(config);
 		}
+		self.sync_power_layout_modes();
 	}
 	/// Toggles a single native module and marks the configuration dirty for persistence.
 	pub fn set_power_module_enabled(&mut self, id: model::PowerModuleId, enabled: bool) {
@@ -5958,15 +5975,71 @@ impl MessagingUi {
 			next.set_enabled(id, enabled);
 			self.power_modules = std::sync::Arc::new(next);
 			self.power_modules_changed = true;
+			self.sync_power_layout_modes();
 		}
+	}
+	/// Synchronizes layout-mode runtime fields (`minimal_mode`, `voice_mode`, `server_columns`)
+	/// whenever their corresponding `PowerModulesConfig` settings change.
+	fn sync_power_layout_modes(&mut self) {
+		let next = (
+			self.power_modules
+				.is_enabled(model::PowerModuleId::MinimalMode),
+			self.power_modules
+				.is_enabled(model::PowerModuleId::VoiceMode),
+			self.power_modules
+				.is_enabled(model::PowerModuleId::ServerColumns),
+			model::clamp_server_columns(self.power_modules.server_columns),
+		);
+		let prev = self.synced_power_layout.unwrap_or((
+			false,
+			false,
+			false,
+			model::DEFAULT_SERVER_COLUMNS,
+		));
+		if next != prev {
+			if next.0 != prev.0 {
+				self.minimal_mode = next.0;
+			}
+			if next.1 != prev.1 {
+				self.voice_mode = next.1;
+			}
+			if next.2 != prev.2 || (next.2 && next.3 != prev.3) {
+				self.server_columns = if next.2 {
+					next.3
+				} else {
+					model::DEFAULT_SERVER_COLUMNS
+				};
+			}
+		}
+		self.synced_power_layout = Some(next);
+	}
+	/// Updates `voice_mode` and keeps `PowerModulesConfig` and `synced_power_layout` in sync.
+	pub(crate) fn set_voice_mode(&mut self, enabled: bool) {
+		self.voice_mode = enabled;
+		let mut next = (*self.power_modules).clone();
+		next.set_enabled(model::PowerModuleId::VoiceMode, enabled);
+		if next != *self.power_modules {
+			self.power_modules = std::sync::Arc::new(next);
+			self.power_modules_changed = true;
+		}
+		self.synced_power_layout = Some((
+			self.power_modules
+				.is_enabled(model::PowerModuleId::MinimalMode),
+			self.power_modules
+				.is_enabled(model::PowerModuleId::VoiceMode),
+			self.power_modules
+				.is_enabled(model::PowerModuleId::ServerColumns),
+			model::clamp_server_columns(self.power_modules.server_columns),
+		));
 	}
 	/// Takes the latest user-modified Modules & Tweaks configuration if it needs persistence.
 	pub fn take_power_modules_changed(&mut self) -> Option<model::PowerModulesConfig> {
 		std::mem::take(&mut self.power_modules_changed).then(|| (*self.power_modules).clone())
 	}
-	/// Publishes [`PowerModulesConfig`] and synchronizes saturation, reduced motion, and media animation.
+	/// Publishes [`PowerModulesConfig`] and synchronizes saturation, reduced motion, layout modes, and media animation.
 	pub(crate) fn sync_power_modules_runtime(&mut self, ctx: &egui::Context) {
 		power_modules::publish(ctx, &self.power_modules);
+		self.sync_power_layout_modes();
 		let next_saturation = self.power_modules.saturation_percent;
 		if design::saturation_percent() != next_saturation {
 			design::set_saturation_percent(next_saturation);
@@ -6089,11 +6162,6 @@ impl MessagingUi {
 				.collect();
 		}
 		crate::scroll::apply_preferences(ui.ctx(), self.reading_preferences);
-		let diagnostics_chords: Vec<model::KeyChord> = self
-			.keybinds
-			.chords(model::KeybindAction::CopyIssueDiagnostics)
-			.cloned()
-			.collect();
 		// Text entry only suppresses plain chords; an F-key or modified chord keeps working.
 		let diagnostics_typing = ui.ctx().egui_wants_keyboard_input()
 			|| ui.input(|input| {
@@ -6113,9 +6181,12 @@ impl MessagingUi {
 					& (model::keybinds::PRIMARY | model::keybinds::CTRL | model::keybinds::ALT)
 					!= 0 || !diagnostics_typing
 		};
-		if self.keybind_capture.is_none()
+		let copy_diagnostics = self.keybind_capture.is_none()
 			&& !self.ime_active
-			&& diagnostics_chords.iter().any(&diagnostics_allowed)
+			&& self
+				.keybinds
+				.chords(model::KeybindAction::CopyIssueDiagnostics)
+				.any(&diagnostics_allowed)
 			&& ui.input(|input| {
 				input.focused
 					&& !input
@@ -6123,11 +6194,12 @@ impl MessagingUi {
 						.iter()
 						.any(|event| matches!(event, egui::Event::Ime(_)))
 			}) && ui.input_mut(|input| {
-			diagnostics_chords
-				.iter()
+			self.keybinds
+				.chords(model::KeybindAction::CopyIssueDiagnostics)
 				.filter(|chord| diagnostics_allowed(chord))
 				.any(|chord| crate::keybinds::pressed_exact(input, chord))
-		}) {
+		});
+		if copy_diagnostics {
 			self.copy_diagnostic_info(ui.ctx());
 		}
 		crate::i18n::set_current(self.language);
@@ -6196,6 +6268,7 @@ impl MessagingUi {
 		if self.timeline.show_fullscreen_video(ui.ctx(), state) {
 			ui.painter()
 				.rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
+			self.show_voice_popout(ui.ctx(), state, &mut commands);
 			return commands;
 		}
 		self.profile.disarm();
@@ -6242,6 +6315,8 @@ impl MessagingUi {
 		if self.server_settings.is_open() {
 			self.extensions.stop_theme_preview(&ctx);
 			if self.profile.open_user().is_some()
+				&& ctx.memory(|m| m.top_modal_layer().is_none())
+				&& !egui::Popup::is_any_open(&ctx)
 				&& ctx
 					.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 			{
@@ -6287,8 +6362,6 @@ impl MessagingUi {
 			}
 		}
 		self.show_view_as_role_banner(ui, state);
-		// Foreground confirmation handles Escape before background search/archive shortcuts.
-		self.confirm_friend_removal(&ctx, state, &mut commands);
 		if let Some(link) = self
 			.timeline
 			.opening
@@ -6781,20 +6854,12 @@ impl MessagingUi {
 			&& state.can_search()
 			&& ctx.memory(|memory| memory.top_modal_layer().is_none())
 			&& !egui::Popup::is_any_open(&ctx)
-			&& ctx.input(|input| {
-				input.focused
-					&& !input.events.iter().any(|event| match event {
-						egui::Event::Ime(
-							egui::ImeEvent::Preedit { text, .. } | egui::ImeEvent::Commit(text),
-						) => !text.is_empty(),
-						egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { .. }) => true,
-						_ => false,
-					})
-			}) && ctx.input_mut(|input| {
-			self.keybinds
-				.chords(model::KeybindAction::SearchConversation)
-				.any(|chord| crate::keybinds::pressed_exact(input, chord))
-		}) && let Some(channel) = state.selected
+			&& ctx.input(|input| input.focused && !input.events.iter().any(ime_updates_text))
+			&& ctx.input_mut(|input| {
+				self.keybinds
+					.chords(model::KeybindAction::SearchConversation)
+					.any(|chord| crate::keybinds::pressed_exact(input, chord))
+			}) && let Some(channel) = state.selected
 		{
 			self.search.focus_conversation(channel, state);
 		}
@@ -7168,6 +7233,7 @@ impl MessagingUi {
 					};
 					let allow_escape =
 						!had_popup
+							&& !self.scroll.holding()
 							&& !settings_open && !self.switcher_frame
 							&& !self.switcher.is_open()
 							&& !self.ime_active && !self.search.open
@@ -7241,16 +7307,15 @@ impl MessagingUi {
 						),
 					);
 				}
-				let notices: Vec<String> = [
+				let notices: Vec<&str> = [
 					match state.freshness {
 						Freshness::Fresh | Freshness::Loading => None,
 						Freshness::Stale => Some("Cached history · awaiting sync"),
 						Freshness::Unavailable => Some("Conversation unavailable"),
-					}
-					.map(str::to_owned),
-					state.read_state.status(channel).map(str::to_owned),
+					},
+					state.read_state.status(channel),
 					(state.archived_thread.is_some() && state.archived_thread == state.selected)
-						.then(|| "Opened from archive".to_owned()),
+						.then_some("Opened from archive"),
 				]
 				.into_iter()
 				.flatten()
@@ -7292,18 +7357,24 @@ impl MessagingUi {
 						self.timeline.extension_actions = self.extensions.message_actions();
 						self.timeline.quick_reactions =
 							Some(self.reaction_picker.quick_reactions(state));
-						let mut seen = std::collections::BTreeSet::new();
-						let author_lookup: Vec<_> = state
-							.timeline
-							.iter()
-							.rev()
-							.filter(|message| !message.author.webhook)
-							.map(|message| message.author.id)
-							.filter(|id| seen.insert(*id))
-							.take(client_core::member_search::LIMIT)
-							.collect();
-						if let Some(command) = state.request_author_members(&author_lookup) {
-							commands.push(command);
+						if !state.demo
+							&& state.gateway_connected
+							&& state.channel(channel).is_some_and(|c| c.guild.is_some())
+							&& state.can_view(channel)
+						{
+							let mut seen = std::collections::BTreeSet::new();
+							let author_lookup: Vec<_> = state
+								.timeline
+								.iter()
+								.rev()
+								.filter(|message| !message.author.webhook)
+								.map(|message| message.author.id)
+								.filter(|id| seen.insert(*id))
+								.take(client_core::member_search::LIMIT)
+								.collect();
+							if let Some(command) = state.request_author_members(&author_lookup) {
+								commands.push(command);
+							}
 						}
 						self.timeline.sync_bookmarks(
 							self.inbox.bookmarked_ids(),
@@ -7979,6 +8050,10 @@ impl MessagingUi {
 		} else {
 			self.profile_link = None;
 		}
+		// Foreground dialogs opened from profile cards or the account menu render after the
+		// profile modal so they sit above `user-profile-full` and stay reachable in Voice Mode.
+		self.confirm_friend_removal(&ctx, state, &mut commands);
+		self.show_custom_status_editor(&ctx, state);
 
 		if let Some(image) = &self.profile_image
 			&& (image.generation != state.generation
@@ -8222,8 +8297,26 @@ impl MessagingUi {
 			&& self
 				.power_modules
 				.is_enabled(model::PowerModuleId::MessageLoggerPersist);
+		let message_logger_modal_id = egui::Id::unique("message-logger-modal");
+		let message_logger_shortcut_allowed = if self.message_logger_modal.open {
+			ctx.memory(|m| {
+				m.top_modal_layer()
+					.is_none_or(|top| top.id == message_logger_modal_id)
+			})
+		} else {
+			!had_modal && ctx.memory(|m| m.top_modal_layer().is_none())
+		};
 		if message_logger_on
 			&& self.keybind_capture.is_none()
+			&& !settings_open
+			&& !self.settings.open
+			&& !self.server_settings.is_open()
+			&& !self.ime_active
+			&& message_logger_shortcut_allowed
+			&& !had_popup
+			&& !egui::Popup::is_any_open(&ctx)
+			&& !self.switcher.is_open()
+			&& !self.setup_pending
 			&& ctx.input_mut(|input| {
 				input.consume_key(
 					egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -8359,6 +8452,16 @@ impl MessagingUi {
 			|| self.reaction_picker.is_open()
 			|| self.timestamp_picker.is_open()
 			|| self.scroll.holding()
+	}
+}
+
+fn ime_updates_text(event: &egui::Event) -> bool {
+	match event {
+		egui::Event::Ime(egui::ImeEvent::Preedit { text, .. } | egui::ImeEvent::Commit(text)) => {
+			!text.is_empty()
+		}
+		egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { .. }) => true,
+		_ => false,
 	}
 }
 
@@ -12654,6 +12757,400 @@ mod composer_tests {
 			assert!(silent, "each split chunk preserves silent toggle");
 			assert!(body.chars().count() <= MAX_CONTENT);
 		}
+	}
+
+	#[test]
+	fn builtin_slash_respects_oversized_upload_and_mention_everyone_and_silent_mode() {
+		// 1. /shrug with an oversized attachment must NOT emit Command::Send.
+		let ctx = egui::Context::default();
+		let mut state = edit_state();
+		state.demo = false;
+		state.drafts.insert(Id(10), "/shrug ".into());
+		let mut view = MessagingUi {
+			focus_switched_composer: true,
+			attachment: Some(("oversized.bin".into(), 500 * 1024 * 1024 + 1)),
+			..Default::default()
+		};
+		for _ in 0..2 {
+			edit_frame(&ctx, &mut view, &mut state, vec![]);
+		}
+		let commands = edit_frame(
+			&ctx,
+			&mut view,
+			&mut state,
+			vec![edit_key(egui::Key::Enter)],
+		);
+		assert!(
+			!commands.iter().any(|c| matches!(c, Command::Send { .. })),
+			"/shrug with oversized attachment must not emit Command::Send"
+		);
+
+		// 2. /shrug @everyone with MentionEveryoneWarning opens mention_everyone_confirm.
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let channel = state.selected.expect("demo guild channel selected");
+		assert!(state.channel(channel).unwrap().guild.is_some());
+		state.drafts.insert(channel, "/shrug @everyone".into());
+		let mut view = MessagingUi {
+			focus_switched_composer: true,
+			..Default::default()
+		};
+		view.set_power_module_enabled(model::PowerModuleId::MentionEveryoneWarning, true);
+		power_modules::publish(&ctx, &view.power_modules);
+		for _ in 0..2 {
+			edit_frame(&ctx, &mut view, &mut state, vec![]);
+		}
+		let commands = edit_frame(
+			&ctx,
+			&mut view,
+			&mut state,
+			vec![edit_key(egui::Key::Enter)],
+		);
+		assert!(
+			view.mention_everyone_confirm.is_some(),
+			"/shrug @everyone with MentionEveryoneWarning must open mention_everyone_confirm"
+		);
+		assert!(
+			!commands.iter().any(|c| matches!(c, Command::Send { .. })),
+			"/shrug @everyone must not send before confirmation"
+		);
+
+		// 3. /me hello with SilentMessageToggle active emits "@silent *hello*".
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let channel = state.selected.expect("demo channel selected");
+		state.drafts.insert(channel, "/me hello".into());
+		let mut view = MessagingUi {
+			focus_switched_composer: true,
+			..Default::default()
+		};
+		view.set_power_module_enabled(model::PowerModuleId::SilentMessageToggle, true);
+		view.composer_tools.silent_mode = true;
+		power_modules::publish(&ctx, &view.power_modules);
+		for _ in 0..2 {
+			edit_frame(&ctx, &mut view, &mut state, vec![]);
+		}
+		let commands = edit_frame(
+			&ctx,
+			&mut view,
+			&mut state,
+			vec![edit_key(egui::Key::Enter)],
+		);
+		assert!(
+			commands.iter().any(
+				|c| matches!(c, Command::Send { content, .. } if content == "@silent *hello*")
+			),
+			"/me hello with SilentMessageToggle active must emit \"@silent *hello*\""
+		);
+	}
+
+	#[test]
+	fn text_replace_to_everyone_triggers_mention_everyone_confirm() {
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let channel = state.selected.expect("demo guild channel selected");
+		assert!(state.channel(channel).unwrap().guild.is_some());
+
+		let mut cfg = model::PowerModulesConfig::default();
+		cfg.set_enabled(model::PowerModuleId::TextReplace, true);
+		cfg.set_enabled(model::PowerModuleId::MentionEveryoneWarning, true);
+		cfg.text_replace_rules
+			.push(("pingall".into(), "@everyone".into()));
+		let mut view = MessagingUi::default();
+		view.set_power_modules(cfg);
+		power_modules::publish(&ctx, &view.power_modules);
+		state.drafts.insert(channel, "pingall".into());
+
+		let mut commands = Vec::new();
+		view.submit_composer(&mut state, &ctx, &mut commands);
+		assert!(
+			view.mention_everyone_confirm.is_some(),
+			"TextReplace expanding to @everyone must open mention_everyone_confirm"
+		);
+		assert!(
+			commands.is_empty(),
+			"TextReplace expanding to @everyone must not send immediately"
+		);
+	}
+
+	#[test]
+	fn autoscroll_escape_cancels_autoscroll_without_destroying_active_edit() {
+		let ctx = egui::Context::default();
+		let mut state = edit_state();
+		let mut view = MessagingUi {
+			editing: Some((Id(10), Id(20), "Keep this edit".into())),
+			..Default::default()
+		};
+		view.reading_preferences.show_members = false;
+		view.reading_preferences.show_members_dms = false;
+
+		let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+		let run_frame = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(screen),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			);
+			output.drop_without_applying_deltas();
+		};
+
+		for _ in 0..2 {
+			run_frame(&mut view, &mut state, vec![]);
+		}
+		assert!(view.has_edit());
+		assert!(
+			ctx.memory(|m| m.focused().is_some()),
+			"active edit composer must hold focus"
+		);
+
+		// Press and release middle button inside the timeline scroll area to latch autoscroll.
+		let origin = egui::pos2(600.0, 300.0);
+		view.scroll.middle(scroll::Middle {
+			pressed: Some(origin),
+			down: true,
+		});
+		run_frame(
+			&mut view,
+			&mut state,
+			vec![egui::Event::PointerMoved(origin)],
+		);
+		assert!(view.scroll.holding(), "middle press must start autoscroll");
+
+		view.scroll.middle(scroll::Middle {
+			pressed: None,
+			down: false,
+		});
+		run_frame(
+			&mut view,
+			&mut state,
+			vec![egui::Event::PointerMoved(origin)],
+		);
+		assert!(
+			view.scroll.holding(),
+			"middle release inside dead zone must latch autoscroll"
+		);
+		assert!(view.has_edit());
+
+		// Escape must cancel latched autoscroll without destroying the active message edit.
+		run_frame(&mut view, &mut state, vec![edit_key(egui::Key::Escape)]);
+		assert!(
+			!view.scroll.holding(),
+			"Escape must cancel latched autoscroll"
+		);
+		assert!(
+			view.has_edit(),
+			"Escape cancelling autoscroll must preserve the active message edit"
+		);
+	}
+
+	#[test]
+	fn emoji_picker_does_not_steal_escape_from_foreground_modal_and_ctrl_shift_l_respects_settings()
+	{
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		let mut view = MessagingUi::default();
+		view.set_power_module_enabled(model::PowerModuleId::MessageLogger, true);
+		view.preview_emoji_picker();
+		view.message_logger_modal.open_all();
+
+		let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+		let run_frame = |view: &mut MessagingUi,
+		                 state: &mut State,
+		                 _modifiers: egui::Modifiers,
+		                 events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(screen),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			);
+			output.drop_without_applying_deltas();
+		};
+
+		for _ in 0..2 {
+			run_frame(&mut view, &mut state, egui::Modifiers::NONE, vec![]);
+		}
+		assert!(view.emoji_picker.is_open());
+		assert!(view.message_logger_modal.open);
+
+		// 1. Escape closes the foreground message_logger_modal while keeping emoji_picker open.
+		run_frame(
+			&mut view,
+			&mut state,
+			egui::Modifiers::NONE,
+			vec![edit_key(egui::Key::Escape)],
+		);
+		assert!(
+			!view.message_logger_modal.open,
+			"Escape must close the foreground message_logger_modal"
+		);
+		assert!(
+			view.emoji_picker.is_open(),
+			"emoji_picker must not steal Escape from a foreground modal"
+		);
+
+		// 2. Ctrl+Shift+L while settings.open must NOT open message_logger_modal.
+		view.settings.open = true;
+		view.message_logger_modal.close();
+		run_frame(&mut view, &mut state, egui::Modifiers::NONE, vec![]);
+		let shortcut_mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+		run_frame(
+			&mut view,
+			&mut state,
+			shortcut_mods,
+			vec![egui::Event::Key {
+				key: egui::Key::L,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: shortcut_mods,
+			}],
+		);
+		assert!(
+			!view.message_logger_modal.open,
+			"Ctrl+Shift+L while settings.open must not open message_logger_modal"
+		);
+	}
+
+	#[test]
+	fn fullscreen_inline_video_does_not_leave_voice_popout_state_desynced() {
+		fn shape_contains_text(shape: &egui::Shape, needle: &str) -> bool {
+			match shape {
+				egui::Shape::Text(text) => text.galley.text().contains(needle),
+				egui::Shape::Vec(children) => children
+					.iter()
+					.any(|child| shape_contains_text(child, needle)),
+				_ => false,
+			}
+		}
+
+		let ctx = egui::Context::default();
+		ctx.enable_accesskit();
+		design::apply(&ctx);
+
+		let mut state = test_support::voice_demo_state();
+		let text_channel = Id(20);
+		let _ = state.select(text_channel);
+		let mut message = test_support::message(9050, text_channel);
+		let attachment = model::Attachment {
+			id: Id(9051),
+			filename: "clip.mp4".into(),
+			description: None,
+			content_type: Some("video/mp4".into()),
+			size: 1024,
+			spoiler: false,
+			duration_ms: Some(15_000),
+			waveform: Vec::new(),
+			media: model::EmbedMedia {
+				width: 640,
+				height: 360,
+				..Default::default()
+			},
+		};
+		let message_id = message.id;
+		message.attachments = vec![attachment.clone()];
+		state.timeline.insert(message, true, false).unwrap();
+
+		let mut view = MessagingUi {
+			voice_available: true,
+			voice_pip_corner: PipCorner::TopRight,
+			..Default::default()
+		};
+
+		let run = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1200.0, 800.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			)
+		};
+
+		// Settle initial channel selection so the channel-switch reset does not stop playback,
+		// then activate the paused inline video and click its Fullscreen control.
+		run(&mut view, &mut state, vec![]).drop_without_applying_deltas();
+		view.timeline.video.active = Some((text_channel, message_id, attachment));
+		view.timeline.video.state = VideoState::Paused;
+		run(&mut view, &mut state, vec![]).drop_without_applying_deltas();
+		let output = run(&mut view, &mut state, vec![]);
+		let fullscreen_pos = output
+			.platform_output
+			.accesskit_update
+			.as_ref()
+			.and_then(|update| {
+				update.nodes.iter().find_map(|(_, node)| {
+					(node.label() == Some("Fullscreen"))
+						.then(|| node.bounds())
+						.flatten()
+						.map(|bounds| {
+							egui::pos2(
+								((bounds.x0 + bounds.x1) * 0.5) as f32,
+								((bounds.y0 + bounds.y1) * 0.5) as f32,
+							)
+						})
+				})
+			})
+			.expect("paused inline video must expose Fullscreen control");
+		output.drop_without_applying_deltas();
+
+		for pressed in [true, false] {
+			run(
+				&mut view,
+				&mut state,
+				vec![
+					egui::Event::PointerMoved(fullscreen_pos),
+					egui::Event::PointerButton {
+						pos: fullscreen_pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			)
+			.drop_without_applying_deltas();
+		}
+		assert!(
+			view.timeline.video.is_fullscreen(),
+			"inline video must be in fullscreen mode"
+		);
+
+		view.open_voice_popout();
+		assert!(view.voice_popout_open);
+
+		// Allow headless egui's EmbeddedWindow fallback one sizing pass before inspecting shapes.
+		run(&mut view, &mut state, vec![]).drop_without_applying_deltas();
+		let output = run(&mut view, &mut state, vec![]);
+		let popout_id = egui::ViewportId::from_hash_of("mashcord-voice-popout");
+		let popout_rendered = output.viewport_output.contains_key(&popout_id)
+			|| output
+				.shapes
+				.iter()
+				.any(|clipped| shape_contains_text(&clipped.shape, "Re-attach"));
+		output.drop_without_applying_deltas();
+
+		assert!(
+			popout_rendered || !view.voice_popout_open,
+			"fullscreen inline video must either keep rendering the voice pop-out viewport or close voice_popout_open"
+		);
 	}
 }
 

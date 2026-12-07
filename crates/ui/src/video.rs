@@ -173,6 +173,52 @@ impl VideoUi {
 					&response, attachment, download, opening, demo,
 				);
 			});
+		// Fullscreen keyboard shortcuts (Space play/pause, Left/Right seek ±5s, M mute)
+		// when no popup menu is open (fullscreen video has no text inputs; Space/Left/Right
+		// defer to focused overlay controls).
+		if self.is_fullscreen() && !egui::Popup::is_any_open(ctx) {
+			let can_seek = self.duration.is_finite()
+				&& self.duration > 0.0
+				&& matches!(self.state, VideoState::Playing | VideoState::Paused);
+			let (space, left, right, mute_key) = ctx.input_mut(|i| {
+				let space = !self.controls_focused
+					&& i.consume_key(egui::Modifiers::NONE, egui::Key::Space);
+				let left = !self.controls_focused
+					&& can_seek && i
+					.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+				let right = !self.controls_focused
+					&& can_seek && i
+					.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+				let mute_key = i.consume_key(egui::Modifiers::NONE, egui::Key::M);
+				(space, left, right, mute_key)
+			});
+			if space {
+				self.toggle(message, attachment, self.state);
+			}
+			if left || right {
+				let base = if self.position.is_finite() {
+					self.position
+				} else {
+					0.0
+				};
+				let delta = if right { 5.0 } else { -5.0 };
+				let next = (base + delta).clamp(0.0, self.duration);
+				self.position = next;
+				self.command = Some(VideoCommand::Seek(next));
+			}
+			if mute_key {
+				if self.volume <= 0.0 {
+					self.volume = self
+						.unmuted_volume
+						.filter(|v| v.is_finite() && *v > 0.0)
+						.unwrap_or(1.0);
+				} else {
+					self.unmuted_volume = Some(self.volume);
+					self.volume = 0.0;
+				}
+				self.command = Some(VideoCommand::Volume(self.volume));
+			}
+		}
 		// The shared link confirmation is drawn before the timeline. Leave the video
 		// overlay when opening an original so that confirmation remains visible.
 		if overlay.should_close() || opening.is_some() {
@@ -230,7 +276,11 @@ impl VideoUi {
 	}
 	/// Shows a frame the desktop already uploaded (and converted) on the GPU.
 	pub fn show_frame(&mut self, texture: egui::load::SizedTexture) -> bool {
-		if self.active.is_none() || texture.size.x <= 0.0 || texture.size.y <= 0.0 {
+		if self.active.is_none()
+			|| !texture.size.is_finite()
+			|| texture.size.x <= 0.0
+			|| texture.size.y <= 0.0
+		{
 			return false;
 		}
 		self.texture = Some(texture);
@@ -294,7 +344,9 @@ impl VideoUi {
 		let bytes = rgba.len();
 		// Reinserting refreshes recency; eviction below drops textures (GPU freed).
 		self.evict_poster(&id);
-		while self.poster_bytes + bytes > POSTER_BUDGET || self.posters.len() >= POSTER_MAX {
+		while self.poster_bytes.saturating_add(bytes) > POSTER_BUDGET
+			|| self.posters.len() >= POSTER_MAX
+		{
 			let Some(oldest) = self.poster_order.pop_front() else {
 				break;
 			};
@@ -412,7 +464,7 @@ impl VideoUi {
 		}
 		if let Some(texture) = self.texture.filter(|_| active) {
 			let size = texture.size;
-			if size.x > 0.0 && size.y > 0.0 {
+			if size.is_finite() && size.x > 0.0 && size.y > 0.0 {
 				let image_rect = crate::design::fit_rect(stage, size);
 				egui::Image::new(egui::load::SizedTexture::new(texture.id, image_rect.size()))
 					.corner_radius(CORNER)
@@ -500,26 +552,31 @@ impl VideoUi {
 			}
 		}
 		if let VideoState::Failed(error) = state {
+			let text_top = (center.y + 38.0).min(stage.bottom());
+			let text_bottom =
+				(stage.bottom() - if show_controls { BAR_HEIGHT } else { 4.0 }).max(text_top);
 			let text_rect = egui::Rect::from_min_max(
-				egui::pos2(stage.left() + 12.0, center.y + 38.0),
-				egui::pos2(stage.right() - 12.0, stage.bottom()),
+				egui::pos2(stage.left() + 12.0, text_top),
+				egui::pos2((stage.right() - 12.0).max(stage.left() + 12.0), text_bottom),
 			);
-			ui.scope_builder(
-				egui::UiBuilder::new()
-					.max_rect(text_rect)
-					.layout(egui::Layout::top_down(egui::Align::Center)),
-				|ui| {
-					ui.add(
-						egui::Label::new(
-							egui::RichText::new(error)
-								.size(12.0)
-								.color(egui::Color32::from_white_alpha(230)),
+			if text_rect.height() >= 14.0 && text_rect.width() >= 24.0 {
+				ui.scope_builder(
+					egui::UiBuilder::new()
+						.max_rect(text_rect)
+						.layout(egui::Layout::top_down(egui::Align::Center)),
+					|ui| {
+						ui.add(
+							egui::Label::new(
+								egui::RichText::new(error)
+									.size(12.0)
+									.color(egui::Color32::from_white_alpha(230)),
+							)
+							.wrap(),
 						)
-						.wrap(),
-					)
-					.on_hover_text(error);
-				},
-			);
+						.on_hover_text(error);
+					},
+				);
+			}
 		}
 		if (show_controls && state != VideoState::Playing) || (!active && hovered) {
 			let font = egui::FontId::proportional(12.0);
@@ -856,12 +913,24 @@ impl VideoUi {
 			egui::pos2(stage.left() + 8.0, stage.top() + 8.0),
 			egui::vec2((stage.width() - 16.0).max(0.0), 28.0),
 		);
+		let mut exit_fullscreen_clicked = false;
 		ui.scope_builder(
 			egui::UiBuilder::new()
 				.max_rect(overlay)
 				.layout(egui::Layout::right_to_left(egui::Align::Min)),
 			|ui| {
 				ui.spacing_mut().item_spacing.x = 6.0;
+				if fullscreen
+					&& crate::attachments::glass_button(
+						ui,
+						crate::icons::Icon::Close,
+						28.0,
+						"Exit fullscreen (Esc)",
+					)
+					.clicked()
+				{
+					exit_fullscreen_clicked = true;
+				}
 				let idle = !demo && !download.busy();
 				if ui
 					.add_enabled_ui(idle, |ui| {
@@ -899,6 +968,9 @@ impl VideoUi {
 				}
 			},
 		);
+		if exit_fullscreen_clicked {
+			self.exit_fullscreen();
+		}
 		if response.has_focus() {
 			ui.painter().rect_stroke(
 				stage,
@@ -960,6 +1032,16 @@ fn track(
 	fill: egui::Color32,
 	label: &str,
 ) -> Track {
+	let max = if max.is_finite() && max > 0.0 {
+		max
+	} else {
+		1.0
+	};
+	let value = if value.is_finite() {
+		value.clamp(0.0, max)
+	} else {
+		0.0
+	};
 	let response = ui.interact(
 		rect,
 		id,
@@ -1171,7 +1253,11 @@ fn glyph_exit_fullscreen(painter: &egui::Painter, rect: egui::Rect, color: egui:
 }
 
 fn timestamp(seconds: f64) -> String {
-	let seconds = seconds.max(0.0) as u64;
+	let seconds = if seconds.is_finite() && seconds > 0.0 {
+		seconds as u64
+	} else {
+		0
+	};
 	format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
@@ -1415,5 +1501,113 @@ mod tests {
 		video.set_playback_speed(f32::NAN);
 		assert_eq!(video.playback_speed, 1.0);
 		assert!(matches!(video.command.take(), Some(VideoCommand::Speed(s)) if s == 1.0));
+	}
+
+	#[test]
+	fn accept_poster_deduplicates_bytes_and_fullscreen_m_mute_works_when_control_focused() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut video = VideoUi::default();
+
+		// 1. Duplicate accept_poster(Id(3)) updates keep poster_bytes exact and bounded.
+		let small = vec![7u8; 64 * 64 * 4];
+		let medium = vec![9u8; 128 * 128 * 4];
+		assert!(video.accept_poster(&ctx, Id(3), 64, 64, &small));
+		assert!(video.accept_poster(&ctx, Id(3), 128, 128, &medium));
+		assert!(video.accept_poster(&ctx, Id(3), 64, 64, &small));
+		let actual: usize = video.posters.values().map(|(_, bytes)| *bytes).sum();
+		assert_eq!(video.poster_bytes, actual);
+		assert!(video.poster_bytes <= POSTER_BUDGET);
+		assert_eq!(video.posters.len(), 1);
+		assert_eq!(video.poster_order.len(), 1);
+
+		// 2. Pressing Key::M in fullscreen while an overlay control has keyboard focus
+		//    must still toggle mute instead of being blocked by egui_wants_keyboard_input().
+		let message = test_support::message(1, Id(2));
+		let attachment = Attachment {
+			id: Id(3),
+			filename: "clip.mp4".into(),
+			description: None,
+			content_type: Some("video/mp4".into()),
+			size: 128,
+			media: model::EmbedMedia {
+				width: 1280,
+				height: 720,
+				..Default::default()
+			},
+			spoiler: false,
+			duration_ms: Some(20_000),
+			waveform: Vec::new(),
+		};
+		video.active = Some((message.channel, message.id, attachment.clone()));
+		video.state = VideoState::Paused;
+		video.duration = 20.0;
+		video.volume = 0.8;
+		video.fullscreen = Some((ctx.clone(), false, egui::Id::unique("video-test-return")));
+		let mut download = crate::attachments::DownloadUi::default();
+		let mut opening = None;
+
+		let mut frame_fullscreen = |video: &mut VideoUi, key: Option<egui::Key>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(800.0, 600.0),
+					)),
+					focused: true,
+					events: key
+						.into_iter()
+						.map(|key| egui::Event::Key {
+							key,
+							physical_key: None,
+							pressed: true,
+							repeat: false,
+							modifiers: egui::Modifiers::NONE,
+						})
+						.collect(),
+					..Default::default()
+				},
+				|ui| {
+					video.show_fullscreen(
+						ui.ctx(),
+						&message,
+						&attachment,
+						&mut download,
+						&mut opening,
+						false,
+					);
+				},
+			)
+			.drop_without_applying_deltas();
+		};
+
+		frame_fullscreen(&mut video, None);
+		for _ in 0..4 {
+			if video.controls_focused {
+				break;
+			}
+			frame_fullscreen(&mut video, Some(egui::Key::Tab));
+		}
+		assert!(
+			video.controls_focused,
+			"expected a fullscreen video overlay control to hold keyboard focus"
+		);
+		video.command = None;
+
+		frame_fullscreen(&mut video, Some(egui::Key::M));
+		assert_eq!(
+			video.volume, 0.0,
+			"Key::M in fullscreen must mute even when an overlay control has keyboard focus"
+		);
+		assert!(matches!(
+			video.command.take(),
+			Some(VideoCommand::Volume(v)) if v == 0.0
+		));
+
+		frame_fullscreen(&mut video, Some(egui::Key::M));
+		assert!(
+			(video.volume - 0.8).abs() < 1e-4,
+			"second Key::M in fullscreen must restore previous volume"
+		);
 	}
 }

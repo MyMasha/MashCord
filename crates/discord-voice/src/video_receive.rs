@@ -412,9 +412,14 @@ impl Receivers {
 		}
 		if let Some(entry) = self.sources.iter_mut().find(|(s, _, _)| *s == ssrc) {
 			if entry.1 != user {
+				let previous = entry.1;
 				entry.1 = user;
 				entry.2 = Source::default();
 				self.rtx.retain(|(_, media)| *media != ssrc);
+				if !self.sources.iter().any(|(_, owner, _)| *owner == previous) {
+					self.awaiting_keyframe.retain(|u| *u != previous);
+				}
+				self.require_keyframe(user);
 			}
 			return Ok(());
 		}
@@ -1256,7 +1261,9 @@ impl Worker {
 		}
 		self.serial = self.serial.wrapping_add(1);
 		let serial = self.serial;
-		let decoder = participant.decoder.as_mut().expect("decoder inserted");
+		let Some(decoder) = participant.decoder.as_mut() else {
+			return;
+		};
 		let hardware = !matches!(decoder.backend, Backend::Software(_));
 		// Parameter-only inputs produce no software picture. Keep them out of the
 		// picture FIFO while retaining entries for slices buffered by the decoder.
@@ -1281,6 +1288,9 @@ impl Worker {
 			|| decoder.backend.decode_timed(&frame.data, scratch, serial),
 			std::thread::sleep,
 		) else {
+			if picture_input && let Ok(mut timing) = decoder.timing.lock() {
+				let _ = timing.take(serial);
+			}
 			return;
 		};
 		let (width, height) = match result {
@@ -1289,6 +1299,9 @@ impl Worker {
 			Err(DecodeError::Busy) => {
 				// The retry budget expired: keep the decoder and its hardware path,
 				// and skip predictions until the requested keyframe arrives.
+				if picture_input && let Ok(mut timing) = decoder.timing.lock() {
+					let _ = timing.take(serial);
+				}
 				counters.stale.fetch_add(1, Ordering::Relaxed);
 				participant.mark_broken(user, lost);
 				return;

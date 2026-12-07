@@ -99,6 +99,14 @@ pub(crate) fn text(value: &str, limit: usize) -> String {
 		.collect()
 }
 
+/// Strip all control characters after bounded UTF-8 truncation (for single-line fields).
+pub(crate) fn single_line(value: &str, limit: usize) -> String {
+	text(value, limit)
+		.chars()
+		.filter(|c| !c.is_control())
+		.collect()
+}
+
 fn asset_hash(value: &Option<String>) -> Option<String> {
 	value
 		.as_ref()
@@ -164,19 +172,11 @@ fn message_detail(message: &model::Message) -> MessageDetailSnapshot {
 			detail.attachments_truncated = true;
 			continue;
 		}
-		let filename: String = text(&attachment.filename, 256)
-			.chars()
-			.filter(|c| !c.is_control())
-			.collect();
+		let filename = single_line(&attachment.filename, 256);
 		let content_type = attachment
 			.content_type
 			.as_deref()
-			.map(|s| {
-				text(s, 128)
-					.chars()
-					.filter(|c| !c.is_control())
-					.collect::<String>()
-			})
+			.map(|s| single_line(s, 128))
 			.filter(|s| !s.is_empty());
 		if !push(
 			&mut detail.attachments,
@@ -369,10 +369,7 @@ pub fn snapshot(
 			.map(|profile| OwnProfileSnapshot {
 				display_name: profile.global_name.as_deref().map(name),
 				bio: text(&profile.bio, 2048),
-				pronouns: text(&profile.pronouns, 256)
-					.chars()
-					.filter(|c| !c.is_control())
-					.collect(),
+				pronouns: single_line(&profile.pronouns, 256),
 			});
 		app.account_profile = Some(AccountProfileSnapshot {
 			user: user(current),
@@ -772,7 +769,9 @@ pub fn snapshot(
 	if granted(Capability::MemberDetails) {
 		app.member_details = crate::extension_data::member_details_snapshot(state);
 		while matches!(app.bytes(), Err(Error::Limit)) {
-			let group = app.member_details.as_mut()?;
+			let Some(group) = app.member_details.as_mut() else {
+				break;
+			};
 			if group.items.pop().is_some() {
 				group.truncated = true;
 			} else if group
@@ -790,7 +789,9 @@ pub fn snapshot(
 	if granted(Capability::MessageContent) {
 		app.message_content = crate::extension_data::message_content_snapshot(state);
 		while matches!(app.bytes(), Err(Error::Limit)) {
-			let group = app.message_content.as_mut()?;
+			let Some(group) = app.message_content.as_mut() else {
+				break;
+			};
 			if group.items.pop().is_some() {
 				group.truncated = true;
 			} else {
@@ -802,7 +803,9 @@ pub fn snapshot(
 	if granted(Capability::ForumData) {
 		app.forum_data = crate::extension_data::forum_snapshot(state);
 		while matches!(app.bytes(), Err(Error::Limit)) {
-			let group = app.forum_data.as_mut()?;
+			let Some(group) = app.forum_data.as_mut() else {
+				break;
+			};
 			if group.posts.pop().is_some() {
 				group.truncated = true;
 			} else {

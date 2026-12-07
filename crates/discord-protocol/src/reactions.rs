@@ -231,18 +231,21 @@ impl<'de> Deserialize<'de> for CustomEmojiList {
 			}
 			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
 				let mut items = Vec::new();
-				let mut bytes = 0;
+				let mut bytes = 0usize;
 				let mut ids = std::collections::BTreeSet::new();
 				while let Some(item) = seq.next_element::<model::CustomEmoji>()? {
-					bytes += item.heap_bytes();
+					bytes = bytes.saturating_add(item.heap_bytes());
 					if items.len() >= model::MAX_GUILD_EMOJIS
 						|| !item.valid() || !ids.insert(item.id)
 					{
 						return Err(serde::de::Error::custom("Invalid guild emoji catalog"));
 					}
 					items.push(item);
-					if bytes + items.capacity() * std::mem::size_of::<model::CustomEmoji>()
-						> model::MAX_GUILD_EMOJI_BYTES
+					if bytes.saturating_add(
+						items
+							.capacity()
+							.saturating_mul(std::mem::size_of::<model::CustomEmoji>()),
+					) > model::MAX_GUILD_EMOJI_BYTES
 					{
 						return Err(serde::de::Error::custom(
 							"Guild emoji catalog exceeds capacity",

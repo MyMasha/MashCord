@@ -381,3 +381,82 @@ fn protocol_transitions_execute_independently_of_mls_and_do_not_clobber_pending(
 	assert_eq!(charlie.pending_protocol, None);
 	assert!(charlie.ready);
 }
+
+#[test]
+fn sole_member_waiting_preserves_group_for_remove_proposal_and_rejoin() {
+	let server = Delivery::new();
+	let mut alice = Dave::new(1, Some(2), 3).unwrap();
+	let mut bob = Dave::new(2, Some(1), 3).unwrap();
+	alice.session.set_external_sender(&server.external).unwrap();
+	bob.session.set_external_sender(&server.external).unwrap();
+	alice.connect(&[2]).unwrap();
+	bob.connect(&[1]).unwrap();
+
+	let transition = |bytes: &[u8], id: u16| [id.to_be_bytes().as_slice(), bytes].concat();
+	let (commit, welcome) = server.add(&mut alice, &bob.key_package().unwrap());
+	alice.group_changed(29, &transition(&commit, 0)).unwrap();
+	bob.group_changed(30, &transition(&welcome, 0)).unwrap();
+	assert!(alice.ready && bob.ready);
+	assert_eq!(alice.session.epoch().unwrap().as_u64(), 1);
+
+	// Discord creates the epoch-1 remove proposal when Bob departs, after Opcode 13.
+	let remove = server.remove_proposal(&alice, 2);
+	assert!(alice.disconnect(2).unwrap());
+	assert!(alice.alone());
+	alice.enter_sole_member_waiting().unwrap();
+	assert!(alice.waiting);
+	assert!(!alice.ready);
+
+	// Entering sole-member waiting must not reinitialize the group before Discord's epoch-1 removal.
+	let commit_frame = alice
+		.proposals(&remove)
+		.expect("sole-member waiting must preserve epoch-1 group for remove proposal")
+		.expect("remove proposal must produce an MLS commit");
+	let (commit, welcome) = Delivery::split(&commit_frame);
+	assert!(welcome.is_empty());
+	alice.group_changed(29, &transition(&commit, 2)).unwrap();
+	alice.execute(2).unwrap();
+	assert_eq!(alice.session.epoch().unwrap().as_u64(), 2);
+	assert!(!alice.is_group_member(2));
+
+	// Bob rejoins into the preserved epoch-2 group and establishes fresh epoch-3 media keys.
+	let mut bob_rejoined = Dave::new(2, Some(1), 3).unwrap();
+	bob_rejoined
+		.session
+		.set_external_sender(&server.external)
+		.unwrap();
+	alice.connect(&[2]).unwrap();
+	bob_rejoined.connect(&[1]).unwrap();
+	let (rejoin_commit, rejoin_welcome) =
+		server.add(&mut alice, &bob_rejoined.key_package().unwrap());
+	alice
+		.group_changed(29, &transition(&rejoin_commit, 3))
+		.unwrap();
+	bob_rejoined
+		.group_changed(30, &transition(&rejoin_welcome, 3))
+		.unwrap();
+	alice.execute(3).unwrap();
+	bob_rejoined.execute(3).unwrap();
+	assert!(alice.ready && bob_rejoined.ready);
+	assert_eq!(
+		alice.session.voice_privacy_code(),
+		bob_rejoined.session.voice_privacy_code()
+	);
+	let audio = alice
+		.session
+		.encrypt_opus(b"rejoined dm audio")
+		.unwrap()
+		.into_owned();
+	assert_eq!(
+		bob_rejoined
+			.session
+			.decrypt(1, davey::MediaType::AUDIO, &audio)
+			.unwrap(),
+		b"rejoined dm audio"
+	);
+	assert!(
+		bob.session
+			.decrypt(1, davey::MediaType::AUDIO, &audio)
+			.is_err()
+	);
+}

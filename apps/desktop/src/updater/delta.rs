@@ -145,7 +145,7 @@ impl Control {
 					strong[self.strong_bytes..].fill(0);
 					if let Some(indices) = targets.remove(&(weak, strong)) {
 						if let Some(remaining) = weak_keys.get_mut(&weak) {
-							*remaining -= indices.len();
+							*remaining = remaining.saturating_sub(indices.len());
 							if *remaining == 0 {
 								weak_keys.remove(&weak);
 							}
@@ -253,6 +253,9 @@ pub(super) async fn download(
 	})
 	.await
 	.map_err(|_| INVALID)??;
+	if !url::Url::parse(&archive.browser_download_url).is_ok_and(|url| trusted_url(&url)) {
+		return Err("The release contains an untrusted download address.".into());
+	}
 	tokio::time::timeout(Duration::from_secs(120), async {
 		use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 		let mut output = tokio::fs::OpenOptions::new()
@@ -260,8 +263,12 @@ pub(super) async fn download(
 			.open(&path)
 			.await
 			.map_err(|_| INVALID)?;
-		let mut completed =
-			archive.size - ranges.iter().map(|(start, end)| end - start).sum::<u64>();
+		let mut completed = archive.size.saturating_sub(
+			ranges
+				.iter()
+				.map(|(start, end)| end.saturating_sub(*start))
+				.sum::<u64>(),
+		);
 		progress.store(completed, Ordering::Relaxed);
 		for (start, end) in ranges {
 			if cancel.load(Ordering::Relaxed) {
@@ -277,6 +284,11 @@ pub(super) async fn download(
 				.map_err(|_| INVALID)?;
 			let content_range = format!("bytes {start}-{}/{}", end - 1, archive.size);
 			if response.status() != wreq::StatusCode::PARTIAL_CONTENT
+				|| response
+					.headers()
+					.get_all(wreq::header::CONTENT_ENCODING)
+					.iter()
+					.any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
 				|| response
 					.headers()
 					.get(wreq::header::CONTENT_RANGE)

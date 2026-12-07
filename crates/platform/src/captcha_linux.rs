@@ -1,5 +1,7 @@
 //! A temporary ephemeral GTK4/WebKit6 window for human-operated verification.
-use super::{Challenge, PAGE, Proxy, Solution, page, parse_result, verification_storage_domains};
+use super::{
+	Challenge, PAGE, Proxy, Solution, page, parse_result, proxy_uri, verification_storage_domains,
+};
 use std::{
 	cell::{Cell, RefCell},
 	rc::Rc,
@@ -92,11 +94,7 @@ impl CaptchaView {
 		session.set_tls_errors_policy(webkit6::TLSErrorsPolicy::Fail);
 		session.connect_download_started(|_, download| download.cancel());
 		if let Some(proxy) = proxy {
-			let uri = if proxy.host.contains(':') && !proxy.host.starts_with('[') {
-				format!("http://[{}]:{}", proxy.host, proxy.port)
-			} else {
-				format!("http://{}:{}", proxy.host, proxy.port)
-			};
+			let uri = proxy_uri(proxy)?;
 			session.set_proxy_settings(
 				webkit6::NetworkProxyMode::Custom,
 				Some(&webkit6::NetworkProxySettings::new(Some(&uri), &[])),

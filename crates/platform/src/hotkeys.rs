@@ -3,7 +3,7 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey:
 use model::{KeyChord, KeybindAction, Keybinds, keybinds::is_mouse_button};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 const READY: &str = "Global voice keybinds are enabled.";
 const DISABLED: &str = "Global keybinds are off. Shortcuts work while MashCord is focused.";
@@ -41,7 +41,7 @@ impl NativeInput {
 		let action = self
 			.state
 			.lock()
-			.expect("native hotkey state poisoned")
+			.unwrap_or_else(PoisonError::into_inner)
 			.registered
 			.iter()
 			.find(|(id, _)| *id == event.id())
@@ -53,7 +53,7 @@ impl NativeInput {
 
 	/// Folds one press or release of key `id` and wakes the host.
 	fn apply(&self, id: u32, action: KeybindAction, pressed: bool) {
-		let mut state = self.state.lock().expect("native hotkey state poisoned");
+		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 		let handled = match (action, pressed) {
 			(KeybindAction::PushToTalk | KeybindAction::PushToMute, _) => {
 				state.held.retain(|(held, _)| *held != id);
@@ -79,13 +79,13 @@ impl NativeInput {
 	}
 
 	fn clear(&self) {
-		*self.state.lock().expect("native hotkey state poisoned") = NativeState::default();
+		*self.state.lock().unwrap_or_else(PoisonError::into_inner) = NativeState::default();
 	}
 
 	fn register(&self, id: u32, action: KeybindAction) {
 		self.state
 			.lock()
-			.expect("native hotkey state poisoned")
+			.unwrap_or_else(PoisonError::into_inner)
 			.registered
 			.push((id, action));
 	}
@@ -95,7 +95,7 @@ impl NativeInput {
 			&mut self
 				.state
 				.lock()
-				.expect("native hotkey state poisoned")
+				.unwrap_or_else(PoisonError::into_inner)
 				.pending_toggles,
 		)
 	}
@@ -104,7 +104,7 @@ impl NativeInput {
 	fn push_down(&self, action: KeybindAction) -> bool {
 		self.state
 			.lock()
-			.expect("native hotkey state poisoned")
+			.unwrap_or_else(PoisonError::into_inner)
 			.held
 			.iter()
 			.any(|(_, held)| *held == action)
@@ -114,7 +114,7 @@ impl NativeInput {
 fn dispatch_native_event(event: GlobalHotKeyEvent) {
 	let inputs = NATIVE_INPUTS
 		.lock()
-		.expect("native hotkey targets poisoned")
+		.unwrap_or_else(PoisonError::into_inner)
 		.iter()
 		.filter_map(Weak::upgrade)
 		.collect::<Vec<_>>();
@@ -161,7 +161,7 @@ impl Hotkeys {
 		});
 		NATIVE_INPUTS
 			.lock()
-			.expect("native hotkey targets poisoned")
+			.unwrap_or_else(PoisonError::into_inner)
 			.push(Arc::downgrade(&native));
 		GlobalHotKeyEvent::set_event_handler(Some(dispatch_native_event));
 		let manager = if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -262,7 +262,10 @@ impl Hotkeys {
 					Ok(true)
 				);
 				registered.store(0, Ordering::Relaxed);
-				chords.lock().expect("portal chords poisoned").clear();
+				chords
+					.lock()
+					.unwrap_or_else(PoisonError::into_inner)
+					.clear();
 				ptt_held.store(0, Ordering::Relaxed);
 				ptm_held.store(0, Ordering::Relaxed);
 				if !no_shortcuts {
@@ -376,7 +379,7 @@ impl Hotkeys {
 		if self
 			.portal_chords
 			.lock()
-			.expect("portal chords poisoned")
+			.unwrap_or_else(PoisonError::into_inner)
 			.iter()
 			.any(|(registered, current)| *registered == action && current == chord)
 		{
@@ -448,7 +451,7 @@ impl Drop for Hotkeys {
 		let native = Arc::downgrade(&self.native);
 		NATIVE_INPUTS
 			.lock()
-			.expect("native hotkey targets poisoned")
+			.unwrap_or_else(PoisonError::into_inner)
 			.retain(|current| !current.ptr_eq(&native));
 	}
 }
@@ -562,7 +565,7 @@ async fn portal(
 			})
 	});
 	registered.store(mask, Ordering::Relaxed);
-	*chords.lock().expect("portal chords poisoned") = response
+	*chords.lock().unwrap_or_else(PoisonError::into_inner) = response
 		.shortcuts()
 		.iter()
 		.filter_map(|shortcut| ids.iter().find(|(id, ..)| id.as_str() == shortcut.id()))
@@ -961,7 +964,7 @@ mod mouse {
 							);
 							if down != held_toggles[group] {
 								held_toggles[group] = down;
-								native.apply(MOUSE_ID + 64 + group as u32, *action, down);
+								native.apply(MOUSE_ID + (1 << 16) + group as u32, *action, down);
 							}
 						}
 						held = next;

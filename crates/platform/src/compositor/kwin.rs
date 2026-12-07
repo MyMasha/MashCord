@@ -39,6 +39,9 @@ impl KWin {
 		}
 		let runtime = tokio::runtime::Handle::try_current().ok()?;
 		let mut dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+		if !dir.is_absolute() {
+			return None;
+		}
 		// A Flatpak's process IDs are namespaced, so match its Wayland app ID instead. Its
 		// per-app runtime directory is the only one KWin can read at the same path.
 		let target = match std::env::var("FLATPAK_ID") {
@@ -141,6 +144,9 @@ async fn worker(
 	let (bus, scripting) = match connected {
 		Ok(Ok(connected)) => connected,
 		failure => {
+			for path in &paths {
+				let _ = std::fs::remove_file(path);
+			}
 			let reason = match failure {
 				Ok(Err(error)) => error.to_string(),
 				_ => "timed out".into(),

@@ -29,7 +29,12 @@ fn overrides(
 	let location = permissions
 		.channels
 		.get(&channel)
-		.or_else(|| permissions.channels.get(&Id(guild.0 - 1)))
+		.or_else(|| {
+			guild
+				.0
+				.checked_sub(1)
+				.and_then(|all| permissions.channels.get(&Id(all)))
+		})
 		.copied();
 	(target, location)
 }

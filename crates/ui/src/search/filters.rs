@@ -657,16 +657,19 @@ fn user_picker(
 			);
 			let needle = needle.to_lowercase();
 			let mut count = 0;
-			for user in users
-				.iter()
-				.filter(|user| needle.is_empty() || user.name.to_lowercase().contains(&needle))
-			{
-				count += 1;
-				let id = user.id.to_string();
-				if user_row(ui, user, avatars, demo, selected(query, key, &id)).clicked() {
-					replace(query, key, &id, true);
-				}
-			}
+			egui::ScrollArea::vertical()
+				.max_height(260.0)
+				.show(ui, |ui| {
+					for user in users.iter().filter(|user| {
+						needle.is_empty() || user.name.to_lowercase().contains(&needle)
+					}) {
+						count += 1;
+						let id = user.id.to_string();
+						if user_row(ui, user, avatars, demo, selected(query, key, &id)).clicked() {
+							replace(query, key, &id, true);
+						}
+					}
+				});
 			if count == 0 {
 				ui.label(crate::i18n::translate(
 					"search-filters-user-picker-no-matching-users",
@@ -815,6 +818,7 @@ impl Draft {
 		let users = users(state);
 		let channels = channels(state);
 		let mut action = Action::None;
+		let mut enter_apply = false;
 		let response = dialog::Dialog::new(
 			"message-search-filter-dialog",
 			crate::i18n::translate("search-filters-show-filters"),
@@ -862,6 +866,9 @@ impl Draft {
 							("image", "search-filters-show-image-2"),
 							("video", "search-filters-show-video-2"),
 							("sound", "search-filters-show-sound-2"),
+							("poll", "Poll"),
+							("sticker", "Sticker"),
+							("forward", "timeline-message-actions-forward"),
 						],
 						true,
 					);
@@ -895,7 +902,7 @@ impl Draft {
 							[("After", &mut self.after), ("Before", &mut self.before)]
 						{
 							ui.label(label);
-							ui.add(
+							let edit = ui.add(
 								egui::TextEdit::singleline(date)
 									.align(egui::Align2::LEFT_CENTER)
 									.hint_text(crate::i18n::translate(
@@ -904,6 +911,16 @@ impl Draft {
 									.char_limit(10)
 									.desired_width(f32::INFINITY),
 							);
+							if edit.changed() {
+								self.error = None;
+							}
+							if state.can_search()
+								&& edit.lost_focus() && ui
+								.input(|input| input.key_pressed(egui::Key::Enter))
+								&& !egui::Popup::is_any_open(ctx)
+							{
+								enter_apply = true;
+							}
 						}
 						if ui
 							.button(crate::i18n::translate("search-filters-show-remove-dates"))
@@ -912,6 +929,7 @@ impl Draft {
 							self.after.clear();
 							self.before.clear();
 							self.date_open = false;
+							self.error = None;
 						}
 					}
 					ui.add_space(22.0);
@@ -945,11 +963,14 @@ impl Draft {
 						],
 						false,
 					);
-					if let Some(error) = self.error {
-						dialog::notice(ui, dialog::Level::Error, error);
-					}
 				});
 			});
+			if let Some(error) = self.error {
+				d.content(|ui| {
+					ui.add_space(6.0);
+					dialog::notice(ui, dialog::Level::Error, error);
+				});
+			}
 			d.footer(|ui| {
 				ui.add_enabled_ui(state.can_search(), |ui| {
 					if dialog::action(
@@ -957,7 +978,7 @@ impl Draft {
 						"search-filters-show-apply-filters",
 						dialog::Action::Primary,
 					)
-					.clicked()
+					.clicked() || enter_apply
 					{
 						match self.applied() {
 							Ok(query) => action = Action::Apply(query),

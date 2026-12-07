@@ -657,14 +657,13 @@ impl MessagingUi {
 						response
 					}
 					Item::Folder(id) => {
-						let folder = state
+						let Some(folder) = state
 							.guild_folders
 							.as_ref()
-							.unwrap()
-							.folders
-							.iter()
-							.find(|f| f.id == Some(id))
-							.unwrap();
+							.and_then(|s| s.folders.iter().find(|f| f.id == Some(id)))
+						else {
+							return;
+						};
 						let rgb = folder.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
 						let tint =
 							Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
@@ -839,21 +838,25 @@ impl MessagingUi {
 								))
 								.clicked()
 							{
-								let f = state
+								if let Some(f) = state
 									.guild_folders
 									.as_ref()
-									.unwrap()
-									.folders
-									.iter()
-									.find(|f| f.id == Some(id))
-									.unwrap();
-								let color = f.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
-								self.folder_ui.editor = Some(FolderEditor {
-									id,
-									name: f.name.clone().unwrap_or_default(),
-									color: [(color >> 16) as u8, (color >> 8) as u8, color as u8],
-									custom_icon: self.custom_folder_icon(id).unwrap_or_default(),
-								});
+									.and_then(|s| s.folders.iter().find(|f| f.id == Some(id)))
+								{
+									let color = f.color.unwrap_or(design::DEFAULT_PRIMARY_RGB);
+									self.folder_ui.editor = Some(FolderEditor {
+										id,
+										name: f.name.clone().unwrap_or_default(),
+										color: [
+											(color >> 16) as u8,
+											(color >> 8) as u8,
+											color as u8,
+										],
+										custom_icon: self
+											.custom_folder_icon(id)
+											.unwrap_or_default(),
+									});
+								}
 								ui.close();
 							}
 							if ui
@@ -876,23 +879,32 @@ impl MessagingUi {
 								*change = Some(Edit::Outside(id));
 								ui.close();
 							}
-							ui.menu_button(
-								crate::i18n::translate(
-									"guild-folders-server-folders-group-with-server",
-								),
-								|ui| {
-									for guild in state.guilds.iter().filter(|g| g.id != id) {
-										if ui.button(&guild.name).clicked() {
-											*change = Some(Edit::Drop(
-												item,
-												Item::Server(guild.id),
-												Placement::Inside,
-											));
-											ui.close();
-										}
-									}
-								},
-							);
+							if state.guilds.len() > 1 {
+								ui.menu_button(
+									crate::i18n::translate(
+										"guild-folders-server-folders-group-with-server",
+									),
+									|ui| {
+										egui::ScrollArea::vertical().max_height(300.0).show(
+											ui,
+											|ui| {
+												for guild in
+													state.guilds.iter().filter(|g| g.id != id)
+												{
+													if ui.button(&guild.name).clicked() {
+														*change = Some(Edit::Drop(
+															item,
+															Item::Server(guild.id),
+															Placement::Inside,
+														));
+														ui.close();
+													}
+												}
+											},
+										);
+									},
+								);
+							}
 						}
 					});
 				});
@@ -1295,6 +1307,7 @@ impl MessagingUi {
 		let mut close = false;
 		let mut custom_icon_save: Option<(u64, String)> = None;
 		if let Some(editor) = &mut self.folder_ui.editor {
+			let mut submit_enter = false;
 			let response = crate::dialog::Dialog::new(
 				"folder-settings",
 				crate::i18n::translate("guild-folders-server-folders-folder-settings"),
@@ -1307,7 +1320,7 @@ impl MessagingUi {
 				d.content(|ui| {
 					let label =
 						crate::dialog::label(ui, "guild-folders-server-folders-folder-name");
-					crate::dialog::input(
+					let name_input = crate::dialog::input(
 						ui,
 						egui::TextEdit::singleline(&mut editor.name)
 							.align(egui::Align2::LEFT_CENTER)
@@ -1317,6 +1330,9 @@ impl MessagingUi {
 							.char_limit(100),
 					)
 					.labelled_by(label.id);
+					if name_input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+						submit_enter = true;
+					}
 					ui.add_space(14.0);
 					crate::dialog::label(ui, "guild-folders-server-folders-colour");
 					design::color_edit(ui, &mut editor.color);
@@ -1354,6 +1370,9 @@ impl MessagingUi {
 							editor.custom_icon =
 								model::sanitize_custom_folder_icon(&editor.custom_icon);
 						}
+						if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+							submit_enter = true;
+						}
 						let reset_btn = ui.add_enabled(
 							!editor.custom_icon.is_empty(),
 							egui::Button::new("Reset")
@@ -1380,7 +1399,7 @@ impl MessagingUi {
 							"guild-folders-server-folders-save",
 							crate::dialog::Action::Primary,
 						)
-						.clicked()
+						.clicked() || (enabled && submit_enter)
 						{
 							change = Some(Edit::Customize(
 								editor.id,
@@ -1803,10 +1822,17 @@ mod tests {
 			assert!(!folders.sync_rows(&state));
 			assert!(state.folders_error.is_some());
 			assert_eq!(folders.rows, original);
-			assert!(state.save_guild_folders(changed.clone()).is_some());
+			let client_core::Command::GuildFolders { request, .. } =
+				state.save_guild_folders(changed.clone()).unwrap()
+			else {
+				panic!("expected GuildFolders command");
+			};
 			state.apply(client_core::Envelope {
 				generation: state.generation,
-				event: client_core::Event::GuildFolders(Ok(changed)),
+				event: client_core::Event::GuildFolders {
+					request,
+					result: Ok(changed),
+				},
 			});
 			assert!(folders.sync_rows(&state));
 			assert_eq!(
@@ -1819,10 +1845,17 @@ mod tests {
 			);
 			assert!(folders.expanded.is_empty());
 			let original = folders.rows.clone();
-			assert!(state.load_guild_folders().is_some());
+			let client_core::Command::GuildFolders { request, .. } =
+				state.load_guild_folders().unwrap()
+			else {
+				panic!("expected GuildFolders command");
+			};
 			state.apply(client_core::Envelope {
 				generation: state.generation,
-				event: client_core::Event::GuildFolders(Err(client_core::auth::Failure::Network)),
+				event: client_core::Event::GuildFolders {
+					request,
+					result: Err(client_core::auth::Failure::Network),
+				},
 			});
 			assert!(folders.sync_rows(&state));
 			assert!(state.folders_error.is_some());

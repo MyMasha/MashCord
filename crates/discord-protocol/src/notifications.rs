@@ -1,6 +1,11 @@
 //! Unofficial normal-user settings/session payloads; unknown guild preferences disable OS alerts.
 use model::Id;
-use serde::Deserialize;
+use serde::{
+	Deserialize, Deserializer,
+	de::{DeserializeSeed, MapAccess, SeqAccess, Visitor},
+};
+
+const MAX_ENTRIES: usize = model::account::MAX_ENTRIES;
 
 #[derive(Deserialize)]
 pub struct MuteConfig {
@@ -78,10 +83,189 @@ impl From<OverrideWire> for Override {
 pub struct Overrides(
 	#[serde(deserialize_with = "crate::read_state::account_entries")] pub Vec<Override>,
 );
-fn present_overrides<'de, D: serde::Deserializer<'de>>(
-	d: D,
-) -> Result<Option<Overrides>, D::Error> {
-	Overrides::deserialize(d).map(Some)
+fn take_slot<E: serde::de::Error>(remaining: &mut usize) -> Result<(), E> {
+	if *remaining == 0 {
+		return Err(E::custom("Notification settings capacity exceeded"));
+	}
+	*remaining -= 1;
+	Ok(())
+}
+struct OptionalId(Option<Id>);
+impl<'de> Deserialize<'de> for OptionalId {
+	fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+		crate::read_state::optional_id(d).map(Self)
+	}
+}
+struct OverridesSeed<'a>(&'a mut usize);
+impl<'de> DeserializeSeed<'de> for OverridesSeed<'_> {
+	type Value = Overrides;
+	fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+		struct List<'a>(&'a mut usize);
+		impl<'de> Visitor<'de> for List<'_> {
+			type Value = Overrides;
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("bounded channel notification overrides")
+			}
+			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+				let mut values = Vec::new();
+				while let Some(value) = seq.next_element::<Override>()? {
+					take_slot::<A::Error>(self.0)?;
+					values.push(value);
+				}
+				Ok(Overrides(values))
+			}
+		}
+		d.deserialize_seq(List(self.0))
+	}
+}
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum SettingField {
+	GuildId,
+	MuteConfig,
+	Muted,
+	SuppressEveryone,
+	SuppressRoles,
+	HideMutedChannels,
+	MessageNotifications,
+	Flags,
+	ChannelOverrides,
+	#[serde(other)]
+	Ignore,
+}
+struct SettingSeed<'a>(&'a mut usize);
+impl<'de> DeserializeSeed<'de> for SettingSeed<'_> {
+	type Value = Setting;
+	fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+		struct SettingVisitor<'a>(&'a mut usize);
+		impl<'de> Visitor<'de> for SettingVisitor<'_> {
+			type Value = Setting;
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("a guild notification setting")
+			}
+			fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+				take_slot::<M::Error>(self.0)?;
+				let mut guild_id: Option<Option<Id>> = None;
+				let mut mute_config: Option<Option<MuteConfig>> = None;
+				let mut muted: Option<Option<bool>> = None;
+				let mut suppress_everyone: Option<Option<bool>> = None;
+				let mut suppress_roles: Option<Option<bool>> = None;
+				let mut hide_muted_channels: Option<Option<bool>> = None;
+				let mut message_notifications: Option<Option<u8>> = None;
+				let mut flags: Option<Option<u32>> = None;
+				let mut channel_overrides: Option<Overrides> = None;
+				while let Some(key) = map.next_key::<SettingField>()? {
+					match key {
+						SettingField::GuildId => {
+							if guild_id.is_some() {
+								return Err(serde::de::Error::duplicate_field("guild_id"));
+							}
+							guild_id = Some(map.next_value::<OptionalId>()?.0);
+						}
+						SettingField::MuteConfig => {
+							if mute_config.is_some() {
+								return Err(serde::de::Error::duplicate_field("mute_config"));
+							}
+							mute_config = Some(map.next_value()?);
+						}
+						SettingField::Muted => {
+							if muted.is_some() {
+								return Err(serde::de::Error::duplicate_field("muted"));
+							}
+							muted = Some(map.next_value()?);
+						}
+						SettingField::SuppressEveryone => {
+							if suppress_everyone.is_some() {
+								return Err(serde::de::Error::duplicate_field("suppress_everyone"));
+							}
+							suppress_everyone = Some(map.next_value()?);
+						}
+						SettingField::SuppressRoles => {
+							if suppress_roles.is_some() {
+								return Err(serde::de::Error::duplicate_field("suppress_roles"));
+							}
+							suppress_roles = Some(map.next_value()?);
+						}
+						SettingField::HideMutedChannels => {
+							if hide_muted_channels.is_some() {
+								return Err(serde::de::Error::duplicate_field(
+									"hide_muted_channels",
+								));
+							}
+							hide_muted_channels = Some(map.next_value()?);
+						}
+						SettingField::MessageNotifications => {
+							if message_notifications.is_some() {
+								return Err(serde::de::Error::duplicate_field(
+									"message_notifications",
+								));
+							}
+							message_notifications = Some(map.next_value()?);
+						}
+						SettingField::Flags => {
+							if flags.is_some() {
+								return Err(serde::de::Error::duplicate_field("flags"));
+							}
+							flags = Some(map.next_value()?);
+						}
+						SettingField::ChannelOverrides => {
+							if channel_overrides.is_some() {
+								return Err(serde::de::Error::duplicate_field("channel_overrides"));
+							}
+							channel_overrides = Some(map.next_value_seed(OverridesSeed(self.0))?);
+						}
+						SettingField::Ignore => {
+							map.next_value::<serde::de::IgnoredAny>()?;
+						}
+					}
+				}
+				fn field<T>(value: Option<Option<T>>, bit: u8, absent: &mut u8) -> Option<T> {
+					match value {
+						None => {
+							*absent |= bit;
+							None
+						}
+						Some(inner) => inner,
+					}
+				}
+				let mut absent = 0;
+				Ok(Setting {
+					guild_id: guild_id.flatten(),
+					mute_config: mute_config.flatten(),
+					muted: field(muted, 1, &mut absent),
+					suppress_everyone: field(suppress_everyone, 2, &mut absent),
+					suppress_roles: field(suppress_roles, 4, &mut absent),
+					hide_muted_channels: field(hide_muted_channels, 8, &mut absent),
+					message_notifications: field(message_notifications, 16, &mut absent),
+					flags: field(flags, 32, &mut absent),
+					channel_overrides,
+					absent,
+				})
+			}
+		}
+		d.deserialize_map(SettingVisitor(self.0))
+	}
+}
+struct SettingsSeed<'a>(&'a mut usize);
+impl<'de> DeserializeSeed<'de> for SettingsSeed<'_> {
+	type Value = Vec<Setting>;
+	fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+		struct List<'a>(&'a mut usize);
+		impl<'de> Visitor<'de> for List<'_> {
+			type Value = Vec<Setting>;
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("bounded guild notification settings")
+			}
+			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+				let mut values = Vec::new();
+				while let Some(value) = seq.next_element_seed(SettingSeed(self.0))? {
+					values.push(value);
+				}
+				Ok(values)
+			}
+		}
+		d.deserialize_seq(List(self.0))
+	}
 }
 pub struct Setting {
 	pub guild_id: Option<Id>,
@@ -97,52 +281,9 @@ pub struct Setting {
 	absent: u8,
 }
 impl<'de> Deserialize<'de> for Setting {
-	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-		#[derive(Deserialize)]
-		struct Wire {
-			#[serde(default, deserialize_with = "crate::read_state::optional_id")]
-			guild_id: Option<Id>,
-			#[serde(default)]
-			mute_config: Option<MuteConfig>,
-			#[serde(default)]
-			muted: model::Patch<bool>,
-			#[serde(default)]
-			suppress_everyone: model::Patch<bool>,
-			#[serde(default)]
-			suppress_roles: model::Patch<bool>,
-			#[serde(default)]
-			hide_muted_channels: model::Patch<bool>,
-			#[serde(default)]
-			message_notifications: model::Patch<u8>,
-			#[serde(default)]
-			flags: model::Patch<u32>,
-			#[serde(default, deserialize_with = "present_overrides")]
-			channel_overrides: Option<Overrides>,
-		}
-		fn value<T>(patch: model::Patch<T>, bit: u8, absent: &mut u8) -> Option<T> {
-			match patch {
-				model::Patch::Absent => {
-					*absent |= bit;
-					None
-				}
-				model::Patch::Null => None,
-				model::Patch::Value(value) => Some(value),
-			}
-		}
-		let wire = Wire::deserialize(deserializer)?;
-		let mut absent = 0;
-		Ok(Self {
-			guild_id: wire.guild_id,
-			mute_config: wire.mute_config,
-			muted: value(wire.muted, 1, &mut absent),
-			suppress_everyone: value(wire.suppress_everyone, 2, &mut absent),
-			suppress_roles: value(wire.suppress_roles, 4, &mut absent),
-			hide_muted_channels: value(wire.hide_muted_channels, 8, &mut absent),
-			message_notifications: value(wire.message_notifications, 16, &mut absent),
-			flags: value(wire.flags, 32, &mut absent),
-			channel_overrides: wire.channel_overrides,
-			absent,
-		})
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut remaining = MAX_ENTRIES.saturating_add(1);
+		SettingSeed(&mut remaining).deserialize(deserializer)
 	}
 }
 impl Setting {
@@ -184,16 +325,67 @@ impl Setting {
 		self
 	}
 }
-#[derive(Deserialize)]
-#[serde(untagged)]
 pub enum Snapshot {
 	Versioned {
-		#[serde(deserialize_with = "crate::read_state::account_entries")]
 		entries: Vec<Setting>,
-		#[serde(default)]
 		partial: bool,
 	},
-	Legacy(#[serde(deserialize_with = "crate::read_state::account_entries")] Vec<Setting>),
+	Legacy(Vec<Setting>),
+}
+impl<'de> Deserialize<'de> for Snapshot {
+	fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+		#[derive(Deserialize)]
+		#[serde(field_identifier, rename_all = "snake_case")]
+		enum Field {
+			Entries,
+			Partial,
+			#[serde(other)]
+			Ignore,
+		}
+		struct SnapshotVisitor;
+		impl<'de> Visitor<'de> for SnapshotVisitor {
+			type Value = Snapshot;
+			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+				f.write_str("a bounded legacy list or versioned notification settings object")
+			}
+			fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+				let mut remaining = MAX_ENTRIES;
+				let entries = SettingsSeed(&mut remaining)
+					.deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+				Ok(Snapshot::Legacy(entries))
+			}
+			fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+				let mut entries = None;
+				let mut partial = None;
+				while let Some(key) = map.next_key::<Field>()? {
+					match key {
+						Field::Entries => {
+							if entries.is_some() {
+								return Err(serde::de::Error::duplicate_field("entries"));
+							}
+							let mut remaining = MAX_ENTRIES;
+							entries = Some(map.next_value_seed(SettingsSeed(&mut remaining))?);
+						}
+						Field::Partial => {
+							if partial.is_some() {
+								return Err(serde::de::Error::duplicate_field("partial"));
+							}
+							partial = Some(map.next_value()?);
+						}
+						Field::Ignore => {
+							map.next_value::<serde::de::IgnoredAny>()?;
+						}
+					}
+				}
+				let entries = entries.ok_or_else(|| serde::de::Error::missing_field("entries"))?;
+				Ok(Snapshot::Versioned {
+					entries,
+					partial: partial.unwrap_or(false),
+				})
+			}
+		}
+		d.deserialize_any(SnapshotVisitor)
+	}
 }
 impl Snapshot {
 	pub fn entries(self) -> (Vec<Setting>, bool) {
@@ -320,5 +512,36 @@ mod tests {
 		assert_eq!(crate::decode::<Sessions>(br#"[]"#).unwrap().dnd(), None);
 		let oversized = serde_json::json!({"entries":vec![serde_json::json!({"guild_id":null});model::account::MAX_ENTRIES+1]});
 		assert!(crate::decode::<Snapshot>(&serde_json::to_vec(&oversized).unwrap()).is_err());
+	}
+
+	#[test]
+	fn notifications_snapshot_enforces_combined_entry_limit_during_decode() {
+		use std::fmt::Write as _;
+		let per_guild = model::account::MAX_ENTRIES / 2 + 1000;
+		assert!(per_guild < model::account::MAX_ENTRIES);
+		assert!(per_guild * 2 > model::account::MAX_ENTRIES);
+		let mut payload = String::with_capacity(per_guild * 2 * 24 + 128);
+		payload.push_str(r#"{"entries":["#);
+		for guild in 0..2usize {
+			if guild > 0 {
+				payload.push(',');
+			}
+			let _ = write!(
+				payload,
+				r#"{{"guild_id":"{}","channel_overrides":["#,
+				guild + 1
+			);
+			let base = guild * per_guild;
+			for i in 0..per_guild {
+				if i > 0 {
+					payload.push(',');
+				}
+				let _ = write!(payload, r#"{{"channel_id":"{}"}}"#, base + i + 1);
+			}
+			payload.push_str("]}");
+		}
+		payload.push_str("]}");
+		assert!(payload.len() < crate::MAX_WIRE);
+		assert!(crate::decode::<Snapshot>(payload.as_bytes()).is_err());
 	}
 }

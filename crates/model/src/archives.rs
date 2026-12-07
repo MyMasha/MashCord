@@ -19,7 +19,7 @@ pub struct Page {
 }
 impl Page {
 	pub fn bytes(&self) -> usize {
-		self.threads.capacity().saturating_sub(self.threads.len()) * size_of::<Channel>()
+		crate::validation::vec_spare_bytes(&self.threads)
 			+ self.threads.iter().map(Channel::bytes).sum::<usize>()
 	}
 	pub fn valid(&self, parent: Id, guild: Id, kind: Kind, before: Option<Cursor>) -> bool {
@@ -36,16 +36,16 @@ impl Page {
 			(Some(_), Some(_)) => false,
 			_ => true,
 		};
-		parent.0 > 0
-			&& guild.0 > 0
+		parent.is_valid()
+			&& guild.is_valid()
 			&& self.threads.len() <= PAGE_SIZE
 			&& self.bytes() <= MAX_BYTES
 			&& before.is_none_or(valid_cursor)
 			&& self.next.is_none_or(valid_cursor)
 			&& advances
 			&& (self.next.is_none() || !self.threads.is_empty())
-			&& self.threads.iter().enumerate().all(|(i, thread)| {
-				thread.id.0 > 0
+			&& self.threads.iter().all(|thread| {
+				thread.id.is_valid()
 					&& thread.id != parent
 					&& thread.guild == Some(guild)
 					&& thread.parent_id == Some(parent)
@@ -53,17 +53,17 @@ impl Page {
 					&& matches!(
 						(kind, thread.kind),
 						(Kind::Public, 10 | 11) | (Kind::Private | Kind::JoinedPrivate, 12)
-					) && self.threads[..i].iter().all(|other| other.id != thread.id)
-					&& before.is_none_or(|cursor| match cursor {
-						Cursor::Id(id) => thread.id < id,
-						Cursor::Time(_) => true,
-					})
-			}) && (kind != Kind::JoinedPrivate
-			|| (self.threads.windows(2).all(|pair| pair[0].id > pair[1].id)
-				&& self.next.is_none_or(|cursor| {
-					self.threads
-						.last()
-						.is_some_and(|thread| cursor == Cursor::Id(thread.id))
-				})))
+					) && before.is_none_or(|cursor| match cursor {
+					Cursor::Id(id) => thread.id < id,
+					Cursor::Time(_) => true,
+				})
+			}) && crate::validation::all_unique_by(&self.threads, |thread| thread.id)
+			&& (kind != Kind::JoinedPrivate
+				|| (self.threads.windows(2).all(|pair| pair[0].id > pair[1].id)
+					&& self.next.is_none_or(|cursor| {
+						self.threads
+							.last()
+							.is_some_and(|thread| cursor == Cursor::Id(thread.id))
+					})))
 	}
 }

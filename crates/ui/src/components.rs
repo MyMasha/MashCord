@@ -305,7 +305,18 @@ impl Components {
 						Some(4) => button.fill(colors.danger),
 						_ => button,
 					};
-					let response = ui.add_enabled(!c.disabled && (linked || enabled), button);
+					let link_target = linked
+						.then(|| c.url.as_deref().and_then(markdown::external_url))
+						.flatten();
+					let response = ui.add_enabled(
+						!c.disabled
+							&& if linked {
+								link_target.is_some()
+							} else {
+								enabled
+							},
+						button,
+					);
 					if linked {
 						crate::icons::paint(
 							ui.painter(),
@@ -319,7 +330,7 @@ impl Components {
 					}
 					if response.clicked() {
 						if linked {
-							*opening = c.url.as_deref().and_then(markdown::external_url);
+							*opening = link_target;
 						} else if let Some(custom_id) = &c.custom_id {
 							*action = Some((message.id, custom_id.clone(), vec![]));
 						}
@@ -522,6 +533,7 @@ impl Components {
 			self.modal = Some((state.generation, modal.id, components));
 		}
 		let mut submit = false;
+		let mut cancel = false;
 		let busy = state.interactions.busy();
 		let components = &mut self.modal.as_mut().expect("modal initialized").2;
 		let response = dialog::Dialog::new(
@@ -560,19 +572,31 @@ impl Components {
 					ui.colored_label(design::palette(ui).danger, error);
 				}
 				if busy {
-					ui.label(crate::i18n::translate("components-dialogs-submitting"));
+					ui.horizontal(|ui| {
+						ui.add(egui::Spinner::new().size(14.0));
+						ui.label(crate::i18n::translate("components-dialogs-submitting"));
+					});
 				}
 			});
 			dialog.footer(|ui| {
 				ui.add_enabled_ui(valid && !busy, |ui| {
 					submit =
 						dialog::action(ui, "components-dialogs-submit", dialog::Action::Primary)
+							.on_disabled_hover_text(if busy {
+								crate::i18n::translate("components-dialogs-submitting")
+							} else {
+								"Complete all required fields to submit.".to_owned()
+							})
 							.clicked();
+				});
+				ui.add_enabled_ui(!busy, |ui| {
+					cancel = dialog::action(ui, "dialog-module-cancel", dialog::Action::Neutral)
+						.clicked();
 				});
 			});
 		});
 		let submitted = submit.then(|| components.clone());
-		if response.close && !busy {
+		if (cancel || response.close) && !busy {
 			state.dismiss_interaction_modal();
 			self.modal = None;
 		} else if let Some(submitted) = submitted
@@ -882,7 +906,15 @@ fn field(
 	let mut valid = true;
 	ui.push_id((c.id, c.custom_id.clone()), |ui| {
 		if let Some(label) = &c.label {
-			ui.strong(label);
+			if c.required && matches!(c.kind, 3 | 4 | 5..=8 | 19 | 21 | 22) {
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = 3.0;
+					ui.strong(label);
+					ui.colored_label(design::palette(ui).danger, "*");
+				});
+			} else {
+				ui.strong(label);
+			}
 		}
 		if let Some(description) = &c.description {
 			ui.small(description);
@@ -937,9 +969,23 @@ fn field(
 						.desired_width(f32::INFINITY),
 				);
 				let length = value.chars().count();
-				valid = (!c.required && length == 0)
-					|| (length >= usize::from(c.min_length.unwrap_or(u16::from(c.required)))
-						&& length <= usize::from(c.max_length.unwrap_or(4000)));
+				let min_len = usize::from(c.min_length.unwrap_or(u16::from(c.required)));
+				let max_len = usize::from(c.max_length.unwrap_or(4000));
+				valid = (!c.required && length == 0) || (length >= min_len && length <= max_len);
+				if !valid {
+					let hint = if length == 0 && c.required && min_len <= 1 {
+						"This field is required.".to_owned()
+					} else if length < min_len {
+						format!("Enter at least {min_len} characters ({length}/{min_len}).")
+					} else {
+						format!("Maximum {max_len} characters ({length}/{max_len}).")
+					};
+					ui.label(
+						egui::RichText::new(hint)
+							.size(12.0)
+							.color(design::palette(ui).muted),
+					);
+				}
 			}
 			3 | 5..=8 => {
 				let mut values = std::mem::take(&mut c.values);
@@ -953,9 +999,22 @@ fn field(
 					remote_search,
 					avatars,
 				);
+				let min_values = usize::from(c.min_values.unwrap_or(1));
+				let max_values = usize::from(c.max_values.unwrap_or(1));
 				valid = (!c.required && values.is_empty())
-					|| (values.len() >= usize::from(c.min_values.unwrap_or(1))
-						&& values.len() <= usize::from(c.max_values.unwrap_or(1)));
+					|| (values.len() >= min_values && values.len() <= max_values);
+				if !valid {
+					let hint = if values.len() < min_values {
+						format!("Select at least {min_values}.")
+					} else {
+						format!("Select at most {max_values}.")
+					};
+					ui.label(
+						egui::RichText::new(hint)
+							.size(12.0)
+							.color(design::palette(ui).muted),
+					);
+				}
 				c.values = values;
 			}
 			21 | 22 => {
@@ -989,14 +1048,26 @@ fn field(
 				if c.kind == 21 {
 					c.value = c.values.first().cloned();
 				}
+				let min_values = usize::from(c.min_values.unwrap_or(1));
+				let max_values = usize::from(c.max_values.unwrap_or(if c.kind == 21 {
+					1
+				} else {
+					c.options.len() as u16
+				}));
 				valid = (!c.required && c.values.is_empty())
-					|| (c.values.len() >= usize::from(c.min_values.unwrap_or(1))
-						&& c.values.len()
-							<= usize::from(c.max_values.unwrap_or(if c.kind == 21 {
-								1
-							} else {
-								c.options.len() as u16
-							})));
+					|| (c.values.len() >= min_values && c.values.len() <= max_values);
+				if !valid {
+					let hint = if c.values.len() < min_values {
+						format!("Select at least {min_values}.")
+					} else {
+						format!("Select at most {max_values}.")
+					};
+					ui.label(
+						egui::RichText::new(hint)
+							.size(12.0)
+							.color(design::palette(ui).muted),
+					);
+				}
 			}
 			23 => {
 				ui.checkbox(
@@ -1058,9 +1129,22 @@ fn field(
 						ui.label(name);
 					}
 				}
+				let min_values = usize::from(c.min_values.unwrap_or(1));
+				let max_values = usize::from(c.max_values.unwrap_or(1));
 				valid = (!c.required && c.values.is_empty())
-					|| (c.values.len() >= usize::from(c.min_values.unwrap_or(1))
-						&& c.values.len() <= usize::from(c.max_values.unwrap_or(1)));
+					|| (c.values.len() >= min_values && c.values.len() <= max_values);
+				if !valid {
+					let hint = if c.values.len() < min_values {
+						format!("Choose at least {min_values} file(s).")
+					} else {
+						format!("Choose at most {max_values} file(s).")
+					};
+					ui.label(
+						egui::RichText::new(hint)
+							.size(12.0)
+							.color(design::palette(ui).muted),
+					);
+				}
 			}
 			_ => {
 				ui.label(format!(
@@ -1164,8 +1248,9 @@ fn show_media(
 		height: media.height.unwrap_or(180),
 		..Default::default()
 	};
+	let external = resolve_media(&media.url, message).and_then(markdown::external_url);
 	if thumbnail {
-		let response = avatars
+		let mut response = avatars
 			.show_media(
 				ui,
 				&image,
@@ -1173,10 +1258,12 @@ fn show_media(
 				demo,
 				Surface::Inline,
 			)
-			.response
-			.on_hover_cursor(egui::CursorIcon::PointingHand);
-		if response.clicked() {
-			*opening = resolve_media(&media.url, message).and_then(markdown::external_url);
+			.response;
+		if let Some(target) = external {
+			response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+			if response.clicked() {
+				*opening = Some(target);
+			}
 		}
 		return;
 	}
@@ -1194,11 +1281,12 @@ fn show_media(
 	if let Some(description) = description {
 		ui.small(description);
 	}
-	if ui
-		.small_button(crate::i18n::translate("components-show-media-open-media"))
-		.clicked()
+	if let Some(target) = external
+		&& ui
+			.small_button(crate::i18n::translate("components-show-media-open-media"))
+			.clicked()
 	{
-		*opening = resolve_media(&media.url, message).and_then(markdown::external_url);
+		*opening = Some(target);
 	}
 }
 

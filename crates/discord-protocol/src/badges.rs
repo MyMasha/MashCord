@@ -137,7 +137,9 @@ impl Instant {
 					.map(|at| at.unix_timestamp())
 			}
 			Lenient::Value(Self::Number(value)) if value.is_finite() && value > 0.0 => {
-				Some(if value > 1e11 { value / 1000.0 } else { value } as i64)
+				let seconds = if value > 1e11 { value / 1000.0 } else { value };
+				// Keep numeric timestamps within valid calendar bounds (through 9999-12-31T23:59:59Z).
+				(seconds.is_finite() && seconds <= 253_402_300_799.0).then_some(seconds as i64)
 			}
 			_ => None,
 		}
@@ -395,6 +397,10 @@ mod tests {
 		assert!(catalog.valid());
 		assert!(decode_catalog(br#"{"badges":{}}"#).is_err());
 		assert!(decode_catalog(&vec![b' '; MAX_CATALOG_WIRE + 1]).is_err());
+		let huge_date =
+			decode_catalog(br#"{"badges":[{"badge_id":1,"owned":true,"obtained_at":1e300}]}"#)
+				.unwrap();
+		assert_eq!(huge_date.badges[0].obtained_at, None);
 	}
 
 	#[test]

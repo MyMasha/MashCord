@@ -40,19 +40,22 @@ impl Host {
 }
 
 pub fn eligible(host: Host, filename: &str, bytes: u64) -> bool {
-	let extension = filename
-		.rsplit_once('.')
-		.map_or("", |(_, ext)| ext)
-		.to_ascii_lowercase();
+	let extension = filename.rsplit_once('.').map_or("", |(_, ext)| ext);
+	let blocked = ["exe", "scr", "cpl", "jar", "apk"]
+		.iter()
+		.any(|ext| extension.eq_ignore_ascii_case(ext));
+	let is_doc = extension
+		.get(..3)
+		.is_some_and(|prefix| prefix.eq_ignore_ascii_case("doc"));
 	bytes > 0
 		&& bytes <= host.max_bytes()
-		&& !matches!(extension.as_str(), "exe" | "scr" | "cpl" | "jar" | "apk")
+		&& !blocked
 		&& match host {
 			Host::X0At => true,
 			Host::Catbox => {
-				!extension.starts_with("doc") && !(extension == "gif" && bytes > 20_000_000)
+				!is_doc && !(extension.eq_ignore_ascii_case("gif") && bytes > 20_000_000)
 			}
-			Host::Litterbox => !extension.starts_with("doc"),
+			Host::Litterbox => !is_doc,
 		}
 }
 

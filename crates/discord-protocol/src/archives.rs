@@ -14,10 +14,20 @@ pub struct Reply {
 	has_more: bool,
 }
 #[derive(Deserialize)]
+#[serde(try_from = "crate::ThreadChannel<Metadata>")]
 struct Thread {
-	#[serde(flatten)]
 	channel: ChannelDto,
 	thread_metadata: Metadata,
+}
+impl TryFrom<crate::ThreadChannel<Metadata>> for Thread {
+	type Error = &'static str;
+	fn try_from(raw: crate::ThreadChannel<Metadata>) -> Result<Self, Self::Error> {
+		let (channel, thread_metadata) = raw.split();
+		Ok(Self {
+			channel,
+			thread_metadata: thread_metadata.ok_or("missing field `thread_metadata`")?,
+		})
+	}
 }
 #[derive(Deserialize)]
 struct Metadata {
@@ -193,5 +203,51 @@ mod tests {
 			.unwrap();
 		excessive.threads[0].name = "x".repeat(model::archives::MAX_BYTES + 1);
 		assert!(!excessive.valid(Id(2), Id(1), Kind::Public, None));
+	}
+
+	#[test]
+	fn flattened_thread_dtos_accept_recipients_field() {
+		let archived = serde_json::to_vec(&json!({
+			"threads": [{
+				"id": "3",
+				"guild_id": "1",
+				"parent_id": "2",
+				"type": 11,
+				"name": "Synthetic",
+				"recipients": [{"id": "9", "username": "Synthetic"}],
+				"thread_metadata": {
+					"archived": true,
+					"archive_timestamp": "2026-09-10T12:00:00Z"
+				}
+			}],
+			"has_more": false
+		}))
+		.unwrap();
+		let archive_page = crate::decode::<Reply>(&archived)
+			.expect("archived thread reply with recipients should decode")
+			.into_page(Id(2), Id(1), Kind::Public, None)
+			.unwrap();
+		assert_eq!(archive_page.threads.len(), 1);
+		assert_eq!(archive_page.threads[0].id, Id(3));
+
+		let forum = serde_json::to_vec(&json!({
+			"threads": [{
+				"id": "3",
+				"guild_id": "1",
+				"parent_id": "2",
+				"type": 11,
+				"name": "Synthetic",
+				"recipients": [{"id": "9", "username": "Synthetic"}],
+				"thread_metadata": {"archived": false}
+			}],
+			"has_more": false
+		}))
+		.unwrap();
+		let forum_page = crate::decode::<crate::forum::Reply>(&forum)
+			.expect("forum reply with recipients should decode")
+			.into_page(Id(2), Id(1))
+			.unwrap();
+		assert_eq!(forum_page.threads.len(), 1);
+		assert_eq!(forum_page.threads[0].id, Id(3));
 	}
 }

@@ -1,8 +1,5 @@
 //! One deliberate channel operation at a time; Discord remains authoritative.
-use crate::{
-	Command, State,
-	auth::{AuthState, Failure},
-};
+use crate::{ActionLane, Command, State, auth::Failure};
 use model::{
 	Id, Patch,
 	permissions::{
@@ -348,10 +345,22 @@ pub enum Event {
 		result: Result<Outcome, Failure>,
 	},
 }
+impl Event {
+	pub(crate) fn bytes(&self) -> usize {
+		match self {
+			Self::Finished { result, .. } => result.as_ref().map_or(0, Outcome::bytes),
+		}
+	}
+}
+struct PendingChannelAction {
+	guild: Id,
+	channel: Id,
+	action: Action,
+	previous_hide_muted: Option<Option<bool>>,
+}
 #[derive(Default)]
 pub struct Actions {
-	sequence: u64,
-	pending: Option<(Id, Id, u64, Action, bool)>,
+	lane: ActionLane<PendingChannelAction>,
 	details: Option<(Id, Edit)>,
 	post: Option<(Id, PostDetails)>,
 	/// The loaded post's owner. A thread's owner never changes, so this survives the live
@@ -362,10 +371,27 @@ pub struct Actions {
 }
 impl Actions {
 	pub(crate) fn reset(&mut self) {
+		let mut lane = std::mem::take(&mut self.lane);
+		lane.reset();
 		*self = Self {
-			sequence: self.sequence,
+			lane,
 			..Self::default()
 		};
+	}
+}
+fn channel_event_invalidates(channel: Id, event: &crate::Event, include_permissions: bool) -> bool {
+	match event {
+		crate::Event::ChannelChanged(p) | crate::Event::ThreadChanged { patch: p, .. } => {
+			p.id == channel
+		}
+		crate::Event::Unavailable(id) => *id == channel,
+		crate::Event::ChannelCreated(c) => c.id == channel,
+		crate::Event::Permissions(crate::permissions::Event::Channel { channel: id, .. })
+			if include_permissions =>
+		{
+			*id == channel
+		}
+		_ => false,
 	}
 }
 impl State {
@@ -576,8 +602,16 @@ impl State {
 			|| before.topic != after.topic
 			|| before.slowmode != after.slowmode
 			|| before.nsfw != after.nsfw;
-		if before.topic != after.topic && after.topic.chars().count() > 1024 {
-			return false;
+		let kind = self.channel(channel).map(|c| c.kind);
+		if before.topic != after.topic {
+			let limit = match kind {
+				Some(15 | 16) => 4096,
+				Some(0 | 5) => 1024,
+				_ => return false,
+			};
+			if after.topic.chars().count() > limit {
+				return false;
+			}
 		}
 		if overview && !self.can_manage_channel(channel) {
 			return false;
@@ -585,9 +619,7 @@ impl State {
 		if (before.topic != after.topic
 			|| before.slowmode != after.slowmode
 			|| before.nsfw != after.nsfw)
-			&& !self
-				.channel(channel)
-				.is_some_and(|c| matches!(c.kind, 0 | 5))
+			&& !matches!(kind, Some(0 | 5 | 15 | 16))
 		{
 			return false;
 		}
@@ -621,7 +653,11 @@ impl State {
 		self.can_manage_channel(channel)
 	}
 	pub fn channel_action_pending(&self) -> bool {
-		self.channel_actions.pending.is_some()
+		self.channel_actions.lane.is_pending()
+	}
+	fn fail_channel_action(&mut self, channel: Id, status: &'static str) {
+		self.channel_actions.status = Some((channel, status, false));
+		self.status = status;
 	}
 	pub fn channel_details(&self, channel: Id) -> Option<&Edit> {
 		self.channel_actions
@@ -706,7 +742,7 @@ impl State {
 				Some((channel, "Channel action unavailable or invalid", false));
 			return None;
 		}
-		if !self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected) {
+		if !self.is_online() {
 			self.channel_actions.status = Some((
 				channel,
 				"Channel actions unavailable while disconnected",
@@ -714,14 +750,7 @@ impl State {
 			));
 			return None;
 		}
-		if matches!(action, Action::Delete)
-			&& (self.pending.iter().any(|p| p.channel == channel)
-				|| self
-					.voice
-					.active
-					.as_ref()
-					.is_some_and(|call| call.channel == channel))
-		{
+		if matches!(action, Action::Delete) && self.channel_has_active_work(channel) {
 			self.channel_actions.status = Some((
 				channel,
 				"Finish pending messages and leave the call before deleting this channel",
@@ -745,16 +774,22 @@ impl State {
 		if matches!(action, Action::Load) && !self.demo {
 			self.channel_actions.details = None;
 		}
-		if let Action::HideMuted(hide) = &action
-			&& let Err(status) = self.confirm_guild_hides_muted(guild, *hide)
-		{
-			self.channel_actions.status = Some((channel, status, false));
-			self.status = status;
-			return None;
-		}
-		self.channel_actions.sequence = self.channel_actions.sequence.wrapping_add(1);
-		let request = self.channel_actions.sequence;
-		self.channel_actions.pending = Some((guild, channel, request, action.clone(), false));
+		let previous_hide_muted = if let Action::HideMuted(hide) = &action {
+			let previous = self.hides_muted_channels(guild);
+			if let Err(status) = self.confirm_guild_hides_muted(guild, *hide) {
+				self.fail_channel_action(channel, status);
+				return None;
+			}
+			Some(previous)
+		} else {
+			None
+		};
+		let request = self.channel_actions.lane.start(PendingChannelAction {
+			guild,
+			channel,
+			action: action.clone(),
+			previous_hide_muted,
+		});
 		Some(Command::ChannelAction {
 			guild,
 			channel,
@@ -781,14 +816,17 @@ impl State {
 			|| self.channel(channel).is_some()
 			|| self.channel_action_status(channel).is_some()
 			|| self.guild(guild).is_none()
-			|| (!self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected))
+			|| !self.is_online()
 		{
 			return None;
 		}
-		self.channel_actions.sequence = self.channel_actions.sequence.wrapping_add(1);
-		let request = self.channel_actions.sequence;
 		let action = Action::Reference;
-		self.channel_actions.pending = Some((guild, channel, request, action.clone(), false));
+		let request = self.channel_actions.lane.start(PendingChannelAction {
+			guild,
+			channel,
+			action: action.clone(),
+			previous_hide_muted: None,
+		});
 		Some(Command::ChannelAction {
 			guild,
 			channel,
@@ -837,10 +875,14 @@ impl State {
 			.retain(|(known, _)| *known != id);
 	}
 	pub(crate) fn cancel_channel_action(&mut self) {
-		if let Some((_, channel, _, action, _)) = self.channel_actions.pending.take() {
+		if let Some(flight) = self.channel_actions.lane.cancel() {
+			let pending = flight.data;
 			self.channel_actions.status = Some((
-				channel,
-				if matches!(action, Action::Reference | Action::Load | Action::PostLoad) {
+				pending.channel,
+				if matches!(
+					pending.action,
+					Action::Reference | Action::Load | Action::PostLoad
+				) {
 					"Channel load interrupted"
 				} else {
 					Failure::Ambiguous.label()
@@ -852,59 +894,150 @@ impl State {
 		self.channel_actions.post = None;
 	}
 	pub(crate) fn observe_channel_action(&mut self, event: &crate::Event) {
-		if let Some((channel, _)) = &self.channel_actions.post {
-			let invalid = match event {
-				crate::Event::ChannelChanged(p) | crate::Event::ThreadChanged { patch: p, .. } => {
-					p.id == *channel
-				}
-				crate::Event::Unavailable(id) => id == channel,
-				crate::Event::ChannelCreated(c) => c.id == *channel,
-				_ => false,
-			};
-			if invalid {
-				self.channel_actions.post = None;
-			}
+		if self
+			.channel_actions
+			.post
+			.as_ref()
+			.is_some_and(|(channel, _)| channel_event_invalidates(*channel, event, false))
+		{
+			self.channel_actions.post = None;
 		}
-		if let Some((channel, _)) = &self.channel_actions.details {
-			let invalid = match event {
-				crate::Event::ChannelChanged(p) | crate::Event::ThreadChanged { patch: p, .. } => {
-					p.id == *channel
-				}
-				crate::Event::Unavailable(id) => id == channel,
-				crate::Event::ChannelCreated(c) => c.id == *channel,
-				crate::Event::Permissions(crate::permissions::Event::Channel {
-					channel: id,
-					..
-				}) => id == channel,
-				_ => false,
-			};
-			if invalid {
-				self.channel_actions.details = None;
-			}
+		if self
+			.channel_actions
+			.details
+			.as_ref()
+			.is_some_and(|(channel, _)| channel_event_invalidates(*channel, event, true))
+		{
+			self.channel_actions.details = None;
 		}
-		if let Some((guild, channel, _, action, changed)) = &mut self.channel_actions.pending {
-			*changed |= match event {
-				crate::Event::ChannelChanged(p) | crate::Event::ThreadChanged { patch: p, .. } => {
-					p.id == *channel && !matches!(action, Action::Delete)
-				}
-				crate::Event::Unavailable(id) => id == channel && !matches!(action, Action::Delete),
-				crate::Event::ChannelCreated(c) => c.id == *channel,
-				crate::Event::Permissions(crate::permissions::Event::Channel {
-					channel: id,
-					..
-				}) => id == channel && !matches!(action, Action::Delete),
+		self.channel_actions.lane.observe_if(|pending| {
+			let deleting = matches!(pending.action, Action::Delete);
+			match event {
+				crate::Event::ChannelCreated(c) => c.id == pending.channel,
 				crate::Event::NotificationPreferences(crate::notifications::Event::Settings {
 					entries,
-					..
+					replace,
 				}) if matches!(
-					action,
+					pending.action,
 					Action::Mute(_) | Action::Notifications(_) | Action::HideMuted(_)
 				) =>
 				{
-					entries.iter().any(|s| s.guild == Some(*guild))
+					*replace || entries.iter().any(|s| s.guild == Some(pending.guild))
 				}
+				crate::Event::NotificationPreferences(crate::notifications::Event::Invalidate)
+					if matches!(
+						pending.action,
+						Action::Mute(_) | Action::Notifications(_) | Action::HideMuted(_)
+					) =>
+				{
+					true
+				}
+				_ if !deleting => channel_event_invalidates(pending.channel, event, true),
 				_ => false,
-			};
+			}
+		});
+	}
+	pub(crate) fn observe_channel_action_notification_invalidate(&mut self) {
+		self.channel_actions.lane.observe_if(|pending| {
+			matches!(
+				pending.action,
+				Action::Mute(_) | Action::Notifications(_) | Action::HideMuted(_)
+			)
+		});
+	}
+	fn channel_outcome_matches(
+		&self,
+		guild: Id,
+		channel: Id,
+		action: &Action,
+		outcome: &Outcome,
+	) -> bool {
+		match (action, outcome) {
+			(
+				Action::Reference,
+				Outcome::Channel {
+					channel: target, ..
+				},
+			) => {
+				target.id == channel
+					&& target.guild == Some(guild)
+					&& matches!(target.kind, 10..=12)
+					&& target.parent_id.is_some_and(|parent| {
+						self.channel(parent).is_some_and(|source| {
+							source.guild == Some(guild) && self.can_view(parent)
+						})
+					})
+			}
+			(
+				Action::PostLoad
+				| Action::PostFollow(_)
+				| Action::PostArchive(_)
+				| Action::PostLock(_)
+				| Action::PostRename(_)
+				| Action::PostPin(_)
+				| Action::PostMute(_)
+				| Action::PostNotifications(_),
+				Outcome::Post {
+					channel: target,
+					details,
+				},
+			) => {
+				target.id == channel
+					&& target.guild == Some(guild)
+					&& matches!(target.kind, 10..=12)
+					&& self
+						.channel(channel)
+						.is_some_and(|c| c.parent_id == target.parent_id)
+					&& valid_name(&target.name)
+					&& details.owner.is_none_or(|id| id.0 != 0)
+					&& details.level <= 3
+					&& match action {
+						Action::PostFollow(value) => details.followed == *value,
+						Action::PostArchive(value) => details.archived == *value,
+						Action::PostLock(value) => details.locked == *value,
+						Action::PostPin(value) => details.pinned == *value,
+						Action::PostRename(value) => target.name == *value,
+						Action::PostMute(value) => details.muted == (*value != Mute::Unmute),
+						Action::PostNotifications(value) => details.level == *value,
+						_ => true,
+					}
+			}
+			(Action::Load, Outcome::Details(edit)) => edit.valid(),
+			(Action::Edit { .. }, Outcome::Channel { channel: c, .. }) => {
+				c.id == channel && c.guild == Some(guild)
+			}
+			(
+				Action::Duplicate { .. }
+				| Action::Create { .. }
+				| Action::CreateCategory { .. }
+				| Action::CreateThread { .. },
+				Outcome::Channel { channel: c, .. },
+			) => {
+				c.id.0 != 0
+					&& c.id != channel
+					&& c.guild == Some(guild)
+					&& match action {
+						Action::Create { kind, .. } => c.kind == kind.wire_kind(),
+						Action::CreateCategory { .. } => c.kind == 4,
+						Action::CreateThread { name, message } => {
+							matches!(c.kind, 10..=12)
+								&& c.parent_id == Some(channel)
+								&& (c.name.trim() == name.trim()
+									|| message.is_some_and(|m| c.id == m))
+						}
+						_ => true,
+					}
+			}
+			(Action::Delete, Outcome::Deleted) => true,
+			(Action::Move { .. }, Outcome::Moved) => true,
+			(Action::Mute(mute), Outcome::Preferences { muted, .. }) => {
+				*muted == Some(*mute != Mute::Unmute)
+			}
+			(Action::Notifications(wanted), Outcome::Preferences { level, .. }) => {
+				*level == Some(*wanted)
+			}
+			(Action::HideMuted(hide), Outcome::HideMuted(actual)) => hide == actual,
+			_ => false,
 		}
 	}
 	pub(crate) fn apply_channel_action(&mut self, event: Event) -> Result<(), &'static str> {
@@ -914,101 +1047,18 @@ impl State {
 			request,
 			result,
 		} = event;
-		let Some((g, c, r, _, _)) = &self.channel_actions.pending else {
+		let Some(flight) = self.channel_actions.lane.take_matching(request, |pending| {
+			pending.guild == guild && pending.channel == channel
+		}) else {
 			return Ok(());
 		};
-		if (*g, *c, *r) != (guild, channel, request) {
-			return Ok(());
-		}
-		let (_, _, _, action, observed) = self.channel_actions.pending.take().unwrap();
+		let action = flight.data.action;
+		let previous_hide_muted = flight.data.previous_hide_muted;
+		let observed = flight.observed;
 		let result = result.and_then(|outcome| {
-			let valid = match (&action, &outcome) {
-				(
-					Action::Reference,
-					Outcome::Channel {
-						channel: target, ..
-					},
-				) => {
-					target.id == channel
-						&& target.guild == Some(guild)
-						&& matches!(target.kind, 10..=12)
-						&& target.parent_id.is_some_and(|parent| {
-							self.channel(parent).is_some_and(|source| {
-								source.guild == Some(guild) && self.can_view(parent)
-							})
-						})
-				}
-				(
-					Action::PostLoad
-					| Action::PostFollow(_)
-					| Action::PostArchive(_)
-					| Action::PostLock(_)
-					| Action::PostRename(_)
-					| Action::PostPin(_)
-					| Action::PostMute(_)
-					| Action::PostNotifications(_),
-					Outcome::Post {
-						channel: target,
-						details,
-					},
-				) => {
-					target.id == channel
-						&& target.guild == Some(guild)
-						&& matches!(target.kind, 10..=12)
-						&& self
-							.channel(channel)
-							.is_some_and(|c| c.parent_id == target.parent_id)
-						&& valid_name(&target.name)
-						&& details.owner.is_none_or(|id| id.0 != 0)
-						&& details.level <= 3
-						&& match &action {
-							Action::PostFollow(value) => details.followed == *value,
-							Action::PostArchive(value) => details.archived == *value,
-							Action::PostLock(value) => details.locked == *value,
-							Action::PostPin(value) => details.pinned == *value,
-							Action::PostRename(value) => target.name == *value,
-							Action::PostMute(value) => details.muted == (*value != Mute::Unmute),
-							Action::PostNotifications(value) => details.level == *value,
-							_ => true,
-						}
-				}
-				(Action::Load, Outcome::Details(edit)) => edit.valid(),
-				(Action::Edit { .. }, Outcome::Channel { channel: c, .. }) => {
-					c.id == channel && c.guild == Some(guild)
-				}
-				(
-					Action::Duplicate { .. }
-					| Action::Create { .. }
-					| Action::CreateCategory { .. }
-					| Action::CreateThread { .. },
-					Outcome::Channel { channel: c, .. },
-				) => {
-					c.id.0 != 0
-						&& c.id != channel && c.guild == Some(guild)
-						&& match &action {
-							Action::Create { kind, .. } => c.kind == kind.wire_kind(),
-							Action::CreateCategory { .. } => c.kind == 4,
-							Action::CreateThread { name, message } => {
-								matches!(c.kind, 10..=12)
-									&& c.parent_id == Some(channel)
-									&& (c.name.trim() == name.trim()
-										|| message.is_some_and(|m| c.id == m))
-							}
-							_ => true,
-						}
-				}
-				(Action::Delete, Outcome::Deleted) => true,
-				(Action::Move { .. }, Outcome::Moved) => true,
-				(Action::Mute(mute), Outcome::Preferences { muted, .. }) => {
-					*muted == Some(*mute != Mute::Unmute)
-				}
-				(Action::Notifications(wanted), Outcome::Preferences { level, .. }) => {
-					*level == Some(*wanted)
-				}
-				(Action::HideMuted(hide), Outcome::HideMuted(actual)) => hide == actual,
-				_ => false,
-			};
-			if valid && outcome.bytes() <= 64 * 1024 {
+			if self.channel_outcome_matches(guild, channel, &action, &outcome)
+				&& outcome.bytes() <= 64 * 1024
+			{
 				Ok(outcome)
 			} else {
 				Err(Failure::Ambiguous)
@@ -1016,10 +1066,10 @@ impl State {
 		});
 		let status = match result {
 			Err(failure) => {
-				if let Action::HideMuted(hide) = &action
-					&& !observed
+				if matches!(action, Action::HideMuted(_))
+					&& !observed && let Some(previous) = previous_hide_muted
 				{
-					let _ = self.confirm_guild_hides_muted(guild, !*hide);
+					let _ = self.restore_guild_hides_muted(guild, previous);
 				}
 				if failure.ends_session() {
 					self.fail(failure);
@@ -1032,8 +1082,7 @@ impl State {
 				} else {
 					failure.label()
 				};
-				self.channel_actions.status = Some((channel, status, false));
-				self.status = status;
+				self.fail_channel_action(channel, status);
 				return Ok(());
 			}
 			Ok(Outcome::Post {
@@ -1084,15 +1133,19 @@ impl State {
 							if page.threads.is_empty() {
 								page.next = None;
 							}
-						} else if let Some(index) =
-							page.threads.iter().position(|c| c.id == channel)
-						{
-							if page.bytes() - page.threads[index].name.capacity()
-								+ updated.name.len() <= model::archives::MAX_BYTES
+						} else {
+							let page_bytes = page.bytes();
+							if let Some(thread) = page.threads.iter_mut().find(|c| c.id == channel)
 							{
-								page.threads[index].name = updated.name.clone();
-							} else {
-								view.page = None;
+								if page_bytes
+									.saturating_sub(thread.name.capacity())
+									.saturating_add(updated.name.len())
+									<= model::archives::MAX_BYTES
+								{
+									thread.name = updated.name.clone();
+								} else {
+									view.page = None;
+								}
 							}
 						}
 					}
@@ -1110,8 +1163,7 @@ impl State {
 								details.mute_until,
 							)
 						}) {
-						self.channel_actions.status = Some((channel, status, false));
-						self.status = status;
+						self.fail_channel_action(channel, status);
 						return Ok(());
 					}
 					self.channel_actions.post_owner = details.owner.map(|owner| (channel, owner));
@@ -1282,16 +1334,14 @@ impl State {
 					.confirm_channel_preferences(guild, channel, muted, level)
 					.and_then(|_| self.confirm_channel_mute_timer(channel, muted, mute_until))
 				{
-					self.channel_actions.status = Some((channel, status, false));
-					self.status = status;
+					self.fail_channel_action(channel, status);
 					return Ok(());
 				}
 				"Notification settings updated"
 			}
 			Ok(Outcome::HideMuted(hide)) => {
-				if let Err(status) = self.confirm_guild_hides_muted(guild, hide) {
-					self.channel_actions.status = Some((channel, status, false));
-					self.status = status;
+				if !observed && let Err(status) = self.confirm_guild_hides_muted(guild, hide) {
+					self.fail_channel_action(channel, status);
 					return Ok(());
 				}
 				if hide {
@@ -2369,5 +2419,169 @@ mod tests {
 		);
 		assert_eq!(state.channel(Id(42)).unwrap().name, "Renamed via Gateway");
 		assert!(state.channel_action_succeeded(Id(3)));
+	}
+
+	#[test]
+	fn forum_channel_overview_settings_topic_slowmode_and_nsfw_are_savable() {
+		let before = Edit {
+			name: "ideas".into(),
+			..Edit::default()
+		};
+		for after in [
+			Edit {
+				topic: "Post guidelines".into(),
+				slowmode: 30,
+				nsfw: true,
+				..before.clone()
+			},
+			Edit {
+				topic: "x".repeat(2048),
+				slowmode: 30,
+				nsfw: true,
+				..before.clone()
+			},
+		] {
+			let mut state = state();
+			state.channels[0].kind = 15;
+			state.invalidate_navigation();
+			let load = state.request_channel_action(Id(3), Action::Load).unwrap();
+			finish(&mut state, load, Ok(Outcome::Details(before.clone())));
+			assert!(matches!(
+				state.request_channel_action(
+					Id(3),
+					Action::Edit {
+						before: before.clone(),
+						after,
+					},
+				),
+				Some(Command::ChannelAction { .. })
+			));
+		}
+	}
+
+	#[test]
+	fn hide_muted_respects_observed_gateway_update() {
+		let mut state = state();
+		let command = state
+			.request_channel_action(Id(3), Action::HideMuted(true))
+			.unwrap();
+		assert_eq!(state.hides_muted_channels(Id(2)), Some(true));
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::NotificationPreferences(crate::notifications::Event::Settings {
+				entries: vec![crate::notifications::Setting {
+					guild: Some(Id(2)),
+					hide_muted_channels: Some(false),
+					..Default::default()
+				}],
+				replace: false,
+			}),
+		});
+		assert_eq!(state.hides_muted_channels(Id(2)), Some(false));
+		finish(&mut state, command, Ok(Outcome::HideMuted(true)));
+		assert_eq!(state.hides_muted_channels(Id(2)), Some(false));
+	}
+
+	#[test]
+	fn hide_muted_respects_full_replacement_settings_snapshot_omitting_guild() {
+		// Stale Ok confirmation must not overwrite a full replacement snapshot omitting the guild.
+		{
+			let mut state = state();
+			let command = state
+				.request_channel_action(Id(3), Action::HideMuted(true))
+				.unwrap();
+			assert_eq!(state.hides_muted_channels(Id(2)), Some(true));
+			state.apply(Envelope {
+				generation: state.generation,
+				event: CoreEvent::NotificationPreferences(crate::notifications::Event::Settings {
+					entries: vec![],
+					replace: true,
+				}),
+			});
+			assert_eq!(state.hides_muted_channels(Id(2)), Some(false));
+			finish(&mut state, command, Ok(Outcome::HideMuted(true)));
+			assert_eq!(
+				state.hides_muted_channels(Id(2)),
+				Some(false),
+				"stale HideMuted confirmation must not overwrite a replace=true snapshot omitting the guild"
+			);
+		}
+		// Stale Err rollback must not resurrect pre-snapshot state over a replace=true snapshot.
+		{
+			let mut state = state();
+			state.apply(Envelope {
+				generation: state.generation,
+				event: CoreEvent::NotificationPreferences(crate::notifications::Event::Settings {
+					entries: vec![crate::notifications::Setting {
+						guild: Some(Id(2)),
+						hide_muted_channels: Some(true),
+						..Default::default()
+					}],
+					replace: true,
+				}),
+			});
+			assert_eq!(state.hides_muted_channels(Id(2)), Some(true));
+			let command = state
+				.request_channel_action(Id(3), Action::HideMuted(false))
+				.unwrap();
+			state.apply(Envelope {
+				generation: state.generation,
+				event: CoreEvent::NotificationPreferences(crate::notifications::Event::Settings {
+					entries: vec![],
+					replace: true,
+				}),
+			});
+			assert_eq!(state.hides_muted_channels(Id(2)), Some(false));
+			finish(&mut state, command, Err(Failure::Forbidden));
+			assert_eq!(
+				state.hides_muted_channels(Id(2)),
+				Some(false),
+				"stale HideMuted rollback must not overwrite a replace=true snapshot omitting the guild"
+			);
+		}
+	}
+
+	#[test]
+	fn rejected_idempotent_hide_muted_preserves_prior_setting() {
+		// Rejected idempotent HideMuted(true) preserves prior Some(true) instead of flipping to false.
+		{
+			let mut state = state();
+			state.apply(Envelope {
+				generation: state.generation,
+				event: CoreEvent::NotificationPreferences(crate::notifications::Event::Settings {
+					entries: vec![crate::notifications::Setting {
+						guild: Some(Id(2)),
+						hide_muted_channels: Some(true),
+						..Default::default()
+					}],
+					replace: true,
+				}),
+			});
+			assert_eq!(state.hides_muted_channels(Id(2)), Some(true));
+			let command = state
+				.request_channel_action(Id(3), Action::HideMuted(true))
+				.unwrap();
+			finish(&mut state, command, Err(Failure::Forbidden));
+			assert_eq!(
+				state.hides_muted_channels(Id(2)),
+				Some(true),
+				"failed idempotent HideMuted(true) must preserve prior Some(true)"
+			);
+		}
+		// Rejected HideMuted(true) when previously None restores None instead of fabricating Some(false).
+		{
+			let mut state = state();
+			assert_eq!(state.hides_muted_channels(Id(2)), None);
+			let command = state
+				.request_channel_action(Id(3), Action::HideMuted(true))
+				.unwrap();
+			assert_eq!(state.hides_muted_channels(Id(2)), Some(true));
+			finish(&mut state, command, Err(Failure::Forbidden));
+			assert_eq!(
+				state.hides_muted_channels(Id(2)),
+				None,
+				"failed HideMuted when prior setting was unknown must restore None"
+			);
+		}
 	}
 }

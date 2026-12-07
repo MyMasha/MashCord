@@ -330,7 +330,13 @@ impl ForumSettingsUi {
 		}
 		if let Some(index) = remove {
 			forum.tags.remove(index);
-			self.tag = None;
+			if let Some(draft) = &mut self.tag {
+				match draft.index {
+					Some(edited) if edited == index => self.tag = None,
+					Some(edited) if edited > index => draft.index = Some(edited - 1),
+					_ => {}
+				}
+			}
 		}
 		if self.tag.is_some() {
 			self.tag_editor(ui, state, guild, forum, (images, demo));
@@ -393,7 +399,7 @@ impl ForumSettingsUi {
 				.color(design::palette(ui).text_strong),
 			);
 			let label = dialog::label(ui, "forum-settings-tag-editor-tag-name");
-			dialog::input(
+			let name_input = dialog::input(
 				ui,
 				egui::TextEdit::singleline(&mut draft.tag.name)
 					.align(egui::Align2::LEFT_CENTER)
@@ -401,6 +407,8 @@ impl ForumSettingsUi {
 					.char_limit(TAG_NAME_LIMIT),
 			)
 			.labelled_by(label.id);
+			let enter_pressed =
+				name_input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 			dialog::label(ui, "forum-settings-tag-editor-emoji");
 			ui.horizontal(|ui| {
 				if let Some(choice) = self.chooser(
@@ -462,7 +470,7 @@ impl ForumSettingsUi {
 						)
 					})
 					.inner
-					.clicked()
+					.clicked() || (valid && enter_pressed)
 				{
 					draft.tag.name = draft.tag.name.trim().to_owned();
 					match draft.index {

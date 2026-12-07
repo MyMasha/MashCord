@@ -365,7 +365,10 @@ impl Decoder {
 				.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
 				.map_err(|_| INVALID)?;
 			let duration = u64::try_from(&duration).map_err(|_| INVALID)? as f64 / 10_000_000.0;
-			if duration <= 0.0 || duration > MAX_SECONDS {
+			if !duration.is_finite() || duration <= 0.0 {
+				return Err(INVALID);
+			}
+			if duration > MAX_SECONDS {
 				return Err("Videos longer than two hours are not supported.");
 			}
 			let (display_width, display_height) = if rotation == 90 || rotation == 270 {
@@ -544,9 +547,9 @@ impl Decoder {
 				let frames = bytes
 					.chunks_exact(frame_bytes)
 					.map(|frame| {
-						let left = f32::from_le_bytes(frame[0..4].try_into().unwrap());
+						let left = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
 						let right = if self.info.channels == 2 {
-							f32::from_le_bytes(frame[4..8].try_into().unwrap())
+							f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]])
 						} else {
 							left
 						};
@@ -604,16 +607,20 @@ impl Decoder {
 					if start.is_null() || top.is_null() || length as usize > MAX_FRAME_BYTES {
 						return Err(INVALID);
 					}
-					let pitch =
-						validate_stride(self.width + self.crop.0, self.buffer_height, stride)?;
+					let cropped_width = self.width.checked_add(self.crop.0).ok_or(INVALID)?;
+					let pitch = validate_stride(cropped_width, self.buffer_height, stride)?;
 					let top_offset = (top as usize).checked_sub(start as usize).ok_or(INVALID)?;
 					let bottom_up_offset = if stride < 0 {
-						pitch * (self.buffer_height as usize - 1)
+						pitch
+							.checked_mul(self.buffer_height as usize - 1)
+							.ok_or(INVALID)?
 					} else {
 						0
 					};
 					let first = top_offset.checked_sub(bottom_up_offset).ok_or(INVALID)?;
-					let size = pitch * self.buffer_height as usize;
+					let size = pitch
+						.checked_mul(self.buffer_height as usize)
+						.ok_or(INVALID)?;
 					if first
 						.checked_add(size)
 						.is_none_or(|end| end > length as usize)
@@ -639,8 +646,12 @@ fn dimensions(media: &IMFMediaType) -> Result<(u32, u32), &'static str> {
 }
 
 fn validate_stride(width: u32, height: u32, stride: i32) -> Result<usize, &'static str> {
+	if height == 0 {
+		return Err(INVALID);
+	}
+	let min_pitch = (width as usize).checked_mul(4).ok_or(INVALID)?;
 	let pitch = stride.unsigned_abs() as usize;
-	if pitch < width as usize * 4 || pitch > MAX_FRAME_BYTES / height as usize {
+	if pitch < min_pitch || pitch > MAX_FRAME_BYTES / height as usize {
 		return Err(INVALID);
 	}
 	Ok(pitch)
@@ -684,7 +695,9 @@ fn output_aperture(
 				break;
 			}
 		}
-		if crop.0 + width > bw || crop.1 + height > bh {
+		if crop.0.checked_add(width).is_none_or(|end| end > bw)
+			|| crop.1.checked_add(height).is_none_or(|end| end > bh)
+		{
 			return Err(INVALID);
 		}
 		Ok((bw, bh, crop))
@@ -700,8 +713,15 @@ fn rgba_frame(
 	buffer_height: u32,
 	crop: (u32, u32),
 ) -> Result<Vec<u8>, &'static str> {
-	let pitch = validate_stride(width + crop.0, buffer_height, stride)?;
-	if bytes.len() < pitch * buffer_height as usize || crop.1 + height > buffer_height {
+	let cropped_width = width.checked_add(crop.0).ok_or(INVALID)?;
+	let pitch = validate_stride(cropped_width, buffer_height, stride)?;
+	let needed = pitch.checked_mul(buffer_height as usize).ok_or(INVALID)?;
+	if bytes.len() < needed
+		|| crop
+			.1
+			.checked_add(height)
+			.is_none_or(|end| end > buffer_height)
+	{
 		return Err(INVALID);
 	}
 	let (w, h) = (width as usize, height as usize);
@@ -710,7 +730,11 @@ fn rgba_frame(
 	} else {
 		w
 	};
-	let mut rgba = vec![0; w * h * 4];
+	let rgba_len = w
+		.checked_mul(h)
+		.and_then(|px| px.checked_mul(4))
+		.ok_or(INVALID)?;
+	let mut rgba = vec![0; rgba_len];
 	for y in 0..h {
 		let row = if stride < 0 {
 			buffer_height as usize - 1 - y - crop.1 as usize
@@ -800,6 +824,9 @@ impl ISequentialStream_Impl for ReadStream_Impl {
 			return E_FAIL;
 		}
 		let count = (self.length.saturating_sub(*position)).min(u64::from(cb)) as usize;
+		if count == 0 {
+			return S_FALSE;
+		}
 		let bytes = unsafe { std::slice::from_raw_parts_mut(pv.cast::<u8>(), count) };
 		let mut read = 0;
 		while read < count {

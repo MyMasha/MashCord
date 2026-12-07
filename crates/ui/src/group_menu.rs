@@ -254,6 +254,7 @@ impl GroupMenu {
 		}
 		let colors = design::palette_for(ctx);
 		let mut close = false;
+		let mut submit_enter = false;
 		let busy = dialog.submitted.is_some() || state.group_action_pending();
 		let mut builder = crate::dialog::Dialog::new(
 			"group-editor",
@@ -372,7 +373,17 @@ impl GroupMenu {
 							response.request_focus();
 							dialog.focus_name = false;
 						}
+						if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+							submit_enter = true;
+						}
 					});
+					if dialog.name.trim().is_empty() {
+						crate::dialog::notice(
+							ui,
+							crate::dialog::Level::Error,
+							"Enter a group name (1–100 characters).",
+						);
+					}
 				} else if let Some(reason) = state.leave_group_reason(dialog.channel) {
 					crate::dialog::notice(ui, crate::dialog::Level::Warning, reason);
 				}
@@ -407,8 +418,11 @@ impl GroupMenu {
 				} else {
 					crate::dialog::Action::Danger
 				};
-				ui.add_enabled_ui(!busy && !dialog.choosing && valid, |ui| {
-					if crate::dialog::action(ui, label, kind).clicked() {
+				let can_submit = !busy && !dialog.choosing && valid;
+				ui.add_enabled_ui(can_submit, |ui| {
+					if crate::dialog::action(ui, label, kind).clicked()
+						|| (can_submit && submit_enter)
+					{
 						let command = if dialog.edit {
 							state.edit_group(
 								dialog.channel,

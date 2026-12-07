@@ -321,6 +321,15 @@ fn text(mut value: String, chars: usize, limited: &mut bool) -> String {
 	}
 	value
 }
+fn text_bytes(mut value: String, max_bytes: usize, limited: &mut bool) -> String {
+	let end = value.floor_char_boundary(max_bytes);
+	if end < value.len() {
+		*limited = true;
+		value.truncate(end);
+		value.shrink_to_fit();
+	}
+	value
+}
 fn hash(value: Option<String>) -> Option<String> {
 	value.filter(|s| model::valid_avatar_hash(s))
 }
@@ -422,7 +431,7 @@ pub fn decode_profile(
 		.into_iter()
 		.chain(dto.guild_badges.items)
 		.map(|badge| ProfileBadge {
-			id: text(badge.id, 64, &mut limited),
+			id: text_bytes(badge.id, 64, &mut limited),
 			description: text(badge.description, 256, &mut limited),
 			icon: badge.icon.filter(|icon| model::valid_badge_icon(icon)),
 			art: None,
@@ -542,12 +551,10 @@ pub fn decode_profile(
 	};
 	// Discard optional board summaries first; preserve complete editable profile fields.
 	while profile.bytes() > model::MAX_PROFILE_BYTES {
-		if profile
-			.board
-			.as_mut()
-			.is_some_and(|board| board.pop().is_some())
+		if let Some(board) = profile.board.as_mut()
+			&& board.pop().is_some()
 		{
-			profile.board.as_mut().unwrap().shrink_to_fit();
+			board.shrink_to_fit();
 			continue;
 		}
 		profile.limited = true;
@@ -764,5 +771,19 @@ mod tests {
 				.is_err()
 		);
 		assert!(capped.board.as_ref().unwrap()[0].games[0].name.is_none());
+	}
+
+	#[test]
+	fn multibyte_badge_id_truncates_within_profile_validity_bound() {
+		let payload = json!({
+			"user": {"id": "1", "username": "synthetic"},
+			"user_profile": {},
+			"badges": [{"id": "界".repeat(22), "description": "Synthetic badge"}]
+		});
+		let profile = decode_profile(payload.to_string().as_bytes(), None, false)
+			.expect("multibyte badge id should truncate within UserProfile::valid()");
+		assert!(profile.valid());
+		assert_eq!(profile.badges.len(), 1);
+		assert!(!profile.badges[0].id.is_empty());
 	}
 }

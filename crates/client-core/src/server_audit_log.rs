@@ -30,7 +30,7 @@ impl State {
 	}
 	pub(crate) fn apply_audit_log(&mut self, mut page: Page) {
 		if let Some(old) = self.server_admin.audit_log.as_mut() {
-			if old.entries.len() + page.entries.len() > MAX_ENTRIES
+			if old.entries.len().saturating_add(page.entries.len()) > MAX_ENTRIES
 				|| old.bytes().saturating_add(page.bytes()) > MAX_BYTES
 			{
 				old.has_more = false;

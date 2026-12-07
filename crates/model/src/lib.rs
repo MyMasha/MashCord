@@ -70,6 +70,7 @@ pub use stickers::*;
 mod reactions;
 pub use reactions::*;
 mod search;
+mod validation;
 pub use gifs::*;
 pub use search::*;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -77,6 +78,12 @@ use std::{fmt, str::FromStr};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id(pub u64);
+impl Id {
+	/// Whether this snowflake is nonzero.
+	pub const fn is_valid(self) -> bool {
+		self.0 != 0
+	}
+}
 impl fmt::Display for Id {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		self.0.fmt(f)
@@ -157,14 +164,21 @@ impl User {
 	}
 	pub fn heap_bytes(&self) -> usize {
 		self.name.capacity()
-			+ self.avatar.as_ref().map_or(0, String::capacity)
+			+ validation::opt_str_capacity(&self.avatar)
 			+ self.primary_guild.as_ref().map_or(0, |guild| {
 				std::mem::size_of::<ClanTag>()
 					+ guild.tag.capacity()
-					+ guild.badge.as_ref().map_or(0, String::capacity)
+					+ validation::opt_str_capacity(&guild.badge)
 			}) + self.cosmetics.as_ref().map_or(0, |cosmetics| {
 			std::mem::size_of::<Cosmetics>() + cosmetics.heap_bytes()
 		})
+	}
+	fn default_avatar_index(&self) -> u64 {
+		if self.discriminator == 0 {
+			(self.id.0 >> 22) % 6
+		} else {
+			u64::from(self.discriminator % 5)
+		}
 	}
 	pub fn avatar_key(&self) -> String {
 		if let Some(hash) = self
@@ -174,24 +188,24 @@ impl User {
 		{
 			format!("{}-{hash}", self.id)
 		} else {
-			let index = if self.discriminator == 0 {
-				(self.id.0 >> 22) % 6
-			} else {
-				u64::from(self.discriminator % 5)
-			};
-			format!("default-{index}")
+			format!("default-{}", self.default_avatar_index())
 		}
 	}
 	pub fn avatar_url(&self) -> String {
-		let key = self.avatar_key();
-		if let Some(index) = key.strip_prefix("default-") {
-			format!("https://cdn.discordapp.com/embed/avatars/{index}.png")
-		} else {
-			let (_, hash) = key.split_once('-').expect("avatar key");
+		if let Some(hash) = self
+			.avatar
+			.as_deref()
+			.filter(|hash| valid_avatar_hash(hash))
+		{
 			let ext = if hash.starts_with("a_") { "gif" } else { "png" };
 			format!(
 				"https://cdn.discordapp.com/avatars/{}/{hash}.{ext}?size=128",
 				self.id
+			)
+		} else {
+			format!(
+				"https://cdn.discordapp.com/embed/avatars/{}.png",
+				self.default_avatar_index()
 			)
 		}
 	}
@@ -298,8 +312,8 @@ impl SavedAccount {
 	}
 	pub fn heap_bytes(&self) -> usize {
 		self.name.capacity()
-			+ self.display.as_ref().map_or(0, String::capacity)
-			+ self.avatar.as_ref().map_or(0, String::capacity)
+			+ validation::opt_str_capacity(&self.display)
+			+ validation::opt_str_capacity(&self.avatar)
 	}
 }
 pub fn valid_avatar_hash(hash: &str) -> bool {
@@ -335,9 +349,9 @@ impl InvitePreview {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>() - size_of::<Embed>()
 			+ self.embed.bytes()
-			+ self.about.as_ref().map_or(0, String::capacity)
-			+ self.guild_icon.as_ref().map_or(0, String::capacity)
-			+ self.voice_channel.as_ref().map_or(0, String::capacity)
+			+ validation::opt_str_capacity(&self.about)
+			+ validation::opt_str_capacity(&self.guild_icon)
+			+ validation::opt_str_capacity(&self.voice_channel)
 	}
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -356,8 +370,8 @@ impl Guild {
 	pub fn bytes(&self) -> usize {
 		std::mem::size_of::<Self>()
 			+ self.name.capacity()
-			+ self.icon.as_ref().map_or(0, String::capacity)
-			+ self.banner.as_ref().map_or(0, String::capacity)
+			+ validation::opt_str_capacity(&self.icon)
+			+ validation::opt_str_capacity(&self.banner)
 			+ self.emojis.as_ref().map_or(0, custom_emoji_bytes)
 			+ self.stickers.as_ref().map_or(0, sticker_bytes)
 	}
@@ -413,8 +427,8 @@ impl Channel {
 		size_of::<Self>()
 			+ self.name.capacity()
 			+ self.tags.as_ref().map_or(0, |tags| tags.bytes())
-			+ self.icon.as_ref().map_or(0, String::capacity)
-			+ self.member_list_id.as_ref().map_or(0, String::capacity)
+			+ validation::opt_str_capacity(&self.icon)
+			+ validation::opt_str_capacity(&self.member_list_id)
 			+ self.recipients.capacity() * size_of::<User>()
 			+ self.recipients.iter().map(User::heap_bytes).sum::<usize>()
 	}
@@ -613,36 +627,32 @@ impl Message {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.poll.as_ref().map_or(0, |poll| poll.bytes())
-			+ self.reactions.as_ref().map_or(0, |r| {
-				reaction_bytes(r) + r.capacity().saturating_sub(r.len()) * size_of::<Reaction>()
-			}) + self.content.capacity()
+			+ self
+				.reactions
+				.as_ref()
+				.map_or(0, |r| reaction_bytes(r) + validation::vec_spare_bytes(r))
+			+ self.content.capacity()
 			+ self.author.heap_bytes()
 			+ self.interaction.as_ref().map_or(0, |i| i.heap_bytes())
-			+ self.author_nick.as_ref().map_or(0, String::capacity)
+			+ validation::opt_str_capacity(&self.author_nick)
 			+ self.author_roles.capacity() * size_of::<Id>()
 			+ mention_bytes(&self.mentions)
 			+ self.mention_roles.capacity() * size_of::<Id>()
-			+ self.nonce.as_ref().map_or(0, String::capacity)
+			+ validation::opt_str_capacity(&self.nonce)
 			+ attachment_bytes(&self.attachments)
-			+ self
-				.attachments
-				.capacity()
-				.saturating_sub(self.attachments.len())
-				* size_of::<Attachment>()
+			+ validation::vec_spare_bytes(&self.attachments)
 			+ sticker_bytes(&self.sticker_items)
 			+ component_bytes(&self.components)
 			+ embed_bytes(&self.embeds)
-			+ self.embeds.capacity().saturating_sub(self.embeds.len()) * size_of::<Embed>()
+			+ validation::vec_spare_bytes(&self.embeds)
 	}
 }
 pub const MAX_MENTION_ROLES: usize = 100;
 pub fn valid_mention_roles(roles: &Vec<Id>) -> bool {
 	roles.len() <= MAX_MENTION_ROLES
 		&& roles.capacity() <= MAX_MENTION_ROLES
-		&& roles
-			.iter()
-			.enumerate()
-			.all(|(index, id)| id.0 != 0 && !roles[..index].contains(id))
+		&& roles.iter().all(|id| id.is_valid())
+		&& validation::all_unique_by(roles, |id| *id)
 }
 /// Missing differs from explicit null in partial service updates.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -651,6 +661,48 @@ pub enum Patch<T> {
 	Absent,
 	Null,
 	Value(T),
+}
+impl<T> Patch<T> {
+	pub const fn is_absent(&self) -> bool {
+		matches!(self, Self::Absent)
+	}
+	pub const fn as_value(&self) -> Option<&T> {
+		match self {
+			Self::Value(value) => Some(value),
+			Self::Absent | Self::Null => None,
+		}
+	}
+	pub fn is_valid_value(&self, predicate: impl FnOnce(&T) -> bool) -> bool {
+		self.as_value().is_none_or(predicate)
+	}
+	pub fn from_option_change(before: Option<T>, after: Option<T>) -> Self
+	where
+		T: PartialEq,
+	{
+		if before == after {
+			Self::Absent
+		} else {
+			after.map_or(Self::Null, Self::Value)
+		}
+	}
+	pub fn apply_to_option(&self, target: &mut Option<T>)
+	where
+		T: Clone,
+	{
+		match self {
+			Self::Value(value) => *target = Some(value.clone()),
+			Self::Null => *target = None,
+			Self::Absent => {}
+		}
+	}
+	pub fn merge_from(&mut self, newer: &Self)
+	where
+		T: Clone,
+	{
+		if !newer.is_absent() {
+			self.clone_from(newer);
+		}
+	}
 }
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Patch<T> {
 	fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -784,13 +836,15 @@ impl ActivityImage {
 // The source URL within an external proxy reference is opaque data. Its encoded dots
 // and slashes are not routing separators, but decoded dot segments must still be rejected.
 fn valid_activity_proxy_path(path: &str) -> bool {
+	let path_only = path.split(['?', '#']).next().unwrap_or(path);
 	if path.is_empty()
+		|| path_only.is_empty()
 		|| path.len() > 1024
 		|| path.starts_with('/')
 		|| path
 			.chars()
 			.any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-		|| path.split('/').any(|part| matches!(part, "." | ".."))
+		|| path_only.split('/').any(|part| matches!(part, "." | ".."))
 		|| path
 			.as_bytes()
 			.windows(3)
@@ -800,22 +854,18 @@ fn valid_activity_proxy_path(path: &str) -> bool {
 	}
 	let encoded_separator =
 		|part: &[u8]| part.eq_ignore_ascii_case(b"%2e") || part.eq_ignore_ascii_case(b"%2f");
-	if !path.as_bytes().windows(3).any(encoded_separator) {
+	if !path_only.as_bytes().windows(3).any(encoded_separator) {
 		return true;
 	}
 	// Confine the encoding exception to the same external-image envelope the worker
 	// accepts. Do not relax references to other Discord paths or encoded authorities.
-	let Some((hash, source)) = path
+	let Some((hash, source)) = path_only
 		.strip_prefix("external/")
 		.and_then(|p| p.split_once('/'))
 	else {
 		return false;
 	};
-	if !(16..=256).contains(&hash.len())
-		|| !hash
-			.bytes()
-			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-	{
+	if !validation::valid_ascii_slug(hash, 16, 256) {
 		return false;
 	}
 	let Some((mut scheme, mut source)) = source.split_once('/') else {
@@ -837,7 +887,7 @@ fn valid_activity_proxy_path(path: &str) -> bool {
 	{
 		return false;
 	}
-	let bytes = path.as_bytes();
+	let bytes = path_only.as_bytes();
 	let (mut index, mut dots) = (0, Some(0));
 	while let Some(&byte) = bytes.get(index) {
 		let (byte, length) = match bytes.get(index..index + 3) {
@@ -892,8 +942,8 @@ impl RichActivity {
 	}
 	pub fn heap_bytes(&self) -> usize {
 		self.name.capacity()
-			+ self.details.as_ref().map_or(0, String::capacity)
-			+ self.state.as_ref().map_or(0, String::capacity)
+			+ validation::opt_str_capacity(&self.details)
+			+ validation::opt_str_capacity(&self.state)
 			+ self.image.as_ref().map_or(0, ActivityImage::heap_bytes)
 			+ self
 				.small_image
@@ -914,11 +964,30 @@ impl RichActivity {
 }
 
 fn valid_presence_text(text: &str) -> bool {
-	!text.is_empty()
-		&& text.len() <= 512
-		&& text.chars().count() <= 128
-		&& text.trim() == text
-		&& !text.chars().any(char::is_control)
+	!text.is_empty() && text.trim() == text && validation::valid_text_chars(text, 128, false)
+}
+
+fn valid_member_status(status: &str) -> bool {
+	matches!(status, "online" | "idle" | "dnd" | "offline")
+}
+
+fn valid_presence_fields(
+	status: Option<&str>,
+	custom_status: Option<&str>,
+	activities: &[RichActivity],
+) -> bool {
+	status.is_none_or(valid_member_status)
+		&& custom_status.is_none_or(valid_presence_text)
+		&& activities.len() <= MAX_RICH_ACTIVITIES
+		&& activities.iter().all(RichActivity::valid)
+}
+
+fn activities_heap_bytes(activities: &Vec<RichActivity>) -> usize {
+	activities.capacity() * size_of::<RichActivity>()
+		+ activities
+			.iter()
+			.map(RichActivity::heap_bytes)
+			.sum::<usize>()
 }
 
 /// Fixed-size client session flags for an already-loaded user.
@@ -948,27 +1017,17 @@ pub struct MemberPresence {
 
 impl MemberPresence {
 	pub fn valid(&self) -> bool {
-		self.user.0 != 0
-			&& self
-				.status
-				.as_deref()
-				.is_none_or(|status| matches!(status, "online" | "idle" | "dnd" | "offline"))
-			&& self
-				.custom_status
-				.as_deref()
-				.is_none_or(valid_presence_text)
-			&& self.activities.len() <= MAX_RICH_ACTIVITIES
-			&& self.activities.iter().all(RichActivity::valid)
+		self.user.is_valid()
+			&& valid_presence_fields(
+				self.status.as_deref(),
+				self.custom_status.as_deref(),
+				&self.activities,
+			)
 	}
 	pub fn heap_bytes(&self) -> usize {
-		self.status.as_ref().map_or(0, String::capacity)
-			+ self.custom_status.as_ref().map_or(0, String::capacity)
-			+ self.activities.capacity() * size_of::<RichActivity>()
-			+ self
-				.activities
-				.iter()
-				.map(RichActivity::heap_bytes)
-				.sum::<usize>()
+		validation::opt_str_capacity(&self.status)
+			+ validation::opt_str_capacity(&self.custom_status)
+			+ activities_heap_bytes(&self.activities)
 	}
 }
 
@@ -986,24 +1045,19 @@ pub struct Member {
 }
 impl Member {
 	pub fn valid(&self) -> bool {
-		self.user.id.0 != 0
-			&& self
-				.status
-				.as_deref()
-				.is_none_or(|status| matches!(status, "online" | "idle" | "dnd" | "offline"))
-			&& self
-				.custom_status
-				.as_deref()
-				.is_none_or(valid_presence_text)
-			&& self.activities.len() <= MAX_RICH_ACTIVITIES
-			&& self.activities.iter().all(RichActivity::valid)
+		self.user.id.is_valid()
+			&& valid_presence_fields(
+				self.status.as_deref(),
+				self.custom_status.as_deref(),
+				&self.activities,
+			)
 	}
 	/// Drops presence details this client cannot show, keeping the member row itself.
 	pub fn sanitize_presence(&mut self) {
 		if self
 			.status
 			.as_deref()
-			.is_some_and(|status| !matches!(status, "online" | "idle" | "dnd" | "offline"))
+			.is_some_and(|status| !valid_member_status(status))
 		{
 			self.status = None;
 		}
@@ -1021,15 +1075,10 @@ impl Member {
 		size_of::<Self>()
 			+ self.roles.capacity() * size_of::<Id>()
 			+ self.user.heap_bytes()
-			+ self.nick.as_ref().map_or(0, String::capacity)
-			+ self.status.as_ref().map_or(0, String::capacity)
-			+ self.custom_status.as_ref().map_or(0, String::capacity)
-			+ self.activities.capacity() * size_of::<RichActivity>()
-			+ self
-				.activities
-				.iter()
-				.map(RichActivity::heap_bytes)
-				.sum::<usize>()
+			+ validation::opt_str_capacity(&self.nick)
+			+ validation::opt_str_capacity(&self.status)
+			+ validation::opt_str_capacity(&self.custom_status)
+			+ activities_heap_bytes(&self.activities)
 	}
 }
 #[derive(Clone)]
@@ -1232,6 +1281,36 @@ mod presence_tests {
 			"attachments/1/2/art%2Fsecret.png",
 		] {
 			assert!(!ActivityImage::Proxy(path.into()).valid(), "{path}");
+		}
+	}
+
+	#[test]
+	fn url_validators_reject_query_fragment_and_encoded_dot_segments() {
+		for path in [
+			"attachments/1/2/..?x=1",
+			"attachments/1/2/..#frag",
+			"external/abcdefghijklmnopqrstuvwxyzABCDEFG/https/example.com/art/%2e%2e?x=1",
+			"external/abcdefghijklmnopqrstuvwxyzABCDEFG/https/example.com/art/%2E%2E#frag",
+		] {
+			assert!(!ActivityImage::Proxy(path.into()).valid(), "{path}");
+		}
+		for url in [
+			"https://cdn.discordapp.com/badge-icons/%2e%2e/secret.png",
+			"https://media.discordapp.net/badge-icons/%2E%2E/secret.png",
+		] {
+			assert!(!badges::valid_badge_url(url), "{url}");
+		}
+		for url in [
+			"https://cdn.discordapp.com/attachments/1/2/%2e%2e/secret.png",
+			"https://media.discordapp.net/external/hash/%2E%2E/secret.png",
+		] {
+			assert!(!valid_discord_media_url(url), "{url}");
+		}
+		for url in [
+			"https://media.tenor.com/x/%2e%2e/tenor.gif",
+			"https://static.klipy.com/synthetic/%2E%2E/wave.png",
+		] {
+			assert!(!valid_gif_preview(url), "{url}");
 		}
 	}
 }

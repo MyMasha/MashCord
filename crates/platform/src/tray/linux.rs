@@ -113,7 +113,13 @@ impl Tray {
 				result = tokio::time::timeout(Duration::from_secs(3), async {
 					let bus = zbus::Connection::session().await?;
 					let dbus = zbus::fdo::DBusProxy::new(&bus).await?;
-					dbus.name_has_owner("org.kde.StatusNotifierWatcher".try_into().unwrap()).await
+					dbus.name_has_owner(
+						zbus::names::WellKnownName::from_static_str_unchecked(
+							"org.kde.StatusNotifierWatcher",
+						)
+						.into(),
+					)
+					.await
 				}) => matches!(result, Ok(Ok(true))),
 			};
 			if !host_present || handle.is_closed() {
@@ -272,8 +278,16 @@ fn write_symbolic_icon(icon_name: &str) -> Option<String> {
 		.mode(0o700)
 		.create(&directory)
 		.ok()?;
+	let meta = std::fs::symlink_metadata(&directory).ok()?;
+	if !meta.is_dir() || meta.file_type().is_symlink() {
+		return None;
+	}
 	let svg = recolorable_svg(include_str!("../../../../assets/brand/mashcord-mark.svg"));
-	std::fs::write(directory.join(format!("{icon_name}.svg")), svg).ok()?;
+	let path = directory.join(format!("{icon_name}.svg"));
+	if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+		return None;
+	}
+	std::fs::write(path, svg).ok()?;
 	directory.to_str().map(str::to_owned)
 }
 

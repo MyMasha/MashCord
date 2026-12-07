@@ -71,6 +71,12 @@ pub extern "system" fn Java_com_mymasha_mashcord_nativebridge_MashCordNative_nat
 	if handle == 0 {
 		return JNI_FALSE;
 	}
+	if !env
+		.get_array_length(&pcm480)
+		.is_ok_and(|len| len >= FRAME_SAMPLES as jint)
+	{
+		return JNI_FALSE;
+	}
 	let mut frame = [0_i16; FRAME_SAMPLES];
 	if env.get_short_array_region(&pcm480, 0, &mut frame).is_err() {
 		return JNI_FALSE;
@@ -87,9 +93,14 @@ pub extern "system" fn Java_com_mymasha_mashcord_nativebridge_MashCordNative_nat
 	if env.set_short_array_region(&pcm480, 0, &frame).is_err() {
 		return JNI_FALSE;
 	}
-	let mut packed = [0.0_f32; 7];
-	pack_telemetry(telemetry, &mut packed);
-	let _ = env.set_float_array_region(&telemetry_out, 0, &packed);
+	if env
+		.get_array_length(&telemetry_out)
+		.is_ok_and(|len| len >= 7)
+	{
+		let mut packed = [0.0_f32; 7];
+		pack_telemetry(telemetry, &mut packed);
+		let _ = env.set_float_array_region(&telemetry_out, 0, &packed);
+	}
 	JNI_TRUE
 }
 
@@ -173,6 +184,12 @@ pub extern "system" fn Java_com_mymasha_mashcord_nativebridge_MashCordNative_nat
 	if handle == 0 {
 		return std::ptr::null_mut();
 	}
+	if !env
+		.get_array_length(&pcm960)
+		.is_ok_and(|len| len >= OPUS_FRAME_SAMPLES as jint)
+	{
+		return std::ptr::null_mut();
+	}
 	let mut frame = [0_i16; OPUS_FRAME_SAMPLES];
 	if env.get_short_array_region(&pcm960, 0, &mut frame).is_err() {
 		return std::ptr::null_mut();
@@ -186,9 +203,14 @@ pub extern "system" fn Java_com_mymasha_mashcord_nativebridge_MashCordNative_nat
 		return std::ptr::null_mut();
 	};
 	drop(session);
-	let mut packed = [0.0_f32; 7];
-	pack_telemetry(telemetry, &mut packed);
-	let _ = env.set_float_array_region(&telemetry_out, 0, &packed);
+	if env
+		.get_array_length(&telemetry_out)
+		.is_ok_and(|len| len >= 7)
+	{
+		let mut packed = [0.0_f32; 7];
+		pack_telemetry(telemetry, &mut packed);
+		let _ = env.set_float_array_region(&telemetry_out, 0, &packed);
+	}
 	match env.byte_array_from_slice(&packet) {
 		Ok(arr) => arr.into_raw(),
 		Err(_) => std::ptr::null_mut(),
@@ -228,13 +250,20 @@ pub extern "system" fn Java_com_mymasha_mashcord_nativebridge_MashCordNative_nat
 		return 0;
 	};
 	drop(session);
+	let to_copy = decoded.min(OPUS_FRAME_SAMPLES);
+	if !env
+		.get_array_length(&out_pcm960)
+		.is_ok_and(|len| len >= to_copy as jint)
+	{
+		return -1;
+	}
 	if env
-		.set_short_array_region(&out_pcm960, 0, &pcm[..decoded.min(OPUS_FRAME_SAMPLES)])
+		.set_short_array_region(&out_pcm960, 0, &pcm[..to_copy])
 		.is_err()
 	{
 		return -1;
 	}
-	decoded as jint
+	to_copy as jint
 }
 
 #[unsafe(no_mangle)]

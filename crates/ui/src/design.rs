@@ -175,8 +175,8 @@ impl Variant {
 	}
 	fn from_u8(value: u8) -> Variant {
 		Variant::ALL
-			.into_iter()
-			.find(|v| *v as u8 == value)
+			.get(value as usize)
+			.copied()
 			.unwrap_or_default()
 	}
 }
@@ -341,6 +341,8 @@ pub(crate) fn paint_gradient_mesh(
 	let half = 0.5 * (axis.x.abs() + axis.y.abs()).max(0.001);
 	let mut mesh = egui::Mesh::default();
 	let stride = GRID + 1;
+	mesh.vertices.reserve(stride * stride);
+	mesh.indices.reserve(GRID * GRID * 6);
 	for row in 0..=GRID {
 		let v = row as f32 / GRID as f32;
 		let y = egui::lerp(rect.top()..=rect.bottom(), v);
@@ -1271,24 +1273,38 @@ fn recolor(mut palette: Palette, theme: ExtensionPalette) -> Palette {
 	palette.canvas = palette.chat;
 	palette.surface = palette.sidebar;
 	if theme.colors[ACCENT_FIELD].is_some() {
-		let surface = palette
-			.backdrop
-			.map_or(palette.chat.to_opaque(), |[top, bottom]| {
-				mix(top, bottom, 0.5).to_opaque()
-			})
-			.blend(palette.chat);
-		let accent = surface.blend(palette.accent);
-		if theme.colors[ACCENT_TEXT_FIELD].is_none() {
-			palette.accent_text = contrast_text(accent);
-		}
-		if theme.colors[MENTION_BG_FIELD].is_none() {
-			palette.mention_bg = palette.accent.gamma_multiply(76.0 / 255.0);
-		}
-		if theme.colors[MENTION_TEXT_FIELD].is_none() {
-			palette.mention_text = readable_tint(accent, surface);
-		}
+		derive_accent_tokens(
+			&mut palette,
+			theme.colors[ACCENT_TEXT_FIELD].is_some(),
+			theme.colors[MENTION_BG_FIELD].is_some(),
+			theme.colors[MENTION_TEXT_FIELD].is_some(),
+		);
 	}
 	palette
+}
+
+pub(crate) fn derive_accent_tokens(
+	palette: &mut Palette,
+	has_accent_text: bool,
+	has_mention_bg: bool,
+	has_mention_text: bool,
+) {
+	let surface = palette
+		.backdrop
+		.map_or(palette.chat.to_opaque(), |[top, bottom]| {
+			mix(top, bottom, 0.5).to_opaque()
+		})
+		.blend(palette.chat);
+	let accent = surface.blend(palette.accent);
+	if !has_accent_text {
+		palette.accent_text = contrast_text(accent);
+	}
+	if !has_mention_bg {
+		palette.mention_bg = palette.accent.gamma_multiply(76.0 / 255.0);
+	}
+	if !has_mention_text {
+		palette.mention_text = readable_tint(accent, surface);
+	}
 }
 /// Indices in [`THEME_FIELDS`] whose defaults follow `accent`.
 const ACCENT_FIELD: usize = 11;
@@ -2291,11 +2307,7 @@ fn wide_button(
 			egui::StrokeKind::Outside,
 		);
 	}
-	let galley = painter.layout_no_wrap(
-		label.to_owned(),
-		FontId::new(15.0, medium_family(ui.ctx())),
-		text,
-	);
+	let galley = painter.layout_no_wrap(label, FontId::new(15.0, medium_family(ui.ctx())), text);
 	let icon_size = if icon.is_some() { 20.0 } else { 0.0 };
 	let gap = if icon.is_some() { 10.0 } else { 0.0 };
 	let total = icon_size + gap + galley.size().x;
@@ -2464,9 +2476,11 @@ pub fn account_row_with_remove(
 				),
 			)
 		});
-		remove.on_hover_text(crate::i18n::translate(
-			"design-account-row-with-remove-forget-this-account-on-this-device",
-		))
+		LazyHover::on_hover_text_with(remove, || {
+			crate::i18n::translate(
+				"design-account-row-with-remove-forget-this-account-on-this-device",
+			)
+		})
 	});
 	(response, remove)
 }
@@ -3413,12 +3427,13 @@ pub fn build_badge(ui: &mut egui::Ui, build: Build) -> Option<egui::Response> {
 		}
 	}
 	let mut x = glyph.right() + 5.0;
+	let title_size = title.size();
 	painter.galley(
-		egui::pos2(x, rect.center().y - title.size().y / 2.0),
-		title.clone(),
+		egui::pos2(x, rect.center().y - title_size.y / 2.0),
+		title,
 		Color32::WHITE,
 	);
-	x += title.size().x;
+	x += title_size.x;
 	if let Some(version) = version {
 		x += 6.0;
 		painter.line_segment(
@@ -3464,25 +3479,22 @@ pub fn switch(
 	let width = ui.available_width();
 	let text_width = (width - 64.0).max(80.0);
 	let title = ui.painter().layout(
-		label.to_owned(),
+		label,
 		FontId::new(16.0, medium_family(ui.ctx())),
 		p.text_strong,
 		text_width,
 	);
 	let detail = description.map(|text| {
-		ui.painter().layout(
-			text.to_owned(),
-			FontId::proportional(13.0),
-			p.muted,
-			text_width,
-		)
+		ui.painter()
+			.layout(text, FontId::proportional(13.0), p.muted, text_width)
 	});
 	let pad_y = match ui_density() {
 		UiDensity::Compact => 5.0,
 		UiDensity::Default => 8.0,
 		UiDensity::Spacious => 11.0,
 	};
-	let text_height = title.size().y + detail.as_ref().map_or(0.0, |d| d.size().y + 4.0);
+	let title_height = title.size().y;
+	let text_height = title_height + detail.as_ref().map_or(0.0, |d| d.size().y + 4.0);
 	let (rect, mut response) = ui.allocate_exact_size(
 		egui::vec2(width, text_height.max(24.0) + pad_y * 2.0),
 		egui::Sense::click(),
@@ -3492,20 +3504,22 @@ pub fn switch(
 		response.mark_changed();
 	}
 	response.widget_info(|| {
-		egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *enabled, &label)
+		egui::WidgetInfo::selected(
+			egui::Role::CheckBox,
+			ui.is_enabled(),
+			*enabled,
+			&title.job.text,
+		)
 	});
 	let painter = ui.painter();
 	let mut y = rect.top() + pad_y;
-	painter.galley(egui::pos2(rect.left(), y), title.clone(), p.text_strong);
-	y += title.size().y + 4.0;
+	painter.galley(egui::pos2(rect.left(), y), title, p.text_strong);
+	y += title_height + 4.0;
 	if let Some(detail) = detail {
 		painter.galley(egui::pos2(rect.left(), y), detail, p.muted);
 	}
 	let pill = egui::Rect::from_center_size(
-		egui::pos2(
-			rect.right() - 20.0,
-			rect.top() + pad_y + title.size().y / 2.0,
-		),
+		egui::pos2(rect.right() - 20.0, rect.top() + pad_y + title_height / 2.0),
 		egui::vec2(40.0, 24.0),
 	);
 	// The knob slides and the track tints over `animation_time`; settled switches are static.
@@ -3585,13 +3599,12 @@ fn sized_button(ui: &mut egui::Ui, label: &str, kind: ButtonKind, full: bool) ->
 		),
 	};
 	let font = FontId::new(14.0, medium_family(ui.ctx()));
-	let galley = ui
-		.painter()
-		.layout_no_wrap(label.to_owned(), font, Color32::WHITE);
+	let galley = ui.painter().layout_no_wrap(label, font, Color32::WHITE);
+	let galley_size = galley.size();
 	let width = if full {
 		ui.available_width()
 	} else {
-		(galley.size().x + 32.0).max(if kind == ButtonKind::Neutral {
+		(galley_size.x + 32.0).max(if kind == ButtonKind::Neutral {
 			72.0
 		} else {
 			92.0
@@ -3599,7 +3612,9 @@ fn sized_button(ui: &mut egui::Ui, label: &str, kind: ButtonKind, full: bool) ->
 	};
 	let (rect, response) =
 		ui.allocate_exact_size(egui::vec2(width, BUTTON_HEIGHT), egui::Sense::click());
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+	response.widget_info(|| {
+		egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &galley.job.text)
+	});
 	let enabled = ui.is_enabled();
 	let hot = response.hovered() || response.has_focus();
 	let fill = if !enabled {
@@ -3629,17 +3644,12 @@ fn sized_button(ui: &mut egui::Ui, label: &str, kind: ButtonKind, full: bool) ->
 			egui::StrokeKind::Outside,
 		);
 	}
-	painter.galley_with_override_text_color(
-		rect.center() - galley.size() * 0.5,
-		galley.clone(),
-		text,
-	);
+	painter.galley_with_override_text_color(rect.center() - galley_size * 0.5, galley, text);
 	response
 }
 
 /// Uppercase label above a form control.
 pub fn label(ui: &mut egui::Ui, text: &str) -> egui::Response {
-	let text = crate::i18n::translate_if_key(text);
 	let colors = palette(ui);
 	let response = ui.label(eyebrow(ui, text, colors.muted));
 	ui.add_space(6.0);
@@ -3879,36 +3889,34 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
 	if labels.is_empty() {
 		return None;
 	}
-	let labels: Vec<_> = labels
-		.iter()
-		.map(|label| crate::i18n::translate_if_key(label))
-		.collect();
 	let p = palette(ui);
 	let font = FontId::new(13.0, medium_family(ui.ctx()));
-	let widths: Vec<f32> = labels
+	let galleys: Vec<_> = labels
 		.iter()
 		.map(|label| {
-			ui.painter()
-				.layout_no_wrap(label.clone(), font.clone(), p.text)
-				.size()
-				.x + 28.0
+			ui.painter().layout_no_wrap(
+				crate::i18n::translate_if_key(label),
+				font.clone(),
+				Color32::WHITE,
+			)
 		})
 		.collect();
 	let height = 32.0;
-	let total = widths.iter().sum::<f32>() + 8.0;
+	let total = galleys.iter().map(|g| g.size().x + 28.0).sum::<f32>() + 8.0;
 	let (rect, base) = ui.allocate_exact_size(
 		egui::vec2(total.min(ui.available_width()), height + 8.0),
 		egui::Sense::hover(),
 	);
 	// Interact before painting so the whole group can be drawn in one pass.
 	let mut x = rect.left() + 4.0;
-	let segments: Vec<(egui::Rect, egui::Response)> = widths
+	let segments: Vec<(egui::Rect, egui::Response)> = galleys
 		.iter()
 		.enumerate()
-		.map(|(index, width)| {
+		.map(|(index, galley)| {
+			let width = galley.size().x + 28.0;
 			let segment = egui::Rect::from_min_size(
 				egui::pos2(x, rect.top() + 4.0),
-				egui::vec2(*width, height),
+				egui::vec2(width, height),
 			);
 			x += width;
 			let response = ui.interact(segment, base.id.with(index), egui::Sense::click());
@@ -3923,13 +3931,13 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
 		p.base.gamma_multiply(if enabled { 1.0 } else { 0.5 }),
 	);
 	let mut clicked = None;
-	for (index, (segment, response)) in segments.iter().enumerate() {
+	for (index, ((segment, response), galley)) in segments.into_iter().zip(galleys).enumerate() {
 		let active = index == selected;
 		let hot = enabled && (response.hovered() || response.has_focus());
 		if active {
-			painter.rect_filled(*segment, 8, p.selected);
+			painter.rect_filled(segment, 8, p.selected);
 		} else if hot {
-			painter.rect_filled(*segment, 8, p.hover);
+			painter.rect_filled(segment, 8, p.hover);
 		}
 		if response.has_focus() {
 			painter.rect_stroke(
@@ -3948,17 +3956,15 @@ pub fn segmented(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<
 		} else {
 			p.muted
 		};
-		painter.text(
-			segment.center(),
-			egui::Align2::CENTER_CENTER,
-			&labels[index],
-			font.clone(),
+		response.widget_info(|| {
+			egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, active, &galley.job.text)
+		});
+		let galley_size = galley.size();
+		painter.galley_with_override_text_color(
+			segment.center() - galley_size * 0.5,
+			galley,
 			color,
 		);
-		let label = labels[index].to_owned();
-		response.widget_info(|| {
-			egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, active, &label)
-		});
 		if response.clicked() && !active {
 			clicked = Some(index);
 		}
@@ -4023,9 +4029,8 @@ impl Select {
 		let (rect, _) =
 			ui.allocate_exact_size(egui::vec2(width, SELECT_HEIGHT), egui::Sense::hover());
 		let response = ui.interact(rect, id, egui::Sense::click());
-		let label = self.text.text().to_owned();
 		response.widget_info(|| {
-			egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), &label)
+			egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), self.text.text())
 		});
 		let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
 		if ui.is_rect_visible(rect) {
@@ -4256,14 +4261,15 @@ pub fn row<R>(
 pub fn text_action(ui: &mut egui::Ui, label: &str) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
 	let p = palette(ui);
-	let galley = ui.painter().layout_no_wrap(
-		label.to_owned(),
-		FontId::new(13.0, medium_family(ui.ctx())),
-		p.muted,
-	);
+	let galley =
+		ui.painter()
+			.layout_no_wrap(label, FontId::new(13.0, medium_family(ui.ctx())), p.muted);
+	let galley_size = galley.size();
 	let (rect, response) =
-		ui.allocate_exact_size(galley.size() + egui::vec2(12.0, 12.0), egui::Sense::click());
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+		ui.allocate_exact_size(galley_size + egui::vec2(12.0, 12.0), egui::Sense::click());
+	response.widget_info(|| {
+		egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &galley.job.text)
+	});
 	let enabled = ui.is_enabled();
 	let hot = enabled && (response.hovered() || response.has_focus());
 	let color = if !enabled {
@@ -4277,13 +4283,13 @@ pub fn text_action(ui: &mut egui::Ui, label: &str) -> egui::Response {
 	if hot {
 		painter.rect_filled(rect, 6, p.hover);
 	}
-	let pos = rect.center() - galley.size() * 0.5;
-	painter.galley_with_override_text_color(pos, galley.clone(), color);
+	let pos = rect.center() - galley_size * 0.5;
+	painter.galley_with_override_text_color(pos, galley, color);
 	if hot {
 		painter.line_segment(
 			[
 				egui::pos2(pos.x, rect.bottom() - 5.0),
-				egui::pos2(pos.x + galley.size().x, rect.bottom() - 5.0),
+				egui::pos2(pos.x + galley_size.x, rect.bottom() - 5.0),
 			],
 			Stroke::new(1.0, color),
 		);
@@ -4305,26 +4311,28 @@ pub fn radio_row(
 	let width = ui.available_width();
 	let text_width = (width - 44.0).max(80.0);
 	let title = ui.painter().layout(
-		label.to_owned(),
+		label,
 		FontId::new(15.0, medium_family(ui.ctx())),
 		p.text_strong,
 		text_width,
 	);
 	let detail = detail.map(|text| {
-		ui.painter().layout(
-			text.to_owned(),
-			FontId::proportional(13.0),
-			p.muted,
-			text_width,
-		)
+		ui.painter()
+			.layout(text, FontId::proportional(13.0), p.muted, text_width)
 	});
-	let text_height = title.size().y + detail.as_ref().map_or(0.0, |d| d.size().y + 2.0);
+	let title_height = title.size().y;
+	let text_height = title_height + detail.as_ref().map_or(0.0, |d| d.size().y + 2.0);
 	let (rect, response) = ui.allocate_exact_size(
 		egui::vec2(width, text_height.max(20.0) + 16.0),
 		egui::Sense::click(),
 	);
 	response.widget_info(|| {
-		egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, &label)
+		egui::WidgetInfo::selected(
+			egui::Role::RadioButton,
+			ui.is_enabled(),
+			selected,
+			&title.job.text,
+		)
 	});
 	let enabled = ui.is_enabled();
 	let hot = enabled && (response.hovered() || response.has_focus());
@@ -4332,7 +4340,7 @@ pub fn radio_row(
 	if hot {
 		painter.rect_filled(rect.expand2(egui::vec2(8.0, 0.0)), 8, p.hover);
 	}
-	let marker = egui::pos2(rect.left() + 10.0, rect.top() + 8.0 + title.size().y * 0.5);
+	let marker = egui::pos2(rect.left() + 10.0, rect.top() + 8.0 + title_height * 0.5);
 	let ring = if selected {
 		p.accent
 	} else if hot {
@@ -4358,8 +4366,8 @@ pub fn radio_row(
 		p.text_strong.gamma_multiply(0.5)
 	};
 	let mut y = rect.top() + 8.0;
-	painter.galley(egui::pos2(rect.left() + 32.0, y), title.clone(), text_color);
-	y += title.size().y + 2.0;
+	painter.galley(egui::pos2(rect.left() + 32.0, y), title, text_color);
+	y += title_height + 2.0;
 	if let Some(detail) = detail {
 		painter.galley(egui::pos2(rect.left() + 32.0, y), detail, p.muted);
 	}
@@ -4427,12 +4435,14 @@ pub fn slider<T: egui::emath::Numeric>(
 		*value = T::from_f64(current);
 		response.mark_changed();
 	}
-	let readout = if T::INTEGRAL {
-		format!("{}{suffix}", current as i64)
-	} else {
-		format!("{current:.1}{suffix}")
-	};
-	response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), current, readout.clone()));
+	response.widget_info(|| {
+		let readout = if T::INTEGRAL {
+			format!("{}{suffix}", current as i64)
+		} else {
+			format!("{current:.1}{suffix}")
+		};
+		egui::WidgetInfo::slider(ui.is_enabled(), current, readout)
+	});
 	let t = ((current - min) / span).clamp(0.0, 1.0) as f32;
 	let knob = egui::pos2(track.left() + track.width() * t, track.center().y);
 	let hot = enabled && (response.hovered() || response.dragged() || response.has_focus());
@@ -4616,7 +4626,6 @@ pub fn card_divider(ui: &mut egui::Ui) {
 
 /// Card body with a group title above it, the way every settings page introduces a group.
 pub fn group<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-	let title = crate::i18n::translate_if_key(title);
 	let p = palette(ui);
 	ui.add_space(4.0);
 	ui.label(eyebrow(ui, title, p.muted));
@@ -4709,8 +4718,9 @@ pub const CODEBLOCK_THEMES: &[(&str, &str)] = &[
 /// Resolves a syntax highlighting palette by name (`"default"`, `"github-dark"`, `"dracula"`,
 /// `"catppuccin"`, `"monokai"`, `"nord"`, `"one-dark"`), falling back cleanly to [`code_colors`].
 pub fn code_colors_for(ui: &egui::Ui, theme_name: &str) -> CodeColors {
-	match theme_name.trim().to_ascii_lowercase().as_str() {
-		"github-dark" => CodeColors {
+	let name = theme_name.trim();
+	if name.eq_ignore_ascii_case("github-dark") {
+		CodeColors {
 			keyword: rgb(0xff7b72),
 			type_name: rgb(0xffa657),
 			function: rgb(0xd2a8ff),
@@ -4723,8 +4733,9 @@ pub fn code_colors_for(ui: &egui::Ui, theme_name: &str) -> CodeColors {
 			punctuation: rgb(0xc9d1d9),
 			added: rgb(0x3fb950),
 			removed: rgb(0xf85149),
-		},
-		"dracula" => CodeColors {
+		}
+	} else if name.eq_ignore_ascii_case("dracula") {
+		CodeColors {
 			keyword: rgb(0xff79c6),
 			type_name: rgb(0x8be9fd),
 			function: rgb(0x50fa7b),
@@ -4737,8 +4748,9 @@ pub fn code_colors_for(ui: &egui::Ui, theme_name: &str) -> CodeColors {
 			punctuation: rgb(0xf8f8f2),
 			added: rgb(0x50fa7b),
 			removed: rgb(0xff5555),
-		},
-		"catppuccin" => CodeColors {
+		}
+	} else if name.eq_ignore_ascii_case("catppuccin") {
+		CodeColors {
 			keyword: rgb(0xcba6f7),
 			type_name: rgb(0xf9e2af),
 			function: rgb(0x89b4fa),
@@ -4751,8 +4763,9 @@ pub fn code_colors_for(ui: &egui::Ui, theme_name: &str) -> CodeColors {
 			punctuation: rgb(0x9399b2),
 			added: rgb(0xa6e3a1),
 			removed: rgb(0xf38ba8),
-		},
-		"monokai" => CodeColors {
+		}
+	} else if name.eq_ignore_ascii_case("monokai") {
+		CodeColors {
 			keyword: rgb(0xf92672),
 			type_name: rgb(0x66d9ef),
 			function: rgb(0xa6e22e),
@@ -4765,8 +4778,9 @@ pub fn code_colors_for(ui: &egui::Ui, theme_name: &str) -> CodeColors {
 			punctuation: rgb(0xf8f8f2),
 			added: rgb(0xa6e22e),
 			removed: rgb(0xf92672),
-		},
-		"nord" => CodeColors {
+		}
+	} else if name.eq_ignore_ascii_case("nord") {
+		CodeColors {
 			keyword: rgb(0x81a1c1),
 			type_name: rgb(0x8fbcbb),
 			function: rgb(0x88c0d0),
@@ -4779,8 +4793,9 @@ pub fn code_colors_for(ui: &egui::Ui, theme_name: &str) -> CodeColors {
 			punctuation: rgb(0xd8dee9),
 			added: rgb(0xa3be8c),
 			removed: rgb(0xbf616a),
-		},
-		"one-dark" => CodeColors {
+		}
+	} else if name.eq_ignore_ascii_case("one-dark") {
+		CodeColors {
 			keyword: rgb(0xc678dd),
 			type_name: rgb(0xe5c07b),
 			function: rgb(0x61afef),
@@ -4793,8 +4808,9 @@ pub fn code_colors_for(ui: &egui::Ui, theme_name: &str) -> CodeColors {
 			punctuation: rgb(0xabb2bf),
 			added: rgb(0x98c379),
 			removed: rgb(0xe06c75),
-		},
-		_ => code_colors(ui),
+		}
+	} else {
+		code_colors(ui)
 	}
 }
 

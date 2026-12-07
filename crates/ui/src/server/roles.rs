@@ -59,6 +59,9 @@ impl RolesUi {
 	pub fn editing(&self) -> bool {
 		self.selected.is_some()
 	}
+	pub fn overlay_open(&self) -> bool {
+		self.switch_to.is_some() || self.delete.is_some()
+	}
 	pub fn has_changes(&self) -> bool {
 		self.draft != self.baseline
 			|| !matches!(self.icon, Patch::Absent)
@@ -149,7 +152,7 @@ impl RolesUi {
 			false
 		}
 	}
-	fn sync(&mut self, state: &State, guild: Id) {
+	pub fn sync(&mut self, state: &State, guild: Id) {
 		if let Some(tab) = self.preview_tab
 			&& let Some(role) = state.server_admin.roles.as_ref().and_then(|catalog| {
 				catalog
@@ -409,7 +412,6 @@ impl RolesUi {
 		} else {
 			self.list(ui, state, guild, first_load, commands);
 		}
-		self.confirmations(ui.ctx(), state, guild, commands);
 	}
 	/// The role list; `first_load` sketches it while the roles first load.
 	fn list(
@@ -426,14 +428,28 @@ impl RolesUi {
 			self.switch(Some(guild), guild);
 		}
 		ui.add_space(24.0);
-		ui.add(
-			egui::TextEdit::singleline(&mut self.search)
-				.align(egui::Align2::LEFT_CENTER)
-				.hint_text(crate::i18n::translate("server-roles-list-search-roles"))
-				.char_limit(100)
-				.desired_width(width)
-				.margin(egui::vec2(12.0, 10.0)),
-		);
+		ui.horizontal(|ui| {
+			let clear_pad = if self.search.is_empty() { 0.0 } else { 32.0 };
+			ui.add(
+				egui::TextEdit::singleline(&mut self.search)
+					.align(egui::Align2::LEFT_CENTER)
+					.hint_text(crate::i18n::translate("server-roles-list-search-roles"))
+					.char_limit(100)
+					.desired_width((width - clear_pad).max(120.0))
+					.margin(egui::vec2(12.0, 10.0)),
+			);
+			if !self.search.is_empty()
+				&& icons::button(
+					ui,
+					icons::Icon::Close,
+					24.0,
+					&crate::i18n::translate("friends-search-clear-search"),
+				)
+				.clicked()
+			{
+				self.search.clear();
+			}
+		});
 		design::hint(
 			ui,
 			"server-roles-list-members-use-the-color-of-the-highest-role-they-have",
@@ -468,9 +484,11 @@ impl RolesUi {
 		});
 		ui.separator();
 		let mut action = None;
+		let mut shown = 0usize;
 		for role in catalog.items.iter().filter(|role| {
 			role.id != guild && (query.is_empty() || role.name.to_lowercase().contains(&query))
 		}) {
+			shown += 1;
 			ui.push_id(role.id, |ui| {
 				let row = ui
 					.horizontal(|ui| {
@@ -630,6 +648,22 @@ impl RolesUi {
 				}
 				ui.separator();
 			});
+		}
+		if shown == 0 {
+			design::empty_state(
+				ui,
+				icons::Icon::Search,
+				if query.is_empty() {
+					"No custom roles yet"
+				} else {
+					"extensions-ui-settings-no-matches"
+				},
+				if query.is_empty() {
+					"server-roles-list-use-roles-to-group-your-server-members-and-assign-permissions"
+				} else {
+					""
+				},
+			);
 		}
 		if let Some(action) = action
 			&& !Self::dispatch(state, guild, action, commands)
@@ -805,6 +839,13 @@ impl RolesUi {
 				.char_limit(100),
 		)
 		.labelled_by(label.id);
+		if draft.name.trim().is_empty() || draft.name.chars().any(char::is_control) {
+			dialog::notice(
+				ui,
+				dialog::Level::Error,
+				"Enter a role name (1–100 characters, without control characters).",
+			);
+		}
 		section(ui, "Role Style");
 		let enhanced = state.can_use_enhanced_role_colors(guild);
 		let style = if draft.colors.tertiary.is_some() {
@@ -1156,11 +1197,17 @@ impl RolesUi {
 		guild: Id,
 		commands: &mut Vec<Command>,
 	) {
+		let name_valid = self.draft.as_ref().is_none_or(|draft| {
+			!draft.name.trim().is_empty() && !draft.name.chars().any(char::is_control)
+		});
 		let (save, reset) = design::save_bar(
 			ui,
 			self.submitted
 				.then_some("server-roles-save-bar-saving-role"),
-			!state.server_admin.pending && !state.server_admin.needs_refresh && !self.icon_pending,
+			name_valid
+				&& !state.server_admin.pending
+				&& !state.server_admin.needs_refresh
+				&& !self.icon_pending,
 			!state.server_admin.pending,
 		);
 		if reset {
@@ -1214,6 +1261,19 @@ impl RolesUi {
 				self.member_query.after = None;
 				self.member_search_changed = Some(ui.input(|input| input.time));
 			}
+			if !self.member_query.search.is_empty()
+				&& icons::button(
+					ui,
+					icons::Icon::Close,
+					22.0,
+					&crate::i18n::translate("friends-search-clear-search"),
+				)
+				.clicked()
+			{
+				self.member_query.search.clear();
+				self.member_query.after = None;
+				self.member_search_changed = Some(0.0);
+			}
 			if ui
 				.add_enabled(
 					!state.server_admin.pending,
@@ -1266,10 +1326,12 @@ impl RolesUi {
 		if !state.server_admin.pending
 			&& let Some(members) = &state.server_admin.members
 		{
+			let mut shown = 0usize;
 			for member in &members.items {
 				if !self.adding_members && !member.roles.contains(&role) {
 					continue;
 				}
+				shown += 1;
 				let assigned = member.roles.contains(&role);
 				let width = ui.available_width();
 				ui.horizontal(|ui| {
@@ -1301,11 +1363,23 @@ impl RolesUi {
 				});
 				ui.separator();
 			}
+			if shown == 0 {
+				design::empty_state(
+					ui,
+					icons::Icon::People,
+					if !self.member_query.search.trim().is_empty() || self.adding_members {
+						"server-admin-members-no-members-match-this-search"
+					} else {
+						"No members with this role"
+					},
+					"",
+				);
+			}
 			ui.horizontal(|ui| {
 				ui.weak(format!(
 					"{} {} {}",
 					crate::i18n::translate("server-roles-members-showing"),
-					members.items.len(),
+					shown,
 					crate::i18n::translate("members")
 				));
 				if self.member_query.after.is_some()
@@ -1342,7 +1416,7 @@ impl RolesUi {
 			commands.push(command);
 		}
 	}
-	fn confirmations(
+	pub fn overlays(
 		&mut self,
 		ctx: &egui::Context,
 		state: &mut State,

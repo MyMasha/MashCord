@@ -23,14 +23,7 @@ pub const LOG_ENTRY_OVERHEAD_BYTES: usize = size_of::<LoggedMessageEntry>();
 /// Truncates `text` to at most `max_bytes` UTF-8 bytes without splitting a character.
 #[must_use]
 pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-	if text.len() <= max_bytes {
-		return text.to_owned();
-	}
-	let mut end = max_bytes;
-	while end > 0 && !text.is_char_boundary(end) {
-		end -= 1;
-	}
-	text[..end].to_owned()
+	crate::validation::truncate_utf8_str(text, max_bytes).to_owned()
 }
 
 /// Kind of event recorded by the native MessageLogger.

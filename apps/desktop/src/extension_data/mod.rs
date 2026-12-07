@@ -6,17 +6,9 @@ mod snapshots;
 
 pub use snapshots::{forum_snapshot, member_details_snapshot, message_content_snapshot};
 
-pub(super) use crate::extension_app::{name, push, text};
+pub(super) use crate::extension_app::{name, push, single_line, text};
 use client_core::{State, auth::AuthState};
 use model::{Channel, Freshness, Id, Message};
-
-/// Strip all control characters after bounded UTF-8 truncation (for single-line fields).
-pub(super) fn single_line(value: &str, limit: usize) -> String {
-	text(value, limit)
-		.chars()
-		.filter(|c| !c.is_control())
-		.collect()
-}
 
 /// Only non-ephemeral, non-flag-64 messages may cross into extension snapshots or events.
 pub(super) fn is_public_message(message: &Message) -> bool {

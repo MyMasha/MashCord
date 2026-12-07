@@ -577,7 +577,9 @@ impl Screen {
 		self.command.take()
 	}
 	fn finish_start(&mut self, runtime: &Runtime, ctx: &egui::Context) {
-		let pending = self.pending.take().expect("complete screen negotiation");
+		let Some(pending) = self.pending.take() else {
+			return;
+		};
 		let context = pending.context;
 		if let Err(error) = self.start(runtime, pending, ctx) {
 			self.toast = Some((ui::design::Level::Error, error.into()));

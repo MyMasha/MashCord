@@ -561,7 +561,8 @@ impl Picker {
 				crate::i18n::translate("emoji-picker-unicode-button-with-choose-emoji"),
 			)
 		});
-		if button.clicked() {
+		let opened = button.clicked();
+		if opened {
 			self.query.clear();
 			self.filter();
 		}
@@ -570,20 +571,39 @@ impl Picker {
 			.show(|ui| {
 				ui.set_width(280.0);
 				let colors = crate::design::palette(ui);
-				if ui
-					.add(
+				let has_query = !self.query.is_empty();
+				ui.horizontal(|ui| {
+					let width =
+						(ui.available_width() - if has_query { 28.0 } else { 0.0 }).max(60.0);
+					let edit = ui.add(
 						egui::TextEdit::singleline(&mut self.query)
 							.align(egui::Align2::LEFT_CENTER)
 							.hint_text(crate::i18n::translate(
 								"emoji-picker-unicode-button-with-search-emoji",
 							))
 							.char_limit(64)
-							.desired_width(f32::INFINITY),
-					)
-					.changed()
-				{
-					self.filter();
-				}
+							.desired_width(width),
+					);
+					if opened {
+						edit.request_focus();
+					}
+					if edit.changed() {
+						self.filter();
+					}
+					if has_query
+						&& crate::icons::button(
+							ui,
+							crate::icons::Icon::Close,
+							24.0,
+							&crate::i18n::translate("friends-search-clear-search"),
+						)
+						.clicked()
+					{
+						self.query.clear();
+						self.filter();
+						edit.request_focus();
+					}
+				});
 				if removable
 					&& ui
 						.button(crate::i18n::translate(
@@ -594,30 +614,39 @@ impl Picker {
 					*selected = None;
 					ui.close();
 				}
-				egui::ScrollArea::vertical().max_height(240.0).show_rows(
-					ui,
-					CELL,
-					self.matches.len().div_ceil(6),
-					|ui, rows| {
-						for row in rows {
-							ui.horizontal(|ui| {
-								ui.spacing_mut().item_spacing.x = 4.0;
-								for &index in self.matches.iter().skip(row * 6).take(6) {
-									let (text, _) = standard()[index];
-									let name = shortcodes()[index].as_str();
-									let image = crate::emoji::image(ui.ctx(), text, 32.0);
-									if cell(ui, image, name, true, &colors)
-										.on_hover_text(name)
-										.clicked()
-									{
-										*selected = Some(text.into());
-										ui.close();
+				if self.matches.is_empty() {
+					ui.label(
+						egui::RichText::new(crate::i18n::translate(
+							"emoji-picker-popup-no-matching-emoji",
+						))
+						.color(colors.muted),
+					);
+				} else {
+					egui::ScrollArea::vertical().max_height(240.0).show_rows(
+						ui,
+						CELL,
+						self.matches.len().div_ceil(6),
+						|ui, rows| {
+							for row in rows {
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = 4.0;
+									for &index in self.matches.iter().skip(row * 6).take(6) {
+										let (text, _) = standard()[index];
+										let name = shortcodes()[index].as_str();
+										let image = crate::emoji::image(ui.ctx(), text, 32.0);
+										if cell(ui, image, name, true, &colors)
+											.on_hover_text(name)
+											.clicked()
+										{
+											*selected = Some(text.into());
+											ui.close();
+										}
 									}
-								}
-							});
-						}
-					},
-				);
+								});
+							}
+						},
+					);
+				}
 			});
 	}
 
@@ -1126,7 +1155,14 @@ impl Picker {
 		trigger: &egui::Response,
 		gif_trigger: Option<&egui::Response>,
 	) -> Option<Pick> {
-		if ui.is_enabled()
+		let escape_allowed = ui.is_enabled()
+			&& ui.ctx().memory(|m| {
+				m.top_modal_layer().is_none_or(|top| {
+					matches!(self.reaction, Some((Target::Choose { .. }, _, _)))
+						&& top == ui.layer_id()
+				})
+			});
+		if escape_allowed
 			&& ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 		{
 			self.open = false;
@@ -1178,6 +1214,7 @@ impl Picker {
 			)
 		};
 		let mut selected: Option<Pick> = None;
+		let mut close_clicked = false;
 		let mut used = None;
 		let mut gif_action: Option<GifAction> = None;
 		let mut hovered: Option<(Option<egui::Image<'static>>, String, String)> = None;
@@ -1335,6 +1372,21 @@ impl Picker {
 										self.focus = true;
 									}
 								}
+								ui.with_layout(
+									egui::Layout::right_to_left(egui::Align::Center),
+									|ui| {
+										if crate::icons::button(
+											ui,
+											crate::icons::Icon::Close,
+											28.0,
+											&crate::i18n::translate("search-pane-close"),
+										)
+										.clicked()
+										{
+											close_clicked = true;
+										}
+									},
+								);
 							},
 						);
 						ui.painter().hline(
@@ -1427,6 +1479,10 @@ impl Picker {
 												});
 												self.focus = false;
 											}
+											let has_query = !text.is_empty();
+											let search_width = (ui.available_width()
+												- if has_query { 32.0 } else { 0.0 })
+											.max(40.0);
 											let search = ui.add(
 												egui::TextEdit::singleline(text)
 													.id(search_id)
@@ -1435,7 +1491,7 @@ impl Picker {
 													.min_size(egui::vec2(0.0, 30.0))
 													.align(egui::Align2::LEFT_CENTER)
 													.hint_text(crate::i18n::translate_if_key(hint))
-													.desired_width(ui.available_width()),
+													.desired_width(search_width),
 											);
 											let search = search.accessible_name(
 												crate::i18n::translate_if_key(label),
@@ -1447,6 +1503,28 @@ impl Picker {
 												} else if !stickers_tab {
 													self.filter();
 												}
+											}
+											if has_query
+												&& crate::icons::button(
+													ui,
+													crate::icons::Icon::Close,
+													24.0,
+													&crate::i18n::translate(
+														"friends-search-clear-search",
+													),
+												)
+												.clicked()
+											{
+												if gifs_tab {
+													self.gif_query.clear();
+													self.gif_changed_at = None;
+												} else if stickers_tab {
+													self.stickers.query.clear();
+												} else {
+													self.query.clear();
+													self.filter();
+												}
+												search.request_focus();
 											}
 										});
 									});
@@ -2105,11 +2183,13 @@ impl Picker {
 		// Shift keeps the popout open for another emoji or reaction, like Discord.
 		let keep = matches!(selected, Some(Pick::Insert(_) | Pick::React(..)))
 			&& ui.input(|i| i.modifiers.shift);
-		self.open = !clicked_outside && (selected.is_none() || keep);
+		self.open = !clicked_outside && !close_clicked && (selected.is_none() || keep);
 		if !self.open {
 			self.close_gifs(state, commands);
 		}
-		if keep {
+		if close_clicked {
+			trigger.request_focus();
+		} else if keep {
 			self.focus = true;
 		} else if selected.is_some() {
 			if !self.query.is_empty() {

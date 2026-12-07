@@ -590,14 +590,10 @@ impl VideoTexture {
 			return;
 		}
 		let size = (picture.width, picture.height);
-		if gpu
-			.planes
-			.as_ref()
-			.is_none_or(|planes| planes.layout != picture.layout || planes.size != size)
-		{
-			gpu.planes = Some(planes(converter, picture.layout, size));
-		}
-		let planes = gpu.planes.as_mut().expect("planes allocated");
+		let planes = match &mut gpu.planes {
+			Some(planes) if planes.layout == picture.layout && planes.size == size => planes,
+			slot => slot.insert(planes(converter, picture.layout, size)),
+		};
 		let (chroma_width, chroma_height) = picture.chroma_size();
 		let (luma, chroma) = picture.data.split_at((size.0 * size.1) as usize);
 		converter.write(&planes.luma, luma, size.0);
@@ -624,7 +620,9 @@ impl VideoTexture {
 			converter.queue.write_buffer(&planes.params, 0, &params);
 			planes.last_params = Some(param_key);
 		}
-		let planes = gpu.planes.as_ref().expect("planes allocated");
+		let Some(planes) = &gpu.planes else {
+			return;
+		};
 		converter.record(name, |encoder| {
 			{
 				let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

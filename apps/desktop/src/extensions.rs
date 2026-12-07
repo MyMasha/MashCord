@@ -503,7 +503,7 @@ pub fn demo_check_examples() -> Result<bool, String> {
 		let id = installed
 			.iter()
 			.find(|entry| !entry.active_theme)
-			.unwrap()
+			.ok_or("Expected inactive installed theme")?
 			.manifest
 			.id
 			.clone();
@@ -519,7 +519,7 @@ pub fn demo_check_examples() -> Result<bool, String> {
 			reloaded
 				.iter()
 				.find(|entry| entry.active_theme)
-				.unwrap()
+				.ok_or("Selected theme was not active")?
 				.manifest
 				.id,
 			id
@@ -987,7 +987,7 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 				sha256: digest(&bytes),
 				download_bytes: bytes.len() as u64,
 			};
-			install_stored(root, stored, None, gate).map(Event::Enabled)
+			install_stored(root, stored, None, gate, true).map(Event::Enabled)
 		}
 		Job::ExportTheme { package, path } => {
 			let bytes = encode_theme(&package)?;
@@ -1027,6 +1027,7 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 		Job::RefreshCatalog => {
 			match download(CATALOG_URL, MAX_CATALOG, gate, Duration::from_secs(15)) {
 				Ok(bytes) => cache_catalog(root, &bytes, gate).map(Event::Catalog),
+				Err(error) if gate.check().is_err() => Err(error),
 				Err(_) => Ok(Event::Catalog(read_cached_catalog(root).unwrap_or(
 					Catalog {
 						api_version: extensions::API_VERSION,
@@ -1059,13 +1060,14 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 			account,
 		} => enable(root, *source, grants, account.as_deref(), gate).map(Event::Enabled),
 		Job::Disable { id, kind, account } => {
+			valid_id(&id)?;
 			if kind == ExtensionKind::Plugin {
-				let _ = disable(&root.join("plugins"), &id, gate);
-				let _ = disable(&root.join("proxy-plugins"), &id, gate);
+				disable(&root.join("plugins"), &id, gate)?;
+				disable(&root.join("proxy-plugins"), &id, gate)?;
 				if let Some(acc) = account.as_deref()
 					&& let Ok(key) = account_key(acc)
 				{
-					let _ = disable(&root.join("accounts").join(key), &id, gate);
+					disable(&root.join("accounts").join(key), &id, gate)?;
 				}
 			} else {
 				let scope = scope(root, kind, account.as_deref())?;
@@ -1078,19 +1080,11 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 			account,
 			mut invocation,
 		} => {
-			let proxy_dir = root.join("proxy-plugins").join(&id);
-			let plugin_dir = root.join("plugins").join(&id);
-			let directory = if proxy_dir.join("package.json").exists() {
-				proxy_dir
-			} else if plugin_dir.join("package.json").exists() {
-				plugin_dir
+			valid_id(&id)?;
+			let directory = if account.is_empty() {
+				root.join("proxy-plugins").join(&id)
 			} else {
-				scope(
-					root,
-					ExtensionKind::Plugin,
-					(!account.is_empty()).then_some(account.as_str()),
-				)?
-				.join(&id)
+				scope(root, ExtensionKind::Plugin, Some(account.as_str()))?.join(&id)
 			};
 			if directory.with_extension("disabled").exists() {
 				return Err("Plugin is disabled".into());
@@ -1100,6 +1094,9 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 				|| stored.package.manifest.kind != ExtensionKind::Plugin
 			{
 				return Err("Installed plugin identity changed".into());
+			}
+			if is_proxy(&stored.package.manifest) != account.is_empty() {
+				return Err("Plugin connection scope changed".into());
 			}
 			if invocation.selected_message.is_some()
 				&& !stored.grants.contains(&Capability::SelectedMessage)
@@ -1154,7 +1151,10 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 			}
 			Ok(Event::Invoked { id, output })
 		}
-		Job::Logout => Ok(Event::LoggedOut),
+		Job::Logout => {
+			clear_plugin_storage(&root.join("plugins"))?;
+			Ok(Event::LoggedOut)
+		}
 	}
 }
 
@@ -1194,7 +1194,10 @@ fn enable(
 				bytes,
 				manifest,
 				sha256,
-			}) = find_bundled_starter(&entry.manifest.id, None).map(|starter| &starter.source)
+			}) = find_bundled_starter(&entry.manifest.id, Some(entry.manifest.kind))
+				.map(|starter| &starter.source)
+				&& sha256.eq_ignore_ascii_case(&entry.sha256)
+				&& *manifest == entry.manifest
 			{
 				(
 					Cow::Borrowed(*bytes),
@@ -1252,7 +1255,7 @@ fn enable(
 		sha256: sha256.to_ascii_lowercase(),
 		download_bytes: bytes.len() as u64,
 	};
-	install_stored(root, stored, account, gate)
+	install_stored(root, stored, account, gate, true)
 }
 
 fn encode_theme(package: &Package) -> Result<Vec<u8>, String> {
@@ -1272,9 +1275,27 @@ fn install_stored(
 	stored: Stored,
 	account: Option<&str>,
 	gate: &Gate,
+	activate_theme: bool,
 ) -> Result<InstalledExtension, String> {
 	validate_grants(&stored.package.manifest, &stored.grants)?;
 	let parent = manifest_scope(root, &stored.package.manifest, account)?;
+	for other_parent in [
+		root.join("themes"),
+		root.join("proxy-plugins"),
+		root.join("plugins"),
+	] {
+		if other_parent == parent {
+			continue;
+		}
+		let other_dir = other_parent.join(&stored.package.manifest.id);
+		if other_dir.join("package.json").exists() && !other_dir.with_extension("disabled").exists()
+		{
+			return Err(
+				"Another extension with this identifier is already installed in a different scope"
+					.into(),
+			);
+		}
+	}
 	let directory = parent.join(&stored.package.manifest.id);
 	if parent.with_extension("disabled").exists() {
 		let _ = remove_file(&parent.with_extension("disabled"));
@@ -1285,9 +1306,10 @@ fn install_stored(
 	let updating_theme = stored.reviewed
 		&& stored.package.manifest.kind == ExtensionKind::Theme
 		&& directory.join("package.json").exists();
-	let activate = !updating_theme
-		|| read_bounded(&parent.join("active.json"), 64)
-			.is_ok_and(|id| id == stored.package.manifest.id.as_bytes());
+	let activate = activate_theme
+		&& (!updating_theme
+			|| read_bounded(&parent.join("active.json"), 64)
+				.is_ok_and(|id| id == stored.package.manifest.id.as_bytes()));
 	let mut summary = stored.summary(gate, activation_storage(&stored, &directory)?, true);
 	summary.active_theme = stored.package.manifest.kind == ExtensionKind::Theme && activate;
 	if !activate {
@@ -1362,21 +1384,85 @@ fn valid_id(id: &str) -> Result<(), String> {
 	Ok(())
 }
 
+fn read_regular_bounded(path: &Path, limit: usize) -> Option<Vec<u8>> {
+	let meta = fs::symlink_metadata(path).ok()?;
+	if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > limit as u64 {
+		return None;
+	}
+	read_bounded(path, limit).ok()
+}
+
+fn write_new_private_file(path: &Path, bytes: &[u8]) -> bool {
+	let mut options = OpenOptions::new();
+	options.write(true).create_new(true);
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::OpenOptionsExt;
+		options.mode(0o600);
+	}
+	let Ok(mut file) = options.open(path) else {
+		return false;
+	};
+	if file.write_all(bytes).is_err() {
+		let _ = fs::remove_file(path);
+		return false;
+	}
+	true
+}
+
+fn copy_bounded_regular_file(src: &Path, dst: &Path, limit: usize) -> bool {
+	let Some(bytes) = read_regular_bounded(src, limit) else {
+		return false;
+	};
+	write_new_private_file(dst, &bytes)
+}
+
 fn copy_legacy_packages(src_dir: &Path, dst_parent: &Path) {
+	copy_legacy_packages_with_data(src_dir, dst_parent, true);
+}
+
+fn copy_legacy_packages_with_data(src_dir: &Path, dst_parent: &Path, copy_data: bool) {
 	let Ok(entries) = fs::read_dir(src_dir) else {
 		return;
 	};
-	for entry in entries.flatten() {
+	let mut count = count_directories(dst_parent).unwrap_or(MAX_PER_SCOPE);
+	for entry in entries.take(MAX_PER_SCOPE * 4).flatten() {
+		if count >= MAX_PER_SCOPE {
+			break;
+		}
+		if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+			continue;
+		}
+		let name = entry.file_name();
+		if valid_id(&name.to_string_lossy()).is_err() {
+			continue;
+		}
 		let src = entry.path();
-		if src.is_dir() && src.join("package.json").exists() {
-			let dst = dst_parent.join(entry.file_name());
-			if !dst.exists() {
-				let _ = fs::create_dir_all(&dst);
-				let _ = fs::copy(src.join("package.json"), dst.join("package.json"));
-				if src.join("data.json").exists() {
-					let _ = fs::copy(src.join("data.json"), dst.join("data.json"));
-				}
-			}
+		let dst = dst_parent.join(&name);
+		if src.with_extension("disabled").exists()
+			|| dst.with_extension("disabled").exists()
+			|| dst.exists()
+		{
+			continue;
+		}
+		let Some(package_bytes) = read_regular_bounded(&src.join("package.json"), MAX_RECORD)
+		else {
+			continue;
+		};
+		if fs::create_dir_all(&dst).is_err() {
+			continue;
+		}
+		if !write_new_private_file(&dst.join("package.json"), &package_bytes) {
+			let _ = fs::remove_dir(&dst);
+			continue;
+		}
+		count += 1;
+		if copy_data {
+			let _ = copy_bounded_regular_file(
+				&src.join("data.json"),
+				&dst.join("data.json"),
+				MAX_STORAGE,
+			);
 		}
 	}
 }
@@ -1390,102 +1476,166 @@ fn migrate_legacy_extensions(root: &Path) {
 	let _ = fs::create_dir_all(&target_themes);
 
 	if let Ok(accounts) = fs::read_dir(root.join("accounts")) {
-		for acc in accounts.flatten() {
-			if let Ok(plugins) = fs::read_dir(acc.path()) {
-				for entry in plugins.flatten() {
+		for acc in accounts.take(MAX_PER_SCOPE).flatten() {
+			if !acc.file_type().is_ok_and(|ft| ft.is_dir()) {
+				continue;
+			}
+			let acc_path = acc.path();
+			let acc_disabled = acc_path.with_extension("disabled");
+			if acc_disabled.exists() {
+				let _ = remove_owned_directory(&acc_path);
+				let _ = remove_file(&acc_disabled);
+				continue;
+			}
+			copy_legacy_packages_with_data(&acc_path, &target_plugins, false);
+			if let Ok(plugins) = fs::read_dir(&acc_path) {
+				for entry in plugins.take(MAX_PER_SCOPE * 4).flatten() {
+					if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+						continue;
+					}
+					let name = entry.file_name();
+					if valid_id(&name.to_string_lossy()).is_err() {
+						continue;
+					}
 					let src = entry.path();
-					if src.is_dir() && src.join("package.json").exists() {
-						let dst = target_plugins.join(entry.file_name());
-						if !dst.exists() {
-							let _ = fs::rename(&src, &dst);
-						}
+					let src_disabled = src.with_extension("disabled");
+					if src_disabled.exists() {
+						let _ = remove_owned_directory(&src);
+						let _ = remove_file(&src_disabled);
+					} else if target_plugins.join(&name).exists() {
+						let _ = remove_owned_directory(&src);
+					}
+				}
+			}
+			let _ = fs::remove_dir(&acc_path);
+		}
+	}
+
+	let marker = root.join(".legacy-migrated");
+	if fs::symlink_metadata(&marker).is_ok() {
+		return;
+	}
+	if let Some(config_parent) = root.parent().and_then(Path::parent) {
+		for legacy_name in [".MashCord-development", "mashcord"] {
+			let legacy_ext = config_parent.join(legacy_name).join("extensions");
+			if legacy_ext == root
+				|| !fs::symlink_metadata(&legacy_ext).is_ok_and(|meta| meta.file_type().is_dir())
+			{
+				continue;
+			}
+			copy_legacy_packages(&legacy_ext.join("themes"), &target_themes);
+			copy_legacy_packages(&legacy_ext.join("plugins"), &target_plugins);
+			let target_active = target_themes.join("active.json");
+			if !target_active.exists() {
+				let _ = copy_bounded_regular_file(
+					&legacy_ext.join("themes").join("active.json"),
+					&target_active,
+					64,
+				);
+			}
+			if let Ok(accounts) = fs::read_dir(legacy_ext.join("accounts")) {
+				for acc in accounts.take(MAX_PER_SCOPE).flatten() {
+					if acc.file_type().is_ok_and(|ft| ft.is_dir())
+						&& !acc.path().with_extension("disabled").exists()
+					{
+						copy_legacy_packages_with_data(&acc.path(), &target_plugins, false);
 					}
 				}
 			}
 		}
 	}
-
-	if let Some(config_parent) = root.parent().and_then(Path::parent) {
-		for legacy_name in [".MashCord-development", "mashcord"] {
-			let legacy_ext = config_parent.join(legacy_name).join("extensions");
-			if !legacy_ext.exists() || legacy_ext == root {
-				continue;
-			}
-			copy_legacy_packages(&legacy_ext.join("themes"), &target_themes);
-			copy_legacy_packages(&legacy_ext.join("plugins"), &target_plugins);
-			if !target_themes.join("active.json").exists()
-				&& legacy_ext.join("themes").join("active.json").exists()
-			{
-				let _ = fs::copy(
-					legacy_ext.join("themes").join("active.json"),
-					target_themes.join("active.json"),
-				);
-			}
-			if let Ok(accounts) = fs::read_dir(legacy_ext.join("accounts")) {
-				for acc in accounts.flatten() {
-					copy_legacy_packages(&acc.path(), &target_plugins);
-				}
-			}
-		}
-	}
+	let _ = write_new_private_file(&marker, b"1");
 }
 
-/// Automatically imports standalone `.theme.css`, `.plugin.js`, or `.mashcord-extension` files
-/// placed inside `.MashCord/themes` or `.MashCord/plugins`.
-fn auto_import_drop_folders(root: &Path, account: Option<&str>, gate: &Gate) {
-	let mut drop_dirs = vec![root.join("themes"), root.join("plugins")];
+/// Automatically imports standalone `.css` theme files placed inside `.MashCord/themes` or
+/// `.MashCord/extensions/themes` without changing the active theme. Plugins are never
+/// auto-imported or auto-granted from drop folders.
+fn auto_import_drop_folders(root: &Path, gate: &Gate) {
+	let mut drop_dirs = vec![root.join("themes")];
 	if let Some(data_root) = root.parent() {
 		drop_dirs.push(data_root.join("themes"));
-		drop_dirs.push(data_root.join("plugins"));
 	}
-	let saved_active = read_bounded(&root.join("themes").join("active.json"), 64).ok();
 	for dir in drop_dirs {
 		let Ok(entries) = fs::read_dir(&dir) else {
 			continue;
 		};
 		for entry in entries.take(MAX_PER_SCOPE * 2).flatten() {
+			if gate.check().is_err() {
+				return;
+			}
+			if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+				continue;
+			}
 			let path = entry.path();
 			let ext = path
 				.extension()
 				.and_then(|e| e.to_str())
 				.unwrap_or_default()
 				.to_ascii_lowercase();
-			if !matches!(
-				ext.as_str(),
-				"css" | "js" | "ts" | "tsx" | "mashcord-extension"
-			) {
+			if ext != "css" {
 				continue;
 			}
-			let Ok(bytes) = read_bounded(&path, MAX_PACKAGE) else {
+			let Some(bytes) = read_regular_bounded(&path, MAX_PACKAGE) else {
 				continue;
 			};
 			let Ok(package) = extensions::parse_package(&bytes) else {
 				continue;
 			};
-			let Ok(target_parent) = manifest_scope(root, &package.manifest, account) else {
-				continue;
-			};
-			if target_parent
-				.join(&package.manifest.id)
-				.join("package.json")
-				.exists()
+			if package.manifest.kind != ExtensionKind::Theme
+				|| !package.manifest.capabilities.is_empty()
 			{
 				continue;
 			}
-			let grants = package.manifest.capabilities.clone();
+			let Ok(target_parent) = manifest_scope(root, &package.manifest, None) else {
+				continue;
+			};
+			let target_dir = target_parent.join(&package.manifest.id);
+			if target_dir.join("package.json").exists()
+				|| target_dir.with_extension("disabled").exists()
+			{
+				continue;
+			}
 			let stored = Stored {
-				local_theme: package.manifest.kind == ExtensionKind::Theme,
+				local_theme: true,
 				package,
-				grants,
+				grants: Vec::new(),
 				reviewed: false,
 				sha256: digest(&bytes),
 				download_bytes: bytes.len() as u64,
 			};
-			let _ = install_stored(root, stored, account, gate);
+			let _ = install_stored(root, stored, None, gate, false);
 		}
 	}
-	if let Some(active) = saved_active {
-		let _ = atomic_write(&root.join("themes").join("active.json"), &active, gate);
+}
+
+fn failed_proxy_extension(id: String, error: String) -> InstalledExtension {
+	InstalledExtension {
+		background_image: None,
+		cover_image: None,
+		local_theme: false,
+		active_theme: false,
+		manifest: Manifest {
+			api_version: extensions::API_VERSION,
+			id: id.clone(),
+			name: id,
+			version: String::new(),
+			author: String::new(),
+			license: String::new(),
+			source: String::new(),
+			kind: ExtensionKind::Plugin,
+			capabilities: vec![Capability::ApiProxy],
+			actions: Vec::new(),
+		},
+		theme: None,
+		reviewed: false,
+		sha256: String::new(),
+		download_bytes: 0,
+		error: Some(error),
+		preserve_deleted_messages: false,
+		image_sharing: false,
+		rich_presence: None,
+		api_proxy: None,
+		interface_tweaks: Vec::new(),
 	}
 }
 
@@ -1493,18 +1643,18 @@ fn auto_import_drop_folders(root: &Path, account: Option<&str>, gate: &Gate) {
 /// recording a per-extension error instead of failing the whole load.
 fn load(
 	root: &Path,
-	account: Option<&str>,
+	_account: Option<&str>,
 	gate: &Gate,
 ) -> Result<Vec<InstalledExtension>, String> {
 	migrate_legacy_extensions(root);
-	auto_import_drop_folders(root, account, gate);
+	auto_import_drop_folders(root, gate);
 	let scopes = [
-		(root.join("themes"), ExtensionKind::Theme),
-		(root.join("proxy-plugins"), ExtensionKind::Plugin),
-		(root.join("plugins"), ExtensionKind::Plugin),
+		(root.join("themes"), ExtensionKind::Theme, false),
+		(root.join("proxy-plugins"), ExtensionKind::Plugin, true),
+		(root.join("plugins"), ExtensionKind::Plugin, false),
 	];
 	let mut installed = Vec::new();
-	for (parent, kind) in scopes {
+	for (parent, kind, is_proxy_scope) in scopes {
 		let cleanup_error = cleanup(&parent, MAX_PER_SCOPE, gate).err();
 		let mut active_theme = None;
 		if kind == ExtensionKind::Theme
@@ -1525,11 +1675,23 @@ fn load(
 			.take(MAX_PER_SCOPE * 4 + 1)
 		{
 			let entry = entry.map_err(|_| "Cannot read extension entry")?;
-			if entry
+			let file_type = entry
 				.file_type()
-				.map_err(|_| "Cannot read extension entry")?
-				.is_dir()
-			{
+				.map_err(|_| "Cannot read extension entry")?;
+			if is_proxy_scope && file_type.is_symlink() {
+				if installed.len() >= MAX_PER_SCOPE * 3 {
+					break;
+				}
+				let id = entry.file_name().to_string_lossy().into_owned();
+				if valid_id(&id).is_ok() {
+					installed.push(failed_proxy_extension(
+						id,
+						"Extension directory cannot be a symbolic link".into(),
+					));
+				}
+				continue;
+			}
+			if file_type.is_dir() {
 				if installed.len() >= MAX_PER_SCOPE * 3 {
 					break;
 				}
@@ -1539,7 +1701,18 @@ fn load(
 				}
 				let package_path = entry.path().join("package.json");
 				if !package_path.exists() {
-					let _ = remove_owned_directory(&entry.path());
+					if is_proxy_scope {
+						let error = if entry.path().with_extension("disabled").exists() {
+							cleanup_error.clone().unwrap_or_else(|| {
+								"Extension is disabled; cleanup needs retrying".into()
+							})
+						} else {
+							"Installed proxy plugin metadata is missing".into()
+						};
+						installed.push(failed_proxy_extension(id, error));
+					} else {
+						let _ = remove_owned_directory(&entry.path());
+					}
 					continue;
 				}
 				let stored = read_stored(&package_path).and_then(|mut stored| {
@@ -1551,9 +1724,14 @@ fn load(
 					if stored.package.manifest.id != id || stored.package.manifest.kind != kind {
 						return Err("Installed extension identity changed".into());
 					}
+					if is_proxy_scope && !is_proxy(&stored.package.manifest) {
+						return Err("Installed proxy plugin is missing API proxy capability".into());
+					}
 					if !stored.local_theme
-						&& let Some(InstallSource::Bundled { bytes, sha256, .. }) =
-							find_bundled_starter(&id, Some(kind)).map(|starter| &starter.source)
+						&& stored.reviewed && let Some(InstallSource::Bundled {
+						bytes, sha256, ..
+					}) =
+						find_bundled_starter(&id, Some(kind)).map(|starter| &starter.source)
 						&& !stored.sha256.eq_ignore_ascii_case(sha256)
 						&& let Ok(package) = extensions::parse_package(bytes)
 					{
@@ -1571,9 +1749,16 @@ fn load(
 				});
 				let _ = remove_file(&entry.path().join("package.partial"));
 				let _ = remove_file(&entry.path().join("data.partial"));
-				let Ok(stored) = stored else {
-					let _ = remove_owned_directory(&entry.path());
-					continue;
+				let stored = match stored {
+					Ok(stored) => stored,
+					Err(error) => {
+						if is_proxy_scope {
+							installed.push(failed_proxy_extension(id, error));
+						} else {
+							let _ = remove_owned_directory(&entry.path());
+						}
+						continue;
+					}
 				};
 				let is_active =
 					kind == ExtensionKind::Theme && active_theme.as_deref() == Some(id.as_str());
@@ -1589,6 +1774,7 @@ fn load(
 						summary.preserve_deleted_messages = false;
 						summary.image_sharing = false;
 						summary.rich_presence = None;
+						summary.api_proxy = None;
 						summary.interface_tweaks.clear();
 						summary.error = Some(error);
 						summary
@@ -1633,14 +1819,55 @@ fn disable(parent: &Path, id: &str, gate: &Gate) -> Result<(), String> {
 		return Ok(());
 	}
 	let directory = parent.join(id);
-	atomic_write(&directory.with_extension("disabled"), b"", gate)?;
-	remove_owned_directory(&directory)?;
-	if parent.join("active.json").exists()
-		&& read_bounded(&parent.join("active.json"), 64)? == id.as_bytes()
-	{
-		remove_file(&parent.join("active.json"))?;
+	let marker = directory.with_extension("disabled");
+	let active = parent.join("active.json");
+	let is_active = active.exists() && read_bounded(&active, 64)? == id.as_bytes();
+	let dir_missing = matches!(
+		fs::symlink_metadata(&directory),
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound
+	);
+	let marker_missing = matches!(
+		fs::symlink_metadata(&marker),
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound
+	);
+	if dir_missing && marker_missing && !is_active {
+		return Ok(());
 	}
-	remove_file(&directory.with_extension("disabled"))
+	atomic_write(&marker, b"", gate)?;
+	remove_owned_directory(&directory)?;
+	if is_active {
+		remove_file(&active)?;
+	}
+	remove_file(&marker)
+}
+
+fn clear_plugin_storage(parent: &Path) -> Result<(), String> {
+	match fs::symlink_metadata(parent) {
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+		Err(_) => return Err("Cannot inspect plugin storage for logout".into()),
+		Ok(meta) if meta.file_type().is_symlink() => {
+			return Err("Extension directory cannot be a symbolic link".into());
+		}
+		Ok(meta) if !meta.file_type().is_dir() => return Ok(()),
+		Ok(_) => {}
+	}
+	for entry in fs::read_dir(parent)
+		.map_err(|_| "Cannot inspect plugin storage for logout")?
+		.take(MAX_PER_SCOPE * 4 + 1)
+	{
+		let entry = entry.map_err(|_| "Cannot inspect plugin storage for logout")?;
+		if !entry
+			.file_type()
+			.map_err(|_| "Cannot inspect plugin storage for logout")?
+			.is_dir()
+		{
+			continue;
+		}
+		let dir = entry.path();
+		remove_file(&dir.join("data.json"))?;
+		remove_file(&dir.join("data.partial"))?;
+	}
+	Ok(())
 }
 
 fn cleanup(parent: &Path, max: usize, gate: &Gate) -> Result<(), String> {
@@ -1746,8 +1973,10 @@ fn atomic_write(path: &Path, bytes: &[u8], gate: &Gate) -> Result<(), String> {
 	gate.check()?;
 	let temporary = path.with_extension("partial");
 	let result: Result<(), String> = (|| {
+		// Unlink any stale partial or symlink before creating a fresh regular file.
+		remove_file(&temporary)?;
 		let mut options = OpenOptions::new();
-		options.write(true).create(true).truncate(true);
+		options.write(true).create_new(true);
 		#[cfg(unix)]
 		{
 			use std::os::unix::fs::OpenOptionsExt;
@@ -1988,6 +2217,9 @@ async fn download_https(raw: &str, limit: usize, gate: &Gate) -> Result<Vec<u8>,
 		let client = wreq::Client::builder()
 			.no_proxy()
 			.no_gzip()
+			.no_brotli()
+			.no_deflate()
+			.no_zstd()
 			.redirect(wreq::redirect::Policy::none())
 			.resolve_to_addrs(host.to_owned(), addresses.iter().copied())
 			.timeout(Duration::from_secs(30))
@@ -2020,8 +2252,9 @@ async fn download_https(raw: &str, limit: usize, gate: &Gate) -> Result<Vec<u8>,
 			.is_some_and(|size| size > limit as u64)
 			|| response
 				.headers()
-				.get(wreq::header::CONTENT_ENCODING)
-				.is_some_and(|encoding| encoding != "identity")
+				.get_all(wreq::header::CONTENT_ENCODING)
+				.iter()
+				.any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
 		{
 			return Err("Extension download size or encoding is unsupported".into());
 		}
@@ -2062,6 +2295,7 @@ fn public_ip(ip: IpAddr) -> bool {
 		IpAddr::V6(ip) => {
 			let segments = ip.segments();
 			segments[0] & 0xe000 == 0x2000
+				&& segments[0] != 0x2002
 				&& !(segments[0] == 0x2001 && (segments[1] == 0xdb8 || segments[1] < 0x200))
 		}
 	}
@@ -2815,5 +3049,545 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn load_preserves_local_unreviewed_collision_and_legacy_migration_rejects_symlinks_and_oversized()
+	 {
+		let profile = Profile::new();
+		let root = profile.0.join("extensions");
+
+		// (a) load() must not overwrite a locally imported unreviewed extension whose ID matches a bundled starter.
+		let starter = starters()
+			.unwrap()
+			.into_iter()
+			.find(|entry| entry.theme.is_some())
+			.expect("bundled theme starter");
+		let InstallSource::Bundled {
+			manifest: starter_manifest,
+			sha256: starter_sha,
+			..
+		} = &starter.source
+		else {
+			panic!("expected bundled starter");
+		};
+		let mut local_pkg = theme(&starter_manifest.id);
+		local_pkg.manifest.name = "Local Unreviewed Override".into();
+		let local_src = source(&profile, &local_pkg);
+		let installed = enable(&root, local_src, Vec::new(), None, &gate()).unwrap();
+		assert!(!installed.reviewed && !installed.local_theme);
+		assert_ne!(installed.sha256, *starter_sha);
+
+		let reloaded = load(&root, None, &gate()).unwrap();
+		let entry = reloaded
+			.iter()
+			.find(|e| e.manifest.id == starter_manifest.id)
+			.expect("locally imported extension must still be loaded");
+		assert_eq!(
+			entry.sha256, installed.sha256,
+			"load() must not overwrite locally imported unreviewed extension with bundled starter"
+		);
+		assert_eq!(entry.manifest.name, "Local Unreviewed Override");
+		assert!(!entry.reviewed);
+
+		// (b) copy_legacy_packages refuses symlinked package.json and data.json > MAX_STORAGE.
+		let legacy_src = profile.0.join("legacy-src");
+		let dst_parent = profile.0.join("migrated-dst");
+		fs::create_dir_all(&legacy_src).unwrap();
+		fs::create_dir_all(&dst_parent).unwrap();
+
+		#[cfg(unix)]
+		{
+			let outside = profile.0.join("outside-secret.json");
+			fs::write(&outside, b"{\"secret\":true}").unwrap();
+			let sym_ext = legacy_src.join("symlink-ext");
+			fs::create_dir_all(&sym_ext).unwrap();
+			std::os::unix::fs::symlink(&outside, sym_ext.join("package.json")).unwrap();
+		}
+
+		let big_ext = legacy_src.join("oversized-data");
+		fs::create_dir_all(&big_ext).unwrap();
+		fs::write(big_ext.join("package.json"), b"{}").unwrap();
+		fs::write(big_ext.join("data.json"), vec![b'x'; MAX_STORAGE + 1]).unwrap();
+
+		copy_legacy_packages(&legacy_src, &dst_parent);
+
+		#[cfg(unix)]
+		assert!(
+			!dst_parent.join("symlink-ext").join("package.json").exists(),
+			"copy_legacy_packages must refuse symlinked package.json"
+		);
+		assert!(
+			!dst_parent.join("oversized-data").join("data.json").exists(),
+			"copy_legacy_packages must refuse data.json exceeding MAX_STORAGE"
+		);
+	}
+
+	#[test]
+	fn drop_folders_never_auto_grant_plugins_or_hijack_builtin_theme() {
+		let profile = Profile::new();
+		let root = profile.0.join("extensions");
+		fs::create_dir_all(profile.0.join("plugins")).unwrap();
+		fs::create_dir_all(profile.0.join("themes")).unwrap();
+		let plugin_bytes = include_bytes!(
+			"../../../extensions/plugins/packages/message-delete-protector.mashcord-extension"
+		);
+		fs::write(
+			profile.0.join("plugins/dropped.mashcord-extension"),
+			plugin_bytes,
+		)
+		.unwrap();
+		let theme_css = b"/**\n * @name Dropped Theme\n * @author Synthetic\n * @version 1.0.0\n */\n:root { --brand-experiment: #7c3aed; --background-primary: #181c2b; }\n";
+		assert!(extensions::parse_package(theme_css).is_ok());
+		fs::write(profile.0.join("themes/custom.theme.css"), theme_css).unwrap();
+		assert!(!root.join("themes/active.json").exists());
+
+		let loaded = load(&root, Some("account"), &gate()).unwrap();
+		assert!(
+			!loaded.iter().any(|entry| {
+				entry.manifest.kind == ExtensionKind::Plugin
+					&& (entry.preserve_deleted_messages
+						|| (!entry.reviewed && !entry.manifest.capabilities.is_empty()))
+			}),
+			"drop folder must never silently auto-install an unreviewed plugin with granted capabilities"
+		);
+		if let Ok(stored) = read_stored(&root.join("plugins/message-delete-protector/package.json"))
+		{
+			assert!(
+				stored.grants.is_empty(),
+				"drop folder must never auto-grant plugin capabilities"
+			);
+		}
+		assert!(
+			!root.join("themes/active.json").exists(),
+			"drop-folder theme import must not create active.json when no custom theme was selected"
+		);
+		assert!(
+			loaded.iter().all(|entry| !entry.active_theme),
+			"drop-folder theme import must not hijack the built-in theme selection"
+		);
+	}
+
+	#[test]
+	fn legacy_migration_rejects_symlink_data_tombstones_and_does_not_resurrect_disabled() {
+		fn write_stored_plugin(directory: &Path, id: &str) {
+			let mut package = extensions::parse_package(include_bytes!(
+				"../../../examples/extensions/packages/message-counter.mashcord-extension"
+			))
+			.unwrap();
+			package.manifest.id = id.into();
+			assert!(package.manifest.capabilities.contains(&Capability::Storage));
+			let raw = serde_json::to_vec(&package).unwrap();
+			let stored = Stored {
+				local_theme: false,
+				grants: package.manifest.capabilities.clone(),
+				package,
+				reviewed: false,
+				sha256: digest(&raw),
+				download_bytes: raw.len() as u64,
+			};
+			fs::create_dir_all(directory).unwrap();
+			fs::write(
+				directory.join("package.json"),
+				serde_json::to_vec(&stored).unwrap(),
+			)
+			.unwrap();
+		}
+
+		// (a) Unix: legacy account migration must not preserve symlinked data.json or copy outside secrets.
+		#[cfg(unix)]
+		{
+			let profile = Profile::new();
+			let root = profile.0.join(".MashCord").join("extensions");
+			let outside_secret = profile.0.join("outside-secret.json");
+			let secret_bytes = br#"{"secret":"do-not-migrate"}"#;
+			fs::write(&outside_secret, secret_bytes).unwrap();
+			let acc_plugin = root
+				.join("accounts")
+				.join(account_key("acc").unwrap())
+				.join("p");
+			write_stored_plugin(&acc_plugin, "p");
+			std::os::unix::fs::symlink(&outside_secret, acc_plugin.join("data.json")).unwrap();
+
+			let _ = load(&root, Some("acc"), &gate()).unwrap();
+			let migrated_data = root.join("plugins/p/data.json");
+			if let Ok(meta) = fs::symlink_metadata(&migrated_data) {
+				assert!(
+					!meta.file_type().is_symlink(),
+					"legacy account migration must not move a symlinked data.json into plugins/"
+				);
+			}
+			assert!(
+				!fs::read(&migrated_data).is_ok_and(|bytes| bytes == secret_bytes),
+				"legacy account migration must not migrate secret contents via symlinked data.json"
+			);
+		}
+
+		// (b) Tombstone: a legacy account plugin marked `.disabled` must not be migrated or loaded.
+		{
+			let profile = Profile::new();
+			let root = profile.0.join(".MashCord").join("extensions");
+			let acc2 = root.join("accounts").join(account_key("acc2").unwrap());
+			write_stored_plugin(&acc2.join("dead"), "dead");
+			fs::write(acc2.join("dead.disabled"), b"").unwrap();
+
+			let loaded = load(&root, Some("acc2"), &gate()).unwrap();
+			assert!(
+				!loaded.iter().any(|entry| entry.manifest.id == "dead"),
+				"tombstoned legacy plugin must not be loaded"
+			);
+			assert!(
+				!root.join("plugins/dead").exists(),
+				"tombstoned legacy plugin directory must not be migrated into plugins/"
+			);
+		}
+
+		// (c) Legacy folder resurrection: disabling and deselecting a migrated theme must persist across load().
+		{
+			let profile = Profile::new();
+			let root = profile.0.join(".MashCord").join("extensions");
+			let legacy_themes = profile.0.join("mashcord/extensions/themes");
+			let ocean_bytes = include_bytes!("../../../extensions/themes/ocean.mashcord-extension");
+			let ocean_pkg = extensions::parse_package(ocean_bytes).unwrap();
+			let stored_ocean = Stored {
+				local_theme: false,
+				package: ocean_pkg,
+				grants: Vec::new(),
+				reviewed: true,
+				sha256: digest(ocean_bytes),
+				download_bytes: ocean_bytes.len() as u64,
+			};
+			fs::create_dir_all(legacy_themes.join("ocean")).unwrap();
+			fs::write(
+				legacy_themes.join("ocean/package.json"),
+				serde_json::to_vec(&stored_ocean).unwrap(),
+			)
+			.unwrap();
+			fs::write(legacy_themes.join("active.json"), b"ocean").unwrap();
+
+			let _ = load(&root, None, &gate()).unwrap();
+			run(&root, Job::SelectTheme { id: None }, &gate()).unwrap();
+			run(
+				&root,
+				Job::Disable {
+					id: "ocean".into(),
+					kind: ExtensionKind::Theme,
+					account: None,
+				},
+				&gate(),
+			)
+			.unwrap();
+
+			let reloaded = load(&root, None, &gate()).unwrap();
+			assert!(
+				!reloaded.iter().any(|entry| entry.manifest.id == "ocean"),
+				"disabled legacy theme must not be resurrected by subsequent load()"
+			);
+			assert!(
+				reloaded.iter().all(|entry| !entry.active_theme),
+				"deselected legacy theme must stay inactive after subsequent load()"
+			);
+			assert!(
+				!root.join("themes/active.json").exists(),
+				"legacy active.json must not be restored after selecting built-in theme"
+			);
+		}
+	}
+
+	#[test]
+	fn logout_clears_non_proxy_plugin_storage_across_accounts() {
+		let profile = Profile::new();
+		let root = profile.0.join("extensions");
+		let package = extensions::parse_package(include_bytes!(
+			"../../../examples/extensions/packages/message-counter.mashcord-extension"
+		))
+		.unwrap();
+		enable(
+			&root,
+			source(&profile, &package),
+			package.manifest.capabilities.clone(),
+			Some("account-a"),
+			&gate(),
+		)
+		.unwrap();
+
+		let mut job_a = message_event_job();
+		let Job::Invoke { account, .. } = &mut job_a else {
+			unreachable!()
+		};
+		*account = "account-a".into();
+		run(&root, job_a, &gate()).unwrap();
+		let storage_path = root.join("plugins/message-counter/data.json");
+		assert!(
+			storage_path.exists(),
+			"invoking message-counter should persist data.json"
+		);
+
+		run(&root, Job::Logout, &gate()).unwrap();
+		assert!(
+			!storage_path.exists(),
+			"logout must clear non-proxy plugin storage"
+		);
+
+		let mut job_b = message_event_job();
+		let Job::Invoke { account, .. } = &mut job_b else {
+			unreachable!()
+		};
+		*account = "account-b".into();
+		if run(&root, job_b, &gate()).is_ok() && storage_path.exists() {
+			let data: serde_json::Value =
+				serde_json::from_slice(&fs::read(&storage_path).unwrap()).unwrap();
+			assert_eq!(
+				data["create"],
+				serde_json::json!(1),
+				"account-b must not observe account-a's persisted plugin count after logout"
+			);
+		}
+	}
+
+	#[test]
+	fn catalog_enable_does_not_substitute_mismatched_bundled_starter_hash() {
+		let profile = Profile::new();
+		let root = profile.0.join("extensions");
+		let starter = starters()
+			.unwrap()
+			.into_iter()
+			.find(|entry| entry.theme.is_some())
+			.expect("bundled theme starter");
+		let InstallSource::Bundled {
+			manifest,
+			sha256: bundled_sha,
+			..
+		} = starter.source
+		else {
+			panic!("expected bundled starter");
+		};
+		let mismatched_sha = "d".repeat(64);
+		assert_ne!(bundled_sha, mismatched_sha);
+		let entry = CatalogEntry {
+			description: "Mismatched catalog entry".into(),
+			preview: None,
+			manifest,
+			release_url: "https://127.0.0.1/should-fail".into(),
+			sha256: mismatched_sha,
+			download_bytes: starter.download_bytes,
+			source_commit: "a".repeat(40),
+		};
+		assert!(
+			enable(
+				&root,
+				InstallSource::Catalog(entry),
+				Vec::new(),
+				None,
+				&gate()
+			)
+			.is_err(),
+			"catalog install must not substitute a bundled starter when sha256 differs"
+		);
+	}
+
+	#[test]
+	fn cross_scope_proxy_and_regular_plugin_collision_is_rejected_or_routed_by_account() {
+		let profile = Profile::new();
+		let root = profile.0.join("extensions");
+
+		let mut proxy_pkg = extensions::parse_package(include_bytes!(
+			"../../../examples/extensions/packages/message-counter.mashcord-extension"
+		))
+		.unwrap();
+		proxy_pkg.manifest.id = "shared-id".into();
+		proxy_pkg.manifest.capabilities = vec![Capability::ApiProxy, Capability::Storage];
+		proxy_pkg.manifest.actions = vec![extensions::Action {
+			id: "settings".into(),
+			label: "Settings".into(),
+			surface: Surface::Panel,
+		}];
+		let proxy_bytes = serde_json::to_vec(&proxy_pkg).unwrap();
+		let proxy_path = profile.0.join("shared-id-proxy.json");
+		fs::write(&proxy_path, &proxy_bytes).unwrap();
+		let proxy_source = InstallSource::Local {
+			path: proxy_path,
+			sha256: digest(&proxy_bytes),
+			manifest: proxy_pkg.manifest.clone(),
+		};
+		enable(
+			&root,
+			proxy_source,
+			proxy_pkg.manifest.capabilities.clone(),
+			None,
+			&gate(),
+		)
+		.unwrap();
+
+		let mut regular_pkg = extensions::parse_package(include_bytes!(
+			"../../../examples/extensions/packages/message-counter.mashcord-extension"
+		))
+		.unwrap();
+		regular_pkg.manifest.id = "shared-id".into();
+		let regular_bytes = serde_json::to_vec(&regular_pkg).unwrap();
+		let regular_path = profile.0.join("shared-id-regular.json");
+		fs::write(&regular_path, &regular_bytes).unwrap();
+		let regular_source = InstallSource::Local {
+			path: regular_path,
+			sha256: digest(&regular_bytes),
+			manifest: regular_pkg.manifest.clone(),
+		};
+		let second = enable(
+			&root,
+			regular_source,
+			regular_pkg.manifest.capabilities.clone(),
+			Some("123"),
+			&gate(),
+		);
+
+		if second.is_ok() {
+			let loaded = load(&root, Some("123"), &gate()).unwrap();
+			let shared_count = loaded
+				.iter()
+				.filter(|entry| entry.manifest.id == "shared-id")
+				.count();
+			assert_eq!(
+				shared_count, 1,
+				"load() must not return duplicate plugin IDs across proxy-plugins and plugins scopes"
+			);
+			let mut invoke = message_event_job();
+			let Job::Invoke { id, account, .. } = &mut invoke else {
+				unreachable!()
+			};
+			*id = "shared-id".into();
+			*account = "123".into();
+			assert!(
+				run(&root, invoke, &gate()).is_ok(),
+				"invoking regular plugin for an account must succeed rather than failing with scope collision"
+			);
+		}
+	}
+
+	#[test]
+	fn legacy_account_migration_does_not_leak_data_json_across_accounts() {
+		fn write_legacy_counter(directory: &Path, id: &str, data: &[u8]) {
+			let mut package = extensions::parse_package(include_bytes!(
+				"../../../examples/extensions/packages/message-counter.mashcord-extension"
+			))
+			.unwrap();
+			package.manifest.id = id.into();
+			let raw = serde_json::to_vec(&package).unwrap();
+			let stored = Stored {
+				local_theme: false,
+				grants: package.manifest.capabilities.clone(),
+				package,
+				reviewed: false,
+				sha256: digest(&raw),
+				download_bytes: raw.len() as u64,
+			};
+			fs::create_dir_all(directory).unwrap();
+			fs::write(
+				directory.join("package.json"),
+				serde_json::to_vec(&stored).unwrap(),
+			)
+			.unwrap();
+			fs::write(directory.join("data.json"), data).unwrap();
+		}
+
+		let profile = Profile::new();
+		let root = profile.0.join(".MashCord").join("extensions");
+		let acc_a_dir = root
+			.join("accounts")
+			.join(account_key("account-a").unwrap())
+			.join("message-counter");
+		write_legacy_counter(
+			&acc_a_dir,
+			"message-counter",
+			br#"{"create":42,"update":7,"delete":3}"#,
+		);
+
+		let external_acc_dir = profile
+			.0
+			.join("mashcord/extensions/accounts")
+			.join(account_key("account-c").unwrap())
+			.join("external-counter");
+		write_legacy_counter(
+			&external_acc_dir,
+			"external-counter",
+			br#"{"create":99,"update":1,"delete":2}"#,
+		);
+
+		let loaded = load(&root, Some("account-b"), &gate()).unwrap();
+		assert!(
+			loaded
+				.iter()
+				.any(|entry| entry.manifest.id == "message-counter"),
+			"legacy account plugin package should still migrate"
+		);
+		assert!(
+			loaded
+				.iter()
+				.any(|entry| entry.manifest.id == "external-counter"),
+			"external legacy account plugin package should still migrate"
+		);
+		assert!(
+			!root.join("plugins/message-counter/data.json").exists(),
+			"legacy root/accounts data.json must never migrate into global plugins/"
+		);
+		assert!(
+			!root.join("plugins/external-counter/data.json").exists(),
+			"external legacy accounts data.json must never migrate into global plugins/"
+		);
+
+		let mut invoke_b = message_event_job();
+		let Job::Invoke { account, .. } = &mut invoke_b else {
+			unreachable!()
+		};
+		*account = "account-b".into();
+		run(&root, invoke_b, &gate()).unwrap();
+		let data: serde_json::Value = serde_json::from_slice(
+			&fs::read(root.join("plugins/message-counter/data.json")).unwrap(),
+		)
+		.unwrap();
+		assert_eq!(
+			data["create"],
+			serde_json::json!(1),
+			"account-b must start with fresh storage rather than account-a's legacy data.json"
+		);
+	}
+
+	#[test]
+	fn corrupt_proxy_plugin_fails_closed_instead_of_silently_deleting() {
+		let profile = Profile::new();
+		let root = profile.0.join("extensions");
+		let proxy_dir = root.join("proxy-plugins/my-proxy");
+		fs::create_dir_all(&proxy_dir).unwrap();
+		fs::write(proxy_dir.join("package.json"), b"not-valid-json").unwrap();
+
+		let missing_dir = root.join("proxy-plugins/missing-proxy");
+		fs::create_dir_all(&missing_dir).unwrap();
+
+		let loaded = load(&root, None, &gate()).unwrap();
+		for id in ["my-proxy", "missing-proxy"] {
+			let entry = loaded
+				.iter()
+				.find(|entry| entry.manifest.id == id)
+				.unwrap_or_else(|| panic!("corrupt proxy plugin {id} must remain visible"));
+			assert!(
+				entry.error.is_some(),
+				"corrupt proxy plugin {id} must report an error to fail closed"
+			);
+			assert!(
+				entry.manifest.capabilities.contains(&Capability::ApiProxy),
+				"corrupt proxy plugin {id} must carry ApiProxy capability so Bridge fails closed"
+			);
+			assert!(
+				entry.api_proxy.is_none(),
+				"corrupt proxy plugin {id} must not expose an active proxy route"
+			);
+		}
+		assert!(
+			proxy_dir.exists(),
+			"load() must not silently delete a corrupt proxy-plugins directory"
+		);
+		assert!(
+			missing_dir.exists(),
+			"load() must not silently delete a proxy-plugins directory with missing metadata"
+		);
 	}
 }

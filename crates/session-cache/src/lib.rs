@@ -17,6 +17,24 @@ fn keep_author_membership(message: &mut Message, roles: &[Id], nick: Option<&str
 	}
 }
 
+fn message_changed(previous: &Message, next: &Message) -> bool {
+	previous.poll != next.poll
+		|| previous.content != next.content
+		|| previous.mentions != next.mentions
+		|| previous.reactions != next.reactions
+		|| previous.edited != next.edited
+		|| previous.unsupported != next.unsupported
+		|| previous.kind != next.kind
+		|| previous.reply_deleted != next.reply_deleted
+		|| previous.sticker_items != next.sticker_items
+		|| previous.extra_content != next.extra_content
+		|| previous.embeds != next.embeds
+		|| previous.attachments != next.attachments
+		|| previous.embeds_suppressed != next.embeds_suppressed
+		|| previous.author_roles != next.author_roles
+		|| previous.author_nick != next.author_nick
+}
+
 #[derive(Default)]
 pub struct Timeline {
 	// None preserves only the position of a message deleted while it was loaded.
@@ -24,6 +42,7 @@ pub struct Timeline {
 	payload_count: usize,
 	bytes: usize,
 	changed: BTreeSet<Id>,
+	reactions_changed: BTreeSet<Id>,
 	patches: BTreeMap<Id, MessagePatch>,
 	patch_bytes: usize,
 	deleted: BTreeSet<Id>,
@@ -57,7 +76,10 @@ impl Timeline {
 		}
 		let roles = (!roles.is_empty()
 			&& roles.len() <= model::permissions::MAX_MEMBER_ROLES
-			&& roles.iter().all(|role| role.0 != 0))
+			&& roles
+				.iter()
+				.enumerate()
+				.all(|(index, role)| role.0 != 0 && !roles[..index].contains(role)))
 		.then_some(roles);
 		let nick = nick
 			.filter(|n| !n.is_empty())
@@ -80,12 +102,39 @@ impl Timeline {
 				continue;
 			}
 			let before = message.bytes();
+			let removed_roles = if next_roles.is_some() {
+				message
+					.author_roles
+					.capacity()
+					.saturating_mul(size_of::<Id>())
+			} else {
+				0
+			};
+			let added_roles = next_roles
+				.as_ref()
+				.map_or(0, |r| r.capacity().saturating_mul(size_of::<Id>()));
+			let removed_nick = if next_nick.is_some() {
+				message.author_nick.as_ref().map_or(0, String::capacity)
+			} else {
+				0
+			};
+			let added_nick = next_nick.as_ref().map_or(0, String::capacity);
+			if before
+				.saturating_sub(removed_roles)
+				.saturating_sub(removed_nick)
+				.saturating_add(added_roles)
+				.saturating_add(added_nick)
+				> MAX_BYTES
+			{
+				continue;
+			}
 			if let Some(roles) = next_roles {
 				message.author_roles = roles;
 			}
 			if let Some(nick) = next_nick {
 				message.author_nick = Some(nick);
 			}
+			message.revision = message.revision.wrapping_add(1);
 			self.bytes = self
 				.bytes
 				.saturating_sub(before)
@@ -105,8 +154,8 @@ impl Timeline {
 		if !enabled {
 			for id in &self.deleted {
 				if let Some(old) = self.messages.get_mut(id).and_then(Option::take) {
-					self.bytes -= old.bytes();
-					self.payload_count -= 1;
+					self.bytes = self.bytes.saturating_sub(old.bytes());
+					self.payload_count = self.payload_count.saturating_sub(1);
 				}
 			}
 		}
@@ -116,8 +165,8 @@ impl Timeline {
 		self.messages.retain(|id, message| {
 			let keep = self.preserve_deleted_messages && self.deleted.contains(id);
 			if !keep && let Some(message) = message {
-				self.bytes -= message.bytes();
-				self.payload_count -= 1;
+				self.bytes = self.bytes.saturating_sub(message.bytes());
+				self.payload_count = self.payload_count.saturating_sub(1);
 			}
 			keep
 		});
@@ -134,8 +183,8 @@ impl Timeline {
 		let Some(old) = self.messages.get_mut(&id).and_then(Option::take) else {
 			return false;
 		};
-		self.bytes -= old.bytes();
-		self.payload_count -= 1;
+		self.bytes = self.bytes.saturating_sub(old.bytes());
+		self.payload_count = self.payload_count.saturating_sub(1);
 		true
 	}
 	pub fn len(&self) -> usize {
@@ -172,22 +221,34 @@ impl Timeline {
 		self.bytes
 	}
 	fn row_bytes(&self) -> usize {
-		self.bytes - self.payload_count * size_of::<Message>()
-			+ self.row_count() * size_of::<Option<Message>>()
+		self.bytes
+			.saturating_sub(self.payload_count.saturating_mul(size_of::<Message>()))
+			.saturating_add(
+				self.row_count()
+					.saturating_mul(size_of::<Option<Message>>()),
+			)
 	}
 	/// Conservative retained allocation estimate, including reconciliation state and
 	/// B-tree node slack. This is a budget charge, not an allocator/RSS measurement.
 	pub fn retained_bytes(&self) -> usize {
-		size_of::<Self>() + self.bytes - self.payload_count * size_of::<Message>()
-			+ tree_bytes::<(Id, Option<Message>)>(self.messages.len())
-			+ tree_bytes::<Id>(self.changed.len())
-			+ tree_bytes::<Id>(self.deleted.len())
-			+ tree_bytes::<(Id, MessagePatch)>(self.patches.len())
-			+ self.patch_bytes
-			- self.patches.len() * size_of::<MessagePatch>()
+		size_of::<Self>()
+			.saturating_add(
+				self.bytes
+					.saturating_sub(self.payload_count.saturating_mul(size_of::<Message>())),
+			)
+			.saturating_add(tree_bytes::<(Id, Option<Message>)>(self.messages.len()))
+			.saturating_add(tree_bytes::<Id>(self.changed.len()))
+			.saturating_add(tree_bytes::<Id>(self.reactions_changed.len()))
+			.saturating_add(tree_bytes::<Id>(self.deleted.len()))
+			.saturating_add(tree_bytes::<(Id, MessagePatch)>(self.patches.len()))
+			.saturating_add(
+				self.patch_bytes
+					.saturating_sub(self.patches.len().saturating_mul(size_of::<MessagePatch>())),
+			)
 	}
 	fn clear_reconciliation(&mut self) {
 		self.changed.clear();
+		self.reactions_changed.clear();
 		self.patches.clear();
 		self.patch_bytes = 0;
 	}
@@ -199,9 +260,12 @@ impl Timeline {
 				self.older_evicted = true;
 				self.messages.pop_first()
 			};
-			if let Some((_, Some(old))) = item {
-				self.bytes -= old.bytes();
-				self.payload_count -= 1;
+			let Some((_, slot)) = item else {
+				break;
+			};
+			if let Some(old) = slot {
+				self.bytes = self.bytes.saturating_sub(old.bytes());
+				self.payload_count = self.payload_count.saturating_sub(1);
 			}
 		}
 	}
@@ -233,6 +297,17 @@ impl Timeline {
 		}
 		Ok(())
 	}
+	fn remember_reactions(&mut self, id: Id) -> Result<(), &'static str> {
+		if self.loading {
+			if self.reactions_changed.len() >= MAX_MUTATIONS
+				&& !self.reactions_changed.contains(&id)
+			{
+				return Err("Reconciliation capacity exceeded; reload required");
+			}
+			self.reactions_changed.insert(id);
+		}
+		Ok(())
+	}
 	pub fn insert(
 		&mut self,
 		message: Message,
@@ -256,6 +331,17 @@ impl Timeline {
 		} else if !live && self.changed.contains(&message.id) {
 			return Ok(());
 		}
+		if !live
+			&& self.reactions_changed.contains(&message.id)
+			&& self
+				.patches
+				.get(&message.id)
+				.is_none_or(|patch| matches!(patch.reactions, Patch::Absent))
+			&& let Some(existing) = self.get(message.id)
+		{
+			message.reactions = existing.reactions.clone();
+			bytes_dirty = true;
+		}
 		if let Some(previous) = self.get(message.id) {
 			bytes_dirty = true;
 			if let (Some(next), Some(old)) = (&mut message.poll, &previous.poll) {
@@ -272,24 +358,9 @@ impl Timeline {
 				&previous.author_roles,
 				previous.author_nick.as_deref(),
 			);
-			message.revision = previous.revision
-				+ u64::from(
-					previous.poll != message.poll
-						|| previous.content != message.content
-						|| previous.mentions != message.mentions
-						|| previous.reactions != message.reactions
-						|| previous.edited != message.edited
-						|| previous.unsupported != message.unsupported
-						|| previous.kind != message.kind
-						|| previous.reply_deleted != message.reply_deleted
-						|| previous.sticker_items != message.sticker_items
-						|| previous.extra_content != message.extra_content
-						|| previous.embeds != message.embeds
-						|| previous.attachments != message.attachments
-						|| previous.embeds_suppressed != message.embeds_suppressed
-						|| previous.author_roles != message.author_roles
-						|| previous.author_nick != message.author_nick,
-				);
+			message.revision = previous
+				.revision
+				.wrapping_add(u64::from(message_changed(previous, &message)));
 		}
 		let final_bytes = if bytes_dirty {
 			let bytes = message.bytes();
@@ -302,11 +373,16 @@ impl Timeline {
 		};
 		if live {
 			self.remember(message.id)?;
+			self.reactions_changed.remove(&message.id);
+			// Once hydrated by a live message, `changed` protects it from the in-flight history page.
+			if let Some(old) = self.patches.remove(&message.id) {
+				self.patch_bytes = self.patch_bytes.saturating_sub(patch_bytes(&old));
+			}
 		}
-		self.bytes += final_bytes;
+		self.bytes = self.bytes.saturating_add(final_bytes);
 		match self.messages.insert(message.id, Some(message)) {
-			Some(Some(old)) => self.bytes -= old.bytes(),
-			_ => self.payload_count += 1,
+			Some(Some(old)) => self.bytes = self.bytes.saturating_sub(old.bytes()),
+			_ => self.payload_count = self.payload_count.saturating_add(1),
 		}
 		self.evict_to_budget(older);
 		Ok(())
@@ -366,7 +442,7 @@ impl Timeline {
 				&& !source.reply_deleted
 			{
 				source.reply_deleted = true;
-				source.revision += 1;
+				source.revision = source.revision.wrapping_add(1);
 			}
 		}
 		Ok(())
@@ -377,35 +453,205 @@ impl Timeline {
 		}
 		Ok(())
 	}
-	pub fn finish_page(
-		&mut self,
-		mut items: Vec<Message>,
-		older: bool,
-	) -> Result<(), &'static str> {
-		self.retain_older = older;
-		// Inherit only requested rows, before replacement or eviction removes their metadata.
-		for item in &mut items {
+	fn apply_deleted_reference_unchecked(&mut self, source_id: Id, channel: Id, target: Id) {
+		self.deleted.insert(target);
+		if !self.preserve_deleted_messages {
+			self.discard_preserved(target);
+		}
+		if let Some(old) = self.patches.remove(&target) {
+			self.patch_bytes = self.patch_bytes.saturating_sub(patch_bytes(&old));
+		}
+		if let Some(source) = self.messages.get_mut(&source_id).and_then(Option::as_mut)
+			&& source.channel == channel
+			&& source.reply_to == Some(target)
+			&& matches!(source.kind, 19 | 23)
+			&& !source.reply_deleted
+		{
+			source.reply_deleted = true;
+			source.revision = source.revision.wrapping_add(1);
+		}
+	}
+	pub fn finish_page(&mut self, items: Vec<Message>, older: bool) -> Result<(), &'static str> {
+		struct PageStep {
+			source_id: Id,
+			channel: Id,
+			deleted_target: Option<Id>,
+			message: Option<Message>,
+		}
+
+		// Stage and validate the entire page on the owned items before mutating the timeline.
+		let mut new_deleted = BTreeSet::new();
+		let mut new_changed = BTreeSet::new();
+		let mut preserve = BTreeSet::new();
+		let mut steps: Vec<PageStep> = Vec::with_capacity(items.len());
+		let mut staged: BTreeMap<Id, usize> = BTreeMap::new();
+		for mut item in items {
+			// Inherit only requested rows, before replacement or eviction removes their metadata.
 			if let Some(previous) = self.get_display(item.id) {
 				keep_author_membership(
-					item,
+					&mut item,
 					&previous.author_roles,
 					previous.author_nick.as_deref(),
 				);
 			}
+			if !Self::valid_message(&item) {
+				return Err("Message exceeds safe capacity");
+			}
+			let mut deleted_target = None;
+			if item.reply_deleted
+				&& let Some(target) = item.reply_to
+			{
+				if !self.deleted.contains(&target) && !new_deleted.contains(&target) {
+					if self.deleted.len().saturating_add(new_deleted.len()) >= MAX_MUTATIONS {
+						return Err("Deletion reconciliation capacity exceeded; reload required");
+					}
+					new_deleted.insert(target);
+				}
+				if self.loading && !self.changed.contains(&target) && !new_changed.contains(&target)
+				{
+					if self.changed.len().saturating_add(new_changed.len()) >= MAX_MUTATIONS {
+						return Err("Reconciliation capacity exceeded; reload required");
+					}
+					new_changed.insert(target);
+				}
+				deleted_target = Some(target);
+			}
+			if self.deleted.contains(&item.id) || new_deleted.contains(&item.id) {
+				if let Some(target) = deleted_target {
+					steps.push(PageStep {
+						source_id: item.id,
+						channel: item.channel,
+						deleted_target: Some(target),
+						message: None,
+					});
+				}
+				continue;
+			}
+			item.reply_deleted |= matches!(item.kind, 19 | 23)
+				&& item.reply_to.is_some_and(|target| {
+					target.0 != 0
+						&& target < item.id
+						&& (self.deleted.contains(&target) || new_deleted.contains(&target))
+				});
+			let mut bytes_dirty = false;
+			if let Some(patch) = self.patches.get(&item.id) {
+				apply_patch(&mut item, patch);
+				bytes_dirty = true;
+			} else if self.changed.contains(&item.id) {
+				if let Some(target) = deleted_target {
+					steps.push(PageStep {
+						source_id: item.id,
+						channel: item.channel,
+						deleted_target: Some(target),
+						message: None,
+					});
+				}
+				continue;
+			}
+			if self.reactions_changed.contains(&item.id)
+				&& self
+					.patches
+					.get(&item.id)
+					.is_none_or(|patch| matches!(patch.reactions, Patch::Absent))
+				&& let Some(existing) = self.get(item.id)
+			{
+				item.reactions = existing.reactions.clone();
+				bytes_dirty = true;
+			}
+			let mut skip_stale = false;
+			let mut from_existing = false;
+			let previous = staged
+				.get(&item.id)
+				.and_then(|&index| steps.get(index))
+				.and_then(|step| step.message.as_ref())
+				.or_else(|| {
+					let existing = (!self.replace
+						|| self.changed.contains(&item.id)
+						|| self.reactions_changed.contains(&item.id))
+					.then(|| self.get(item.id))
+					.flatten();
+					from_existing = existing.is_some();
+					existing
+				});
+			if let Some(previous) = previous {
+				bytes_dirty = true;
+				if let (Some(next), Some(old)) = (&mut item.poll, &previous.poll) {
+					next.retain_results(old);
+				}
+				if previous
+					.edited_at
+					.is_some_and(|old| item.edited_at.is_none_or(|new| new < old))
+				{
+					skip_stale = true;
+				} else {
+					keep_author_membership(
+						&mut item,
+						&previous.author_roles,
+						previous.author_nick.as_deref(),
+					);
+					item.revision = previous
+						.revision
+						.wrapping_add(u64::from(message_changed(previous, &item)));
+				}
+			}
+			if skip_stale {
+				if self.replace && from_existing {
+					preserve.insert(item.id);
+				}
+				if let Some(target) = deleted_target {
+					steps.push(PageStep {
+						source_id: item.id,
+						channel: item.channel,
+						deleted_target: Some(target),
+						message: None,
+					});
+				}
+				continue;
+			}
+			if bytes_dirty && !Self::valid_message(&item) {
+				return Err("Message exceeds safe capacity");
+			}
+			let id = item.id;
+			let channel = item.channel;
+			let index = steps.len();
+			steps.push(PageStep {
+				source_id: id,
+				channel,
+				deleted_target,
+				message: Some(item),
+			});
+			staged.insert(id, index);
 		}
+		// Commit phase: every item and capacity bound has been validated.
+		self.retain_older = older;
 		if self.replace {
 			self.messages.retain(|id, message| {
 				let keep = self.changed.contains(id)
+					|| preserve.contains(id)
 					|| (self.preserve_deleted_messages && self.deleted.contains(id));
 				if !keep && let Some(message) = message {
-					self.bytes -= message.bytes();
-					self.payload_count -= 1;
+					self.bytes = self.bytes.saturating_sub(message.bytes());
+					self.payload_count = self.payload_count.saturating_sub(1);
 				}
 				keep
 			});
 		}
-		for item in items {
-			self.insert(item, false, older)?;
+		for step in steps {
+			if let Some(target) = step.deleted_target {
+				self.apply_deleted_reference_unchecked(step.source_id, step.channel, target);
+			}
+			if let Some(message) = step.message {
+				if self.deleted.contains(&message.id) {
+					continue;
+				}
+				let final_bytes = message.bytes();
+				self.bytes = self.bytes.saturating_add(final_bytes);
+				match self.messages.insert(message.id, Some(message)) {
+					Some(Some(old)) => self.bytes = self.bytes.saturating_sub(old.bytes()),
+					_ => self.payload_count = self.payload_count.saturating_add(1),
+				}
+				self.evict_to_budget(older);
+			}
 		}
 		self.loading = false;
 		self.clear_reconciliation();
@@ -428,21 +674,25 @@ impl Timeline {
 			return Err("Message patch exceeds capacity");
 		}
 		if let Some(Some(existing)) = self.messages.get(&patch.id) {
+			let old_bytes = existing.bytes();
 			let mut updated = existing.clone();
 			apply_patch(&mut updated, &patch);
-			if !Self::valid_message(&updated) {
+			let new_bytes = updated.bytes();
+			if !Self::valid_message_with_bytes(&updated, new_bytes) {
 				return Err("Message exceeds safe capacity");
 			}
 			self.remember(patch.id)?;
-			if let Some(Some(old)) = self.messages.remove(&patch.id) {
-				self.bytes -= old.bytes();
-				self.payload_count -= 1;
-			}
+			self.reactions_changed.remove(&patch.id);
 			// Once hydrated, changed protects this record from the in-flight history page.
 			if let Some(old) = self.patches.remove(&patch.id) {
-				self.patch_bytes -= patch_bytes(&old);
+				self.patch_bytes = self.patch_bytes.saturating_sub(patch_bytes(&old));
 			}
-			self.insert(updated, true, false)?;
+			self.messages.insert(patch.id, Some(updated));
+			self.bytes = self
+				.bytes
+				.saturating_sub(old_bytes)
+				.saturating_add(new_bytes);
+			self.evict_to_budget(false);
 		} else if self.loading {
 			let (merged, replaced) = if let Some(previous) = self.patches.get(&patch.id) {
 				if matches!(
@@ -453,7 +703,13 @@ impl Timeline {
 				}
 				let replaced = patch_bytes(previous);
 				let mut merged = previous.clone();
-				merge_patch(&mut merged.poll, patch.poll);
+				let mut next_poll = patch.poll;
+				if let (Patch::Value(Some(previous_poll)), Patch::Value(Some(next))) =
+					(&merged.poll, &mut next_poll)
+				{
+					next.retain_results(previous_poll);
+				}
+				merge_patch(&mut merged.poll, next_poll);
 				merge_patch(&mut merged.flags, patch.flags);
 				merge_patch(&mut merged.sticker_items, patch.sticker_items);
 				merge_patch(&mut merged.components, patch.components);
@@ -480,6 +736,9 @@ impl Timeline {
 				return Err("Pending patch byte budget exceeded; reload required");
 			};
 			self.remember(merged.id)?;
+			if !matches!(merged.reactions, Patch::Absent) {
+				self.reactions_changed.remove(&merged.id);
+			}
 			self.patch_bytes = next_bytes;
 			self.patches.insert(merged.id, merged);
 		}
@@ -490,12 +749,13 @@ impl Timeline {
 			return Err("Deletion reconciliation capacity exceeded; reload required");
 		}
 		self.remember(id)?;
+		self.reactions_changed.remove(&id);
 		self.deleted.insert(id);
 		if !self.preserve_deleted_messages {
 			self.discard_preserved(id);
 		}
 		if let Some(old) = self.patches.remove(&id) {
-			self.patch_bytes -= patch_bytes(&old);
+			self.patch_bytes = self.patch_bytes.saturating_sub(patch_bytes(&old));
 		}
 		Ok(())
 	}
@@ -526,20 +786,25 @@ impl Timeline {
 		if self.is_deleted(id) {
 			return Ok(());
 		}
-		// Take the footprint before borrowing a live row mutably.
 		let retained = self.row_bytes();
-		let Some(message) = self.messages.get_mut(&id).and_then(Option::as_mut) else {
+		let Some(existing) = self.messages.get(&id).and_then(Option::as_ref) else {
 			return Ok(());
 		};
-		let old = message.bytes();
+		let old = existing.bytes();
 		let new = reactions.as_ref().map_or(0, vec_reaction_bytes);
-		let previous = message.reactions.as_ref().map_or(0, vec_reaction_bytes);
+		let previous = existing.reactions.as_ref().map_or(0, vec_reaction_bytes);
 		if retained.saturating_sub(previous).saturating_add(new) > MAX_BYTES {
 			return Err("Reaction data exceeds timeline capacity");
 		}
-		message.reactions = reactions;
-		message.revision += 1;
-		self.bytes = self.bytes - old + message.bytes();
+		self.remember_reactions(id)?;
+		if let Some(message) = self.messages.get_mut(&id).and_then(Option::as_mut) {
+			message.reactions = reactions;
+			message.revision = message.revision.wrapping_add(1);
+			self.bytes = self
+				.bytes
+				.saturating_sub(old)
+				.saturating_add(message.bytes());
+		}
 		Ok(())
 	}
 }
@@ -561,7 +826,9 @@ fn tree_bytes<T>(len: usize) -> usize {
 		0
 	} else {
 		// Charge node occupancy slack plus a root, with child/parent pointer space.
-		(len + 11) * 3 * (size_of::<T>() + 2 * size_of::<usize>())
+		len.saturating_add(11)
+			.saturating_mul(3)
+			.saturating_mul(size_of::<T>().saturating_add(2 * size_of::<usize>()))
 	}
 }
 fn patch_bytes(patch: &MessagePatch) -> usize {
@@ -645,7 +912,7 @@ pub fn apply_patch(message: &mut Message, patch: &MessagePatch) {
 	}
 	// Gateway updates describe the outer message, never edits to its frozen snapshot.
 	if message.forwarded {
-		message.revision += 1;
+		message.revision = message.revision.wrapping_add(1);
 		return;
 	}
 	match &patch.poll {
@@ -696,7 +963,7 @@ pub fn apply_patch(message: &mut Message, patch: &MessagePatch) {
 		Patch::Absent => {}
 	}
 	patch.extra_content.apply(&mut message.extra_content);
-	message.revision += 1;
+	message.revision = message.revision.wrapping_add(1);
 }
 
 #[cfg(test)]
@@ -1747,6 +2014,7 @@ mod tests {
 			.collect();
 		assert!(!t.apply_author_membership(Id(42), &too_many_roles, None));
 		assert!(!t.apply_author_membership(Id(42), &[Id(0)], None));
+		assert!(!t.apply_author_membership(Id(42), &[Id(7), Id(7)], None));
 		assert_eq!(t.get(Id(1)).unwrap().author_roles, vec![Id(7)]);
 		assert!(Timeline::valid_message(t.get(Id(1)).unwrap()));
 	}
@@ -1790,6 +2058,213 @@ mod tests {
 			t.get(Id(10)).map(|m| m.content.as_str()),
 			Some("before"),
 			"Rejected patch on hydrated message must preserve original row"
+		);
+	}
+
+	#[test]
+	fn live_hydration_consumes_pending_patch_and_failed_finish_page_is_atomic() {
+		let mut t = Timeline::default();
+		t.insert(message(1), false, false).unwrap();
+		t.begin_page(false);
+		let mut patch = empty_patch(2);
+		patch.embeds_suppressed = Patch::Value(true);
+		t.patch(patch).unwrap();
+		assert!(t.patch_bytes > 0);
+		let mut live = message(2);
+		live.content = "live body".into();
+		t.insert(live, true, false).unwrap();
+		assert_eq!(t.patch_bytes, 0);
+		assert!(t.patches.is_empty());
+
+		let mut invalid = message(3);
+		invalid.content = "x".repeat(64 * 1024 + 1);
+		assert!(t.finish_page(vec![message(4), invalid], false).is_err());
+		assert_eq!(
+			t.get(Id(1)).map(|m| m.content.as_str()),
+			Some("before"),
+			"Rejected replacement page must keep existing rows intact"
+		);
+
+		let mut stale = message(2);
+		stale.content = "stale body".into();
+		t.finish_page(vec![stale], false).unwrap();
+		let hydrated = t.get(Id(2)).unwrap();
+		assert_eq!(hydrated.content, "live body");
+		assert!(hydrated.embeds_suppressed);
+	}
+
+	#[test]
+	fn finish_page_is_atomic_on_spare_capacity_and_duplicate_id_overflow() {
+		// Path A: spare author.name capacity is dropped by item.clone() during pre-validation,
+		// so applying the pending patch overflows MAX_BYTES only after replace has cleared Id(1).
+		let mut t = Timeline::default();
+		t.insert(message(1), false, false).unwrap();
+		t.begin_page(false);
+		let mut patch = empty_patch(10);
+		patch.content = Patch::Value("x".repeat(16_384));
+		t.patch(patch).unwrap();
+		let mut item = message(10);
+		item.author.name = String::new();
+		let spare = MAX_BYTES - item.bytes() - 4096;
+		item.author.name = String::with_capacity(spare);
+		item.author.name.push('a');
+		assert!(Timeline::valid_message(&item));
+		assert!(t.finish_page(vec![item], false).is_err());
+		assert_eq!(
+			t.get(Id(1)).map(|m| m.content.as_str()),
+			Some("before"),
+			"Path A: failed finish_page must keep prior row Id(1) intact"
+		);
+		assert!(
+			t.get(Id(10)).is_none(),
+			"Path A: failed finish_page must leave Id(10) absent"
+		);
+
+		// Path B: duplicate Id(10) in items where the second entry inherits author membership
+		// from the first entry during insert, pushing it past MAX_BYTES after replace cleared Id(1).
+		let mut t = Timeline::default();
+		t.insert(message(1), false, false).unwrap();
+		t.begin_page(false);
+		let mut first = message(10);
+		first.author_roles = (1..=256).map(Id).collect();
+		first.author_nick = Some("n".repeat(512));
+		let mut second = message(10);
+		second.author.name = String::new();
+		let pad = MAX_BYTES - second.bytes() - 512;
+		second.author.name = "a".repeat(pad);
+		assert!(Timeline::valid_message(&first));
+		assert!(Timeline::valid_message(&second));
+		assert!(t.finish_page(vec![first, second], false).is_err());
+		assert_eq!(
+			t.get(Id(1)).map(|m| m.content.as_str()),
+			Some("before"),
+			"Path B: failed finish_page must keep prior row Id(1) intact"
+		);
+		assert!(
+			t.get(Id(10)).is_none(),
+			"Path B: failed finish_page must leave Id(10) absent"
+		);
+	}
+
+	#[test]
+	fn pending_patch_merge_retains_known_poll_results() {
+		let answer = |id: u32, text: &str, votes: u32, me: bool| model::polls::Answer {
+			id,
+			media: model::polls::Media {
+				text: text.into(),
+				emoji: None,
+			},
+			votes,
+			me,
+		};
+		let known = model::polls::Poll {
+			question: "Lunch?".into(),
+			answers: vec![answer(1, "Soup", 7, true), answer(2, "Salad", 3, false)],
+			expiry: Some(1_700_000_000_000),
+			multiselect: false,
+			results_known: true,
+			finalized: true,
+		};
+		let partial = model::polls::Poll {
+			question: "Lunch?".into(),
+			answers: vec![answer(1, "Soup", 0, false), answer(2, "Salad", 0, false)],
+			expiry: Some(1_700_000_000_000),
+			multiselect: false,
+			results_known: false,
+			finalized: false,
+		};
+		let mut t = Timeline::default();
+		t.begin_page(false);
+		let mut first = empty_patch(1);
+		first.poll = Patch::Value(Some(Box::new(known)));
+		t.patch(first).unwrap();
+		let mut second = empty_patch(1);
+		second.poll = Patch::Value(Some(Box::new(partial)));
+		t.patch(second).unwrap();
+		t.finish_page(vec![message(1)], false).unwrap();
+		let poll = t.get(Id(1)).unwrap().poll.as_deref().unwrap();
+		assert!(poll.results_known);
+		assert!(poll.finalized);
+		assert_eq!(poll.answers[0].votes, 7);
+		assert!(poll.answers[0].me);
+		assert_eq!(poll.answers[1].votes, 3);
+		assert!(!poll.answers[1].me);
+	}
+
+	#[test]
+	fn apply_author_membership_bumps_revision_and_set_reactions_survives_finish_page() {
+		let mut t = Timeline::default();
+		let mut msg = message(1);
+		msg.author.id = Id(42);
+		t.insert(msg, false, false).unwrap();
+		let rev_before = t.get(Id(1)).unwrap().revision;
+		assert!(t.apply_author_membership(Id(42), &[Id(7)], Some("Nick")));
+		assert!(
+			t.get(Id(1)).unwrap().revision > rev_before,
+			"apply_author_membership must bump message revision"
+		);
+
+		t.begin_page(false);
+		let reaction = model::Reaction {
+			emoji: model::ReactionEmoji {
+				id: None,
+				name: Some("🔥".into()),
+			},
+			count: 1,
+			me: true,
+			me_burst: false,
+		};
+		t.set_reactions(Id(1), Some(vec![reaction.clone()]))
+			.unwrap();
+		let mut stale = message(1);
+		stale.author.id = Id(42);
+		stale.reactions = Some(Vec::new());
+		t.finish_page(vec![stale], false).unwrap();
+		assert_eq!(
+			t.get(Id(1)).unwrap().reactions.as_deref(),
+			Some(std::slice::from_ref(&reaction)),
+			"set_reactions while a page is in flight must survive finish_page"
+		);
+	}
+
+	#[test]
+	fn set_reactions_on_newer_edited_message_survives_stale_replacement_page() {
+		let mut timeline = Timeline::default();
+		let mut newer = message(1);
+		newer.content = "edited".into();
+		newer.edited = true;
+		newer.edited_at = Some(20);
+		newer.reactions = Some(Vec::new());
+		timeline.insert(newer, false, false).unwrap();
+
+		timeline.begin_page(false);
+		let reaction = model::Reaction {
+			emoji: model::ReactionEmoji {
+				id: None,
+				name: Some("🔥".into()),
+			},
+			count: 1,
+			me: true,
+			me_burst: false,
+		};
+		timeline
+			.set_reactions(Id(1), Some(vec![reaction.clone()]))
+			.unwrap();
+
+		let mut stale = message(1);
+		stale.content = "older".into();
+		stale.edited = true;
+		stale.edited_at = Some(10);
+		stale.reactions = Some(Vec::new());
+		timeline.finish_page(vec![stale], false).unwrap();
+
+		let kept = timeline
+			.get(Id(1))
+			.expect("newer edited row with reaction update must not be dropped by stale page");
+		assert_eq!(kept.content, "edited");
+		assert_eq!(
+			kept.reactions.as_deref(),
+			Some(std::slice::from_ref(&reaction))
 		);
 	}
 }

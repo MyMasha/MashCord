@@ -348,6 +348,19 @@ pub struct Preferences {
 	dnd: Option<bool>,
 }
 impl Preferences {
+	fn total_channel_overrides(&self) -> usize {
+		self.settings.values().map(|s| s.channels.len()).sum()
+	}
+	fn guild_setting_mut(&mut self, guild: Id) -> Result<&mut Setting, &'static str> {
+		if !self.settings.contains_key(&Some(guild)) && self.settings.len() >= MAX_NAV {
+			return Err("Notification settings exceed safe capacity");
+		}
+		let initial = self.initial_guild_setting(guild);
+		Ok(self.settings.entry(Some(guild)).or_insert_with(|| Setting {
+			guild: Some(guild),
+			..initial
+		}))
+	}
 	// Only the empty synthesized fallback is cloned; resident override vectors stay in place.
 	fn initial_guild_setting(&self, guild: Id) -> Setting {
 		if self.settings.contains_key(&Some(guild)) {
@@ -405,28 +418,16 @@ impl State {
 		guild: Id,
 		options: crate::server_actions::NotificationOptions,
 	) -> Result<(), &'static str> {
-		let initial = self.notification_preferences.initial_guild_setting(guild);
-		let preferences = &mut self.notification_preferences;
-		if !preferences.settings.contains_key(&Some(guild)) && preferences.settings.len() >= MAX_NAV
-		{
-			return Err("Notification settings exceed safe capacity");
-		}
-		let setting = preferences.settings.entry(Some(guild)).or_insert(Setting {
-			guild: Some(guild),
-			..initial
-		});
+		let setting = self.notification_preferences.guild_setting_mut(guild)?;
 		if let Some(level) = options.level {
 			setting.level = Some(level);
 		}
 		if let Some(muted) = options.muted {
 			setting.muted = Some(muted);
 			setting.mute_until = if muted {
-				options.mute_duration.map(|seconds| {
-					std::time::SystemTime::now()
-						.duration_since(std::time::UNIX_EPOCH)
-						.unwrap_or_default()
-						.as_secs() as i64 + i64::from(seconds)
-				})
+				options
+					.mute_duration
+					.map(|seconds| Self::permission_time().saturating_add(i64::from(seconds)))
 			} else {
 				None
 			};
@@ -440,10 +441,17 @@ impl State {
 		self.read_state.activity.clear_notifications();
 		self.check_notification_capacity()
 	}
+	fn invalidate_notification_writes(&mut self) {
+		self.invalidate_channel_list_settings();
+		self.observe_server_notification_invalidate();
+		self.observe_channel_action_notification_invalidate();
+	}
 	pub(crate) fn invalidate_startup_preferences(&mut self, settings: bool, sessions: bool) {
 		if settings {
 			self.notification_preferences.settings.clear();
 			self.notification_preferences.complete = false;
+			self.observe_dm_settings(&Event::Invalidate);
+			self.invalidate_notification_writes();
 		}
 		if sessions {
 			self.notification_preferences.dnd = None;
@@ -568,29 +576,15 @@ impl State {
 		muted: Option<bool>,
 		level: Option<u8>,
 	) -> Result<(), &'static str> {
-		let initial = self.notification_preferences.initial_guild_setting(guild);
 		let preferences = &mut self.notification_preferences;
-		let existing = preferences.settings.get(&Some(guild));
-		if existing.is_none() && preferences.settings.len() >= MAX_NAV {
-			return Err("Notification settings exceed safe capacity");
-		}
-		if !existing.is_some_and(|s| s.channels.iter().any(|(id, ..)| *id == channel))
-			&& preferences
-				.settings
-				.values()
-				.map(|s| s.channels.len())
-				.sum::<usize>()
-				>= MAX_NAV
-		{
-			return Err("Notification settings exceed safe capacity");
-		}
-		let setting = preferences
+		let has_channel = preferences
 			.settings
-			.entry(Some(guild))
-			.or_insert_with(|| Setting {
-				guild: Some(guild),
-				..initial
-			});
+			.get(&Some(guild))
+			.is_some_and(|s| s.channels.iter().any(|(id, ..)| *id == channel));
+		if !has_channel && preferences.total_channel_overrides() >= MAX_NAV {
+			return Err("Notification settings exceed safe capacity");
+		}
+		let setting = preferences.guild_setting_mut(guild)?;
 		if let Some((_, m, l)) = setting.channels.iter_mut().find(|(id, ..)| *id == channel) {
 			if muted.is_some() {
 				*m = muted;
@@ -615,34 +609,17 @@ impl State {
 		write: &crate::channel_list::Write,
 	) -> Result<(), &'static str> {
 		let guild = write.guild;
-		let initial = self.notification_preferences.initial_guild_setting(guild);
 		let preferences = &mut self.notification_preferences;
 		let existing = preferences.settings.get(&Some(guild));
-		if existing.is_none() && preferences.settings.len() >= MAX_NAV {
-			return Err("Notification settings exceed safe capacity");
-		}
 		let added = write
 			.channels
 			.iter()
 			.filter(|(id, _)| !existing.is_some_and(|s| s.channels.iter().any(|(c, ..)| c == id)))
 			.count();
-		if preferences
-			.settings
-			.values()
-			.map(|s| s.channels.len())
-			.sum::<usize>()
-			.saturating_add(added)
-			> MAX_NAV
-		{
+		if preferences.total_channel_overrides().saturating_add(added) > MAX_NAV {
 			return Err("Notification settings exceed safe capacity");
 		}
-		let setting = preferences
-			.settings
-			.entry(Some(guild))
-			.or_insert_with(|| Setting {
-				guild: Some(guild),
-				..initial
-			});
+		let setting = preferences.guild_setting_mut(guild)?;
 		// A row whose flags became unknown meanwhile stays read-only.
 		if let Some(flags) = write.flags
 			&& setting.flags.is_some()
@@ -678,21 +655,36 @@ impl State {
 		guild: Id,
 		hide: bool,
 	) -> Result<(), &'static str> {
-		let initial = self.notification_preferences.initial_guild_setting(guild);
-		let preferences = &mut self.notification_preferences;
-		if !preferences.settings.contains_key(&Some(guild)) && preferences.settings.len() >= MAX_NAV
-		{
-			return Err("Notification settings exceed safe capacity");
-		}
-		let setting = preferences
-			.settings
-			.entry(Some(guild))
-			.or_insert_with(|| Setting {
-				guild: Some(guild),
-				..initial
-			});
+		let setting = self.notification_preferences.guild_setting_mut(guild)?;
 		setting.hide_muted_channels = Some(hide);
 		self.check_notification_capacity()
+	}
+
+	pub(crate) fn restore_guild_hides_muted(
+		&mut self,
+		guild: Id,
+		previous: Option<bool>,
+	) -> Result<(), &'static str> {
+		if let Some(hide) = previous {
+			return self.confirm_guild_hides_muted(guild, hide);
+		}
+		if let Some(setting) = self.notification_preferences.settings.get_mut(&Some(guild)) {
+			setting.hide_muted_channels = None;
+			let empty = !setting.overrides_known
+				&& setting.mute_until.is_none()
+				&& setting.muted.is_none()
+				&& setting.level.is_none()
+				&& setting.suppress_everyone.is_none()
+				&& setting.suppress_roles.is_none()
+				&& setting.channels.is_empty()
+				&& setting.channel_mute_until.is_empty()
+				&& setting.flags.is_none()
+				&& setting.channel_flags.is_empty();
+			if empty {
+				self.notification_preferences.settings.remove(&Some(guild));
+			}
+		}
+		Ok(())
 	}
 
 	/// Time until the next timed mute lapses, so counts that hide muted conversations can be
@@ -714,25 +706,8 @@ impl State {
 
 	/// Per-DM notification override; absent settings remain unknown outside the fixture.
 	pub fn dm_muted(&self, channel: Id) -> Option<bool> {
-		if let Some(muted) = self.pending_dm_muted(channel) {
-			return Some(muted);
-		}
-		let Some(setting) = self.notification_preferences.settings.get(&None) else {
-			return self.demo.then_some(false);
-		};
-		setting
-			.channels
-			.iter()
-			.find(|(id, ..)| *id == channel)
-			.map(|(_, muted, _)| {
-				// Expired timed mutes keep `muted: true` on the service.
-				if *muted == Some(true) && setting.mute_expired(channel) {
-					Some(false)
-				} else {
-					*muted
-				}
-			})
-			.unwrap_or_else(|| (self.demo || setting.muted.is_some()).then_some(false))
+		self.pending_dm_muted(channel)
+			.or_else(|| self.confirmed_dm_muted(channel))
 	}
 	/// Service mute state without a pending optimistic toggle; missing partial overrides stay unknown.
 	fn confirmed_dm_muted(&self, channel: Id) -> Option<bool> {
@@ -755,23 +730,17 @@ impl State {
 		channel: Id,
 		muted: bool,
 	) -> Result<(), &'static str> {
-		let existing = self.notification_preferences.settings.get(&None);
+		let preferences = &mut self.notification_preferences;
+		let existing = preferences.settings.get(&None);
+		if existing.is_none() && preferences.settings.len() >= MAX_NAV {
+			return Err("Notification settings exceed safe capacity");
+		}
 		if !existing.is_some_and(|s| s.channels.iter().any(|(id, ..)| *id == channel))
-			&& self
-				.notification_preferences
-				.settings
-				.values()
-				.map(|s| s.channels.len())
-				.sum::<usize>()
-				>= MAX_NAV
+			&& preferences.total_channel_overrides() >= MAX_NAV
 		{
 			return Err("Notification settings exceed safe capacity");
 		}
-		let setting = self
-			.notification_preferences
-			.settings
-			.entry(None)
-			.or_default();
+		let setting = preferences.settings.entry(None).or_default();
 		if let Some((_, value, _)) = setting.channels.iter_mut().find(|(id, ..)| *id == channel) {
 			*value = Some(muted);
 		} else {
@@ -973,6 +942,8 @@ impl State {
 		self.read_state.activity.clear_notifications();
 		if event.bytes() > MAX_SETTINGS_BYTES {
 			self.notification_preferences = Preferences::default();
+			self.observe_dm_settings(&Event::Invalidate);
+			self.invalidate_notification_writes();
 			return Err("Notification settings exceed safe byte capacity");
 		}
 		match event {
@@ -982,7 +953,10 @@ impl State {
 					self.startup_warnings.sessions = false;
 				}
 			}
-			Event::Invalidate => self.notification_preferences = Preferences::default(),
+			Event::Invalidate => {
+				self.notification_preferences = Preferences::default();
+				self.invalidate_notification_writes();
+			}
 			Event::Settings { entries, replace } => {
 				let keys: BTreeSet<_> = entries.iter().map(|s| s.guild).collect();
 				let old: Vec<_> = self
@@ -1030,12 +1004,14 @@ impl State {
 								.any(|(id, _)| !channels.contains_key(id))
 					}) {
 					self.notification_preferences = Preferences::default();
+					self.observe_dm_settings(&Event::Invalidate);
+					self.invalidate_notification_writes();
 					return Err(
 						"Notification settings exceed safe capacity or contain duplicate IDs",
 					);
 				}
 				self.observe_server_notification_settings(&entries);
-				self.observe_channel_list_settings(&entries);
+				self.observe_channel_list_settings(&entries, replace);
 				if replace {
 					self.notification_preferences.settings.clear();
 					self.startup_warnings.notifications = false;
@@ -1182,7 +1158,10 @@ impl State {
 					.map_or("Unknown channel", |channel| channel.name.as_str());
 				("#", name, len)
 			} else {
-				let len = text.chars().next().unwrap().len_utf8();
+				let Some(ch) = text.chars().next() else {
+					break;
+				};
+				let len = ch.len_utf8();
 				("", &text[..len], len)
 			};
 			for character in prefix.chars().chain(name.chars()) {
@@ -1256,8 +1235,8 @@ impl State {
 				if let Some((channel, _, mention, covered, _)) = activity.observed.pop_front()
 					&& !covered && let Some(counts) = activity.observed_counts.get_mut(&channel)
 				{
-					counts.0 -= 1;
-					counts.1 -= u32::from(mention);
+					counts.0 = counts.0.saturating_sub(1);
+					counts.1 = counts.1.saturating_sub(u32::from(mention));
 					if counts.0 == 0 {
 						activity.observed_counts.remove(&channel);
 					}
@@ -1314,16 +1293,23 @@ impl State {
 			roles: message.mention_roles.clone(),
 		};
 		let activity = &mut self.read_state.activity;
-		while activity.notifications.len() >= MAX_NOTIFICATIONS
-			|| activity
-                .notifications
-                .iter()
-                .map(Notification::bytes)
-                .sum::<usize>()
-                + notification.bytes()
-                // Include unused deque slots; capacity never exceeds the 32-item ceiling.
-                + (MAX_NOTIFICATIONS - activity.notifications.len() - 1) * size_of::<Notification>()
-				> MAX_NOTIFICATION_BYTES
+		let reserve = (MAX_NOTIFICATIONS - 1) * size_of::<Notification>();
+		if notification.bytes().saturating_add(reserve) > MAX_NOTIFICATION_BYTES {
+			return;
+		}
+		while !activity.notifications.is_empty()
+			&& (activity.notifications.len() >= MAX_NOTIFICATIONS
+				|| activity
+					.notifications
+					.iter()
+					.map(Notification::bytes)
+					.sum::<usize>()
+					.saturating_add(notification.bytes())
+					// Include unused deque slots; capacity never exceeds the 32-item ceiling.
+					.saturating_add(
+						MAX_NOTIFICATIONS.saturating_sub(activity.notifications.len() + 1)
+							* size_of::<Notification>(),
+					) > MAX_NOTIFICATION_BYTES)
 		{
 			activity.notifications.pop_front();
 		}
@@ -2224,5 +2210,37 @@ mod tests {
 			}],
 		);
 		assert!(!state.notification_allowed_for(Id(30), true));
+	}
+
+	#[test]
+	fn confirm_dm_muted_clears_expired_timer_and_dm_muted_honors_complete() {
+		let mut state = notification_state();
+		state.channels[0].guild = None;
+		state.channels[0].kind = 1;
+		state
+			.apply_notification_preferences(Event::Settings {
+				entries: vec![Setting {
+					guild: None,
+					muted: Some(false),
+					level: Some(0),
+					channels: vec![(Id(20), Some(true), None)],
+					channel_mute_until: vec![(Id(20), 1)],
+					..Default::default()
+				}],
+				replace: false,
+			})
+			.unwrap();
+		assert_eq!(state.dm_muted(Id(20)), Some(false));
+		assert!(state.notification_allowed(Id(20)));
+		state.confirm_dm_muted(Id(20), true).unwrap();
+		assert_eq!(state.dm_muted(Id(20)), Some(true));
+		assert!(!state.notification_allowed(Id(20)));
+		state
+			.apply_notification_preferences(Event::Settings {
+				entries: vec![],
+				replace: true,
+			})
+			.unwrap();
+		assert_eq!(state.dm_muted(Id(20)), Some(false));
 	}
 }

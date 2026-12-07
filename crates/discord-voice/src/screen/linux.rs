@@ -193,11 +193,9 @@ pub(super) fn run(
 					let source = gst::ElementFactory::make("pipewiresrc").build().map_err(
 						|_| "Install the GStreamer PipeWire plugin to share your screen",
 					)?;
-					remote = Some(portal.open_remote(&stop).await?);
-					source.set_property(
-						"fd",
-						remote.as_ref().expect("portal remote opened").as_raw_fd(),
-					);
+					let fd = portal.open_remote(&stop).await?;
+					source.set_property("fd", fd.as_raw_fd());
+					remote = Some(fd);
 					if let Some(serial) = portal
 						.pipewire_serial
 						.filter(|_| source.find_property("target-object").is_some())
@@ -408,17 +406,16 @@ pub(super) fn run(
 								if raw.width != settings.width || raw.height != settings.height {
 									return Err("Screen frame dimensions changed unexpectedly");
 								}
-								if software.is_none() {
-									software = Some((
+								let (encoder, yuv) = match software.as_mut() {
+									Some(existing) => existing,
+									None => software.insert((
 										encoder(settings, active_bitrate)?,
 										YUVBuffer::new(
 											settings.width as usize,
 											settings.height as usize,
 										),
-									));
-								}
-								let (encoder, yuv) =
-									software.as_mut().expect("software encoder initialized");
+									)),
+								};
 								let start = metrics.start();
 								let encoded = encode_pixels(
 									encoder,

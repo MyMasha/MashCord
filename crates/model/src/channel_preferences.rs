@@ -34,13 +34,16 @@ impl ChannelPreferences {
 	/// Keeps the worst case (256 list IDs plus these pairs of 20-digit IDs) under the JSON cap.
 	pub const MAX_LAST_CHANNELS: usize = 32;
 
-	pub fn is_valid(&self) -> bool {
-		// ponytail: duplicate scans are capped at 256 IDs; use a set if this limit grows.
+	fn entry_count(&self) -> usize {
 		self.favorites
 			.len()
 			.saturating_add(self.pinned.len())
 			.saturating_add(self.collapsed_categories.len())
-			<= Self::MAX_ENTRIES
+	}
+
+	pub fn is_valid(&self) -> bool {
+		// ponytail: duplicate scans are capped at 256 IDs; use a set if this limit grows.
+		self.entry_count() <= Self::MAX_ENTRIES
 			&& self
 				.favorites
 				.capacity()
@@ -52,19 +55,14 @@ impl ChannelPreferences {
 			&& self
 				.last_channels
 				.iter()
-				.enumerate()
-				.all(|(index, (guild, channel))| {
-					guild.0 != 0
-						&& channel.0 != 0 && !self.last_channels[..index]
-						.iter()
-						.any(|(id, _)| id == guild)
-				}) && [&self.favorites, &self.pinned, &self.collapsed_categories]
-			.into_iter()
-			.all(|ids| {
-				ids.iter()
-					.enumerate()
-					.all(|(index, id)| id.0 != 0 && !ids[..index].contains(id))
-			})
+				.all(|(guild, channel)| guild.is_valid() && channel.is_valid())
+			&& crate::validation::all_unique_by(&self.last_channels, |(guild, _)| *guild)
+			&& [&self.favorites, &self.pinned, &self.collapsed_categories]
+				.into_iter()
+				.all(|ids| {
+					ids.iter().all(|id| id.is_valid())
+						&& crate::validation::all_unique_by(ids, |id| *id)
+				})
 	}
 
 	fn list(&self, kind: Shortcut) -> &Vec<Id> {
@@ -95,11 +93,10 @@ impl ChannelPreferences {
 
 	/// Idempotent. Turning a shortcut on inserts it at the front of its list.
 	pub fn set(&mut self, kind: Shortcut, channel: Id, on: bool) -> PreferenceEdit {
-		if channel.0 == 0 || !self.is_valid() || self.contains(kind, channel) == on {
+		if !channel.is_valid() || !self.is_valid() || self.contains(kind, channel) == on {
 			return PreferenceEdit::Unchanged;
 		}
-		let full = self.favorites.len() + self.pinned.len() + self.collapsed_categories.len()
-			== Self::MAX_ENTRIES;
+		let full = self.entry_count() >= Self::MAX_ENTRIES;
 		let ids = match kind {
 			Shortcut::Pinned => &mut self.pinned,
 			Shortcut::Favorite => &mut self.favorites,
@@ -120,13 +117,14 @@ impl ChannelPreferences {
 	}
 
 	pub fn set_category_collapsed(&mut self, category: Id, collapsed: bool) -> PreferenceEdit {
-		if category.0 == 0 || !self.is_valid() || self.category_collapsed(category) == collapsed {
+		if !category.is_valid()
+			|| !self.is_valid()
+			|| self.category_collapsed(category) == collapsed
+		{
 			return PreferenceEdit::Unchanged;
 		}
 		if collapsed {
-			if self.favorites.len() + self.pinned.len() + self.collapsed_categories.len()
-				== Self::MAX_ENTRIES
-			{
+			if self.entry_count() >= Self::MAX_ENTRIES {
 				return PreferenceEdit::CapacityReached;
 			}
 			self.collapsed_categories.push(category);
@@ -138,12 +136,19 @@ impl ChannelPreferences {
 
 	/// Records the channel a server reopens to; returns whether anything changed.
 	pub fn remember_channel(&mut self, guild: Id, channel: Id) -> bool {
-		if guild.0 == 0 || channel.0 == 0 || self.last_channels.last() == Some(&(guild, channel)) {
+		if !guild.is_valid()
+			|| !channel.is_valid()
+			|| self.last_channels.last() == Some(&(guild, channel))
+		{
 			return false;
 		}
 		self.last_channels.retain(|(id, _)| *id != guild);
-		if self.last_channels.len() >= Self::MAX_LAST_CHANNELS {
-			self.last_channels.remove(0);
+		let overflow = self
+			.last_channels
+			.len()
+			.saturating_sub(Self::MAX_LAST_CHANNELS - 1);
+		if overflow > 0 {
+			self.last_channels.drain(..overflow);
 		}
 		self.last_channels.push((guild, channel));
 		true

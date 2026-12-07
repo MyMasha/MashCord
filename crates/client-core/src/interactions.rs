@@ -179,19 +179,25 @@ pub fn valid_modal_values(source: &[Component], values: &[Component]) -> bool {
 	source.len() == values.len()
 		&& source.iter().zip(values).all(|(a, b)| {
 			let mut schema = b.clone();
-			schema.value = a.value.clone();
-			schema.values = a.values.clone();
-			schema.checked = a.checked;
-			if matches!(a.kind, 1 | 18) {
-				schema.components = a.components.clone();
-				schema.component = a.component.clone();
+			match a.kind {
+				1 | 18 => {
+					schema.components = a.components.clone();
+					schema.component = a.component.clone();
+				}
+				4 | 21 => schema.value = a.value.clone(),
+				3 | 5..=8 | 19 | 22 => schema.values = a.values.clone(),
+				23 => schema.checked = a.checked,
+				_ => {}
 			}
 			if schema != *a {
 				return false;
 			}
 			match a.kind {
 				1 | 18 => {
-					valid_modal_values(&a.components, &b.components)
+					b.value.is_none()
+						&& b.values.is_empty()
+						&& b.checked.is_none()
+						&& valid_modal_values(&a.components, &b.components)
 						&& match (&a.component, &b.component) {
 							(None, None) => true,
 							(Some(a), Some(b)) => {
@@ -212,11 +218,18 @@ pub fn valid_modal_values(source: &[Component], values: &[Component]) -> bool {
 						&& b.values.is_empty()
 						&& b.checked.is_none()
 				}
-				3 | 5..=8 | 19 | 22 => valid_values(a, &b.values, a.required),
-				21 => b.value.as_ref().map_or(!a.required, |v| {
-					valid_values(a, std::slice::from_ref(v), a.required)
-				}),
-				23 => b.checked.is_some(),
+				3 | 5..=8 | 19 | 22 => {
+					valid_values(a, &b.values, a.required)
+						&& b.value.is_none()
+						&& b.checked.is_none()
+				}
+				21 => {
+					b.value.as_ref().map_or(!a.required, |v| {
+						valid_values(a, std::slice::from_ref(v), a.required)
+					}) && b.values.is_empty()
+						&& b.checked.is_none()
+				}
+				23 => b.checked.is_some() && b.value.is_none() && b.values.is_empty(),
 				_ => false,
 			}
 		})
@@ -388,14 +401,16 @@ impl State {
 					return Ok(());
 				}
 				self.interactions.ephemeral.retain(|m| m.id != message.id);
-				while self.interactions.ephemeral.len() >= 16
-					|| self
-						.interactions
-						.ephemeral
-						.iter()
-						.map(Message::bytes)
-						.sum::<usize>() + message.bytes()
-						> 512 * 1024
+				while !self.interactions.ephemeral.is_empty()
+					&& (self.interactions.ephemeral.len() >= 16
+						|| self
+							.interactions
+							.ephemeral
+							.iter()
+							.map(Message::bytes)
+							.sum::<usize>()
+							.saturating_add(message.bytes())
+							> 512 * 1024)
 				{
 					self.interactions.ephemeral.remove(0);
 				}
@@ -427,13 +442,7 @@ impl State {
 				self.interactions.error = None;
 			}
 			Event::Success { nonce } => {
-				if self
-					.interactions
-					.pending
-					.as_ref()
-					.is_some_and(|p| p.nonce == nonce)
-				{
-					let p = self.interactions.pending.take().unwrap();
+				if let Some(p) = self.interactions.pending.take_if(|p| p.nonce == nonce) {
 					if p.modal {
 						self.interactions.modal = None;
 						self.interactions.modal_channel = None;
@@ -507,8 +516,9 @@ impl State {
 					.ephemeral
 					.iter()
 					.map(Message::bytes)
-					.sum::<usize>() - self.interactions.ephemeral[index].bytes()
-					+ updated.bytes();
+					.sum::<usize>()
+					.saturating_sub(self.interactions.ephemeral[index].bytes())
+					.saturating_add(updated.bytes());
 				if updated.bytes() <= 256 * 1024
 					&& bytes <= 512 * 1024
 					&& session_cache::Timeline::valid_message(&updated)
@@ -523,7 +533,11 @@ impl State {
 				self.interactions
 					.ephemeral
 					.retain(|m| m.channel != *channel || m.id != *id);
-				before != self.interactions.ephemeral.len()
+				let removed = before != self.interactions.ephemeral.len();
+				if removed {
+					self.revision = self.revision.wrapping_add(1);
+				}
+				removed
 			}
 			crate::Event::DeleteBulk { channel, ids } => {
 				self.interactions
@@ -532,6 +546,142 @@ impl State {
 				false
 			}
 			_ => false,
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use model::ComponentOption;
+
+	#[test]
+	fn valid_modal_values_rejects_smuggled_sibling_fields() {
+		let action_row = Component {
+			kind: 1,
+			..Default::default()
+		};
+		assert!(valid_modal_values(
+			std::slice::from_ref(&action_row),
+			std::slice::from_ref(&action_row)
+		));
+		for smuggled in [
+			Component {
+				value: Some("smuggled".into()),
+				..action_row.clone()
+			},
+			Component {
+				values: vec!["smuggled".into()],
+				..action_row.clone()
+			},
+			Component {
+				checked: Some(true),
+				..action_row.clone()
+			},
+		] {
+			assert!(!valid_modal_values(
+				std::slice::from_ref(&action_row),
+				&[smuggled]
+			));
+		}
+
+		let select = Component {
+			kind: 3,
+			custom_id: Some("sel".into()),
+			required: true,
+			options: vec![ComponentOption {
+				label: "One".into(),
+				value: "one".into(),
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		let select_valid = Component {
+			values: vec!["one".into()],
+			..select.clone()
+		};
+		assert!(valid_modal_values(
+			std::slice::from_ref(&select),
+			std::slice::from_ref(&select_valid)
+		));
+		for smuggled in [
+			Component {
+				value: Some("smuggled".into()),
+				..select_valid.clone()
+			},
+			Component {
+				checked: Some(true),
+				..select_valid
+			},
+		] {
+			assert!(!valid_modal_values(
+				std::slice::from_ref(&select),
+				&[smuggled]
+			));
+		}
+
+		let radio = Component {
+			kind: 21,
+			custom_id: Some("radio".into()),
+			required: true,
+			options: vec![ComponentOption {
+				label: "A".into(),
+				value: "a".into(),
+				..Default::default()
+			}],
+			..Default::default()
+		};
+		let radio_valid = Component {
+			value: Some("a".into()),
+			..radio.clone()
+		};
+		assert!(valid_modal_values(
+			std::slice::from_ref(&radio),
+			std::slice::from_ref(&radio_valid)
+		));
+		for smuggled in [
+			Component {
+				values: vec!["a".into()],
+				..radio_valid.clone()
+			},
+			Component {
+				checked: Some(true),
+				..radio_valid
+			},
+		] {
+			assert!(!valid_modal_values(
+				std::slice::from_ref(&radio),
+				&[smuggled]
+			));
+		}
+
+		let checkbox = Component {
+			kind: 23,
+			custom_id: Some("chk".into()),
+			..Default::default()
+		};
+		let checkbox_valid = Component {
+			checked: Some(true),
+			..checkbox.clone()
+		};
+		assert!(valid_modal_values(
+			std::slice::from_ref(&checkbox),
+			std::slice::from_ref(&checkbox_valid)
+		));
+		for smuggled in [
+			Component {
+				value: Some("smuggled".into()),
+				..checkbox_valid.clone()
+			},
+			Component {
+				values: vec!["smuggled".into()],
+				..checkbox_valid
+			},
+		] {
+			assert!(!valid_modal_values(
+				std::slice::from_ref(&checkbox),
+				&[smuggled]
+			));
 		}
 	}
 }

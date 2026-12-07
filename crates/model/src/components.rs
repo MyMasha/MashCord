@@ -113,24 +113,11 @@ impl Serialize for Component {
 fn bounded_list<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 	d: D,
 ) -> Result<Vec<T>, D::Error> {
-	struct List<T>(std::marker::PhantomData<T>);
-	impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for List<T> {
-		type Value = Vec<T>;
-		fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-			f.write_str("a bounded component array")
-		}
-		fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
-			let mut values = Vec::new();
-			while let Some(value) = seq.next_element()? {
-				if values.len() == MAX_COMPONENTS {
-					return Err(serde::de::Error::custom("Too many component entries"));
-				}
-				values.push(value);
-			}
-			Ok(values.into_boxed_slice().into_vec())
-		}
-	}
-	d.deserialize_seq(List(std::marker::PhantomData))
+	crate::validation::deserialize_bounded_seq::<_, T, MAX_COMPONENTS>(
+		d,
+		"a bounded component array",
+		"Too many component entries",
+	)
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComponentList(pub Vec<Component>);
@@ -143,20 +130,17 @@ impl<'de> Deserialize<'de> for ComponentList {
 		Ok(Self(components))
 	}
 }
-fn text_bytes(text: &Option<String>) -> usize {
-	text.as_ref().map_or(0, String::capacity)
-}
 impl ComponentEmoji {
 	fn bytes(&self) -> usize {
-		text_bytes(&self.name)
+		crate::validation::opt_str_capacity(&self.name)
 	}
 	fn valid(&self) -> bool {
-		bounded_text(&self.name, 128) && self.id.is_none_or(|id| id.0 != 0)
+		bounded_text(&self.name, 128) && self.id.is_none_or(Id::is_valid)
 	}
 }
 impl ComponentMedia {
 	fn bytes(&self) -> usize {
-		self.url.capacity() + text_bytes(&self.proxy_url)
+		self.url.capacity() + crate::validation::opt_str_capacity(&self.proxy_url)
 	}
 	fn valid(&self) -> bool {
 		self.url.len() <= 4096 && bounded_text(&self.proxy_url, 4096)
@@ -205,7 +189,7 @@ impl Component {
 				&self.value,
 			]
 			.into_iter()
-			.map(text_bytes)
+			.map(crate::validation::opt_str_capacity)
 			.sum::<usize>()
 			+ self.emoji.as_ref().map_or(0, ComponentEmoji::bytes)
 			+ self.options.capacity() * size_of::<ComponentOption>()
@@ -215,7 +199,7 @@ impl Component {
 				.map(|o| {
 					o.label.capacity()
 						+ o.value.capacity()
-						+ text_bytes(&o.description)
+						+ crate::validation::opt_str_capacity(&o.description)
 						+ o.emoji.as_ref().map_or(0, ComponentEmoji::bytes)
 				})
 				.sum::<usize>()
@@ -239,7 +223,7 @@ impl Component {
 			+ self
 				.items
 				.iter()
-				.map(|i| i.media.bytes() + text_bytes(&i.description))
+				.map(|i| i.media.bytes() + crate::validation::opt_str_capacity(&i.description))
 				.sum::<usize>()
 	}
 	pub fn find(&self, custom_id: &str) -> Option<&Self> {
@@ -254,7 +238,7 @@ impl Component {
 	}
 }
 pub fn component_bytes(components: &Vec<Component>) -> usize {
-	components.capacity().saturating_sub(components.len()) * size_of::<Component>()
+	crate::validation::vec_spare_bytes(components)
 		+ components.iter().map(Component::bytes).sum::<usize>()
 }
 fn bounded_text(text: &Option<String>, maximum: usize) -> bool {

@@ -52,7 +52,18 @@ fn entry(executable: &Path, minimized: bool) -> Result<String, &'static str> {
 }
 
 pub fn load() -> Result<Settings, &'static str> {
-	let file = match File::open(entry_path()?) {
+	let path = entry_path()?;
+	let metadata = match fs::symlink_metadata(&path) {
+		Ok(metadata) => metadata,
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+			return Ok(Settings::default());
+		}
+		Err(_) => return Err(READ_ERROR),
+	};
+	if !metadata.is_file() || metadata.file_type().is_symlink() {
+		return Err(INVALID_ENTRY);
+	}
+	let file = match File::open(&path) {
 		Ok(file) => file,
 		Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
 			return Ok(Settings::default());

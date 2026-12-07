@@ -47,7 +47,9 @@ impl Trail {
 	}
 
 	pub(super) fn peek_back(&self) -> Option<Place> {
-		(self.cursor > 0).then(|| self.places[self.cursor - 1])
+		self.cursor
+			.checked_sub(1)
+			.and_then(|index| self.places.get(index).copied())
 	}
 
 	pub(super) fn peek_forward(&self) -> Option<Place> {
@@ -55,11 +57,13 @@ impl Trail {
 	}
 
 	pub(super) fn commit_back(&mut self) {
-		self.cursor -= 1;
+		self.cursor = self.cursor.saturating_sub(1);
 	}
 
 	pub(super) fn commit_forward(&mut self) {
-		self.cursor += 1;
+		if self.can_go_forward() {
+			self.cursor += 1;
+		}
 	}
 
 	pub(super) fn drop_current(&mut self) {
@@ -73,7 +77,7 @@ impl Trail {
 	}
 
 	pub(super) fn drop_back(&mut self) {
-		if self.cursor == 0 || self.places.is_empty() {
+		if self.cursor == 0 || self.cursor > self.places.len() {
 			return;
 		}
 		self.places.remove(self.cursor - 1);

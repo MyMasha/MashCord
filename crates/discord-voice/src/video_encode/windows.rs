@@ -77,6 +77,9 @@ impl Drop for Activated {
 
 impl Encoder {
 	pub(crate) fn new(config: Config) -> Result<Self, &'static str> {
+		if config.fps == 0 {
+			return Err(UNAVAILABLE);
+		}
 		let runtime = Runtime::open()?;
 		// SAFETY: Media Foundation owns returned COM objects; the activation array is cleared
 		// before its CoTaskMem allocation is released.
@@ -118,7 +121,10 @@ impl Encoder {
 				&CODECAPI_AVEncMPVDefaultBPictureCount,
 				&VARIANT::from(0_u32),
 			);
-			let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(config.fps * 4));
+			let _ = codec.SetValue(
+				&CODECAPI_AVEncMPVGOPSize,
+				&VARIANT::from(config.fps.saturating_mul(4)),
+			);
 
 			let output = video_type(config, MFVideoFormat_H264)?;
 			output
@@ -215,7 +221,7 @@ impl Encoder {
 			.len()
 			.checked_add(u.len())
 			.and_then(|length| length.checked_add(v.len()))
-			.filter(|_| u.len() == v.len() && y.len() == u.len() * 4)
+			.filter(|_| u.len() == v.len() && y.len() == u.len().saturating_mul(4))
 			.ok_or(FAILED)?;
 		self.encode_with(length, force_keyframe, |picture| {
 			i420_to_nv12(y, u, v, picture)

@@ -87,13 +87,15 @@ impl State {
 		};
 		let used = &mut frecency.pending[index];
 		used.count = used.count.saturating_add(1);
-		if used.times.len() == MAX_TIMES {
+		while used.times.len() >= MAX_TIMES {
 			used.times.remove(0);
 		}
 		used.times.push(
 			SystemTime::now()
 				.duration_since(UNIX_EPOCH)
-				.map_or(0, |since| since.as_millis() as u64),
+				.map_or(0, |since| {
+					u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+				}),
 		);
 		frecency.pending_since.get_or_insert_with(Instant::now);
 	}
@@ -104,7 +106,7 @@ impl State {
 		if frecency.in_flight.is_some()
 			|| frecency
 				.pending_since
-				.is_none_or(|since| now.duration_since(since) < SAVE_DELAY)
+				.is_none_or(|since| now.saturating_duration_since(since) < SAVE_DELAY)
 			|| !(self.auth == AuthState::Authenticated && self.gateway_connected)
 			|| self.gifs.sync_pending.is_some()
 		{
@@ -201,5 +203,48 @@ mod tests {
 		};
 		state.command_rejected(rejected);
 		assert!(!state.emoji_frecency_saving());
+	}
+
+	#[test]
+	fn session_expiry_and_fresh_ready_clear_in_flight_emoji_frecency_save() {
+		let user = model::User {
+			primary_guild: None,
+			cosmetics: None,
+			id: model::Id(1),
+			name: "Synthetic".into(),
+			avatar: None,
+			discriminator: 0,
+			kind: Default::default(),
+			webhook: false,
+		};
+		let mut state = State {
+			auth: AuthState::Authenticated,
+			gateway_connected: true,
+			user: Some(user.clone()),
+			..State::default()
+		};
+		state.record_emoji_use("joy", false);
+		let due = Instant::now() + SAVE_DELAY + Duration::from_secs(1);
+		assert!(state.take_emoji_frecency_command(due).is_some());
+		assert!(state.emoji_frecency_saving());
+
+		state.apply(crate::Envelope {
+			generation: state.generation,
+			event: crate::Event::Failure(Failure::Expired),
+		});
+		state.apply(crate::Envelope {
+			generation: state.generation,
+			event: crate::Event::Ready {
+				permissions: Default::default(),
+				user,
+				guilds: vec![],
+				channels: vec![],
+			},
+		});
+		assert_eq!(state.auth, AuthState::Authenticated);
+		assert!(
+			!state.emoji_frecency_saving(),
+			"session expiry and fresh Ready must clear in-flight emoji frecency save"
+		);
 	}
 }

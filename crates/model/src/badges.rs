@@ -95,7 +95,7 @@ pub fn valid_badge_url(url: &str) -> bool {
 		.any(|prefix| {
 			url.strip_prefix(prefix).is_some_and(|path| {
 				!path.is_empty()
-					&& !path.contains("..")
+					&& !crate::validation::has_encoded_traversal(path)
 					&& path.bytes().all(|b| {
 						b.is_ascii_alphanumeric()
 							|| matches!(b, b'/' | b'-' | b'_' | b'.' | b'?' | b'=' | b'&' | b'%')
@@ -146,7 +146,7 @@ pub struct BadgeProgress {
 }
 impl BadgeProgress {
 	pub fn fraction(&self) -> f32 {
-		if self.threshold > 0.0 && self.current.is_finite() {
+		if self.threshold.is_finite() && self.threshold > 0.0 && self.current.is_finite() {
 			(self.current / self.threshold).clamp(0.0, 1.0) as f32
 		} else {
 			0.0
@@ -241,7 +241,7 @@ impl CatalogBadge {
 		}
 	}
 	fn bytes(&self) -> usize {
-		let text = |value: &Option<String>| value.as_ref().map_or(0, String::capacity);
+		let text = crate::validation::opt_str_capacity;
 		size_of::<Self>()
 			+ self.name.capacity()
 			+ self.description.capacity()
@@ -303,11 +303,7 @@ impl BadgeCatalog {
 		self.bytes() <= MAX_CATALOG_BYTES
 			&& self.badges.len() <= MAX_CATALOG_BADGES
 			&& self.badges.iter().all(CatalogBadge::valid)
-			&& self
-				.badges
-				.iter()
-				.enumerate()
-				.all(|(index, badge)| !self.badges[..index].iter().any(|b| b.id == badge.id))
+			&& crate::validation::all_unique_by(&self.badges, |badge| badge.id)
 	}
 	pub fn get(&self, id: u32) -> Option<&CatalogBadge> {
 		self.badges.iter().find(|badge| badge.id == id)
@@ -365,10 +361,7 @@ impl BadgeSettings {
 		all.len() <= MAX_CATALOG_BADGES
 			&& all.iter().all(|id| *id != 0 && !pinned(*id))
 			&& self.hidden.iter().all(|id| hideable(*id))
-			&& all
-				.iter()
-				.enumerate()
-				.all(|(index, id)| !all[..index].contains(id))
+			&& crate::validation::all_unique_by(&all, |id| *id)
 	}
 	/// Moves `id` before the badge currently at `to` within the visible order.
 	pub fn reorder(&mut self, id: u32, to: usize) {

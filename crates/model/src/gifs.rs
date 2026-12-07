@@ -27,13 +27,8 @@ impl Gif {
 			+ self.preview.capacity()
 	}
 	pub fn valid(&self) -> bool {
-		(1..=64).contains(&self.id.len())
-			&& self
-				.id
-				.bytes()
-				.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-			&& self.title.len() <= 256
-			&& !self.title.chars().any(char::is_control)
+		crate::validation::valid_ascii_slug(&self.id, 1, 64)
+			&& crate::validation::valid_text_bytes(&self.title, 256)
 			&& valid_gif_favorite_url(&self.url)
 			&& valid_gif_favorite_source(&self.preview)
 			&& (1..=4096).contains(&self.width)
@@ -47,7 +42,7 @@ fn plain_https_path(url: &str, hosts: &[&str]) -> bool {
 		&& url
 			.bytes()
 			.all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'?' && b != b'#')
-		&& !url.contains("..")
+		&& !crate::validation::has_encoded_traversal(url)
 		&& hosts.iter().any(|host| {
 			url.strip_prefix("https://")
 				.and_then(|rest| rest.strip_prefix(host))
@@ -106,7 +101,7 @@ pub fn valid_discord_media_url(url: &str) -> bool {
 		&& url
 			.bytes()
 			.all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'#')
-		&& !url.contains("..")
+		&& !crate::validation::has_encoded_traversal(url)
 		&& [
 			"cdn.discordapp.com",
 			"media.discordapp.net",
@@ -176,9 +171,8 @@ pub struct GifCategory {
 }
 impl GifCategory {
 	pub fn valid(&self) -> bool {
-		(1..=64).contains(&self.name.len())
-			&& !self.name.trim().is_empty()
-			&& !self.name.chars().any(char::is_control)
+		!self.name.trim().is_empty()
+			&& crate::validation::valid_text_bytes(&self.name, 64)
 			&& self.preview.as_deref().is_none_or(valid_gif_preview)
 	}
 }
@@ -202,7 +196,8 @@ impl GifPage {
 				.categories
 				.iter()
 				.map(|category| {
-					category.name.capacity() + category.preview.as_ref().map_or(0, String::capacity)
+					category.name.capacity()
+						+ crate::validation::opt_str_capacity(&category.preview)
 				})
 				.sum::<usize>()
 	}
@@ -211,11 +206,7 @@ impl GifPage {
 			&& self.categories.len() <= GIF_CATEGORIES
 			&& self.bytes() <= MAX_GIF_BYTES
 			&& self.gifs.iter().all(Gif::valid)
-			&& self
-				.gifs
-				.iter()
-				.enumerate()
-				.all(|(i, gif)| self.gifs[..i].iter().all(|other| other.id != gif.id))
+			&& crate::validation::all_unique_by(&self.gifs, |gif| gif.id.as_str())
 			&& self.categories.iter().all(GifCategory::valid)
 	}
 }

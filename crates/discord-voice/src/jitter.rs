@@ -15,11 +15,15 @@ impl Jitter {
 		if opus.len() > 1275 {
 			return;
 		}
-		if self.next.is_none() {
-			self.next = Some(sequence);
-			self.wait = 2;
-		}
-		let distance = sequence.wrapping_sub(self.next.unwrap());
+		let next = match self.next {
+			Some(next) => next,
+			None => {
+				self.next = Some(sequence);
+				self.wait = 2;
+				sequence
+			}
+		};
+		let distance = sequence.wrapping_sub(next);
 		if distance >= 32768 {
 			return;
 		}

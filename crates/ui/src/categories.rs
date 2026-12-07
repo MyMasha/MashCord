@@ -3039,9 +3039,9 @@ mod tests {
 		let mut state = test_support::voice_demo_state();
 		state.demo = false;
 		state.gateway_connected = true;
-		// The fixture reuses id 26 for its quiet room, so every row with that id is set.
+		// The fixture uses id 30 for its quiet room (distinct from the id 26 category).
 		let limit = |state: &mut State, limit| {
-			for channel in state.channels.iter_mut().filter(|c| c.id == Id(26)) {
+			for channel in state.channels.iter_mut().filter(|c| c.id == Id(30)) {
 				channel.user_limit = limit;
 			}
 		};
@@ -3107,12 +3107,12 @@ mod tests {
 
 		// A single click opens the channel without touching the call.
 		let (picked, commands) = click(&mut view, &mut state, "Quiet room", 1);
-		assert_eq!(picked, Some(Id(26)));
+		assert_eq!(picked, Some(Id(30)));
 		assert!(commands.is_empty() && view.voice_switch.is_none());
 
 		// From another call, a double-click still waits for the switch confirmation.
 		let (picked, commands) = click(&mut view, &mut state, "Quiet room", 2);
-		assert_eq!(picked, Some(Id(26)));
+		assert_eq!(picked, Some(Id(30)));
 		assert!(commands.is_empty() && view.voice_switch.is_some());
 		view.voice_switch = None;
 
@@ -3138,7 +3138,7 @@ mod tests {
 			commands.as_slice(),
 			[client_core::Command::Voice(
 				client_core::voice::Command::Join {
-					channel: Id(26),
+					channel: Id(30),
 					ring: false,
 					..
 				}
@@ -3164,7 +3164,7 @@ mod tests {
 		state.demo = false;
 		state.gateway_connected = true;
 		state.voice.active = None;
-		for channel in state.channels.iter_mut().filter(|c| c.id == Id(26)) {
+		for channel in state.channels.iter_mut().filter(|c| c.id == Id(30)) {
 			channel.user_limit = None;
 		}
 		let mut view = MessagingUi {
@@ -3231,7 +3231,7 @@ mod tests {
 
 		// Single-click selects the voice channel and opens its Text-in-Voice chat without joining voice.
 		let (picked, commands) = click(&mut view, &mut state, "Quiet room", 1);
-		assert_eq!(picked, Some(Id(26)));
+		assert_eq!(picked, Some(Id(30)));
 		assert!(
 			view.voice_chat_open,
 			"single-click should open Text-in-Voice chat"
@@ -3244,7 +3244,7 @@ mod tests {
 			commands.as_slice(),
 			[client_core::Command::Voice(
 				client_core::voice::Command::Join {
-					channel: Id(26),
+					channel: Id(30),
 					ring: false,
 					..
 				}

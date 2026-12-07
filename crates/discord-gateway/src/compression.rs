@@ -29,32 +29,58 @@ impl Decoder {
 				"Compressed Gateway payload exceeds 64 MiB; connection stopped",
 			));
 		}
+		let needed = self.pending.len() + bytes.len();
+		if self.pending.capacity() < needed {
+			let target = self
+				.pending
+				.capacity()
+				.saturating_mul(2)
+				.max(needed)
+				.min(MAX_GATEWAY_WIRE);
+			self.pending.reserve_exact(target - self.pending.len());
+		}
 		self.pending.extend_from_slice(&bytes);
 		if !self.pending.ends_with(&[0, 0, 255, 255]) {
 			return Ok(None);
 		}
 		let mut output = Vec::new();
+		let mut chunk = [0u8; 16 * 1024];
 		let mut consumed = 0;
 		loop {
-			let mut chunk = [0; 16 * 1024];
 			let before_in = self.inflater.total_in();
 			let before_out = self.inflater.total_out();
 			let status = self
 				.inflater
-				.decompress(&self.pending[consumed..], &mut chunk, FlushDecompress::Sync)
+				.decompress(
+					self.pending.get(consumed..).unwrap_or_default(),
+					&mut chunk,
+					FlushDecompress::Sync,
+				)
 				.map_err(|_| Failure::Protocol)?;
-			let read = (self.inflater.total_in() - before_in) as usize;
-			let written = (self.inflater.total_out() - before_out) as usize;
+			let read = self.inflater.total_in().wrapping_sub(before_in) as usize;
+			let written = self.inflater.total_out().wrapping_sub(before_out) as usize;
 			if status == Status::StreamEnd {
 				return Err(Failure::Protocol);
 			}
+			let Some(slice) = chunk.get(..written) else {
+				return Err(Failure::Protocol);
+			};
 			if written > MAX_GATEWAY_WIRE.saturating_sub(output.len()) {
 				return Err(Failure::CapacityAt(
 					"Decompressed Gateway payload exceeds 64 MiB; connection stopped",
 				));
 			}
-			output.extend_from_slice(&chunk[..written]);
-			consumed += read;
+			let needed = output.len() + written;
+			if output.capacity() < needed {
+				let target = output
+					.capacity()
+					.saturating_mul(2)
+					.max(needed)
+					.min(MAX_GATEWAY_WIRE);
+				output.reserve_exact(target - output.len());
+			}
+			output.extend_from_slice(slice);
+			consumed = consumed.saturating_add(read).min(self.pending.len());
 			if consumed == self.pending.len() && written < chunk.len() {
 				break;
 			}

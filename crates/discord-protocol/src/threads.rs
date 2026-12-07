@@ -256,7 +256,11 @@ impl ThreadListSync {
 			.channel_ids
 			.as_ref()
 			.is_some_and(|ids| parents.as_ref().is_some_and(|set| set.len() != ids.len()))
-			|| self.threads.len() + self.channel_ids.as_ref().map_or(0, Vec::len) > MAX_ITEMS
+			|| self
+				.threads
+				.len()
+				.saturating_add(self.channel_ids.as_ref().map_or(0, Vec::len))
+				> MAX_ITEMS
 		{
 			return Err(DecodeError);
 		}
@@ -278,11 +282,13 @@ impl ThreadListSync {
 			let thread = into_thread(thread, self.guild_id)?;
 			if !ids.insert(thread.id)
 				|| parents.as_ref().is_some_and(|parents| {
-					!parents.contains(&thread.parent_id.expect("validated parent"))
+					thread
+						.parent_id
+						.is_none_or(|parent| !parents.contains(&parent))
 				}) {
 				return Err(DecodeError);
 			}
-			bytes += thread.bytes();
+			bytes = bytes.saturating_add(thread.bytes());
 			if bytes > MAX_BYTES {
 				return Err(DecodeError);
 			}

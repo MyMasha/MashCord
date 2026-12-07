@@ -7,6 +7,8 @@ pub(super) struct ContactEditor {
 	nickname: bool,
 	draft: String,
 	loaded: bool,
+	focus: bool,
+	submitted: bool,
 	generation: u64,
 }
 
@@ -19,6 +21,8 @@ impl ContactEditor {
 		};
 		self.nickname = nickname;
 		self.loaded = nickname;
+		self.focus = true;
+		self.submitted = false;
 		self.generation = state.generation;
 		let command = if nickname {
 			None
@@ -36,7 +40,9 @@ impl ContactEditor {
 		let Some(user) = &self.user else {
 			return;
 		};
-		let busy = state.user_action_pending();
+		let loading_note = !self.nickname && state.user_note_pending(user.id);
+		let saving = state.user_action_pending();
+		let busy = saving || loading_note;
 		if !self.loaded
 			&& !busy && state.user_action_status().is_none()
 			&& let Some(note) = state.user_note(user.id)
@@ -44,13 +50,28 @@ impl ContactEditor {
 			self.draft = note.to_owned();
 			self.loaded = true;
 		}
-		let mut close = false;
-		let limit = if self.nickname { 32 } else { 256 };
 		let ready = if self.nickname {
 			state.friends().any(|friend| friend.id == user.id)
 		} else {
 			state.user_note(user.id).is_some()
 		};
+		if self.submitted && !busy {
+			self.submitted = false;
+			let succeeded = ready
+				&& state.user_action_status().is_none()
+				&& if self.nickname {
+					state.friend_nickname(user.id).unwrap_or("") == self.draft
+				} else {
+					state.user_note(user.id) == Some(self.draft.as_str())
+				};
+			if succeeded {
+				*self = Self::default();
+				return;
+			}
+		}
+		let mut submit = false;
+		let mut close = false;
+		let limit = if self.nickname { 32 } else { 256 };
 		let response = crate::dialog::Dialog::new(
 			"contact-editor",
 			crate::i18n::translate_if_key(if self.nickname {
@@ -65,6 +86,7 @@ impl ContactEditor {
 			"contact-editor-show-only-you-can-see-this-note-it-is-saved-to"
 		}))
 		.width(420.0)
+		.dismissable(!busy)
 		.show(ctx, |d| {
 			d.content(|ui| {
 				ui.spacing_mut().item_spacing.y = 10.0;
@@ -98,30 +120,54 @@ impl ContactEditor {
 							"contact-editor-show-note"
 						},
 					);
-					ui.add_enabled_ui(!busy, |ui| {
-						let edit = if self.nickname {
-							egui::TextEdit::singleline(&mut self.draft)
-								.align(egui::Align2::LEFT_CENTER)
-						} else {
-							egui::TextEdit::multiline(&mut self.draft).desired_rows(5)
-						};
-						crate::dialog::input(
-							ui,
-							edit.char_limit(limit)
-								.hint_text(crate::i18n::translate_if_key(
-									&(if self.nickname {
-										crate::i18n::translate(
-											"contact-editor-show-enter-a-nickname",
-										)
-									} else {
-										crate::i18n::translate(
-											"contact-editor-show-add-something-to-remember",
-										)
-									}),
-								)),
-						)
-						.labelled_by(label.id);
-					});
+					let input = ui
+						.add_enabled_ui(!busy, |ui| {
+							let edit = if self.nickname {
+								egui::TextEdit::singleline(&mut self.draft)
+									.align(egui::Align2::LEFT_CENTER)
+							} else {
+								egui::TextEdit::multiline(&mut self.draft).desired_rows(5)
+							};
+							crate::dialog::input(
+								ui,
+								edit.char_limit(limit)
+									.hint_text(crate::i18n::translate_if_key(
+										&(if self.nickname {
+											crate::i18n::translate(
+												"contact-editor-show-enter-a-nickname",
+											)
+										} else {
+											crate::i18n::translate(
+												"contact-editor-show-add-something-to-remember",
+											)
+										}),
+									)),
+							)
+							.labelled_by(label.id)
+						})
+						.inner;
+					if std::mem::take(&mut self.focus) {
+						input.request_focus();
+					}
+					let saved = if self.nickname {
+						state.friend_nickname(user.id).unwrap_or("")
+					} else {
+						state.user_note(user.id).unwrap_or("")
+					};
+					let valid =
+						client_core::user_actions::valid_personal_text(&self.draft, self.nickname);
+					if ready && valid && !busy && saved != self.draft {
+						if self.nickname {
+							if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+								submit = true;
+							}
+						} else if input.has_focus()
+							&& ui.input_mut(|i| {
+								i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+							}) {
+							submit = true;
+						}
+					}
 					crate::dialog::hint(
 						ui,
 						&format!(
@@ -169,7 +215,7 @@ impl ContactEditor {
 					|ui| {
 						if crate::dialog::action(
 							ui,
-							if busy {
+							if saving {
 								"contact-editor-show-saving"
 							} else {
 								"contact-editor-show-save"
@@ -178,17 +224,13 @@ impl ContactEditor {
 						)
 						.clicked()
 						{
-							let command = if self.nickname {
-								state.set_friend_nickname(user.id, self.draft.clone())
-							} else {
-								state.set_user_note(user.id, self.draft.clone())
-							};
-							if let Some(command) = command {
-								commands.push(command);
-							}
+							submit = true;
 						}
 					},
 				);
+				if busy {
+					ui.add(egui::Spinner::new().size(16.0));
+				}
 				ui.add_enabled_ui(!busy, |ui| {
 					close |= crate::dialog::action(
 						ui,
@@ -199,7 +241,23 @@ impl ContactEditor {
 				});
 			});
 		});
-		if close || (!state.user_action_pending() && response.close) {
+		let valid = client_core::user_actions::valid_personal_text(&self.draft, self.nickname);
+		let changed = if self.nickname {
+			state.friend_nickname(user.id).unwrap_or("")
+		} else {
+			state.user_note(user.id).unwrap_or("")
+		} != self.draft;
+		if submit && self.loaded && ready && valid && !busy && changed {
+			let command = if self.nickname {
+				state.set_friend_nickname(user.id, self.draft.clone())
+			} else {
+				state.set_user_note(user.id, self.draft.clone())
+			};
+			if let Some(command) = command {
+				self.submitted = true;
+				commands.push(command);
+			}
+		} else if close || (!busy && response.close) {
 			*self = Self::default();
 		}
 	}
@@ -328,5 +386,144 @@ mod tests {
 				assert!(editor.user.is_none() && editor.draft.is_empty());
 			}
 		}
+	}
+
+	#[test]
+	fn contact_editor_shows_loading_while_note_in_flight_and_keeps_open_on_failed_empty_clear() {
+		fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+			match shape {
+				egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+				egui::Shape::Vec(shapes) => {
+					for child in shapes {
+						collect_text(child, out);
+					}
+				}
+				_ => {}
+			}
+		}
+
+		// (a) Frame 1 after opening an uncached note must show loading, not error/Retry.
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let user = state
+			.channels
+			.iter()
+			.find_map(|c| c.recipients.first())
+			.expect("demo recipient")
+			.clone();
+		assert!(state.user_note(user.id).is_none());
+
+		let mut editor = ContactEditor::default();
+		let load_cmd = editor.open(user.clone(), false, &mut state);
+		assert!(
+			matches!(
+				load_cmd,
+				Some(Command::UserAction {
+					action: user_actions::Action::LoadNote(id),
+					..
+				}) if id == user.id
+			),
+			"opening an uncached note must dispatch LoadNote"
+		);
+
+		let mut commands = Vec::new();
+		let output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(640.0, 480.0),
+				)),
+				..Default::default()
+			},
+			|ui| editor.show(ui.ctx(), &mut state, &mut commands),
+		);
+		let mut texts = Vec::new();
+		for clipped in &output.shapes {
+			collect_text(&clipped.shape, &mut texts);
+		}
+		output.drop_without_applying_deltas();
+		assert!(
+			!texts.is_empty(),
+			"contact editor dialog should render on frame 1"
+		);
+		assert!(
+			!texts.iter().any(|t| t.contains("Could not load the note")),
+			"in-flight note fetch must not flash load error on frame 1: {texts:?}"
+		);
+		assert!(
+			!texts.iter().any(|t| t == "Retry"),
+			"in-flight note fetch must not render Retry button on frame 1: {texts:?}"
+		);
+
+		// (b) Failed empty nickname clear after friend removal must keep the dialog open.
+		let mut nick_state = test_support::demo_state();
+		nick_state.apply(Envelope {
+			generation: nick_state.generation,
+			event: Event::UserAction(user_actions::Event::Friends(Some(vec![(
+				user.clone(),
+				"synthetic".into(),
+			)]))),
+		});
+		nick_state.apply(Envelope {
+			generation: nick_state.generation,
+			event: Event::UserAction(user_actions::Event::Nickname {
+				user: user.id,
+				text: "OldNick".into(),
+			}),
+		});
+		let mut nick_editor = ContactEditor::default();
+		assert!(
+			nick_editor
+				.open(user.clone(), true, &mut nick_state)
+				.is_none()
+		);
+		assert_eq!(nick_editor.draft, "OldNick");
+		nick_editor.draft.clear();
+		let Some(Command::UserAction {
+			action, request, ..
+		}) = nick_state.set_friend_nickname(user.id, nick_editor.draft.clone())
+		else {
+			panic!("clearing existing friend nickname must emit UserAction");
+		};
+		nick_editor.submitted = true;
+		nick_state.apply(Envelope {
+			generation: nick_state.generation,
+			event: Event::UserAction(user_actions::Event::Friend {
+				user: user.id,
+				friend: false,
+				profile: None,
+			}),
+		});
+		nick_state.apply(Envelope {
+			generation: nick_state.generation,
+			event: Event::UserAction(user_actions::Event::Written {
+				action,
+				request,
+				result: Err(client_core::auth::Failure::Forbidden),
+			}),
+		});
+		assert!(!nick_state.user_action_pending());
+		assert_eq!(nick_state.friend_nickname(user.id), None);
+
+		let nick_ctx = egui::Context::default();
+		crate::design::apply(&nick_ctx);
+		let mut nick_commands = Vec::new();
+		nick_ctx
+			.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(640.0, 480.0),
+					)),
+					..Default::default()
+				},
+				|ui| nick_editor.show(ui.ctx(), &mut nick_state, &mut nick_commands),
+			)
+			.drop_without_applying_deltas();
+		assert!(
+			nick_editor.user.is_some(),
+			"failed empty nickname clear after friend removal must not auto-close the dialog"
+		);
 	}
 }

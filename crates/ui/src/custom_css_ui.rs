@@ -144,6 +144,8 @@ pub struct CustomCssState {
 	pending_apply_at: Option<Instant>,
 	pending_save_at: Option<Instant>,
 	diagnostics_expanded: bool,
+	unapplied_edits: bool,
+	confirm_clear: bool,
 }
 
 impl Default for CustomCssState {
@@ -166,6 +168,8 @@ impl Default for CustomCssState {
 			pending_apply_at: None,
 			pending_save_at: None,
 			diagnostics_expanded: false,
+			unapplied_edits: false,
+			confirm_clear: false,
 		}
 	}
 }
@@ -193,6 +197,9 @@ impl CustomCssState {
 	fn queue_action(&mut self, action: CustomCssAction) {
 		if self.actions.len() < MAX_QUEUED_ACTIONS {
 			self.actions.push(action);
+		} else {
+			self.status =
+				"Too many pending theme actions. Wait for the current operation to finish.".into();
 		}
 	}
 
@@ -210,6 +217,7 @@ impl CustomCssState {
 			self.pending_apply_at = Some(now + LIVE_APPLY_DEBOUNCE);
 			ctx.request_repaint_after(LIVE_APPLY_DEBOUNCE);
 		} else {
+			self.unapplied_edits = true;
 			ctx.request_repaint_after(PERSIST_DEBOUNCE);
 		}
 	}
@@ -263,9 +271,9 @@ impl CustomCssState {
 		self.clamp_css();
 		if self.active_theme_file != active_theme_file {
 			self.file_bundle = None;
+			self.active_theme_file_changed = true;
 		}
 		self.active_theme_file = active_theme_file;
-		self.active_theme_file_changed = self.active_theme_file.is_some();
 		self.dirty_persist = false;
 		self.pending_apply_at = None;
 		self.pending_save_at = None;
@@ -376,6 +384,7 @@ impl CustomCssState {
 
 	/// Recompile inline CSS and compose it cleanly on top of any active `.theme.css` file.
 	pub fn recompute_active_overlay(&mut self, ctx: &egui::Context) {
+		self.unapplied_edits = false;
 		let inline_bundle = if self.css.trim().is_empty() {
 			None
 		} else {
@@ -556,10 +565,17 @@ impl CustomCssState {
 					self.css.push_str(&exported);
 				}
 				self.enabled = true;
-				self.clamp_css();
+				let trimmed = self.clamp_css();
 				self.dirty_persist = true;
 				self.pending_save_at = Some(now);
-				self.status = "Inserted current theme as Discord CSS variables.".into();
+				self.status = if trimmed {
+					format!(
+						"Inserted Discord CSS variables (trimmed to {} KiB limit).",
+						MAX_CSS_BYTES / 1024
+					)
+				} else {
+					"Inserted current theme as Discord CSS variables.".into()
+				};
 				self.apply_now(ui.ctx());
 			}
 			let snippets_btn = design::button(ui, "Snippets ▾", design::ButtonKind::Outline);
@@ -579,10 +595,17 @@ impl CustomCssState {
 						}
 						self.css.push_str(snippet);
 						self.enabled = true;
-						self.clamp_css();
+						let trimmed = self.clamp_css();
 						self.dirty_persist = true;
 						self.pending_save_at = Some(now);
-						self.status = format!("Inserted snippet: {label}.");
+						self.status = if trimmed {
+							format!(
+								"Inserted snippet: {label} (trimmed to {} KiB limit).",
+								MAX_CSS_BYTES / 1024
+							)
+						} else {
+							format!("Inserted snippet: {label}.")
+						};
 						self.apply_now(ui.ctx());
 						ui.close();
 					}
@@ -599,20 +622,23 @@ impl CustomCssState {
 				};
 				self.queue_action(CustomCssAction::ExportFile { content });
 			}
-			if design::button(ui, "Clear / Reset CSS", design::ButtonKind::Danger)
-				.on_hover_text("Clear inline Custom CSS and disable active CSS theme overrides.")
+			let can_clear =
+				!self.css.is_empty() || self.enabled || self.active_theme_file.is_some();
+			if ui
+				.add_enabled_ui(can_clear, |ui| {
+					design::button(ui, "Clear / Reset CSS", design::ButtonKind::Danger)
+						.on_hover_text(
+							"Clear inline Custom CSS and disable active CSS theme overrides.",
+						)
+				})
+				.inner
 				.clicked()
 			{
-				self.css.clear();
-				self.enabled = false;
-				self.active_theme_file = None;
-				self.active_theme_file_changed = true;
-				self.file_bundle = None;
-				self.inline_bundle = None;
-				self.dirty_persist = true;
-				self.pending_save_at = Some(now);
-				self.status = "Cleared Custom CSS and reset active CSS overrides.".into();
-				self.apply_now(ui.ctx());
+				if !self.css.trim().is_empty() || self.active_theme_file.is_some() {
+					self.confirm_clear = true;
+				} else {
+					self.clear_all_css(ui.ctx(), now);
+				}
 			}
 		});
 
@@ -624,6 +650,41 @@ impl CustomCssState {
 
 		// 5. Local `.theme.css` Hot-Reload Manager
 		self.show_theme_files(ui, &colors, now);
+
+		if self.confirm_clear {
+			match crate::dialog::Confirm::new(
+				"confirm-clear-custom-css",
+				"Clear Custom CSS?",
+				"This will clear your inline stylesheet and disable any active .theme.css override. This cannot be undone.",
+			)
+			.confirm_label("Clear / Reset CSS")
+			.danger()
+			.show(ui.ctx())
+			{
+				Some(crate::dialog::Choice::Confirmed) => {
+					self.confirm_clear = false;
+					self.clear_all_css(ui.ctx(), now);
+				}
+				Some(crate::dialog::Choice::Cancelled) => {
+					self.confirm_clear = false;
+				}
+				None => {}
+			}
+		}
+	}
+
+	fn clear_all_css(&mut self, ctx: &egui::Context, now: Instant) {
+		self.css.clear();
+		self.enabled = false;
+		self.active_theme_file = None;
+		self.active_theme_file_changed = true;
+		self.file_bundle = None;
+		self.inline_bundle = None;
+		self.unapplied_edits = false;
+		self.dirty_persist = true;
+		self.pending_save_at = Some(now);
+		self.status = "Cleared Custom CSS and reset active CSS overrides.".into();
+		self.apply_now(ctx);
 	}
 
 	fn show_editor(&mut self, ui: &mut egui::Ui, colors: &design::Palette, now: Instant) {
@@ -669,6 +730,12 @@ impl CustomCssState {
 					);
 					if self.pending_apply_at.is_some() {
 						ui.label(RichText::new("· updating…").size(12.0).color(colors.accent));
+					} else if !self.live_apply && self.unapplied_edits {
+						ui.label(
+							RichText::new("· unapplied changes (Ctrl/Cmd+Enter to apply)")
+								.size(12.0)
+								.color(colors.warning),
+						);
 					}
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 						ui.label(
@@ -702,6 +769,7 @@ impl CustomCssState {
 				let gutter_width = (digits as f32 * 8.0 + 14.0).max(32.0);
 				let mut edited = false;
 
+				let mut apply_shortcut = false;
 				egui::Frame::new()
 					.fill(colors.base)
 					.corner_radius(8)
@@ -768,12 +836,27 @@ impl CustomCssState {
 									if response.changed() {
 										edited = true;
 									}
+									if response.has_focus()
+										&& ui.input_mut(|input| {
+											input.consume_key(
+												egui::Modifiers::COMMAND,
+												egui::Key::Enter,
+											)
+										}) {
+										apply_shortcut = true;
+									}
 								});
 							});
 					});
 
 				if edited {
 					self.mark_css_edited(ui.ctx(), now);
+				}
+				if apply_shortcut {
+					self.enabled = true;
+					self.dirty_persist = true;
+					self.pending_save_at = Some(now);
+					self.apply_now(ui.ctx());
 				}
 			});
 	}
@@ -1002,7 +1085,9 @@ pub(crate) fn build_css_layout_job(
 	}
 	let segments = crate::highlight::tokenize(crate::highlight::Language::Css, code);
 	for (start, end, token) in segments {
-		let slice = &code[start as usize..end as usize];
+		let Some(slice) = code.get(start as usize..end as usize) else {
+			continue;
+		};
 		let color = code_colors.color(token, plain);
 		job.append(
 			slice,
@@ -1188,5 +1273,44 @@ mod tests {
 			css_theme::active_css_overlay().is_none(),
 			"stale file overlay must not remain active after switching files"
 		);
+	}
+
+	#[test]
+	fn restore_to_none_signals_active_theme_file_changed() {
+		let _lock = css_theme::TEST_ACTIVE_CSS_LOCK
+			.lock()
+			.unwrap_or_else(|e| e.into_inner());
+		struct ClearGuard;
+		impl Drop for ClearGuard {
+			fn drop(&mut self) {
+				css_theme::clear_active_css();
+			}
+		}
+		let _guard = ClearGuard;
+
+		let ctx = egui::Context::default();
+		let mut state = CustomCssState {
+			active_theme_file: Some("first.theme.css".into()),
+			active_theme_file_changed: false,
+			..Default::default()
+		};
+		let bundle = css_theme::parse_css_theme(":root { --brand-experiment: #112233; }");
+		state.receive_file_bundle(&ctx, "first.theme.css", bundle, false);
+		assert!(state.file_bundle.is_some());
+		assert!(!state.active_theme_file_changed);
+
+		state.restore(&ctx, false, String::new(), None);
+		assert!(state.active_theme_file.is_none());
+		assert!(state.file_bundle.is_none());
+		assert!(
+			state.active_theme_file_changed,
+			"clearing active_theme_file from Some to None must signal sync_custom_css to clear the watcher"
+		);
+		assert!(css_theme::active_css_overlay().is_none());
+
+		// A no-op restore from None to None after syncing must not spuriously re-trigger.
+		state.active_theme_file_changed = false;
+		state.restore(&ctx, false, String::new(), None);
+		assert!(!state.active_theme_file_changed);
 	}
 }

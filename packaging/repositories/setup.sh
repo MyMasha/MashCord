@@ -5,6 +5,7 @@
 set -eu
 
 BASE_URL="${MASHCORD_REPO_BASE_URL:-https://viceverse-cz.github.io/MashCord}"
+BASE_URL="${BASE_URL%/}"
 CHANNEL="${MASHCORD_CHANNEL:-nightly}"
 EXPECTED_FINGERPRINT="${MASHCORD_FINGERPRINT:-CA19DA939E9BCAB500751CE480FE95CAD86141A5}"
 
@@ -68,11 +69,46 @@ error() {
     exit 1
 }
 
+# Validate user-overridable repository settings before using them in URLs or package configs
+case "$CHANNEL" in
+    nightly|production) ;;
+    *) error "Invalid MASHCORD_CHANNEL '$CHANNEL' (expected nightly or production)." ;;
+esac
+NL='
+'
+case "$BASE_URL" in
+    *"$NL"*)
+        error "MASHCORD_REPO_BASE_URL must not contain whitespace or control characters."
+        ;;
+    *[@?#]*)
+        error "MASHCORD_REPO_BASE_URL must not contain credentials, query strings, or fragments."
+        ;;
+    https://*)
+        if printf '%s' "$BASE_URL" | grep -q '[[:space:][:cntrl:]]'; then
+            error "MASHCORD_REPO_BASE_URL must not contain whitespace or control characters."
+        fi
+        if ! printf '%s\n' "$BASE_URL" | grep -Eq '^https://([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*|\[[0-9A-Fa-f:]+\])(:[0-9]{1,5})?(/.*)?$'; then
+            error "MASHCORD_REPO_BASE_URL must be a valid https:// URL with a hostname."
+        fi
+        ;;
+    *)
+        error "MASHCORD_REPO_BASE_URL must be an https:// URL."
+        ;;
+esac
+case "$EXPECTED_FINGERPRINT" in
+    *"$NL"*)
+        error "MASHCORD_FINGERPRINT must be a 40- or 64-character hexadecimal GPG fingerprint."
+        ;;
+esac
+if ! printf '%s\n' "$EXPECTED_FINGERPRINT" | grep -Eq '^([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$'; then
+    error "MASHCORD_FINGERPRINT must be a 40- or 64-character hexadecimal GPG fingerprint."
+fi
+
 # Ensure required download tools exist
 if command -v curl >/dev/null 2>&1; then
-    download() { curl --fail --silent --show-error --location "$1" -o "$2"; }
+    download() { curl --fail --silent --show-error --location "$1" -o "$2" --proto '=https' --proto-redir '=https' --tlsv1.2; }
 elif command -v wget >/dev/null 2>&1; then
-    download() { wget --quiet -O "$2" "$1"; }
+    download() { wget --quiet --https-only --secure-protocol=TLSv1_2 -O "$2" "$1"; }
 else
     error "Either curl or wget is required to download repository configuration."
 fi
@@ -83,13 +119,41 @@ verify_key() {
     if ! command -v gpg >/dev/null 2>&1; then
         error "gpg is required to verify the signing key."
     fi
-    fingerprint=$(gpg --batch --show-keys --with-colons "$keyfile" 2>/dev/null | awk -F: '$1 == "fpr" {print $10; exit}')
+    gpg_output=$(gpg --batch --show-keys --with-colons "$keyfile" 2>/dev/null) || \
+        error "Could not inspect downloaded signing key."
+    fingerprint=$(printf '%s\n' "$gpg_output" | awk -F: '
+        $1 == "pub" {
+            pub_count++
+            in_sub = 0
+            if ($2 ~ /^[redi]/) {
+                bad = 1
+            }
+            next
+        }
+        $1 == "sub" || $1 == "ssb" { in_sub = 1; next }
+        $1 == "sec" { bad = 1; next }
+        !in_sub && $1 == "rev" { bad = 1; next }
+        $1 == "fpr" && !in_sub {
+            if ($10 == "") {
+                bad = 1
+            } else {
+                fpr_count++
+                print $10
+            }
+            next
+        }
+        END {
+            if (bad || pub_count != 1 || fpr_count != 1) {
+                exit 1
+            }
+        }
+    ') || error "Downloaded signing key must contain exactly one valid primary public key."
     if [ -z "$fingerprint" ]; then
         error "Could not extract fingerprint from downloaded signing key."
     fi
     # Normalize uppercase
-    fingerprint=$(echo "$fingerprint" | tr '[:lower:]' '[:upper:]')
-    expected=$(echo "$EXPECTED_FINGERPRINT" | tr '[:lower:]' '[:upper:]')
+    fingerprint=$(printf '%s\n' "$fingerprint" | tr '[:lower:]' '[:upper:]')
+    expected=$(printf '%s\n' "$EXPECTED_FINGERPRINT" | tr '[:lower:]' '[:upper:]')
     if [ "$fingerprint" != "$expected" ]; then
         error "GPG fingerprint mismatch! Expected: $expected, Got: $fingerprint. Refusing to install untrusted key."
     fi
@@ -104,7 +168,7 @@ fi
 
 . /etc/os-release
 
-DISTRO_ID="$ID"
+DISTRO_ID="${ID:-}"
 case " ${ID_LIKE:-} " in
     *" arch "*) DISTRO_ID="arch" ;;
     # Fedora remixes (Nobara, Ultramarine) share Fedora's VERSION_ID and libraries.
@@ -130,11 +194,11 @@ case "$DISTRO_ID:${VERSION_ID:-}" in
     fedora:43|fedora:44) REPO_PATH="fedora-$VERSION_ID/$ARCH/rpm" ;;
     opensuse-tumbleweed:*) REPO_PATH="opensuse-tumbleweed/$ARCH/rpm" ;;
     arch:*) REPO_PATH="arch/$ARCH/arch" ;;
-    *) error "No matching native repository for $ID ${VERSION_ID:-rolling}. Use the Flatpak bundle." ;;
+    *) error "No matching native repository for ${ID:-unknown} ${VERSION_ID:-rolling}. Use the Flatpak bundle." ;;
 esac
 REPO_URL="$BASE_URL/$CHANNEL/$REPO_PATH"
 TEMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TEMP_DIR"' EXIT HUP INT TERM
+trap 'rm -rf -- "$TEMP_DIR"' EXIT HUP INT TERM
 KEY_URL="$REPO_URL/mashcord.asc"
 KEY_FILE="$TEMP_DIR/mashcord.asc"
 
@@ -156,30 +220,38 @@ case "$DISTRO_ID" in
         log "Updating APT package lists..."
         $SUDO apt-get update -o Dir::Etc::sourcelist="sources.list.d/mashcord.list" -o Dir::Etc::sourceparts="-" >/dev/null 2>&1 || $SUDO apt-get update >/dev/null 2>&1
 
-        INSTALL_CMD="$SUDO apt install mashcord"
+        INSTALL_CMD="${SUDO:+$SUDO }apt install mashcord"
         ;;
 
     fedora)
         log "Importing RPM key and configuring DNF repository..."
 
-        REPO_FILE="$TEMP_DIR/mashcord.repo"
-        download "$REPO_URL/mashcord.repo" "$REPO_FILE"
-        $SUDO rpm --import "$KEY_FILE"
-        $SUDO install -m644 "$REPO_FILE" /etc/yum.repos.d/mashcord.repo
+        RPM_KEY_PATH="/etc/pki/rpm-gpg/RPM-GPG-KEY-mashcord"
+        $SUDO install -Dm644 "$KEY_FILE" "$RPM_KEY_PATH"
+        $SUDO rpm --import "$RPM_KEY_PATH"
 
-        INSTALL_CMD="$SUDO dnf install mashcord"
+        REPO_FILE="$TEMP_DIR/mashcord.repo"
+        printf '[mashcord-%s]\nname=MashCord %s\nbaseurl=%s\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=file://%s\n' \
+            "$CHANNEL" "$CHANNEL" "$REPO_URL" "$RPM_KEY_PATH" > "$REPO_FILE"
+        $SUDO install -Dm644 "$REPO_FILE" /etc/yum.repos.d/mashcord.repo
+
+        INSTALL_CMD="${SUDO:+$SUDO }dnf install mashcord"
         ;;
 
     opensuse-tumbleweed)
         log "Importing RPM key and configuring Zypper repository..."
-        $SUDO rpm --import "$KEY_FILE"
+
+        RPM_KEY_PATH="/etc/pki/rpm-gpg/RPM-GPG-KEY-mashcord"
+        $SUDO install -Dm644 "$KEY_FILE" "$RPM_KEY_PATH"
+        $SUDO rpm --import "$RPM_KEY_PATH"
 
         REPO_FILE="$TEMP_DIR/mashcord.repo"
-        download "$REPO_URL/mashcord.repo" "$REPO_FILE"
-        $SUDO install -m644 "$REPO_FILE" /etc/zypp/repos.d/mashcord.repo
-        $SUDO zypper --non-interactive refresh mashcord-$CHANNEL >/dev/null 2>&1 || true
+        printf '[mashcord-%s]\nname=MashCord %s\nbaseurl=%s\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=file://%s\n' \
+            "$CHANNEL" "$CHANNEL" "$REPO_URL" "$RPM_KEY_PATH" > "$REPO_FILE"
+        $SUDO install -Dm644 "$REPO_FILE" /etc/zypp/repos.d/mashcord.repo
+        $SUDO zypper --non-interactive refresh "mashcord-$CHANNEL" >/dev/null 2>&1 || true
 
-        INSTALL_CMD="$SUDO zypper install mashcord"
+        INSTALL_CMD="${SUDO:+$SUDO }zypper install mashcord"
         ;;
 
     arch)
@@ -189,7 +261,7 @@ case "$DISTRO_ID" in
 
         PACMAN_CONF="/etc/pacman.conf"
 
-        if grep -q "\[mashcord\]" "$PACMAN_CONF"; then
+        if grep -Eq '^[[:space:]]*\[mashcord\][[:space:]]*$' "$PACMAN_CONF"; then
             log "Repository [mashcord] already present in $PACMAN_CONF."
         else
             printf '\n[mashcord]\nSigLevel = Required\nServer = %s\n' "$REPO_URL" | \
@@ -211,11 +283,11 @@ case "$DISTRO_ID" in
         $SUDO pacman -Sy --config "$MASHCORD_CONF" >/dev/null 2>&1 || \
             warn "Could not refresh the MashCord package database; run 'sudo pacman -Syu' before installing."
 
-        INSTALL_CMD="$SUDO pacman -S mashcord"
+        INSTALL_CMD="${SUDO:+$SUDO }pacman -S mashcord"
         ;;
 
     *)
-        error "Distribution '$ID' is not automatically supported by this script. See packaging/repositories/README.md for manual instructions."
+        error "Distribution '${ID:-unknown}' is not automatically supported by this script. See packaging/repositories/README.md for manual instructions."
         ;;
 esac
 

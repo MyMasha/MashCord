@@ -980,18 +980,54 @@ pub enum HostEffect {
 use crate::{Capability, Error, MAX_EVENT_CONTENT_BYTES, Manifest};
 use std::{collections::BTreeSet, io};
 
-fn grant(manifest: &Manifest, capability: Capability) -> Result<(), Error> {
-	manifest
-		.capabilities
-		.contains(&capability)
-		.then_some(())
-		.ok_or(Error::Capability)
+pub(crate) const MAX_RGB_COLOR: u32 = 0xff_ffff;
+
+pub(crate) fn rgb_color(color: u32) -> Result<(), Error> {
+	if color > MAX_RGB_COLOR {
+		return Err(Error::Invalid);
+	}
+	Ok(())
 }
 
 pub(crate) fn entity_id(id: &str) -> Result<(), Error> {
 	if id.len() > 20
+		|| id.starts_with('0')
 		|| !id.bytes().all(|byte| byte.is_ascii_digit())
 		|| !id.parse::<u64>().is_ok_and(|value| value != 0)
+	{
+		return Err(Error::Invalid);
+	}
+	Ok(())
+}
+
+fn decimal_u128(value: &str) -> Result<(), Error> {
+	if value.is_empty()
+		|| value.len() > 39
+		|| !value.bytes().all(|byte| byte.is_ascii_digit())
+		|| value.parse::<u128>().is_err()
+	{
+		return Err(Error::Invalid);
+	}
+	Ok(())
+}
+
+fn decimal_i128(value: &str) -> Result<(), Error> {
+	let digits = value.strip_prefix('-').unwrap_or(value);
+	if digits.is_empty()
+		|| digits.len() > 39
+		|| !digits.bytes().all(|byte| byte.is_ascii_digit())
+		|| value.parse::<i128>().is_err()
+	{
+		return Err(Error::Invalid);
+	}
+	Ok(())
+}
+
+fn custom_emoji_name(name: &str) -> Result<(), Error> {
+	if !(2..=32).contains(&name.len())
+		|| !name
+			.bytes()
+			.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 	{
 		return Err(Error::Invalid);
 	}
@@ -1046,7 +1082,7 @@ pub(crate) fn bounded_bytes(
 	}
 	impl io::Write for Counter {
 		fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-			if bytes.len() > self.limit - self.used {
+			if bytes.len() > self.limit.saturating_sub(self.used) {
 				return Err(io::ErrorKind::WriteZero.into());
 			}
 			self.used += bytes.len();
@@ -1068,9 +1104,41 @@ pub(crate) fn bounded_bytes(
 }
 
 impl AppEventKind {
-	/// Whether the manifest can read the data represented by this notification.
-	pub fn data_granted(self, capabilities: &[Capability]) -> bool {
-		let required: &[Capability] = match self {
+	/// Every app event this host supports, in canonical host-discovery order.
+	pub const ALL: &'static [Self] = &[
+		Self::Ready,
+		Self::Navigation,
+		Self::Context,
+		Self::Connection,
+		Self::Voice,
+		Self::Settings,
+		Self::Account,
+		Self::Channels,
+		Self::Members,
+		Self::Presence,
+		Self::ReadState,
+		Self::MessageDetails,
+		Self::Relationships,
+		Self::Threads,
+		Self::Roles,
+		Self::Permissions,
+		Self::Recovered,
+		Self::Reactions,
+		Self::Pins,
+		Self::Typing,
+		Self::Polls,
+	];
+
+	/// Data-read capabilities of which at least one authorizes this event, or an empty
+	/// slice for core lifecycle events that only require `Capability::AppEvents`.
+	pub fn required_data_capabilities(self) -> &'static [Capability] {
+		match self {
+			Self::Ready
+			| Self::Navigation
+			| Self::Connection
+			| Self::Context
+			| Self::Voice
+			| Self::Settings => &[],
 			Self::Reactions | Self::Pins | Self::Typing => &[Capability::ConversationActivity],
 			Self::Polls => &[Capability::MessageContent],
 			Self::Threads => &[Capability::ChannelMetadata, Capability::ForumData],
@@ -1095,33 +1163,20 @@ impl AppEventKind {
 			Self::Members => &[Capability::Members, Capability::MemberDetails],
 			Self::Presence => &[Capability::Presence],
 			Self::ReadState => &[Capability::ReadState],
-			_ => return false,
-		};
-		required
+		}
+	}
+
+	/// Whether the manifest can read the data represented by this notification.
+	pub fn data_granted(self, capabilities: &[Capability]) -> bool {
+		self.required_data_capabilities()
 			.iter()
 			.any(|capability| capabilities.contains(capability))
 	}
 
 	pub(crate) fn validate(self, manifest: &Manifest) -> Result<(), Error> {
-		grant(manifest, Capability::AppEvents)?;
-		if matches!(
-			self,
-			Self::Account
-				| Self::Channels
-				| Self::Members
-				| Self::Presence
-				| Self::ReadState
-				| Self::MessageDetails
-				| Self::Relationships
-				| Self::Threads
-				| Self::Roles
-				| Self::Permissions
-				| Self::Recovered
-				| Self::Reactions
-				| Self::Pins | Self::Typing
-				| Self::Polls
-		) {
-			grant(manifest, Capability::DataEvents)?;
+		manifest.require_capability(Capability::AppEvents)?;
+		if !self.required_data_capabilities().is_empty() {
+			manifest.require_capability(Capability::DataEvents)?;
 			if !self.data_granted(&manifest.capabilities) {
 				return Err(Error::Capability);
 			}
@@ -1148,7 +1203,10 @@ pub(crate) fn profile_text(value: &str, limit: usize, multiline: bool) -> Result
 	if value.len() > limit {
 		return Err(Error::Limit);
 	}
-	if value.contains('\0') || (!multiline && value.chars().any(char::is_control)) {
+	if value
+		.chars()
+		.any(|ch| ch.is_control() && !(multiline && matches!(ch, '\n' | '\r' | '\t')))
+	{
 		return Err(Error::Invalid);
 	}
 	Ok(())
@@ -1161,55 +1219,78 @@ impl AppSnapshot {
 	}
 
 	pub fn validate(&self, manifest: &Manifest) -> Result<(), Error> {
+		let Self {
+			message_content,
+			forum_data,
+			conversation_activity,
+			channel_metadata,
+			member_details,
+			message_details,
+			relationships,
+			account_profile,
+			guilds,
+			channel_details,
+			context,
+			channels,
+			timeline,
+			members,
+			presence,
+			voice,
+			read_state,
+			settings,
+			notification_settings,
+			audio_settings,
+			own_presence,
+		} = self;
 		for (present, capability) in [
-			(self.message_content.is_some(), Capability::MessageContent),
-			(self.forum_data.is_some(), Capability::ForumData),
+			(message_content.is_some(), Capability::MessageContent),
+			(forum_data.is_some(), Capability::ForumData),
 			(
-				self.conversation_activity.is_some(),
+				conversation_activity.is_some(),
 				Capability::ConversationActivity,
 			),
-			(self.channel_metadata.is_some(), Capability::ChannelMetadata),
-			(self.member_details.is_some(), Capability::MemberDetails),
-			(self.message_details.is_some(), Capability::MessageDetails),
-			(self.relationships.is_some(), Capability::Relationships),
-			(self.account_profile.is_some(), Capability::AccountProfile),
-			(self.guilds.is_some(), Capability::GuildDirectory),
-			(self.channel_details.is_some(), Capability::ChannelDetails),
-			(self.context.is_some(), Capability::AppContext),
-			(self.channels.is_some(), Capability::ChannelDirectory),
-			(self.timeline.is_some(), Capability::Timeline),
-			(self.members.is_some(), Capability::Members),
-			(self.presence.is_some(), Capability::Presence),
-			(self.voice.is_some(), Capability::VoiceState),
-			(self.read_state.is_some(), Capability::ReadState),
-			(self.settings.is_some(), Capability::LocalSettings),
-			(self.audio_settings.is_some(), Capability::AudioSettings),
-			(self.own_presence.is_some(), Capability::AccountControl),
+			(channel_metadata.is_some(), Capability::ChannelMetadata),
+			(member_details.is_some(), Capability::MemberDetails),
+			(message_details.is_some(), Capability::MessageDetails),
+			(relationships.is_some(), Capability::Relationships),
+			(account_profile.is_some(), Capability::AccountProfile),
+			(guilds.is_some(), Capability::GuildDirectory),
+			(channel_details.is_some(), Capability::ChannelDetails),
+			(context.is_some(), Capability::AppContext),
+			(channels.is_some(), Capability::ChannelDirectory),
+			(timeline.is_some(), Capability::Timeline),
+			(members.is_some(), Capability::Members),
+			(presence.is_some(), Capability::Presence),
+			(voice.is_some(), Capability::VoiceState),
+			(read_state.is_some(), Capability::ReadState),
+			(settings.is_some(), Capability::LocalSettings),
+			(audio_settings.is_some(), Capability::AudioSettings),
+			(own_presence.is_some(), Capability::AccountControl),
 			(
-				self.notification_settings.is_some(),
+				notification_settings.is_some(),
 				Capability::NotificationSettings,
 			),
 		] {
 			if present {
-				grant(manifest, capability)?;
+				manifest.require_capability(capability)?;
 			}
 		}
-		if let Some(group) = &self.message_content {
+		if let Some(group) = message_content {
 			group.validate()?;
 		}
-		if let Some(group) = &self.forum_data {
+		if let Some(group) = forum_data {
 			group.validate()?;
 		}
-		if let Some(group) = &self.conversation_activity {
+		if let Some(group) = conversation_activity {
 			group.validate()?;
 		}
-		if let Some(group) = &self.channel_metadata {
+		if let Some(group) = channel_metadata {
 			group.validate()?;
 		}
-		if let Some(group) = &self.member_details {
+		if let Some(group) = member_details {
 			group.validate()?;
 		}
-		if let Some(details) = &self.message_details {
+		if let Some(details) = message_details {
 			entity_id(&details.channel_id)?;
 			ids(
 				details.items.iter().map(|item| item.id.as_str()),
@@ -1253,7 +1334,7 @@ impl AppSnapshot {
 				}
 			}
 		}
-		if let Some(relationships) = &self.relationships {
+		if let Some(relationships) = relationships {
 			ids(
 				relationships.items.iter().map(|item| item.user.id.as_str()),
 				MAX_RELATIONSHIPS,
@@ -1262,7 +1343,7 @@ impl AppSnapshot {
 				user(&item.user)?;
 			}
 		}
-		if let Some(account) = &self.account_profile {
+		if let Some(account) = account_profile {
 			user(&account.user)?;
 			if let Some(avatar) = &account.avatar {
 				image_hash(avatar)?;
@@ -1275,7 +1356,7 @@ impl AppSnapshot {
 				profile_text(&profile.pronouns, 256, false)?;
 			}
 		}
-		if let Some(guilds) = &self.guilds {
+		if let Some(guilds) = guilds {
 			ids(
 				guilds.items.iter().map(|guild| guild.id.as_str()),
 				MAX_APP_GUILDS,
@@ -1287,7 +1368,7 @@ impl AppSnapshot {
 				}
 			}
 		}
-		if let Some(details) = &self.channel_details {
+		if let Some(details) = channel_details {
 			channel(&details.channel)?;
 			for id in [&details.parent_id, &details.last_message_id]
 				.into_iter()
@@ -1306,7 +1387,7 @@ impl AppSnapshot {
 				user(recipient)?;
 			}
 		}
-		if let Some(context) = &self.context {
+		if let Some(context) = context {
 			if let Some(value) = &context.user {
 				user(value)?;
 			}
@@ -1314,7 +1395,7 @@ impl AppSnapshot {
 				channel(value)?;
 			}
 		}
-		if let Some(directory) = &self.channels {
+		if let Some(directory) = channels {
 			ids(
 				directory.items.iter().map(|item| item.id.as_str()),
 				MAX_APP_CHANNELS,
@@ -1323,7 +1404,7 @@ impl AppSnapshot {
 				channel(item)?;
 			}
 		}
-		if let Some(timeline) = &self.timeline {
+		if let Some(timeline) = timeline {
 			entity_id(&timeline.channel_id)?;
 			ids(
 				timeline.messages.iter().map(|item| item.id.as_str()),
@@ -1336,7 +1417,7 @@ impl AppSnapshot {
 				}
 			}
 		}
-		if let Some(members) = &self.members {
+		if let Some(members) = members {
 			entity_id(&members.channel_id)?;
 			ids(
 				members.items.iter().map(|item| item.id.as_str()),
@@ -1346,7 +1427,7 @@ impl AppSnapshot {
 				user(member)?;
 			}
 		}
-		if let Some(presence) = &self.presence {
+		if let Some(presence) = presence {
 			ids(
 				presence.items.iter().map(|item| item.user_id.as_str()),
 				MAX_APP_PRESENCES,
@@ -1355,7 +1436,7 @@ impl AppSnapshot {
 				label(&item.status, 32)?;
 			}
 		}
-		if let Some(voice) = &self.voice {
+		if let Some(voice) = voice {
 			if let Some(channel) = &voice.channel_id {
 				entity_id(channel)?;
 			}
@@ -1365,34 +1446,69 @@ impl AppSnapshot {
 				MAX_VOICE_PARTICIPANTS,
 			)?;
 		}
-		if let Some(read_state) = &self.read_state
+		if let Some(read_state) = read_state
 			&& let Some(channel) = &read_state.channel_id
 		{
 			entity_id(channel)?;
 		}
-		if let Some(settings) = &self.settings {
+		if let Some(settings) = settings {
 			settings.validate()?;
 		}
-		if let Some(settings) = &self.notification_settings {
+		if let Some(settings) = notification_settings {
 			settings.validate()?;
 		}
-		if let Some(settings) = &self.audio_settings {
+		if let Some(settings) = audio_settings {
 			settings.validate()?;
 		}
-		if let Some(presence) = &self.own_presence {
+		if let Some(presence) = own_presence {
 			presence.validate()?;
 		}
 		self.bytes().map(|_| ())
 	}
 }
 
+fn valid_zoom_percent(value: u16) -> bool {
+	(50..=150).contains(&value)
+}
+
+fn valid_sidebar_width(value: u16) -> bool {
+	(190..=360).contains(&value)
+}
+
+fn valid_scroll_speed_percent(value: u16) -> bool {
+	(25..=300).contains(&value)
+}
+
+fn valid_presence_status(value: &str) -> bool {
+	matches!(value, "online" | "idle" | "dnd" | "invisible")
+}
+
+fn validate_custom_status(value: &str) -> Result<(), Error> {
+	if value.trim() != value {
+		return Err(Error::Invalid);
+	}
+	action_text(value, 128, false, true)
+}
+
+fn valid_audio_profile(value: &str) -> bool {
+	matches!(value, "voice_isolation" | "studio" | "custom")
+}
+
+fn valid_audio_suppression(value: &str) -> bool {
+	matches!(value, "off" | "rnnoise" | "webrtc" | "deep_filter")
+}
+
+fn valid_sensitivity_db(value: i16) -> bool {
+	(-80..=0).contains(&value)
+}
+
 impl LocalSettingsSnapshot {
 	pub fn validate(&self) -> Result<(), Error> {
-		if !(50..=150).contains(&self.zoom_percent)
-			|| !(190..=360).contains(&self.sidebar_width)
+		if !valid_zoom_percent(self.zoom_percent)
+			|| !valid_sidebar_width(self.sidebar_width)
 			|| self
 				.scroll_speed_percent
-				.is_some_and(|value| !(25..=300).contains(&value))
+				.is_some_and(|value| !valid_scroll_speed_percent(value))
 		{
 			return Err(Error::Invalid);
 		}
@@ -1405,13 +1521,13 @@ impl LocalSettingsPatch {
 		if self == &Self::default()
 			|| self
 				.zoom_percent
-				.is_some_and(|value| !(50..=150).contains(&value))
+				.is_some_and(|value| !valid_zoom_percent(value))
 			|| self
 				.sidebar_width
-				.is_some_and(|value| !(190..=360).contains(&value))
+				.is_some_and(|value| !valid_sidebar_width(value))
 			|| self
 				.scroll_speed_percent
-				.is_some_and(|value| !(25..=300).contains(&value))
+				.is_some_and(|value| !valid_scroll_speed_percent(value))
 		{
 			return Err(Error::Invalid);
 		}
@@ -1437,7 +1553,12 @@ impl NotificationSettingsPatch {
 	}
 }
 
-fn action_text(value: &str, chars: usize, multiline: bool, empty: bool) -> Result<(), Error> {
+pub(crate) fn action_text(
+	value: &str,
+	chars: usize,
+	multiline: bool,
+	empty: bool,
+) -> Result<(), Error> {
 	if value.len() > chars * 4 || value.chars().count() > chars {
 		return Err(Error::Limit);
 	}
@@ -1456,9 +1577,11 @@ impl OwnProfilePatch {
 		if self == &Self::default()
 			|| (self.clear_global_name && self.global_name.is_some())
 			|| (self.clear_accent_color && self.accent_color.is_some())
-			|| self.accent_color.is_some_and(|color| color > 0xffffff)
 		{
 			return Err(Error::Invalid);
+		}
+		if let Some(color) = self.accent_color {
+			rgb_color(color)?;
 		}
 		if let Some(value) = &self.global_name {
 			action_text(value, 32, false, false)?;
@@ -1478,16 +1601,13 @@ impl OwnPresencePatch {
 			|| self
 				.status
 				.as_deref()
-				.is_some_and(|value| !matches!(value, "online" | "idle" | "dnd" | "invisible"))
+				.is_some_and(|value| !valid_presence_status(value))
 			|| self.clear_after_seconds.is_some_and(|value| value > 86400)
 		{
 			return Err(Error::Invalid);
 		}
 		if let Some(value) = &self.custom_status {
-			if value.trim() != value {
-				return Err(Error::Invalid);
-			}
-			action_text(value, 128, false, true)?;
+			validate_custom_status(value)?;
 		}
 		Ok(())
 	}
@@ -1500,15 +1620,15 @@ impl AudioSettingsPatch {
 			|| self
 				.input_profile
 				.as_deref()
-				.is_some_and(|value| !matches!(value, "voice_isolation" | "studio" | "custom"))
+				.is_some_and(|value| !valid_audio_profile(value))
 			|| self
 				.suppression
 				.as_deref()
-				.is_some_and(|value| !matches!(value, "off" | "rnnoise" | "webrtc" | "deep_filter"))
+				.is_some_and(|value| !valid_audio_suppression(value))
 			|| self.suppression_level.is_some_and(|value| value > 3)
 			|| self
 				.sensitivity_db
-				.is_some_and(|value| !(-80..=0).contains(&value))
+				.is_some_and(|value| !valid_sensitivity_db(value))
 			|| (self.open_microphone && self.sensitivity_db.is_some())
 		{
 			return Err(Error::Invalid);
@@ -1522,101 +1642,83 @@ fn audio_patch(volume: Option<u16>, muted: Option<bool>) -> Result<(), Error> {
 	}
 	Ok(())
 }
-fn server_settings_patch(value: &ServerSettingsPatch) -> Result<(), Error> {
-	if value.name.is_none()
-		&& value.banner_color.is_none()
-		&& value.traits.is_none()
-		&& value.description.is_none()
-		&& value.system_channel_id.is_none()
-		&& !value.clear_system_channel
-		&& value.system_channel_flags.is_none()
-		&& value.activity_feed.is_none()
-		&& value.default_message_notifications.is_none()
-		&& value.afk_channel_id.is_none()
-		&& !value.clear_afk_channel
-		&& value.afk_timeout.is_none()
-	{
-		return Err(Error::Invalid);
-	}
-	if value.clear_system_channel && value.system_channel_id.is_some()
-		|| value.clear_afk_channel && value.afk_channel_id.is_some()
-		|| value.banner_color.is_some_and(|color| color > 0xff_ffff)
-		|| value
-			.default_message_notifications
-			.is_some_and(|level| level > 1)
-		|| value
-			.afk_timeout
-			.is_some_and(|seconds| !matches!(seconds, 60 | 300 | 900 | 1800 | 3600))
-	{
-		return Err(Error::Invalid);
-	}
-	if let Some(name) = &value.name {
-		action_text(name, 100, false, false)?;
-	}
-	if let Some(description) = &value.description {
-		action_text(description, 300, true, true)?;
-	}
-	for id in [&value.system_channel_id, &value.afk_channel_id]
-		.into_iter()
-		.flatten()
-	{
-		entity_id(id)?;
-	}
-	if let Some(traits) = &value.traits {
-		if traits.len() > 5 {
+impl ServerSettingsPatch {
+	pub fn validate(&self) -> Result<(), Error> {
+		if self == &Self::default()
+			|| self.clear_system_channel && self.system_channel_id.is_some()
+			|| self.clear_afk_channel && self.afk_channel_id.is_some()
+			|| self
+				.default_message_notifications
+				.is_some_and(|level| level > 1)
+			|| self
+				.afk_timeout
+				.is_some_and(|seconds| !matches!(seconds, 60 | 300 | 900 | 1800 | 3600))
+		{
 			return Err(Error::Invalid);
 		}
-		for item in traits {
-			action_text(&item.label, 100, false, false)?;
-			if let Some(emoji) = &item.emoji {
-				action_text(emoji, 32, false, false)?;
+		if let Some(color) = self.banner_color {
+			rgb_color(color)?;
+		}
+		if let Some(name) = &self.name {
+			action_text(name, 100, false, false)?;
+		}
+		if let Some(description) = &self.description {
+			action_text(description, 300, true, true)?;
+		}
+		for id in [&self.system_channel_id, &self.afk_channel_id]
+			.into_iter()
+			.flatten()
+		{
+			entity_id(id)?;
+		}
+		if let Some(traits) = &self.traits {
+			if traits.len() > 5 {
+				return Err(Error::Invalid);
+			}
+			for item in traits {
+				action_text(&item.label, 100, false, false)?;
+				if let Some(emoji) = &item.emoji {
+					action_text(emoji, 32, false, false)?;
+				}
 			}
 		}
+		Ok(())
 	}
-	Ok(())
 }
-fn role_patch(value: &RolePatch) -> Result<(), Error> {
-	if value.name.is_none()
-		&& value.primary_color.is_none()
-		&& value.secondary_color.is_none()
-		&& value.tertiary_color.is_none()
-		&& value.permissions.is_none()
-		&& value.permission_mask.is_none()
-		&& value.hoist.is_none()
-		&& value.mentionable.is_none()
-		&& value.unicode_emoji.is_none()
-		&& !value.clear_unicode_emoji
-	{
-		return Err(Error::Invalid);
-	}
-	if value.clear_unicode_emoji && value.unicode_emoji.is_some()
-		|| value.primary_color.is_none()
-			&& (value.secondary_color.is_some() || value.tertiary_color.is_some())
-		|| value.permissions.is_none() && value.permission_mask.is_some()
-		|| [
-			value.primary_color,
-			value.secondary_color,
-			value.tertiary_color,
+impl RolePatch {
+	pub fn validate(&self) -> Result<(), Error> {
+		if self == &Self::default()
+			|| self.clear_unicode_emoji && self.unicode_emoji.is_some()
+			|| self.primary_color.is_none()
+				&& (self.secondary_color.is_some() || self.tertiary_color.is_some())
+			|| self.permissions.is_none() && self.permission_mask.is_some()
+		{
+			return Err(Error::Invalid);
+		}
+		for color in [
+			self.primary_color,
+			self.secondary_color,
+			self.tertiary_color,
 		]
 		.into_iter()
 		.flatten()
-		.any(|color| color > 0xff_ffff)
-	{
-		return Err(Error::Invalid);
+		{
+			rgb_color(color)?;
+		}
+		if let Some(name) = &self.name {
+			action_text(name, 100, false, false)?;
+		}
+		if let Some(emoji) = &self.unicode_emoji {
+			action_text(emoji, 32, false, false)?;
+		}
+		for bits in [&self.permissions, &self.permission_mask]
+			.into_iter()
+			.flatten()
+		{
+			decimal_u128(bits)?;
+		}
+		Ok(())
 	}
-	if let Some(name) = &value.name {
-		action_text(name, 100, false, false)?;
-	}
-	if let Some(emoji) = &value.unicode_emoji {
-		action_text(emoji, 32, false, false)?;
-	}
-	for bits in [&value.permissions, &value.permission_mask]
-		.into_iter()
-		.flatten()
-	{
-		bits.parse::<u128>().map_err(|_| Error::Invalid)?;
-	}
-	Ok(())
 }
 impl AppAction {
 	pub fn required_capability(&self) -> Capability {
@@ -1742,13 +1844,7 @@ impl AppAction {
 				if target_channel_ids.is_empty() || target_channel_ids.len() > 5 {
 					return Err(Error::Invalid);
 				}
-				let mut targets = std::collections::BTreeSet::new();
-				for target in target_channel_ids {
-					entity_id(target)?;
-					if !targets.insert(target) {
-						return Err(Error::Invalid);
-					}
-				}
+				ids(target_channel_ids.iter().map(String::as_str), 5)?;
 				action_text(note, 2000, true, true)?;
 			}
 			Self::EditMessage {
@@ -1790,13 +1886,7 @@ impl AppAction {
 				entity_id(message_id)?;
 				label(emoji, 128)?;
 				if let Some((name, id)) = emoji.split_once(':') {
-					if !(2..=32).contains(&name.len())
-						|| !name
-							.bytes()
-							.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-					{
-						return Err(Error::Invalid);
-					}
+					custom_emoji_name(name)?;
 					entity_id(id)?;
 				}
 			}
@@ -1902,7 +1992,7 @@ impl AppAction {
 			}
 			Self::RequestPins { before } => {
 				if let Some(before) = before {
-					before.parse::<i128>().map_err(|_| Error::Invalid)?;
+					decimal_i128(before)?;
 				}
 			}
 			Self::RequestArchives {
@@ -1910,7 +2000,7 @@ impl AppAction {
 			} => {
 				entity_id(parent_id)?;
 				if let Some(before) = before {
-					before.parse::<i128>().map_err(|_| Error::Invalid)?;
+					decimal_i128(before)?;
 				}
 			}
 			Self::RequestMemberSearch { channel_id, query } => {
@@ -1933,15 +2023,10 @@ impl AppAction {
 				base_version,
 				folders,
 			} => {
-				if *base_version > u32::MAX.into() {
+				if *base_version > u64::from(u32::MAX) {
 					return Err(Error::Invalid);
 				}
-				if folders.len() > crate::extended::MAX_GUILD_FOLDERS {
-					return Err(Error::Limit);
-				}
-				for folder in folders {
-					folder.validate()?;
-				}
+				crate::extended::validate_guild_folders(folders)?;
 			}
 			Self::OpenJoinServer { invite } => label(invite, 512)?,
 			Self::SendServerInvite { guild_id, user_id } => {
@@ -1953,8 +2038,7 @@ impl AppAction {
 			Self::OpenExternalLink { url } => {
 				// The UI opens the normalized form, whose percent-encoding can outgrow the raw
 				// value; bound both so an accepted link never fails at the confirmation.
-				if !crate::valid_https_url(url)
-					|| url::Url::parse(url).map_or(true, |parsed| parsed.as_str().len() > 2048)
+				if !crate::parse_https_url(url).is_some_and(|parsed| parsed.as_str().len() <= 2048)
 				{
 					return Err(Error::Invalid);
 				}
@@ -2011,13 +2095,13 @@ impl AppAction {
 					if edit.slowmode > 21_600 || edit.overwrites.len() > 100 {
 						return Err(Error::Invalid);
 					}
-					let mut ids = std::collections::BTreeSet::new();
+					let mut overwrite_keys = BTreeSet::new();
 					for overwrite in &edit.overwrites {
 						entity_id(&overwrite.id)?;
+						decimal_u128(&overwrite.allow)?;
+						decimal_u128(&overwrite.deny)?;
 						if overwrite.kind > 1
-							|| overwrite.allow.parse::<u128>().is_err()
-							|| overwrite.deny.parse::<u128>().is_err()
-							|| !ids.insert((&overwrite.id, overwrite.kind))
+							|| !overwrite_keys.insert((overwrite.id.as_str(), overwrite.kind))
 						{
 							return Err(Error::Invalid);
 						}
@@ -2042,10 +2126,10 @@ impl AppAction {
 				if *position < 0 || shifts.len() > 100 {
 					return Err(Error::Invalid);
 				}
-				let mut ids = std::collections::BTreeSet::new();
+				let mut shift_ids = BTreeSet::new();
 				for shift in shifts {
 					entity_id(&shift.channel_id)?;
-					if shift.position < 0 || !ids.insert(&shift.channel_id) {
+					if shift.position < 0 || !shift_ids.insert(shift.channel_id.as_str()) {
 						return Err(Error::Invalid);
 					}
 				}
@@ -2067,11 +2151,11 @@ impl AppAction {
 			}
 			Self::UpdateServerSettings { guild_id, settings } => {
 				entity_id(guild_id)?;
-				server_settings_patch(settings)?;
+				settings.validate()?;
 			}
 			Self::CreateRole { guild_id, role } => {
 				entity_id(guild_id)?;
-				role_patch(role)?;
+				role.validate()?;
 			}
 			Self::EditRole {
 				guild_id,
@@ -2080,7 +2164,7 @@ impl AppAction {
 			} => {
 				entity_id(guild_id)?;
 				entity_id(role_id)?;
-				role_patch(role)?;
+				role.validate()?;
 			}
 			Self::DeleteRole { guild_id, role_id }
 			| Self::MoveRole {
@@ -2130,13 +2214,7 @@ impl AppAction {
 			} => {
 				entity_id(guild_id)?;
 				entity_id(emoji_id)?;
-				if !(2..=32).contains(&name.len())
-					|| !name
-						.bytes()
-						.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-				{
-					return Err(Error::Invalid);
-				}
+				custom_emoji_name(name)?;
 			}
 			Self::DeleteServerEmoji { guild_id, emoji_id } => {
 				entity_id(guild_id)?;
@@ -2186,13 +2264,13 @@ impl HostEffect {
 	}
 
 	pub fn validate(&self, manifest: &Manifest) -> Result<(), Error> {
-		grant(manifest, self.required_capability())?;
+		manifest.require_capability(self.required_capability())?;
 		match self {
 			Self::AppAction { action } => action.validate()?,
 			Self::TrackedAppAction { request_id, action } => {
 				label(request_id, 64)?;
 				action.validate()?;
-				grant(manifest, action.required_capability())?;
+				manifest.require_capability(action.required_capability())?;
 			}
 			Self::Navigate { channel_id } => entity_id(channel_id)?,
 			Self::OpenProfile { user_id } => entity_id(user_id)?,
@@ -2205,9 +2283,7 @@ impl HostEffect {
 			}
 			Self::Search { query } => label(query, 256)?,
 			Self::Notice { text } => {
-				if text.len() > 1024 {
-					return Err(Error::Limit);
-				}
+				profile_text(text, 1024, true)?;
 				if text.trim().is_empty() {
 					return Err(Error::Invalid);
 				}
@@ -2239,16 +2315,12 @@ impl AudioSettingsSnapshot {
 	pub fn validate(&self) -> Result<(), Error> {
 		if self.input_percent > 200
 			|| self.output_percent > 200
-			|| !matches!(
-				self.input_profile.as_str(),
-				"voice_isolation" | "studio" | "custom"
-			) || !matches!(
-			self.suppression.as_str(),
-			"off" | "rnnoise" | "webrtc" | "deep_filter"
-		) || self.suppression_level > 3
+			|| !valid_audio_profile(&self.input_profile)
+			|| !valid_audio_suppression(&self.suppression)
+			|| self.suppression_level > 3
 			|| self
 				.sensitivity_db
-				.is_some_and(|value| !(-80..=0).contains(&value))
+				.is_some_and(|value| !valid_sensitivity_db(value))
 		{
 			return Err(Error::Invalid);
 		}
@@ -2257,13 +2329,9 @@ impl AudioSettingsSnapshot {
 }
 impl OwnPresenceSnapshot {
 	pub fn validate(&self) -> Result<(), Error> {
-		if !matches!(
-			self.status.as_str(),
-			"online" | "idle" | "dnd" | "invisible"
-		) || self.custom_status.trim() != self.custom_status
-		{
+		if !valid_presence_status(&self.status) {
 			return Err(Error::Invalid);
 		}
-		action_text(&self.custom_status, 128, false, true)
+		validate_custom_status(&self.custom_status)
 	}
 }

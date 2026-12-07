@@ -58,7 +58,8 @@ impl<'de> Deserialize<'de> for Rows {
 					}
 					.into_model()
 					.ok_or_else(|| serde::de::Error::custom("Invalid thread member"))?;
-					retained += member.bytes() - size_of::<model::Member>();
+					retained = retained
+						.saturating_add(member.bytes().saturating_sub(size_of::<model::Member>()));
 					if !member.valid() || retained > MAX_BYTES {
 						return Err(serde::de::Error::custom("Thread member capacity exceeded"));
 					}

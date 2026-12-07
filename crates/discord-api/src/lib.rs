@@ -71,7 +71,7 @@ fn route_label(method: &Method, path: &str) -> Box<str> {
 		let free_form = matches!(
 			previous,
 			"invites" | "templates" | "gift-codes" | "reactions"
-		) || before == "webhooks";
+		) || matches!(before, "webhooks" | "connections");
 		(before, previous) = (previous, part);
 		if part.bytes().all(|byte| byte.is_ascii_digit()) {
 			label.push_str("{id}");
@@ -278,7 +278,7 @@ async fn error_code(response: wreq::Response) -> Option<u64> {
 	let mut body = std::pin::pin!(response.bytes_stream());
 	while let Some(chunk) = futures_util::StreamExt::next(&mut body).await {
 		let chunk = chunk.ok()?;
-		if bytes.len() + chunk.len() > MAX_BYTES {
+		if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
 			return None;
 		}
 		bytes.extend_from_slice(&chunk);
@@ -464,7 +464,7 @@ impl DiscordApi {
 				.transpose()
 				.ok()?
 			{
-				if bytes.len() + chunk.len() > MAX_WIRE {
+				if bytes.len().saturating_add(chunk.len()) > MAX_WIRE {
 					return None;
 				}
 				bytes.extend_from_slice(&chunk);
@@ -767,9 +767,12 @@ impl DiscordApi {
 		} = extras;
 		// Only typed adapter methods construct paths. Never accept a URL or route from UI/content.
 		if !path.starts_with('/')
+			|| path.starts_with("//")
 			|| path.contains("://")
 			|| path.contains('\\')
 			|| path.contains("..")
+			|| path.contains('#')
+			|| path.bytes().any(|byte| byte.is_ascii_control())
 		{
 			return Err(Failure::Protocol);
 		}
@@ -950,8 +953,11 @@ impl DiscordApi {
 				.headers()
 				.get(CONTENT_TYPE)
 				.and_then(|value| value.to_str().ok())
-				.is_some_and(|value| {
-					value.starts_with("text/html") || value.starts_with("text/plain")
+				.and_then(|value| value.split(';').next())
+				.map(str::trim)
+				.is_some_and(|media| {
+					media.eq_ignore_ascii_case("text/html")
+						|| media.eq_ignore_ascii_case("text/plain")
 				});
 			if cloudflare_block
 				&& matches!(
@@ -963,6 +969,11 @@ impl DiscordApi {
 			if exhausted && status != StatusCode::TOO_MANY_REQUESTS {
 				admission.hold(safe_delay(reset).unwrap_or(Duration::from_secs(1)));
 			}
+			let oversized = if write && (status.is_success() || status.is_server_error()) {
+				Failure::Ambiguous
+			} else {
+				Failure::Capacity
+			};
 			if response
 				.content_length()
 				.is_some_and(|n| n > max_bytes as u64)
@@ -970,10 +981,13 @@ impl DiscordApi {
 				if status == StatusCode::TOO_MANY_REQUESTS {
 					return Err(self.block_response(retry_header.or(reset)).await);
 				}
-				return Err(Failure::Capacity);
+				return Err(oversized);
 			}
 			let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(
-				response.content_length().unwrap_or(0).min(max_bytes as u64) as usize,
+				response
+					.content_length()
+					.unwrap_or(0)
+					.min(max_bytes.min(64 * 1024) as u64) as usize,
 			));
 			let mut body = std::pin::pin!(response.bytes_stream());
 			while let Some(chunk) = futures_util::StreamExt::next(&mut body)
@@ -986,11 +1000,11 @@ impl DiscordApi {
 						Failure::Network
 					}
 				})? {
-				if bytes.len() + chunk.len() > max_bytes {
+				if bytes.len().saturating_add(chunk.len()) > max_bytes {
 					if status == StatusCode::TOO_MANY_REQUESTS {
 						return Err(self.block_response(retry_header.or(reset)).await);
 					}
-					return Err(Failure::Capacity);
+					return Err(oversized);
 				}
 				bytes.extend_from_slice(&chunk);
 			}
@@ -1051,7 +1065,7 @@ impl DiscordApi {
 					|| (status == StatusCode::TOO_MANY_REQUESTS
 						&& !error
 							.retry_after
-							.is_some_and(|s| s.is_finite() && s > 0.0 && s <= 86400.0))
+							.is_some_and(|s| s.is_finite() && (0.0..=86400.0).contains(&s)))
 				{
 					return Err(self.block_response(retry_header.or(reset)).await);
 				}
@@ -1444,10 +1458,13 @@ impl DiscordApi {
 				sequence,
 				result: self.create_guild(&request).await,
 			},
-			Command::GuildFolders(settings) => Event::GuildFolders(match settings {
-				Some((base, settings)) => self.save_guild_folders(base, settings).await,
-				None => self.guild_folders().await,
-			}),
+			Command::GuildFolders { request, settings } => Event::GuildFolders {
+				request,
+				result: match settings {
+					Some((base, settings)) => self.save_guild_folders(base, settings).await,
+					None => self.guild_folders().await,
+				},
+			},
 			Command::ChannelAction {
 				guild,
 				channel,
@@ -1760,7 +1777,7 @@ impl DiscordApi {
 						}
 						action => {
 							let id = message.filter(|id| *id != Id(0)).ok_or(Failure::Protocol)?;
-							match action {
+							let after_write = match action {
 								Action::End => {
 									return self
 										.request(
@@ -1770,9 +1787,12 @@ impl DiscordApi {
 										)
 										.await
 										.and_then(|bytes| {
-											decode::<MessageDto>(&bytes)
-												.map(MessageDto::into_model)
-												.map_err(|_| Failure::Protocol)
+											let dto = decode::<MessageDto>(&bytes)
+												.map_err(|_| Failure::Ambiguous)?;
+											if dto.id != id || dto.channel_id != channel {
+												return Err(Failure::Ambiguous);
+											}
+											Ok(dto.into_model())
 										});
 								}
 								Action::Vote(answers) => {
@@ -1790,28 +1810,40 @@ impl DiscordApi {
 										Some(serde_json::json!({"answer_ids":answers})),
 									)
 									.await?;
+									true
 								}
-								Action::Read => {}
+								Action::Read => false,
 								Action::Create(_) => unreachable!(),
-							}
-							let bytes = self
+							};
+							let request = self
 								.request(
 									Method::GET,
 									&format!("/channels/{channel}/messages?limit=1&around={id}"),
 									None,
 								)
-								.await?;
-							let [dto] =
-								decode::<[MessageDto; 1]>(&bytes).map_err(|_| Failure::Protocol)?;
+								.await;
+							let bytes = if after_write {
+								request.map_err(reconcile_failure)?
+							} else {
+								request?
+							};
+							let invalid = if after_write {
+								Failure::Ambiguous
+							} else {
+								Failure::Protocol
+							};
+							let [dto] = decode::<[MessageDto; 1]>(&bytes).map_err(|_| invalid)?;
 							if dto.id != id || dto.channel_id != channel {
-								return Err(Failure::Protocol);
+								return Err(invalid);
 							}
 							return Ok(dto.into_model());
 						}
 					};
-					decode::<MessageDto>(&bytes)
-						.map(MessageDto::into_model)
-						.map_err(|_| Failure::Protocol)
+					let dto = decode::<MessageDto>(&bytes).map_err(|_| Failure::Ambiguous)?;
+					if dto.id == Id(0) || dto.channel_id != channel {
+						return Err(Failure::Ambiguous);
+					}
+					Ok(dto.into_model())
 				}
 				.await;
 				Event::Polls(E::Result {
@@ -4706,6 +4738,326 @@ mod tests {
 			}
 		));
 		assert!(api.stopped());
+	}
+
+	#[tokio::test]
+	async fn zero_retry_after_429_is_rate_limited_not_service_blocked() {
+		let rate_limit_body =
+			r#"{"message":"You are being rate limited.","retry_after":0.0,"global":false}"#;
+		// 1. An idempotent read with retry_after: 0.0 retries instead of stopping with ServiceBlocked.
+		{
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let address = listener.local_addr().unwrap();
+			let server = tokio::spawn(async move {
+				for (status, body) in [
+					("429 Too Many Requests", rate_limit_body),
+					("200 OK", r#"{"id":"42"}"#),
+				] {
+					let (mut socket, _) = listener.accept().await.unwrap();
+					let mut buffer = [0; 4096];
+					assert!(socket.read(&mut buffer).await.unwrap() > 0);
+					socket
+						.write_all(
+							format!(
+								"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+								body.len()
+							)
+							.as_bytes(),
+						)
+						.await
+						.unwrap();
+				}
+			});
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{address}");
+			let result = tokio::time::timeout(
+				Duration::from_secs(5),
+				api.request(Method::GET, "/users/@me", None),
+			)
+			.await
+			.unwrap();
+			assert_eq!(result, Ok(br#"{"id":"42"}"#.to_vec()));
+			assert!(!api.stopped());
+			server.await.unwrap();
+		}
+		// 2. A non-idempotent write with retry_after: 0.0 returns RateLimited, not ServiceBlocked.
+		{
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let address = listener.local_addr().unwrap();
+			let server = tokio::spawn(async move {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut buffer = [0; 4096];
+				assert!(socket.read(&mut buffer).await.unwrap() > 0);
+				socket
+					.write_all(
+						format!(
+							"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rate_limit_body}",
+							rate_limit_body.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			});
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{address}");
+			let result = tokio::time::timeout(
+				Duration::from_secs(5),
+				api.request(Method::POST, "/channels/2/typing", None),
+			)
+			.await
+			.unwrap();
+			assert_eq!(result, Err(Failure::RateLimited));
+			assert!(!api.stopped());
+			server.await.unwrap();
+		}
+	}
+
+	#[tokio::test]
+	async fn oversized_200_write_response_is_ambiguous_not_capacity() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let server = tokio::spawn(async move {
+			let (mut socket, _) = listener.accept().await.unwrap();
+			let mut request = Vec::new();
+			loop {
+				let mut bytes = [0; 1024];
+				let n = socket.read(&mut bytes).await.unwrap();
+				assert!(n > 0 && request.len() < 8192);
+				request.extend_from_slice(&bytes[..n]);
+				if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+					let header = std::str::from_utf8(&request[..end]).unwrap();
+					assert!(header.starts_with("POST /channels/2/messages HTTP/1.1\r\n"));
+					let length: usize = header
+						.lines()
+						.find_map(|line| {
+							line.to_ascii_lowercase()
+								.strip_prefix("content-length: ")
+								.map(str::to_owned)
+						})
+						.unwrap()
+						.parse()
+						.unwrap();
+					if request.len() >= end + 4 + length {
+						break;
+					}
+				}
+			}
+			socket
+				.write_all(
+					format!(
+						"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+						MAX_WIRE + 1
+					)
+					.as_bytes(),
+				)
+				.await
+				.unwrap();
+		});
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{address}");
+		let event = tokio::time::timeout(
+			Duration::from_secs(5),
+			api.execute(Command::Send {
+				sticker: None,
+				channel: model::Id(2),
+				content: "Synthetic".into(),
+				nonce: "oversized".into(),
+				reply: None,
+			}),
+		)
+		.await
+		.unwrap();
+		server.await.unwrap();
+		assert!(
+			matches!(
+				event,
+				Event::SendResult {
+					result: Err(Failure::Ambiguous),
+					..
+				}
+			),
+			"oversized 200 write response must be Ambiguous, not Capacity"
+		);
+		assert!(!api.stopped());
+	}
+
+	#[tokio::test]
+	async fn polls_post_write_reconciliation_never_ends_session_and_marks_unconfirmed_writes_ambiguous()
+	 {
+		use client_core::polls::{self, Action, Request};
+		async fn serve(listener: &TcpListener, expected_start: &str, response: &str) {
+			let (mut socket, _) = listener.accept().await.unwrap();
+			let mut request = Vec::new();
+			loop {
+				let mut bytes = [0; 1024];
+				let n = socket.read(&mut bytes).await.unwrap();
+				assert!(n > 0 && request.len() < 8192);
+				request.extend_from_slice(&bytes[..n]);
+				if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+					let header = std::str::from_utf8(&request[..end]).unwrap();
+					assert!(
+						header.starts_with(expected_start),
+						"unexpected request: {header}"
+					);
+					let length = header
+						.lines()
+						.find_map(|line| {
+							line.to_ascii_lowercase()
+								.strip_prefix("content-length:")
+								.map(|value| value.trim().parse::<usize>().unwrap())
+						})
+						.unwrap_or(0);
+					if request.len() >= end + 4 + length {
+						break;
+					}
+				}
+			}
+			socket.write_all(response.as_bytes()).await.unwrap();
+		}
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let server = tokio::spawn(async move {
+			serve(
+				&listener,
+				"PUT /channels/1/polls/10/answers/@me HTTP/1.1\r\n",
+				"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			)
+			.await;
+			let oversized = format!(
+				"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+				MAX_WIRE + 1
+			);
+			serve(
+				&listener,
+				"GET /channels/1/messages?limit=1&around=10 HTTP/1.1\r\n",
+				&oversized,
+			)
+			.await;
+			serve(
+				&listener,
+				"POST /channels/1/polls/10/expire HTTP/1.1\r\n",
+				"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{",
+			)
+			.await;
+			serve(
+				&listener,
+				"POST /channels/1/messages HTTP/1.1\r\n",
+				"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{",
+			)
+			.await;
+		});
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_POLLS_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{address}");
+
+		// 1. Vote write succeeds (204), post-write reconciliation read overflows MAX_WIRE.
+		let vote_event = tokio::time::timeout(
+			Duration::from_secs(5),
+			api.execute(Command::Polls(Request {
+				channel: Id(1),
+				message: Some(Id(10)),
+				request: 1,
+				nonce: "poll-vote".into(),
+				action: Action::Vote(vec![1]),
+			})),
+		)
+		.await
+		.unwrap();
+		assert!(
+			matches!(
+				vote_event,
+				Event::Polls(polls::Event::Result {
+					channel: Id(1),
+					message: Some(Id(10)),
+					request: 1,
+					result: Err(Failure::Ambiguous),
+				})
+			),
+			"oversized post-vote reconciliation read must be Ambiguous, not Capacity"
+		);
+		assert!(!api.stopped());
+
+		// 2. End poll write returns 200 OK with invalid JSON body.
+		let end_event = tokio::time::timeout(
+			Duration::from_secs(5),
+			api.execute(Command::Polls(Request {
+				channel: Id(1),
+				message: Some(Id(10)),
+				request: 2,
+				nonce: "poll-end".into(),
+				action: Action::End,
+			})),
+		)
+		.await
+		.unwrap();
+		assert!(
+			matches!(
+				end_event,
+				Event::Polls(polls::Event::Result {
+					channel: Id(1),
+					message: Some(Id(10)),
+					request: 2,
+					result: Err(Failure::Ambiguous),
+				})
+			),
+			"malformed 200 poll-end reply must be Ambiguous, not Protocol"
+		);
+		assert!(!api.stopped());
+
+		// 3. Create poll write returns 200 OK with invalid JSON body.
+		let create_event = tokio::time::timeout(
+			Duration::from_secs(5),
+			api.execute(Command::Polls(Request {
+				channel: Id(1),
+				message: None,
+				request: 3,
+				nonce: "poll-create".into(),
+				action: Action::Create(Box::new(model::polls::Create {
+					question: "Synthetic poll?".into(),
+					answers: vec![
+						model::polls::Media {
+							text: "Yes".into(),
+							emoji: None,
+						},
+						model::polls::Media {
+							text: "No".into(),
+							emoji: None,
+						},
+					],
+					duration: 24,
+					multiselect: false,
+				})),
+			})),
+		)
+		.await
+		.unwrap();
+		assert!(
+			matches!(
+				create_event,
+				Event::Polls(polls::Event::Result {
+					channel: Id(1),
+					message: None,
+					request: 3,
+					result: Err(Failure::Ambiguous),
+				})
+			),
+			"malformed 200 poll-create reply must be Ambiguous, not Protocol"
+		);
+		assert!(!api.stopped());
+
+		server.await.unwrap();
 	}
 }
 

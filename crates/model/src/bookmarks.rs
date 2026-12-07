@@ -24,13 +24,7 @@ pub fn sanitize_utf8_in_place(text: &mut String, max_bytes: usize) {
 	if text.contains('\0') {
 		text.retain(|ch| ch != '\0');
 	}
-	if text.len() > max_bytes {
-		let mut end = max_bytes;
-		while end > 0 && !text.is_char_boundary(end) {
-			end -= 1;
-		}
-		text.truncate(end);
-	}
+	crate::validation::truncate_utf8_in_place(text, max_bytes);
 }
 
 /// One locally saved message bookmark ("Save for Later").

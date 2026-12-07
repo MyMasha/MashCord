@@ -21,11 +21,10 @@ pub struct Trait {
 impl Trait {
 	pub fn valid(&self) -> bool {
 		!self.label.trim().is_empty()
-			&& text(&self.label, 100, false)
-			&& self
-				.emoji
-				.as_ref()
-				.is_none_or(|emoji| !emoji.is_empty() && text(emoji, 32, false))
+			&& crate::validation::valid_text_chars(&self.label, 100, false)
+			&& self.emoji.as_ref().is_none_or(|emoji| {
+				!emoji.is_empty() && crate::validation::valid_text_chars(emoji, 32, false)
+			})
 	}
 }
 
@@ -75,7 +74,7 @@ impl Default for Settings {
 impl Settings {
 	pub fn heap_bytes(&self) -> usize {
 		self.name.capacity()
-			+ self.icon.as_ref().map_or(0, String::capacity)
+			+ crate::validation::opt_str_capacity(&self.icon)
 			+ self.description.capacity()
 			+ trait_bytes(&self.traits)
 			+ self.features.capacity() * size_of::<String>()
@@ -85,31 +84,26 @@ impl Settings {
 		self.features.iter().any(|feature| feature == COMMUNITY)
 	}
 	pub fn valid(&self) -> bool {
-		self.guild.0 != 0
+		self.guild.is_valid()
 			&& self.heap_bytes() <= MAX_SETTINGS_BYTES
 			&& valid_name(&self.name)
-			&& text(&self.description, 300, true)
+			&& crate::validation::valid_text_chars(&self.description, 300, true)
 			&& self
 				.icon
 				.as_ref()
 				.is_none_or(|hash| crate::valid_avatar_hash(hash))
-			&& self.banner_color.is_none_or(|color| color <= 0xff_ffff)
+			&& self
+				.banner_color
+				.is_none_or(crate::validation::valid_rgb_color)
 			&& self.traits.len() <= 5
 			&& self.traits.iter().all(Trait::valid)
 			&& self.default_message_notifications <= 1
 			&& valid_timeout(self.afk_timeout)
 			&& self.verification_level <= MAX_VERIFICATION_LEVEL
 			&& self.explicit_content_filter <= MAX_CONTENT_FILTER
-			&& self.system_channel_id.is_none_or(|id| id.0 != 0)
-			&& self.afk_channel_id.is_none_or(|id| id.0 != 0)
-			&& self.features.len() <= 256
-			&& self.features.iter().all(|feature| {
-				!feature.is_empty()
-					&& feature.len() <= 128
-					&& feature
-						.bytes()
-						.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-			})
+			&& self.system_channel_id.is_none_or(Id::is_valid)
+			&& self.afk_channel_id.is_none_or(Id::is_valid)
+			&& crate::validation::valid_feature_list(&self.features)
 	}
 }
 
@@ -144,7 +138,10 @@ impl Edit {
 			traits: (before.traits != after.traits).then(|| after.traits.clone()),
 			description: (before.description != after.description)
 				.then(|| after.description.clone()),
-			system_channel_id: changed_id(before.system_channel_id, after.system_channel_id),
+			system_channel_id: Patch::from_option_change(
+				before.system_channel_id,
+				after.system_channel_id,
+			),
 			system_channel_flags: (before.system_channel_flags != after.system_channel_flags)
 				.then_some(after.system_channel_flags),
 			activity_feed: (before.activity_feed != after.activity_feed)
@@ -153,7 +150,7 @@ impl Edit {
 			default_message_notifications: (before.default_message_notifications
 				!= after.default_message_notifications)
 				.then_some(after.default_message_notifications),
-			afk_channel_id: changed_id(before.afk_channel_id, after.afk_channel_id),
+			afk_channel_id: Patch::from_option_change(before.afk_channel_id, after.afk_channel_id),
 			afk_timeout: (before.afk_timeout != after.afk_timeout).then_some(after.afk_timeout),
 			verification_level: (before.verification_level != after.verification_level)
 				.then_some(after.verification_level),
@@ -169,11 +166,11 @@ impl Edit {
 		self.name
 			.as_ref()
 			.is_none_or(|name| name.capacity() <= 400 && valid_name(name))
-			&& self
-				.description
-				.as_ref()
-				.is_none_or(|value| value.capacity() <= 1200 && text(value, 300, true))
-			&& self.banner_color.is_none_or(|value| value <= 0xff_ffff)
+			&& self.description.as_ref().is_none_or(|value| {
+				value.capacity() <= 1200 && crate::validation::valid_text_chars(value, 300, true)
+			}) && self
+			.banner_color
+			.is_none_or(crate::validation::valid_rgb_color)
 			&& self.traits.as_ref().is_none_or(|values| {
 				values.len() <= 5 && trait_bytes(values) <= 4096 && values.iter().all(Trait::valid)
 			}) && self
@@ -186,22 +183,16 @@ impl Edit {
 			&& self
 				.explicit_content_filter
 				.is_none_or(|value| value <= MAX_CONTENT_FILTER)
-			&& !matches!(self.system_channel_id, Patch::Value(Id(0)))
-			&& !matches!(self.afk_channel_id, Patch::Value(Id(0)))
-			&& match &self.icon {
-				Patch::Value(uri) => {
-					uri.capacity() <= MAX_ICON_DATA_URI
-						&& uri
-							.strip_prefix("data:image/png;base64,")
-							.is_some_and(|data| {
-								!data.is_empty()
-									&& data
-										.bytes()
-										.all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
-							})
-				}
-				_ => true,
-			}
+			&& self.system_channel_id.is_valid_value(|id| id.is_valid())
+			&& self.afk_channel_id.is_valid_value(|id| id.is_valid())
+			&& self.icon.is_valid_value(|uri| {
+				uri.capacity() <= MAX_ICON_DATA_URI
+					&& crate::validation::valid_base64_data_uri(
+						uri,
+						"data:image/png;base64,",
+						MAX_ICON_DATA_URI,
+					)
+			})
 	}
 	/// Apply metadata for synthetic previews only; icon upload data never becomes an icon hash.
 	pub fn apply(&self, settings: &mut Settings) {
@@ -220,7 +211,8 @@ impl Edit {
 		if let Some(value) = &self.description {
 			settings.description.clone_from(value);
 		}
-		apply_id(&self.system_channel_id, &mut settings.system_channel_id);
+		self.system_channel_id
+			.apply_to_option(&mut settings.system_channel_id);
 		if let Some(value) = self.system_channel_flags {
 			settings.system_channel_flags = (settings.system_channel_flags & !SYSTEM_MESSAGE_MASK)
 				| (value & SYSTEM_MESSAGE_MASK);
@@ -242,7 +234,8 @@ impl Edit {
 		if let Some(value) = self.default_message_notifications {
 			settings.default_message_notifications = value;
 		}
-		apply_id(&self.afk_channel_id, &mut settings.afk_channel_id);
+		self.afk_channel_id
+			.apply_to_option(&mut settings.afk_channel_id);
 		if let Some(value) = self.afk_timeout {
 			settings.afk_timeout = value;
 		}
@@ -262,36 +255,15 @@ impl Edit {
 					.is_none_or(|value| value == MAX_CONTENT_FILTER)
 	}
 }
-fn changed_id(before: Option<Id>, after: Option<Id>) -> Patch<Id> {
-	if before == after {
-		Patch::Absent
-	} else {
-		after.map_or(Patch::Null, Patch::Value)
-	}
-}
-fn apply_id(patch: &Patch<Id>, value: &mut Option<Id>) {
-	match patch {
-		Patch::Value(id) => *value = Some(*id),
-		Patch::Null => *value = None,
-		Patch::Absent => {}
-	}
-}
 fn trait_bytes(traits: &Vec<Trait>) -> usize {
 	traits.capacity() * size_of::<Trait>()
 		+ traits
 			.iter()
-			.map(|value| value.label.capacity() + value.emoji.as_ref().map_or(0, String::capacity))
+			.map(|value| value.label.capacity() + crate::validation::opt_str_capacity(&value.emoji))
 			.sum::<usize>()
 }
-fn text(value: &str, max: usize, multiline: bool) -> bool {
-	value.len() <= max * 4
-		&& value.chars().count() <= max
-		&& value
-			.chars()
-			.all(|c| !c.is_control() || (multiline && matches!(c, '\n' | '\r' | '\t')))
-}
 fn valid_name(value: &str) -> bool {
-	value.trim().chars().count() >= 2 && text(value, 100, false)
+	value.trim().chars().count() >= 2 && crate::validation::valid_text_chars(value, 100, false)
 }
 fn valid_timeout(value: u32) -> bool {
 	matches!(value, 60 | 300 | 900 | 1800 | 3600)

@@ -90,6 +90,7 @@ pub(crate) struct Editor {
 	form_error: Option<&'static str>,
 	delete: bool,
 	delete_name: String,
+	delete_focus: bool,
 	emoji_picker: crate::emoji::picker::Picker,
 	pub(crate) admin: crate::server::admin::Admin,
 	stickers: crate::server::stickers::StickersUi,
@@ -458,6 +459,9 @@ impl Editor {
 			commands.push(command);
 		}
 		self.integrations.sync(state, guild);
+		self.roles.sync(state, guild);
+		self.stickers.sync(state, guild);
+		self.admin.sync(state, guild, commands);
 		if self.page == Page::Integrations
 			&& let Some(command) = self.integrations.load(state, guild)
 		{
@@ -513,7 +517,14 @@ impl Editor {
 				self.revision = state.server_settings.revision;
 			}
 		}
-		let invite_overlay = self.invites.overlay_open() || self.integrations.overlay_open();
+		let child_overlay = self.delete
+			|| self.discard
+			|| (self.page == Page::Invites && self.invites.overlay_open())
+			|| (self.page == Page::Integrations && self.integrations.overlay_open())
+			|| (self.page == Page::Roles && self.roles.overlay_open())
+			|| (self.page == Page::Stickers && self.stickers.overlay_open())
+			|| (matches!(self.page, Page::Emoji | Page::Members | Page::Bans)
+				&& self.admin.overlay_open());
 		let settings_bar = self.dirty() || state.server_settings.saving;
 		let roles_bar = self.page == Page::Roles && self.roles.has_changes();
 		let close = dialog::SettingsShell::new("server-settings")
@@ -555,7 +566,16 @@ impl Editor {
 		if self.page == Page::Integrations {
 			self.integrations.overlays(ctx, state, guild, commands);
 		}
-		if !invite_overlay && close {
+		if self.page == Page::Roles {
+			self.roles.overlays(ctx, state, guild, commands);
+		}
+		if self.page == Page::Stickers {
+			self.stickers.overlays(ctx, state, guild, commands);
+		}
+		if matches!(self.page, Page::Emoji | Page::Members | Page::Bans) {
+			self.admin.overlays(ctx, state, guild, commands);
+		}
+		if !child_overlay && close {
 			if self.dirty()
 				|| self.icon_pending
 				|| state.server_settings.saving
@@ -695,6 +715,7 @@ impl Editor {
 				state.clear_server_action_result(guild);
 				self.delete = true;
 				self.delete_name.clear();
+				self.delete_focus = true;
 			}
 		}
 	}
@@ -793,7 +814,7 @@ impl Editor {
 		.show(ctx, |d| {
 			d.content(|ui| {
 				let label = dialog::label(ui, "server-settings-delete-dialog-enter-server-name");
-				dialog::input(
+				let input = dialog::input(
 					ui,
 					egui::TextEdit::singleline(&mut self.delete_name)
 						.align(egui::Align2::LEFT_CENTER)
@@ -801,6 +822,10 @@ impl Editor {
 						.desired_width(f32::INFINITY),
 				)
 				.labelled_by(label.id);
+				if self.delete_focus {
+					input.request_focus();
+					self.delete_focus = false;
+				}
 				if let Some(reason) = reason {
 					dialog::notice(ui, dialog::Level::Warning, reason);
 				} else if let Some(status) = state.server_action_status(guild) {

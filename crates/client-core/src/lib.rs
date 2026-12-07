@@ -122,12 +122,13 @@ pub enum Command {
 	},
 	/// None loads the current settings; Some saves the complete folder layout.
 	/// Load, or save `(loaded base, desired)` if Discord still has the base folders.
-	GuildFolders(
-		Option<(
+	GuildFolders {
+		request: u64,
+		settings: Option<(
 			model::guild_folders::Settings,
 			model::guild_folders::Settings,
 		)>,
-	),
+	},
 	GroupAction {
 		action: group_actions::Action,
 		request: u64,
@@ -371,8 +372,9 @@ impl Startup {
 				"Account startup exceeds safe capacity",
 			));
 		}
-		let spare_bytes = (self.guilds.capacity() - self.guilds.len()) * size_of::<Guild>()
-			+ (self.channels.capacity() - self.channels.len()) * size_of::<Channel>();
+		let spare_bytes = self.guilds.capacity().saturating_sub(self.guilds.len())
+			* size_of::<Guild>()
+			+ self.channels.capacity().saturating_sub(self.channels.len()) * size_of::<Channel>();
 		let permissions = prepare_navigation(
 			&self.user,
 			&self.guilds,
@@ -533,7 +535,10 @@ pub enum Event {
 		sequence: u64,
 		result: Result<Id, auth::Failure>,
 	},
-	GuildFolders(Result<model::guild_folders::Settings, auth::Failure>),
+	GuildFolders {
+		request: u64,
+		result: Result<model::guild_folders::Settings, auth::Failure>,
+	},
 	/// Discord says another session (or this one) changed account settings.
 	AccountSettings {
 		status: bool,
@@ -787,6 +792,10 @@ pub struct State {
 	pub messaging_permissions: messaging_permissions::Settings,
 	pub guild_folders: Option<model::guild_folders::Settings>,
 	pub folders_pending: bool,
+	#[doc(hidden)]
+	pub folders_request: Option<u64>,
+	#[doc(hidden)]
+	pub folders_sequence: u64,
 	pub folders_error: Option<&'static str>,
 	/// Discord reported a folder change since the last load.
 	pub folders_stale: bool,
@@ -922,6 +931,83 @@ pub struct State {
 	pub trail: Trail,
 }
 
+/// One active single-flight request carrying its sequence token and whether a newer
+/// authoritative Gateway update already superseded local confirmation.
+pub(crate) struct InFlight<T> {
+	pub(crate) request: u64,
+	pub(crate) observed: bool,
+	pub(crate) data: T,
+}
+
+/// Bounded single-flight request lane with a monotonic sequence counter that survives resets.
+pub(crate) struct ActionLane<T> {
+	sequence: u64,
+	pending: Option<InFlight<T>>,
+}
+
+impl<T> Default for ActionLane<T> {
+	fn default() -> Self {
+		Self {
+			sequence: 0,
+			pending: None,
+		}
+	}
+}
+
+impl<T> ActionLane<T> {
+	pub(crate) fn is_pending(&self) -> bool {
+		self.pending.is_some()
+	}
+	pub(crate) fn next_sequence(&mut self) -> u64 {
+		self.sequence = self.sequence.wrapping_add(1);
+		self.sequence
+	}
+	pub(crate) fn start(&mut self, data: T) -> u64 {
+		let request = self.next_sequence();
+		self.pending = Some(InFlight {
+			request,
+			observed: false,
+			data,
+		});
+		request
+	}
+	pub(crate) fn rotate_request(&mut self) -> Option<u64> {
+		self.pending.as_ref()?;
+		let request = self.next_sequence();
+		if let Some(flight) = &mut self.pending {
+			flight.request = request;
+		}
+		Some(request)
+	}
+	pub(crate) fn pending(&self) -> Option<&InFlight<T>> {
+		self.pending.as_ref()
+	}
+	pub(crate) fn pending_mut(&mut self) -> Option<&mut InFlight<T>> {
+		self.pending.as_mut()
+	}
+	pub(crate) fn observe_if(&mut self, matches: impl FnOnce(&T) -> bool) {
+		if let Some(flight) = &mut self.pending
+			&& matches(&flight.data)
+		{
+			flight.observed = true;
+		}
+	}
+	pub(crate) fn take_matching(
+		&mut self,
+		request: u64,
+		matches: impl FnOnce(&T) -> bool,
+	) -> Option<InFlight<T>> {
+		self.pending
+			.take_if(|flight| flight.request == request && matches(&flight.data))
+	}
+	pub(crate) fn cancel(&mut self) -> Option<InFlight<T>> {
+		self.pending.take()
+	}
+	pub(crate) fn reset(&mut self) {
+		self.pending = None;
+	}
+}
+
 const MEMBER_CHUNK: usize = 100;
 const MEMBER_CACHE_BYTES: usize = 1024 * 1024;
 const MEMBER_CACHE_CHUNKS: usize = 32;
@@ -999,9 +1085,9 @@ impl MemberChunks {
 		let anchor = self.anchor;
 		let protected = |start: usize| {
 			anchor == Some(start)
-				|| ranges
-					.iter()
-					.any(|[from, to]| start <= *to && start + MEMBER_CHUNK > *from)
+				|| ranges.iter().any(|[from, to]| {
+					start <= *to && start.saturating_add(MEMBER_CHUNK - 1) >= *from
+				})
 		};
 		let viewport_chunk = (self.viewport / MEMBER_CHUNK) * MEMBER_CHUNK;
 		while self.chunks.len() > MEMBER_CACHE_CHUNKS || self.bytes() > MEMBER_CACHE_BYTES {
@@ -1040,6 +1126,8 @@ impl Default for State {
 			messaging_permissions: Default::default(),
 			guild_folders: None,
 			folders_pending: false,
+			folders_request: None,
+			folders_sequence: 0,
 			folders_error: None,
 			folders_stale: false,
 			user_actions: user_actions::Actions::default(),
@@ -1150,6 +1238,50 @@ fn navigable(channel: &Channel) -> bool {
 		|| (channel.guild.is_some() && matches!(channel.kind, 15 | 16))
 }
 impl State {
+	/// Session is live-authenticated and connected, or running in offline demo mode.
+	pub(crate) fn is_online(&self) -> bool {
+		self.demo || self.is_live_online()
+	}
+	/// Live (non-demo) authenticated session with an active Gateway connection.
+	pub(crate) fn is_live_online(&self) -> bool {
+		!self.demo && self.auth == auth::AuthState::Authenticated && self.gateway_connected
+	}
+	/// Pending outbound messages or an active voice call tied to `channel`.
+	pub(crate) fn channel_has_active_work(&self, channel: Id) -> bool {
+		self.pending.iter().any(|p| p.channel == channel)
+			|| self
+				.voice
+				.active
+				.as_ref()
+				.is_some_and(|call| call.channel == channel)
+	}
+	/// Pending outbound messages or an active voice call tied to `guild`.
+	pub(crate) fn guild_has_active_work(&self, guild: Id) -> bool {
+		self.pending.iter().any(|p| {
+			self.channel(p.channel)
+				.is_some_and(|c| c.guild == Some(guild))
+		}) || self
+			.voice
+			.active
+			.as_ref()
+			.is_some_and(|call| call.guild == Some(guild))
+	}
+	/// Remove a single channel from local navigation and return home if it was selected.
+	pub(crate) fn remove_channel_and_leave(&mut self, channel: Id) {
+		self.remove_channels(&BTreeSet::from([channel]));
+		if self.selected == Some(channel) {
+			self.arrived_home();
+		}
+	}
+	/// Generates a monotonically sequenced client nonce for an outbound message.
+	pub(crate) fn next_nonce(&mut self) -> String {
+		self.send_sequence = self.send_sequence.wrapping_add(1);
+		let epoch = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap_or_default()
+			.as_millis();
+		fingerprint::nonce(epoch, self.send_sequence)
+	}
 	pub(crate) fn navigation_bytes(&self) -> usize {
 		if let Some((channels, guilds, bytes)) = self.navigation_index.bytes.get()
 			&& channels == self.channels.len()
@@ -1159,8 +1291,8 @@ impl State {
 		}
 		let bytes = self.channels.iter().map(Channel::bytes).sum::<usize>()
 			+ self.guilds.iter().map(Guild::bytes).sum::<usize>()
-			+ (self.channels.capacity() - self.channels.len()) * size_of::<Channel>()
-			+ (self.guilds.capacity() - self.guilds.len()) * size_of::<Guild>();
+			+ self.channels.capacity().saturating_sub(self.channels.len()) * size_of::<Channel>()
+			+ self.guilds.capacity().saturating_sub(self.guilds.len()) * size_of::<Guild>();
 		self.set_navigation_bytes(bytes);
 		bytes
 	}
@@ -1300,7 +1432,7 @@ impl State {
 			return;
 		};
 		self.last_viewed_channels.retain(|(id, _)| *id != guild);
-		if self.last_viewed_channels.len() == MAX_VIEWED_SERVERS {
+		while self.last_viewed_channels.len() >= MAX_VIEWED_SERVERS {
 			self.last_viewed_channels.remove(0);
 		}
 		self.last_viewed_channels.push((guild, channel));
@@ -1521,32 +1653,33 @@ impl State {
 		None
 	}
 
+	fn clear_selected_view(&mut self) {
+		self.application_commands.clear();
+		self.selected = None;
+		self.link_resolution.clear();
+		self.history_navigation.clear();
+		self.reactions.reset();
+		self.reset_thread_starter();
+		self.search_target = None;
+		self.restore_scroll = false;
+	}
+
 	/// Open Friends / Home. Does not clear the timeline or emit a command.
 	pub fn open_home(&mut self) {
 		self.park_reply();
-		self.link_resolution.clear();
 		self.last_viewed_dm = None;
-		self.application_commands.clear();
-		self.selected = None;
-		self.history_navigation.clear();
-		self.search_target = None;
-		self.restore_scroll = false;
+		self.clear_selected_view();
 		self.record(Place::Home);
 	}
 
 	/// Land on Home because the open channel is gone.
 	pub fn arrived_home(&mut self) {
-		self.application_commands.clear();
 		if let Some(Place::Channel(id)) = self.trail.current()
 			&& self.selected == Some(id)
 		{
 			self.trail.drop_current();
 		}
-		self.selected = None;
-		self.link_resolution.clear();
-		self.history_navigation.clear();
-		self.search_target = None;
-		self.restore_scroll = false;
+		self.clear_selected_view();
 		self.record(Place::Home);
 	}
 
@@ -1574,12 +1707,7 @@ impl State {
 			let apply = match place {
 				Place::Home => {
 					self.park_reply();
-					self.application_commands.clear();
-					self.selected = None;
-					self.link_resolution.clear();
-					self.history_navigation.clear();
-					self.search_target = None;
-					self.restore_scroll = false;
+					self.clear_selected_view();
 					Apply::Opened(None)
 				}
 				Place::Channel(channel) => self.apply_channel(channel),
@@ -1772,7 +1900,9 @@ impl State {
 		}
 		let list_id = self.member_list_id(channel)?;
 		let max_idx = if list.total > 0 {
-			(list.total as usize).saturating_sub(1)
+			usize::try_from(list.total)
+				.unwrap_or(usize::MAX)
+				.saturating_sub(1)
 		} else {
 			0
 		};
@@ -1780,18 +1910,18 @@ impl State {
 		let last = last.min(max_idx).max(first);
 		let chunk = |i: usize| -> [usize; 2] {
 			let start = (i / 100) * 100;
-			[start, start + 99]
+			[start, start.saturating_add(99)]
 		};
-		let mut ranges = vec![chunk(first)];
+		let first_chunk = chunk(first);
 		let last_chunk = chunk(last);
-		if last_chunk != ranges[0] {
-			if last_chunk[0] > ranges[0][1].saturating_add(1) {
-				let start = last_chunk[0] - 100;
-				ranges = vec![[start, start + 99], last_chunk];
-			} else {
-				ranges.push(last_chunk);
-			}
-		}
+		let ranges = if last_chunk == first_chunk {
+			vec![first_chunk]
+		} else if last_chunk[0] > first_chunk[1].saturating_add(1) {
+			let start = last_chunk[0].saturating_sub(100);
+			vec![[start, start.saturating_add(99)], last_chunk]
+		} else {
+			vec![first_chunk, last_chunk]
+		};
 		let unchanged = ranges == list.ranges;
 		if unchanged {
 			self.member_chunks.look_at(first, &ranges);
@@ -2073,12 +2203,7 @@ impl State {
 			return None;
 		}
 		let content = content.to_owned();
-		self.send_sequence += 1;
-		let epoch = std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.unwrap_or_default()
-			.as_millis();
-		let nonce = fingerprint::nonce(epoch, self.send_sequence);
+		let nonce = self.next_nonce();
 		let reply = match (explicit_reply, explicit_content) {
 			(Some(reply), _) => Some(reply),
 			(None, None) => self.reply.take(),
@@ -2133,9 +2258,13 @@ impl State {
 			&& self.drafts.get(&channel).is_none_or(String::is_empty)
 			&& (self.drafts.contains_key(&channel) || self.drafts.len() < 64);
 		// Never swap a reply target: a newer reply keeps the composer, the row keeps its own.
-		let Some(index) = index
-			.filter(|index| composer_idle && !self.pending[*index].reply_conflicts(self.reply))
-		else {
+		let Some(index) = index.filter(|&index| {
+			composer_idle
+				&& self
+					.pending
+					.get(index)
+					.is_some_and(|pending| !pending.reply_conflicts(self.reply))
+		}) else {
 			self.apply(Envelope {
 				generation: self.generation,
 				event: Event::SendResult {
@@ -2182,417 +2311,369 @@ impl State {
 	}
 	/// Reports a command the transport could not accept as a bounded outcome error.
 	pub fn command_rejected(&mut self, command: Command) {
-		if let Command::Polls(request) = command {
-			let _ = self.apply_poll(polls::Event::Result {
-				channel: request.channel,
-				message: request.message,
-				request: request.request,
-				result: Err(auth::Failure::Capacity),
-			});
-			return;
-		}
-		match &command {
+		match command {
+			Command::Polls(request) => {
+				let _ = self.apply_poll(polls::Event::Result {
+					channel: request.channel,
+					message: request.message,
+					request: request.request,
+					result: Err(auth::Failure::Capacity),
+				});
+			}
 			Command::ApplicationCommands {
 				channel, request, ..
 			} => {
 				self.apply_application_commands(
-					*channel,
-					*request,
+					channel,
+					request,
 					Err(auth::Failure::ProtocolAt(
 						"Application commands were not queued; try again",
 					)),
 				);
-				return;
 			}
 			Command::StickerPacks => {
 				self.stickers.loading = false;
 				self.stickers.error = Some("Sticker packs were not queued; try again");
-				return;
 			}
 			Command::Sticker(_) => {
 				self.stickers.detail_loading = None;
 				self.stickers.detail_error = Some("Sticker details were not queued; try again");
-				return;
 			}
-			_ => {}
-		}
-		if let Command::Interaction(request) = command {
-			let _ = self.apply_interaction(interactions::Event::Submitted {
-				nonce: request.nonce,
-				result: Err(auth::Failure::Network),
-			});
-			return;
-		}
-		if let Command::MemberSearch(request) = command {
-			self.searched_members(
-				request,
-				Err(auth::Failure::ProtocolAt("Member lookup was not queued")),
-			);
-			return;
-		}
-		if let Command::MessagingPermissions { request, .. } = command {
-			self.apply_messaging_permissions(
-				request,
-				Err(auth::Failure::ProtocolAt(
-					"Messaging permissions were not queued; try again",
-				)),
-			);
-			return;
-		}
-		if let Command::ServerAdmin { guild, request, .. } = command {
-			let _ = self.apply_server_admin(server_admin::Event {
+			Command::Interaction(request) => {
+				let _ = self.apply_interaction(interactions::Event::Submitted {
+					nonce: request.nonce,
+					result: Err(auth::Failure::Network),
+				});
+			}
+			Command::MemberSearch(request) => {
+				self.searched_members(
+					request,
+					Err(auth::Failure::ProtocolAt("Member lookup was not queued")),
+				);
+			}
+			Command::MessagingPermissions { request, .. } => {
+				self.apply_messaging_permissions(
+					request,
+					Err(auth::Failure::ProtocolAt(
+						"Messaging permissions were not queued; try again",
+					)),
+				);
+			}
+			Command::ServerAdmin { guild, request, .. } => {
+				let _ = self.apply_server_admin(server_admin::Event {
+					guild,
+					request,
+					result: Err(auth::Failure::ProtocolAt(
+						"Server administration was not queued; try again",
+					)),
+				});
+			}
+			Command::Onboarding {
 				guild,
 				request,
-				result: Err(auth::Failure::ProtocolAt(
-					"Server administration was not queued; try again",
-				)),
-			});
-			return;
-		}
-		if let Command::Onboarding { guild, request, .. } = command {
-			let _ = self.apply_onboarding(onboarding::Event::Loaded {
-				guild,
-				request,
-				result: Err(auth::Failure::ProtocolAt(
-					"Server onboarding was not queued; try again",
-				)),
-			});
-			let _ = self.apply_onboarding(onboarding::Event::Submitted {
-				guild,
-				request,
-				result: Err(auth::Failure::ProtocolAt(
-					"Server onboarding was not queued; try again",
-				)),
-			});
-			return;
-		}
-		if let Command::ServerSettings { guild, request, .. } = command {
-			let _ = self.apply_server_settings(server_settings::Event {
-				guild,
-				request,
-				result: Err(auth::Failure::ProtocolAt(
-					"Server settings were not queued; reload to continue",
-				)),
-				refreshed: None,
-			});
-			return;
-		}
-		if let Command::EditProfile { user, request, .. } = command {
-			self.reject_own_profile(user, request);
-			return;
-		}
-		if let Command::BadgeSettings { request, .. } = command {
-			self.apply_badge_settings(
-				request,
-				Err(auth::Failure::ProtocolAt(
-					"Badge settings were not queued; try again",
-				)),
-			);
-			return;
-		}
-		if matches!(command, Command::GuildFolders(_)) {
-			self.apply_guild_folders(Err(auth::Failure::ProtocolAt(
-				"Server organization was not queued; try again",
-			)));
-			return;
-		}
-		if let Command::GroupAction { action, request } = command {
-			let _ = self.apply_group_action(group_actions::Event::Written {
-				channel: action.channel(),
-				request,
-				result: Err(auth::Failure::ProtocolAt(
-					"Group action was not queued; try again",
-				)),
-			});
-			return;
-		}
-		if let Command::SendServerInvite {
-			guild,
-			user,
-			request,
-			..
-		} = command
-		{
-			let _ = self.apply_server_action(server_actions::Event::InviteSent {
+				action,
+			} => {
+				let failure =
+					auth::Failure::ProtocolAt("Server onboarding was not queued; try again");
+				let event = match action {
+					onboarding::Action::Load { .. } => onboarding::Event::Loaded {
+						guild,
+						request,
+						result: Err(failure),
+					},
+					onboarding::Action::Submit { .. } => onboarding::Event::Submitted {
+						guild,
+						request,
+						result: Err(failure),
+					},
+				};
+				let _ = self.apply_onboarding(event);
+			}
+			Command::ServerSettings { guild, request, .. } => {
+				let _ = self.apply_server_settings(server_settings::Event {
+					guild,
+					request,
+					result: Err(auth::Failure::ProtocolAt(
+						"Server settings were not queued; reload to continue",
+					)),
+					refreshed: None,
+				});
+			}
+			Command::EditProfile { user, request, .. } => {
+				self.reject_own_profile(user, request);
+			}
+			Command::BadgeSettings { request, .. } => {
+				self.apply_badge_settings(
+					request,
+					Err(auth::Failure::ProtocolAt(
+						"Badge settings were not queued; try again",
+					)),
+				);
+			}
+			Command::GuildFolders { request, .. } => {
+				self.apply_guild_folders_response(
+					request,
+					Err(auth::Failure::ProtocolAt(
+						"Server organization was not queued; try again",
+					)),
+				);
+			}
+			Command::GroupAction { action, request } => {
+				let _ = self.apply_group_action(group_actions::Event::Written {
+					channel: action.channel(),
+					request,
+					result: Err(auth::Failure::ProtocolAt(
+						"Group action was not queued; try again",
+					)),
+				});
+			}
+			Command::SendServerInvite {
 				guild,
 				user,
 				request,
-				result: Err(auth::Failure::ProtocolAt(
-					"Invite was not queued; try again",
-				)),
-			});
-			return;
-		}
-		if let Command::ChannelAction {
-			guild,
-			channel,
-			request,
-			..
-		} = command
-		{
-			let _ = self.apply_channel_action(channel_actions::Event::Finished {
+				..
+			} => {
+				let _ = self.apply_server_action(server_actions::Event::InviteSent {
+					guild,
+					user,
+					request,
+					result: Err(auth::Failure::ProtocolAt(
+						"Invite was not queued; try again",
+					)),
+				});
+			}
+			Command::ChannelAction {
 				guild,
 				channel,
 				request,
-				result: Err(auth::Failure::ProtocolAt(
-					"Channel action was not queued; try again",
-				)),
-			});
-			return;
-		}
-		if let Command::ServerAction { action, request } = command {
-			let _ = self.apply_server_action(server_actions::Event::Written {
-				action,
-				request,
-				result: Err(auth::Failure::ProtocolAt(
-					"Server action was not queued; try again",
-				)),
-			});
-			return;
-		}
-		if let Command::ChannelList { request, write, .. } = command {
-			let _ = self.apply_channel_list(channel_list::Event::Written {
-				guild: write.guild,
-				request,
-				result: Err(auth::Failure::ProtocolAt(
-					"Channel list change was not queued; try again",
-				)),
-			});
-			return;
-		}
-		if let Command::UserAction {
-			action, request, ..
-		} = command
-		{
-			let _ = self.apply_user_action(user_actions::Event::Written {
-				action,
-				request,
-				result: Err(auth::Failure::ProtocolAt(
-					"User action was not queued; try again",
-				)),
-			});
-			return;
-		}
-		if let Command::CreatePost {
-			parent, request, ..
-		} = command
-		{
-			self.apply_post(parent, request, Err(auth::Failure::Capacity));
-			return;
-		}
-		if let Command::Archives {
-			parent, request, ..
-		} = command
-		{
-			self.apply_archives(parent, request, Err(auth::Failure::Capacity));
-			return;
-		}
-		if let Command::ThreadStarter {
-			thread, request, ..
-		} = command
-		{
-			self.apply_thread_starter(thread, request, Err(auth::Failure::Capacity));
-			return;
-		}
-		if let Command::ThreadPreview {
-			thread, request, ..
-		} = command
-		{
-			self.apply_thread_preview(thread, request, Err(auth::Failure::Capacity));
-			return;
-		}
-		if let Command::ForumSummaries { channels, request } = command {
-			self.apply_forum_summaries(
-				request,
-				channels
-					.into_iter()
-					.map(|channel| (channel, Err(auth::Failure::Capacity)))
-					.collect(),
-			);
-			return;
-		}
-		if let Command::ForumPosts {
-			parent, request, ..
-		} = command
-		{
-			self.apply_forum_posts(parent, request, Err(auth::Failure::Capacity));
-			return;
-		}
-		if let Command::Search {
-			channel, request, ..
-		}
-		| Command::Pins {
-			channel, request, ..
-		} = command
-		{
-			self.apply_search(channel, request, Err(auth::Failure::Capacity));
-			return;
-		}
-		if matches!(command, Command::CancelSearch | Command::CancelGifs) {
-			return;
-		}
-		if let Command::Gifs { request, .. } = command {
-			self.apply_gifs(request, Err(auth::Failure::Capacity));
-			return;
-		}
-		if let Command::GifFavorites { request, .. } = command {
-			self.apply_gif_favorites(request, Err(auth::Failure::Capacity));
-			return;
-		}
-		if let Command::EmojiFrecency { request, .. } = command {
-			self.apply_emoji_frecency(request, Err(auth::Failure::Capacity));
-			return;
-		}
-		if let Command::Edit {
-			channel,
-			message,
-			request,
-			..
-		} = command
-		{
-			self.apply_edit_result(channel, message, request, Err(auth::Failure::Capacity));
-			return;
-		}
-		if let Command::Pin {
-			request,
-			channel,
-			message,
-			pinned,
-		} = command
-		{
-			self.apply(Envelope {
-				generation: self.generation,
-				event: Event::Pinned {
-					request,
+				..
+			} => {
+				let _ = self.apply_channel_action(channel_actions::Event::Finished {
+					guild,
 					channel,
-					message,
-					pinned,
-					result: Err(auth::Failure::Capacity),
-				},
-			});
-			return;
-		}
-		if let Command::MarkRead {
-			channel,
-			message,
-			request,
-			..
-		} = command
-		{
-			let _ = self.apply_read_state(read_state::Event::Result {
+					request,
+					result: Err(auth::Failure::ProtocolAt(
+						"Channel action was not queued; try again",
+					)),
+				});
+			}
+			Command::ServerAction { action, request } => {
+				let _ = self.apply_server_action(server_actions::Event::Written {
+					action,
+					request,
+					result: Err(auth::Failure::ProtocolAt(
+						"Server action was not queued; try again",
+					)),
+				});
+			}
+			Command::ChannelList { request, write, .. } => {
+				let _ = self.apply_channel_list(channel_list::Event::Written {
+					guild: write.guild,
+					request,
+					result: Err(auth::Failure::ProtocolAt(
+						"Channel list change was not queued; try again",
+					)),
+				});
+			}
+			Command::UserAction {
+				action, request, ..
+			} => {
+				let _ = self.apply_user_action(user_actions::Event::Written {
+					action,
+					request,
+					result: Err(auth::Failure::ProtocolAt(
+						"User action was not queued; try again",
+					)),
+				});
+			}
+			Command::CreatePost {
+				parent, request, ..
+			} => {
+				self.apply_post(parent, request, Err(auth::Failure::Capacity));
+			}
+			Command::Archives {
+				parent, request, ..
+			} => {
+				self.apply_archives(parent, request, Err(auth::Failure::Capacity));
+			}
+			Command::ThreadStarter {
+				thread, request, ..
+			} => {
+				self.apply_thread_starter(thread, request, Err(auth::Failure::Capacity));
+			}
+			Command::ThreadPreview {
+				thread, request, ..
+			} => {
+				self.apply_thread_preview(thread, request, Err(auth::Failure::Capacity));
+			}
+			Command::ForumSummaries { channels, request } => {
+				self.apply_forum_summaries(
+					request,
+					channels
+						.into_iter()
+						.map(|channel| (channel, Err(auth::Failure::Capacity)))
+						.collect(),
+				);
+			}
+			Command::ForumPosts {
+				parent, request, ..
+			} => {
+				self.apply_forum_posts(parent, request, Err(auth::Failure::Capacity));
+			}
+			Command::Search {
+				channel, request, ..
+			}
+			| Command::Pins {
+				channel, request, ..
+			} => {
+				self.apply_search(channel, request, Err(auth::Failure::Capacity));
+			}
+			Command::CancelSearch | Command::CancelGifs | Command::CancelProfile => {}
+			Command::Gifs { request, .. } => {
+				self.apply_gifs(request, Err(auth::Failure::Capacity));
+			}
+			Command::GifFavorites { request, .. } => {
+				self.apply_gif_favorites(request, Err(auth::Failure::Capacity));
+			}
+			Command::EmojiFrecency { request, .. } => {
+				self.apply_emoji_frecency(request, Err(auth::Failure::Capacity));
+			}
+			Command::Edit {
 				channel,
 				message,
 				request,
-				result: Err(auth::Failure::RateLimited),
-			});
-			self.read_state.status = Some((channel, "Work queue full; read marker was not sent"));
-			return;
-		}
-		if let Command::MarkGuildRead { guild, request } = command {
-			let _ = self.apply_read_state(read_state::Event::GuildAck {
+				..
+			} => {
+				self.apply_edit_result(channel, message, request, Err(auth::Failure::Capacity));
+			}
+			Command::Pin {
+				request,
+				channel,
+				message,
+				pinned,
+			} => {
+				self.apply(Envelope {
+					generation: self.generation,
+					event: Event::Pinned {
+						request,
+						channel,
+						message,
+						pinned,
+						result: Err(auth::Failure::Capacity),
+					},
+				});
+			}
+			Command::MarkRead {
+				channel,
+				message,
+				request,
+				..
+			} => {
+				let _ = self.apply_read_state(read_state::Event::Result {
+					channel,
+					message,
+					request,
+					result: Err(auth::Failure::RateLimited),
+				});
+				self.read_state.status =
+					Some((channel, "Work queue full; read marker was not sent"));
+			}
+			Command::MarkGuildRead { guild, request } => {
+				let _ = self.apply_read_state(read_state::Event::GuildAck {
+					guild,
+					request,
+					result: Err(auth::Failure::RateLimited),
+				});
+			}
+			Command::MarkAllRead { request, .. } => {
+				let _ = self.apply_read_state(read_state::Event::AllAck {
+					request,
+					acked: 0,
+					result: Err(auth::Failure::RateLimited),
+				});
+			}
+			Command::Reactions(command) => {
+				let event = match command {
+					reactions::Command::Read {
+						channel,
+						message,
+						request,
+					} => reactions::Event::Read {
+						channel,
+						message,
+						request,
+						result: Err(auth::Failure::RateLimited),
+					},
+					reactions::Command::Set {
+						channel,
+						message,
+						request,
+						..
+					} => reactions::Event::Written {
+						channel,
+						message,
+						request,
+						result: Err(auth::Failure::RateLimited),
+					},
+					reactions::Command::Users {
+						channel,
+						message,
+						emoji,
+						request,
+						..
+					} => reactions::Event::Users {
+						channel,
+						message,
+						emoji,
+						request,
+						result: Err(auth::Failure::RateLimited),
+					},
+				};
+				let _ = self.apply_reactions(event);
+				self.status = "Work queue full; reaction action was not sent";
+			}
+			Command::JoinInvite { request, .. } => {
+				self.apply_invite_join(
+					request,
+					Err(auth::Failure::ProtocolAt(
+						"Join was not sent · work queue full",
+					)),
+				);
+			}
+			Command::CreateGuild { sequence, .. } => {
+				self.apply_guild_created(
+					sequence,
+					Err(auth::Failure::ProtocolAt(
+						"Server creation was not queued; check Discord before retrying",
+					)),
+				);
+			}
+			Command::Invite { code } => {
+				self.apply_invite(code, Err(auth::Failure::Capacity));
+			}
+			Command::Profile {
+				user,
 				guild,
 				request,
-				result: Err(auth::Failure::RateLimited),
-			});
-			return;
-		}
-		if let Command::MarkAllRead { request, .. } = command {
-			let _ = self.apply_read_state(read_state::Event::AllAck {
+				..
+			} => {
+				self.apply_profile(user, guild, request, Err(auth::Failure::Capacity));
+			}
+			Command::StreamPreview {
+				guild,
+				channel,
+				user,
 				request,
-				acked: 0,
-				result: Err(auth::Failure::RateLimited),
-			});
-			return;
-		}
-		if let Command::Reactions(command) = command {
-			let event = match command {
-				reactions::Command::Read {
+			} => {
+				self.apply_stream_preview(
+					guild,
 					channel,
-					message,
+					user,
 					request,
-				} => reactions::Event::Read {
-					channel,
-					message,
-					request,
-					result: Err(auth::Failure::RateLimited),
-				},
-				reactions::Command::Set {
-					channel,
-					message,
-					request,
-					..
-				} => reactions::Event::Written {
-					channel,
-					message,
-					request,
-					result: Err(auth::Failure::RateLimited),
-				},
-				reactions::Command::Users {
-					channel,
-					message,
-					emoji,
-					request,
-					..
-				} => reactions::Event::Users {
-					channel,
-					message,
-					emoji,
-					request,
-					result: Err(auth::Failure::RateLimited),
-				},
-			};
-			let _ = self.apply_reactions(event);
-			self.status = "Work queue full; reaction action was not sent";
-			return;
-		}
-		if let Command::JoinInvite { request, .. } = command {
-			self.apply_invite_join(
-				request,
-				Err(auth::Failure::ProtocolAt(
-					"Join was not sent · work queue full",
-				)),
-			);
-			return;
-		}
-		if let Command::CreateGuild { sequence, .. } = command {
-			self.apply_guild_created(
-				sequence,
-				Err(auth::Failure::ProtocolAt(
-					"Server creation was not queued; check Discord before retrying",
-				)),
-			);
-			return;
-		}
-		if let Command::Invite { code } = command {
-			self.apply_invite(code, Err(auth::Failure::Capacity));
-			return;
-		}
-		if let Command::Profile {
-			user,
-			guild,
-			request,
-			..
-		} = command
-		{
-			self.apply_profile(user, guild, request, Err(auth::Failure::Capacity));
-			return;
-		}
-		if matches!(command, Command::CancelProfile) {
-			return;
-		}
-		if let Command::StreamPreview {
-			guild,
-			channel,
-			user,
-			request,
-		} = command
-		{
-			self.apply_stream_preview(guild, channel, user, request, Err(auth::Failure::Capacity));
-			return;
-		}
-
-		if let Command::Voice(control) = command {
-			match control {
+					Err(auth::Failure::Capacity),
+				);
+			}
+			Command::Voice(control) => match control {
 				voice::Command::RingRecipient {
 					channel, request, ..
 				} => self.apply_voice(voice::Event::RingFailed {
@@ -2626,71 +2707,68 @@ impl State {
 					}
 				}
 				_ => self.status = "Call control was not sent; local mute/hangup still applies",
+			},
+			Command::Members { .. } => {
+				self.invalidate_members();
 			}
-			return;
-		}
-		if matches!(&command, Command::Members { .. }) {
-			self.invalidate_members();
-			return;
-		}
-		if let Command::Prefetch(command) = command {
-			// The click that adopted a rejected preload fails as its own request would.
-			match *command {
-				Command::History {
-					channel, request, ..
-				} => {
-					if let preload::Arrival::Adopted(own, _) =
-						self.preload.conversations.arrived(request, false)
-					{
-						self.command_rejected(Command::History {
-							channel,
-							before: None,
-							after: None,
-							request: own,
-						});
+			Command::Prefetch(command) => {
+				// The click that adopted a rejected preload fails as its own request would.
+				match *command {
+					Command::History {
+						channel, request, ..
+					} => {
+						if let preload::Arrival::Adopted(own, _) =
+							self.preload.conversations.arrived(request, false)
+						{
+							self.command_rejected(Command::History {
+								channel,
+								before: None,
+								after: None,
+								request: own,
+							});
+						}
 					}
+					Command::Profile {
+						user,
+						guild,
+						request,
+						..
+					} => self.apply_profile(user, guild, request, Err(auth::Failure::Capacity)),
+					_ => {}
 				}
-				Command::Profile {
-					user,
-					guild,
-					request,
-					..
-				} => self.apply_profile(user, guild, request, Err(auth::Failure::Capacity)),
-				_ => {}
 			}
-			return;
-		}
-		if let Command::History {
-			channel, request, ..
-		} = &command
-		{
-			if self.selected != Some(*channel) || *request != self.request || !self.history_pending
-			{
-				return;
+			Command::History {
+				channel, request, ..
+			} => {
+				if self.selected != Some(channel)
+					|| request != self.request
+					|| !self.history_pending
+				{
+					return;
+				}
+				self.cancel_history();
+				self.status = "Work queue full; action was not sent";
+				self.freshness = Freshness::Stale;
 			}
-			self.cancel_history();
-			self.status = "Work queue full; action was not sent";
-			self.freshness = Freshness::Stale;
-			return;
+			Command::Send { nonce, .. }
+			| Command::VerifiedSend { nonce, .. }
+			| Command::VerifiedUpload { nonce, .. }
+			| Command::Forward { nonce, .. } => {
+				self.apply(Envelope {
+					generation: self.generation,
+					event: Event::SendResult {
+						nonce,
+						result: Err(auth::Failure::ProtocolAt(
+							"Work queue full; message was not sent",
+						)),
+					},
+				});
+			}
+			Command::Typing { .. } | Command::Delete { .. } | Command::SuppressEmbeds { .. } => {
+				self.status = "Work queue full; action was not sent";
+				self.freshness = Freshness::Stale;
+			}
 		}
-		if let Command::Send { nonce, .. }
-		| Command::VerifiedSend { nonce, .. }
-		| Command::VerifiedUpload { nonce, .. }
-		| Command::Forward { nonce, .. } = command
-		{
-			self.apply(Envelope {
-				generation: self.generation,
-				event: Event::SendResult {
-					nonce,
-					result: Err(auth::Failure::ProtocolAt(
-						"Work queue full; message was not sent",
-					)),
-				},
-			});
-			return;
-		}
-		self.status = "Work queue full; action was not sent";
-		self.freshness = Freshness::Stale;
 	}
 	/// Apply an incoming event envelope to update local state and reconciliation caches.
 	pub fn apply(&mut self, envelope: Envelope) {
@@ -2786,6 +2864,8 @@ impl State {
 			self.local_game_activity = Default::default();
 			self.invalidate_messaging_permissions(None);
 			self.interrupt_own_profile();
+			self.thread_previews.clear();
+			self.reset_thread_starter();
 		}
 		if let Event::Typing(signal) = &envelope.event {
 			self.observe_typing_at(
@@ -2911,6 +2991,11 @@ impl State {
 		self.timeline.set_preserve_deleted_messages(
 			self.preserve_deleted_messages || self.message_logger.enabled(),
 		);
+		let staged_patch_log = if let Event::Patch(patch) = &envelope.event {
+			self.prepare_message_patch_log(patch)
+		} else {
+			None
+		};
 		self.observe_message_logger(&envelope.event);
 		self.invalidate_resident_event(&envelope.event);
 		self.observe_channel_action(&envelope.event);
@@ -2974,9 +3059,7 @@ impl State {
 			_ => None,
 		};
 		let result = match envelope.event {
-			Event::Startup(_) => {
-				unreachable!("startup is applied atomically before ordinary events")
-			}
+			Event::Startup(_) => return,
 			Event::StartupWarnings(warnings) => {
 				self.startup_warnings.read_state |= warnings.read_state;
 				self.startup_warnings.notifications |= warnings.notifications;
@@ -2998,15 +3081,15 @@ impl State {
 				}
 				Ok(())
 			}
-			Event::GuildFolders(result) => {
-				self.apply_guild_folders(result);
+			Event::GuildFolders { request, result } => {
+				self.apply_guild_folders_response(request, result);
 				Ok(())
 			}
 			Event::AccountSettings { folders, .. } => {
 				self.folders_stale |= folders && self.guild_folders.is_some();
 				Ok(())
 			}
-			Event::Typing(_) => unreachable!("typing is handled before timeline invalidation"),
+			Event::Typing(_) => return,
 			Event::Permissions(mut event) => {
 				let known = |id: Id| self.guild(id).is_some();
 				match &mut event {
@@ -3221,7 +3304,10 @@ impl State {
 				self.observe_server_joined(guild.id);
 				if self.guild(guild.id).is_none() {
 					let capacity = self.guilds.capacity();
-					let mut bytes = self.navigation_bytes() + guild.bytes() - size_of::<Guild>();
+					let mut bytes = self
+						.navigation_bytes()
+						.saturating_add(guild.bytes())
+						.saturating_sub(size_of::<Guild>());
 					if guild.id.0 == 0
 						|| guild.name.len() > 512
 						|| self.guilds.len() + self.channels.len() >= MAX_NAV
@@ -3231,7 +3317,7 @@ impl State {
 						return;
 					}
 					self.guilds.insert(0, guild);
-					bytes += (self.guilds.capacity() - capacity) * size_of::<Guild>();
+					bytes += self.guilds.capacity().saturating_sub(capacity) * size_of::<Guild>();
 					if bytes + self.permissions.bytes() > model::account::MAX_BYTES {
 						self.guilds.remove(0);
 						self.guilds.shrink_to_fit();
@@ -3287,7 +3373,7 @@ impl State {
 						.map_or(0, custom_emoji_bytes);
 					let navigation_bytes = self.navigation_bytes();
 					if !valid_custom_emojis(&emojis)
-						|| navigation_bytes - previous
+						|| navigation_bytes.saturating_sub(previous)
 							+ custom_emoji_bytes(&emojis)
 							+ self.permissions.bytes()
 							> model::account::MAX_BYTES
@@ -3386,13 +3472,15 @@ impl State {
 				}
 				let old = self.channel_index(channel.id);
 				let capacity = self.channels.capacity();
-				let mut navigation_bytes =
-					self.navigation_bytes() - old.map_or(0, |index| self.channels[index].bytes())
-						+ channel.bytes() - if old.is_none() {
+				let mut navigation_bytes = self
+					.navigation_bytes()
+					.saturating_sub(old.map_or(0, |index| self.channels[index].bytes()))
+					.saturating_add(channel.bytes())
+					.saturating_sub(if old.is_none() {
 						size_of::<Channel>()
 					} else {
 						0
-					};
+					});
 				if channel.recipients.len() > 64
 					|| (old.is_none() && self.channels.len() + self.guilds.len() >= MAX_NAV)
 					|| navigation_bytes + self.permissions.bytes() > model::account::MAX_BYTES
@@ -3427,7 +3515,7 @@ impl State {
 						.insert(id, self.channels.len());
 					self.channels.push(channel);
 					navigation_bytes +=
-						(self.channels.capacity() - capacity) * size_of::<Channel>();
+						self.channels.capacity().saturating_sub(capacity) * size_of::<Channel>();
 					if navigation_bytes + self.permissions.bytes() > model::account::MAX_BYTES {
 						self.channels.pop();
 						self.channels.shrink_to_fit();
@@ -3605,9 +3693,7 @@ impl State {
 			Event::MemberPresence { .. }
 			| Event::DirectPresence(_)
 			| Event::SharedGuildPresence(_)
-			| Event::TypingSent(_) => {
-				unreachable!("presence handled before timeline revision")
-			}
+			| Event::TypingSent(_) => return,
 			Event::MemberSearch { request, result } => {
 				self.searched_members(request, result);
 				Ok(())
@@ -3638,8 +3724,8 @@ impl State {
 					}) || list.slot_bytes() > 256 * 1024
 					|| list.groups.len() > model::permissions::MAX_ROLES + 2;
 				if invalid {
-					if !ranges_left {
-						self.members.as_mut().unwrap().freshness = Freshness::Unavailable;
+					if !ranges_left && let Some(members) = self.members.as_mut() {
+						members.freshness = Freshness::Unavailable;
 					}
 				} else if ranges_left {
 					if list.freshness == Freshness::Fresh {
@@ -3694,8 +3780,9 @@ impl State {
 					return;
 				}
 				let permission_state = match prepared_permissions.map(Ok).unwrap_or_else(|| {
-					let spare_bytes = (guilds.capacity() - guilds.len()) * size_of::<Guild>()
-						+ (channels.capacity() - channels.len()) * size_of::<Channel>();
+					let spare_bytes = guilds.capacity().saturating_sub(guilds.len())
+						* size_of::<Guild>()
+						+ channels.capacity().saturating_sub(channels.len()) * size_of::<Channel>();
 					prepare_navigation(&user, &guilds, &channels, permissions, spare_bytes)
 				}) {
 					Ok(permissions) => permissions,
@@ -3712,7 +3799,7 @@ impl State {
 					current
 						.binary_search_by_key(&id, |channel| channel.id)
 						.ok()
-						.map(|index| current[index])
+						.and_then(|index| current.get(index).copied())
 				};
 				let mut removed: BTreeSet<_> = self
 					.channels
@@ -3769,6 +3856,7 @@ impl State {
 				self.permissions = permission_state;
 				self.archived_thread = None;
 				self.interrupt_gif_favorites();
+				self.interrupt_emoji_frecency();
 				self.auth = auth::AuthState::Authenticated;
 				self.gateway_connected = true;
 				self.status = if unavailable {
@@ -3997,12 +4085,24 @@ impl State {
 				if self.reactions.invalidated(p.id) {
 					p.reactions = Patch::Absent;
 				}
-				if self.selected == Some(p.channel)
-					&& self.can_view(p.channel)
-					&& self.freshness != Freshness::Unavailable
-				{
-					self.timeline.patch(p)
+				if self.selected == Some(p.channel) {
+					if self.can_view(p.channel) && self.freshness != Freshness::Unavailable {
+						let result = self.timeline.patch(p);
+						if result.is_ok()
+							&& let Some(staged) = staged_patch_log
+						{
+							self.commit_message_patch_log(staged);
+						}
+						result
+					} else {
+						Ok(())
+					}
 				} else {
+					if self.can_view(p.channel)
+						&& let Some(staged) = staged_patch_log
+					{
+						self.commit_message_patch_log(staged);
+					}
 					Ok(())
 				}
 			}
@@ -4012,6 +4112,7 @@ impl State {
 				self.forget_pending_replies(channel, &[id]);
 				// A card must never keep showing a reply that no longer exists.
 				self.thread_previews.forget(channel, &[id]);
+				self.forget_thread_starter(channel, &[id]);
 				if let Some(channel) = self
 					.channel_index(channel)
 					.and_then(|index| self.channels.get_mut(index))
@@ -4052,6 +4153,7 @@ impl State {
 			Event::DeleteBulk { channel, ids } => {
 				self.parked_replies.forget_targets(channel, &ids);
 				self.thread_previews.forget(channel, &ids);
+				self.forget_thread_starter(channel, &ids);
 				if ids.len() <= 100 {
 					for id in &ids {
 						self.read_state.activity.delete(channel, *id);
@@ -4195,6 +4297,7 @@ impl State {
 				self.member_search = Default::default();
 				self.cancel_message_actions();
 				self.cancel_all_actions();
+				self.interrupt_emoji_frecency();
 				self.read_state.cancel();
 				self.clear_profile();
 				// The voice socket is independent and a RESUME replays roster changes, so the call,
@@ -4219,6 +4322,9 @@ impl State {
 			Event::Resync | Event::PermissionsChanged => {
 				self.cancel_message_actions();
 				self.cancel_all_actions();
+				self.interrupt_emoji_frecency();
+				self.thread_previews.clear();
+				self.reset_thread_starter();
 				self.clear_direct_presences();
 				// Until the next READY, a missing record is unknown, not offline.
 				self.direct_presence_lossy = true;
@@ -4295,6 +4401,7 @@ impl State {
 			self.reconcile_notifications();
 			self.prune_resident();
 			self.prune_post_summaries();
+			self.prune_thread_previews();
 		}
 		if self.search.is_some() && !self.can_search() {
 			self.clear_search();
@@ -4336,11 +4443,15 @@ impl State {
 				&& !self.can_retain_channel_integrations(guild)
 				&& !self.can_open_audit_log_settings(guild)
 				&& !self.can_moderate_guild(guild)
+				&& !self.can_retain_active_admin_action(guild)
 			{
 				self.server_admin.reset();
 			} else {
 				if !self.can_open_emoji_settings(guild) {
 					self.server_admin.emojis = None;
+				}
+				if !self.can_open_sticker_settings(guild) {
+					self.server_admin.stickers = None;
 				}
 				if !self.can_open_member_settings(guild) {
 					self.server_admin.members = None;
@@ -4370,6 +4481,8 @@ impl State {
 	fn remove_channels(&mut self, removed: &BTreeSet<Id>) {
 		self.invalidate_navigation();
 		self.thread_info.retain(|id, _| !removed.contains(id));
+		self.thread_previews.forget_channels(removed);
+		self.forget_thread_starter_channels(removed);
 		for id in removed {
 			self.resident.remove(*id);
 		}
@@ -4432,16 +4545,20 @@ impl State {
 			self.application_commands.clear();
 			self.interrupt_stickers();
 			self.interrupt_gif_favorites();
+			self.interrupt_emoji_frecency();
 			self.invalidate_messaging_permissions(Some(failure));
 			self.interrupt_own_profile();
 			self.interrupt_badge_settings();
 			self.local_game_activity = Default::default();
 			self.cancel_message_actions();
-			if self.folders_pending {
+			if self.folders_pending || self.folders_request.is_some() {
+				self.folders_request = None;
 				self.folders_pending = false;
 				self.folders_error = Some(failure.label());
 			}
 			self.cancel_all_actions();
+			self.thread_previews.clear();
+			self.reset_thread_starter();
 			self.clear_direct_presences();
 			self.clear_cached_history();
 			self.clear_search();
@@ -4457,6 +4574,8 @@ impl State {
 		self.freshness = Freshness::Stale;
 	}
 	fn cancel_all_actions(&mut self) {
+		self.folders_request = None;
+		self.folders_pending = false;
 		self.cancel_user_action();
 		self.cancel_server_action();
 		self.cancel_channel_list();
@@ -4551,7 +4670,9 @@ impl Event {
 						+ commands
 							.iter()
 							.map(|command| {
-								command.bytes() - size_of::<model::application_commands::Command>()
+								command.bytes().saturating_sub(size_of::<
+									model::application_commands::Command,
+								>())
 							})
 							.sum::<usize>()
 				}),
@@ -4560,117 +4681,29 @@ impl Event {
 					.as_ref()
 					.map_or(0, model::messaging_permissions::Snapshot::bytes),
 				Self::InviteChallenge { challenge, .. } => challenge.bytes(),
-				Self::GroupAction(group_actions::Event::Written {
-					result: Ok(Some(patch)),
-					..
-				}) => [&patch.name, &patch.icon]
-					.into_iter()
-					.map(|p| match p {
-						Patch::Value(s) => s.capacity(),
-						_ => 0,
-					})
-					.sum(),
-				Self::ChannelAction(channel_actions::Event::Finished { result, .. }) => {
-					result.as_ref().map_or(0, channel_actions::Outcome::bytes)
+				Self::GroupAction(event) => {
+					event.bytes()
+						+ match event {
+							group_actions::Event::Written {
+								result: Ok(Some(patch)),
+								..
+							} => match &patch.tags {
+								Patch::Value(tags) => tags.bytes(),
+								_ => 0,
+							},
+							_ => 0,
+						}
 				}
+				Self::ChannelAction(event) => event.bytes(),
 				Self::Edited { result, .. } => result.as_ref().map_or(0, Message::bytes),
-				Self::ServerSettings(event) => {
-					event.result.as_ref().map_or(0, |value| {
-						size_of::<model::server_settings::Settings>() + value.heap_bytes()
-					}) + event.refreshed.as_ref().map_or(0, |value| {
-						size_of::<model::server_settings::Settings>() + value.heap_bytes()
-					})
-				}
+				Self::ServerSettings(event) => event.bytes(),
 				Self::Onboarding(event) => event.bytes(),
-				Self::ServerAdmin(event) => event
-					.result
-					.as_ref()
-					.map_or(0, model::server_admin::Result::bytes),
-				Self::GuildFolders(result) => result
+				Self::ServerAdmin(event) => event.bytes(),
+				Self::GuildFolders { result, .. } => result
 					.as_ref()
 					.map_or(0, model::guild_folders::Settings::heap_bytes),
-				Self::ServerAction(server_actions::Event::Written {
-					result: Ok(Some(code)),
-					..
-				}) => code.capacity(),
-				Self::ServerAction(server_actions::Event::InviteSent {
-					result: Ok(sent), ..
-				}) => sent.0.bytes() + sent.1.bytes(),
-				Self::UserAction(user_actions::Event::Friends(entries)) => {
-					entries.as_ref().map_or(0, |entries| {
-						entries.capacity() * size_of::<(User, String)>()
-							+ entries
-								.iter()
-								.map(|(u, n)| u.heap_bytes() + n.capacity())
-								.sum::<usize>()
-					})
-				}
-				Self::UserAction(user_actions::Event::DmOpened { result, .. }) => {
-					result.as_ref().map_or(0, |channel| channel.bytes())
-				}
-				Self::UserAction(user_actions::Event::GroupCreated {
-					recipients, result, ..
-				}) => {
-					recipients.capacity() * size_of::<Id>()
-						+ result.as_ref().map_or(0, |channel| channel.bytes())
-				}
-				Self::UserAction(user_actions::Event::Requests(entries)) => {
-					entries.as_ref().map_or(0, |e| {
-						e.capacity() * size_of::<(User, String, bool)>()
-							+ e.iter()
-								.map(|(u, n, _)| u.heap_bytes() + n.capacity())
-								.sum::<usize>()
-					})
-				}
-				Self::UserAction(user_actions::Event::Request { profile, .. }) => profile
-					.as_ref()
-					.map_or(0, |(u, n)| u.heap_bytes() + n.capacity()),
-				Self::UserAction(user_actions::Event::Written {
-					action: user_actions::Action::AddFriend { username },
-					..
-				}) => username.capacity(),
-				Self::UserAction(user_actions::Event::Written {
-					action:
-						user_actions::Action::Note { text, .. }
-						| user_actions::Action::Nickname { text, .. },
-					..
-				}) => text.capacity(),
-				Self::UserAction(user_actions::Event::NoteChanged { text, .. }) => text.capacity(),
-				Self::UserAction(user_actions::Event::NoteLoaded { result, .. }) => {
-					result.as_ref().map_or(0, String::capacity)
-				}
-				Self::UserAction(user_actions::Event::Nickname { text, .. }) => text.capacity(),
-				Self::UserAction(user_actions::Event::Nicknames(entries)) => {
-					entries.capacity() * size_of::<(Id, String)>()
-						+ entries
-							.iter()
-							.map(|(_, text)| text.capacity())
-							.sum::<usize>()
-				}
-				Self::UserAction(user_actions::Event::Friend { profile, .. }) => profile
-					.as_ref()
-					.map_or(0, |(u, n)| u.heap_bytes() + n.capacity()),
-				Self::UserAction(user_actions::Event::FriendProfile((u, n))) => {
-					u.heap_bytes() + n.capacity()
-				}
-				Self::UserAction(user_actions::Event::Challenge { challenge, .. }) => {
-					challenge.bytes()
-				}
-				Self::UserAction(user_actions::Event::Relationships(entries)) => entries
-					.as_ref()
-					.map_or(0, |e| e.capacity() * size_of::<(Id, bool)>()),
-				Self::UserAction(user_actions::Event::MessageRequests(entries)) => entries
-					.as_ref()
-					.map_or(0, |e| e.capacity() * size_of::<Id>()),
-				Self::UserAction(user_actions::Event::MessageRequest { .. }) => size_of::<Id>(),
-				Self::UserAction(user_actions::Event::MessageSpams(entries)) => entries
-					.as_ref()
-					.map_or(0, |e| e.capacity() * size_of::<Id>()),
-				Self::UserAction(user_actions::Event::MessageSpam { .. }) => size_of::<Id>(),
-				Self::UserAction(user_actions::Event::RequestSpams(entries)) => entries
-					.as_ref()
-					.map_or(0, |e| e.capacity() * size_of::<Id>()),
-				Self::UserAction(user_actions::Event::RequestSpam { .. }) => size_of::<Id>(),
+				Self::ServerAction(event) => event.bytes(),
+				Self::UserAction(event) => event.bytes(),
 				Self::Archives { result, .. } => {
 					result.as_ref().map_or(0, model::archives::Page::bytes)
 				}
@@ -4708,7 +4741,7 @@ impl Event {
 						favorites.capacity() * size_of::<model::Gif>()
 							+ favorites
 								.iter()
-								.map(|gif| gif.bytes() - size_of::<model::Gif>())
+								.map(|gif| gif.bytes().saturating_sub(size_of::<model::Gif>()))
 								.sum::<usize>()
 					}) + frequent_emoji.bytes()
 				}
@@ -4739,9 +4772,7 @@ impl Event {
 								+ users.iter().map(User::heap_bytes).sum::<usize>()
 						})
 				}
-				Self::ChannelList(channel_list::Event::Written { result, .. }) => {
-					result.as_ref().map_or(0, |write| write.bytes())
-				}
+				Self::ChannelList(event) => event.bytes(),
 				Self::FailureDetail(detail) => detail.len(),
 				Self::GuildJoined(guild) => guild.bytes(),
 				Self::Invite { code, result } => {
@@ -4791,7 +4822,10 @@ impl Event {
 							Patch::Value(s) => s.capacity(),
 							_ => 0,
 						})
-						.sum()
+						.sum::<usize>() + match &patch.tags {
+						Patch::Value(tags) => tags.bytes(),
+						_ => 0,
+					}
 				}
 				Self::Ready {
 					user,
@@ -4829,11 +4863,12 @@ impl Event {
 				Self::Members(list) => {
 					list.slots.capacity() * size_of::<Option<MemberSlot>>()
 						+ list.slot_bytes()
+						+ list.groups.capacity() * size_of::<(String, u64)>()
 						+ list
 							.groups
 							.iter()
 							.map(|(id, _)| id.capacity())
-							.sum::<usize>()
+							.sum::<usize>() + list.ranges.capacity() * size_of::<[usize; 2]>()
 				}
 				Self::RecipientAdded { user, .. } => user.heap_bytes(),
 				Self::History { messages, .. } => {
@@ -6987,5 +7022,115 @@ mod tests {
 			apply(&mut state, Event::Message(message(200)));
 			assert!(state.timeline.is_empty()); // queued live content cannot undo revocation
 		}
+	}
+
+	#[test]
+	fn focus_member_ranges_handles_u64_max_total_without_overflow() {
+		use model::permissions as p;
+		let user = message(1).author;
+		let mut state = State {
+			user: Some(user.clone()),
+			guilds: vec![Guild {
+				banner: None,
+				default_message_notifications: None,
+				stickers: None,
+				id: Id(10),
+				name: "Synthetic".into(),
+				icon: None,
+				emojis: None,
+			}],
+			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
+				nsfw: false,
+				id: Id(1),
+				guild: Some(Id(10)),
+				parent_id: None,
+				kind: 0,
+				position: 0,
+				name: "general".into(),
+				recipients: vec![],
+				last_message: None,
+				icon: None,
+				member_list_id: None,
+				tags: None,
+				message_count: None,
+			}],
+			selected: Some(Id(1)),
+			auth: auth::AuthState::Authenticated,
+			gateway_connected: true,
+			freshness: Freshness::Fresh,
+			..State::default()
+		};
+		state
+			.permissions
+			.replace(p::Snapshot {
+				guilds: vec![p::Guild {
+					id: Id(10),
+					owner: Some(user.id),
+					roles: Some(vec![p::Role {
+						id: Id(10),
+						name: "@everyone".into(),
+						color: 0,
+						secondary_color: None,
+						tertiary_color: None,
+						position: 0,
+						hoist: false,
+						managed: false,
+						bits: p::VIEW_CHANNEL,
+					}]),
+					member: Some(p::Member {
+						roles: vec![],
+						timeout_until: None,
+					}),
+				}],
+				channels: vec![p::Channel {
+					id: Id(1),
+					guild: Id(10),
+					overwrites: Some(vec![]),
+				}],
+			})
+			.unwrap();
+		assert!(state.member_list_id(&state.channels[0]).is_some());
+		state.members = Some(MemberList {
+			guild: Some(Id(10)),
+			channel: Id(1),
+			request: 1,
+			start: 0,
+			slots: vec![],
+			total: u64::MAX,
+			lazy: true,
+			freshness: Freshness::Fresh,
+			groups: vec![],
+			ranges: vec![[0, 99]],
+		});
+		let command = state.focus_member_ranges(usize::MAX, usize::MAX);
+		assert!(matches!(
+			command,
+			Some(Command::Members { ref ranges, .. })
+				if !ranges.is_empty() && ranges.iter().all(|[from, to]| from <= to)
+		));
+	}
+
+	#[test]
+	fn event_bytes_accounts_for_channel_patch_tags() {
+		let event = Event::ChannelChanged(ChannelPatch {
+			user_limit: Patch::Absent,
+			slowmode: Patch::Absent,
+			nsfw: Patch::Absent,
+			id: Id(1),
+			name: Patch::Absent,
+			icon: Patch::Absent,
+			last_message: Patch::Absent,
+			parent_id: Patch::Absent,
+			position: Patch::Absent,
+			kind: Patch::Absent,
+			message_count: Patch::Absent,
+			tags: Patch::Value(Box::new(model::forum::Tags {
+				applied: (1..=100_000).map(Id).collect(),
+				..Default::default()
+			})),
+		});
+		assert!(event.bytes() >= 100_000 * size_of::<Id>());
 	}
 }

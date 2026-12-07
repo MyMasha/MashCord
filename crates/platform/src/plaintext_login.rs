@@ -12,9 +12,11 @@ const MAX_TOKEN_BYTES: u64 = 2048;
 const MAX_ENTRIES: usize = 10; // Launch, eight remembered accounts and one incoming account.
 const MAX_MARKERS: usize = 64; // Bounded tombstones for native stores awaiting deletion.
 const MAX_FILES: usize = MAX_ENTRIES * 2 + MAX_MARKERS + 4;
+const MAX_CLEANUP_SCAN: usize = 4096;
 const ENC_PREFIX: &str = "MASHCORD_ENC_V1:";
 const VAULT_KEY_FILE: &str = ".vault.key";
 static CONFIG: Mutex<Option<PathBuf>> = Mutex::new(None);
+static IO_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn configure(directory: Option<PathBuf>) {
 	*CONFIG.lock().unwrap_or_else(PoisonError::into_inner) = directory;
@@ -54,21 +56,48 @@ fn entries(directory: &Path) -> Result<Vec<std::fs::DirEntry>, CredentialError> 
 }
 /// Interrupted temporary files never participate in restore and are removed before new IO.
 pub fn cleanup_temporary(directory: &Path) -> Result<(), CredentialError> {
-	for file in entries(directory)? {
+	let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+	cleanup_temporary_locked(directory)
+}
+fn cleanup_temporary_locked(directory: &Path) -> Result<(), CredentialError> {
+	if !private_directory(directory, false)? {
+		return Ok(());
+	}
+	let mut removed = false;
+	for (scanned, file) in std::fs::read_dir(directory)
+		.map_err(|_| CredentialError::Unavailable)?
+		.enumerate()
+	{
+		if scanned >= MAX_CLEANUP_SCAN {
+			break;
+		}
+		let file = file.map_err(|_| CredentialError::Unavailable)?;
 		let name = file.file_name();
-		let name = name.to_str().ok_or(CredentialError::Unavailable)?;
+		let Some(name) = name.to_str() else {
+			continue;
+		};
 		if name.starts_with(".pending-") || name.ends_with(".tmp") {
-			std::fs::remove_file(file.path()).map_err(|_| CredentialError::Unavailable)?;
+			match std::fs::remove_file(file.path()) {
+				Ok(()) => removed = true,
+				Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+				Err(_) => return Err(CredentialError::Unavailable),
+			}
 		}
 	}
-	sync_directory(directory)
+	if removed {
+		sync_directory(directory)
+	} else {
+		Ok(())
+	}
 }
 /// The committed roster bounds account authority state. Missing roster accounts
 /// cannot be restored without a new owner login, so their secret and marker can go.
 pub fn retain_accounts(directory: &Path, accounts: &[model::Id]) -> Result<(), CredentialError> {
+	let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
 	if accounts.len() > 19 {
 		return Err(CredentialError::Invalid);
 	}
+	cleanup_temporary_locked(directory)?;
 	for file in entries(directory)? {
 		let filename = file.file_name();
 		let filename = filename.to_str().ok_or(CredentialError::Unavailable)?;
@@ -80,12 +109,23 @@ pub fn retain_accounts(directory: &Path, accounts: &[model::Id]) -> Result<(), C
 			&& let Ok(id) = id.parse::<u64>()
 			&& !accounts.contains(&model::Id(id))
 		{
-			std::fs::remove_file(file.path()).map_err(|_| CredentialError::Unavailable)?;
+			match std::fs::remove_file(file.path()) {
+				Ok(()) => {}
+				Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+				Err(_) => return Err(CredentialError::Unavailable),
+			}
 		}
 	}
 	sync_directory(directory)
 }
 pub(crate) fn keyring_stale(directory: &Path, name: &str) -> Result<bool, CredentialError> {
+	let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+	keyring_stale_locked(directory, name)
+}
+fn keyring_stale_locked(directory: &Path, name: &str) -> Result<bool, CredentialError> {
+	if !valid_name(name) {
+		return Err(CredentialError::Invalid);
+	}
 	if !private_directory(directory, false)? {
 		return Ok(false);
 	}
@@ -97,7 +137,15 @@ pub(crate) fn keyring_stale(directory: &Path, name: &str) -> Result<bool, Creden
 	}
 }
 pub(crate) fn mark_stale(directory: &Path, name: &str) -> Result<(), CredentialError> {
+	let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+	mark_stale_locked(directory, name)
+}
+fn mark_stale_locked(directory: &Path, name: &str) -> Result<(), CredentialError> {
+	if !valid_name(name) {
+		return Err(CredentialError::Invalid);
+	}
 	private_directory(directory, true)?;
+	cleanup_temporary_locked(directory)?;
 	let mut names = std::collections::BTreeSet::new();
 	for file in entries(directory)? {
 		let filename = file.file_name();
@@ -110,40 +158,60 @@ pub(crate) fn mark_stale(directory: &Path, name: &str) -> Result<(), CredentialE
 	if !names.contains(name) && names.len() >= MAX_MARKERS {
 		return Err(CredentialError::Unavailable);
 	}
-	if !keyring_stale(directory, name)? {
+	if !keyring_stale_locked(directory, name)? {
 		atomic_write(directory, &marker(name), b"")?;
 	}
 	Ok(())
 }
 pub(crate) fn load(directory: &Path, name: &str) -> Result<Option<SessionSecret>, CredentialError> {
+	let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
 	if !valid_name(name) {
 		return Err(CredentialError::Invalid);
 	}
 	load_file(directory, name, name)
 }
+#[cfg(test)]
 pub(crate) fn save_encrypted_token(
 	directory: &Path,
 	name: &str,
 	secret: &SessionSecret,
 ) -> Result<(), CredentialError> {
+	let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
 	if !valid_name(name) || secret.expose().len() as u64 > MAX_TOKEN_BYTES {
 		return Err(CredentialError::Invalid);
 	}
 	private_directory(directory, true)?;
-	cleanup_temporary(directory)?;
+	cleanup_temporary_locked(directory)?;
+	let filename = enc_filename(name);
+	let existing = std::fs::symlink_metadata(directory.join(&filename)).is_ok();
+	let count = entries(directory)?
+		.into_iter()
+		.filter(|file| {
+			file.file_name()
+				.to_str()
+				.and_then(|n| n.strip_suffix(".enc"))
+				.is_some_and(valid_name)
+		})
+		.count();
+	if !existing && count >= MAX_ENTRIES {
+		return Err(CredentialError::Unavailable);
+	}
 	let encrypted = encrypt_payload(directory, name, secret.expose().as_bytes())?;
-	atomic_write(directory, &enc_filename(name), encrypted.as_bytes())
+	atomic_write(directory, &filename, encrypted.as_bytes())
 }
+#[cfg(test)]
 pub(crate) fn load_encrypted_token(
 	directory: &Path,
 	name: &str,
 ) -> Result<Option<SessionSecret>, CredentialError> {
+	let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
 	if !valid_name(name) {
 		return Err(CredentialError::Invalid);
 	}
 	load_file(directory, &enc_filename(name), name)
 }
 pub(crate) fn forget_encrypted_token(directory: &Path, name: &str) -> Result<(), CredentialError> {
+	let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
 	if !valid_name(name) {
 		return Err(CredentialError::Invalid);
 	}
@@ -182,6 +250,17 @@ fn load_file(
 		}
 	}
 	let file = std::fs::File::open(path).map_err(|_| CredentialError::Unavailable)?;
+	let opened = file.metadata().map_err(|_| CredentialError::Unavailable)?;
+	if !opened.is_file() || opened.len() > MAX_BYTES {
+		return Err(CredentialError::Invalid);
+	}
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::MetadataExt;
+		if opened.mode() & 0o077 != 0 || opened.nlink() != 1 {
+			return Err(CredentialError::Unavailable);
+		}
+	}
 	let mut value = Zeroizing::new(String::new());
 	file.take(MAX_BYTES + 1)
 		.read_to_string(&mut value)
@@ -190,7 +269,7 @@ fn load_file(
 		return Err(CredentialError::Invalid);
 	}
 	let trimmed = value.trim();
-	let decoded = if let Some(rest) = trimmed.strip_prefix(ENC_PREFIX) {
+	let mut decoded = if let Some(rest) = trimmed.strip_prefix(ENC_PREFIX) {
 		decrypt_payload(directory, aad_name, rest)?
 	} else {
 		if trimmed.len() as u64 > MAX_TOKEN_BYTES {
@@ -198,7 +277,7 @@ fn load_file(
 		}
 		Zeroizing::new(trimmed.to_owned())
 	};
-	SessionSecret::from_owner_input((*decoded).clone())
+	SessionSecret::from_owner_input(std::mem::take(&mut *decoded))
 		.map(Some)
 		.map_err(|_| CredentialError::Invalid)
 }
@@ -207,19 +286,20 @@ pub(crate) fn save(
 	name: &str,
 	secret: &SessionSecret,
 ) -> Result<(), CredentialError> {
+	let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
 	if !valid_name(name) || secret.expose().len() as u64 > MAX_TOKEN_BYTES {
 		return Err(CredentialError::Invalid);
 	}
-	cleanup_temporary(directory)?;
+	cleanup_temporary_locked(directory)?;
 	let secrets = entries(directory)?
 		.into_iter()
 		.filter(|file| file.file_name().to_str().is_some_and(valid_name))
 		.count();
-	if !directory.join(name).exists() && secrets >= MAX_ENTRIES {
+	if std::fs::symlink_metadata(directory.join(name)).is_err() && secrets >= MAX_ENTRIES {
 		return Err(CredentialError::Unavailable);
 	}
 	// Commit authority before the secret: an interrupted write must not restore an older account.
-	mark_stale(directory, name)?;
+	mark_stale_locked(directory, name)?;
 	let encrypted = encrypt_payload(directory, name, secret.expose().as_bytes())?;
 	atomic_write(directory, name, encrypted.as_bytes())?;
 	let _ = atomic_write(directory, &enc_filename(name), encrypted.as_bytes());
@@ -239,10 +319,20 @@ fn vault_key(directory: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>, Cred
 					return Err(CredentialError::Unavailable);
 				}
 			}
+			let file = std::fs::File::open(path).map_err(|_| CredentialError::Unavailable)?;
+			let opened = file.metadata().map_err(|_| CredentialError::Unavailable)?;
+			if !opened.is_file() || opened.len() != 64 {
+				return Err(CredentialError::Invalid);
+			}
+			#[cfg(unix)]
+			{
+				use std::os::unix::fs::MetadataExt;
+				if opened.mode() & 0o077 != 0 || opened.nlink() != 1 {
+					return Err(CredentialError::Unavailable);
+				}
+			}
 			let mut hex = Zeroizing::new(String::new());
-			std::fs::File::open(path)
-				.map_err(|_| CredentialError::Unavailable)?
-				.take(65)
+			file.take(65)
 				.read_to_string(&mut hex)
 				.map_err(|_| CredentialError::Invalid)?;
 			let bytes = Zeroizing::new(decode_hex(hex.trim())?);
@@ -265,7 +355,7 @@ fn vault_key(directory: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>, Cred
 	}
 }
 fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
-	let mut state = [
+	let mut state = Zeroizing::new([
 		0x6170_7865,
 		0x3320_646e,
 		0x7962_2d32,
@@ -282,8 +372,8 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
 		u32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]),
 		u32::from_le_bytes([nonce[4], nonce[5], nonce[6], nonce[7]]),
 		u32::from_le_bytes([nonce[8], nonce[9], nonce[10], nonce[11]]),
-	];
-	let initial = state;
+	]);
+	let initial = Zeroizing::new(*state);
 	fn qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
 		s[a] = s[a].wrapping_add(s[b]);
 		s[d] = (s[d] ^ s[a]).rotate_left(16);
@@ -314,7 +404,7 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
 fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], data: &[u8]) -> Vec<u8> {
 	let mut out = data.to_vec();
 	for (idx, chunk) in out.chunks_mut(64).enumerate() {
-		let block = chacha20_block(key, (idx as u32).wrapping_add(1), nonce);
+		let block = Zeroizing::new(chacha20_block(key, (idx as u32).wrapping_add(1), nonce));
 		for (b, k) in chunk.iter_mut().zip(block.iter()) {
 			*b ^= *k;
 		}
@@ -322,8 +412,8 @@ fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], data: &[u8]) -> Vec<u8> {
 	out
 }
 fn compute_mac(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 32] {
-	let auth_block = chacha20_block(key, 0, nonce);
-	let mut mac_key = [0_u8; 32];
+	let auth_block = Zeroizing::new(chacha20_block(key, 0, nonce));
+	let mut mac_key = Zeroizing::new([0_u8; 32]);
 	mac_key.copy_from_slice(&auth_block[..32]);
 	let mut acc = [0_u8; 32];
 	acc.copy_from_slice(&auth_block[32..64]);
@@ -339,7 +429,7 @@ fn compute_mac(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) 
 			}
 			let mut mix_nonce = [0_u8; 12];
 			mix_nonce.copy_from_slice(&acc[..12]);
-			let mixed = chacha20_block(&mac_key, counter, &mix_nonce);
+			let mixed = Zeroizing::new(chacha20_block(&mac_key, counter, &mix_nonce));
 			counter = counter.wrapping_add(1);
 			for (i, b) in acc.iter_mut().enumerate() {
 				*b ^= mixed[i] ^ mixed[i + 32];
@@ -347,7 +437,7 @@ fn compute_mac(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) 
 		}
 		let mut final_nonce = [0_u8; 12];
 		final_nonce.copy_from_slice(&acc[12..24]);
-		let mixed = chacha20_block(&mac_key, counter, &final_nonce);
+		let mixed = Zeroizing::new(chacha20_block(&mac_key, counter, &final_nonce));
 		for (i, b) in acc.iter_mut().enumerate() {
 			*b ^= mixed[i];
 		}
@@ -403,9 +493,14 @@ fn decrypt_payload(
 	if diff != 0 {
 		return Err(CredentialError::Invalid);
 	}
-	let plain = Zeroizing::new(chacha20_xor(&key, &nonce, &ciphertext));
-	let text = std::str::from_utf8(&plain).map_err(|_| CredentialError::Invalid)?;
-	Ok(Zeroizing::new(text.to_owned()))
+	let mut plain = Zeroizing::new(chacha20_xor(&key, &nonce, &ciphertext));
+	match String::from_utf8(std::mem::take(&mut *plain)) {
+		Ok(text) => Ok(Zeroizing::new(text)),
+		Err(error) => {
+			drop(Zeroizing::new(error.into_bytes()));
+			Err(CredentialError::Invalid)
+		}
+	}
 }
 fn encode_hex(bytes: &[u8]) -> String {
 	let mut out = String::with_capacity(bytes.len() * 2);
@@ -446,13 +541,14 @@ fn atomic_write(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), Creden
 /// Forget keeps the marker until the keyring confirms deletion, so unavailable OS stores
 /// cannot later resurrect a login. The marker contains no token.
 pub(crate) fn forget(directory: &Path, name: &str) -> Result<(), CredentialError> {
+	let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
 	if !valid_name(name) {
 		return Err(CredentialError::Invalid);
 	}
 	if !private_directory(directory, false)? {
 		return Ok(());
 	}
-	cleanup_temporary(directory)?;
+	cleanup_temporary_locked(directory)?;
 	let mut removed = false;
 	for path in [directory.join(enc_filename(name)), directory.join(name)] {
 		match std::fs::remove_file(path) {
@@ -468,17 +564,30 @@ pub(crate) fn forget(directory: &Path, name: &str) -> Result<(), CredentialError
 	}
 }
 pub(crate) fn keyring_current(directory: &Path, name: &str) -> Result<(), CredentialError> {
+	let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
 	if !valid_name(name) {
 		return Err(CredentialError::Invalid);
 	}
-	if private_directory(directory, false)? {
-		cleanup_temporary(directory)?;
-		let _ = std::fs::remove_file(directory.join(name));
+	if !private_directory(directory, false)? {
+		return Ok(());
 	}
-	match std::fs::remove_file(directory.join(marker(name))) {
-		Ok(()) => sync_directory(directory),
-		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-		Err(_) => Err(CredentialError::Unavailable),
+	cleanup_temporary_locked(directory)?;
+	let mut removed = false;
+	for path in [
+		directory.join(enc_filename(name)),
+		directory.join(name),
+		directory.join(marker(name)),
+	] {
+		match std::fs::remove_file(path) {
+			Ok(()) => removed = true,
+			Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+			Err(_) => return Err(CredentialError::Unavailable),
+		}
+	}
+	if removed {
+		sync_directory(directory)
+	} else {
+		Ok(())
 	}
 }
 fn sync_directory(directory: &Path) -> Result<(), CredentialError> {
@@ -611,5 +720,83 @@ mod tests {
 			save(&directory, crate::ACCOUNT, &secret),
 			Err(CredentialError::Unavailable)
 		);
+	}
+	#[test]
+	fn marker_operations_reject_invalid_names_and_encrypted_tokens_stay_bounded() {
+		let root = tempfile::tempdir().unwrap();
+		let directory = root.path().join("login");
+		let secret = SessionSecret::from_owner_input("SYNTHETIC_SAVED_LOGIN".into()).unwrap();
+		for invalid in ["../escape", "bad/name", "", "other"] {
+			assert_eq!(
+				keyring_stale(&directory, invalid),
+				Err(CredentialError::Invalid)
+			);
+			assert_eq!(
+				mark_stale(&directory, invalid),
+				Err(CredentialError::Invalid)
+			);
+		}
+		save_encrypted_token(&directory, crate::ACCOUNT, &secret).unwrap();
+		for id in 1..MAX_ENTRIES {
+			save_encrypted_token(&directory, &format!("{}.{id}", crate::ACCOUNT), &secret).unwrap();
+		}
+		assert_eq!(
+			save_encrypted_token(&directory, &format!("{}.99", crate::ACCOUNT), &secret),
+			Err(CredentialError::Unavailable)
+		);
+	}
+	#[test]
+	fn keyring_current_removes_encrypted_token_file() {
+		let root = tempfile::tempdir().unwrap();
+		let dir = root.path().join("login");
+		let secret = SessionSecret::from_owner_input("SYNTHETIC_SAVED_LOGIN".into()).unwrap();
+		save(&dir, crate::ACCOUNT, &secret).unwrap();
+		assert!(dir.join(enc_filename(crate::ACCOUNT)).exists());
+		keyring_current(&dir, crate::ACCOUNT).unwrap();
+		assert!(!dir.join(enc_filename(crate::ACCOUNT)).exists());
+		assert!(
+			load_encrypted_token(&dir, crate::ACCOUNT)
+				.unwrap()
+				.is_none()
+		);
+	}
+	#[test]
+	fn cleanup_temporary_and_forget_work_even_when_dir_reaches_max_files() {
+		let root = tempfile::tempdir().unwrap();
+		let dir = root.path().join("login");
+		let secret = SessionSecret::from_owner_input("SYNTHETIC_SAVED_LOGIN".into()).unwrap();
+		save(&dir, crate::ACCOUNT, &secret).unwrap();
+		for index in 0..MAX_FILES {
+			std::fs::write(dir.join(format!(".pending-crash-{index}")), b"SYNTHETIC").unwrap();
+		}
+		cleanup_temporary(&dir).unwrap();
+		assert!(!dir.join(".pending-crash-0").exists());
+		for index in 0..MAX_FILES {
+			std::fs::write(dir.join(format!(".pending-crash-{index}")), b"SYNTHETIC").unwrap();
+		}
+		forget(&dir, crate::ACCOUNT).unwrap();
+		assert!(!dir.join(crate::ACCOUNT).exists());
+		assert!(!dir.join(enc_filename(crate::ACCOUNT)).exists());
+		assert!(load(&dir, crate::ACCOUNT).unwrap().is_none());
+		assert!(
+			load_encrypted_token(&dir, crate::ACCOUNT)
+				.unwrap()
+				.is_none()
+		);
+	}
+	#[test]
+	fn mark_stale_and_retain_accounts_recover_when_dir_reaches_max_files() {
+		let root = tempfile::tempdir().unwrap();
+		let dir = root.path().join("login");
+		let secret = SessionSecret::from_owner_input("SYNTHETIC_SAVED_LOGIN".into()).unwrap();
+		save(&dir, crate::ACCOUNT, &secret).unwrap();
+		for index in 0..MAX_FILES {
+			std::fs::write(dir.join(format!(".pending-crash-{index}")), b"SYNTHETIC").unwrap();
+		}
+		assert!(mark_stale(&dir, crate::ACCOUNT).is_ok());
+		for index in 0..MAX_FILES {
+			std::fs::write(dir.join(format!(".pending-crash-{index}")), b"SYNTHETIC").unwrap();
+		}
+		assert!(retain_accounts(&dir, &[]).is_ok());
 	}
 }

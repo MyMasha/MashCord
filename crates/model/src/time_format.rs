@@ -26,10 +26,6 @@ impl serde::Serialize for TimeFormat {
 }
 impl<'de> serde::Deserialize<'de> for TimeFormat {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-		let value = <String as serde::Deserialize>::deserialize(deserializer)?;
-		Ok(Self::ALL
-			.into_iter()
-			.find(|candidate| candidate.key() == value)
-			.unwrap_or_default())
+		crate::validation::deserialize_keyed_enum(deserializer, &Self::ALL, Self::key)
 	}
 }

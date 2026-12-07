@@ -94,18 +94,32 @@ impl Playback {
 				)
 				.await?,
 			);
+			use std::borrow::Cow;
 			#[derive(Deserialize)]
 			struct Token<'a> {
-				access_token: &'a str,
+				#[serde(borrow)]
+				access_token: Cow<'a, str>,
 			}
-			let token: Token<'_> = serde_json::from_slice(&bytes).map_err(|_| Failure::Protocol)?;
+			impl Drop for Token<'_> {
+				fn drop(&mut self) {
+					if let Cow::Owned(value) = &mut self.access_token {
+						zeroize::Zeroize::zeroize(value);
+					}
+				}
+			}
+			let mut token: Token<'_> =
+				serde_json::from_slice(&bytes).map_err(|_| Failure::Protocol)?;
 			if token.access_token.is_empty()
 				|| token.access_token.len() > 8192
 				|| !token.access_token.bytes().all(|b| b.is_ascii_graphic())
 			{
 				return Err(Failure::Protocol);
 			}
-			self.token = Some(Zeroizing::new(token.access_token.to_owned()));
+			let owned = match std::mem::replace(&mut token.access_token, Cow::Borrowed("")) {
+				Cow::Borrowed(value) => value.to_owned(),
+				Cow::Owned(value) => value,
+			};
+			self.token = Some(Zeroizing::new(owned));
 			self.token_until = Instant::now() + Duration::from_secs(50 * 60);
 		}
 		let bearer = Zeroizing::new(format!(
@@ -164,7 +178,7 @@ impl Playback {
 			.transpose()
 			.map_err(|_| Failure::Network)?
 		{
-			if bytes.len() + chunk.len() > MAX_PLAYBACK_BYTES {
+			if bytes.len().saturating_add(chunk.len()) > MAX_PLAYBACK_BYTES {
 				return Err(Failure::Capacity);
 			}
 			bytes.extend_from_slice(&chunk);

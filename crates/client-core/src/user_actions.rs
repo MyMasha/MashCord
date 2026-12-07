@@ -1,8 +1,5 @@
 //! Explicit account actions; one pending write, never an automatic retry.
-use crate::{
-	Command, State,
-	auth::{AuthState, Failure},
-};
+use crate::{ActionLane, Command, InFlight, State, auth::Failure};
 use model::Id;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,6 +41,40 @@ fn replace_id_set(
 	}
 	*dest = next;
 	Ok(())
+}
+
+fn update_id_set(
+	dest: &mut BTreeSet<Id>,
+	id: Id,
+	present: bool,
+	exclusive: Option<&mut BTreeSet<Id>>,
+	capacity: &'static str,
+	invalid: &'static str,
+) -> Result<(), &'static str> {
+	if id.0 == 0 {
+		return Err(invalid);
+	}
+	if present {
+		if !dest.contains(&id) && dest.len() >= MAX_RELATIONSHIPS {
+			return Err(capacity);
+		}
+		if let Some(exclusive) = exclusive {
+			exclusive.remove(&id);
+		}
+		dest.insert(id);
+	} else {
+		dest.remove(&id);
+	}
+	Ok(())
+}
+
+fn is_dm_with(channel: &model::Channel, user: Id) -> bool {
+	channel.guild.is_none()
+		&& channel.kind == 1
+		&& matches!(
+			channel.recipients.as_slice(),
+			[recipient] if recipient.id == user && !recipient.webhook
+		)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -123,6 +154,22 @@ impl Action {
 			Self::Mute { muted: false, .. } => "Conversation notifications unmuted",
 			Self::MessageRequest { accept: true, .. } => "Message request accepted",
 			Self::MessageRequest { accept: false, .. } => "Message request ignored",
+		}
+	}
+	fn heap_bytes(&self) -> usize {
+		match self {
+			Self::AddFriend { username } => username.capacity(),
+			Self::Note { text, .. } | Self::Nickname { text, .. } => text.capacity(),
+			Self::CreateGroup { recipients } => recipients.capacity() * size_of::<Id>(),
+			Self::LoadNote(_)
+			| Self::ResolveFriend { .. }
+			| Self::ProfileFriend { .. }
+			| Self::OpenDm(_)
+			| Self::CloseDm(_)
+			| Self::Block { .. }
+			| Self::Ignore { .. }
+			| Self::Mute { .. }
+			| Self::MessageRequest { .. } => 0,
 		}
 	}
 }
@@ -234,21 +281,182 @@ pub enum Event {
 		challenge: Box<crate::captcha::Challenge>,
 	},
 }
+impl Event {
+	pub(crate) fn bytes(&self) -> usize {
+		match self {
+			Self::DmOpened { result, .. } => result.as_ref().map_or(0, |channel| channel.bytes()),
+			Self::GroupCreated {
+				recipients, result, ..
+			} => {
+				recipients.capacity() * size_of::<Id>()
+					+ result.as_ref().map_or(0, |channel| channel.bytes())
+			}
+			Self::NoteChanged { text, .. } | Self::Nickname { text, .. } => text.capacity(),
+			Self::NoteLoaded { result, .. } => result.as_ref().map_or(0, String::capacity),
+			Self::Nicknames(entries) => {
+				entries.capacity() * size_of::<(Id, String)>()
+					+ entries
+						.iter()
+						.map(|(_, text)| text.capacity())
+						.sum::<usize>()
+			}
+			Self::FriendsSince { entries, .. } => entries.capacity() * size_of::<(Id, i64)>(),
+			Self::Requests(entries) | Self::Restrictions(entries) => {
+				entries.as_ref().map_or(0, |entries| {
+					entries.capacity() * size_of::<(model::User, String, bool)>()
+						+ entries
+							.iter()
+							.map(|(u, n, _)| u.heap_bytes() + n.capacity())
+							.sum::<usize>()
+				})
+			}
+			Self::Request { profile, .. }
+			| Self::Friend { profile, .. }
+			| Self::Restriction { profile, .. } => profile
+				.as_ref()
+				.map_or(0, |(u, n)| u.heap_bytes() + n.capacity()),
+			Self::FriendProfile((u, n)) => u.heap_bytes() + n.capacity(),
+			Self::Friends(entries) => entries.as_ref().map_or(0, |entries| {
+				entries.capacity() * size_of::<(model::User, String)>()
+					+ entries
+						.iter()
+						.map(|(u, n)| u.heap_bytes() + n.capacity())
+						.sum::<usize>()
+			}),
+			Self::Relationships(entries) => entries
+				.as_ref()
+				.map_or(0, |entries| entries.capacity() * size_of::<(Id, bool)>()),
+			Self::Relationship { .. } => 0,
+			Self::MessageRequests(entries)
+			| Self::MessageSpams(entries)
+			| Self::RequestSpams(entries) => entries
+				.as_ref()
+				.map_or(0, |entries| entries.capacity() * size_of::<Id>()),
+			Self::MessageRequest { .. } | Self::MessageSpam { .. } | Self::RequestSpam { .. } => {
+				size_of::<Id>()
+			}
+			Self::Written { action, .. } => action.heap_bytes(),
+			Self::Challenge {
+				action, challenge, ..
+			} => action.heap_bytes() + challenge.bytes(),
+		}
+	}
+}
+
+trait TrackedEntry {
+	fn tracked_bytes(&self) -> usize;
+}
+impl TrackedEntry for (model::User, String) {
+	fn tracked_bytes(&self) -> usize {
+		self.0.heap_bytes() + self.1.capacity() + size_of::<Self>() + 64
+	}
+}
+impl TrackedEntry for (model::User, String, bool) {
+	fn tracked_bytes(&self) -> usize {
+		self.0.heap_bytes() + self.1.capacity() + size_of::<Self>() + 64
+	}
+}
+
+/// Byte- and count-bounded map keyed by `Id`, keeping heap byte accounting synchronized
+/// across every insertion, replacement, removal and clear.
+struct BoundedUserMap<V: TrackedEntry, const MAX_BYTES: usize> {
+	entries: BTreeMap<Id, V>,
+	bytes: usize,
+}
+impl<V: TrackedEntry, const MAX_BYTES: usize> Default for BoundedUserMap<V, MAX_BYTES> {
+	fn default() -> Self {
+		Self {
+			entries: BTreeMap::new(),
+			bytes: 0,
+		}
+	}
+}
+impl<V: TrackedEntry, const MAX_BYTES: usize> BoundedUserMap<V, MAX_BYTES> {
+	fn clear(&mut self) {
+		self.entries.clear();
+		self.bytes = 0;
+	}
+	fn take(&mut self) -> BTreeMap<Id, V> {
+		self.bytes = 0;
+		std::mem::take(&mut self.entries)
+	}
+	fn len(&self) -> usize {
+		self.entries.len()
+	}
+	fn contains_key(&self, user: &Id) -> bool {
+		self.entries.contains_key(user)
+	}
+	fn get(&self, user: &Id) -> Option<&V> {
+		self.entries.get(user)
+	}
+	fn get_mut(&mut self, user: &Id) -> Option<&mut V> {
+		self.entries.get_mut(user)
+	}
+	fn values(&self) -> std::collections::btree_map::Values<'_, Id, V> {
+		self.entries.values()
+	}
+	fn iter(&self) -> std::collections::btree_map::Iter<'_, Id, V> {
+		self.entries.iter()
+	}
+	fn remove(&mut self, user: &Id) -> Option<V> {
+		let removed = self.entries.remove(user)?;
+		self.bytes = self.bytes.saturating_sub(removed.tracked_bytes());
+		Some(removed)
+	}
+	fn try_insert(&mut self, user: Id, value: V) -> bool {
+		let old = self
+			.entries
+			.get(&user)
+			.map_or(0, TrackedEntry::tracked_bytes);
+		let new = value.tracked_bytes();
+		if (old == 0 && self.entries.len() >= MAX_RELATIONSHIPS)
+			|| self.bytes.saturating_sub(old).saturating_add(new) > MAX_BYTES
+		{
+			return false;
+		}
+		self.bytes = self.bytes.saturating_sub(old).saturating_add(new);
+		self.entries.insert(user, value);
+		true
+	}
+	fn within_snapshot_budget(entries: &[V], capacity: usize) -> bool {
+		if entries.len() > MAX_RELATIONSHIPS {
+			return false;
+		}
+		let spare = capacity
+			.saturating_sub(entries.len())
+			.saturating_mul(size_of::<V>());
+		entries
+			.iter()
+			.try_fold(spare, |acc, entry| acc.checked_add(entry.tracked_bytes()))
+			.is_some_and(|bytes| bytes <= MAX_BYTES)
+	}
+	/// Inserts a snapshot entry whose batch budget was pre-validated, rejecting duplicates or overflow.
+	fn insert_unique(&mut self, user: Id, value: V) -> bool {
+		let new = value.tracked_bytes();
+		if self.entries.contains_key(&user)
+			|| self.entries.len() >= MAX_RELATIONSHIPS
+			|| self.bytes.saturating_add(new) > MAX_BYTES
+		{
+			return false;
+		}
+		self.bytes = self.bytes.saturating_add(new);
+		self.entries.insert(user, value);
+		true
+	}
+}
+
 #[derive(Default)]
 pub struct Actions {
 	note: Option<(Id, String)>,
-	note_request: Option<(Id, u64, bool)>,
+	note_request: Option<InFlight<Id>>,
 	nicknames: BTreeMap<Id, String>,
 	friends_since: BTreeMap<Id, i64>,
-	requests: BTreeMap<Id, (model::User, String, bool)>,
-	requests_bytes: usize,
+	requests: BoundedUserMap<(model::User, String, bool), MAX_FRIEND_BYTES>,
 	requests_known: bool,
 	last_requested: Option<String>,
-	friends: BTreeMap<Id, (model::User, String)>,
-	friends_bytes: usize,
+	friends: BoundedUserMap<(model::User, String), MAX_FRIEND_BYTES>,
 	friends_known: bool,
-	restricted: BTreeMap<Id, (model::User, String, bool)>,
-	restricted_bytes: usize,
+	restricted: BoundedUserMap<(model::User, String, bool), MAX_RESTRICTED_BYTES>,
 	restricted_known: bool,
 	/// Committed status survives missing display profiles; bounded independently.
 	ignored: BTreeMap<Id, bool>,
@@ -258,8 +466,7 @@ pub struct Actions {
 	spam_requests: BTreeSet<Id>,
 	known: bool,
 	view: u64,
-	sequence: u64,
-	pending: Option<(Action, u64, bool)>,
+	lane: ActionLane<Action>,
 	challenge: Option<(std::time::Instant, crate::captcha::Challenge)>,
 	// Friendship is required only for the existing friend-only navigation callers.
 	dm_origin: Option<(Option<Id>, u64, bool)>,
@@ -269,131 +476,18 @@ pub struct Actions {
 	created_group: Option<Id>,
 	status: Option<&'static str>,
 }
-fn flagged_entry_bytes(entry: &(model::User, String, bool)) -> usize {
-	entry.0.heap_bytes() + entry.1.capacity() + size_of::<(Id, model::User, String, bool)>() + 64
-}
-fn friend_entry_bytes(entry: &(model::User, String)) -> usize {
-	entry.0.heap_bytes() + entry.1.capacity() + size_of::<(Id, model::User, String)>() + 64
-}
-fn remove_tracked<V>(
-	map: &mut BTreeMap<Id, V>,
-	bytes: &mut usize,
-	user: &Id,
-	size: fn(&V) -> usize,
-) -> Option<V> {
-	let removed = map.remove(user)?;
-	*bytes -= size(&removed);
-	Some(removed)
-}
-fn try_insert_tracked<V>(
-	map: &mut BTreeMap<Id, V>,
-	bytes: &mut usize,
-	user: Id,
-	value: V,
-	size: fn(&V) -> usize,
-	max_bytes: usize,
-) -> bool {
-	let old = map.get(&user).map_or(0, size);
-	let new = size(&value);
-	if (old == 0 && map.len() >= MAX_RELATIONSHIPS) || *bytes - old + new > max_bytes {
-		return false;
-	}
-	*bytes = *bytes - old + new;
-	map.insert(user, value);
-	true
-}
 impl Actions {
 	pub(crate) fn reset(&mut self) {
+		let mut lane = std::mem::take(&mut self.lane);
+		lane.reset();
 		*self = Self {
-			sequence: self.sequence,
+			lane,
 			view: self.view.wrapping_add(1),
 			..Self::default()
 		};
 	}
 	fn bump_view(&mut self) {
 		self.view = self.view.wrapping_add(1);
-	}
-	fn clear_requests(&mut self) {
-		self.requests.clear();
-		self.requests_bytes = 0;
-	}
-	fn remove_request(&mut self, user: &Id) -> Option<(model::User, String, bool)> {
-		remove_tracked(
-			&mut self.requests,
-			&mut self.requests_bytes,
-			user,
-			flagged_entry_bytes,
-		)
-	}
-	fn try_insert_request(
-		&mut self,
-		user: Id,
-		record: model::User,
-		name: String,
-		incoming: bool,
-	) -> bool {
-		try_insert_tracked(
-			&mut self.requests,
-			&mut self.requests_bytes,
-			user,
-			(record, name, incoming),
-			flagged_entry_bytes,
-			MAX_FRIEND_BYTES,
-		)
-	}
-	fn clear_friends(&mut self) {
-		self.friends.clear();
-		self.friends_bytes = 0;
-	}
-	fn take_friends(&mut self) -> BTreeMap<Id, (model::User, String)> {
-		self.friends_bytes = 0;
-		std::mem::take(&mut self.friends)
-	}
-	fn remove_friend_entry(&mut self, user: &Id) {
-		remove_tracked(
-			&mut self.friends,
-			&mut self.friends_bytes,
-			user,
-			friend_entry_bytes,
-		);
-	}
-	fn try_insert_friend(&mut self, user: Id, record: model::User, name: String) -> bool {
-		try_insert_tracked(
-			&mut self.friends,
-			&mut self.friends_bytes,
-			user,
-			(record, name),
-			friend_entry_bytes,
-			MAX_FRIEND_BYTES,
-		)
-	}
-	fn clear_restricted(&mut self) {
-		self.restricted.clear();
-		self.restricted_bytes = 0;
-	}
-	fn remove_restricted(&mut self, user: &Id) {
-		remove_tracked(
-			&mut self.restricted,
-			&mut self.restricted_bytes,
-			user,
-			flagged_entry_bytes,
-		);
-	}
-	fn try_insert_restricted(
-		&mut self,
-		user: Id,
-		record: model::User,
-		name: String,
-		ignored: bool,
-	) -> bool {
-		try_insert_tracked(
-			&mut self.restricted,
-			&mut self.restricted_bytes,
-			user,
-			(record, name, ignored),
-			flagged_entry_bytes,
-			MAX_RESTRICTED_BYTES,
-		)
 	}
 }
 impl State {
@@ -407,6 +501,12 @@ impl State {
 			.as_ref()
 			.filter(|(id, _)| *id == user)
 			.map(|(_, text)| text.as_str())
+	}
+	pub fn user_note_pending(&self, user: Id) -> bool {
+		self.user_actions
+			.note_request
+			.as_ref()
+			.is_some_and(|req| req.data == user)
 	}
 	pub fn friend_nickname(&self, user: Id) -> Option<&str> {
 		self.user_actions.nicknames.get(&user).map(String::as_str)
@@ -464,17 +564,21 @@ impl State {
 			|| self
 				.user_actions
 				.note_request
-				.is_some_and(|(id, _, _)| id == user)
-			|| (!self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected))
+				.as_ref()
+				.is_some_and(|flight| flight.data == user)
+			|| !self.is_online()
 		{
 			return None;
 		}
 		if self.user_note(user).is_none() {
 			self.user_actions.note = None;
 		}
-		self.user_actions.sequence = self.user_actions.sequence.wrapping_add(1);
-		let request = self.user_actions.sequence;
-		self.user_actions.note_request = Some((user, request, false));
+		let request = self.user_actions.lane.next_sequence();
+		self.user_actions.note_request = Some(InFlight {
+			request,
+			observed: false,
+			data: user,
+		});
 		Some(Command::UserAction {
 			action: Action::LoadNote(user),
 			request,
@@ -566,55 +670,36 @@ impl State {
 		self.user_actions.spam_directs.contains(&channel)
 	}
 	fn set_message_request(&mut self, channel: Id, pending: bool) -> Result<(), &'static str> {
-		if channel.0 == 0 {
-			return Err("Invalid message request");
-		}
-		if pending {
-			if !self.user_actions.message_requests.contains(&channel)
-				&& self.user_actions.message_requests.len() >= MAX_RELATIONSHIPS
-			{
-				return Err("Message requests exceed safe capacity");
-			}
-			self.user_actions.spam_directs.remove(&channel);
-			self.user_actions.message_requests.insert(channel);
-		} else {
-			self.user_actions.message_requests.remove(&channel);
-		}
+		update_id_set(
+			&mut self.user_actions.message_requests,
+			channel,
+			pending,
+			Some(&mut self.user_actions.spam_directs),
+			"Message requests exceed safe capacity",
+			"Invalid message request",
+		)?;
 		self.user_actions.bump_view();
 		Ok(())
 	}
 	fn set_spam_request(&mut self, user: Id, spam: bool) -> Result<(), &'static str> {
-		if user.0 == 0 {
-			return Err("Invalid friend request");
-		}
-		if spam {
-			if !self.user_actions.spam_requests.contains(&user)
-				&& self.user_actions.spam_requests.len() >= MAX_RELATIONSHIPS
-			{
-				return Err("Friend requests exceed safe capacity");
-			}
-			self.user_actions.spam_requests.insert(user);
-		} else {
-			self.user_actions.spam_requests.remove(&user);
-		}
-		Ok(())
+		update_id_set(
+			&mut self.user_actions.spam_requests,
+			user,
+			spam,
+			None,
+			"Friend requests exceed safe capacity",
+			"Invalid friend request",
+		)
 	}
 	fn set_spam_direct(&mut self, channel: Id, spam: bool) -> Result<(), &'static str> {
-		if channel.0 == 0 {
-			return Err("Invalid message request");
-		}
-		if spam {
-			if !self.user_actions.spam_directs.contains(&channel)
-				&& self.user_actions.spam_directs.len() >= MAX_RELATIONSHIPS
-			{
-				return Err("Message requests exceed safe capacity");
-			}
-			self.user_actions.message_requests.remove(&channel);
-			self.user_actions.spam_directs.insert(channel);
-		} else {
-			self.user_actions.spam_directs.remove(&channel);
-		}
-		Ok(())
+		update_id_set(
+			&mut self.user_actions.spam_directs,
+			channel,
+			spam,
+			Some(&mut self.user_actions.message_requests),
+			"Message requests exceed safe capacity",
+			"Invalid message request",
+		)
 	}
 	pub fn friend_requests_known(&self) -> bool {
 		self.user_actions.requests_known
@@ -683,21 +768,29 @@ impl State {
 		}
 		self.request_user_action(Action::ResolveFriend { user, accept })
 	}
+	fn set_user_action_status(&mut self, status: &'static str) {
+		self.user_actions.status = Some(status);
+		self.status = status;
+	}
 	/// The one pending account write that is waiting on a user-solved challenge.
 	pub fn account_challenge(&self) -> Option<(u64, &crate::captcha::Challenge)> {
-		let (action, request, _) = self.user_actions.pending.as_ref()?;
-		if !challengeable(action) {
+		let flight = self.user_actions.lane.pending()?;
+		if !challengeable(&flight.data) {
 			return None;
 		}
 		let (at, challenge) = self.user_actions.challenge.as_ref()?;
-		(at.elapsed() < crate::captcha::LIFETIME).then_some((*request, challenge))
+		(at.elapsed() < crate::captcha::LIFETIME).then_some((flight.request, challenge))
 	}
 	/// The user-visible flow for the pending account challenge.
 	pub(crate) fn account_verification(
 		&self,
 	) -> Option<(crate::captcha::Verification, &crate::captcha::Challenge)> {
 		let (request, challenge) = self.account_challenge()?;
-		let direct = matches!(self.user_actions.pending, Some((Action::OpenDm(_), _, _)));
+		let direct = self
+			.user_actions
+			.lane
+			.pending()
+			.is_some_and(|flight| matches!(flight.data, Action::OpenDm(_)));
 		Some((
 			if direct {
 				crate::captcha::Verification::Direct { request }
@@ -710,19 +803,22 @@ impl State {
 	/// Releases a challenged write that will not be resumed and reports why.
 	fn release_challenge(&mut self, cancelled: bool) {
 		self.user_actions.challenge = None;
-		let direct = matches!(self.user_actions.pending, Some((Action::OpenDm(_), _, _)));
-		self.user_actions.pending = None;
+		let direct = self
+			.user_actions
+			.lane
+			.cancel()
+			.is_some_and(|flight| matches!(flight.data, Action::OpenDm(_)));
 		if direct {
 			self.user_actions.dm_origin = None;
 			self.user_actions.opened_dm = None;
 		}
-		self.user_actions.status = Some(match (direct, cancelled) {
+		let status = match (direct, cancelled) {
 			(true, true) => "Verification cancelled; the conversation was not opened.",
 			(true, false) => "Verification expired; open the conversation again.",
 			(false, true) => "Verification cancelled; the friend request was not sent.",
 			(false, false) => "Verification expired; send the friend request again.",
-		});
-		self.status = self.user_actions.status.unwrap();
+		};
+		self.set_user_action_status(status);
 	}
 	/// Builds the one explicit retry that resumes a solved account challenge.
 	pub fn resume_account_challenge(
@@ -730,22 +826,15 @@ impl State {
 		request: u64,
 		solution: crate::captcha::Solution,
 	) -> Option<Command> {
-		if self.demo || !self.gateway_connected || self.auth != AuthState::Authenticated {
+		if !self.is_live_online() || self.account_challenge()?.0 != request {
 			return None;
 		}
-		if self.account_challenge()?.0 != request {
-			return None;
-		}
-		let action = match self.user_actions.pending.as_ref() {
-			Some((action, _, _)) => action.clone(),
-			_ => return None,
-		};
+		let action = self.user_actions.lane.pending()?.data.clone();
 		let target = challenge_target(&action)?;
 		let (at, challenge) = self.user_actions.challenge.take()?;
-		// The new identity makes a duplicated response to the first attempt stale.
-		self.user_actions.sequence = self.user_actions.sequence.wrapping_add(1);
-		let request = self.user_actions.sequence;
-		self.user_actions.pending = Some((action.clone(), request, false));
+		// The new identity makes a duplicated response to the first attempt stale
+		// while preserving whether a newer Gateway update already superseded confirmation.
+		let request = self.user_actions.lane.rotate_request()?;
 		Some(Command::UserAction {
 			action,
 			request,
@@ -800,30 +889,20 @@ impl State {
 	) -> Result<(), &'static str> {
 		self.user_actions.friends_known = false;
 		if let Some(entries) = entries {
-			if entries.len() > MAX_RELATIONSHIPS
-				|| entries.capacity() * size_of::<(model::User, String)>()
-					+ entries
-						.iter()
-						.map(|(u, n)| u.heap_bytes() + n.capacity() + 64)
-						.sum::<usize>()
-					> MAX_FRIEND_BYTES
-			{
+			if !BoundedUserMap::<_, MAX_FRIEND_BYTES>::within_snapshot_budget(
+				entries.as_slice(),
+				entries.capacity(),
+			) {
 				return Err("Friends exceed safe capacity");
 			}
 			for (user, name) in entries {
-				let entry = (user, name);
-				let entry_bytes = friend_entry_bytes(&entry);
-				if !valid_friend(&entry.0, &entry.1)
-					|| self
-						.user_actions
-						.friends
-						.insert(entry.0.id, entry)
-						.is_some()
+				let id = user.id;
+				if !valid_friend(&user, &name)
+					|| !self.user_actions.friends.insert_unique(id, (user, name))
 				{
-					self.user_actions.clear_friends();
+					self.user_actions.friends.clear();
 					return Err("Friends contain invalid or duplicate users");
 				}
-				self.user_actions.friends_bytes += entry_bytes;
 			}
 			self.user_actions.friends_known = true;
 		}
@@ -868,22 +947,25 @@ impl State {
 		match (blocked, ignored) {
 			(Some(true), _) | (_, Some(true)) => Some(true),
 			(Some(false), Some(false)) => {
-				let changing = matches!(&self.user_actions.pending,
-					Some((Action::Block {user: target, ..} | Action::Ignore {user: target, ..}, _, _)) if *target == user);
+				let changing = self.user_actions.lane.pending().is_some_and(|flight| {
+					matches!(
+						&flight.data,
+						Action::Block { user: target, .. } | Action::Ignore { user: target, .. }
+							if *target == user
+					)
+				});
 				(!changing).then_some(false)
 			}
 			_ => None,
 		}
 	}
 	pub fn user_blocked(&self, user: Id) -> Option<bool> {
-		if let Some((
-			Action::Block {
+		if let Some(flight) = self.user_actions.lane.pending()
+			&& !flight.observed
+			&& let Action::Block {
 				user: target,
 				blocked,
-			},
-			_,
-			false,
-		)) = &self.user_actions.pending
+			} = &flight.data
 			&& *target == user
 		{
 			return Some(*blocked);
@@ -896,14 +978,12 @@ impl State {
 	}
 	/// Whether the user is ignored, including an optimistic pending toggle; `None` while unknown.
 	pub fn user_ignored(&self, user: Id) -> Option<bool> {
-		if let Some((
-			Action::Ignore {
+		if let Some(flight) = self.user_actions.lane.pending()
+			&& !flight.observed
+			&& let Action::Ignore {
 				user: target,
 				ignored,
-			},
-			_,
-			false,
-		)) = &self.user_actions.pending
+			} = &flight.data
 			&& *target == user
 		{
 			return Some(*ignored);
@@ -935,20 +1015,20 @@ impl State {
 		Ok(())
 	}
 	pub(crate) fn pending_dm_muted(&self, channel: Id) -> Option<bool> {
-		match &self.user_actions.pending {
-			Some((
-				Action::Mute {
-					channel: target,
-					muted,
-				},
-				_,
-				false,
-			)) if *target == channel => Some(*muted),
+		let flight = self.user_actions.lane.pending()?;
+		if flight.observed {
+			return None;
+		}
+		match &flight.data {
+			Action::Mute {
+				channel: target,
+				muted,
+			} if *target == channel => Some(*muted),
 			_ => None,
 		}
 	}
 	pub fn user_action_pending(&self) -> bool {
-		self.user_actions.pending.is_some()
+		self.user_actions.lane.is_pending()
 	}
 	pub fn user_action_status(&self) -> Option<&'static str> {
 		self.user_actions.status
@@ -987,18 +1067,12 @@ impl State {
 			&& self.user.as_ref().is_some_and(|owner| owner.id != user)
 			&& self.user_blocked(user) == Some(false)
 			&& (!friend_only || self.friend(user).is_some())
-			&& (self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected))
+			&& self.is_online()
 	}
 	fn existing_dm(&self, user: Id) -> Option<Id> {
 		self.channels
 			.iter()
-			.find(|channel| {
-				channel.guild.is_none()
-					&& channel.kind == 1
-					&& channel.recipients.len() == 1
-					&& channel.recipients[0].id == user
-					&& !channel.recipients[0].webhook
-			})
+			.find(|channel| is_dm_with(channel, user))
 			.map(|channel| channel.id)
 	}
 	/// Opens a direct message with two to nine other friends, the most a group DM holds.
@@ -1015,9 +1089,7 @@ impl State {
 				.iter()
 				.any(|user| self.friend(*user).is_none() || !self.dm_target_allowed(*user, true))
 		{
-			self.user_actions.status =
-				Some("Choose between two and nine friends for a group message");
-			self.status = self.user_actions.status.unwrap();
+			self.set_user_action_status("Choose between two and nine friends for a group message");
 			return None;
 		}
 		people.sort_unstable_by_key(|user| user.0);
@@ -1071,13 +1143,10 @@ impl State {
 		let (selected, request, friend_only) = self.user_actions.dm_origin.take()?;
 		if (selected, request) != (self.selected, self.request)
 			|| !self.dm_target_allowed(user, friend_only)
-			|| self.channel(channel).is_none_or(|known| {
-				known.guild.is_some()
-					|| known.kind != 1
-					|| known.recipients.len() != 1
-					|| known.recipients[0].id != user
-					|| known.recipients[0].webhook
-			}) {
+			|| self
+				.channel(channel)
+				.is_none_or(|known| !is_dm_with(known, user))
+		{
 			return None;
 		}
 		self.select(channel)
@@ -1086,17 +1155,10 @@ impl State {
 		if !self.is_one_to_one_dm(channel) {
 			return None;
 		}
-		if self.server_invite_pending()
-			|| self.pending.iter().any(|p| p.channel == channel)
-			|| self
-				.voice
-				.active
-				.as_ref()
-				.is_some_and(|call| call.channel == channel)
-		{
-			self.user_actions.status =
-				Some("Finish pending messages and leave the call before closing this DM");
-			self.status = self.user_actions.status.unwrap();
+		if self.server_invite_pending() || self.channel_has_active_work(channel) {
+			self.set_user_action_status(
+				"Finish pending messages and leave the call before closing this DM",
+			);
 			return None;
 		}
 		self.request_user_action(Action::CloseDm(channel))
@@ -1135,14 +1197,11 @@ impl State {
 		if self.user_action_pending() {
 			return None;
 		}
-		if !self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected) {
-			self.user_actions.status = Some("User actions unavailable while disconnected");
-			self.status = self.user_actions.status.unwrap();
+		if !self.is_online() {
+			self.set_user_action_status("User actions unavailable while disconnected");
 			return None;
 		}
-		self.user_actions.sequence = self.user_actions.sequence.wrapping_add(1);
-		let request = self.user_actions.sequence;
-		self.user_actions.pending = Some((action.clone(), request, false));
+		let request = self.user_actions.lane.start(action.clone());
 		if matches!(action, Action::Block { .. }) {
 			self.user_actions.bump_view();
 		}
@@ -1161,8 +1220,8 @@ impl State {
 		self.user_actions.group_origin = None;
 		self.user_actions.created_group = None;
 		self.user_actions.challenge = None;
-		if let Some((action, _, _)) = self.user_actions.pending.take() {
-			if matches!(action, Action::Block { .. }) {
+		if let Some(flight) = self.user_actions.lane.cancel() {
+			if matches!(flight.data, Action::Block { .. }) {
 				self.user_actions.bump_view();
 			}
 			self.user_actions.status =
@@ -1170,22 +1229,21 @@ impl State {
 		}
 	}
 	pub(crate) fn observe_dm_reopened(&mut self, channel: Id) {
-		if let Some((Action::CloseDm(target), _, observed)) = &mut self.user_actions.pending
-			&& *target == channel
-		{
-			*observed = true;
-		}
+		self.user_actions
+			.lane
+			.observe_if(|action| matches!(action, Action::CloseDm(target) if *target == channel));
 	}
 	pub(crate) fn observe_dm_settings(&mut self, event: &crate::notifications::Event) {
-		if let Some((Action::Mute { .. }, _, observed)) = &mut self.user_actions.pending {
-			*observed |= match event {
-				crate::notifications::Event::Invalidate => true,
-				crate::notifications::Event::Settings { entries, replace } => {
-					*replace || entries.iter().any(|s| s.guild.is_none())
+		self.user_actions.lane.observe_if(|action| {
+			matches!(action, Action::Mute { .. })
+				&& match event {
+					crate::notifications::Event::Invalidate => true,
+					crate::notifications::Event::Settings { entries, replace } => {
+						*replace || entries.iter().any(|s| s.guild.is_none())
+					}
+					_ => false,
 				}
-				_ => false,
-			};
-		}
+		});
 	}
 	/// Applies one account-action event to relationship and challenge state.
 	pub(crate) fn apply_user_action(&mut self, event: Event) -> Result<(), &'static str> {
@@ -1208,24 +1266,20 @@ impl State {
 				request,
 				result,
 			} => {
-				if !matches!(&self.user_actions.pending, Some((Action::OpenDm(id), sequence, _)) if *id == user && *sequence == request)
-				{
+				if !self.user_actions.lane.pending().is_some_and(|flight| {
+					flight.request == request
+						&& matches!(flight.data, Action::OpenDm(id) if id == user)
+				}) {
 					return Ok(());
 				}
 				let result = result.and_then(|channel| {
 					if channel.id.0 == 0
-						|| channel.guild.is_some()
-						|| channel.kind != 1
-						|| channel.recipients.len() != 1
-						|| channel.recipients[0].id != user
-						|| channel.recipients[0].webhook
+						|| !is_dm_with(&channel, user)
 						|| channel.bytes() > 64 * 1024
-						|| self.channel(channel.id).is_some_and(|known| {
-							known.guild.is_some()
-								|| known.kind != 1 || known.recipients.len() != 1
-								|| known.recipients[0].id != user
-								|| known.recipients[0].webhook
-						}) {
+						|| self
+							.channel(channel.id)
+							.is_some_and(|known| !is_dm_with(known, user))
+					{
 						Err(Failure::Ambiguous)
 					} else if self
 						.user_actions
@@ -1248,7 +1302,8 @@ impl State {
 						});
 					}
 				};
-				self.user_actions.pending = None;
+				self.user_actions.lane.cancel();
+				self.user_actions.challenge = None;
 				let id = channel.id;
 				// Preserve newer Gateway metadata; otherwise use the normal navigation bounds.
 				if self.channel(id).is_none() {
@@ -1268,11 +1323,13 @@ impl State {
 				recipients,
 				result,
 			} => {
-				if !matches!(
-					&self.user_actions.pending,
-					Some((Action::CreateGroup { recipients: sent }, sequence, _))
-						if *sent == recipients && *sequence == request
-				) {
+				if !self.user_actions.lane.pending().is_some_and(|flight| {
+					flight.request == request
+						&& matches!(
+							&flight.data,
+							Action::CreateGroup { recipients: sent } if *sent == recipients
+						)
+				}) {
 					return Ok(());
 				}
 				let result = result.and_then(|channel| {
@@ -1305,7 +1362,7 @@ impl State {
 						});
 					}
 				};
-				self.user_actions.pending = None;
+				self.user_actions.lane.cancel();
 				let id = channel.id;
 				if self.channel(id).is_none() {
 					self.apply(crate::Envelope {
@@ -1324,17 +1381,16 @@ impl State {
 					return Err("Invalid note");
 				}
 				let mut active = self.user_note(user).is_some();
-				if let Some((target, _, observed)) = &mut self.user_actions.note_request
-					&& *target == user
+				if let Some(flight) = &mut self.user_actions.note_request
+					&& flight.data == user
 				{
-					*observed = true;
+					flight.observed = true;
 					active = true;
 				}
-				if let Some((Action::Note { user: target, .. }, _, observed)) =
-					&mut self.user_actions.pending
-					&& *target == user
+				if let Some(flight) = self.user_actions.lane.pending_mut()
+					&& matches!(flight.data, Action::Note { user: target, .. } if target == user)
 				{
-					*observed = true;
+					flight.observed = true;
 					active = true;
 				}
 				if active {
@@ -1347,15 +1403,15 @@ impl State {
 				request,
 				result,
 			} => {
-				let Some((target, sequence, observed)) = self.user_actions.note_request else {
+				let Some(flight) = self
+					.user_actions
+					.note_request
+					.take_if(|flight| flight.data == user && flight.request == request)
+				else {
 					return Ok(());
 				};
-				if target != user || sequence != request {
-					return Ok(());
-				}
-				self.user_actions.note_request = None;
 				match result {
-					Ok(mut text) if valid_personal_text(&text, false) && !observed => {
+					Ok(mut text) if valid_personal_text(&text, false) && !flight.observed => {
 						text.shrink_to_fit();
 						self.user_actions.note = Some((user, text));
 					}
@@ -1385,6 +1441,9 @@ impl State {
 				{
 					return Err("Invalid friend nicknames");
 				}
+				self.user_actions
+					.lane
+					.observe_if(|action| matches!(action, Action::Nickname { .. }));
 				self.user_actions.nicknames.clear();
 				for (user, text) in entries {
 					self.apply_user_action(Event::Nickname { user, text })?;
@@ -1394,12 +1453,9 @@ impl State {
 				if user.0 == 0 || !valid_personal_text(&text, true) {
 					return Err("Invalid friend nickname");
 				}
-				if let Some((Action::Nickname { user: target, .. }, _, observed)) =
-					&mut self.user_actions.pending
-					&& *target == user
-				{
-					*observed = true;
-				}
+				self.user_actions.lane.observe_if(
+					|action| matches!(action, Action::Nickname { user: target, .. } if *target == user),
+				);
 				if text.is_empty() || !self.user_actions.friends.contains_key(&user) {
 					self.user_actions.nicknames.remove(&user);
 				} else {
@@ -1414,32 +1470,36 @@ impl State {
 				}
 			}
 			Event::Requests(entries) => {
-				if let Some((Action::ProfileFriend { .. }, _, observed)) =
-					&mut self.user_actions.pending
-				{
-					*observed = true;
-				}
-				self.user_actions.clear_requests();
+				self.user_actions
+					.lane
+					.observe_if(|action| matches!(action, Action::ProfileFriend { .. }));
+				self.user_actions.requests.clear();
 				self.user_actions.requests_known = false;
 				if let Some(entries) = entries {
-					if entries.len() > MAX_RELATIONSHIPS
-						|| entries.capacity() * size_of::<(model::User, String, bool)>()
-							+ entries
-								.iter()
-								.map(|(u, n, _)| u.heap_bytes() + n.capacity() + 64)
-								.sum::<usize>() > MAX_FRIEND_BYTES
-					{
+					if !BoundedUserMap::<_, MAX_FRIEND_BYTES>::within_snapshot_budget(
+						entries.as_slice(),
+						entries.capacity(),
+					) {
 						return Err("Friend requests exceed safe capacity");
 					}
-					for (user, name, incoming) in entries {
-						if self.user_actions.requests.contains_key(&user.id) {
+					let mut seen = BTreeSet::new();
+					for (user, name, _) in &entries {
+						if !valid_friend(user, name) {
+							return Err("Invalid friend request profile");
+						}
+						if !seen.insert(user.id) {
 							return Err("Duplicate friend request");
 						}
-						self.apply_user_action(Event::Request {
+					}
+					for (user, name, incoming) in entries {
+						if let Err(err) = self.apply_user_action(Event::Request {
 							user: user.id,
 							incoming: Some(incoming),
 							profile: Some((user, name)),
-						})?;
+						}) {
+							self.user_actions.requests.clear();
+							return Err(err);
+						}
 					}
 					self.user_actions.requests_known = true;
 				}
@@ -1452,16 +1512,14 @@ impl State {
 				if user.0 == 0 {
 					return Err("Invalid friend request");
 				}
-				if let Some((
-					Action::ResolveFriend { user: target, .. }
-					| Action::ProfileFriend { user: target, .. },
-					_,
-					observed,
-				)) = &mut self.user_actions.pending
-					&& *target == user
-				{
-					*observed = true;
-				}
+				self.user_actions.lane.observe_if(|action| {
+					matches!(
+						action,
+						Action::ResolveFriend { user: target, .. }
+							| Action::ProfileFriend { user: target, .. }
+							if *target == user
+					)
+				});
 				if let Some(incoming) = incoming {
 					let profile = profile.or_else(|| {
 						(!self.user_actions.requests.contains_key(&user)).then(|| {
@@ -1486,7 +1544,8 @@ impl State {
 						}
 						if !self
 							.user_actions
-							.try_insert_request(user, record, name, incoming)
+							.requests
+							.try_insert(user, (record, name, incoming))
 						{
 							return Err("Friend requests exceed safe capacity");
 						}
@@ -1495,7 +1554,7 @@ impl State {
 					}
 				} else {
 					self.user_actions.spam_requests.remove(&user);
-					if let Some((_, name, _)) = self.user_actions.remove_request(&user)
+					if let Some((_, name, _)) = self.user_actions.requests.remove(&user)
 						&& self.user_actions.last_requested.as_deref() == Some(&name)
 					{
 						self.user_actions.last_requested = None;
@@ -1505,9 +1564,9 @@ impl State {
 			Event::FriendProfile(profile) => {
 				let saved_observed = self
 					.user_actions
-					.pending
-					.as_ref()
-					.map(|(_, _, observed)| *observed);
+					.lane
+					.pending()
+					.map(|flight| flight.observed);
 				let user = profile.0.id;
 				let is_friend = self.user_actions.friends.contains_key(&user);
 				let restricted_ignored = self
@@ -1540,26 +1599,31 @@ impl State {
 						profile: Some(profile),
 					});
 				}
-				if let (Some(was), Some((_, _, observed))) =
-					(saved_observed, &mut self.user_actions.pending)
+				if let (Some(was), Some(flight)) =
+					(saved_observed, self.user_actions.lane.pending_mut())
 				{
-					*observed = was;
+					flight.observed = was;
 				}
 				return result;
 			}
 			Event::Friends(entries) => {
-				if let Some((Action::ProfileFriend { .. }, _, observed)) =
-					&mut self.user_actions.pending
-				{
-					*observed = true;
-				}
+				self.user_actions.lane.observe_if(|action| {
+					matches!(
+						action,
+						Action::ProfileFriend { .. } | Action::ResolveFriend { .. }
+					)
+				});
 				// Profile Privacy depends on friendship: drop cached profiles of anyone the
 				// snapshot adds or removes, including when it is rejected or unknown.
-				let previous = self.user_actions.take_friends();
+				let previous = self.user_actions.friends.take();
 				let result = self.replace_friends(entries);
 				let friends = &self.user_actions.friends;
 				let changed = |user: &Id| previous.contains_key(user) != friends.contains_key(user);
-				if previous.keys().chain(friends.keys()).any(changed) {
+				if previous
+					.keys()
+					.chain(friends.iter().map(|(id, _)| id))
+					.any(changed)
+				{
 					// A profile preload in flight may carry the old friendship's view.
 					self.preload.profiles.touch(None);
 				}
@@ -1588,12 +1652,14 @@ impl State {
 					self.preload.profiles.touch(None);
 					self.refresh_open_profile(user);
 				}
-				if let Some((Action::ProfileFriend { user: target, .. }, _, observed)) =
-					&mut self.user_actions.pending
-					&& *target == user
-				{
-					*observed = true;
-				}
+				self.user_actions.lane.observe_if(|action| {
+					matches!(
+						action,
+						Action::ProfileFriend { user: target, .. }
+							| Action::ResolveFriend { user: target, .. }
+							if *target == user
+					)
+				});
 				let profile = profile.or_else(|| {
 					self.user_actions
 						.requests
@@ -1601,53 +1667,47 @@ impl State {
 						.map(|(u, n, _)| (u.clone(), n.clone()))
 				});
 				if !friend {
-					if let Some((Action::Nickname { user: target, .. }, _, observed)) =
-						&mut self.user_actions.pending
-						&& *target == user
-					{
-						*observed = true;
-					}
-					self.user_actions.remove_friend_entry(&user);
+					self.user_actions.lane.observe_if(
+						|action| matches!(action, Action::Nickname { user: target, .. } if *target == user),
+					);
+					self.user_actions.friends.remove(&user);
 					self.user_actions.nicknames.remove(&user);
 					self.user_actions.friends_since.remove(&user);
 				} else if let Some((record, name)) = profile {
 					if user != record.id || !valid_friend(&record, &name) {
 						return Err("Invalid friend update");
 					}
-					if !self.user_actions.try_insert_friend(user, record, name) {
+					if !self.user_actions.friends.try_insert(user, (record, name)) {
 						return Err("Friends exceed safe capacity");
 					}
 				}
 			}
 			Event::Restrictions(entries) => {
-				self.user_actions.clear_restricted();
+				self.user_actions
+					.lane
+					.observe_if(|action| matches!(action, Action::Ignore { .. }));
+				self.user_actions.restricted.clear();
 				self.user_actions.ignored.clear();
 				self.user_actions.restricted_known = false;
 				if let Some(entries) = entries {
-					if entries.len() > MAX_RELATIONSHIPS
-						|| entries.capacity() * size_of::<(model::User, String, bool)>()
-							+ entries
-								.iter()
-								.map(|(u, n, _)| u.heap_bytes() + n.capacity() + 64)
-								.sum::<usize>() > MAX_RESTRICTED_BYTES
-					{
+					if !BoundedUserMap::<_, MAX_RESTRICTED_BYTES>::within_snapshot_budget(
+						entries.as_slice(),
+						entries.capacity(),
+					) {
 						return Err("Restricted users exceed safe capacity");
 					}
 					for (user, name, ignored) in entries {
-						let entry = (user, name, ignored);
-						let entry_bytes = flagged_entry_bytes(&entry);
-						if !valid_friend(&entry.0, &entry.1)
-							|| self
+						let id = user.id;
+						if !valid_friend(&user, &name)
+							|| !self
 								.user_actions
 								.restricted
-								.insert(entry.0.id, entry)
-								.is_some()
+								.insert_unique(id, (user, name, ignored))
 						{
-							self.user_actions.clear_restricted();
+							self.user_actions.restricted.clear();
 							self.user_actions.ignored.clear();
 							return Err("Restricted users contain invalid or duplicate profiles");
 						}
-						self.user_actions.restricted_bytes += entry_bytes;
 					}
 					self.user_actions.ignored = self
 						.user_actions
@@ -1663,15 +1723,12 @@ impl State {
 				ignored,
 				profile,
 			} => {
-				if let Some((Action::Ignore { user: target, .. }, _, observed)) =
-					&mut self.user_actions.pending
-					&& *target == user
-				{
-					*observed = true;
-				}
+				self.user_actions.lane.observe_if(
+					|action| matches!(action, Action::Ignore { user: target, .. } if *target == user),
+				);
 				let Some(ignored) = ignored else {
 					self.store_ignored(user, false)?;
-					self.user_actions.remove_restricted(&user);
+					self.user_actions.restricted.remove(&user);
 					return Ok(());
 				};
 				if let Some((record, name)) = profile {
@@ -1680,7 +1737,8 @@ impl State {
 					}
 					if !self
 						.user_actions
-						.try_insert_restricted(user, record, name, ignored)
+						.restricted
+						.try_insert(user, (record, name, ignored))
 					{
 						return Err("Restricted users exceed safe capacity");
 					}
@@ -1690,9 +1748,14 @@ impl State {
 				self.store_ignored(user, ignored)?;
 			}
 			Event::Relationships(entries) => {
-				if let Some((Action::Block { .. }, _, observed)) = &mut self.user_actions.pending {
-					*observed = true;
-				}
+				self.user_actions.lane.observe_if(|action| {
+					matches!(
+						action,
+						Action::Block { .. }
+							| Action::ProfileFriend { .. }
+							| Action::ResolveFriend { .. }
+					)
+				});
 				self.user_actions.relationships.clear();
 				self.user_actions.known = false;
 				if let Some(entries) = entries {
@@ -1755,25 +1818,24 @@ impl State {
 			}
 			Event::Relationship { user, blocked } => {
 				self.store_relationship(user, blocked)?;
-				if let Some((
-					Action::Block { user: target, .. } | Action::ProfileFriend { user: target, .. },
-					_,
-					observed,
-				)) = &mut self.user_actions.pending
-					&& *target == user
-				{
-					*observed = true;
-				}
+				self.user_actions.lane.observe_if(|action| {
+					matches!(
+						action,
+						Action::Block { user: target, .. }
+							| Action::ProfileFriend { user: target, .. }
+							if *target == user
+					)
+				});
 			}
 			Event::Challenge {
 				action,
 				request,
 				challenge,
 			} => {
-				let Some((pending, sequence, _)) = &self.user_actions.pending else {
+				let Some(flight) = self.user_actions.lane.pending() else {
 					return Ok(());
 				};
-				if *pending != action || *sequence != request || !challengeable(&action) {
+				if flight.data != action || flight.request != request || !challengeable(&action) {
 					return Ok(());
 				}
 				self.user_actions.status = None;
@@ -1791,14 +1853,14 @@ impl State {
 						result: Err(result.err().unwrap_or(Failure::Protocol)),
 					});
 				}
-				let Some((pending, sequence, observed)) = &self.user_actions.pending else {
+				let Some(flight) = self
+					.user_actions
+					.lane
+					.take_matching(request, |pending| *pending == action)
+				else {
 					return Ok(());
 				};
-				if *pending != action || *sequence != request {
-					return Ok(());
-				}
-				let observed = *observed;
-				self.user_actions.pending = None;
+				let observed = flight.observed;
 				self.user_actions.challenge = None;
 				if matches!(action, Action::OpenDm(_)) {
 					self.user_actions.dm_origin = None;
@@ -1821,10 +1883,10 @@ impl State {
 					match action {
 						Action::LoadNote(_) | Action::OpenDm(_) | Action::CreateGroup { .. } => {}
 						Action::Note { user, ref text } => {
-							if let Some((target, _, observed)) = &mut self.user_actions.note_request
-								&& *target == user
+							if let Some(flight) = &mut self.user_actions.note_request
+								&& flight.data == user
 							{
-								*observed = true;
+								flight.observed = true;
 							}
 							self.user_actions.note = Some((user, text.clone()))
 						}
@@ -1838,7 +1900,8 @@ impl State {
 							self.user_actions.last_requested = Some(username.clone())
 						}
 						Action::ResolveFriend { user, accept } => {
-							if let Some((record, name, _)) = self.user_actions.remove_request(&user)
+							if let Some((record, name, _)) =
+								self.user_actions.requests.remove(&user)
 							{
 								self.user_actions.last_requested = None;
 								if accept {
@@ -1865,12 +1928,7 @@ impl State {
 								})?;
 							}
 						}
-						Action::CloseDm(channel) => {
-							self.remove_channels(&std::collections::BTreeSet::from([channel]));
-							if self.selected == Some(channel) {
-								self.arrived_home();
-							}
-						}
+						Action::CloseDm(channel) => self.remove_channel_and_leave(channel),
 						Action::Block { user, blocked } => {
 							self.store_relationship(user, blocked)?
 						}
@@ -1892,10 +1950,7 @@ impl State {
 						Action::MessageRequest { channel, accept } => {
 							self.set_message_request(channel, false)?;
 							if !accept {
-								self.remove_channels(&std::collections::BTreeSet::from([channel]));
-								if self.selected == Some(channel) {
-									self.arrived_home();
-								}
+								self.remove_channel_and_leave(channel);
 							}
 						}
 					}
@@ -1907,9 +1962,9 @@ impl State {
 	fn store_relationship(&mut self, user: Id, blocked: bool) -> Result<(), &'static str> {
 		self.user_actions.bump_view();
 		if blocked {
-			self.user_actions.remove_friend_entry(&user);
+			self.user_actions.friends.remove(&user);
 			self.user_actions.nicknames.remove(&user);
-			self.user_actions.remove_request(&user);
+			self.user_actions.requests.remove(&user);
 		}
 		let entries = &mut self.user_actions.relationships;
 		// Fixed-size IDs and booleans: <= 4000 entries and a conservative 32-byte entry estimate.
@@ -2023,7 +2078,7 @@ impl State {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{Envelope, Event as CoreEvent};
+	use crate::{Envelope, Event as CoreEvent, auth::AuthState};
 
 	fn stranger_dm() -> (State, model::User, model::Channel) {
 		let mut state = state();
@@ -3210,6 +3265,288 @@ mod tests {
 				std::time::Instant::now() - crate::captcha::LIFETIME;
 			state.expire_account_challenge();
 			assert!(state.account_challenge().is_none() && !state.user_action_pending());
+		}
+	}
+
+	#[test]
+	fn dm_opened_clears_stale_challenge_and_resume_preserves_observed() {
+		use crate::captcha::{Challenge, Solution};
+		let challenge = || Challenge::new("synthetic-key".into(), None, None, None, false).unwrap();
+		{
+			let (mut state, user, channel) = stranger_dm();
+			let request = open_request(state.open_user_dm(&user).unwrap(), user.id);
+			state.apply(Envelope {
+				generation: state.generation,
+				event: CoreEvent::UserAction(Event::Challenge {
+					action: Action::OpenDm(user.id),
+					request,
+					challenge: Box::new(challenge()),
+				}),
+			});
+			assert!(state.account_challenge().is_some());
+			opened(&mut state, user.id, request, Ok(channel));
+			assert!(state.add_friend("next_friend").is_some());
+			assert!(state.account_challenge().is_none());
+		}
+		{
+			let mut state = state();
+			let user = state.channels[0].recipients[0].clone();
+			state
+				.apply_user_action(Event::Relationships(Some(vec![])))
+				.unwrap();
+			state
+				.apply_user_action(Event::Friends(Some(vec![])))
+				.unwrap();
+			state
+				.apply_user_action(Event::Requests(Some(vec![])))
+				.unwrap();
+			let Some(Command::UserAction {
+				action, request, ..
+			}) = state.add_profile_friend(user.id)
+			else {
+				panic!("expected profile friend request");
+			};
+			state.apply(Envelope {
+				generation: state.generation,
+				event: CoreEvent::UserAction(Event::Challenge {
+					action,
+					request,
+					challenge: Box::new(challenge()),
+				}),
+			});
+			state
+				.apply_user_action(Event::Friend {
+					user: user.id,
+					friend: true,
+					profile: Some((user.clone(), "synthetic".into())),
+				})
+				.unwrap();
+			let resumed = state
+				.resume_account_challenge(
+					request,
+					Solution::new("synthetic-solution".into()).unwrap(),
+				)
+				.unwrap();
+			finish(&mut state, resumed, Ok(()));
+			assert_eq!(state.pending_friends().count(), 0);
+			assert!(state.friend(user.id).is_some());
+		}
+	}
+
+	#[test]
+	fn bounded_user_map_allows_in_place_update_at_capacity_and_requests_rejects_atomically() {
+		{
+			let mut state = state();
+			state
+				.apply_user_action(Event::Relationships(Some(vec![])))
+				.unwrap();
+			let template = state.channels[0].recipients[0].clone();
+			let make_entry = |id: u64| {
+				let mut u = template.clone();
+				u.id = Id(id);
+				u.name = "a".repeat(512);
+				(u, "u".repeat(128))
+			};
+			let sample = make_entry(10);
+			let snapshot_entry_bytes = size_of::<(model::User, String)>()
+				+ sample.0.heap_bytes()
+				+ sample.1.capacity()
+				+ 64;
+			let count = (MAX_FRIEND_BYTES / snapshot_entry_bytes).min(MAX_RELATIONSHIPS);
+			let mut entries = Vec::with_capacity(count);
+			for index in 0..count {
+				entries.push(make_entry(10 + index as u64));
+			}
+			state
+				.apply_user_action(Event::Friends(Some(entries)))
+				.unwrap();
+			let mut smaller = template;
+			smaller.id = Id(10);
+			smaller.name = "Short".into();
+			state
+				.apply_user_action(Event::FriendProfile((smaller, "short".into())))
+				.unwrap();
+			assert_eq!(state.friend(Id(10)).unwrap().name, "Short");
+		}
+		{
+			let mut state = state();
+			state
+				.apply_user_action(Event::Relationships(Some(vec![])))
+				.unwrap();
+			let user = state.channels[0].recipients[0].clone();
+			assert!(
+				state
+					.apply_user_action(Event::Requests(Some(vec![
+						(user.clone(), "first_user".into(), true),
+						(user, "duplicate_user".into(), false),
+					])))
+					.is_err()
+			);
+			assert_eq!(state.pending_friends().count(), 0);
+		}
+	}
+
+	#[test]
+	fn restrictions_snapshot_supersedes_pending_ignore_write() {
+		let mut state = state();
+		state
+			.apply_user_action(Event::Relationships(Some(vec![])))
+			.unwrap();
+		state
+			.apply_user_action(Event::Restrictions(Some(vec![])))
+			.unwrap();
+		let ignore = state.set_user_ignored(Id(2), true).unwrap();
+		state
+			.apply_user_action(Event::Restrictions(Some(vec![])))
+			.unwrap();
+		finish(&mut state, ignore, Ok(()));
+		assert_eq!(
+			state.user_ignored(Id(2)),
+			Some(false),
+			"stale ignore write must not overwrite a newer Restrictions snapshot"
+		);
+	}
+
+	#[test]
+	fn nicknames_snapshot_supersedes_pending_nickname_write() {
+		let mut state = state();
+		let friend = state.channels[0].recipients[0].clone();
+		state
+			.apply_user_action(Event::Relationships(Some(vec![])))
+			.unwrap();
+		state
+			.apply_user_action(Event::Friends(Some(vec![(
+				friend,
+				"synthetic_user".into(),
+			)])))
+			.unwrap();
+		let nickname = state.set_friend_nickname(Id(2), "Stale".into()).unwrap();
+		state.apply_user_action(Event::Nicknames(vec![])).unwrap();
+		finish(&mut state, nickname, Ok(()));
+		assert!(
+			state.friend_nickname(Id(2)).is_none(),
+			"stale nickname write must not resurrect a nickname cleared by Nicknames snapshot"
+		);
+	}
+
+	#[test]
+	fn relationships_snapshot_blocking_user_supersedes_pending_profile_friend_write() {
+		let mut state = state();
+		state
+			.apply_user_action(Event::Relationships(Some(vec![])))
+			.unwrap();
+		state
+			.apply_user_action(Event::Friends(Some(vec![])))
+			.unwrap();
+		state
+			.apply_user_action(Event::Requests(Some(vec![])))
+			.unwrap();
+		let add = state.add_profile_friend(Id(2)).unwrap();
+		state
+			.apply_user_action(Event::Relationships(Some(vec![(Id(2), true)])))
+			.unwrap();
+		finish(&mut state, add, Ok(()));
+		assert_eq!(state.user_blocked(Id(2)), Some(true));
+		assert!(
+			!state.user_actions.requests.contains_key(&Id(2)),
+			"stale ProfileFriend write must not create a pending request after user was blocked"
+		);
+		state
+			.apply_user_action(Event::Relationship {
+				user: Id(2),
+				blocked: false,
+			})
+			.unwrap();
+		assert_eq!(state.pending_friends().count(), 0);
+	}
+
+	#[test]
+	fn relationships_and_friends_snapshots_supersede_pending_resolve_friend_write() {
+		// Path A: Relationships snapshot blocking the requester supersedes pending ResolveFriend.
+		{
+			let mut state = state();
+			let user = state.channels[0].recipients[0].clone();
+			state
+				.apply_user_action(Event::Relationships(Some(vec![])))
+				.unwrap();
+			state
+				.apply_user_action(Event::Friends(Some(vec![])))
+				.unwrap();
+			state
+				.apply_user_action(Event::Requests(Some(vec![(
+					user.clone(),
+					"synthetic".into(),
+					true,
+				)])))
+				.unwrap();
+			let accept = state.resolve_friend_request(user.id, true).unwrap();
+			state
+				.apply_user_action(Event::Relationships(Some(vec![(user.id, true)])))
+				.unwrap();
+			finish(&mut state, accept, Ok(()));
+			assert_eq!(state.user_blocked(user.id), Some(true));
+			assert!(
+				state.friend(user.id).is_none(),
+				"stale ResolveFriend write must not add a blocked user as a friend"
+			);
+		}
+		// Path B1: Friends snapshot omitting the user supersedes pending ResolveFriend.
+		{
+			let mut state = state();
+			let user = state.channels[0].recipients[0].clone();
+			state
+				.apply_user_action(Event::Relationships(Some(vec![])))
+				.unwrap();
+			state
+				.apply_user_action(Event::Friends(Some(vec![])))
+				.unwrap();
+			state
+				.apply_user_action(Event::Requests(Some(vec![(
+					user.clone(),
+					"synthetic".into(),
+					true,
+				)])))
+				.unwrap();
+			let accept = state.resolve_friend_request(user.id, true).unwrap();
+			state
+				.apply_user_action(Event::Friends(Some(vec![])))
+				.unwrap();
+			finish(&mut state, accept, Ok(()));
+			assert!(
+				state.friend(user.id).is_none(),
+				"stale ResolveFriend write must not overwrite a newer Friends snapshot"
+			);
+		}
+		// Path B2: Single Friend removal update supersedes pending ResolveFriend.
+		{
+			let mut state = state();
+			let user = state.channels[0].recipients[0].clone();
+			state
+				.apply_user_action(Event::Relationships(Some(vec![])))
+				.unwrap();
+			state
+				.apply_user_action(Event::Friends(Some(vec![])))
+				.unwrap();
+			state
+				.apply_user_action(Event::Requests(Some(vec![(
+					user.clone(),
+					"synthetic".into(),
+					true,
+				)])))
+				.unwrap();
+			let accept = state.resolve_friend_request(user.id, true).unwrap();
+			state
+				.apply_user_action(Event::Friend {
+					user: user.id,
+					friend: false,
+					profile: None,
+				})
+				.unwrap();
+			finish(&mut state, accept, Ok(()));
+			assert!(
+				state.friend(user.id).is_none(),
+				"stale ResolveFriend write must not overwrite a newer Friend removal"
+			);
 		}
 	}
 }

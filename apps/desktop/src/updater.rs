@@ -75,7 +75,7 @@ pub struct Updater {
 	job: Option<Job>,
 	package: Option<Package>,
 	staged: Option<Staged>,
-	cleanup_pending: Option<Staged>,
+	cleanup_pending: Vec<Staged>,
 	status: String,
 	armed: bool,
 	helper: Option<install::Prepared>,
@@ -95,7 +95,7 @@ impl Updater {
 			job: None,
 			package: None,
 			staged: None,
-			cleanup_pending: None,
+			cleanup_pending: Vec::new(),
 			status: "Updates have not been checked yet.".into(),
 			armed: false,
 			helper: None,
@@ -196,10 +196,10 @@ impl Updater {
 					if cancelled {
 						match result {
 							Ok(Outcome::Downloaded(stage)) => {
-								self.cleanup_pending = Some(stage);
+								self.cleanup_pending.push(stage);
 							}
 							Ok(Outcome::Prepared(helper)) => {
-								self.helper = Some(helper);
+								runtime.spawn_blocking(move || helper.stop());
 							}
 							_ => {}
 						}
@@ -243,7 +243,9 @@ impl Updater {
 							}
 							Ok(Outcome::Cleaned) => {}
 							Ok(Outcome::Prepared(helper)) => {
-								self.helper = Some(helper);
+								if let Some(old) = self.helper.replace(helper) {
+									runtime.spawn_blocking(move || old.stop());
+								}
 								self.armed = true;
 								self.close_requested = true;
 								self.status =
@@ -265,21 +267,26 @@ impl Updater {
 			}
 		}
 		if self.job.is_none() {
-			if let Some(stage) = self.cleanup_pending.take() {
+			if !self.cleanup_pending.is_empty() {
+				let stages = std::mem::take(&mut self.cleanup_pending);
 				let helper = self.helper.take();
 				self.start(runtime, ctx, 0, move |_, _| async move {
 					tokio::task::spawn_blocking(move || {
 						if let Some(helper) = helper {
 							helper.stop();
 						}
-						install::cleanup(&stage.directory);
+						for stage in stages {
+							install::cleanup(&stage.directory);
+						}
 					})
 					.await
 					.map_err(|_| "Could not clear old update storage.".to_owned())?;
 					Ok(Outcome::Cleaned)
 				});
-			} else if restart && self.staged.is_some() && !self.armed {
-				let stage = self.staged.as_ref().expect("checked stage");
+			} else if restart
+				&& !self.armed
+				&& let Some(stage) = self.staged.as_ref()
+			{
 				let directory = stage.directory.clone();
 				let installation = stage.installation.clone();
 				let digest = stage.digest;
@@ -394,16 +401,29 @@ impl Updater {
 	}
 	fn discard_stage(&mut self) {
 		if let Some(stage) = self.staged.take() {
-			self.cleanup_pending = Some(stage);
+			self.cleanup_pending.push(stage);
 		}
 	}
 
 	pub fn cancel_restart(&mut self) {
-		self.armed = false;
 		self.close_requested = false;
+		if !self.armed {
+			return;
+		}
+		self.armed = false;
 		if let Some(job) = &self.job {
 			job.cancel.store(true, Ordering::Relaxed);
 		}
+		if let Some(helper) = self.helper.take() {
+			let _ = std::thread::Builder::new()
+				.name("mashcord-updater-cancel".into())
+				.spawn(move || helper.stop());
+		}
+		self.status = if self.staged.is_some() {
+			"Update downloaded and verified. Restart when you are ready.".into()
+		} else {
+			"Update restart cancelled.".into()
+		};
 	}
 
 	/// Called only during the application's approved shutdown, after draft/close gates.
@@ -434,16 +454,21 @@ impl Drop for Updater {
 			job.cancel.store(true, Ordering::Relaxed);
 		}
 		let helper = self.helper.take();
-		let stage = self.staged.take().or_else(|| self.cleanup_pending.take());
-		if helper.is_some() || stage.is_some() {
-			std::thread::spawn(move || {
-				if let Some(helper) = helper {
-					helper.stop();
-				}
-				if let Some(stage) = stage {
-					install::cleanup(&stage.directory);
-				}
-			});
+		let mut stages = std::mem::take(&mut self.cleanup_pending);
+		if let Some(stage) = self.staged.take() {
+			stages.push(stage);
+		}
+		if helper.is_some() || !stages.is_empty() {
+			let _ = std::thread::Builder::new()
+				.name("mashcord-updater-cleanup".into())
+				.spawn(move || {
+					if let Some(helper) = helper {
+						helper.stop();
+					}
+					for stage in stages {
+						install::cleanup(&stage.directory);
+					}
+				});
 		}
 	}
 }
@@ -452,6 +477,10 @@ fn client() -> Result<wreq::Client, String> {
 	wreq::Client::builder()
 		.https_only(true)
 		.no_proxy()
+		.no_gzip()
+		.no_brotli()
+		.no_deflate()
+		.no_zstd()
 		.user_agent(concat!("MashCord/", env!("CARGO_PKG_VERSION")))
 		.connect_timeout(Duration::from_secs(10))
 		.read_timeout(Duration::from_secs(30))
@@ -484,13 +513,21 @@ fn trusted_url(url: &url::Url) -> bool {
 			)
 		)
 }
-async fn response(client: &wreq::Client, url: &str) -> Result<wreq::Response, String> {
+async fn response(
+	client: &wreq::Client,
+	url: &str,
+	identity: bool,
+) -> Result<wreq::Response, String> {
 	if !url::Url::parse(url).is_ok_and(|url| trusted_url(&url)) {
 		return Err("The release contains an untrusted download address.".into());
 	}
-	let response = client
+	let mut request = client
 		.get(url)
-		.header(wreq::header::ACCEPT, "application/vnd.github+json")
+		.header(wreq::header::ACCEPT, "application/vnd.github+json");
+	if identity {
+		request = request.header(wreq::header::ACCEPT_ENCODING, "identity");
+	}
+	let response = request
 		.send()
 		.await
 		.map_err(|_| "Could not reach GitHub. Check your connection and try again.".to_owned())?;
@@ -507,7 +544,7 @@ async fn bounded_body(
 	limit: usize,
 	cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
-	let response = response(client, url).await?;
+	let response = response(client, url, false).await?;
 	if response
 		.content_length()
 		.is_some_and(|length| length > limit as u64)
@@ -612,10 +649,11 @@ fn release_notes(body: &str) -> Vec<(String, Vec<String>)> {
 				continue;
 			}
 			items += 1;
-			if sections.is_empty() {
-				sections.push((String::new(), Vec::new()));
+			if let Some((_, list)) = sections.last_mut() {
+				list.push(item);
+			} else {
+				sections.push((String::new(), vec![item]));
 			}
-			sections.last_mut().expect("pushed").1.push(item);
 		}
 	}
 	sections.retain(|(_, items)| !items.is_empty());
@@ -640,10 +678,10 @@ fn plain_markdown(text: &str) -> String {
 	// Release-please closes every bullet with its commit, ` (abc1234)` once unlinked.
 	if out.ends_with(')')
 		&& let Some(start) = out.rfind(" (")
-		&& out[start + 2..out.len() - 1]
-			.bytes()
-			.all(|b| b.is_ascii_hexdigit())
-	{
+		&& {
+			let hash = &out[start + 2..out.len() - 1];
+			!hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit())
+		} {
 		out.truncate(start);
 	}
 	out.trim().to_owned()
@@ -683,11 +721,11 @@ fn select_release(
 			zsync: None,
 		}));
 	};
-	let find = |name: &str| -> Result<Asset, String> {
+	let find = |name: &str| -> Result<Option<Asset>, String> {
 		let mut found = release.assets.iter().filter(|asset| asset.name == name);
-		let asset = found
-			.next()
-			.ok_or_else(|| format!("This release has no {name} package. Try a later release."))?;
+		let Some(asset) = found.next() else {
+			return Ok(None);
+		};
 		if found.next().is_some()
 			|| asset.size == 0
 			|| asset.size > MAX_DOWNLOAD
@@ -702,37 +740,34 @@ fn select_release(
 		if asset.browser_download_url != expected {
 			return Err("The asset is not from the MashCord release repository.".into());
 		}
-		Ok(asset.clone())
+		Ok(Some(asset.clone()))
 	};
-	let archive = find(&wanted)
-		.or_else(|e| {
-			if cfg!(all(windows, target_arch = "x86_64")) {
-				find("mashcord-windows-x64.zip").or(Err(e))
-			} else {
-				Err(e)
-			}
-		})
-		.unwrap_or_else(|_| Asset {
-			name: wanted.clone(),
-			browser_download_url: format!(
-				"https://github.com/MyMasha/MashCord/raw/{}/{wanted}",
-				release.tag_name
-			),
-			size: 0,
-		});
-	let checksums = find("SHA256SUMS.txt").unwrap_or_else(|_| Asset {
-		name: "SHA256SUMS.txt".into(),
+	let raw_fallback = |name: String| Asset {
 		browser_download_url: format!(
-			"https://github.com/MyMasha/MashCord/raw/{}/SHA256SUMS.txt",
+			"https://github.com/MyMasha/MashCord/raw/{}/{name}",
 			release.tag_name
 		),
+		name,
 		size: 0,
-	});
-	let zsync = wanted
-		.ends_with(".AppImage")
-		.then(|| find(&format!("{wanted}.zsync")).ok())
-		.flatten()
-		.filter(|asset| asset.size <= delta::MAX_CONTROL as u64);
+	};
+	// Only missing release assets fall back to tagged raw files; malformed/untrusted metadata fails closed.
+	let archive = match find(&wanted)? {
+		Some(asset) => asset,
+		None => {
+			if cfg!(all(windows, target_arch = "x86_64")) {
+				find("mashcord-windows-x64.zip")?.unwrap_or_else(|| raw_fallback(wanted.clone()))
+			} else {
+				raw_fallback(wanted.clone())
+			}
+		}
+	};
+	let checksums =
+		find("SHA256SUMS.txt")?.unwrap_or_else(|| raw_fallback("SHA256SUMS.txt".into()));
+	let zsync = if wanted.ends_with(".AppImage") {
+		find(&format!("{wanted}.zsync"))?.filter(|asset| asset.size <= delta::MAX_CONTROL as u64)
+	} else {
+		None
+	};
 	if checksums.size > 64 * 1024 {
 		return Err("The checksum list exceeds its size limit.".into());
 	}
@@ -910,19 +945,25 @@ async fn download_full(
 	progress: &AtomicU64,
 ) -> Result<(), String> {
 	use tokio::io::AsyncWriteExt;
-	let response = response(client, &archive.browser_download_url).await?;
-	if archive.size > 0
-		&& response
-			.content_length()
-			.is_some_and(|size| size != archive.size)
+	let response = response(client, &archive.browser_download_url, true).await?;
+	if response
+		.headers()
+		.get_all(wreq::header::CONTENT_ENCODING)
+		.iter()
+		.any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
 	{
-		return Err("The package size does not match its release metadata.".into());
+		return Err("The update response used an unsupported encoding.".into());
 	}
 	let max_size = if archive.size > 0 {
 		archive.size.min(MAX_DOWNLOAD)
 	} else {
 		MAX_DOWNLOAD
 	};
+	if response.content_length().is_some_and(|size| {
+		size == 0 || size > max_size || (archive.size > 0 && size != archive.size)
+	}) {
+		return Err("The package size does not match its release metadata.".into());
+	}
 	let mut file = tokio::fs::OpenOptions::new()
 		.write(true)
 		.create_new(true)
@@ -1004,4 +1045,43 @@ pub fn debug_check() -> Result<(), String> {
 		return Err(format!("Release notes parsed as {notes:?}."));
 	}
 	install::debug_check()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn cancel_restart_preserves_active_download_and_clears_armed_status() {
+		// 1. When armed == false, cancel_restart() must not cancel an active download job.
+		let mut updater = Updater::new(false);
+		let (_tx, rx) = mpsc::sync_channel(1);
+		let cancel = Arc::new(AtomicBool::new(false));
+		updater.job = Some(Job {
+			receiver: rx,
+			cancel: Arc::clone(&cancel),
+			progress: Arc::new(AtomicU64::new(512)),
+			total: 1024,
+		});
+		updater.armed = false;
+		updater.cancel_restart();
+		assert!(
+			!cancel.load(Ordering::Relaxed),
+			"cancel_restart() must not cancel an active download when armed == false"
+		);
+
+		// 2. When armed == true, cancel_restart() disarms and clears the misleading armed status.
+		let mut armed = Updater::new(false);
+		armed.armed = true;
+		armed.close_requested = true;
+		armed.status = "Update ready. Close MashCord to install and restart.".into();
+		armed.cancel_restart();
+		assert!(!armed.armed);
+		assert!(!armed.close_requested);
+		assert!(
+			!armed.status.contains("Close MashCord"),
+			"cancel_restart() must clear misleading armed status, got {:?}",
+			armed.status
+		);
+	}
 }

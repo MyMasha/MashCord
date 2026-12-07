@@ -262,7 +262,10 @@ pub fn decode_handshake(bytes: &[u8]) -> Result<Id, DecodeError> {
 }
 
 pub fn decode_command(bytes: &[u8]) -> Result<SetActivity, DecodeError> {
-	let mut value = payload(bytes)?;
+	decode_command_value(payload(bytes)?)
+}
+
+fn decode_command_value(mut value: Value) -> Result<SetActivity, DecodeError> {
 	if value.get("cmd").and_then(Value::as_str) != Some("SET_ACTIVITY") {
 		return Err(DecodeError);
 	}
@@ -324,7 +327,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<Request, DecodeError> {
 	let value = payload(bytes)?;
 	match value.get("cmd").and_then(Value::as_str) {
 		Some("SET_ACTIVITY") => {
-			decode_command(bytes).map(|activity| Request::SetActivity(Box::new(activity)))
+			decode_command_value(value).map(|activity| Request::SetActivity(Box::new(activity)))
 		}
 		Some("INVITE_BROWSER") => {
 			let nonce = decode_nonce(&value)?;

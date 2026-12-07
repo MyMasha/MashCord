@@ -79,13 +79,7 @@ pub enum RichPresenceTimer {
 impl CustomRichPresence {
 	pub fn validate(&self) -> Result<(), crate::Error> {
 		use crate::Error;
-		if self.application_id.is_empty()
-			|| self.application_id.len() > 20
-			|| !self.application_id.bytes().all(|c| c.is_ascii_digit())
-			|| !self.application_id.parse::<u64>().is_ok_and(|id| id != 0)
-		{
-			return Err(Error::Invalid);
-		}
+		crate::app::entity_id(&self.application_id)?;
 		text(&self.name, 128)?;
 		for value in [&self.details, &self.state].into_iter().flatten() {
 			text(value, 128)?;
@@ -145,9 +139,7 @@ impl CustomRichPresence {
 				return Err(Error::Invalid);
 			}
 		}
-		if serde_json::to_vec(self).map_err(|_| Error::Invalid)?.len() > MAX_CUSTOM_PRESENCE_BYTES {
-			return Err(Error::Limit);
-		}
+		crate::app::bounded_bytes(self, MAX_CUSTOM_PRESENCE_BYTES)?;
 		Ok(())
 	}
 }
@@ -166,11 +158,7 @@ fn link(value: &str) -> Result<(), crate::Error> {
 	if value.len() > 2048 {
 		return Err(crate::Error::Limit);
 	}
-	if !crate::valid_https_url(value)
-		|| value.contains('\\')
-		|| value.chars().any(char::is_whitespace)
-		|| value.chars().any(char::is_control)
-	{
+	if !crate::valid_https_url(value) {
 		return Err(crate::Error::Invalid);
 	}
 	Ok(())

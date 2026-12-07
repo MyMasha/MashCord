@@ -95,27 +95,34 @@ impl Blur {
 		let supported = self.state.blur_supported;
 		let enabled = enabled && supported;
 		if enabled != self.applied || (enabled && self.shape != self.applied_shape) {
-			let effect = self.effect.as_ref().expect("initialized background effect");
+			let Some(effect) = self.effect.as_ref() else {
+				return false;
+			};
 			if enabled {
-				let region = self
-					.state
-					.compositor
-					.as_ref()
-					.expect("bound compositor")
-					.create_region(&self.queue.handle(), ());
+				let Some(compositor) = self.state.compositor.as_ref() else {
+					return false;
+				};
+				let region = compositor.create_region(&self.queue.handle(), ());
 				if let Some([width, height, radius]) = self.shape
-					&& width > 0 && height > 0
+					&& (1..=16_384).contains(&width)
+					&& (1..=16_384).contains(&height)
 				{
 					// Rounded window: one scanline per corner row, so the blur stops at the edge.
 					let radius = radius.clamp(0, width.min(height) / 2);
 					for row in 0..radius {
 						let dy = f64::from(radius - row) - 0.5;
 						let dx = (f64::from(radius).powi(2) - dy * dy).max(0.0).sqrt();
-						let inset = radius - dx.round() as i32;
-						region.add(inset, row, width - 2 * inset, 1);
-						region.add(inset, height - 1 - row, width - 2 * inset, 1);
+						let inset = (radius - dx.round() as i32).clamp(0, radius);
+						let span = width - 2 * inset;
+						if span > 0 {
+							region.add(inset, row, span, 1);
+							region.add(inset, height - 1 - row, span, 1);
+						}
 					}
-					region.add(0, radius, width, height - 2 * radius);
+					let middle = height - 2 * radius;
+					if middle > 0 {
+						region.add(0, radius, width, middle);
+					}
 				} else {
 					// Surface-local region is clipped by the compositor, including after resizing.
 					region.add(0, 0, i32::MAX, i32::MAX);

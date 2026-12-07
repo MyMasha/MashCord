@@ -417,17 +417,19 @@ pub fn pending_card(
 	match preview {
 		Some(texture) => {
 			let size = texture.resolution_vec2();
-			let scale = (preview_rect.width() / size.x)
-				.min(preview_rect.height() / size.y)
-				.clamp(f32::EPSILON, 1.0);
-			let fitted = Rect::from_center_size(preview_rect.center(), size * scale);
-			let mut image = egui::Image::from_texture(texture)
-				.fit_to_exact_size(fitted.size())
-				.corner_radius(4);
-			if file.spoiler {
-				image = image.tint(Color32::from_rgba_unmultiplied(255, 255, 255, 55));
+			if size.is_finite() && size.x > 0.0 && size.y > 0.0 {
+				let scale = (preview_rect.width() / size.x)
+					.min(preview_rect.height() / size.y)
+					.clamp(f32::EPSILON, 1.0);
+				let fitted = Rect::from_center_size(preview_rect.center(), size * scale);
+				let mut image = egui::Image::from_texture(texture)
+					.fit_to_exact_size(fitted.size())
+					.corner_radius(4);
+				if file.spoiler {
+					image = image.tint(Color32::from_rgba_unmultiplied(255, 255, 255, 55));
+				}
+				ui.put(fitted, image);
 			}
-			ui.put(fitted, image);
 		}
 		None => {
 			let tint = if file.spoiler {
@@ -1140,6 +1142,7 @@ pub(crate) fn glass_button(
 			Color32::from_gray(220)
 		},
 	);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
 	response.on_hover_text(label)
 }
 
@@ -1174,6 +1177,7 @@ fn toolbar_button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response 
 			Color32::from_gray(200)
 		},
 	);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
 	response.on_hover_text(label)
 }
 
@@ -1486,9 +1490,11 @@ impl Framing {
 		floor: Floor,
 		pixels_per_point: f32,
 	) -> Self {
-		let original = dimensions.map_or(egui::vec2(320.0, 180.0), |[width, height]| {
-			egui::vec2(width as f32, height as f32)
-		});
+		let original = dimensions
+			.filter(|&[width, height]| width > 0 && height > 0)
+			.map_or(egui::vec2(320.0, 180.0), |[width, height]| {
+				egui::vec2(width as f32, height as f32)
+			});
 		let cap = if declared && matches!(floor, Floor::Fit) {
 			1.0
 		} else {
@@ -1610,14 +1616,16 @@ pub fn viewer(
 	demo: bool,
 ) -> Option<Id> {
 	let mut current = current;
+	let popup_open = egui::Popup::is_any_open(ui.ctx());
 	// Arrows, or A and D, step through the gallery. Both keys of a pair are consumed even when
 	// the first matched, so a same-frame press of the other key is not left for the next frame.
 	let pressed = |first: egui::Key, second: egui::Key| {
-		ui.ctx().input_mut(|i| {
-			let first = i.consume_key(egui::Modifiers::NONE, first);
-			let second = i.consume_key(egui::Modifiers::NONE, second);
-			first || second
-		})
+		!popup_open
+			&& ui.ctx().input_mut(|i| {
+				let first = i.consume_key(egui::Modifiers::NONE, first);
+				let second = i.consume_key(egui::Modifiers::NONE, second);
+				first || second
+			})
 	};
 	if pressed(egui::Key::ArrowLeft, egui::Key::A) {
 		current = gallery_step(attachments, current, true)?;
@@ -1630,6 +1638,20 @@ pub fn viewer(
 	let attachment = gallery[index];
 	let count = gallery.len();
 	let zoom_id = egui::Id::unique("attachment-viewer-zoom");
+	// The shared link confirmation is drawn before the timeline. Leave the image
+	// overlay when opening an original so that confirmation remains visible.
+	if opening.is_some() {
+		ui.ctx().data_mut(|data| {
+			data.remove::<(
+				Id,
+				Zoom,
+				egui::Vec2,
+				crate::avatars::media::ImageTransform,
+				bool,
+			)>(zoom_id);
+		});
+		return None;
+	}
 	let (previous, mut zoom, mut pan, mut transform, mut loupe_pinned) =
 		ui.ctx().data_mut(|data| {
 			data.get_temp::<(
@@ -1658,18 +1680,33 @@ pub fn viewer(
 	if !image_zoom_enabled {
 		loupe_pinned = false;
 	}
-	// Keyboard shortcuts for non-destructive rotation and flips (R / H / V).
-	ui.ctx().input_mut(|i| {
-		if i.consume_key(egui::Modifiers::NONE, egui::Key::R) {
-			transform.rotate_cw();
-		}
-		if i.consume_key(egui::Modifiers::NONE, egui::Key::H) {
-			transform.toggle_flip_h();
-		}
-		if i.consume_key(egui::Modifiers::NONE, egui::Key::V) {
-			transform.toggle_flip_v();
-		}
-	});
+	// Keyboard shortcuts for non-destructive rotation, flips (R / H / V), and zoom (+ / - / 0).
+	let mut key_zoom: i8 = 0;
+	let mut key_reset = false;
+	if !popup_open {
+		ui.ctx().input_mut(|i| {
+			if i.consume_key(egui::Modifiers::NONE, egui::Key::R) {
+				transform.rotate_cw();
+			}
+			if i.consume_key(egui::Modifiers::NONE, egui::Key::H) {
+				transform.toggle_flip_h();
+			}
+			if i.consume_key(egui::Modifiers::NONE, egui::Key::V) {
+				transform.toggle_flip_v();
+			}
+			if i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
+				|| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Plus)
+				|| i.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
+				|| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Equals)
+			{
+				key_zoom = 1;
+			} else if i.consume_key(egui::Modifiers::NONE, egui::Key::Minus) {
+				key_zoom = -1;
+			} else if i.consume_key(egui::Modifiers::NONE, egui::Key::Num0) {
+				key_reset = true;
+			}
+		});
+	}
 	let size = ui.ctx().content_rect().size().max(egui::vec2(1.0, 1.0));
 	let mut close = false;
 	// Modal input capture prevents clicks and keys reaching the conversation. No dialog frame.
@@ -1747,6 +1784,16 @@ pub fn viewer(
 					pan = rezoom(pan, pointer, zoom, next);
 					zoom = next;
 				}
+			}
+			if key_reset {
+				zoom = Zoom::At(Stop::Fit);
+				pan = egui::Vec2::ZERO;
+				transform = crate::avatars::media::ImageTransform::default();
+			} else if key_zoom != 0 {
+				let factor = if key_zoom > 0 { 1.25 } else { 0.8 };
+				let next = framing.scroll(zoom, factor);
+				pan = rezoom(pan, view(zoom).center(), zoom, next);
+				zoom = next;
 			}
 			let immersed = immersive(zoom);
 			let shown_in = view(zoom);
@@ -1985,6 +2032,7 @@ pub fn viewer(
 								.clicked()
 							{
 								*opening = Some(target.clone());
+								close = true;
 							}
 							let more = toolbar_button(
 								ui,
@@ -2113,6 +2161,26 @@ pub fn viewer(
 						{
 							download.cancel_requested = true;
 						}
+						if !download.active
+							&& ui
+								.add(
+									egui::Label::new(
+										design::medium(
+											ui,
+											crate::i18n::translate(
+												"attachments-show-status-dismiss",
+											),
+											13.0,
+										)
+										.color(Color32::from_rgb(0, 168, 252)),
+									)
+									.sense(Sense::click())
+									.selectable(false),
+								)
+								.clicked()
+						{
+							download.dismiss_requested = true;
+						}
 					},
 				);
 			}
@@ -2181,7 +2249,7 @@ pub fn viewer(
 				zoom = next;
 			}
 		});
-	let result = (!close && !overlay.should_close()).then_some(current);
+	let result = (!close && !overlay.should_close() && opening.is_none()).then_some(current);
 	ui.ctx().data_mut(|data| {
 		if result == Some(attachment.id) {
 			data.insert_temp(zoom_id, (current, zoom, pan, transform, loupe_pinned));
@@ -3027,5 +3095,142 @@ mod tests {
 		t.toggle_flip_h();
 		t.toggle_flip_v();
 		assert!(t.is_identity());
+	}
+
+	#[test]
+	fn lightbox_shift_plus_zooms_in() {
+		let attachments = vec![Attachment {
+			duration_ms: None,
+			waveform: Vec::new(),
+			id: Id(10),
+			filename: "synthetic-zoom.png".into(),
+			description: None,
+			content_type: Some("image/png".into()),
+			size: 512,
+			spoiler: false,
+			media: model::EmbedMedia {
+				width: 640,
+				height: 360,
+				..Default::default()
+			},
+		}];
+		let ctx = egui::Context::default();
+		let mut images = Avatars::default();
+		let mut download = DownloadUi::default();
+		let mut opening = None;
+		let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+		let mut frame = |_modifiers: egui::Modifiers, events| {
+			let mut result = None;
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(screen),
+					events,
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					result = viewer(
+						ui,
+						&attachments,
+						Id(10),
+						Floor::Fit,
+						&mut images,
+						&mut download,
+						&mut opening,
+						true,
+					);
+				},
+			)
+			.drop_without_applying_deltas();
+			result
+		};
+		assert_eq!(frame(egui::Modifiers::NONE, vec![]), Some(Id(10)));
+		assert_eq!(frame(egui::Modifiers::NONE, vec![]), Some(Id(10)));
+
+		let kept = frame(
+			egui::Modifiers::SHIFT,
+			vec![egui::Event::Key {
+				key: egui::Key::Plus,
+				physical_key: Some(egui::Key::Equals),
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::SHIFT,
+			}],
+		);
+		assert_eq!(kept, Some(Id(10)));
+
+		let zoom_id = egui::Id::unique("attachment-viewer-zoom");
+		let (_, zoom, _, _, _) = ctx
+			.data(|data| {
+				data.get_temp::<(
+					Id,
+					Zoom,
+					egui::Vec2,
+					crate::avatars::media::ImageTransform,
+					bool,
+				)>(zoom_id)
+			})
+			.expect("viewer zoom state stored");
+		assert!(
+			matches!(zoom, Zoom::Free(s) if s > 1.0),
+			"pressing Shift++ in lightbox must zoom in to Zoom::Free(s > 1.0), got {zoom:?}"
+		);
+	}
+
+	#[test]
+	fn viewer_open_in_browser_yields_to_external_link_confirmation() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let channel = state.selected.expect("selected demo channel");
+		let mut message = test_support::message(9001, channel);
+		let attachment_id = Id(9002);
+		let external_image = "https://example.com/photo.png";
+		message.attachments = vec![Attachment {
+			duration_ms: None,
+			waveform: Vec::new(),
+			id: attachment_id,
+			filename: "photo.png".into(),
+			description: None,
+			content_type: Some("image/png".into()),
+			size: 512,
+			spoiler: false,
+			media: model::EmbedMedia {
+				url: Some(external_image.into()),
+				width: 640,
+				height: 360,
+				..Default::default()
+			},
+		}];
+		let message_id = message.id;
+		state.timeline.insert(message, true, false).unwrap();
+
+		let mut view = crate::MessagingUi::default();
+		view.reading_preferences.confirm_external_links = true;
+		view.preview_image_viewer(message_id, attachment_id);
+		view.timeline.opening = Some(external_image.into());
+
+		for _ in 0..2 {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1024.0, 720.0),
+					)),
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, &mut state);
+				},
+			)
+			.drop_without_applying_deltas();
+		}
+
+		assert_eq!(
+			ctx.memory(|m| m.top_modal_layer().map(|layer| layer.id)),
+			Some(egui::Id::unique("confirm-external-link")),
+			"external link confirmation triggered from attachment viewer must sit above attachment-viewer"
+		);
 	}
 }

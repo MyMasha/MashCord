@@ -97,7 +97,10 @@ impl H264Decoder {
 
 	/// Queue one Annex-B access unit and deliver every picture the decoder releases.
 	pub fn decode(&mut self, access_unit: &[u8]) -> Result<(), &'static str> {
-		self.decode_timed(access_unit, (self.pictures as u64 + 1) * 33)
+		self.decode_timed(
+			access_unit,
+			(self.pictures as u64).saturating_add(1).saturating_mul(33),
+		)
 	}
 	pub fn decode_timed(&mut self, access_unit: &[u8], tag: u64) -> Result<(), &'static str> {
 		if tag > i64::MAX as u64 / 1_000_000 {
@@ -196,7 +199,10 @@ impl H264Decoder {
 					area.OffsetY.value.max(0) as u32,
 				);
 				let (w, h) = (area.Area.cx.max(0) as u32, area.Area.cy.max(0) as u32);
-				if w > 0 && h > 0 && x + w <= width && y + h <= height {
+				if w > 0
+					&& h > 0 && x.checked_add(w).is_some_and(|end| end <= width)
+					&& y.checked_add(h).is_some_and(|end| end <= height)
+				{
 					crop = (x, y, w, h);
 				}
 			}
@@ -361,9 +367,10 @@ fn crop_sample(sample: &IMFSample, format: OutputFormat) -> Result<Frame, &'stat
 		buffer
 			.Lock(&mut data, Some(&mut capacity), Some(&mut length))
 			.map_err(|_| INVALID)?;
-		let result = if length > capacity
+		let result = if length == 0
+			|| data.is_null()
+			|| length > capacity
 			|| length as usize > MAX_OUTPUT_BYTES
-			|| (length != 0 && data.is_null())
 		{
 			Err(INVALID)
 		} else {
@@ -385,10 +392,16 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 		format.crop.2 as usize,
 		format.crop.3 as usize,
 	);
-	let luma_len = stride * height;
-	if x0 + width > format.width as usize
-		|| y0 + out_height > height
-		|| bytes.len() < luma_len + stride * height.div_ceil(2)
+	let luma_len = stride.checked_mul(height).ok_or(INVALID)?;
+	let chroma_len = stride.checked_mul(height.div_ceil(2)).ok_or(INVALID)?;
+	let total_len = luma_len.checked_add(chroma_len).ok_or(INVALID)?;
+	if width == 0
+		|| out_height == 0
+		|| x0
+			.checked_add(width)
+			.is_none_or(|end| end > format.width as usize || end > stride)
+		|| y0.checked_add(out_height).is_none_or(|end| end > height)
+		|| bytes.len() < total_len
 	{
 		return Err(INVALID);
 	}
@@ -401,18 +414,24 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 			bytes,
 			OutputFormat {
 				crop: (
-					format.crop.0 - odd_x as u32,
-					format.crop.1 - odd_y as u32,
-					format.crop.2 + odd_x as u32,
-					format.crop.3 + odd_y as u32,
+					format.crop.0.checked_sub(odd_x as u32).ok_or(INVALID)?,
+					format.crop.1.checked_sub(odd_y as u32).ok_or(INVALID)?,
+					format.crop.2.checked_add(odd_x as u32).ok_or(INVALID)?,
+					format.crop.3.checked_add(odd_y as u32).ok_or(INVALID)?,
 				),
 				..format
 			},
 		)?;
 		let (aligned_width, _, rgba) = aligned.to_rgba().ok_or(INVALID)?;
-		let mut data = Vec::with_capacity(width * out_height * 4);
-		for row in rgba.chunks_exact(aligned_width as usize * 4).skip(odd_y) {
-			data.extend_from_slice(&row[odd_x * 4..]);
+		let out_bytes = width
+			.checked_mul(out_height)
+			.and_then(|px| px.checked_mul(4))
+			.ok_or(INVALID)?;
+		let row_stride = (aligned_width as usize).checked_mul(4).ok_or(INVALID)?;
+		let mut data = Vec::with_capacity(out_bytes);
+		for row in rgba.chunks_exact(row_stride).skip(odd_y) {
+			let slice = row.get(odd_x * 4..).ok_or(INVALID)?;
+			data.extend_from_slice(slice);
 		}
 		let picture = Picture {
 			width: format.crop.2,
@@ -430,23 +449,28 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 		.ok_or(INVALID)?;
 	let mut data = Vec::with_capacity(len);
 	let (chroma_x, chroma_y) = (x0, y0 / 2);
-	pack_plane(
-		&mut data,
-		&luma[y0 * stride + x0..],
-		stride,
-		width,
-		out_height,
-	)
-	.and_then(|()| {
-		pack_plane(
-			&mut data,
-			&chroma[chroma_y * stride + chroma_x..],
-			stride,
-			width.div_ceil(2) * 2,
-			out_height.div_ceil(2),
-		)
-	})
-	.ok_or(INVALID)?;
+	let luma_start = y0
+		.checked_mul(stride)
+		.and_then(|off| off.checked_add(x0))
+		.ok_or(INVALID)?;
+	let chroma_start = chroma_y
+		.checked_mul(stride)
+		.and_then(|off| off.checked_add(chroma_x))
+		.ok_or(INVALID)?;
+	let luma_slice = luma.get(luma_start..).ok_or(INVALID)?;
+	let chroma_slice = chroma.get(chroma_start..).ok_or(INVALID)?;
+	let chroma_row = width.div_ceil(2).checked_mul(2).ok_or(INVALID)?;
+	pack_plane(&mut data, luma_slice, stride, width, out_height)
+		.and_then(|()| {
+			pack_plane(
+				&mut data,
+				chroma_slice,
+				stride,
+				chroma_row,
+				out_height.div_ceil(2),
+			)
+		})
+		.ok_or(INVALID)?;
 	let picture = Picture {
 		width: format.crop.2,
 		height: format.crop.3,

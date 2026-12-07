@@ -63,9 +63,7 @@ impl ExtraContentPatch {
 			(&mut self.components, &newer.components),
 			(&mut self.components_v2, &newer.components_v2),
 		] {
-			if !matches!(new, Patch::Absent) {
-				old.clone_from(new);
-			}
+			old.merge_from(new);
 		}
 	}
 }

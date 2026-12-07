@@ -118,7 +118,7 @@ impl<K: Copy + PartialEq> Intent<K> {
 			return None;
 		}
 		self.attempts.retain(|(known, ..)| *known != target);
-		if self.attempts.len() == ATTEMPTS {
+		while self.attempts.len() >= ATTEMPTS {
 			self.attempts.pop_front();
 		}
 		self.attempts.push_back((target, version, now));
@@ -240,21 +240,14 @@ impl State {
 			self.preload
 				.conversations
 				.intent(hovered, pressed, CONVERSATION_DWELL, now)?;
-		if !self.preloadable(channel) {
-			return None;
-		}
-		let version = self.channel(channel)?.last_message;
-		let request = self.preload.conversations.admit(channel, version, now)?;
-		Some(Command::Prefetch(Box::new(Command::History {
-			channel,
-			before: None,
-			after: None,
-			request,
-		})))
+		self.prefetch_conversation(channel, now)
 	}
 	/// Fetches `channel`'s recent page into the dormant resident cache without changing `selected`,
 	/// for a split-view pane displaying a thread or second conversation side-by-side.
 	pub fn preload_split_channel(&mut self, channel: Id, now: Instant) -> Option<Command> {
+		self.prefetch_conversation(channel, now)
+	}
+	fn prefetch_conversation(&mut self, channel: Id, now: Instant) -> Option<Command> {
 		if !self.preloadable(channel) {
 			return None;
 		}

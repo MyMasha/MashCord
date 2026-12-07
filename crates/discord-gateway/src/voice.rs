@@ -83,6 +83,7 @@ impl Calls {
 	/// abandoned so they never deadlock retries after resume.
 	pub(super) fn disconnected(&mut self) {
 		self.departing = None;
+		self.departing_guild = None;
 		self.departing_session = None;
 		self.departure_deadline = None;
 		self.superseded = None;
@@ -106,6 +107,7 @@ impl Calls {
 		self.sent_state = None;
 		self.state_deadline = None;
 		self.departing = None;
+		self.departing_guild = None;
 		self.departing_session = None;
 		self.departure_deadline = None;
 		self.superseded = None;
@@ -122,6 +124,15 @@ impl Calls {
 			self.session_confirmed = false;
 			self.clear_streams();
 			self.camera = false;
+		}
+		if self
+			.departing
+			.is_some_and(|(departing, _)| departing == channel)
+		{
+			self.departing = None;
+			self.departing_guild = None;
+			self.departing_session = None;
+			self.departure_deadline = None;
 		}
 	}
 	pub(super) fn has_call(&self) -> bool {
@@ -400,7 +411,9 @@ impl Calls {
 					return Err(Failure::Protocol);
 				}
 				if let Some((channel, request)) = self.departing.take() {
-					self.superseded = Some((channel, request, self.departing_guild));
+					self.superseded = Some((channel, request, self.departing_guild.take()));
+				} else {
+					self.departing_guild = None;
 				}
 				self.departing_session = None;
 				self.active = Some((channel, request));
@@ -437,6 +450,7 @@ impl Calls {
 					}
 					return Ok(None);
 				}
+				let guild = self.active_guild.take();
 				self.departing = self.active.take();
 				self.departing_session = self
 					.active_session
@@ -444,13 +458,13 @@ impl Calls {
 					.filter(|_| self.session_confirmed);
 				self.session_confirmed = false;
 				self.negotiation_server = None;
-				self.departing_guild = self.active_guild;
+				self.departing_guild = guild;
 				self.departure_deadline = Some(Instant::now() + Duration::from_secs(10));
 				self.clear_streams();
 				self.muted = true;
 				self.deafened = true;
 				self.camera = false;
-				(None, self.active_guild)
+				(None, guild)
 			}
 			Command::SetMute {
 				channel,
@@ -772,7 +786,8 @@ impl Calls {
 						emit,
 					);
 				};
-				if server.token.len() > 2048
+				let mut token = Zeroizing::new(std::mem::take(&mut server.token));
+				if token.len() > 2048
 					|| server
 						.endpoint
 						.as_ref()
@@ -784,8 +799,7 @@ impl Calls {
 						emit,
 					);
 				}
-				let token = Zeroizing::new(std::mem::take(&mut server.token));
-				let Ok(token) = Secret::new(token.to_string()) else {
+				let Ok(token) = Secret::new(std::mem::take(&mut *token)) else {
 					return self.emit_watch(
 						index,
 						screen::Event::Failed("Discord sent invalid stream server data"),
@@ -818,7 +832,6 @@ impl Calls {
 		&mut self,
 		kind: &str,
 		data: &[u8],
-		owner: Option<Id>,
 		emit: &impl Fn(Event) -> Result<(), Failure>,
 	) -> Result<(), Failure> {
 		let Ok(key) = decode::<stream::Key>(data) else {
@@ -828,30 +841,22 @@ impl Calls {
 		// watches it; private calls give no `self_stream` on their participants. A creation
 		// needs the joined call, while a deletion also clears the retained membership of a
 		// call this device already left (unless it is only the viewer's own StopWatching ack).
+		let stopping = self
+			.stopping_watches
+			.iter()
+			.any(|item| item == &key.stream_key);
+		if kind == "STREAM_DELETE" && stopping {
+			self.stopping_watches.retain(|item| item != &key.stream_key);
+		}
 		if let Some((guild, channel, user)) = key.target()
 			&& guild.is_none()
 			&& self.allowed.get(&channel) == Some(&None)
 		{
-			let stopping = self
-				.stopping_watches
-				.iter()
-				.any(|item| item == &key.stream_key);
-			let viewer_stopped = kind == "STREAM_DELETE"
-				&& (stopping
-					|| (owner != Some(user)
-						&& (self.watches.iter().any(|watch| watch.key == key.stream_key)
-							|| decode::<stream::Deleted>(data)
-								.ok()
-								.and_then(|deleted| deleted.reason)
-								.as_deref() == Some("user_requested"))));
-			if kind == "STREAM_DELETE" && stopping {
-				self.stopping_watches.retain(|item| item != &key.stream_key);
-			}
 			let announce = match kind {
 				"STREAM_CREATE" | "STREAM_UPDATE" => {
 					self.active.is_some_and(|(active, _)| active == channel)
 				}
-				"STREAM_DELETE" => !viewer_stopped,
+				"STREAM_DELETE" => !stopping,
 				_ => false,
 			};
 			if announce {
@@ -914,7 +919,9 @@ impl Calls {
 					)?,
 					Some(_) => {}
 					None => {
-						self.stream.as_mut().unwrap().created = Some(ids);
+						if let Some(stream) = &mut self.stream {
+							stream.created = Some(ids);
+						}
 						self.emit_stream(
 							screen::Event::Created {
 								rtc_server: ids.0,
@@ -932,7 +939,8 @@ impl Calls {
 						emit,
 					);
 				};
-				if server.token.len() > 2048
+				let mut token = Zeroizing::new(std::mem::take(&mut server.token));
+				if token.len() > 2048
 					|| server
 						.endpoint
 						.as_ref()
@@ -943,8 +951,7 @@ impl Calls {
 						emit,
 					);
 				}
-				let token = Zeroizing::new(std::mem::take(&mut server.token));
-				let Ok(token) = Secret::new(token.to_string()) else {
+				let Ok(token) = Secret::new(std::mem::take(&mut *token)) else {
 					return self.emit_stream(
 						screen::Event::Failed("Discord sent invalid screen-share server data"),
 						emit,
@@ -971,14 +978,12 @@ impl Calls {
 				}
 			}
 			"STREAM_DELETE" => {
-				let Ok(deleted) = decode::<stream::Deleted>(data) else {
-					return self.emit_stream(
-						screen::Event::Failed("Discord sent invalid screen-share deletion"),
-						emit,
-					);
+				let reason = decode::<stream::Deleted>(data)
+					.ok()
+					.and_then(|deleted| deletion_reason(deleted.reason.as_deref()));
+				let Some(stream) = self.stream.take() else {
+					return Ok(());
 				};
-				let reason = deletion_reason(deleted.reason.as_deref());
-				let stream = self.stream.take().unwrap();
 				self.stream_departure_deadline = None;
 				emit(Event::Voice(voice::Event::Stream {
 					channel: stream.channel,
@@ -1010,25 +1015,27 @@ impl Calls {
 			return emit(Event::Voice(voice::Event::Departed { channel, request }));
 		}
 		if own && self.departing.is_some() {
-			let departure_session = session
-				.as_ref()
-				.map(|session| Secret::new(session.to_string()))
-				.transpose()?;
+			let departing_dm = self.departing_guild.is_none();
 			let replaced = state.guild_id == self.departing_guild
 				&& state.channel_id.is_some()
-				&& departure_session.as_ref().is_some_and(|session| {
-					self.departing_session
-						.as_ref()
-						.is_some_and(|previous| previous.expose() != session.expose())
+				&& session.as_ref().is_some_and(|session| {
+					!session.is_empty()
+						&& self
+							.departing_session
+							.as_ref()
+							.is_some_and(|previous| previous.expose() != session.as_str())
 				});
-			if state.guild_id == self.departing_guild && (state.channel_id.is_none() || replaced) {
-				let (channel, request) = self.departing.take().expect("departing call");
+			if state.guild_id == self.departing_guild
+				&& (state.channel_id.is_none() || replaced)
+				&& let Some((channel, request)) = self.departing.take()
+			{
+				self.departing_guild = None;
 				self.departing_session = None;
 				self.departure_deadline = None;
 				emit(Event::Voice(voice::Event::Departed { channel, request }))?;
 			}
 			// Roster departure still applies, but this old ack must never be retagged to the next call.
-			if state.guild_id.is_none() {
+			if departing_dm && state.guild_id.is_none() && state.channel_id.is_none() {
 				return Ok(());
 			}
 		}
@@ -1084,7 +1091,9 @@ impl Calls {
 			return Ok(());
 		}
 		let secret = if own && matches_active {
-			session.map(|s| Secret::new(s.to_string())).transpose()?
+			session
+				.map(|mut s| Secret::new(std::mem::take(&mut *s)))
+				.transpose()?
 		} else {
 			None
 		};
@@ -1097,8 +1106,7 @@ impl Calls {
 					.is_some_and(|previous| previous.expose() != session.expose())
 			});
 		let taken_over = own && (moved || changed_session);
-		if taken_over {
-			let (channel, request) = self.active.take().expect("confirmed active call");
+		if taken_over && let Some((channel, request)) = self.active.take() {
 			self.active_guild = None;
 			self.active_session = None;
 			self.negotiation_server = None;
@@ -1106,7 +1114,8 @@ impl Calls {
 			self.clear_streams();
 			self.camera = false;
 			emit(Event::Voice(voice::Event::TakenOver { channel, request }))?;
-		} else if let Some(session) = &secret
+		} else if !taken_over
+			&& let Some(session) = &secret
 			&& self
 				.active_session
 				.as_ref()
@@ -1115,8 +1124,12 @@ impl Calls {
 			self.negotiation_revision = self.negotiation_revision.wrapping_add(1);
 			self.active_session = Some(Secret::new(session.expose().to_owned())?);
 		}
+		let leaves_active = own
+			&& self.active.is_some()
+			&& !matches_active
+			&& (state.channel_id.is_some() || self.active_guild == state.guild_id);
 		let request = self.active.and_then(|(_, request)| {
-			(own || self.active_guild == state.guild_id).then_some(request)
+			(self.active_guild == state.guild_id || leaves_active).then_some(request)
 		});
 		let secret = secret.filter(|_| !taken_over);
 		let participant = participant(&state);
@@ -1139,7 +1152,7 @@ impl Calls {
 			video: participant.video,
 			streaming: participant.streaming,
 		}))?;
-		if own && self.active.is_some() && !matches_active {
+		if leaves_active {
 			self.active = None;
 			self.active_guild = None;
 			self.active_session = None;
@@ -1159,7 +1172,7 @@ impl Calls {
 	) -> Result<(), Failure> {
 		match kind {
 			"STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_UPDATE" | "STREAM_DELETE" => {
-				self.stream_dispatch(kind, data, owner, emit)?;
+				self.stream_dispatch(kind, data, emit)?;
 			}
 			"CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" => {
 				let call: CallDto = decode(data).map_err(|_| Failure::Protocol)?;
@@ -1167,11 +1180,11 @@ impl Calls {
 					return Ok(());
 				}
 				if kind == "CALL_DELETE" {
-					if self
+					if let Some((channel, request)) = self
 						.departing
-						.is_some_and(|(channel, _)| channel == call.channel_id)
+						.take_if(|(channel, _)| *channel == call.channel_id)
 					{
-						let (channel, request) = self.departing.take().expect("departing call");
+						self.departing_guild = None;
 						self.departing_session = None;
 						self.departure_deadline = None;
 						emit(Event::Voice(voice::Event::Departed { channel, request }))?;
@@ -1247,7 +1260,7 @@ impl Calls {
 			}
 			"VOICE_SERVER_UPDATE" => {
 				let mut server: VoiceServerDto = decode(data).map_err(|_| Failure::Protocol)?;
-				let token = Zeroizing::new(std::mem::take(&mut server.token));
+				let mut token = Zeroizing::new(std::mem::take(&mut server.token));
 				let Some((channel, request)) = self.active else {
 					return Ok(());
 				};
@@ -1260,7 +1273,7 @@ impl Calls {
 				if server.endpoint.as_ref().is_some_and(|s| s.len() > 512) {
 					return Err(Failure::Capacity);
 				}
-				let token = Secret::new(token.to_string())?;
+				let token = Secret::new(std::mem::take(&mut *token))?;
 				if self
 					.negotiation_server
 					.as_ref()
@@ -1307,7 +1320,10 @@ fn deletion_reason(raw: Option<&str>) -> Option<&'static str> {
 		return Some("Discord ended the stream");
 	}
 	if std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|v| v == "1") {
-		eprintln!("[MashCord voice Stream] discord_delete_reason={raw}");
+		eprintln!(
+			"[MashCord voice Stream] discord_delete_reason={}",
+			raw.escape_debug()
+		);
 	}
 	Some(match raw {
 		"user_requested" => return None,
@@ -3039,5 +3055,333 @@ mod tests {
 				.is_ok(),
 			"freeing one slot allows watching another stream"
 		);
+	}
+
+	#[test]
+	fn guild_departure_tolerates_empty_session_ack_and_does_not_swallow_dm_state() {
+		let mut calls = Calls::default();
+		calls.allowed.insert(Id(20), Some(Id(10)));
+		calls.allowed.insert(Id(30), None);
+		let events = Mutex::new(Vec::new());
+		let emit = |event| {
+			events.lock().unwrap().push(event);
+			Ok(())
+		};
+		calls
+			.packet(Command::Join {
+				channel: Id(20),
+				request: 5,
+				ring: false,
+				mute: false,
+				deaf: false,
+			})
+			.unwrap();
+		calls
+			.packet(Command::Leave {
+				channel: Id(20),
+				request: 5,
+			})
+			.unwrap();
+		// An unrelated own DM voice state during a guild departure must not be dropped.
+		calls
+			.dispatch(
+				"VOICE_STATE_UPDATE",
+				br#"{"channel_id":"30","user_id":"1","session_id":"dm-session"}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(calls.departing.is_some());
+		assert!(matches!(
+			events.lock().unwrap().last(),
+			Some(Event::Voice(voice::Event::State {
+				guild: None,
+				channel: Some(Id(30)),
+				..
+			}))
+		));
+		// An empty session_id on a null-channel hangup ack must complete departure without error.
+		calls
+			.dispatch(
+				"VOICE_STATE_UPDATE",
+				br#"{"guild_id":"10","channel_id":null,"user_id":"1","session_id":""}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(calls.departing.is_none());
+		assert!(events.lock().unwrap().iter().any(|event| matches!(
+			event,
+			Event::Voice(voice::Event::Departed {
+				channel: Id(20),
+				request: 5
+			})
+		)));
+	}
+
+	#[test]
+	fn unrelated_guild_null_voice_state_does_not_kill_active_call() {
+		let mut calls = Calls::default();
+		calls.allowed.insert(Id(20), Some(Id(10)));
+		let events = Mutex::new(Vec::new());
+		let emit = |event| {
+			events.lock().unwrap().push(event);
+			Ok(())
+		};
+		calls
+			.packet(Command::Join {
+				channel: Id(20),
+				request: 6,
+				ring: false,
+				mute: false,
+				deaf: false,
+			})
+			.unwrap();
+		calls
+			.dispatch(
+				"VOICE_STATE_UPDATE",
+				br#"{"guild_id":"99","channel_id":null,"user_id":"1"}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert_eq!(calls.active, Some((Id(20), 6)));
+		assert_eq!(calls.active_guild, Some(Id(10)));
+		assert!(matches!(
+			events.lock().unwrap().last(),
+			Some(Event::Voice(voice::Event::State {
+				request: None,
+				guild: Some(Id(99)),
+				channel: None,
+				user: Id(1),
+				..
+			}))
+		));
+	}
+
+	#[test]
+	fn dm_stream_delete_emits_participant_stream_false_when_watching_or_user_requested() {
+		let mut calls = Calls::default();
+		calls.allowed.insert(Id(20), None);
+		calls
+			.packet(Command::Join {
+				channel: Id(20),
+				request: 7,
+				ring: false,
+				mute: false,
+				deaf: false,
+			})
+			.unwrap();
+		let events = Mutex::new(Vec::new());
+		let emit = |event| {
+			events.lock().unwrap().push(event);
+			Ok(())
+		};
+
+		// Watching a remote DM stream when the streamer ends it (stream_ended) must still clear ParticipantStream.
+		calls
+			.stream_packet(
+				Command::WatchStream {
+					channel: Id(20),
+					request: 7,
+					stream_request: 1,
+					streamer: Id(2),
+				},
+				Some(Id(1)),
+			)
+			.unwrap();
+		calls
+			.dispatch(
+				"STREAM_DELETE",
+				br#"{"stream_key":"call:20:2","reason":"stream_ended"}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(
+			events.lock().unwrap().iter().any(|event| matches!(
+				event,
+				Event::Voice(voice::Event::ParticipantStream {
+					channel: Id(20),
+					user: Id(2),
+					streaming: false,
+				})
+			)),
+			"ending a watched DM stream must emit ParticipantStream {{ streaming: false }}"
+		);
+		events.lock().unwrap().clear();
+
+		// When not watching, a remote streamer's user_requested STREAM_DELETE must still clear ParticipantStream.
+		calls
+			.dispatch(
+				"STREAM_DELETE",
+				br#"{"stream_key":"call:20:2","reason":"user_requested"}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(
+			events.lock().unwrap().iter().any(|event| matches!(
+				event,
+				Event::Voice(voice::Event::ParticipantStream {
+					channel: Id(20),
+					user: Id(2),
+					streaming: false,
+				})
+			)),
+			"remote user_requested DM STREAM_DELETE while not watching must emit ParticipantStream {{ streaming: false }}"
+		);
+	}
+
+	#[test]
+	fn invalidate_clears_departing_and_malformed_stream_delete_clears_stream() {
+		// 1. Invalidating a departing channel clears departing so joining another channel succeeds.
+		let mut calls = Calls::default();
+		calls.allowed.insert(Id(20), Some(Id(10)));
+		calls.allowed.insert(Id(30), Some(Id(10)));
+		calls
+			.packet(Command::Join {
+				channel: Id(20),
+				request: 1,
+				ring: false,
+				mute: false,
+				deaf: false,
+			})
+			.unwrap();
+		calls
+			.packet(Command::Leave {
+				channel: Id(20),
+				request: 1,
+			})
+			.unwrap();
+		assert!(calls.departing.is_some());
+		calls.invalidate(Id(20));
+		assert!(calls.departing.is_none());
+		assert!(calls.departure_deadline.is_none());
+		assert!(
+			calls
+				.packet(Command::Join {
+					channel: Id(30),
+					request: 2,
+					ring: false,
+					mute: false,
+					deaf: false,
+				})
+				.unwrap()
+				.is_some()
+		);
+
+		// 2. Malformed STREAM_DELETE (non-string reason) still clears self.stream and its deadline.
+		let events = Mutex::new(Vec::new());
+		let emit = |event| {
+			events.lock().unwrap().push(event);
+			Ok(())
+		};
+		calls
+			.stream_packet(
+				Command::StartStream {
+					channel: Id(30),
+					request: 2,
+					stream_request: 10,
+				},
+				Some(Id(1)),
+			)
+			.unwrap();
+		calls
+			.stream_packet(
+				Command::StopStream {
+					channel: Id(30),
+					request: 2,
+					stream_request: 10,
+				},
+				Some(Id(1)),
+			)
+			.unwrap();
+		calls
+			.dispatch(
+				"STREAM_DELETE",
+				br#"{"stream_key":"guild:10:30:1","reason":123}"#,
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert!(calls.stream.is_none());
+		assert!(calls.stream_departure_deadline.is_none());
+		assert!(
+			calls
+				.stream_packet(
+					Command::StartStream {
+						channel: Id(30),
+						request: 2,
+						stream_request: 11,
+					},
+					Some(Id(1)),
+				)
+				.is_ok()
+		);
+
+		// 3. Non-null DM VOICE_STATE_UPDATE for channel 30 during DM departure emits both Departed and State.
+		let mut dm = Calls::default();
+		dm.allowed.insert(Id(20), None);
+		dm.allowed.insert(Id(30), None);
+		let dm_events = Mutex::new(Vec::new());
+		let dm_emit = |event| {
+			dm_events.lock().unwrap().push(event);
+			Ok(())
+		};
+		dm.packet(Command::Join {
+			channel: Id(20),
+			request: 1,
+			ring: false,
+			mute: false,
+			deaf: false,
+		})
+		.unwrap();
+		dm.dispatch(
+			"VOICE_STATE_UPDATE",
+			br#"{"channel_id":"20","user_id":"1","session_id":"old-dm-session"}"#,
+			Some(Id(1)),
+			&dm_emit,
+		)
+		.unwrap();
+		dm.dispatch(
+			"VOICE_SERVER_UPDATE",
+			br#"{"channel_id":"20","token":"synthetic-token","endpoint":"voice.discord.media:443"}"#,
+			Some(Id(1)),
+			&dm_emit,
+		)
+		.unwrap();
+		let revision = dm.negotiation_revision;
+		assert!(dm.confirm_session(Id(20), 1, revision).is_some());
+		dm.packet(Command::Leave {
+			channel: Id(20),
+			request: 1,
+		})
+		.unwrap();
+		dm_events.lock().unwrap().clear();
+		dm.dispatch(
+			"VOICE_STATE_UPDATE",
+			br#"{"channel_id":"30","user_id":"1","session_id":"other-dm-session"}"#,
+			Some(Id(1)),
+			&dm_emit,
+		)
+		.unwrap();
+		let emitted = dm_events.lock().unwrap();
+		assert!(emitted.iter().any(|event| matches!(
+			event,
+			Event::Voice(voice::Event::Departed {
+				channel: Id(20),
+				request: 1,
+			})
+		)));
+		assert!(emitted.iter().any(|event| matches!(
+			event,
+			Event::Voice(voice::Event::State {
+				guild: None,
+				channel: Some(Id(30)),
+				user: Id(1),
+				..
+			})
+		)));
 	}
 }

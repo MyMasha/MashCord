@@ -63,7 +63,10 @@ impl H264Decoder {
 	/// Queue one Annex-B access unit. An error from an earlier picture surfaces here, so
 	/// the caller can recover with a keyframe or fall back.
 	pub fn decode(&mut self, access_unit: &[u8]) -> Result<(), &'static str> {
-		self.decode_timed(access_unit, (self.pictures as u64 + 1) * 33)
+		self.decode_timed(
+			access_unit,
+			(self.pictures as u64).saturating_add(1).saturating_mul(33),
+		)
 	}
 	pub fn decode_timed(&mut self, access_unit: &[u8], tag: u64) -> Result<(), &'static str> {
 		if tag > i64::MAX as u64 / 1_000_000 {
@@ -308,7 +311,11 @@ unsafe extern "C-unwind" fn output_frame(
 	// SAFETY: VideoToolbox keeps the image buffer alive for the duration of the callback.
 	match unsafe { apple::copy_nv12(&*image, super::check_live_dimensions) } {
 		Ok(picture) if pts.timescale > 0 && pts.value >= 0 => {
-			(output.sink)(picture, (pts.value as u64 * 1000) / pts.timescale as u64)
+			let ms = (u128::from(pts.value as u64) * 1000) / u128::from(pts.timescale as u64);
+			match u64::try_from(ms) {
+				Ok(ms) => (output.sink)(picture, ms),
+				Err(_) => output.error = Some(INVALID),
+			}
 		}
 		Ok(_) => output.error = Some(INVALID),
 		Err(error) => output.error = Some(error),

@@ -1,9 +1,6 @@
 //! Rules screening and onboarding questions that stand between a fresh member and the composer.
 //! Writes are never retried automatically; the gateway member stays authoritative.
-use crate::{
-	Command, State,
-	auth::{AuthState, Failure},
-};
+use crate::{Command, State, auth::Failure};
 use model::{
 	Id,
 	onboarding::{
@@ -80,6 +77,12 @@ pub struct Onboarding {
 	watch: Option<Id>,
 	sequence: u64,
 }
+impl Onboarding {
+	fn next_sequence(&mut self) -> u64 {
+		self.sequence = self.sequence.wrapping_add(1);
+		self.sequence
+	}
+}
 
 impl State {
 	fn gate(&self, guild: Id) -> Option<&Gate> {
@@ -113,7 +116,7 @@ impl State {
 		self.start_flow(guild, true);
 	}
 	fn start_flow(&mut self, guild: Id, explicit: bool) {
-		self.onboarding.sequence = self.onboarding.sequence.wrapping_add(1);
+		let request = self.onboarding.next_sequence();
 		self.onboarding.flow = Some(Flow {
 			guild,
 			form: None,
@@ -123,15 +126,12 @@ impl State {
 			outcome: None,
 			explicit,
 			submitted_onboarding: false,
-			request: self.onboarding.sequence,
+			request,
 		});
-	}
-	fn online(&self) -> bool {
-		self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected)
 	}
 	/// Issues the one form load the open dialog still needs.
 	pub fn load_onboarding(&mut self) -> Option<Command> {
-		let online = self.online();
+		let online = self.is_online();
 		let gate = self
 			.onboarding
 			.flow
@@ -146,12 +146,15 @@ impl State {
 		let verification = member.is_none_or(|m| m.pending);
 		let onboarding = member.is_none_or(|m| m.flags & COMPLETED_ONBOARDING == 0)
 			&& gate.is_none_or(|g| g.features.onboarding || g.member.is_none());
-		self.onboarding.sequence = self.onboarding.sequence.wrapping_add(1);
-		flow.request = self.onboarding.sequence;
+		let guild = flow.guild;
 		flow.loading = true;
+		let request = self.onboarding.next_sequence();
+		if let Some(flow) = &mut self.onboarding.flow {
+			flow.request = request;
+		}
 		Some(Command::Onboarding {
-			guild: flow.guild,
-			request: flow.request,
+			guild,
+			request,
 			action: Action::Load {
 				verification,
 				onboarding,
@@ -170,7 +173,7 @@ impl State {
 		}
 	}
 	pub fn submit_onboarding(&mut self, mut submission: Submission) -> Option<Command> {
-		let online = self.online();
+		let online = self.is_online();
 		let guild = self.onboarding.flow.as_ref()?.guild;
 		// Answers the gateway already recorded (for example after a partial failure) are not resent.
 		let member = self.gate(guild).and_then(|g| g.member);
@@ -201,16 +204,19 @@ impl State {
 		{
 			return None;
 		}
-		self.onboarding.sequence = self.onboarding.sequence.wrapping_add(1);
-		flow.request = self.onboarding.sequence;
+		let form = Box::new(form.clone());
 		flow.submitting = true;
 		flow.error = None;
 		flow.submitted_onboarding = submission.onboarding.is_some();
+		let request = self.onboarding.next_sequence();
+		if let Some(flow) = &mut self.onboarding.flow {
+			flow.request = request;
+		}
 		Some(Command::Onboarding {
 			guild,
-			request: flow.request,
+			request,
 			action: Action::Submit {
-				form: Box::new(form.clone()),
+				form,
 				submission: Box::new(submission),
 			},
 		})
@@ -229,7 +235,7 @@ impl State {
 		})
 	}
 	pub(crate) fn cancel_onboarding(&mut self) {
-		if let Some(flow) = &mut self.onboarding.flow
+		let next = if let Some(flow) = &mut self.onboarding.flow
 			&& (flow.loading || flow.submitting)
 		{
 			flow.error = Some(if flow.submitting {
@@ -239,13 +245,20 @@ impl State {
 			});
 			flow.loading = false;
 			flow.submitting = false;
-			self.onboarding.sequence = self.onboarding.sequence.wrapping_add(1);
-			flow.request = self.onboarding.sequence;
+			true
+		} else {
+			false
+		};
+		if next {
+			let request = self.onboarding.next_sequence();
+			if let Some(flow) = &mut self.onboarding.flow {
+				flow.request = request;
+			}
 		}
 	}
 	pub(crate) fn reset_onboarding(&mut self) {
 		self.onboarding = Onboarding {
-			sequence: self.onboarding.sequence.wrapping_add(1),
+			sequence: self.onboarding.next_sequence(),
 			..Onboarding::default()
 		};
 	}
@@ -295,6 +308,36 @@ impl State {
 				}
 				if snapshot {
 					self.onboarding.gates.clear();
+				} else {
+					let mut preview: BTreeMap<Id, Gate> = BTreeMap::new();
+					for update in &gates {
+						let gate = preview.entry(update.guild).or_insert_with(|| {
+							self.onboarding
+								.gates
+								.get(&update.guild)
+								.copied()
+								.unwrap_or_default()
+						});
+						if let Some(features) = update.features {
+							gate.features = features;
+						}
+						if let Some(member) = update.member {
+							gate.member = Some(member);
+						}
+					}
+					let mut next_len = self.onboarding.gates.len();
+					for (guild, gate) in &preview {
+						let existed = self.onboarding.gates.contains_key(guild);
+						let relevant = gate.relevant();
+						if !existed && relevant {
+							next_len += 1;
+						} else if existed && !relevant {
+							next_len -= 1;
+						}
+					}
+					if next_len > crate::MAX_NAV {
+						return Err("Onboarding gates exceed capacity");
+					}
 				}
 				for update in gates {
 					let gate = self.onboarding.gates.entry(update.guild).or_default();
@@ -307,9 +350,6 @@ impl State {
 					if !gate.relevant() {
 						self.onboarding.gates.remove(&update.guild);
 					}
-				}
-				if self.onboarding.gates.len() > crate::MAX_NAV {
-					return Err("Onboarding gates exceed capacity");
 				}
 				self.reconcile_onboarding();
 			}
@@ -519,5 +559,38 @@ mod tests {
 			.unwrap();
 		state.watch_onboarding(Id(10));
 		assert!(state.onboarding.flow.is_none());
+	}
+
+	#[test]
+	fn gates_event_enforces_max_nav_without_overflow_leak() {
+		let mut state = State::default();
+		let batch = |start: u64| {
+			(start..start + crate::MAX_NAV as u64)
+				.map(|id| GuildGate {
+					guild: Id(id),
+					features: Some(Features {
+						verification: true,
+						onboarding: false,
+					}),
+					member: None,
+				})
+				.collect()
+		};
+		state
+			.apply_onboarding(Event::Gates {
+				snapshot: false,
+				gates: batch(1),
+			})
+			.unwrap();
+		assert_eq!(state.onboarding.gates.len(), crate::MAX_NAV);
+		assert!(
+			state
+				.apply_onboarding(Event::Gates {
+					snapshot: false,
+					gates: batch(crate::MAX_NAV as u64 + 1),
+				})
+				.is_err()
+		);
+		assert!(state.onboarding.gates.len() <= crate::MAX_NAV);
 	}
 }

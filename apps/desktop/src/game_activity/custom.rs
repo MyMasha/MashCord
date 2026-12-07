@@ -71,7 +71,7 @@ pub(super) async fn run<A: Applications>(
 				.validate()
 				.map_err(|_| "Custom activity is too large. Shorten its text or links.")?;
 			if let Some(assets) = activity.assets.take() {
-				let session = session.as_mut().expect("custom session");
+				let session = session.get_or_insert_with(|| Session::new(application, &service));
 				if session.metadata.is_none() {
 					session.metadata = Some(service.metadata(application).await?);
 				}

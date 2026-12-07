@@ -21,10 +21,40 @@ const KINDS: [AppEventKind; 15] = [
 	AppEventKind::Typing,
 	AppEventKind::Polls,
 ];
+pub const KIND_COUNT: usize = KINDS.len();
+
+#[repr(usize)]
+#[derive(Clone, Copy)]
+enum Kind {
+	Account = 0,
+	Channels,
+	Members,
+	Presence,
+	ReadState,
+	MessageDetails,
+	Relationships,
+	Threads,
+	Roles,
+	Permissions,
+	Recovered,
+	Reactions,
+	Pins,
+	Typing,
+	Polls,
+}
 
 #[derive(Default, Clone, Copy)]
-pub struct Changes([bool; 15], Option<bool>);
+pub struct Changes([bool; KIND_COUNT], Option<bool>);
 impl Changes {
+	fn set(&mut self, kind: Kind) {
+		self.0[kind as usize] = true;
+	}
+	fn or_set(&mut self, kind: Kind, changed: bool) {
+		self.0[kind as usize] |= changed;
+	}
+	fn is_set(&self, kind: Kind) -> bool {
+		self.0[kind as usize]
+	}
 	pub fn capture(state: &State, envelope: &Envelope) -> Self {
 		let mut changes = Self::default();
 		if envelope.generation != state.generation {
@@ -47,10 +77,10 @@ impl Changes {
 			Event::ProfileEdited { user, .. } | Event::Profile { user, .. }
 				if state.user.as_ref().is_some_and(|own| own.id == *user) =>
 			{
-				changes.0[0] = true;
+				changes.set(Kind::Account);
 				// Own-user edits also refresh copies in loaded recipients/member rows.
-				changes.0[1] = true;
-				changes.0[2] = true;
+				changes.set(Kind::Channels);
+				changes.set(Kind::Members);
 			}
 			Event::GuildJoined(_)
 			| Event::GuildChanged(_)
@@ -69,42 +99,46 @@ impl Changes {
 			| Event::ForumPosts { result: Ok(_), .. }
 			| Event::Permissions(_)
 			| Event::PermissionsChanged
-			| Event::Unavailable(_) => changes.0[1] = true,
+			| Event::Unavailable(_) => changes.set(Kind::Channels),
 			Event::Message(message)
 			| Event::SendResult {
 				result: Ok(message),
 				..
-			} if readable(message.channel) && is_public_message(message) => changes.0[1] = true,
+			} if readable(message.channel) && is_public_message(message) => {
+				changes.set(Kind::Channels);
+			}
 			Event::History {
 				channel, request, ..
-			} if readable(*channel) && *request == state.request => changes.0[1] = true,
+			} if readable(*channel) && *request == state.request => changes.set(Kind::Channels),
 			Event::Delete { channel, .. } | Event::DeleteBulk { channel, .. }
 				if readable(*channel) =>
 			{
-				changes.0[1] = true
+				changes.set(Kind::Channels);
 			}
 			Event::ReadState(client_core::read_state::Event::Latest(entries))
 				if entries.iter().any(|(channel, _)| readable(*channel)) =>
 			{
-				changes.0[1] = true
+				changes.set(Kind::Channels);
 			}
 			Event::Members(members)
 				if state.selected == Some(members.channel)
 					&& state.member_request == members.request =>
 			{
-				changes.0[2] = true;
-				changes.0[3] = true;
+				changes.set(Kind::Members);
+				changes.set(Kind::Presence);
 			}
 			Event::RecipientAdded { channel, .. } | Event::RecipientRemoved { channel, .. }
 				if state.selected == Some(*channel) =>
 			{
-				changes.0[1] = true;
-				changes.0[2] = true;
-				changes.0[3] = true;
+				changes.set(Kind::Channels);
+				changes.set(Kind::Members);
+				changes.set(Kind::Presence);
 			}
 			Event::MemberPresence {
 				channel, request, ..
-			} if state.selected == Some(*channel) && state.member_request == *request => changes.0[3] = true,
+			} if state.selected == Some(*channel) && state.member_request == *request => {
+				changes.set(Kind::Presence);
+			}
 			Event::DirectPresence(updates)
 				if state
 					.selected
@@ -116,7 +150,7 @@ impl Changes {
 						})
 					}) =>
 			{
-				changes.0[3] = true
+				changes.set(Kind::Presence);
 			}
 			_ => {}
 		}
@@ -130,38 +164,41 @@ impl Changes {
 			&& guild.is_some()
 			&& *profile_guild == guild
 		{
-			changes.0[2] = true;
+			changes.set(Kind::Members);
 		}
-		changes.0[7] |= match &envelope.event {
-			Event::ThreadChanged { guild, .. }
-			| Event::ThreadRemoved { guild, .. }
-			| Event::ThreadsSync { guild, .. } => in_guild(*guild),
-			Event::ChannelCreated(value)
-			| Event::ChannelRestored(value)
-			| Event::PostCreated {
-				result: Ok(value), ..
-			} => matches!(value.kind, 10..=12) && value.guild.is_some_and(in_guild),
-			Event::ChannelChanged(patch) => state.channel(patch.id).is_some_and(|value| {
-				matches!(value.kind, 10..=12) && value.guild.is_some_and(in_guild)
-			}),
-			Event::Unavailable(id) => state.channel(*id).is_some_and(|value| {
-				matches!(value.kind, 10..=12) && value.guild.is_some_and(in_guild)
-			}),
-			Event::ForumPosts {
-				parent,
-				result: Ok(_),
-				..
-			}
-			| Event::Archives {
-				parent,
-				result: Ok(_),
-				..
-			} => state
-				.channel(*parent)
-				.and_then(|value| value.guild)
-				.is_some_and(in_guild),
-			_ => false,
-		};
+		changes.or_set(
+			Kind::Threads,
+			match &envelope.event {
+				Event::ThreadChanged { guild, .. }
+				| Event::ThreadRemoved { guild, .. }
+				| Event::ThreadsSync { guild, .. } => in_guild(*guild),
+				Event::ChannelCreated(value)
+				| Event::ChannelRestored(value)
+				| Event::PostCreated {
+					result: Ok(value), ..
+				} => matches!(value.kind, 10..=12) && value.guild.is_some_and(in_guild),
+				Event::ChannelChanged(patch) => state.channel(patch.id).is_some_and(|value| {
+					matches!(value.kind, 10..=12) && value.guild.is_some_and(in_guild)
+				}),
+				Event::Unavailable(id) => state.channel(*id).is_some_and(|value| {
+					matches!(value.kind, 10..=12) && value.guild.is_some_and(in_guild)
+				}),
+				Event::ForumPosts {
+					parent,
+					result: Ok(_),
+					..
+				}
+				| Event::Archives {
+					parent,
+					result: Ok(_),
+					..
+				} => state
+					.channel(*parent)
+					.and_then(|value| value.guild)
+					.is_some_and(in_guild),
+				_ => false,
+			},
+		);
 		if let Event::Permissions(event) = &envelope.event {
 			use client_core::permissions::Event::*;
 			let (roles, permissions, members) = match event {
@@ -186,25 +223,28 @@ impl Changes {
 				}
 				_ => (false, false, false),
 			};
-			changes.0[8] |= roles;
-			changes.0[9] |= permissions;
-			changes.0[2] |= members;
+			changes.or_set(Kind::Roles, roles);
+			changes.or_set(Kind::Permissions, permissions);
+			changes.or_set(Kind::Members, members);
 		}
 		if matches!(&envelope.event, Event::PermissionsChanged | Event::Resync) {
-			changes.0[8] |= guild.is_some();
-			changes.0[9] |= channel.is_some();
-			changes.0[2] |= guild.is_some();
+			changes.or_set(Kind::Roles, guild.is_some());
+			changes.or_set(Kind::Permissions, channel.is_some());
+			changes.or_set(Kind::Members, guild.is_some());
 		}
 		if let Event::ServerAdmin(event) = &envelope.event
 			&& in_guild(event.guild)
 			&& matches!(&event.result, Ok(model::server_admin::Result::Roles(_)))
 		{
-			changes.0[8] = true;
-			changes.0[9] = true;
-			changes.0[2] = true;
+			changes.set(Kind::Roles);
+			changes.set(Kind::Permissions);
+			changes.set(Kind::Members);
 		}
-		changes.0[5] |= message_details_changed(state, &envelope.event);
-		if changes.0[5] {
+		changes.or_set(
+			Kind::MessageDetails,
+			message_details_changed(state, &envelope.event),
+		);
+		if changes.is_set(Kind::MessageDetails) {
 			let ordinary = |m: &model::Message| {
 				state.selected == Some(m.channel) && is_ordinary_loaded_message(state, m)
 			};
@@ -220,35 +260,49 @@ impl Changes {
 					.get(id)
 					.is_some_and(|m| ordinary(m) && m.extra_content.poll)
 			};
-			changes.0[11] |= match &envelope.event {
-				Event::Reactions(_) => true,
-				Event::Patch(patch) => !matches!(patch.reactions, model::Patch::Absent),
-				Event::Message(m) | Event::SendResult { result: Ok(m), .. } => {
-					m.reactions.is_some()
-				}
-				Event::History { messages, .. } => messages
-					.iter()
-					.any(|m| ordinary(m) && m.reactions.is_some()),
-				Event::Delete { id, .. } => has_reactions(*id),
-				Event::DeleteBulk { ids, .. } => ids.iter().any(|id| has_reactions(*id)),
-				_ => false,
-			};
-			changes.0[12] |= matches!(&envelope.event, Event::Pinned { result: Ok(()), .. });
-			changes.0[14] |= match &envelope.event {
-				Event::Polls(_) => true,
-				Event::Patch(patch) => !matches!(patch.extra_content.poll, model::Patch::Absent),
-				Event::Message(m) | Event::SendResult { result: Ok(m), .. } => m.extra_content.poll,
-				Event::History { messages, .. } => {
-					messages.iter().any(|m| ordinary(m) && m.extra_content.poll)
-				}
-				Event::Delete { id, .. } => has_poll(*id),
-				Event::DeleteBulk { ids, .. } => ids.iter().any(|id| has_poll(*id)),
-				_ => false,
-			};
+			changes.or_set(
+				Kind::Reactions,
+				match &envelope.event {
+					Event::Reactions(_) => true,
+					Event::Patch(patch) => !matches!(patch.reactions, model::Patch::Absent),
+					Event::Message(m) | Event::SendResult { result: Ok(m), .. } => {
+						m.reactions.is_some()
+					}
+					Event::History { messages, .. } => messages
+						.iter()
+						.any(|m| ordinary(m) && m.reactions.is_some()),
+					Event::Delete { id, .. } => has_reactions(*id),
+					Event::DeleteBulk { ids, .. } => ids.iter().any(|id| has_reactions(*id)),
+					_ => false,
+				},
+			);
+			changes.or_set(
+				Kind::Pins,
+				matches!(&envelope.event, Event::Pinned { result: Ok(()), .. }),
+			);
+			changes.or_set(
+				Kind::Polls,
+				match &envelope.event {
+					Event::Polls(_) => true,
+					Event::Patch(patch) => {
+						!matches!(patch.extra_content.poll, model::Patch::Absent)
+					}
+					Event::Message(m) | Event::SendResult { result: Ok(m), .. } => {
+						m.extra_content.poll
+					}
+					Event::History { messages, .. } => {
+						messages.iter().any(|m| ordinary(m) && m.extra_content.poll)
+					}
+					Event::Delete { id, .. } => has_poll(*id),
+					Event::DeleteBulk { ids, .. } => ids.iter().any(|id| has_poll(*id)),
+					_ => false,
+				},
+			);
 		}
 		if let Event::UserAction(event) = &envelope.event {
 			use client_core::user_actions::Event::*;
-			changes.0[6] |=
+			changes.or_set(
+				Kind::Relationships,
 				matches!(
 					event,
 					Requests(_)
@@ -265,7 +319,8 @@ impl Changes {
 								| client_core::user_actions::Action::Block { .. },
 							..
 						}
-				);
+				),
+			);
 		}
 		changes
 	}
@@ -273,7 +328,7 @@ impl Changes {
 		self.1
 	}
 	pub fn recovered(&mut self) {
-		self.0[10] = true;
+		self.set(Kind::Recovered);
 	}
 	pub fn merge(&mut self, other: Self) {
 		for (changed, next) in self.0.iter_mut().zip(other.0) {
@@ -540,35 +595,33 @@ impl DataKey {
 		}
 	}
 	pub fn changed(&self, old: &Self) -> Changes {
-		Changes(
-			[
-				self.profile != old.profile,
-				self.channel != old.channel
-					|| self.directory != old.directory
-					|| self.channel_metadata != old.channel_metadata,
-				self.member_profile != old.member_profile,
-				false,
-				self.read != old.read,
-				self.messages != old.messages,
-				self.relationships != old.relationships,
-				self.forum_posts != old.forum_posts
-					|| self.forum_archive != old.forum_archive
-					|| self
+		let mut changes = Changes::default();
+		changes.or_set(Kind::Account, self.profile != old.profile);
+		changes.or_set(
+			Kind::Channels,
+			self.channel != old.channel
+				|| self.directory != old.directory
+				|| self.channel_metadata != old.channel_metadata,
+		);
+		changes.or_set(Kind::Members, self.member_profile != old.member_profile);
+		changes.or_set(Kind::ReadState, self.read != old.read);
+		changes.or_set(Kind::MessageDetails, self.messages != old.messages);
+		changes.or_set(Kind::Relationships, self.relationships != old.relationships);
+		changes.or_set(
+			Kind::Threads,
+			self.forum_posts != old.forum_posts
+				|| self.forum_archive != old.forum_archive
+				|| self
+					.channel_metadata
+					.and_then(|(id, _, post)| post.then_some(id))
+					!= old
 						.channel_metadata
-						.and_then(|(id, _, post)| post.then_some(id))
-						!= old
-							.channel_metadata
-							.and_then(|(id, _, post)| post.then_some(id)),
-				false,
-				self.permissions != old.permissions,
-				false,
-				false,
-				self.pins != old.pins,
-				self.typing != old.typing,
-				false,
-			],
-			None,
-		)
+						.and_then(|(id, _, post)| post.then_some(id)),
+		);
+		changes.or_set(Kind::Permissions, self.permissions != old.permissions);
+		changes.or_set(Kind::Pins, self.pins != old.pins);
+		changes.or_set(Kind::Typing, self.typing != old.typing);
+		changes
 	}
 }
 

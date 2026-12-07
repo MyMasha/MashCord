@@ -155,23 +155,17 @@ pub struct Invocation {
 
 fn name(value: &str) -> bool {
 	!value.is_empty()
-		&& value.len() <= 128
-		&& value.chars().count() <= 32
-		&& value.chars().all(|c| !c.is_control() && !c.is_whitespace())
+		&& crate::validation::valid_text_chars(value, 32, false)
+		&& !value.chars().any(char::is_whitespace)
 }
 fn description(value: &str) -> bool {
-	!value.is_empty()
-		&& value.len() <= 400
-		&& value.chars().count() <= 100
-		&& !value.chars().any(char::is_control)
+	!value.is_empty() && crate::validation::valid_text_chars(value, 100, false)
 }
 fn metadata(values: &Option<Vec<u8>>, max: u8) -> bool {
 	values.as_ref().is_none_or(|values| {
 		values.len() <= max as usize + 1
-			&& values
-				.iter()
-				.enumerate()
-				.all(|(i, value)| *value <= max && !values[..i].contains(value))
+			&& values.iter().all(|value| *value <= max)
+			&& crate::validation::all_unique_by(values, |value| *value)
 	})
 }
 // JSON strings escape each byte by at most six bytes. Conservative estimates avoid
@@ -314,7 +308,12 @@ impl CommandOption {
 			3 | 6..=9 => Value::String(text.to_owned()),
 			4 => Value::Integer(text.parse().map_err(|_| "Enter a whole number")?),
 			5 => Value::Boolean(text.parse().map_err(|_| "Choose true or false")?),
-			10 => Value::Number(text.parse().map_err(|_| "Enter a finite number")?),
+			10 => Value::Number(
+				text.parse::<f64>()
+					.ok()
+					.filter(|n| n.is_finite())
+					.ok_or("Enter a finite number")?,
+			),
 			11 => return Err("Attachment command options are not supported yet"),
 			_ => return Err("This command option is unsupported"),
 		};
@@ -402,7 +401,7 @@ impl Command {
 			+ self.name.capacity()
 			+ self.description.capacity()
 			+ self.application_name.capacity()
-			+ self.application_icon.as_ref().map_or(0, String::capacity)
+			+ crate::validation::opt_str_capacity(&self.application_icon)
 			+ self.permissions.bytes()
 			- size_of::<CommandPermissions>()
 			+ self.application_permissions.bytes()
@@ -433,8 +432,7 @@ impl Command {
 			&& self.kind == 1
 			&& name(&self.name)
 			&& description(&self.description)
-			&& self.application_name.len() <= 400
-			&& !self.application_name.chars().any(char::is_control)
+			&& crate::validation::valid_text_bytes(&self.application_name, 400)
 			&& self
 				.application_icon
 				.as_deref()
@@ -447,22 +445,30 @@ impl Command {
 			&& self.bytes() <= MAX_COMMAND_BYTES
 			&& self.wire_bytes() <= MAX_COMMAND_BYTES
 	}
-	pub fn options_at(&self, path: &[String]) -> Result<&[CommandOption], &'static str> {
+	fn resolve_path<'a>(
+		&'a self,
+		path: &[String],
+	) -> Result<(Vec<&'a CommandOption>, &'a [CommandOption]), &'static str> {
 		if path.len() > 2 {
 			return Err("Invalid subcommand path");
 		}
+		let mut trail = Vec::with_capacity(path.len());
 		let mut options = self.options.as_slice();
 		for part in path {
 			let option = options
 				.iter()
 				.find(|o| o.name == *part && o.kind <= 2)
 				.ok_or("This subcommand is no longer available")?;
+			trail.push(option);
 			options = &option.options;
 		}
 		if options.iter().any(|o| o.kind <= 2) {
 			return Err("Choose a subcommand");
 		}
-		Ok(options)
+		Ok((trail, options))
+	}
+	pub fn options_at(&self, path: &[String]) -> Result<&[CommandOption], &'static str> {
+		self.resolve_path(path).map(|(_, options)| options)
 	}
 	pub fn invocation(
 		&self,
@@ -472,7 +478,7 @@ impl Command {
 		if !self.valid() || values.len() > 25 {
 			return Err("Invalid command schema or too many values");
 		}
-		let schema = self.options_at(path)?;
+		let (trail, schema) = self.resolve_path(path)?;
 		let mut seen = BTreeSet::new();
 		for (name, _) in values {
 			if !seen.insert(name) || !schema.iter().any(|o| o.name == *name) {
@@ -500,12 +506,7 @@ impl Command {
 				options: Vec::new(),
 			});
 		}
-		for depth in (0..path.len()).rev() {
-			let mut branch = &self.options;
-			for part in &path[..depth] {
-				branch = &branch.iter().find(|o| o.name == *part).unwrap().options;
-			}
-			let selected = branch.iter().find(|o| o.name == path[depth]).unwrap();
+		for selected in trail.into_iter().rev() {
 			options = vec![Argument {
 				kind: selected.kind,
 				name: selected.name.clone(),
@@ -580,4 +581,68 @@ pub fn valid_catalog(commands: &[Command]) -> bool {
 			.iter()
 			.all(|command| command.valid() && ids.insert(command.id))
 		&& catalog_bytes(commands) <= MAX_CATALOG_BYTES
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn invocation_wraps_subcommand_group_and_rejects_non_finite_numbers() {
+		let command = Command {
+			id: Id(1),
+			version: Id(2),
+			application_id: Id(3),
+			guild_id: None,
+			kind: 1,
+			name: "calc".into(),
+			description: "Calculator".into(),
+			options: vec![CommandOption {
+				kind: 2,
+				name: "math".into(),
+				description: "Math group".into(),
+				options: vec![CommandOption {
+					kind: 1,
+					name: "scale".into(),
+					description: "Scale factor".into(),
+					options: vec![CommandOption {
+						kind: 10,
+						name: "factor".into(),
+						description: "Finite multiplier".into(),
+						required: true,
+						..CommandOption::default()
+					}],
+					..CommandOption::default()
+				}],
+				..CommandOption::default()
+			}],
+			contexts: None,
+			integration_types: None,
+			application_name: "App".into(),
+			application_icon: None,
+			default_member_permissions: None,
+			permissions: CommandPermissions::default(),
+			application_permissions: CommandPermissions::default(),
+		};
+		let path = vec!["math".into(), "scale".into()];
+		assert_eq!(
+			command.invocation(&path, &[("factor".into(), "NaN".into())]),
+			Err("Enter a finite number")
+		);
+		assert_eq!(
+			command.invocation(&path, &[("factor".into(), "inf".into())]),
+			Err("Enter a finite number")
+		);
+		let ok = command
+			.invocation(&path, &[("factor".into(), "2.5".into())])
+			.unwrap();
+		assert!(ok.valid());
+		assert_eq!(ok.options.len(), 1);
+		assert_eq!(ok.options[0].name, "math");
+		assert_eq!(ok.options[0].options[0].name, "scale");
+		assert_eq!(
+			ok.options[0].options[0].options[0].value,
+			Some(Value::Number(2.5))
+		);
+	}
 }

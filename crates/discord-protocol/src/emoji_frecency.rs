@@ -210,7 +210,12 @@ pub fn encode_uses(current: &Decoded, uses: &[Use<'_>], now: u64) -> Result<Stri
 			continue;
 		}
 		let existing = current.emoji[kind.slot()].as_deref().ok_or(DecodeError)?;
-		let mut subtree = Vec::with_capacity(existing.len() + uses.len() * 64);
+		let mut subtree = Vec::with_capacity(
+			existing
+				.len()
+				.saturating_add(uses.len().saturating_mul(64))
+				.min(MAX_SUBTREE),
+		);
 		let mut written = vec![false; uses.len()];
 		let mut entries = 0;
 		for field in fields(existing)? {

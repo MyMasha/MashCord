@@ -1,6 +1,6 @@
 //! Offline message-link showcase, including exact target pages for native interaction checks.
-use crate::{message, permission_snapshot};
-use client_core::{Envelope, Event, State};
+use crate::{apply_event, clean_message, permission_snapshot};
+use client_core::{Event, State};
 use model::{Freshness, Guild, Id, Message};
 
 const FIRST: u64 = 1_100;
@@ -32,12 +32,7 @@ fn records(channel: Id) -> Vec<Message> {
 			} else {
 				100 + index as u64
 			};
-			let mut record = message(id, channel);
-			record.content = content;
-			record.embeds.clear();
-			record.attachments.clear();
-			record.reactions = Some(vec![]);
-			record
+			clean_message(id, channel, content)
 		})
 		.collect()
 }
@@ -85,11 +80,9 @@ pub fn message_links_demo_state() -> State {
 	state.search_target = None;
 	state.freshness = Freshness::Fresh;
 	state.older_exhausted = true;
-	state.channels.iter_mut().for_each(|channel| {
-		if channel.id == Id(20) {
-			channel.last_message = Some(Id(FIRST + 6));
-		}
-	});
+	if let Some(channel) = state.channels.iter_mut().find(|c| c.id == Id(20)) {
+		channel.last_message = Some(Id(FIRST + 6));
+	}
 	state.status = "Offline message-link fixture · no account or network access";
 	state.revision += 1;
 	state
@@ -106,25 +99,28 @@ pub fn load_message_link_page(
 	assert!(before.is_none() || after.is_none());
 	let mut messages = records(channel);
 	if channel == Id(20) {
-		let mut old = message(100, channel);
-		old.content = "Original old message · outside the showcase's initial window.".into();
-		old.embeds.clear();
-		old.attachments.clear();
-		messages.insert(0, old);
+		messages.insert(
+			0,
+			clean_message(
+				100,
+				channel,
+				"Original old message · outside the showcase's initial window.",
+			),
+		);
 	}
 	messages.retain(|message| {
 		before.is_none_or(|before| message.id < before)
 			&& after.is_none_or(|after| message.id > after)
 	});
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::History {
+	apply_event(
+		state,
+		Event::History {
 			channel,
 			request,
 			older: before.is_some(),
 			messages,
 		},
-	});
+	);
 }
 
 #[cfg(test)]

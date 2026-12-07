@@ -196,7 +196,7 @@ fn sensitive(key: &str) -> bool {
 	)
 }
 fn append(output: &mut String, text: &str) -> Result<(), DecodeError> {
-	if output.len() + text.len() > m::MAX_VALUE_BYTES {
+	if output.len().saturating_add(text.len()) > m::MAX_VALUE_BYTES {
 		return Err(DecodeError);
 	}
 	output.push_str(text);
@@ -217,7 +217,11 @@ fn display_value(
 		Value::Number(value) => append(output, &value.to_string()),
 		Value::String(value) => append(
 			output,
-			if value.contains("/webhooks/") {
+			if value
+				.as_bytes()
+				.windows(10)
+				.any(|window| window.eq_ignore_ascii_case(b"/webhooks/"))
+			{
 				"[redacted]"
 			} else {
 				value
@@ -276,6 +280,15 @@ mod tests {
 		assert!(display.contains("https://cdn.discordapp.com/avatars/1/example.png"));
 		assert_eq!(
 			display_patch("url", Patch::Value(json!("SYNTHETIC_URL")), true).unwrap(),
+			Patch::Value("[redacted]".into())
+		);
+		assert_eq!(
+			display_patch(
+				"future",
+				Patch::Value(json!("https://discord.com/api/WEBHOOKS/1/SYNTHETIC")),
+				false
+			)
+			.unwrap(),
 			Patch::Value("[redacted]".into())
 		);
 	}

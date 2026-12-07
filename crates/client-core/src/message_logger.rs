@@ -45,6 +45,35 @@ fn contains_everyone_mention(content: &str) -> bool {
 	content.contains("@everyone") || content.contains("@here")
 }
 
+/// Mirrors `session_cache::Timeline::patch` field validation so invalid patches targeting
+/// dormant resident windows or oversized bodies are never staged or logged.
+fn valid_patch_for_logger(patch: &MessagePatch, ignore_reactions: bool) -> bool {
+	!matches!(&patch.poll, Patch::Value(Some(poll)) if !poll.valid())
+		&& !matches!(&patch.content, Patch::Value(s) if s.len() > 64 * 1024)
+		&& (ignore_reactions
+			|| !matches!(&patch.reactions, Patch::Value(r) if !model::valid_reactions(r)))
+		&& !matches!(&patch.mentions, Patch::Value(users) if !model::valid_mentions(users))
+		&& !matches!(&patch.application_id, Patch::Value(id) if id.0 == 0)
+		&& !matches!(&patch.sticker_items, Patch::Value(s) if !model::valid_stickers(s, model::MAX_MESSAGE_STICKERS))
+		&& !matches!(&patch.components, Patch::Value(c) if !model::valid_components(c))
+		&& !matches!(&patch.embeds, Patch::Value(embeds) if !model::valid_embeds(embeds))
+		&& !matches!(&patch.attachments, Patch::Value(attachments) if !model::valid_attachments(attachments))
+}
+
+/// Edit-log metadata captured before resident invalidation and committed only after patch admission.
+pub(crate) struct StagedMessageEdit {
+	message_id: Id,
+	channel_id: Id,
+	author_id: Id,
+	guild_id: Option<Id>,
+	author_name: String,
+	before_content: String,
+	after_content: String,
+	ghost_ping: bool,
+	previous_timestamp_ms: i64,
+	timestamp: i64,
+}
+
 /// One prior version of an edited message captured in the session ring buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditRevision {
@@ -341,42 +370,34 @@ impl MessageLogger {
 		}
 	}
 
-	#[allow(clippy::too_many_arguments)]
-	fn record_edit(
-		&mut self,
-		message: &Message,
-		before_content: &str,
-		after_content: &str,
-		guild_id: Option<Id>,
-		author_name: String,
-		ghost_ping: bool,
-		previous_timestamp_ms: i64,
-		timestamp: i64,
-	) {
-		self.edit_history
-			.record(message.id, before_content, previous_timestamp_ms);
+	fn record_edit(&mut self, edit: StagedMessageEdit) {
+		self.edit_history.record(
+			edit.message_id,
+			&edit.before_content,
+			edit.previous_timestamp_ms,
+		);
 		let entry = LoggedMessageEntry {
-			message_id: message.id,
-			channel_id: message.channel,
-			guild_id,
-			author_id: message.author.id,
-			author_name: author_name.clone(),
-			timestamp,
+			message_id: edit.message_id,
+			channel_id: edit.channel_id,
+			guild_id: edit.guild_id,
+			author_id: edit.author_id,
+			author_name: edit.author_name.clone(),
+			timestamp: edit.timestamp,
 			kind: LoggedMessageKind::Edited {
-				before: before_content.to_owned(),
-				after: after_content.to_owned(),
+				before: edit.before_content,
+				after: edit.after_content.clone(),
 			},
-			content: after_content.to_owned(),
-			ghost_ping,
+			content: edit.after_content,
+			ghost_ping: edit.ghost_ping,
 		};
 		self.push_entry(entry, true);
-		if ghost_ping {
+		if edit.ghost_ping {
 			self.push_ghost_notice(GhostPingNotice {
-				message_id: message.id,
-				channel_id: message.channel,
-				guild_id,
+				message_id: edit.message_id,
+				channel_id: edit.channel_id,
+				guild_id: edit.guild_id,
 				author_name: model::message_log::truncate_utf8(
-					&author_name,
+					&edit.author_name,
 					model::message_log::MAX_LOG_AUTHOR_BYTES,
 				),
 				deleted: false,
@@ -404,7 +425,7 @@ impl State {
 	/// Clears all session message logs, edit history, and ghost-ping indicators.
 	pub fn clear_message_logs(&mut self) {
 		self.message_logger.clear();
-		self.revision += 1;
+		self.revision = self.revision.wrapping_add(1);
 	}
 
 	/// Returns an already-loaded, non-deleted message from the active timeline or a dormant
@@ -535,7 +556,72 @@ impl State {
 		!(still_direct || still_everyone || still_role)
 	}
 
-	/// Observes incoming delete/update events before `timeline` and `resident` mutate.
+	/// Captures edit-log metadata before `invalidate_resident_event` and `timeline.patch` run.
+	/// Callers must commit the returned edit only after the patch is accepted.
+	pub(crate) fn prepare_message_patch_log(
+		&self,
+		patch: &MessagePatch,
+	) -> Option<StagedMessageEdit> {
+		if !self.message_logger.enabled()
+			|| !valid_patch_for_logger(patch, self.reactions.invalidated(patch.id))
+		{
+			return None;
+		}
+		let Patch::Value(new_content) = &patch.content else {
+			return None;
+		};
+		let old = self.loaded_message_for_logger(patch.channel, patch.id)?;
+		// Gateway updates describe the outer message, never edits to its frozen snapshot.
+		if old.forwarded {
+			return None;
+		}
+		// Ignore out-of-order older edits, mirroring timeline reconciliation.
+		if matches!(patch.edited, Patch::Value(at) if old.edited_at.is_some_and(|prev| at < prev)) {
+			return None;
+		}
+		// If this is our own optimistic edit landing back from the gateway, recover the
+		// pre-edit content captured before optimistic patching.
+		let before_content = self
+			.message_actions
+			.pending_edit_before(patch.channel, patch.id)
+			.map(str::to_owned)
+			.unwrap_or_else(|| old.content.clone());
+		// Ignore no-op edits where message content did not change (e.g., embed unfurls).
+		if before_content == *new_content {
+			return None;
+		}
+		let guild_id = self.channel(patch.channel).and_then(|c| c.guild);
+		let author_name = self.message_author_name(old).to_owned();
+		let ghost_ping = self.patch_removed_my_mention(old, patch);
+		let previous_timestamp_ms = old
+			.edited_at
+			.and_then(|ns| i64::try_from(ns / 1_000_000).ok())
+			.unwrap_or_else(|| snowflake_timestamp_ms(old.id));
+		let timestamp = match patch.edited {
+			Patch::Value(ns) => i64::try_from(ns / 1_000_000).unwrap_or_else(|_| now_unix_ms()),
+			_ => now_unix_ms(),
+		};
+		Some(StagedMessageEdit {
+			message_id: old.id,
+			channel_id: old.channel,
+			author_id: old.author.id,
+			guild_id,
+			author_name,
+			before_content,
+			after_content: new_content.clone(),
+			ghost_ping,
+			previous_timestamp_ms,
+			timestamp,
+		})
+	}
+
+	/// Commits a previously staged edit log after the corresponding patch was accepted.
+	pub(crate) fn commit_message_patch_log(&mut self, edit: StagedMessageEdit) {
+		self.message_logger.record_edit(edit);
+	}
+
+	/// Observes incoming delete events before `timeline` and `resident` mutate.
+	/// `Event::Patch` is staged via `prepare_message_patch_log` and committed only if accepted.
 	pub(crate) fn observe_message_logger(&mut self, event: &Event) {
 		if !self.message_logger.enabled() {
 			return;
@@ -559,8 +645,12 @@ impl State {
 			Event::DeleteBulk { channel, ids } if ids.len() <= 100 => {
 				let guild_id = self.channel(*channel).and_then(|c| c.guild);
 				let timestamp = now_unix_ms();
+				let mut seen = BTreeSet::new();
 				let mut recorded = Vec::new();
 				for id in ids {
+					if !seen.insert(*id) {
+						continue;
+					}
 					if let Some(old) = self.loaded_message_for_logger(*channel, *id) {
 						recorded.push((
 							old.clone(),
@@ -578,56 +668,6 @@ impl State {
 						timestamp,
 					);
 				}
-			}
-			Event::Patch(patch) => {
-				let Patch::Value(new_content) = &patch.content else {
-					return;
-				};
-				let Some(old) = self
-					.loaded_message_for_logger(patch.channel, patch.id)
-					.cloned()
-				else {
-					return;
-				};
-				// Ignore out-of-order older edits, mirroring timeline reconciliation.
-				if matches!(patch.edited, Patch::Value(at) if old.edited_at.is_some_and(|prev| at < prev))
-				{
-					return;
-				}
-				// If this is our own optimistic edit landing back from the gateway, recover the
-				// pre-edit content captured before optimistic patching.
-				let before_content = self
-					.message_actions
-					.pending_edit_before(patch.channel, patch.id)
-					.map(str::to_owned)
-					.unwrap_or_else(|| old.content.clone());
-				// Ignore no-op edits where message content did not change (e.g., embed unfurls).
-				if before_content == *new_content {
-					return;
-				}
-				let guild_id = self.channel(patch.channel).and_then(|c| c.guild);
-				let author_name = self.message_author_name(&old).to_owned();
-				let ghost_ping = self.patch_removed_my_mention(&old, patch);
-				let previous_timestamp_ms = old
-					.edited_at
-					.and_then(|ns| i64::try_from(ns / 1_000_000).ok())
-					.unwrap_or_else(|| snowflake_timestamp_ms(old.id));
-				let timestamp = match patch.edited {
-					Patch::Value(ns) => {
-						i64::try_from(ns / 1_000_000).unwrap_or_else(|_| now_unix_ms())
-					}
-					_ => now_unix_ms(),
-				};
-				self.message_logger.record_edit(
-					&old,
-					&before_content,
-					new_content,
-					guild_id,
-					author_name,
-					ghost_ping,
-					previous_timestamp_ms,
-					timestamp,
-				);
 			}
 			_ => {}
 		}
@@ -1100,5 +1140,119 @@ mod tests {
 		}
 		assert!(byte_logger.entry_bytes() <= MAX_LOG_BYTES);
 		assert!(byte_logger.entries().len() < 400);
+	}
+
+	#[test]
+	fn delete_bulk_deduplicates_repeated_message_ids() {
+		let mut state = ready_state();
+		state.set_message_logger_enabled(true);
+		let me = user(1, "Me");
+		let eve = user(4, "Eve");
+		let mut ping = sample_message(300, 20, eve, "hey <@1>!");
+		ping.mentions.push(me);
+		apply_event(&mut state, Event::Message(ping));
+		apply_event(
+			&mut state,
+			Event::DeleteBulk {
+				channel: Id(20),
+				ids: vec![Id(300), Id(300), Id(300)],
+			},
+		);
+		assert_eq!(state.message_logger.entries().len(), 1);
+		assert_eq!(state.message_logger.unread_ghost_pings(), 1);
+		assert_eq!(state.message_logger.take_ghost_notices().len(), 1);
+	}
+
+	#[test]
+	fn forwarded_message_outer_patch_does_not_log_edit_or_ghost_ping() {
+		let mut state = ready_state();
+		state.set_message_logger_enabled(true);
+		let me = user(1, "Me");
+		let eve = user(4, "Eve");
+		let mut forwarded = sample_message(400, 20, eve, "Forwarded <@1>");
+		forwarded.forwarded = true;
+		forwarded.mentions.push(me);
+		apply_event(&mut state, Event::Message(forwarded));
+		apply_event(
+			&mut state,
+			Event::Patch(content_patch(20, 400, "", None, Patch::Value(vec![]))),
+		);
+		assert!(
+			state.message_edits(Id(400)).is_empty(),
+			"outer patch on forwarded message must not record an edit revision"
+		);
+		assert!(
+			state.message_logger.entries().is_empty(),
+			"outer patch on forwarded message must not emit a message log entry"
+		);
+		assert!(
+			!state.message_logger.is_ghost_ping(Id(400)),
+			"outer patch on forwarded message must not flag a ghost ping"
+		);
+	}
+
+	#[test]
+	fn rejected_oversized_patch_does_not_record_edit_or_ghost_ping() {
+		let me = user(1, "Me");
+		let eve = user(4, "Eve");
+
+		// 1. Oversized content patch (> 64 KiB) rejected by timeline.patch must not log.
+		{
+			let mut state = ready_state();
+			state.set_message_logger_enabled(true);
+			let mut ping = sample_message(500, 20, eve.clone(), "hey <@1>!");
+			ping.mentions.push(me.clone());
+			apply_event(&mut state, Event::Message(ping));
+			let oversized = "x".repeat(64 * 1024 + 1);
+			apply_event(
+				&mut state,
+				Event::Patch(content_patch(
+					20,
+					500,
+					&oversized,
+					Some(5_000_000_000),
+					Patch::Value(vec![]),
+				)),
+			);
+			assert_eq!(state.status, "Message patch exceeds capacity");
+			assert!(state.message_edits(Id(500)).is_empty());
+			assert!(state.message_logger.entries().is_empty());
+			assert!(!state.message_logger.is_ghost_ping(Id(500)));
+			assert_eq!(state.message_logger.unread_ghost_pings(), 0);
+			assert!(state.message_logger.take_ghost_notices().is_empty());
+		}
+
+		// 2. Small content patch that passes field checks yet fails timeline.patch reconciliation
+		//    must also never record an edit or ghost ping.
+		{
+			let mut state = ready_state();
+			state.set_message_logger_enabled(true);
+			let mut ping = sample_message(501, 20, eve, "hey <@1>!");
+			ping.mentions.push(me);
+			apply_event(&mut state, Event::Message(ping));
+			state.timeline.begin_page(false);
+			for id in 1000..(1000 + session_cache::MAX_MUTATIONS as u64) {
+				state.timeline.delete(Id(id)).unwrap();
+			}
+			apply_event(
+				&mut state,
+				Event::Patch(content_patch(
+					20,
+					501,
+					"never mind",
+					Some(6_000_000_000),
+					Patch::Value(vec![]),
+				)),
+			);
+			assert_eq!(
+				state.status,
+				"Reconciliation capacity exceeded; reload required"
+			);
+			assert!(state.message_edits(Id(501)).is_empty());
+			assert!(state.message_logger.entries().is_empty());
+			assert!(!state.message_logger.is_ghost_ping(Id(501)));
+			assert_eq!(state.message_logger.unread_ghost_pings(), 0);
+			assert!(state.message_logger.take_ghost_notices().is_empty());
+		}
 	}
 }

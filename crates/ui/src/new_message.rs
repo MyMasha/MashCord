@@ -72,22 +72,93 @@ impl NewMessageUi {
 		self.selected.retain(|user| state.friend(*user).is_some());
 		let mut create = false;
 		let mut close = false;
+		let mut enter_submit = false;
 		let pending = state.user_action_pending();
+		let ready =
+			!self.selected.is_empty() && !pending && (state.demo || state.gateway_connected);
 		let response =
 			dialog::Dialog::new("new-message", crate::i18n::translate("new-message-title"))
 				.subtitle(crate::i18n::translate("new-message-subtitle"))
 				.width(440.0)
 				.show(ctx, |d| {
 					d.content(|ui| {
-						let input = design::input(
-							ui,
-							egui::TextEdit::singleline(&mut self.query)
-								.align(egui::Align2::LEFT_CENTER)
-								.hint_text(crate::i18n::translate("new-message-search"))
-								.char_limit(128),
-						);
-						if std::mem::take(&mut self.focus) {
-							input.request_focus();
+						let colors = design::palette(ui);
+						let has_query = !self.query.is_empty();
+						ui.horizontal(|ui| {
+							let width = (ui.available_width() - if has_query { 32.0 } else { 0.0 })
+								.max(80.0);
+							let input = ui
+								.allocate_ui(egui::vec2(width, 40.0), |ui| {
+									design::input(
+										ui,
+										egui::TextEdit::singleline(&mut self.query)
+											.align(egui::Align2::LEFT_CENTER)
+											.hint_text(crate::i18n::translate("new-message-search"))
+											.char_limit(128),
+									)
+								})
+								.inner;
+							if std::mem::take(&mut self.focus) {
+								input.request_focus();
+							}
+							if ready
+								&& input.lost_focus() && ui
+								.input(|input| input.key_pressed(egui::Key::Enter))
+							{
+								enter_submit = true;
+							}
+							if has_query
+								&& crate::icons::button(
+									ui,
+									crate::icons::Icon::Close,
+									24.0,
+									&crate::i18n::translate("friends-search-clear-search"),
+								)
+								.clicked()
+							{
+								self.query.clear();
+								self.focus = true;
+							}
+						});
+						if !self.selected.is_empty() {
+							ui.add_space(6.0);
+							let mut remove = None;
+							ui.horizontal_wrapped(|ui| {
+								ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+								for &id in &self.selected {
+									let Some(friend) = state.friend(id) else {
+										continue;
+									};
+									let label = format!("{} ×", state.user_display_name(friend));
+									if ui
+										.add_enabled(
+											!pending,
+											egui::Button::new(
+												egui::RichText::new(label)
+													.size(12.5)
+													.color(colors.text_strong),
+											)
+											.fill(colors.raised)
+											.corner_radius(6),
+										)
+										.clicked()
+									{
+										remove = Some(id);
+									}
+								}
+								ui.label(
+									egui::RichText::new(format!(
+										"{}/{}",
+										self.selected.len(),
+										MAX_GROUP_RECIPIENTS
+									))
+									.size(12.0)
+									.color(colors.muted),
+								);
+							});
+							if let Some(id) = remove {
+								self.selected.retain(|user| *user != id);
+							}
 						}
 						design::hint(ui, &crate::i18n::translate("new-message-hint"));
 						ui.add_space(8.0);
@@ -159,7 +230,7 @@ impl NewMessageUi {
 								dialog::action(ui, "new-message-create", dialog::Action::Primary)
 							})
 							.inner
-							.clicked();
+							.clicked() || (enter_submit && ready);
 						close = dialog::action(ui, "new-message-cancel", dialog::Action::Neutral)
 							.clicked();
 					});

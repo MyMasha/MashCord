@@ -200,6 +200,7 @@ fn preview(message: crate::MessageDto) -> Option<(Id, Starter)> {
 	let mut reactions = message.reactions.unwrap_or_default();
 	reactions.sort_by_key(|reaction| std::cmp::Reverse(reaction.count));
 	reactions.truncate(20);
+	reactions.shrink_to_fit();
 	let starter = Starter { image, reactions };
 	(!starter.is_empty() && starter.valid()).then_some((message.channel, starter))
 }
@@ -218,11 +219,19 @@ pub struct Reply {
 	first_messages: Vec<crate::MessageDto>,
 }
 #[derive(Deserialize)]
+#[serde(from = "crate::ThreadChannel<Metadata>")]
 struct Thread {
-	#[serde(flatten)]
 	channel: ChannelDto,
-	#[serde(default)]
 	thread_metadata: Option<Metadata>,
+}
+impl From<crate::ThreadChannel<Metadata>> for Thread {
+	fn from(raw: crate::ThreadChannel<Metadata>) -> Self {
+		let (channel, thread_metadata) = raw.split();
+		Self {
+			channel,
+			thread_metadata,
+		}
+	}
 }
 #[derive(Deserialize)]
 struct Metadata {

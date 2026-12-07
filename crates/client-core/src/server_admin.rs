@@ -1,8 +1,5 @@
 //! Explicit, scoped emoji and member administration. One request is retained at a time.
-use crate::{
-	Command, State,
-	auth::{AuthState, Failure},
-};
+use crate::{Command, State, auth::Failure};
 use model::{
 	Id, permissions as p,
 	server_admin::{
@@ -10,10 +7,17 @@ use model::{
 	},
 };
 
+const MAX_MEMBER_SHORTCUTS: usize = 4000;
+
 pub struct Event {
 	pub guild: Id,
 	pub request: u64,
 	pub result: Result<Outcome, Failure>,
+}
+impl Event {
+	pub(crate) fn bytes(&self) -> usize {
+		self.result.as_ref().map_or(0, Outcome::bytes)
+	}
 }
 
 #[derive(Default)]
@@ -120,12 +124,7 @@ impl State {
 		{
 			return false;
 		}
-		let permission = match change {
-			VoiceChange::Mute(_) => p::MUTE_MEMBERS,
-			VoiceChange::Deafen(_) => p::DEAFEN_MEMBERS,
-			VoiceChange::Move(_) => p::MOVE_MEMBERS,
-		};
-		self.permission(channel, permission) == Some(true)
+		self.permission(channel, voice_moderation_permission(change)) == Some(true)
 			&& match change {
 				VoiceChange::Move(Some(to)) => {
 					to != channel
@@ -192,6 +191,13 @@ impl State {
 				.effective(None, metadata, user.id, Some(&[]), Self::permission_time())
 				.is_some_and(|value| value & bits == bits)
 	}
+	fn can_manage_expression(&self, guild: Id, uploader: Option<&model::User>) -> bool {
+		self.guild_permission(guild, p::MANAGE_GUILD_EXPRESSIONS)
+			|| (self.guild_permission(guild, p::CREATE_GUILD_EXPRESSIONS)
+				&& uploader
+					.zip(self.user.as_ref())
+					.is_some_and(|(uploader, user)| uploader.id == user.id))
+	}
 	pub fn can_open_emoji_settings(&self, guild: Id) -> bool {
 		self.guild_permission(guild, p::MANAGE_GUILD_EXPRESSIONS)
 			|| self.guild_permission(guild, p::CREATE_GUILD_EXPRESSIONS)
@@ -211,18 +217,10 @@ impl State {
 		else {
 			return false;
 		};
-		!row.emoji.managed
-			&& (self.guild_permission(guild, p::MANAGE_GUILD_EXPRESSIONS)
-				|| (self.can_create_guild_emoji(guild)
-					&& row
-						.uploader
-						.as_ref()
-						.zip(self.user.as_ref())
-						.is_some_and(|(uploader, user)| uploader.id == user.id)))
+		!row.emoji.managed && self.can_manage_expression(guild, row.uploader.as_ref())
 	}
 	pub fn can_open_sticker_settings(&self, guild: Id) -> bool {
-		self.guild_permission(guild, p::MANAGE_GUILD_EXPRESSIONS)
-			|| self.guild_permission(guild, p::CREATE_GUILD_EXPRESSIONS)
+		self.can_open_emoji_settings(guild)
 	}
 	pub fn can_create_guild_sticker(&self, guild: Id) -> bool {
 		self.guild_permission(guild, p::CREATE_GUILD_EXPRESSIONS)
@@ -239,13 +237,7 @@ impl State {
 		else {
 			return false;
 		};
-		self.guild_permission(guild, p::MANAGE_GUILD_EXPRESSIONS)
-			|| (self.can_create_guild_sticker(guild)
-				&& row
-					.uploader
-					.as_ref()
-					.zip(self.user.as_ref())
-					.is_some_and(|(uploader, user)| uploader.id == user.id))
+		self.can_manage_expression(guild, row.uploader.as_ref())
 	}
 	pub fn can_open_member_settings(&self, guild: Id) -> bool {
 		self.can_manage_guild(guild)
@@ -314,19 +306,12 @@ impl State {
 		let Some(own) = metadata.member.as_ref() else {
 			return false;
 		};
-		let highest = |ids: &[Id]| -> Option<&p::Role> {
-			let everyone = server_roles.iter().find(|role| role.id == guild)?;
-			let mut highest = everyone;
-			for id in ids {
-				let role = server_roles.iter().find(|role| role.id == *id)?;
-				if role.cmp_hierarchy(highest).is_gt() {
-					highest = role;
-				}
-			}
-			Some(highest)
-		};
-		highest(&own.roles)
-			.zip(highest(roles))
+		crate::server_roles::highest_role(guild, server_roles, &own.roles)
+			.zip(crate::server_roles::highest_role(
+				guild,
+				server_roles,
+				roles,
+			))
 			.is_some_and(|(own, target)| own.cmp_hierarchy(target).is_gt())
 	}
 	/// You own the server, or one of your roles sits above `role`.
@@ -341,11 +326,7 @@ impl State {
 		else {
 			return false;
 		};
-		if self
-			.user
-			.as_ref()
-			.is_some_and(|user| metadata.owner == Some(user.id))
-		{
+		if self.owns_guild(guild) {
 			return true;
 		}
 		let Some(own) = metadata.member.as_ref() else {
@@ -592,7 +573,7 @@ impl State {
 				&& action.write()
 				&& !matches!(action, Action::Voice { .. }))
 			|| !self.server_admin_action_allowed(guild, &action)
-			|| (!self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected))
+			|| !self.is_online()
 		{
 			return None;
 		}
@@ -659,10 +640,8 @@ impl State {
 			webhook: url.webhook,
 			channel: url.channel,
 		};
-		(url.guild == guild
-			&& (self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected))
-			&& self.integration_action_allowed(guild, &action))
-		.then_some(url)
+		(url.guild == guild && self.is_online() && self.integration_action_allowed(guild, &action))
+			.then_some(url)
 	}
 	/// Fence an in-flight copy without discarding the integration metadata.
 	pub fn clear_webhook_url(&mut self) {
@@ -698,6 +677,72 @@ impl State {
 			self.server_admin.sequence = self.server_admin.sequence.wrapping_add(1);
 		}
 	}
+	/// Whether an active non-settings action (voice moderation, nickname, or role edit)
+	/// retains its required permission and should keep `server_admin` alive across cleanup.
+	pub(crate) fn can_retain_active_admin_action(&self, guild: Id) -> bool {
+		let Some(action) = self.server_admin.action.as_ref() else {
+			return false;
+		};
+		matches!(
+			action,
+			Action::Voice { .. } | Action::SetNickname { .. } | Action::SetRole { .. }
+		) && self.admin_result_still_allowed(guild, action)
+	}
+	fn admin_result_still_allowed(&self, guild: Id, action: &Action) -> bool {
+		if let Action::Voice {
+			channel, change, ..
+		} = action
+		{
+			self.guild(guild).is_some()
+				&& self
+					.channel(*channel)
+					.is_some_and(|source| source.guild == Some(guild) && source.kind == 2)
+				&& self.can_view(*channel)
+				&& self.permission(*channel, voice_moderation_permission(*change)) == Some(true)
+		} else if matches!(action, Action::SetRole { .. }) {
+			self.guild_permission(guild, p::MANAGE_ROLES)
+		} else if let Action::SetNickname { user, .. } = action {
+			if self.user.as_ref().is_some_and(|own| own.id == *user) {
+				self.guild_permission(guild, p::CHANGE_NICKNAME)
+			} else {
+				self.guild_permission(guild, p::MANAGE_NICKNAMES)
+			}
+		} else if matches!(action, Action::AuditLog(_)) {
+			self.can_open_audit_log_settings(guild)
+		} else if let Action::Integrations(action) = action {
+			self.integration_action_allowed(guild, action)
+		} else if matches!(action, Action::Invites(_)) {
+			self.can_open_invite_settings(guild)
+		} else if matches!(action, Action::Roles(_)) {
+			self.can_open_role_settings(guild)
+				&& (!matches!(
+					action,
+					Action::Roles(model::server_roles::Action::Members { .. })
+				) || self.can_open_member_settings(guild))
+		} else if action.emoji() {
+			self.can_open_emoji_settings(guild)
+		} else if action.sticker() {
+			match action {
+				Action::LoadStickers => self.can_open_sticker_settings(guild),
+				Action::CreateSticker { .. } => self.can_create_guild_sticker(guild),
+				Action::EditSticker { id, .. } | Action::DeleteSticker { id } => {
+					self.can_edit_guild_sticker(guild, *id)
+				}
+				_ => false,
+			}
+		} else if let Some(permission) = moderation_permission(action) {
+			self.guild_permission(guild, permission)
+		} else {
+			self.can_open_member_settings(guild)
+		}
+	}
+	fn set_member_shortcut(&mut self, guild: Id, enabled: bool) {
+		if self.server_members_shortcuts.len() < MAX_MEMBER_SHORTCUTS
+			|| self.server_members_shortcuts.contains_key(&guild)
+		{
+			self.server_members_shortcuts.insert(guild, enabled);
+		}
+	}
 	pub(crate) fn apply_server_admin(&mut self, event: Event) -> Result<(), &'static str> {
 		if self.server_admin.guild != Some(event.guild)
 			|| self.server_admin.sequence != event.request
@@ -708,38 +753,10 @@ impl State {
 		let action = self.server_admin.action.take();
 		self.server_admin.pending = false;
 		self.server_admin.saving = false;
-		if action.as_ref().is_none_or(|action| {
-			if matches!(action, Action::Voice { .. }) {
-				self.guild(event.guild).is_none()
-			} else if matches!(action, Action::AuditLog(_)) {
-				!self.can_open_audit_log_settings(event.guild)
-			} else if let Action::Integrations(action) = action {
-				!self.integration_action_allowed(event.guild, action)
-			} else if matches!(action, Action::Invites(_)) {
-				!self.can_open_invite_settings(event.guild)
-			} else if matches!(action, Action::Roles(_)) {
-				!self.can_open_role_settings(event.guild)
-					|| matches!(
-						action,
-						Action::Roles(model::server_roles::Action::Members { .. })
-					) && !self.can_open_member_settings(event.guild)
-			} else if action.emoji() {
-				!self.can_open_emoji_settings(event.guild)
-			} else if action.sticker() {
-				!match action {
-					Action::LoadStickers => self.can_open_sticker_settings(event.guild),
-					Action::CreateSticker { .. } => self.can_create_guild_sticker(event.guild),
-					Action::EditSticker { id, .. } | Action::DeleteSticker { id } => {
-						self.can_edit_guild_sticker(event.guild, *id)
-					}
-					_ => false,
-				}
-			} else if let Some(permission) = moderation_permission(action) {
-				!self.guild_permission(event.guild, permission)
-			} else {
-				!self.can_open_member_settings(event.guild)
-			}
-		}) {
+		if action
+			.as_ref()
+			.is_none_or(|action| !self.admin_result_still_allowed(event.guild, action))
+		{
 			self.server_admin.reset();
 			return Ok(());
 		}
@@ -767,152 +784,41 @@ impl State {
 				return Ok(());
 			}
 		};
-		if matches!(action, Some(Action::AuditLog(_)))
-			&& self.server_admin.requested_permission_revision
-				!= self.server_admin.permission_revision
+		if self.server_admin.requested_permission_revision != self.server_admin.permission_revision
 		{
-			self.server_admin.audit_log = None;
-			self.server_admin.error = Some("Server permissions changed; reload the audit log");
-			return Ok(());
-		}
-		if matches!(action, Some(Action::Integrations(_)))
-			&& self.server_admin.requested_permission_revision
-				!= self.server_admin.permission_revision
-		{
-			self.server_admin.integrations = None;
-			self.server_admin.error =
-				Some("Server permissions changed; reload integrations to continue");
-			self.server_admin.needs_refresh = true;
-			return Ok(());
-		}
-		if matches!(action, Some(Action::Roles(_)))
-			&& self.server_admin.requested_permission_revision
-				!= self.server_admin.permission_revision
-			&& !matches!(&result, Outcome::Roles(model::server_roles::Result::Catalog { catalog, .. }) if self.roles_catalog_matches_permissions(catalog))
-		{
-			self.server_admin.error =
-				Some("Server roles or permissions changed; reload before continuing");
-			self.server_admin.needs_refresh = true;
-			return Ok(());
-		}
-		let expected = matches!(
-			(&action, &result),
-			(
-				Some(
-					Action::LoadEmojis
-						| Action::CreateEmoji { .. }
-						| Action::RenameEmoji { .. }
-						| Action::DeleteEmoji { .. }
-				),
-				Outcome::Emojis(_)
-			) | (Some(Action::LoadMembers(_)), Outcome::Members(_))
-				| (Some(Action::Prune { .. }), Outcome::Pruned(_))
-				| (Some(Action::ShowMembers { .. }), Outcome::ChannelList(_))
-		) || match (&action, &result) {
-			(Some(Action::Voice { user, .. }), Outcome::VoiceUpdated(id)) => user == id,
-			(
-				Some(Action::Integrations(model::server_integrations::Action::CopyWebhookUrl {
-					webhook,
-					channel,
-					..
-				})),
-				Outcome::WebhookUrl(url),
-			) => url.guild == event.guild && url.webhook == *webhook && url.channel == *channel,
-			(Some(Action::AuditLog(query)), Outcome::AuditLog(page)) => {
-				page.guild == event.guild && page.matches_query(query)
-			}
-			(Some(Action::Integrations(action)), Outcome::Integrations(snapshot)) => {
-				snapshot.guild == event.guild
-					&& crate::server_integrations::expected(action, snapshot)
-			}
-			(Some(Action::Invites(action)), Outcome::Invites(snapshot)) => {
-				snapshot.guild == event.guild
-					&& match action {
-						model::server_invites::Action::Load => true,
-						model::server_invites::Action::Revoke { code } => {
-							snapshot.items.iter().all(|invite| invite.code != *code)
-						}
-						model::server_invites::Action::SetPaused { paused } => {
-							snapshot.paused() == *paused
-						}
-					}
-			}
-			(Some(Action::Roles(action)), Outcome::Roles(result)) => match (action, result) {
-				(
-					model::server_roles::Action::Members { role, .. },
-					model::server_roles::Result::Members {
-						role: returned,
-						page,
-					},
-				) => {
-					role == returned
-						&& role.is_none_or(|role| {
-							role == event.guild
-								|| page.items.iter().all(|member| member.roles.contains(&role))
-						})
+			match &action {
+				Some(Action::AuditLog(_)) => {
+					self.server_admin.audit_log = None;
+					self.server_admin.error =
+						Some("Server permissions changed; reload the audit log");
+					return Ok(());
 				}
-				(
-					model::server_roles::Action::Load
-					| model::server_roles::Action::Create(_)
-					| model::server_roles::Action::Edit { .. }
-					| model::server_roles::Action::Delete(_)
-					| model::server_roles::Action::Move { .. },
-					model::server_roles::Result::Catalog { catalog, .. },
-				) => catalog.guild == event.guild,
-				_ => false,
-			},
-			(
-				Some(
-					Action::SetRole { user, .. }
-					| Action::SetNickname { user, .. }
-					| Action::Timeout { user, .. },
-				),
-				Outcome::Member(member),
-			) => *user == member.user.id,
-			(
-				Some(
-					Action::Kick { user } | Action::Ban { user, .. } | Action::BanById { user, .. },
-				),
-				Outcome::Kicked(id),
-			) => user == id,
-			(Some(Action::LoadBans), Outcome::Bans(page)) => page.guild == event.guild,
-			(Some(Action::Unban { user, .. }), Outcome::Unbanned(id)) => user == id,
-			(Some(action), Outcome::Stickers(page)) if action.sticker() => {
-				page.items
-					.iter()
-					.all(|row| row.sticker.guild_id == Some(event.guild))
-					&& match action {
-						Action::LoadStickers => true,
-						Action::CreateSticker {
-							name,
-							description,
-							tags,
-							..
-						} => page.items.iter().any(|row| {
-							row.sticker.name == *name
-								&& row.sticker.description == *description
-								&& row.sticker.tags == *tags
-						}),
-						Action::EditSticker {
-							id,
-							name,
-							description,
-							tags,
-						} => page.items.iter().any(|row| {
-							row.sticker.id == *id
-								&& row.sticker.name == *name
-								&& row.sticker.description == *description
-								&& row.sticker.tags == *tags
-						}),
-						Action::DeleteSticker { id } => {
-							page.items.iter().all(|row| row.sticker.id != *id)
-						}
-						_ => false,
-					}
+				Some(Action::Integrations(_)) => {
+					self.server_admin.integrations = None;
+					self.server_admin.error =
+						Some("Server permissions changed; reload integrations to continue");
+					self.server_admin.needs_refresh = true;
+					return Ok(());
+				}
+				Some(Action::Roles(_))
+					if !matches!(
+						&result,
+						Outcome::Roles(model::server_roles::Result::Catalog { catalog, .. })
+							if self.roles_catalog_matches_permissions(catalog)
+					) =>
+				{
+					self.server_admin.error =
+						Some("Server roles or permissions changed; reload before continuing");
+					self.server_admin.needs_refresh = true;
+					return Ok(());
+				}
+				_ => {}
 			}
-			_ => false,
-		};
-		if !expected {
+		}
+		if !action
+			.as_ref()
+			.is_some_and(|action| admin_outcome_matches(event.guild, action, &result))
+		{
 			self.server_admin.error =
 				Some("Unexpected server administration response; reload to continue");
 			self.server_admin.needs_refresh = true;
@@ -964,11 +870,7 @@ impl State {
 			}
 			Outcome::Members(page) => {
 				if let Some(enabled) = page.show_in_channel_list {
-					if self.server_members_shortcuts.len() < 4000
-						|| self.server_members_shortcuts.contains_key(&event.guild)
-					{
-						self.server_members_shortcuts.insert(event.guild, enabled);
-					}
+					self.set_member_shortcut(event.guild, enabled);
 				} else {
 					self.server_members_shortcuts.remove(&event.guild);
 				}
@@ -1088,11 +990,7 @@ impl State {
 				if let Some(page) = &mut self.server_admin.members {
 					page.show_in_channel_list = Some(enabled);
 				}
-				if self.server_members_shortcuts.len() < 4000
-					|| self.server_members_shortcuts.contains_key(&event.guild)
-				{
-					self.server_members_shortcuts.insert(event.guild, enabled);
-				}
+				self.set_member_shortcut(event.guild, enabled);
 			}
 		}
 		if matches!(
@@ -1114,6 +1012,127 @@ impl State {
 	}
 }
 
+fn admin_outcome_matches(guild: Id, action: &Action, result: &Outcome) -> bool {
+	matches!(
+		(action, result),
+		(
+			Action::LoadEmojis
+				| Action::CreateEmoji { .. }
+				| Action::RenameEmoji { .. }
+				| Action::DeleteEmoji { .. },
+			Outcome::Emojis(_)
+		) | (Action::LoadMembers(_), Outcome::Members(_))
+			| (Action::Prune { .. }, Outcome::Pruned(_))
+			| (Action::ShowMembers { .. }, Outcome::ChannelList(_))
+	) || match (action, result) {
+		(Action::Voice { user, .. }, Outcome::VoiceUpdated(id)) => user == id,
+		(
+			Action::Integrations(model::server_integrations::Action::CopyWebhookUrl {
+				webhook,
+				channel,
+				..
+			}),
+			Outcome::WebhookUrl(url),
+		) => url.guild == guild && url.webhook == *webhook && url.channel == *channel,
+		(Action::AuditLog(query), Outcome::AuditLog(page)) => {
+			page.guild == guild && page.matches_query(query)
+		}
+		(Action::Integrations(action), Outcome::Integrations(snapshot)) => {
+			snapshot.guild == guild && crate::server_integrations::expected(action, snapshot)
+		}
+		(Action::Invites(action), Outcome::Invites(snapshot)) => {
+			snapshot.guild == guild
+				&& match action {
+					model::server_invites::Action::Load => true,
+					model::server_invites::Action::Revoke { code } => {
+						snapshot.items.iter().all(|invite| invite.code != *code)
+					}
+					model::server_invites::Action::SetPaused { paused } => {
+						snapshot.paused() == *paused
+					}
+				}
+		}
+		(Action::Roles(action), Outcome::Roles(result)) => match (action, result) {
+			(
+				model::server_roles::Action::Members { role, .. },
+				model::server_roles::Result::Members {
+					role: returned,
+					page,
+				},
+			) => {
+				role == returned
+					&& role.is_none_or(|role| {
+						role == guild
+							|| page.items.iter().all(|member| member.roles.contains(&role))
+					})
+			}
+			(
+				model::server_roles::Action::Load
+				| model::server_roles::Action::Create(_)
+				| model::server_roles::Action::Edit { .. }
+				| model::server_roles::Action::Delete(_)
+				| model::server_roles::Action::Move { .. },
+				model::server_roles::Result::Catalog { catalog, .. },
+			) => catalog.guild == guild,
+			_ => false,
+		},
+		(
+			Action::SetRole { user, .. }
+			| Action::SetNickname { user, .. }
+			| Action::Timeout { user, .. },
+			Outcome::Member(member),
+		) => *user == member.user.id,
+		(
+			Action::Kick { user } | Action::Ban { user, .. } | Action::BanById { user, .. },
+			Outcome::Kicked(id),
+		) => user == id,
+		(Action::LoadBans, Outcome::Bans(page)) => page.guild == guild,
+		(Action::Unban { user, .. }, Outcome::Unbanned(id)) => user == id,
+		(action, Outcome::Stickers(page)) if action.sticker() => {
+			page.items
+				.iter()
+				.all(|row| row.sticker.guild_id == Some(guild))
+				&& match action {
+					Action::LoadStickers => true,
+					Action::CreateSticker {
+						name,
+						description,
+						tags,
+						..
+					} => page.items.iter().any(|row| {
+						row.sticker.name == *name
+							&& row.sticker.description == *description
+							&& row.sticker.tags == *tags
+					}),
+					Action::EditSticker {
+						id,
+						name,
+						description,
+						tags,
+					} => page.items.iter().any(|row| {
+						row.sticker.id == *id
+							&& row.sticker.name == *name
+							&& row.sticker.description == *description
+							&& row.sticker.tags == *tags
+					}),
+					Action::DeleteSticker { id } => {
+						page.items.iter().all(|row| row.sticker.id != *id)
+					}
+					_ => false,
+				}
+		}
+		_ => false,
+	}
+}
+
+fn voice_moderation_permission(change: VoiceChange) -> u128 {
+	match change {
+		VoiceChange::Mute(_) => p::MUTE_MEMBERS,
+		VoiceChange::Deafen(_) => p::DEAFEN_MEMBERS,
+		VoiceChange::Move(_) => p::MOVE_MEMBERS,
+	}
+}
+
 /// The permission a member moderation needs. Context menus hold it without Manage Server,
 /// so their results are not tied to the settings member page.
 fn moderation_permission(action: &Action) -> Option<u128> {
@@ -1130,7 +1149,7 @@ fn moderation_permission(action: &Action) -> Option<u128> {
 #[cfg(test)]
 mod invite_tests {
 	use super::*;
-	use crate::{Envelope, Event as CoreEvent};
+	use crate::{Envelope, Event as CoreEvent, auth::AuthState};
 	use model::server_invites::{Action as InviteAction, Invite, Snapshot};
 	fn page() -> Snapshot {
 		Snapshot {
@@ -1309,6 +1328,7 @@ mod invite_tests {
 #[cfg(test)]
 mod sticker_tests {
 	use super::*;
+	use crate::auth::AuthState;
 
 	pub(super) fn user(id: u64, name: &str) -> model::User {
 		model::User {
@@ -1685,5 +1705,156 @@ mod moderation_tests {
 			Some(Failure::Forbidden.label()),
 			"the context menu shows why the ban did not happen"
 		);
+	}
+
+	#[test]
+	fn set_role_voice_action_and_sticker_revocation_reconcile_cleanly() {
+		{
+			let mut state = moderator(p::MANAGE_ROLES);
+			state.server_admin.guild = Some(Id(2));
+			state.server_admin.roles = Some(model::server_roles::Catalog {
+				guild: Id(2),
+				items: vec![
+					model::server_roles::Role {
+						id: Id(2),
+						name: "@everyone".into(),
+						..Default::default()
+					},
+					model::server_roles::Role {
+						id: Id(31),
+						name: "Role 31".into(),
+						position: 1,
+						member_count: Some(2),
+						..Default::default()
+					},
+				],
+				features: vec![],
+			});
+			let Some(Command::ServerAdmin { request, .. }) = state.request_server_admin(
+				Id(2),
+				Action::SetRole {
+					user: Id(1),
+					role: Id(31),
+					assigned: true,
+				},
+			) else {
+				panic!("expected SetRole command");
+			};
+			state.apply(crate::Envelope {
+				generation: state.generation,
+				event: crate::Event::ServerAdmin(Event {
+					guild: Id(2),
+					request,
+					result: Ok(Outcome::Member(model::server_admin::Member {
+						user: user(1, "Synthetic"),
+						nick: None,
+						roles: vec![Id(30), Id(31)],
+						joined_at: None,
+						join_source: None,
+						invite_code: None,
+						flags: None,
+						unusual_dm_until: None,
+						timeout_until: None,
+					})),
+				}),
+			});
+			assert!(state.server_admin.roles.is_some());
+			assert_eq!(
+				state.permissions.guilds[&Id(2)]
+					.member
+					.as_ref()
+					.unwrap()
+					.roles,
+				vec![Id(30), Id(31)]
+			);
+		}
+		{
+			let mut state = moderator(p::VIEW_CHANNEL | p::MUTE_MEMBERS);
+			state.channels.push(model::Channel {
+				user_limit: None,
+				slowmode: 0,
+				nsfw: false,
+				id: Id(21),
+				guild: Some(Id(2)),
+				parent_id: None,
+				kind: 2,
+				position: 0,
+				name: "Voice".into(),
+				recipients: vec![],
+				last_message: None,
+				icon: None,
+				member_list_id: None,
+				tags: None,
+				message_count: None,
+			});
+			state.permissions.channels.insert(
+				Id(21),
+				p::Channel {
+					id: Id(21),
+					guild: Id(2),
+					overwrites: Some(vec![]),
+				},
+			);
+			state.invalidate_navigation();
+			state.permissions.clear_cache();
+			state.voice.roster.push(crate::voice::RosterEntry {
+				guild: Id(2),
+				channel: Id(21),
+				participant: crate::voice::Participant {
+					user: Id(5),
+					muted: false,
+					deafened: false,
+					server_muted: false,
+					server_deafened: false,
+					video: false,
+					streaming: false,
+				},
+				member: None,
+			});
+			assert!(
+				state
+					.request_server_admin(
+						Id(2),
+						Action::Voice {
+							user: Id(5),
+							channel: Id(21),
+							change: VoiceChange::Mute(true),
+						},
+					)
+					.is_some()
+			);
+			assert!(state.server_admin.pending);
+			state.apply(crate::Envelope {
+				generation: state.generation,
+				event: crate::Event::Delete {
+					channel: Id(20),
+					id: Id(999),
+				},
+			});
+			assert!(state.server_admin.pending);
+		}
+		{
+			let mut state = state(p::MANAGE_ROLES | p::MANAGE_GUILD_EXPRESSIONS);
+			assert!(state.server_admin.stickers.is_some());
+			state.apply(crate::Envelope {
+				generation: state.generation,
+				event: crate::Event::Permissions(crate::permissions::Event::Role {
+					guild: Id(2),
+					role: p::Role {
+						id: Id(2),
+						name: "@everyone".into(),
+						bits: p::MANAGE_ROLES,
+						color: 0,
+						secondary_color: None,
+						tertiary_color: None,
+						position: 0,
+						hoist: false,
+						managed: false,
+					},
+				}),
+			});
+			assert!(!state.can_open_sticker_settings(Id(2)));
+			assert!(state.server_admin.stickers.is_none());
+		}
 	}
 }

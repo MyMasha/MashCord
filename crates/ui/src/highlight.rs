@@ -55,7 +55,16 @@ pub type Segment = (u32, u32, Token);
 impl Language {
 	/// Resolve a fence info tag (case-insensitive, common aliases) to a known language.
 	pub fn from_tag(tag: &str) -> Option<Self> {
-		Some(match tag.to_ascii_lowercase().as_str() {
+		let bytes = tag.as_bytes();
+		if bytes.is_empty() || bytes.len() > 16 || !bytes.is_ascii() {
+			return None;
+		}
+		let mut lower = [0u8; 16];
+		for (dst, &src) in lower.iter_mut().zip(bytes) {
+			*dst = src.to_ascii_lowercase();
+		}
+		let lower = std::str::from_utf8(&lower[..bytes.len()]).ok()?;
+		Some(match lower {
 			"rust" | "rs" => Self::Rust,
 			"js" | "javascript" | "jsx" | "mjs" | "cjs" | "node" => Self::JavaScript,
 			"ts" | "typescript" | "tsx" | "mts" => Self::TypeScript,
@@ -467,7 +476,6 @@ static JAVA: Syntax = Syntax {
 		"internal",
 		"inline",
 		"reified",
-		"sealed",
 		"by",
 		"get",
 		"set",

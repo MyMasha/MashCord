@@ -122,6 +122,16 @@ impl IntelligentVad {
 		} else {
 			0.0
 		};
+		let enhanced_db = if enhanced_db.is_finite() {
+			enhanced_db.clamp(-100.0, 0.0)
+		} else {
+			-100.0
+		};
+		let noise_floor_db = if noise_floor_db.is_finite() {
+			noise_floor_db.clamp(-100.0, 0.0)
+		} else {
+			-60.0
+		};
 		let snr_margin = enhanced_db - noise_floor_db;
 
 		// Hysteresis + zero-clipping lookahead pre-opening:
@@ -242,7 +252,8 @@ impl SoftDynamics {
 		speech_active: bool,
 	) {
 		if self.agc_enabled && speech_active && frame_rms_db > -45.0 && frame_rms_db.is_finite() {
-			let error_db = self.target_rms_db - frame_rms_db;
+			let effective_rms_db = frame_rms_db + self.current_gain_db;
+			let error_db = self.target_rms_db - effective_rms_db;
 			if error_db.abs() > self.deadband_db {
 				let adjusted = error_db - self.deadband_db.copysign(error_db);
 				let desired =
@@ -282,5 +293,64 @@ impl SoftDynamics {
 				limited.copysign(x).clamp(-1.0, 1.0)
 			};
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::rms_db;
+
+	#[test]
+	fn soft_dynamics_does_not_wind_up_past_target_deadband_on_steady_speech() {
+		let mut dynamics = SoftDynamics::new(true);
+
+		// Phase 1: 3,000 frames (30 s) of steady -22.0 dBFS speech (0.5 dB below the -21.5 dBFS
+		// deadband edge). Open-loop integration winds gain up to +10 dB (~-12 dBFS); a stable
+		// AGC must settle near the -21.5..-18.0 dBFS deadband.
+		let amp_22 = 10.0_f32.powf(-22.0 / 20.0);
+		let mut frame = [amp_22; FRAME_SAMPLES];
+		for _ in 0..3_000 {
+			frame.fill(amp_22);
+			let in_db = rms_db(&frame);
+			dynamics.process_frame(&mut frame, in_db, true);
+		}
+		let steady_out_db = rms_db(&frame);
+		assert!(
+			(-22.0..=-14.5).contains(&steady_out_db),
+			"steady -22 dBFS speech should stabilize near the target deadband (-21.5..-14.5 dBFS), got {steady_out_db:.2} dBFS (gain {:.2} dB)",
+			dynamics.current_gain_db
+		);
+		assert!(
+			dynamics.current_gain_db <= 4.5,
+			"steady -22 dBFS speech must not wind up AGC gain toward +10 dB, got {:.2} dB",
+			dynamics.current_gain_db
+		);
+
+		// Phase 2: Feed quiet -30.0 dBFS speech so AGC legitimately boosts gain, then switch to
+		// -18.0 dBFS speech; AGC must pull back into the deadband instead of staying locked high.
+		let amp_30 = 10.0_f32.powf(-30.0 / 20.0);
+		for _ in 0..1_500 {
+			frame.fill(amp_30);
+			let in_db = rms_db(&frame);
+			dynamics.process_frame(&mut frame, in_db, true);
+		}
+		let amp_18 = 10.0_f32.powf(-18.0 / 20.0);
+		for _ in 0..500 {
+			frame.fill(amp_18);
+			let in_db = rms_db(&frame);
+			dynamics.process_frame(&mut frame, in_db, true);
+		}
+		let target_out_db = rms_db(&frame);
+		assert!(
+			target_out_db <= -14.4,
+			"steady -18 dBFS speech must not remain boosted above the target deadband, got {target_out_db:.2} dBFS (gain {:.2} dB)",
+			dynamics.current_gain_db
+		);
+		assert!(
+			dynamics.current_gain_db < 4.0,
+			"AGC gain must release on -18 dBFS speech instead of staying locked high, got {:.2} dB",
+			dynamics.current_gain_db
+		);
 	}
 }

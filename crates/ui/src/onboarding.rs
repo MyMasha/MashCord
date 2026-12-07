@@ -120,11 +120,18 @@ impl OnboardingUi {
 					Footer::Finish if busy => ("onboarding-show-please-wait", false),
 					Footer::Finish => ("onboarding-show-finish", ready),
 				};
-				ui.add_enabled_ui(enabled, |ui| {
-					if dialog::action(ui, label, dialog::Action::Primary).clicked() {
-						action = Some(());
-					}
-				});
+				let primary = ui
+					.add_enabled_ui(enabled, |ui| {
+						dialog::action(ui, label, dialog::Action::Primary)
+					})
+					.inner;
+				if matches!(footer, Footer::Finish) && !busy && !ready {
+					primary.on_disabled_hover_text(
+						"Complete all required questions and accept the rules to continue.",
+					);
+				} else if primary.clicked() {
+					action = Some(());
+				}
 				if !finished
 					&& dialog::action(ui, "onboarding-show-not-now", dialog::Action::Neutral)
 						.clicked()
@@ -421,8 +428,22 @@ fn option_card(
 	);
 	response
 		.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, selected, title));
-	if response.hovered() && enabled {
-		ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+	if enabled && (response.hovered() || response.has_focus()) {
+		let stroke_color = if response.has_focus() || selected {
+			colors.accent
+		} else {
+			colors.text_strong.gamma_multiply(0.35)
+		};
+		let stroke_width = if response.has_focus() { 1.5 } else { 1.0 };
+		ui.painter().rect_stroke(
+			frame.response.rect,
+			8,
+			egui::Stroke::new(stroke_width, stroke_color),
+			egui::StrokeKind::Inside,
+		);
+		if response.hovered() {
+			ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+		}
 	}
 	response
 }

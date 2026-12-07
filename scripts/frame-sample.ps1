@@ -77,7 +77,8 @@ try {
                     $summary = $record
                 }
             }
-            if ($null -eq $summary) { $lineTask = $sampleProcess.StandardOutput.ReadLineAsync() }
+            if ($null -ne $summary) { break }
+            $lineTask = $sampleProcess.StandardOutput.ReadLineAsync()
         }
         if ($sampleProcess.HasExited) { throw "Synthetic process exited early ($($sampleProcess.ExitCode))." }
         if ($null -ne $sampleClock) {
@@ -95,6 +96,7 @@ try {
         $summary.callbacks -eq $summary.viewport_focused -and
         $summary.callbacks -eq $summary.search_focused -and
         $null -ne $summary.viewport_size -and
+        $null -ne $startRecord.viewport_size -and
         ($summary.viewport_size -join ',') -eq ($startRecord.viewport_size -join ',') -and
         $summary.pixels_per_point -eq $startRecord.pixels_per_point -and
         [Math]::Abs($summary.elapsed_ms - $sampleClock.Elapsed.TotalMilliseconds) -le (2 * $IntervalMilliseconds)
@@ -111,7 +113,7 @@ try {
         requested_sample_seconds = $SampleSeconds
         measured_sample_seconds = $sampleClock.Elapsed.TotalSeconds
         interval_ms = $IntervalMilliseconds
-        cpu_percent_one_core = 100 * ($cpuEnd - $cpuStart) / $sampleClock.Elapsed.TotalSeconds
+        cpu_percent_one_core = $(if ($sampleClock.Elapsed.TotalSeconds -gt 0) { 100 * ($cpuEnd - $cpuStart) / $sampleClock.Elapsed.TotalSeconds } else { $null })
         working_set_settled_bytes = $sampleProcess.WorkingSet64
         working_set_peak_sampled_bytes = $peakWorkingSet
         private_settled_bytes = $sampleProcess.PrivateMemorySize64
@@ -126,7 +128,11 @@ try {
         if ($started -and -not $sampleProcess.HasExited) {
             $null = $sampleProcess.CloseMainWindow()
             if (-not $sampleProcess.WaitForExit(5000)) {
-                $sampleProcess.Kill()
+                if (-not $sampleProcess.HasExited) {
+                    try { $sampleProcess.Kill() } catch [InvalidOperationException] {
+                        if (-not $sampleProcess.HasExited) { throw }
+                    }
+                }
                 if (-not $sampleProcess.WaitForExit(5000)) {
                     throw "Synthetic process $($sampleProcess.Id) did not exit after termination."
                 }

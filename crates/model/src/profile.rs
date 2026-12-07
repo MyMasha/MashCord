@@ -30,48 +30,32 @@ impl ProfileEdit {
 		self.text_bytes() + self.avatar.as_ref().map_or(0, bytes)
 	}
 	pub fn valid(&self) -> bool {
-		fn text(value: &str, max: usize, multiline: bool) -> bool {
-			value.len() <= max * 4
-				&& value.chars().count() <= max
-				&& value
-					.chars()
-					.all(|c| !c.is_control() || (multiline && matches!(c, '\n' | '\r' | '\t')))
-		}
 		self.text_bytes() <= MAX_PROFILE_EDIT_BYTES
-			&& self
-				.avatar
-				.as_ref()
-				.is_none_or(|avatar| avatar.as_deref().is_none_or(valid_avatar_uri))
-			&& self.global_name.as_ref().is_none_or(|name| {
-				name.as_ref().is_none_or(|name| {
-					!name.trim().is_empty() && text(name, MAX_PROFILE_NAME_CHARS, false)
+			&& self.avatar.as_ref().is_none_or(|avatar| {
+				avatar.as_ref().is_none_or(|uri| {
+					uri.capacity() <= MAX_PROFILE_AVATAR_URI && valid_avatar_uri(uri)
 				})
-			}) && self
+			}) && self.global_name.as_ref().is_none_or(|name| {
+			name.as_ref().is_none_or(|name| {
+				!name.trim().is_empty()
+					&& crate::validation::valid_text_chars(name, MAX_PROFILE_NAME_CHARS, false)
+			})
+		}) && self
 			.bio
 			.as_ref()
-			.is_none_or(|bio| text(bio, MAX_PROFILE_BIO_CHARS, true))
-			&& self
-				.pronouns
-				.as_ref()
-				.is_none_or(|pronouns| text(pronouns, MAX_PROFILE_PRONOUNS_CHARS, false))
-			&& self
-				.accent_color
-				.flatten()
-				.is_none_or(|color| color <= 0xff_ffff)
+			.is_none_or(|bio| crate::validation::valid_text_chars(bio, MAX_PROFILE_BIO_CHARS, true))
+			&& self.pronouns.as_ref().is_none_or(|pronouns| {
+				crate::validation::valid_text_chars(pronouns, MAX_PROFILE_PRONOUNS_CHARS, false)
+			}) && self
+			.accent_color
+			.flatten()
+			.is_none_or(crate::validation::valid_rgb_color)
 	}
 }
 
 /// PNG data URI small enough to send as a profile picture.
 pub fn valid_avatar_uri(uri: &str) -> bool {
-	uri.len() <= MAX_PROFILE_AVATAR_URI
-		&& uri
-			.strip_prefix("data:image/png;base64,")
-			.is_some_and(|data| {
-				!data.is_empty()
-					&& data
-						.bytes()
-						.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-			})
+	crate::validation::valid_base64_data_uri(uri, "data:image/png;base64,", MAX_PROFILE_AVATAR_URI)
 }
 
 #[cfg(test)]
@@ -112,6 +96,66 @@ mod edit_tests {
 		edit.pronouns = Some("they\0them".into());
 		assert!(!edit.valid());
 		edit.pronouns = Some(String::with_capacity(MAX_PROFILE_EDIT_BYTES));
+		assert!(!edit.valid());
+	}
+
+	#[test]
+	fn base64_data_uri_rejects_malformed_padding_and_lengths() {
+		assert!(valid_avatar_uri("data:image/png;base64,iVBORw0KGgo="));
+		assert!(valid_avatar_uri("data:image/png;base64,AA=="));
+		assert!(
+			crate::server_roles::Edit {
+				icon: crate::Patch::Value("data:image/png;base64,iVBORw0KGgo=".into()),
+				..crate::server_roles::Edit::default()
+			}
+			.valid()
+		);
+		assert!(
+			crate::server_admin::Action::CreateEmoji {
+				name: "wave".into(),
+				image: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+					.into(),
+			}
+			.valid()
+		);
+		for bad in ["=", "==", "===", "====", "a", "abc", "a=bc", "a==="] {
+			let png = format!("data:image/png;base64,{bad}");
+			assert!(!valid_avatar_uri(&png), "{bad}");
+			assert!(
+				!crate::server_roles::Edit {
+					icon: crate::Patch::Value(png.clone()),
+					..crate::server_roles::Edit::default()
+				}
+				.valid(),
+				"{bad}"
+			);
+			assert!(
+				!crate::server_admin::Action::CreateEmoji {
+					name: "wave".into(),
+					image: png,
+				}
+				.valid(),
+				"{bad}"
+			);
+			assert!(
+				!crate::server_admin::Action::CreateEmoji {
+					name: "wave".into(),
+					image: format!("data:image/gif;base64,{bad}"),
+				}
+				.valid(),
+				"{bad}"
+			);
+		}
+	}
+
+	#[test]
+	fn profile_edit_rejects_oversized_avatar_uri_capacity() {
+		let mut uri = String::from("data:image/png;base64,iVBORw0KGgo=");
+		uri.reserve(MAX_PROFILE_AVATAR_URI + 1024);
+		let edit = ProfileEdit {
+			avatar: Some(Some(uri)),
+			..ProfileEdit::default()
+		};
 		assert!(!edit.valid());
 	}
 }
@@ -253,12 +297,7 @@ impl ProfileBadge {
 }
 /// A `/badge-icons/` asset name: a 32-hex hash or a short slug.
 pub fn valid_badge_icon(icon: &str) -> bool {
-	valid_avatar_hash(icon)
-		|| (!icon.is_empty()
-			&& icon.len() <= 64
-			&& icon
-				.bytes()
-				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+	valid_avatar_hash(icon) || crate::validation::valid_ascii_slug(icon, 1, 64)
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClanTag {
@@ -300,7 +339,7 @@ pub struct GuildProfile {
 	pub joined_at: Option<String>,
 }
 fn bytes(value: &Option<String>) -> usize {
-	value.as_ref().map_or(0, String::capacity)
+	crate::validation::opt_str_capacity(value)
 }
 impl UserProfile {
 	/// Retained memory, including the separately bounded badge catalog.
@@ -382,6 +421,8 @@ impl UserProfile {
 				.cosmetics
 				.as_deref()
 				.is_none_or(crate::Cosmetics::valid)
+			&& self.effect_sku.is_none_or(Id::is_valid)
+			&& self.frame_sku.is_none_or(Id::is_valid)
 			&& self
 				.effect
 				.as_deref()
@@ -392,23 +433,22 @@ impl UserProfile {
 				.is_none_or(|frame| frame.valid() && Some(frame.sku) == self.frame_sku)
 			&& self.board.as_ref().is_none_or(|board| {
 				board.len() <= 4
-					&& board.iter().enumerate().all(|(index, widget)| {
+					&& board.iter().all(|widget| {
 						widget.games.len() <= widget.kind.limit()
 							&& widget.games.iter().all(ProfileGame::valid)
-							&& !board[..index]
-								.iter()
-								.any(|previous| previous.kind == widget.kind)
-					})
-			}) && self.user.id.0 != 0
+					}) && crate::validation::all_unique_by(board, |widget| widget.kind)
+			}) && self.user.id.is_valid()
 			&& self.user.name.len() <= 512
 			&& self.username.len() <= 512
 			&& self.global_name.as_ref().is_none_or(|s| s.len() <= 512)
 			&& self.bio.len() <= 4096
 			&& self.pronouns.len() <= 256
-			&& self.accent_color.is_none_or(|c| c <= 0xff_ffff)
+			&& self
+				.accent_color
+				.is_none_or(crate::validation::valid_rgb_color)
 			&& self
 				.theme_colors
-				.is_none_or(|colors| colors.iter().all(|c| *c <= 0xff_ffff))
+				.is_none_or(|colors| colors.into_iter().all(crate::validation::valid_rgb_color))
 			&& self.clan.as_ref().is_none_or(|c| {
 				c.guild.0 != 0
 					&& !c.tag.is_empty()
@@ -494,5 +534,62 @@ impl UserProfile {
 			return format!("member-avatar-{}-{}-{hash}", guild.guild, self.user.id);
 		}
 		self.user.avatar_key()
+	}
+}
+
+#[cfg(test)]
+mod profile_tests {
+	use super::*;
+
+	fn base_profile() -> UserProfile {
+		UserProfile {
+			user: User {
+				kind: crate::AccountKind::Human,
+				webhook: false,
+				id: Id(1),
+				name: "Tester".into(),
+				avatar: None,
+				discriminator: 0,
+				primary_guild: None,
+				cosmetics: None,
+			},
+			username: "tester".into(),
+			global_name: None,
+			banner: None,
+			accent_color: None,
+			bio: String::new(),
+			pronouns: String::new(),
+			badges: Vec::new(),
+			connections: Vec::new(),
+			mutual_guilds: Vec::new(),
+			mutual_friends: Vec::new(),
+			guild: None,
+			theme_colors: None,
+			clan: None,
+			board: None,
+			effect_sku: None,
+			frame_sku: None,
+			effect: None,
+			frame: None,
+			badge_catalog: None,
+			limited: false,
+			private: false,
+		}
+	}
+
+	#[test]
+	fn user_profile_rejects_zero_cosmetic_skus_without_catalog_data() {
+		let mut profile = base_profile();
+		assert!(profile.valid());
+
+		profile.effect_sku = Some(Id(0));
+		assert!(!profile.valid());
+		profile.effect_sku = Some(Id(10));
+		assert!(profile.valid());
+
+		profile.frame_sku = Some(Id(0));
+		assert!(!profile.valid());
+		profile.frame_sku = Some(Id(20));
+		assert!(profile.valid());
 	}
 }

@@ -13,9 +13,11 @@ pub struct Colors {
 }
 impl Colors {
 	pub fn valid(self) -> bool {
-		self.primary <= 0xff_ffff
-			&& self.secondary.is_none_or(|v| v <= 0xff_ffff)
-			&& self.tertiary.is_none_or(|v| v <= 0xff_ffff)
+		crate::validation::valid_rgb_color(self.primary)
+			&& self
+				.secondary
+				.is_none_or(crate::validation::valid_rgb_color)
+			&& self.tertiary.is_none_or(crate::validation::valid_rgb_color)
 	}
 	pub fn editable(self) -> bool {
 		self.valid()
@@ -59,8 +61,8 @@ impl Role {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.name.capacity()
-			+ self.icon.as_ref().map_or(0, String::capacity)
-			+ self.unicode_emoji.as_ref().map_or(0, String::capacity)
+			+ crate::validation::opt_str_capacity(&self.icon)
+			+ crate::validation::opt_str_capacity(&self.unicode_emoji)
 	}
 	pub fn valid(&self) -> bool {
 		self.id.0 != 0
@@ -110,7 +112,7 @@ impl Catalog {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.items.iter().map(Role::bytes).sum::<usize>()
-			+ self.items.capacity().saturating_sub(self.items.len()) * size_of::<Role>()
+			+ crate::validation::vec_spare_bytes(&self.items)
 			+ self.features.capacity() * size_of::<String>()
 			+ self.features.iter().map(String::capacity).sum::<usize>()
 	}
@@ -153,14 +155,10 @@ impl Edit {
 			} else {
 				Patch::Absent
 			},
-			unicode_emoji: if before.unicode_emoji == after.unicode_emoji {
-				Patch::Absent
-			} else {
-				after
-					.unicode_emoji
-					.clone()
-					.map_or(Patch::Null, Patch::Value)
-			},
+			unicode_emoji: Patch::from_option_change(
+				before.unicode_emoji.clone(),
+				after.unicode_emoji.clone(),
+			),
 		}
 	}
 	pub fn is_empty(&self) -> bool {
@@ -175,24 +173,24 @@ impl Edit {
 			&& !matches!(
 				(&self.icon, &self.unicode_emoji),
 				(Patch::Value(_), Patch::Value(_))
-			) && match &self.icon {
-			Patch::Value(value) => {
-				value.capacity() <= crate::server_settings::MAX_ICON_DATA_URI
-					&& value.starts_with("data:image/png;base64,")
-			}
-			_ => true,
-		} && match &self.unicode_emoji {
-			Patch::Value(value) => value.capacity() <= 128 && valid_unicode(value),
-			_ => true,
-		}
+			) && self.icon.is_valid_value(|value| {
+			value.capacity() <= crate::server_settings::MAX_ICON_DATA_URI
+				&& crate::validation::valid_base64_data_uri(
+					value,
+					"data:image/png;base64,",
+					crate::server_settings::MAX_ICON_DATA_URI,
+				)
+		}) && self
+			.unicode_emoji
+			.is_valid_value(|value| value.capacity() <= 128 && valid_unicode(value))
 	}
 	pub fn only_permissions(&self) -> bool {
 		self.name.is_none()
 			&& self.colors.is_none()
 			&& self.hoist.is_none()
 			&& self.mentionable.is_none()
-			&& matches!(self.icon, Patch::Absent)
-			&& matches!(self.unicode_emoji, Patch::Absent)
+			&& self.icon.is_absent()
+			&& self.unicode_emoji.is_absent()
 	}
 	pub fn normalize(&mut self) {
 		if let Some(value) = &mut self.name {
@@ -298,14 +296,38 @@ impl Result {
 	}
 }
 fn valid_name(value: &str) -> bool {
-	!value.trim().is_empty()
-		&& value.len() <= 400
-		&& value.chars().count() <= 100
-		&& !value.chars().any(char::is_control)
+	!value.trim().is_empty() && crate::validation::valid_text_chars(value, 100, false)
 }
 fn valid_unicode(value: &str) -> bool {
-	!value.trim().is_empty()
-		&& value.len() <= 128
-		&& value.chars().count() <= 32
-		&& !value.chars().any(char::is_control)
+	!value.trim().is_empty() && crate::validation::valid_text_chars(value, 32, false)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn role_edit_rejects_empty_and_non_base64_icon_data_uris() {
+		assert!(
+			Edit {
+				icon: Patch::Value("data:image/png;base64,iVBORw0KGgo=".into()),
+				..Edit::default()
+			}
+			.valid()
+		);
+		for bad in [
+			"data:image/png;base64,",
+			"data:image/png;base64,bad!",
+			"data:image/png;base64,line\nbreak",
+		] {
+			assert!(
+				!Edit {
+					icon: Patch::Value(bad.into()),
+					..Edit::default()
+				}
+				.valid(),
+				"{bad}"
+			);
+		}
+	}
 }

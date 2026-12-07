@@ -2,8 +2,9 @@
 # CI/source-build hosts only. Run deliberately as root in a native container.
 # BoringSSL (wreq's TLS) needs cmake, git to apply its patches, and libclang for bindgen.
 set -eu
+[ -r /etc/os-release ] || { printf '%s\n' '/etc/os-release not found' >&2; exit 1; }
 . /etc/os-release
-case "$ID:${VERSION_ID:-rolling}" in
+case "${ID:-}:${VERSION_ID:-rolling}" in
   ubuntu:24.04|ubuntu:26.04)
     apt-get update
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -40,7 +41,7 @@ case "$ID:${VERSION_ID:-rolling}" in
       libxcursor vulkan-headers vulkan-icd-loader alsa-lib libpulse gstreamer gst-plugins-base-libs
     ;;
   *)
-    printf '%s\n' "Unsupported build host: $ID ${VERSION_ID:-rolling}" >&2
+    printf '%s\n' "Unsupported build host: ${ID:-unknown} ${VERSION_ID:-rolling}" >&2
     exit 1
     ;;
 esac

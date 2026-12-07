@@ -1,8 +1,5 @@
 //! One permission-gated server editor; writes are never automatically retried.
-use crate::{
-	Command, State,
-	auth::{AuthState, Failure},
-};
+use crate::{Command, State, auth::Failure};
 use model::{
 	Id, Patch, permissions,
 	server_settings::{Edit, Settings},
@@ -14,6 +11,17 @@ pub struct Event {
 	pub result: Result<Box<Settings>, Failure>,
 	/// Read-only reconciliation after an uncertain or partially completed write.
 	pub refreshed: Option<Box<Settings>>,
+}
+impl Event {
+	pub(crate) fn bytes(&self) -> usize {
+		self.result
+			.as_ref()
+			.map_or(0, |value| size_of::<Settings>() + value.heap_bytes())
+			+ self
+				.refreshed
+				.as_ref()
+				.map_or(0, |value| size_of::<Settings>() + value.heap_bytes())
+	}
 }
 #[derive(Default)]
 pub struct Editor {
@@ -28,9 +36,13 @@ pub struct Editor {
 	pub needs_refresh: bool,
 }
 impl Editor {
+	fn next_sequence(&mut self) -> u64 {
+		self.sequence = self.sequence.wrapping_add(1);
+		self.sequence
+	}
 	pub(crate) fn reset(&mut self) {
 		*self = Self {
-			sequence: self.sequence.wrapping_add(1),
+			sequence: self.next_sequence(),
 			revision: self.revision.wrapping_add(1),
 			..Self::default()
 		};
@@ -38,43 +50,24 @@ impl Editor {
 }
 impl State {
 	pub fn can_manage_guild(&self, guild: Id) -> bool {
-		let Some(user) = &self.user else {
-			return false;
-		};
-		let Some(permissions) = self.permissions.guilds.get(&guild) else {
-			return false;
-		};
-		self.guild(guild).is_some()
-			&& self
-				.permissions
-				.effective(
-					None,
-					permissions,
-					user.id,
-					Some(&[]),
-					Self::permission_time(),
-				)
-				.is_some_and(|bits| bits & permissions::MANAGE_GUILD != 0)
+		self.guild_permission(guild, permissions::MANAGE_GUILD)
 	}
 	pub fn load_server_settings(&mut self, guild: Id) -> Option<Command> {
-		if !self.can_manage_guild(guild)
-			|| self.server_settings.pending
-			|| (!self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected))
-		{
+		if !self.can_manage_guild(guild) || self.server_settings.pending || !self.is_online() {
 			return None;
 		}
 		if self.server_settings.guild != Some(guild) {
 			self.server_settings.reset();
 		}
 		self.server_settings.guild = Some(guild);
-		self.server_settings.sequence = self.server_settings.sequence.wrapping_add(1);
+		let request = self.server_settings.next_sequence();
 		self.server_settings.pending = true;
 		self.server_settings.notification_default_changed = false;
 		self.server_settings.saving = false;
 		self.server_settings.error = None;
 		Some(Command::ServerSettings {
 			guild,
-			request: self.server_settings.sequence,
+			request,
 			edit: None,
 		})
 	}
@@ -85,18 +78,18 @@ impl State {
 			|| self.server_settings.needs_refresh
 			|| edit.is_empty()
 			|| !self.valid_server_settings_edit(guild, &edit)
-			|| (!self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected))
+			|| !self.is_online()
 		{
 			return None;
 		}
-		self.server_settings.sequence = self.server_settings.sequence.wrapping_add(1);
+		let request = self.server_settings.next_sequence();
 		self.server_settings.pending = true;
 		self.server_settings.notification_default_changed = false;
 		self.server_settings.saving = true;
 		self.server_settings.error = None;
 		Some(Command::ServerSettings {
 			guild,
-			request: self.server_settings.sequence,
+			request,
 			edit: Some(Box::new(edit)),
 		})
 	}
@@ -164,9 +157,9 @@ impl State {
 			} else {
 				"Server settings disconnected; reload to continue"
 			});
-			self.server_settings.needs_refresh = self.server_settings.saving;
+			self.server_settings.needs_refresh |= self.server_settings.saving;
 			self.server_settings.saving = false;
-			self.server_settings.sequence = self.server_settings.sequence.wrapping_add(1);
+			self.server_settings.next_sequence();
 		}
 	}
 	pub(crate) fn apply_server_settings(&mut self, event: Event) -> Result<(), &'static str> {
@@ -219,5 +212,76 @@ impl State {
 			self.server_settings.revision = self.server_settings.revision.wrapping_add(1);
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{Envelope, Event as CoreEvent, auth::AuthState};
+
+	#[test]
+	fn disconnect_during_reload_preserves_needs_refresh() {
+		let mut state = State {
+			auth: AuthState::Authenticated,
+			gateway_connected: true,
+			user: Some(model::User {
+				primary_guild: None,
+				cosmetics: None,
+				id: Id(1),
+				name: "Synthetic".into(),
+				avatar: None,
+				discriminator: 0,
+				kind: Default::default(),
+				webhook: false,
+			}),
+			guilds: vec![model::Guild {
+				banner: None,
+				default_message_notifications: None,
+				stickers: None,
+				emojis: None,
+				id: Id(2),
+				name: "Synthetic".into(),
+				icon: None,
+			}],
+			..State::default()
+		};
+		state.permissions.guilds.insert(
+			Id(2),
+			permissions::Guild {
+				id: Id(2),
+				owner: Some(Id(1)),
+				roles: None,
+				member: None,
+			},
+		);
+		state.server_settings.guild = Some(Id(2));
+		state.server_settings.snapshot = Some(Settings {
+			guild: Id(2),
+			name: "Synthetic".into(),
+			..Settings::default()
+		});
+		let Some(Command::ServerSettings { request, .. }) = state.save_server_settings(Edit {
+			name: Some("Renamed".into()),
+			..Edit::default()
+		}) else {
+			panic!("expected save command");
+		};
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::ServerSettings(Event {
+				guild: Id(2),
+				request,
+				result: Err(Failure::Ambiguous),
+				refreshed: None,
+			}),
+		});
+		assert!(state.server_settings.needs_refresh);
+		assert!(state.load_server_settings(Id(2)).is_some());
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::Disconnected,
+		});
+		assert!(state.server_settings.needs_refresh);
 	}
 }

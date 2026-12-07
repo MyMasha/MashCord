@@ -47,11 +47,7 @@ impl serde::Serialize for UiDensity {
 
 impl<'de> serde::Deserialize<'de> for UiDensity {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-		let value = <String as serde::Deserialize>::deserialize(deserializer)?;
-		Ok(Self::ALL
-			.into_iter()
-			.find(|candidate| candidate.key() == value)
-			.unwrap_or_default())
+		crate::validation::deserialize_keyed_enum(deserializer, &Self::ALL, Self::key)
 	}
 }
 
@@ -147,11 +143,9 @@ pub fn custom_folder_icons_valid(icons: &std::collections::BTreeMap<String, Stri
 	icons.len() <= MAX_CUSTOM_FOLDER_ICONS
 		&& icons.iter().all(|(folder_id, icon)| {
 			!folder_id.is_empty()
-				&& folder_id.len() <= MAX_CUSTOM_FOLDER_ID_BYTES
-				&& !folder_id.chars().any(char::is_control)
+				&& crate::validation::valid_text_bytes(folder_id, MAX_CUSTOM_FOLDER_ID_BYTES)
 				&& !icon.is_empty()
-				&& icon.len() <= MAX_CUSTOM_FOLDER_ICON_BYTES
-				&& !icon.chars().any(char::is_control)
+				&& crate::validation::valid_text_bytes(icon, MAX_CUSTOM_FOLDER_ICON_BYTES)
 		})
 }
 
@@ -165,10 +159,7 @@ pub fn sanitize_custom_folder_icons(
 			break;
 		}
 		let id = folder_id.trim();
-		if id.is_empty()
-			|| id.len() > MAX_CUSTOM_FOLDER_ID_BYTES
-			|| id.chars().any(char::is_control)
-		{
+		if id.is_empty() || !crate::validation::valid_text_bytes(id, MAX_CUSTOM_FOLDER_ID_BYTES) {
 			continue;
 		}
 		let icon = sanitize_custom_folder_icon(icon);

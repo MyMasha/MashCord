@@ -154,7 +154,7 @@ impl Mixer {
 						continue;
 					};
 					speaker.offset = 0;
-					speaker.length = length;
+					speaker.length = length.min(limit);
 					heard |= !opus.is_empty() && opus != davey::OPUS_SILENCE_PACKET;
 				}
 				let count = (output.len() - filled).min(speaker.length - speaker.offset);
@@ -178,9 +178,13 @@ impl Mixer {
 				.iter_mut()
 				.for_each(|sample| *sample = soft_limit_sample(*sample));
 		} else {
-			output
-				.iter_mut()
-				.for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
+			output.iter_mut().for_each(|sample| {
+				*sample = if sample.is_finite() {
+					sample.clamp(-1.0, 1.0)
+				} else {
+					0.0
+				};
+			});
 		}
 		(active.then_some(output), heard)
 	}

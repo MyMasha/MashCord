@@ -31,7 +31,7 @@ use tokio::{
 	time::{Instant, interval_at, sleep, timeout},
 };
 use tokio_tungstenite::tungstenite::{Message as Frame, protocol::WebSocketConfig};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Queues a redacted, user-copyable decode cause ahead of the fixed failure label.
 fn diagnosed(
@@ -265,11 +265,24 @@ impl RecoveryBudget {
 /// `GATEWAY_ENDPOINT`). MashCord does not ask REST for it. It still passes [`validated_url`].
 pub const GATEWAY_URL: &str = "wss://gateway.discord.gg";
 pub fn validated_url(value: &str) -> Result<String, Failure> {
+	if value.len() > 2048 {
+		return Err(Failure::Protocol);
+	}
 	let mut url = url::Url::parse(value).map_err(|_| Failure::Protocol)?;
 	let host = url.host_str().ok_or(Failure::Protocol)?;
+	let valid_host = host == "gateway.discord.gg"
+		|| host
+			.strip_prefix("gateway-")
+			.and_then(|rest| rest.strip_suffix(".discord.gg"))
+			.is_some_and(|label| {
+				!label.is_empty()
+					&& !label.ends_with('-')
+					&& label
+						.bytes()
+						.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+			});
 	if url.scheme() != "wss"
-		|| !(host == "gateway.discord.gg"
-			|| (host.starts_with("gateway-") && host.ends_with(".discord.gg")))
+		|| !valid_host
 		|| url.port().is_some()
 		|| !url.username().is_empty()
 		|| url.password().is_some()
@@ -379,7 +392,7 @@ impl Heartbeat {
 	fn tick(&mut self, now: Instant, interval: Duration) -> Result<(), Failure> {
 		if self
 			.awaiting_since
-			.is_some_and(|sent| now.duration_since(sent) >= interval)
+			.is_some_and(|sent| now.saturating_duration_since(sent) >= interval)
 		{
 			return Err(Failure::Network);
 		}
@@ -574,20 +587,30 @@ fn validate_member_ranges(ranges: &[[usize; 2]]) -> bool {
 			return false;
 		}
 	}
-	true
+	ranges
+		.first()
+		.zip(ranges.last())
+		.is_some_and(|(first, last)| last[1].checked_sub(first[0]).is_some_and(|span| span < 200))
 }
 
 fn subscription_span(ranges: &[[usize; 2]]) -> (usize, usize) {
-	let start = ranges[0][0];
-	let end = ranges[ranges.len() - 1][1];
-	(start, end - start + 1)
+	let Some(first) = ranges.first() else {
+		return (0, 0);
+	};
+	let Some(last) = ranges.last() else {
+		return (0, 0);
+	};
+	let start = first[0];
+	let end = last[1];
+	(start, end.saturating_sub(start).saturating_add(1))
 }
 
 /// One aligned window just past `ranges`. Asking for it replaces the channel's ranges without an
 /// empty range list, which Discord rejects with close code 4002.
 fn elsewhere(ranges: &[[usize; 2]]) -> [[usize; 2]; 1] {
-	let start = (ranges[ranges.len() - 1][1] / 100 + 1) * 100;
-	[[start, start + 99]]
+	let last_end = ranges.last().map_or(0, |range| range[1]);
+	let start = (last_end / 100).saturating_add(1).saturating_mul(100);
+	[[start, start.saturating_add(99)]]
 }
 
 fn subscription_packet(
@@ -855,7 +878,7 @@ impl ActiveMembers {
 			{
 				let before = member.bytes();
 				member.activities = Vec::new();
-				bytes -= before - member.bytes();
+				bytes = bytes.saturating_sub(before.saturating_sub(member.bytes()));
 			}
 		}
 		for slot in self.slots.iter_mut().rev() {
@@ -863,7 +886,7 @@ impl ActiveMembers {
 				return;
 			}
 			if let Some(slot) = slot.take() {
-				bytes -= slot.bytes();
+				bytes = bytes.saturating_sub(slot.bytes());
 			}
 		}
 	}
@@ -929,8 +952,10 @@ impl ActiveMembers {
 	}
 	/// Unreadable rows become holes at their position, keeping later indices aligned.
 	fn write_slot(&mut self, absolute: usize, item: discord_protocol::MemberItem) {
-		if absolute >= self.start && absolute <= self.span_end() {
-			self.slots[absolute - self.start] = item.into_slot();
+		if let Some(offset) = absolute.checked_sub(self.start)
+			&& let Some(slot) = self.slots.get_mut(offset)
+		{
+			*slot = item.into_slot();
 		}
 	}
 	fn snapshot(&self, freshness: Freshness) -> MemberList {
@@ -990,7 +1015,7 @@ impl ActiveMembers {
 					{
 						return Err(Failure::Protocol);
 					}
-					if end < span_start || start > span_end {
+					if self.slots.is_empty() || end < span_start || start > span_end {
 						continue;
 					}
 					if items.is_empty() && update.member_count != Some(0) {
@@ -1002,10 +1027,14 @@ impl ActiveMembers {
 					let clear_from = start.max(span_start);
 					let clear_to = end.min(span_end);
 					for absolute in clear_from..=clear_to {
-						self.slots[absolute - span_start] = None;
+						if let Some(slot) = self.slots.get_mut(absolute - span_start) {
+							*slot = None;
+						}
 					}
 					for (index, item) in items.into_iter().enumerate() {
-						self.write_slot(start + index, item);
+						if let Some(position) = start.checked_add(index) {
+							self.write_slot(position, item);
+						}
 					}
 					self.synced = true;
 					self.awaiting_sync = false;
@@ -1017,7 +1046,7 @@ impl ActiveMembers {
 					if start > end {
 						return Err(Failure::Protocol);
 					}
-					if start <= span_end && end >= span_start {
+					if !self.slots.is_empty() && start <= span_end && end >= span_start {
 						self.awaiting_sync = true;
 					}
 					// The range is stale, not permission to blank the sidebar. The next SYNC
@@ -1030,9 +1059,13 @@ impl ActiveMembers {
 				}
 				| MemberOp::Unknown => {}
 				MemberOp::Update { index, mut item } => {
-					if self.synced && index >= span_start && index <= span_end {
-						if let Some(model::MemberSlot::Person(previous)) =
-							&self.slots[index - span_start]
+					if self.synced
+						&& !self.slots.is_empty()
+						&& index >= span_start
+						&& index <= span_end
+					{
+						if let Some(Some(model::MemberSlot::Person(previous))) =
+							self.slots.get(index - span_start)
 						{
 							item.preserve_presence(previous);
 						}
@@ -1529,6 +1562,7 @@ async fn run_session(
 	emit: &impl Fn(Event) -> Result<(), Failure>,
 	#[cfg(test)] test_endpoints: Option<(&str, &str)>,
 ) -> Result<(), Failure> {
+	site.set(Site::Local);
 	let mut activity_open = activity_enabled;
 	let mut presence_open = activity_enabled;
 	let mut afk_open = activity_enabled;
@@ -1695,9 +1729,12 @@ async fn run_session(
 		site.set(Site::Local);
 		outgoing_activity.update_presence(&own_presence.borrow_and_update())?;
 		outgoing_activity.update_afk(*afk.borrow_and_update());
-		let handshake = if let (Some(session), Some(sequence)) = (&state.session, state.sequence) {
+		let mut handshake = if let (Some(session), Some(sequence)) =
+			(&state.session, state.sequence)
+		{
 			serde_json::json!({"op":6,"d":{"token":secret.expose(),"session_id":session.as_str(),"seq":sequence}})
 		} else {
+			state.sequence = None;
 			// Normal-user Identify with the same client properties as REST (unofficial). How
 			// the service weighs a mismatch between the two is unverified.
 			let mut properties: serde_json::Value =
@@ -1708,6 +1745,11 @@ async fn run_session(
 			serde_json::json!({"op":2,"d":{"token":secret.expose(),"compress":false,"properties":properties,"presence":outgoing_activity.identify_presence()}})
 		};
 		let encoded = Zeroizing::new(handshake.to_string());
+		for pointer in ["/d/token", "/d/session_id"] {
+			if let Some(serde_json::Value::String(value)) = handshake.pointer_mut(pointer) {
+				value.zeroize();
+			}
+		}
 		drop(handshake);
 		if !matches!(
 			timeout(
@@ -1747,13 +1789,55 @@ async fn run_session(
 			}
 			if ready_at.is_some() && !sent_members {
 				let subscription = subscriptions.borrow_and_update().clone();
-				if let Some(subscription) = subscription {
+				if let Some(subscription) = &subscription {
 					if subscription.list_id.len() > 32 {
 						return Err(Failure::Protocol);
 					}
 					if !subscription.thread && !validate_member_ranges(&subscription.ranges) {
 						return Err(Failure::Protocol);
 					}
+				}
+				let keeps_active = active_members.as_ref().is_some_and(|active| {
+					subscription.as_ref().is_some_and(|next| {
+						active.subscription.guild == next.guild
+							&& active.subscription.list_id == next.list_id
+							&& active.subscription.thread == next.thread
+							&& (!active.subscription.thread
+								|| active.subscription.channel == next.channel)
+					})
+				});
+				if !keeps_active && let Some(old) = active_members.take() {
+					if !old.subscription.thread {
+						retired_lists.retain(|(guild, id, _)| {
+							*guild != old.subscription.guild || *id != old.subscription.list_id
+						});
+						if retired_lists.len() == RETIRED_LISTS {
+							retired_lists.remove(0);
+						}
+						retired_lists.push((
+							old.subscription.guild,
+							old.subscription.list_id.clone(),
+							old.wire_list.clone(),
+						));
+					}
+					members_deadline = None;
+					if !matches!(
+						timeout(
+							Duration::from_secs(5),
+							socket.send(subscription_packet(
+								old.subscription.guild,
+								false,
+								None,
+								old.subscription.thread,
+							)),
+						)
+						.await,
+						Ok(Ok(()))
+					) {
+						break;
+					}
+				}
+				if let Some(subscription) = subscription {
 					let ranges = subscription_packet(
 						subscription.guild,
 						true,
@@ -1826,7 +1910,7 @@ async fn run_session(
 							Freshness::Loading
 						};
 						if active.awaiting_sync {
-							members_deadline = Some(Instant::now() + Duration::from_secs(15));
+							members_deadline = Some(Instant::now() + active.retry_delay());
 						}
 						emit(Event::Members(active.snapshot(freshness)))?;
 					} else {
@@ -1838,8 +1922,9 @@ async fn run_session(
 							}) {
 							active.wire_list = retired_lists.remove(index).2;
 						}
+						let delay = active.retry_delay();
 						active_members = Some(active);
-						members_deadline = Some(Instant::now() + Duration::from_secs(15));
+						members_deadline = Some(Instant::now() + delay);
 					}
 				}
 				if active_members.is_none() {
@@ -1913,7 +1998,7 @@ async fn run_session(
 						if let Some(event)=calls.confirm_session(channel,request,revision) {emit(event)?;}
 						continue;
 					}
-					let connect=if let client_core::voice::Command::Join{channel,..}=command {Some(channel)}else{None};
+					let connect=if let client_core::voice::Command::Join{channel,request,..}=command {Some((channel,request))}else{None};
 					let stream=matches!(command,client_core::voice::Command::StartStream{..}|client_core::voice::Command::StopStream{..}|client_core::voice::Command::WatchStream{..}|client_core::voice::Command::StopWatching{..});
 					let packet=match if stream {calls.stream_packet(command,owner_id)} else {calls.packet(command)} {
 						Ok(packet)=>packet,
@@ -1935,17 +2020,24 @@ async fn run_session(
 						&& packet.is_none() && !calls.has_stream(channel, request, stream_request) {
 						emit(Event::Voice(client_core::voice::Event::Stream { channel, request, stream_request, event: client_core::screen::Event::Deleted { reason: None } }))?;
 					}
-					if let Some(channel)=connect && let Some(packet)=calls.packet(client_core::voice::Command::Sync { channel })?
-						&& !matches!(timeout(Duration::from_secs(5),socket.send(packet)).await,Ok(Ok(()))) {break;}
+					if let Some((channel, request))=connect && let Some(sync)=calls.packet(client_core::voice::Command::Sync { channel })?
+						&& !matches!(timeout(Duration::from_secs(5),socket.send(sync)).await,Ok(Ok(()))) {
+						let _ = calls.packet(client_core::voice::Command::AbandonSession { channel, request });
+						emit(Event::Voice(client_core::voice::Event::Failed { channel, request, message: "Gateway disconnected before the call could be joined" }))?;
+						break;
+					}
 					if let Some(packet)=packet && !matches!(timeout(Duration::from_secs(5),socket.send(packet)).await,Ok(Ok(()))) {
-						if matches!(command,client_core::voice::Command::SetMute{..}|client_core::voice::Command::SetCamera{..}) {
+						if let Some((channel, request)) = connect {
+							let _ = calls.packet(client_core::voice::Command::AbandonSession { channel, request });
+							emit(Event::Voice(client_core::voice::Event::Failed { channel, request, message: "Gateway disconnected before the call could be joined" }))?;
+						} else if matches!(command,client_core::voice::Command::SetMute{..}|client_core::voice::Command::SetCamera{..}) {
 							calls.state_send_failed();
 						} else if stream {
 							calls.stream_send_failed(command);
 						}
 						break;
 					}
-					if let Some(channel)=connect && let Some(packet)=calls.channel_info_packet(channel)
+					if let Some((channel, _))=connect && let Some(packet)=calls.channel_info_packet(channel)
 						&& !matches!(timeout(Duration::from_secs(5),socket.send(packet)).await,Ok(Ok(()))) {break;}
 				}
 
@@ -1996,7 +2088,7 @@ async fn run_session(
 							active.subscription.list_id = next.list_id.clone();
 							active.clear_presence();
 							if active.awaiting_sync {
-								members_deadline = Some(Instant::now() + Duration::from_secs(15));
+								members_deadline = Some(Instant::now() + active.retry_delay());
 							}
 							range_only = true;
 							sent_members = false;
@@ -2041,8 +2133,8 @@ async fn run_session(
 					}
 				}
 				_ = tokio::time::sleep_until(ready_deadline), if ready_at.is_none() => break,
-				_ = timer.tick() => {
-					if heartbeat.tick(Instant::now(), interval).is_err() { break; }
+				tick = timer.tick() => {
+					if heartbeat.tick(tick, interval).is_err() { break; }
 					let packet = serde_json::json!({"op":1,"d":state.sequence}).to_string();
 					if !matches!(timeout(Duration::from_secs(5), socket.send(Frame::Text(packet.into()))).await, Ok(Ok(()))) { break; }
 				}
@@ -2071,7 +2163,13 @@ async fn run_session(
 								&& matches!(packet.t.as_deref(), Some("MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE" | "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" | "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI"))
 								&& packet.s.zip(state.sequence).is_some_and(|(next, last)| next <= last)
 							{ continue; }
-							if let Some(sequence) = packet.s { state.sequence = Some(sequence); }
+							if let Some(sequence) = packet.s {
+								state.sequence = Some(if packet.op == 0 && packet.t.as_deref() == Some("READY") {
+									sequence
+								} else {
+									state.sequence.map_or(sequence, |last| last.max(sequence))
+								});
+							}
 							match packet.op {
 								11 => { heartbeat.ack(); probe_deadline = None; }
 								1 => {
@@ -2091,7 +2189,8 @@ async fn run_session(
 										direct_presence=presence::Pending::default();
 										shared_presence=presence::Pending::shared();
 										active_members=None;members_deadline=None;sent_members = !subscriptions_open;
-										// A new session holds no channel ranges.
+										// A new session holds no channel ranges or retired lists.
+										retired_lists.clear();
 										ranged = RangedGuilds::default();
 										let envelope = ready::decode(packet.d.get().as_bytes()).map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid READY identity or relationships"), ready::diagnose(packet.d.get().as_bytes())))?;
 										if envelope.user.bot { return Err(Failure::InvalidCredential); }
@@ -2100,12 +2199,13 @@ async fn run_session(
 										let guild_presences = envelope.guild_presences();
 										let (mut ready, mut warnings) = envelope.navigation().map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid READY guild or channel metadata"), ready::diagnose(packet.d.get().as_bytes())))?;
 										owner_id=Some(ready.user.id);
-										if ready.user.username.is_empty() || ready.user.username.len() > 128 || ready.user.username.chars().any(char::is_control) || ready.session_id.is_empty() || ready.session_id.chars().any(char::is_control) {
+										let session_id = Zeroizing::new(std::mem::take(&mut ready.session_id));
+										if ready.user.username.is_empty() || ready.user.username.len() > 128 || ready.user.username.chars().any(char::is_control) || session_id.is_empty() || session_id.chars().any(char::is_control) {
 											return Err(Failure::ProtocolAt("Gateway login: invalid account identity or session ID"));
 										}
-										if ready.session_id.len() > 2048 { return Err(Failure::CapacityAt("Gateway session ID exceeds 2 KiB; connection stopped")); }
+										if session_id.len() > 2048 { return Err(Failure::CapacityAt("Gateway session ID exceeds 2 KiB; connection stopped")); }
 										state.url = Some(validated_url(&ready.resume_gateway_url).map_err(|f|f.protocol_at("Gateway login: resume address rejected"))?);
-										state.session = Some(Zeroizing::new(std::mem::take(&mut ready.session_id)));
+										state.session = Some(session_id);
 										let friends = ready.relationships.as_ref().map(|s| s.friends(&ready.users)).transpose().map_err(|_| Failure::ProtocolAt("Invalid friend metadata"))?;
 										let requests = ready.relationships.as_ref().map(|s| s.requests(&ready.users)).transpose().map_err(|_| Failure::ProtocolAt("Invalid friend request metadata"))?;
 										let restricted = ready.relationships.as_ref().map(|s| s.restricted(&ready.users)).transpose().map_err(|_| Failure::ProtocolAt("Invalid blocked or ignored user metadata"))?;
@@ -2262,9 +2362,9 @@ async fn run_session(
 												Ok(_) => member_diagnostics.record("reply: incremental operations only; no SYNC"),
 											}
 											match decoded.map_err(|_|Failure::Protocol).and_then(|update|active.update(update)) {
-												Ok(true)=>{member_diagnostics.record(if active.synced {"snapshot synchronized"} else {"snapshot still awaiting populated SYNC"});let freshness=if active.synced && !active.awaiting_sync {Freshness::Fresh}else{Freshness::Loading};emit(Event::Members(active.snapshot(freshness)))?;if active.awaiting_sync {members_deadline.get_or_insert(Instant::now()+Duration::from_secs(15));} else {members_deadline=None;}},
+												Ok(true)=>{member_diagnostics.record(if active.synced {"snapshot synchronized"} else {"snapshot still awaiting populated SYNC"});let freshness=if active.synced && !active.awaiting_sync {Freshness::Fresh}else{Freshness::Loading};emit(Event::Members(active.snapshot(freshness)))?;if active.awaiting_sync {members_deadline.get_or_insert(Instant::now()+active.retry_delay());} else {members_deadline=None;}},
 												Ok(false)=>{},
-												Err(_)=>{member_diagnostics.record("member update rejected; retaining last valid snapshot and scheduling retry");active.awaiting_sync=true;let freshness=if active.synced {Freshness::Stale}else{Freshness::Loading};emit(Event::Members(active.snapshot(freshness)))?;members_deadline.get_or_insert(Instant::now()+Duration::from_secs(15));}
+												Err(_)=>{member_diagnostics.record("member update rejected; retaining last valid snapshot and scheduling retry");active.awaiting_sync=true;let freshness=if active.synced {Freshness::Stale}else{Freshness::Loading};emit(Event::Members(active.snapshot(freshness)))?;members_deadline.get_or_insert(Instant::now()+active.retry_delay());}
 											}
 										}
 									}
@@ -2284,12 +2384,16 @@ async fn run_session(
 										}
 									}
 									"CHANNEL_RECIPIENT_ADD" => {let d:RecipientAdded=decode(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;shared_presence.add_recipient(d.user.id);emit(Event::RecipientAdded {channel:d.channel_id,user:d.user.into_model()})?;}
-									"CHANNEL_RECIPIENT_REMOVE" => {let d:RecipientRemoved=decode(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;if owner_id==Some(d.user.id) {calls.allowed.remove(&d.channel_id);}emit(Event::RecipientRemoved {channel:d.channel_id,user:d.user.id})?;}
+									"CHANNEL_RECIPIENT_REMOVE" => {let d:RecipientRemoved=decode(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;if owner_id==Some(d.user.id) {calls.invalidate(d.channel_id);}emit(Event::RecipientRemoved {channel:d.channel_id,user:d.user.id})?;}
 									"USER_NOTE_UPDATE" => {
 										#[derive(serde::Deserialize)]
 										struct NoteUpdate { id: Id, note: Option<String> }
 										let note: NoteUpdate = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
-										emit(Event::UserAction(client_core::user_actions::Event::NoteChanged { user: note.id, text: note.note.unwrap_or_default() }))?;
+										let text = note.note.unwrap_or_default();
+										if note.id.0 == 0 || !client_core::user_actions::valid_personal_text(&text, false) {
+											return Err(Failure::Protocol);
+										}
+										emit(Event::UserAction(client_core::user_actions::Event::NoteChanged { user: note.id, text }))?;
 									}
 									"RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" | "RELATIONSHIP_REMOVE" => {
 										let relationship: discord_protocol::relationships::Relationship = decode(packet.d.get().as_bytes()).map_err(|_| Failure::ProtocolAt("Unsupported relationship update"))?;
@@ -3489,16 +3593,24 @@ mod tests {
 			for url in [
 				"ws://gateway.discord.gg/",
 				"wss://gateway.discord.gg.evil.test/",
+				"wss://gateway-.discord.gg/",
+				"wss://gateway-a..discord.gg/",
+				"wss://gateway-a.b.discord.gg/",
+				"wss://gateway-a-.discord.gg/",
 				"wss://user@gateway.discord.gg/",
 				"wss://127.0.0.1/",
 				"wss://gateway.discord.gg:444/",
 				"wss://gateway.discord.gg/path",
 			] {
-				assert!(validated_url(url).is_err());
+				assert!(validated_url(url).is_err(), "{url}");
 			}
 			assert_eq!(
 				validated_url("wss://gateway.discord.gg/?compress=zlib-stream").unwrap(),
 				"wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream"
+			);
+			assert_eq!(
+				validated_url("wss://gateway-us-east1-b.discord.gg/").unwrap(),
+				"wss://gateway-us-east1-b.discord.gg/?v=10&encoding=json&compress=zlib-stream"
 			);
 		}
 	}
@@ -5012,6 +5124,130 @@ mod member_tests {
 		.expect("invalid range update timed out");
 		server.abort();
 		assert_eq!(result, Err(Failure::Protocol));
+	}
+
+	#[test]
+	fn non_contiguous_two_range_subscription_either_rejected_or_receives_second_range() {
+		let ranges = [[0, 99], [200, 299]];
+		if !validate_member_ranges(&ranges) {
+			return;
+		}
+		let mut list = ActiveMembers::new(MemberSubscription {
+			thread: false,
+			guild: Id(1),
+			channel: Id(2),
+			request: 7,
+			list_id: "everyone".into(),
+			ranges: ranges.to_vec(),
+		});
+		let update = decode::<MemberUpdate>(
+			br#"{"guild_id":"1","id":"everyone","member_count":300,"ops":[{"op":"SYNC","range":[200,299],"items":[{"member":{"user":{"id":"9","username":"Scrolled"}}}]}]}"#,
+		)
+		.unwrap();
+		assert!(list.update(update).unwrap());
+		assert!(
+			list.synced && list.people().any(|member| member.user.id == Id(9)),
+			"validated second range [200, 299] must sync into ActiveMembers"
+		);
+	}
+
+	#[tokio::test]
+	async fn stalled_member_subscription_backoff_waits_30s_after_first_reset() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+		let (_selection, receive) = watch::channel(Some(MemberSubscription {
+			thread: false,
+			guild: Id(1),
+			channel: Id(2),
+			request: 1,
+			list_id: "everyone".into(),
+			ranges: vec![[0, 99]],
+		}));
+		let (seen, mut requests) = mpsc::unbounded_channel();
+		let server = tokio::spawn(async move {
+			let mut socket = synthetic_gateway(listener).await;
+			while let Some(Ok(Frame::Text(text))) = socket.next().await {
+				let packet: serde_json::Value = serde_json::from_str(&text).unwrap();
+				if packet["op"] == 1 {
+					let _ = socket
+						.send(Frame::Text(json!({"op":11,"d":null}).to_string().into()))
+						.await;
+					continue;
+				}
+				if packet["d"]["subscriptions"]["1"]["channels"] != json!({}) {
+					let _ = seen.send(packet["d"]["subscriptions"]["1"]["channels"]["2"].clone());
+				}
+			}
+		});
+		let client = run_inner(
+			Arc::new(SessionSecret::from_owner_input("synthetic-owner-session".into()).unwrap()),
+			"wss://gateway.discord.gg/".into(),
+			receive,
+			mpsc::channel(1).1,
+			None,
+			|_| Ok(()),
+			Some(&endpoint),
+		);
+		let check = async {
+			assert_eq!(
+				timeout(Duration::from_secs(5), requests.recv())
+					.await
+					.unwrap()
+					.unwrap(),
+				json!([[0, 99]])
+			);
+			tokio::time::pause();
+			tokio::time::advance(Duration::from_secs(16)).await;
+			tokio::time::resume();
+			// First reset fires after 15s: away window, then requested range again.
+			assert_eq!(
+				timeout(Duration::from_secs(5), requests.recv())
+					.await
+					.unwrap()
+					.unwrap(),
+				json!([[100, 199]])
+			);
+			assert_eq!(
+				timeout(Duration::from_secs(5), requests.recv())
+					.await
+					.unwrap()
+					.unwrap(),
+				json!([[0, 99]])
+			);
+			// Second reset must back off to 30s; advancing 20s must not fire it.
+			tokio::time::pause();
+			tokio::time::advance(Duration::from_secs(20)).await;
+			tokio::time::resume();
+			assert!(
+				timeout(Duration::from_millis(100), requests.recv())
+					.await
+					.is_err(),
+				"second stalled-subscription reset fired before 30s backoff"
+			);
+			// Advancing past 30s triggers the second reset.
+			tokio::time::pause();
+			tokio::time::advance(Duration::from_secs(12)).await;
+			tokio::time::resume();
+			assert_eq!(
+				timeout(Duration::from_secs(5), requests.recv())
+					.await
+					.unwrap()
+					.unwrap(),
+				json!([[100, 199]])
+			);
+			assert_eq!(
+				timeout(Duration::from_secs(5), requests.recv())
+					.await
+					.unwrap()
+					.unwrap(),
+				json!([[0, 99]])
+			);
+		};
+		tokio::select! {
+			result = client => panic!("gateway stopped unexpectedly: {result:?}"),
+			() = check => {}
+		}
+		server.abort();
 	}
 }
 

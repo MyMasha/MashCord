@@ -1,23 +1,20 @@
 """Package the native Linux payload as a Type 2 AppImage; never launch MashCord."""
 
 import argparse
-import filecmp
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
-from package import native_elf, stage_payload
+from package import check_payload, copy, native_elf, stage_payload, validate_version
 
 
 def update_metadata(version, release_tag):
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version):
-        raise ValueError("Expected a semantic application version")
+    validate_version(version)
     if release_tag and release_tag != f"v{version}":
         raise ValueError("AppImage release tag must match the application version")
     name = f"mashcord-{release_tag or version}-Linux-X64.AppImage"
@@ -48,13 +45,13 @@ def build(root, version):
         temporary = Path(directory)
         appdir = temporary / "MashCord.AppDir"
         stage_payload(root, appdir)
-        shutil.copyfile("packaging/appimage/AppRun", appdir / "AppRun")
+        copy(Path("packaging/appimage/AppRun"), appdir / "AppRun")
         (appdir / "AppRun").chmod(0o755)
-        shutil.copyfile("packaging/linux/mashcord.desktop", appdir / "cz.viceverse.mashcord.desktop")
-        shutil.copyfile("packaging/linux/hicolor/256x256/apps/mashcord.png", appdir / "mashcord.png")
+        copy(Path("packaging/linux/mashcord.desktop"), appdir / "cz.viceverse.mashcord.desktop")
+        copy(Path("packaging/linux/hicolor/256x256/apps/mashcord.png"), appdir / "mashcord.png")
         doc = appdir / "usr/share/doc/mashcord"
-        shutil.copyfile("packaging/appimage/README.md", doc / "AppImage-README.md")
-        shutil.copyfile("packaging/appimage/RUNTIME-LICENSE", doc / "licenses/AppImage-runtime.txt")
+        copy(Path("packaging/appimage/README.md"), doc / "AppImage-README.md")
+        copy(Path("packaging/appimage/RUNTIME-LICENSE"), doc / "licenses/AppImage-runtime.txt")
         (doc / "AppImage-host-libraries.txt").write_text(libraries, encoding="utf-8")
         subprocess.run(["desktop-file-validate", str(appdir / "cz.viceverse.mashcord.desktop")], check=True)
         candidate = temporary / name
@@ -81,18 +78,17 @@ def build(root, version):
         subprocess.run([str(candidate), "--appimage-extract"], cwd=temporary,
                        stdout=subprocess.DEVNULL, check=True)
         extracted = temporary / "squashfs-root"
-        for source in appdir.rglob("*"):
-            if source.is_file():
-                target = extracted / source.relative_to(appdir)
-                if not target.is_file() or not filecmp.cmp(source, target, shallow=False):
-                    raise ValueError(f"AppImage changed payload: {source.relative_to(appdir)}")
-        for name in ["AppRun", "usr/bin/mashcord"]:
-            if not os.access(extracted / name, os.X_OK):
-                raise ValueError(f"AppImage lost executable permission: {name}")
+        check_payload(appdir, extracted)
+        for executable in ["AppRun", "usr/bin/mashcord"]:
+            if not os.access(extracted / executable, os.X_OK):
+                raise ValueError(f"AppImage lost executable permission: {executable}")
         destination = root / candidate.name
+        zsync_destination = root / zsync.name
+        if destination.is_symlink() or zsync_destination.is_symlink():
+            raise ValueError("Refusing to overwrite symlink output")
         shutil.copyfile(candidate, destination)
         destination.chmod(0o755)
-        shutil.copyfile(zsync, root / zsync.name)
+        shutil.copyfile(zsync, zsync_destination)
         print(f"Unsigned AppImage: {destination}; host GTK4/WebKit6 runtime required")
 
 

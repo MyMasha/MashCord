@@ -78,6 +78,9 @@ pub(crate) struct Encoder {
 
 impl Encoder {
 	pub(crate) fn new(config: Config, format: SourceFormat) -> Result<Self, &'static str> {
+		if config.fps == 0 {
+			return Err(UNAVAILABLE);
+		}
 		let width = i32::try_from(config.width).map_err(|_| UNAVAILABLE)?;
 		let height = i32::try_from(config.height).map_err(|_| UNAVAILABLE)?;
 		let output = Arc::new(Mutex::new(Output {
@@ -139,7 +142,13 @@ impl Encoder {
 		let config = self.config;
 		let bit_rate = CFNumber::new_i32(i32::try_from(config.bit_rate).map_err(|_| UNAVAILABLE)?);
 		let fps = CFNumber::new_i32(i32::try_from(config.fps).map_err(|_| UNAVAILABLE)?);
-		let gop = CFNumber::new_i32(i32::try_from(config.fps * 2).map_err(|_| UNAVAILABLE)?);
+		let gop = CFNumber::new_i32(
+			config
+				.fps
+				.checked_mul(2)
+				.and_then(|v| i32::try_from(v).ok())
+				.ok_or(UNAVAILABLE)?,
+		);
 		// Cap bursts at 1.5x the average over any one-second window so a keyframe on a busy
 		// desktop cannot balloon past the transport's per-frame limit.
 		let bytes_per_second =
@@ -307,18 +316,19 @@ impl Encoder {
 			}
 			let stride = CVPixelBufferGetBytesPerRow(&buffer);
 			let base = CVPixelBufferGetBaseAddress(&buffer);
-			let result = if base.is_null() || stride < row_bytes {
-				Err(FAILED)
-			} else {
-				let destination =
-					std::slice::from_raw_parts_mut(base.cast::<u8>(), stride * height);
-				for (source, target) in pixels
-					.chunks_exact(row_bytes)
-					.zip(destination.chunks_exact_mut(stride))
-				{
-					target[..row_bytes].copy_from_slice(source);
+			let result = match stride.checked_mul(height) {
+				Some(total_bytes) if !base.is_null() && stride >= row_bytes => {
+					let destination =
+						std::slice::from_raw_parts_mut(base.cast::<u8>(), total_bytes);
+					for (source, target) in pixels
+						.chunks_exact(row_bytes)
+						.zip(destination.chunks_exact_mut(stride))
+					{
+						target[..row_bytes].copy_from_slice(source);
+					}
+					Ok(())
 				}
-				Ok(())
+				_ => Err(FAILED),
 			};
 			CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags(0));
 			result?;
@@ -394,18 +404,23 @@ unsafe fn annex_b(
 		}
 		let mut at = 0;
 		while at < avcc.len() {
-			let header = avcc.get(at..at + header_length).ok_or(FAILED)?;
+			let header_end = at.checked_add(header_length).ok_or(FAILED)?;
+			let header = avcc.get(at..header_end).ok_or(FAILED)?;
 			let length = header
 				.iter()
-				.fold(0usize, |length, &byte| length << 8 | usize::from(byte));
-			at += header_length;
+				.fold(0usize, |length, &byte| (length << 8) | usize::from(byte));
+			at = header_end;
+			let nal_end = at.checked_add(length).ok_or(FAILED)?;
 			let nal = avcc
-				.get(at..at + length)
+				.get(at..nal_end)
 				.filter(|nal| !nal.is_empty())
 				.ok_or(FAILED)?;
+			if frame.len().saturating_add(4 + nal.len()) > max_bytes {
+				return Err(FAILED);
+			}
 			frame.extend_from_slice(&[0, 0, 0, 1]);
 			frame.extend_from_slice(nal);
-			at += length;
+			at = nal_end;
 		}
 		if frame.len() > max_bytes {
 			return Err(FAILED);

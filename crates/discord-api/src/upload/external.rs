@@ -122,7 +122,17 @@ async fn transfer(
 			.map_err(|_| Error::Prepare)?
 			.as_nanos()
 	);
-	let name = source.filename().replace(['"', '\\'], "_");
+	let name: String = source
+		.filename()
+		.chars()
+		.map(|c| {
+			if c.is_control() || matches!(c, '"' | '\\') {
+				'_'
+			} else {
+				c
+			}
+		})
+		.collect();
 	let fields = match host {
 		Host::X0At => String::new(),
 		Host::Catbox => format!(
@@ -140,7 +150,10 @@ async fn transfer(
 	let prefix = format!("{fields}--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
 	let suffix = format!("\r\n--{boundary}--\r\n").into_bytes();
 	let total = source.size();
-	let body_size = total + prefix.len() as u64 + suffix.len() as u64;
+	let body_size = total
+		.checked_add(prefix.len() as u64)
+		.and_then(|n| n.checked_add(suffix.len() as u64))
+		.ok_or(Error::Prepare)?;
 	let updates = progress.clone();
 	let source = std::sync::Arc::new(source);
 	let streamed_source = source.clone();

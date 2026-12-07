@@ -279,7 +279,7 @@ impl State {
 				.map(|message| message.id)
 		{
 			self.search_target = Some(target);
-			self.revision += 1;
+			self.revision = self.revision.wrapping_add(1);
 			return None;
 		}
 		Some(self.open_after_window(after))
@@ -358,7 +358,7 @@ impl State {
 	fn open_after_window(&mut self, after: Id) -> crate::Command {
 		self.timeline.clear_window_preserving_deletions();
 		self.history_targeted = true;
-		self.revision += 1;
+		self.revision = self.revision.wrapping_add(1);
 		let command = self.history_range(None, Some(after));
 		self.enforce_resident_budget();
 		command
@@ -447,7 +447,7 @@ impl State {
 			return None;
 		}
 		let channel = self.selected?;
-		let cursor = Id(message.0 - 1);
+		let cursor = Id(message.0.saturating_sub(1));
 		let mention_count = self
 			.private_loaded_unread_count(channel, cursor)
 			.or_else(|| self.loaded_guild_mentions(channel, cursor));

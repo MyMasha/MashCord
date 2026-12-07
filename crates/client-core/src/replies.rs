@@ -255,7 +255,7 @@ impl State {
 				self.search_target = Some(message);
 				self.restore_scroll = false;
 				self.history_navigation.clear();
-				self.revision += 1;
+				self.revision = self.revision.wrapping_add(1);
 				return Ok(None);
 			}
 		}
@@ -296,7 +296,7 @@ impl State {
 		{
 			self.search_target = Some(message);
 			self.restore_scroll = false;
-			self.revision += 1;
+			self.revision = self.revision.wrapping_add(1);
 			return Ok(None);
 		}
 		if !self.gateway_connected {

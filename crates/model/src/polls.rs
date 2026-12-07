@@ -57,11 +57,8 @@ impl Poll {
 		valid_question(&self.question)
 			&& (2..=MAX_ANSWERS).contains(&self.answers.len())
 			&& self.bytes() <= MAX_BYTES
-			&& self.answers.iter().enumerate().all(|(i, a)| {
-				a.id != 0
-					&& a.media.valid()
-					&& !self.answers[..i].iter().any(|other| other.id == a.id)
-			})
+			&& self.answers.iter().all(|a| a.id != 0 && a.media.valid())
+			&& crate::validation::all_unique_by(&self.answers, |a| a.id)
 	}
 	pub fn retain_results(&mut self, previous: &Self) {
 		if !self.results_known

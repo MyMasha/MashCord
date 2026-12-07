@@ -61,6 +61,7 @@ struct Dialog {
 	integrations: crate::server::integrations::IntegrationsUi,
 	integrations_opened: bool,
 	discard: bool,
+	focus_name: bool,
 	permissions: crate::channel::permissions::PermissionsUi,
 	forum: crate::forum_settings::ForumSettingsUi,
 }
@@ -608,6 +609,10 @@ impl ChannelMenu {
 						integrations: crate::server::integrations::IntegrationsUi::for_channel(id),
 						integrations_opened: false,
 						discard: false,
+						focus_name: matches!(
+							kind,
+							Kind::Create | Kind::CreateCategory | Kind::Duplicate
+						),
 						permissions: Default::default(),
 						forum: Default::default(),
 					});
@@ -756,6 +761,7 @@ impl ChannelMenu {
 			)
 		} else {
 			let mut close = false;
+			let mut submit_enter = false;
 			let mut builder = dialog::Dialog::new(("channel-dialog", self.generation), title)
 				.subtitle(subtitle)
 				.width(if dialog.kind == Kind::Create {
@@ -791,7 +797,7 @@ impl ChannelMenu {
 							);
 						} else if let Some(channel) = state.channel(dialog.channel) {
 							ui.add_enabled_ui(allowed && !pending_now, |ui| {
-								dialog.overview(ui, channel)
+								submit_enter = dialog.overview(ui, channel);
 							});
 							if dialog.kind == Kind::Create {
 								let parent = if channel.kind == 4 {
@@ -858,41 +864,42 @@ impl ChannelMenu {
 						dialog::Action::Primary
 					};
 					if dialog.page != Page::Integrations {
-						ui.add_enabled_ui(
-							allowed
-								&& dialog.loaded && current
-								&& valid && !pending_now && !dialog.integrations.has_changes()
-								&& !(dialog.integrations_opened && state.server_admin.saving)
-								&& (dialog.kind != Kind::Edit || dialog.draft != dialog.before)
-								&& (state.demo || state.gateway_connected),
-							|ui| {
-								if dialog::action(ui, label, kind).clicked() {
-									let action = match dialog.kind {
-										Kind::Edit => Action::Edit {
-											before: dialog.before.clone(),
-											after: dialog.draft.clone(),
-										},
-										Kind::Duplicate => Action::Duplicate {
-											name: dialog.draft.name.clone(),
-										},
-										Kind::Create => Action::Create {
-											name: dialog.draft.name.clone(),
-											kind: dialog.create_kind,
-										},
-										Kind::CreateCategory => Action::CreateCategory {
-											name: dialog.draft.name.clone(),
-										},
-										Kind::Delete => Action::Delete,
-									};
-									if let Some(command) =
-										state.request_channel_action(dialog.channel, action)
-									{
-										commands.push(command);
-										dialog.submitted = true;
-									}
+						let can_submit = allowed
+							&& dialog.loaded && current
+							&& valid && !pending_now
+							&& !dialog.integrations.has_changes()
+							&& !(dialog.integrations_opened && state.server_admin.saving)
+							&& (dialog.kind != Kind::Edit || dialog.draft != dialog.before)
+							&& (state.demo || state.gateway_connected);
+						ui.add_enabled_ui(can_submit, |ui| {
+							if dialog::action(ui, label, kind).clicked()
+								|| (can_submit && submit_enter)
+							{
+								let action = match dialog.kind {
+									Kind::Edit => Action::Edit {
+										before: dialog.before.clone(),
+										after: dialog.draft.clone(),
+									},
+									Kind::Duplicate => Action::Duplicate {
+										name: dialog.draft.name.clone(),
+									},
+									Kind::Create => Action::Create {
+										name: dialog.draft.name.clone(),
+										kind: dialog.create_kind,
+									},
+									Kind::CreateCategory => Action::CreateCategory {
+										name: dialog.draft.name.clone(),
+									},
+									Kind::Delete => Action::Delete,
+								};
+								if let Some(command) =
+									state.request_channel_action(dialog.channel, action)
+								{
+									commands.push(command);
+									dialog.submitted = true;
 								}
-							},
-						);
+							}
+						});
 					}
 					close |= dialog::action(
 						ui,
@@ -924,7 +931,7 @@ impl ChannelMenu {
 			});
 			(close || response.close, false)
 		};
-		let overlay_was_open = dialog.integrations.overlay_open();
+		let overlay_was_open = dialog.discard || dialog.integrations.overlay_open();
 		dialog
 			.integrations
 			.overlays(ctx, state, dialog.guild, commands);
@@ -1002,12 +1009,19 @@ impl ChannelMenu {
 		if bulk.confirmed {
 			if bulk.in_flight && !state.server_admin.pending {
 				bulk.in_flight = false;
-				bulk.completed += 1;
-				if state.server_admin.error.is_some() {
-					// Stop remaining queued commands if the server refused or failed.
+				if let Some(error) = state.server_admin.error {
+					// Stop remaining queued commands if the server refused or failed,
+					// surface the reason, and clear the shared admin lane error.
+					crate::toasts::enqueue(
+						ctx,
+						design::Level::Error,
+						crate::i18n::translate_if_key(error),
+					);
+					state.close_server_admin();
 					self.voice_bulk = None;
 					return;
 				}
+				bulk.completed += 1;
 			}
 			if !bulk.in_flight && !state.server_admin.pending {
 				let change = model::server_admin::VoiceChange::Move(bulk.target);
@@ -1154,7 +1168,7 @@ impl ChannelMenu {
 }
 
 impl Dialog {
-	fn overview(&mut self, ui: &mut egui::Ui, channel: &Channel) {
+	fn overview(&mut self, ui: &mut egui::Ui, channel: &Channel) -> bool {
 		if self.kind == Kind::Create {
 			dialog::label(ui, "channel-menu-overview-channel-type");
 			design::card(ui, |ui| {
@@ -1209,9 +1223,14 @@ impl Dialog {
 				.char_limit(100),
 		)
 		.labelled_by(label.id);
+		if self.focus_name {
+			name.request_focus();
+			self.focus_name = false;
+		}
 		if name.changed() {
 			self.draft.name.shrink_to_fit();
 		}
+		let enter_pressed = name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 		if self.kind == Kind::Edit && matches!(channel.kind, 0 | 5) {
 			ui.add_space(14.0);
 			let label = dialog::label(ui, "channel-menu-overview-topic");
@@ -1370,6 +1389,7 @@ impl Dialog {
 				}
 			});
 		}
+		enter_pressed
 	}
 	/// Sidebar of settings pages, or inline tabs when `compact`. Returns whether the
 	/// destructive "Delete Channel" entry was clicked.
@@ -1715,7 +1735,7 @@ impl Dialog {
 			Page::Overview => {
 				design::page_title(ui, "channel-menu-editor-overview");
 				ui.add_enabled_ui(can_delete, |ui| {
-					self.overview(ui, channel);
+					let _ = self.overview(ui, channel);
 					if matches!(channel.kind, 15 | 16) {
 						self.forum
 							.show(ui, state, self.guild, &mut self.draft, avatars);
@@ -2955,6 +2975,7 @@ mod tests {
 				loaded: true,
 				submitted: false,
 				discard: false,
+				focus_name: false,
 				permissions: Default::default(),
 				forum: Default::default(),
 				integrations: Default::default(),

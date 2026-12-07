@@ -63,6 +63,7 @@ pub struct Snapshot<'a> {
 
 struct Entry {
 	thread: Id,
+	parent: Option<Id>,
 	channel: Option<Channel>,
 	last: Option<Message>,
 	/// The thread's latest known message when this preview was read, so a newer one refreshes it.
@@ -82,7 +83,7 @@ impl Entry {
 #[derive(Default)]
 pub struct Previews {
 	entries: VecDeque<Entry>,
-	pending: Option<(Id, u64, Instant)>,
+	pending: Option<(Id, Option<Id>, u64, Instant)>,
 	failed: VecDeque<(Id, Instant)>,
 	sent: VecDeque<Instant>,
 	sequence: u64,
@@ -91,6 +92,33 @@ pub struct Previews {
 impl Previews {
 	fn entry(&self, thread: Id) -> Option<&Entry> {
 		self.entries.iter().find(|entry| entry.thread == thread)
+	}
+	/// Drops all cached previews, pending reads, and failure windows across session changes.
+	pub(crate) fn clear(&mut self) {
+		self.entries.clear();
+		self.pending = None;
+		self.failed.clear();
+		self.sent.clear();
+		self.sequence = self.sequence.wrapping_add(1);
+	}
+	/// Drops previews and pending reads whose thread or parent channel was removed.
+	pub(crate) fn forget_channels(&mut self, removed: &std::collections::BTreeSet<Id>) {
+		self.entries.retain(|entry| {
+			!removed.contains(&entry.thread)
+				&& !entry.parent.is_some_and(|parent| removed.contains(&parent))
+				&& !entry
+					.channel
+					.as_ref()
+					.and_then(|channel| channel.parent_id)
+					.is_some_and(|parent| removed.contains(&parent))
+		});
+		self.failed.retain(|(thread, _)| !removed.contains(thread));
+		if self.pending.is_some_and(|(thread, parent, _, _)| {
+			removed.contains(&thread) || parent.is_some_and(|parent| removed.contains(&parent))
+		}) {
+			self.pending = None;
+			self.sequence = self.sequence.wrapping_add(1);
+		}
 	}
 	/// Drops failures and sent reads that no longer bound a new read.
 	fn prune(&mut self, now: Instant) {
@@ -140,10 +168,18 @@ impl Previews {
 			});
 		latest.is_some_and(|latest| entry.latest != Some(latest))
 	}
-	fn store(&mut self, thread: Id, loaded: Loaded, latest: Option<Id>, now: Instant) {
+	fn store_with_parent(
+		&mut self,
+		thread: Id,
+		parent: Option<Id>,
+		loaded: Loaded,
+		latest: Option<Id>,
+		now: Instant,
+	) {
 		self.entries.retain(|entry| entry.thread != thread);
 		self.entries.push_back(Entry {
 			thread,
+			parent,
 			channel: loaded.channel,
 			last: loaded.last,
 			latest,
@@ -155,6 +191,10 @@ impl Previews {
 				break;
 			}
 		}
+	}
+	#[cfg(test)]
+	fn store(&mut self, thread: Id, loaded: Loaded, latest: Option<Id>, now: Instant) {
+		self.store_with_parent(thread, None, loaded, latest, now);
 	}
 	/// Marks a preview stale after its message was edited, so its card reads the new text.
 	pub(crate) fn mark_stale(&mut self, channel: Id, message: Id) {
@@ -180,9 +220,55 @@ impl Previews {
 }
 
 impl State {
+	fn thread_preview_accessible(&self, thread: Id, parent: Option<Id>) -> bool {
+		if let Some(parent) = parent {
+			self.is_online()
+				&& self.can_read_history(parent)
+				&& self
+					.channel(thread)
+					.is_none_or(|c| c.parent_id == Some(parent) && self.can_read_history(thread))
+		} else if self.channel(thread).is_some() {
+			self.is_online() && self.can_read_history(thread)
+		} else {
+			true
+		}
+	}
+	/// Drops cached previews and pending reads whose view or history access was revoked.
+	pub(crate) fn prune_thread_previews(&mut self) {
+		let mut keep = Vec::with_capacity(self.thread_previews.entries.len());
+		for entry in &self.thread_previews.entries {
+			let parent = entry
+				.parent
+				.or_else(|| entry.channel.as_ref().and_then(|c| c.parent_id));
+			let allowed = if let Some(parent) = parent {
+				self.can_read_history(parent)
+					&& self.channel(entry.thread).is_none_or(|c| {
+						c.parent_id == Some(parent) && self.can_read_history(entry.thread)
+					})
+			} else if self.channel(entry.thread).is_some() {
+				self.can_read_history(entry.thread)
+			} else {
+				false
+			};
+			keep.push(allowed);
+		}
+		let mut flags = keep.into_iter();
+		self.thread_previews
+			.entries
+			.retain(|_| flags.next().unwrap_or(false));
+		if let Some((thread, parent, _, _)) = self.thread_previews.pending
+			&& !self.thread_preview_accessible(thread, parent)
+		{
+			self.thread_previews.pending = None;
+			self.thread_previews.sequence = self.thread_previews.sequence.wrapping_add(1);
+		}
+	}
 	/// The cached preview of a thread's card, whether or not it still needs a refresh.
 	pub fn thread_preview(&self, thread: Id) -> Option<Snapshot<'_>> {
 		let entry = self.thread_previews.entry(thread)?;
+		if !self.thread_preview_accessible(thread, entry.parent) {
+			return None;
+		}
 		Some(Snapshot {
 			channel: entry.channel.as_ref(),
 			last: entry.last.as_ref(),
@@ -203,7 +289,9 @@ impl State {
 				return None;
 			}
 			let parent = self.channel(message.channel)?;
-			if !self.can_view(parent.id) || !matches!(parent.kind, 0 | 5 | 10..=12 | 15 | 16) {
+			if !self.can_read_history(parent.id)
+				|| !matches!(parent.kind, 0 | 5 | 10..=12 | 15 | 16)
+			{
 				return None;
 			}
 			let thread = if self.unloaded_thread(message).is_some() {
@@ -222,9 +310,10 @@ impl State {
 			return None;
 		}
 		let needs_channel = self.channel(thread).is_none();
-		self.admit_thread_preview(guild, thread, needs_channel, now)
+		self.admit_thread_preview_with_parent(guild, thread, Some(parent), needs_channel, now)
 	}
 	/// The admission half of [`Self::request_thread_preview`], shared with its tests.
+	#[cfg(test)]
 	fn admit_thread_preview(
 		&mut self,
 		guild: Id,
@@ -232,10 +321,20 @@ impl State {
 		needs_channel: bool,
 		now: Instant,
 	) -> Option<Command> {
+		self.admit_thread_preview_with_parent(guild, thread, None, needs_channel, now)
+	}
+	fn admit_thread_preview_with_parent(
+		&mut self,
+		guild: Id,
+		thread: Id,
+		parent: Option<Id>,
+		needs_channel: bool,
+		now: Instant,
+	) -> Option<Command> {
 		let previews = &mut self.thread_previews;
 		if previews
 			.pending
-			.is_some_and(|(_, _, at)| now.saturating_duration_since(at) < LOST)
+			.is_some_and(|(_, _, _, at)| now.saturating_duration_since(at) < LOST)
 		{
 			return None;
 		}
@@ -248,7 +347,7 @@ impl State {
 		}
 		previews.sequence = previews.sequence.wrapping_add(1);
 		let request = previews.sequence;
-		previews.pending = Some((thread, request, now));
+		previews.pending = Some((thread, parent, request, now));
 		previews.sent.push_back(now);
 		Some(Command::ThreadPreview {
 			guild,
@@ -263,17 +362,36 @@ impl State {
 		request: u64,
 		result: Result<Loaded, Failure>,
 	) {
-		if self
-			.thread_previews
-			.pending
-			.is_none_or(|pending| pending.0 != thread || pending.1 != request)
-		{
+		let Some((pending_thread, pending_parent, pending_request, _)) =
+			self.thread_previews.pending
+		else {
+			return;
+		};
+		if pending_thread != thread || pending_request != request {
 			return;
 		}
 		self.thread_previews.pending = None;
+		if let Err(failure) = &result
+			&& failure.ends_session()
+			&& *failure != Failure::Capacity
+		{
+			self.fail(*failure);
+			return;
+		}
+		if !self.thread_preview_accessible(thread, pending_parent) {
+			return;
+		}
 		let now = Instant::now();
 		match result {
-			Ok(loaded) if loaded.valid(thread) => {
+			Ok(loaded)
+				if loaded.valid(thread)
+					&& pending_parent.is_none_or(|parent| {
+						loaded
+							.channel
+							.as_ref()
+							.is_none_or(|channel| channel.parent_id == Some(parent))
+					}) =>
+			{
 				// The session's own channel wins over the read; only an unloaded thread keeps
 				// the channel the answer carried.
 				let channel = loaded.channel.filter(|_| self.channel(thread).is_none());
@@ -288,14 +406,15 @@ impl State {
 					channel,
 					last: loaded.last,
 				};
-				self.thread_previews.store(thread, loaded, latest, now);
-				self.revision += 1;
-			}
-			Err(failure) if failure.ends_session() && failure != Failure::Capacity => {
-				self.fail(failure);
+				self.thread_previews
+					.store_with_parent(thread, pending_parent, loaded, latest, now);
+				self.revision = self.revision.wrapping_add(1);
 			}
 			_ => {
-				if self.thread_previews.failed.len() >= MAX_FAILED {
+				self.thread_previews
+					.failed
+					.retain(|(failed, _)| *failed != thread);
+				while self.thread_previews.failed.len() >= MAX_FAILED {
 					self.thread_previews.failed.pop_front();
 				}
 				self.thread_previews.failed.push_back((thread, now));
@@ -518,5 +637,122 @@ mod tests {
 		state.channels[0].last_message = Some(Id(81));
 		state.invalidate_navigation();
 		assert!(state.thread_preview_needs_read(thread));
+	}
+
+	#[test]
+	fn thread_preview_requires_read_history_and_clears_on_revocation_or_expiry() {
+		use model::permissions as p;
+		let preview_state = |bits: u128| {
+			let mut state = State {
+				auth: AuthState::Authenticated,
+				gateway_connected: true,
+				freshness: model::Freshness::Fresh,
+				selected: Some(Id(10)),
+				user: Some(User {
+					id: Id(9),
+					name: "Synthetic".into(),
+					avatar: None,
+					webhook: false,
+					kind: Default::default(),
+					discriminator: 0,
+					primary_guild: None,
+					cosmetics: None,
+				}),
+				guilds: vec![model::Guild {
+					banner: None,
+					default_message_notifications: None,
+					stickers: None,
+					emojis: None,
+					id: Id(1),
+					name: "Synthetic".into(),
+					icon: None,
+				}],
+				channels: vec![channel(Id(10), 0, None), channel(Id(70), 11, Some(Id(10)))],
+				..State::default()
+			};
+			state
+				.permissions
+				.replace(p::Snapshot {
+					guilds: vec![p::Guild {
+						id: Id(1),
+						owner: Some(Id(99)),
+						roles: Some(vec![p::Role {
+							id: Id(1),
+							name: "@everyone".into(),
+							bits,
+							color: 0,
+							secondary_color: None,
+							tertiary_color: None,
+							position: 0,
+							hoist: false,
+							managed: false,
+						}]),
+						member: Some(p::Member {
+							roles: vec![],
+							timeout_until: None,
+						}),
+					}],
+					channels: vec![p::Channel {
+						id: Id(10),
+						guild: Id(1),
+						overwrites: Some(vec![]),
+					}],
+				})
+				.unwrap();
+			let mut starter = message(Id(70), Id(10));
+			starter.flags = model::HAS_THREAD;
+			state.timeline.insert(starter, false, false).unwrap();
+			state
+		};
+		let load_preview = |state: &mut State| {
+			let request = submitted(state.request_thread_preview(Id(70)));
+			state.apply_thread_preview(
+				Id(70),
+				request,
+				Ok(Loaded {
+					channel: Some(channel(Id(70), 11, Some(Id(10)))),
+					last: Some(message(Id(71), Id(70))),
+				}),
+			);
+			assert!(state.thread_preview(Id(70)).is_some());
+		};
+
+		let mut without_history = preview_state(p::VIEW_CHANNEL);
+		assert!(without_history.can_view(Id(10)));
+		assert!(!without_history.can_read_history(Id(10)));
+		assert!(without_history.request_thread_preview(Id(70)).is_none());
+
+		let mut revoked = preview_state(p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY);
+		load_preview(&mut revoked);
+		revoked.apply(crate::Envelope {
+			generation: revoked.generation,
+			event: crate::Event::Permissions(crate::permissions::Event::Channel {
+				channel: Id(10),
+				guild: Some(Id(1)),
+				overwrites: model::Patch::Value(vec![p::Overwrite {
+					id: Id(1),
+					kind: 0,
+					allow: 0,
+					deny: p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY,
+				}]),
+			}),
+		});
+		assert!(revoked.thread_preview(Id(70)).is_none());
+
+		let mut unavailable = preview_state(p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY);
+		load_preview(&mut unavailable);
+		unavailable.apply(crate::Envelope {
+			generation: unavailable.generation,
+			event: crate::Event::Unavailable(Id(70)),
+		});
+		assert!(unavailable.thread_preview(Id(70)).is_none());
+
+		let mut expired = preview_state(p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY);
+		load_preview(&mut expired);
+		expired.apply(crate::Envelope {
+			generation: expired.generation,
+			event: crate::Event::Failure(Failure::Expired),
+		});
+		assert!(expired.thread_preview(Id(70)).is_none());
 	}
 }

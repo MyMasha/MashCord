@@ -115,30 +115,32 @@ pub fn projected_row_bytes(row: &model::Member, update: &MemberPresence) -> usiz
 		return row.bytes();
 	}
 	row.bytes()
-		- row.status.as_ref().map_or(0, String::capacity)
-		- row.custom_status.as_ref().map_or(0, String::capacity)
-		- activity_bytes(&row.activities)
-		+ update.status.as_ref().map_or(0, String::len)
-		+ update.custom_status.as_ref().map_or(0, String::len)
-		+ update.activities.len() * size_of::<RichActivity>()
-		+ update
-			.activities
-			.iter()
-			.map(|a| {
-				a.name.len()
-					+ a.details.as_ref().map_or(0, String::len)
-					+ a.state.as_ref().map_or(0, String::len)
-					+ [&a.image, &a.small_image]
-						.into_iter()
-						.flatten()
-						.map(|image| match image {
-							model::ActivityImage::Proxy(path)
-							| model::ActivityImage::Spotify(path) => path.len(),
-							_ => 0,
-						})
-						.sum::<usize>()
-			})
-			.sum::<usize>()
+		.saturating_sub(row.status.as_ref().map_or(0, String::capacity))
+		.saturating_sub(row.custom_status.as_ref().map_or(0, String::capacity))
+		.saturating_sub(activity_bytes(&row.activities))
+		.saturating_add(update.status.as_ref().map_or(0, String::len))
+		.saturating_add(update.custom_status.as_ref().map_or(0, String::len))
+		.saturating_add(update.activities.len() * size_of::<RichActivity>())
+		.saturating_add(
+			update
+				.activities
+				.iter()
+				.map(|a| {
+					a.name.len()
+						+ a.details.as_ref().map_or(0, String::len)
+						+ a.state.as_ref().map_or(0, String::len)
+						+ [&a.image, &a.small_image]
+							.into_iter()
+							.flatten()
+							.map(|image| match image {
+								model::ActivityImage::Proxy(path)
+								| model::ActivityImage::Spotify(path) => path.len(),
+								_ => 0,
+							})
+							.sum::<usize>()
+				})
+				.sum::<usize>(),
+		)
 }
 
 impl State {
@@ -253,7 +255,10 @@ impl State {
 				.iter()
 				.position(|p| p.user == update.user);
 			let resolved = update.resolve(index.map(|i| &self.direct_presences[i]));
-			if !resolved.valid() || resolved.heap_bytes() > MAX_DIRECT_PRESENCE_BYTES {
+			let table_overhead = MAX_DIRECT_PRESENCES * size_of::<MemberPresence>();
+			if !resolved.valid()
+				|| resolved.heap_bytes().saturating_add(table_overhead) > MAX_DIRECT_PRESENCE_BYTES
+			{
 				self.direct_presence_lossy = true;
 				continue;
 			}
@@ -276,23 +281,24 @@ impl State {
 			membership_changed |=
 				index.is_some_and(|i| online(&self.direct_presences[i])) != online(&resolved);
 			if let Some(index) = index {
-				retained_bytes -= self.direct_presences.remove(index).heap_bytes();
+				retained_bytes =
+					retained_bytes.saturating_sub(self.direct_presences.remove(index).heap_bytes());
 			}
 			// ponytail: at most 256 records; FIFO eviction avoids a second cache index.
 			while !self.direct_presences.is_empty()
 				&& (self.direct_presences.len() >= MAX_DIRECT_PRESENCES
 					|| retained_bytes
-						+ resolved.heap_bytes()
-						+ MAX_DIRECT_PRESENCES * size_of::<MemberPresence>()
+						.saturating_add(resolved.heap_bytes())
+						.saturating_add(table_overhead)
 						> MAX_DIRECT_PRESENCE_BYTES)
 			{
 				let evicted = self.direct_presences.remove(0);
 				self.shared_presence_users.remove(&evicted.user);
 				self.direct_presence_lossy = true;
 				membership_changed |= online(&evicted);
-				retained_bytes -= evicted.heap_bytes();
+				retained_bytes = retained_bytes.saturating_sub(evicted.heap_bytes());
 			}
-			retained_bytes += resolved.heap_bytes();
+			retained_bytes = retained_bytes.saturating_add(resolved.heap_bytes());
 			if shared {
 				self.shared_presence_users.insert(resolved.user);
 			}
@@ -334,14 +340,17 @@ impl State {
 						continue;
 					}
 					let projected = projected_row_bytes(row, presence);
-					if bytes - row.bytes() + projected > 128 * 1024 {
+					let next_bytes = bytes.saturating_sub(row.bytes()).saturating_add(projected);
+					if next_bytes > 128 * 1024 {
 						continue;
 					}
-					bytes = bytes - row.bytes() + projected;
+					bytes = next_bytes;
 				} else {
-					bytes -= row.status.as_ref().map_or(0, String::capacity)
-						+ row.custom_status.as_ref().map_or(0, String::capacity)
-						+ activity_bytes(&row.activities);
+					bytes = bytes.saturating_sub(
+						row.status.as_ref().map_or(0, String::capacity)
+							+ row.custom_status.as_ref().map_or(0, String::capacity)
+							+ activity_bytes(&row.activities),
+					);
 				}
 				row.status = presence.and_then(|p| p.status.clone());
 				row.custom_status = presence.and_then(|p| p.custom_status.clone());

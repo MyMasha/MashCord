@@ -159,7 +159,7 @@ pub(crate) fn rotate_rgba(
 	rotation: u32,
 ) -> (u32, u32, Vec<u8>) {
 	let (w, h) = (width as usize, height as usize);
-	if rotation == 0 || rgba.len() != w * h * 4 {
+	if rotation == 0 || w.checked_mul(h).and_then(|px| px.checked_mul(4)) != Some(rgba.len()) {
 		return (width, height, rgba.to_vec());
 	}
 	let (out_w, out_h) = if rotation == 90 || rotation == 270 {

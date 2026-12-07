@@ -161,12 +161,26 @@ impl ReceiveReports {
 				if contents.len() < 28 + usize::from(contents[0] & 31) * 24 {
 					return Vec::new();
 				}
-				let ssrc = u32::from_be_bytes(contents[4..8].try_into().unwrap());
+				let ssrc = u32::from_be_bytes([contents[4], contents[5], contents[6], contents[7]]);
 				if clocks.len() < MAX_SOURCES * 2 {
 					clocks.push(crate::stream_sync::SenderReport {
 						ssrc,
-						ntp: u64::from_be_bytes(contents[8..16].try_into().unwrap()),
-						rtp: u32::from_be_bytes(contents[16..20].try_into().unwrap()),
+						ntp: u64::from_be_bytes([
+							contents[8],
+							contents[9],
+							contents[10],
+							contents[11],
+							contents[12],
+							contents[13],
+							contents[14],
+							contents[15],
+						]),
+						rtp: u32::from_be_bytes([
+							contents[16],
+							contents[17],
+							contents[18],
+							contents[19],
+						]),
 					});
 				}
 			}

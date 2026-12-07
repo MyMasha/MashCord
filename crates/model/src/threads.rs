@@ -44,11 +44,7 @@ pub struct Info {
 }
 impl Info {
 	pub fn apply(&mut self, change: &Change) {
-		match change.member {
-			crate::Patch::Value(member) => self.member = Some(member),
-			crate::Patch::Null => self.member = None,
-			crate::Patch::Absent => {}
-		}
+		change.member.apply_to_option(&mut self.member);
 		if change.meta.is_some() {
 			self.meta = change.meta;
 		}

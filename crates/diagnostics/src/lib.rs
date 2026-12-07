@@ -269,7 +269,13 @@ fn prepare_destination(level: Level, directory: PathBuf) -> Result<PathBuf, &'st
 				}
 			}
 			if !moved {
-				reason = Some(attempt_failure(&attempts[0].1));
+				reason = Some(
+					attempts
+						.first()
+						.map_or("the log folder could not be created", |(_, error)| {
+							attempt_failure(error)
+						}),
+				);
 			}
 		}
 	}
@@ -412,7 +418,8 @@ fn open_log(directory: &Path) -> std::io::Result<File> {
 		options.custom_flags(0x0020_0000);
 	}
 	let file = options.open(path)?;
-	if !file.metadata()?.is_file() || reparse(&file.metadata()?) {
+	let meta = file.metadata()?;
+	if !meta.is_file() || reparse(&meta) {
 		return Err(refused());
 	}
 	Ok(file)
@@ -472,7 +479,7 @@ pub fn recent(max_lines: usize) -> String {
 		.ring
 		.iter()
 		.skip(skip)
-		.map(|line| line.len())
+		.map(|line| line.strip_suffix('\n').unwrap_or(line).len())
 		.sum::<usize>()
 		+ count.saturating_sub(1);
 	let mut out = String::with_capacity(total_bytes);
@@ -480,7 +487,7 @@ pub fn recent(max_lines: usize) -> String {
 		if index > 0 {
 			out.push('\n');
 		}
-		out.push_str(line);
+		out.push_str(line.strip_suffix('\n').unwrap_or(line));
 	}
 	out
 }
@@ -490,9 +497,10 @@ pub fn flush(timeout: Duration) {
 	let sink = sink();
 	let started = Instant::now();
 	let mut shared = sink.lock();
-	while !(shared.queue.is_empty()
-		&& shared.pending == 0
-		&& shared.status != InstallStatus::Pending)
+	while !shared.writer_failed
+		&& !(shared.queue.is_empty()
+			&& shared.pending == 0
+			&& shared.status != InstallStatus::Pending)
 	{
 		let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
 			return;
@@ -518,7 +526,7 @@ pub fn record_fields(
 		return;
 	}
 	let stamp = clock();
-	let stamp = std::str::from_utf8(&stamp).expect("ascii clock");
+	let stamp = std::str::from_utf8(&stamp).unwrap_or("00:00:00.000");
 	sink.push(format_line(stamp, category, level, label, fields));
 }
 
@@ -526,9 +534,15 @@ fn sink() -> &'static Sink {
 	static SINK: OnceLock<&'static Sink> = OnceLock::new();
 	SINK.get_or_init(|| {
 		let sink: &'static Sink = Box::leak(Box::new(Sink::new()));
-		let _ = std::thread::Builder::new()
+		if std::thread::Builder::new()
 			.name("mashcord-log".into())
-			.spawn(move || writer(sink));
+			.spawn(move || writer(sink))
+			.is_err()
+		{
+			let mut shared = sink.lock();
+			shared.writer_failed = true;
+			shared.status = InstallStatus::Failed;
+		}
 		sink
 	})
 }
@@ -591,6 +605,7 @@ struct Shared {
 	destination: u64,
 	install: Option<InstallRequest>,
 	status: InstallStatus,
+	writer_failed: bool,
 }
 
 struct Sink {
@@ -603,9 +618,18 @@ impl Sink {
 	fn configure(&self, level: Level, directory: PathBuf) {
 		let mut shared = self.lock();
 		shared.destination = shared.destination.wrapping_add(1);
+		shared.directory = None;
+		if shared.writer_failed {
+			shared.install = None;
+			shared.status = if level == Level::Off {
+				InstallStatus::Ready
+			} else {
+				InstallStatus::Failed
+			};
+			return;
+		}
 		shared.install = Some((shared.destination, level, directory));
 		shared.status = InstallStatus::Pending;
-		shared.directory = None;
 	}
 
 	fn new() -> Self {
@@ -621,6 +645,7 @@ impl Sink {
 				destination: 0,
 				install: None,
 				status: InstallStatus::Ready,
+				writer_failed: false,
 			}),
 			wake: Condvar::new(),
 		}
@@ -668,7 +693,7 @@ impl Sink {
 				MAX_QUEUE_BYTES,
 			);
 			// A line the queue dropped will never be written, so `flush` must not wait for it.
-			*pending = (*pending).saturating_sub(dropped) + 1;
+			*pending = (*pending).saturating_add(1).saturating_sub(dropped);
 			push_bounded(ring, ring_bytes, line, MAX_RING_LINES, MAX_RING_BYTES);
 		}
 		self.wake.notify_all();
@@ -684,14 +709,17 @@ impl Sink {
 				.unwrap_or_else(|poisoned| poisoned.into_inner());
 		}
 		let mut batch = Vec::with_capacity(shared.queue.len().min(MAX_QUEUE_LINES));
-		let mut bytes = 0;
+		let mut bytes: usize = 0;
 		while let Some(line) = shared.queue.front() {
-			if !batch.is_empty() && bytes + line.len() > MAX_QUEUE_BYTES {
+			if !batch.is_empty() && bytes.saturating_add(line.len()) > MAX_QUEUE_BYTES {
 				break;
 			}
-			bytes += line.len();
-			shared.queue_bytes -= line.len();
-			batch.push(shared.queue.pop_front().expect("front line"));
+			let Some(line) = shared.queue.pop_front() else {
+				break;
+			};
+			bytes = bytes.saturating_add(line.len());
+			shared.queue_bytes = shared.queue_bytes.saturating_sub(line.len());
+			batch.push(line);
 		}
 		(batch, shared.install.take())
 	}
@@ -714,14 +742,14 @@ fn push_bounded(
 	max_lines: usize,
 	max_bytes: usize,
 ) -> usize {
-	*bytes += line.len();
+	*bytes = bytes.saturating_add(line.len());
 	queue.push_back(line);
 	let mut dropped = 0;
 	while queue.len() > max_lines || *bytes > max_bytes {
 		let Some(given_up) = queue.pop_front() else {
 			break;
 		};
-		*bytes -= given_up.len();
+		*bytes = bytes.saturating_sub(given_up.len());
 		dropped += 1;
 	}
 	dropped
@@ -741,7 +769,7 @@ struct FileSink {
 impl FileSink {
 	fn new(path: PathBuf, run_bytes: u64) -> Self {
 		// The file is opened in append mode, so what earlier runs left counts against its budget.
-		let file_bytes = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+		let file_bytes = std::fs::symlink_metadata(&path).map_or(0, |meta| meta.len());
 		Self {
 			path,
 			file: None,
@@ -812,14 +840,49 @@ impl FileSink {
 	/// to a file another program refused to move would grow past the cap.
 	fn rotate(&mut self) -> bool {
 		self.file = None;
-		let previous = self.path.with_file_name(PREVIOUS_LOG_FILE);
-		let _ = std::fs::remove_file(&previous);
-		if std::fs::rename(&self.path, &previous).is_err() {
+		let Some(directory) = self.path.parent() else {
+			return false;
+		};
+		if rotate_log(directory).is_err() {
 			return false;
 		}
 		self.file_bytes = 0;
 		true
 	}
+}
+
+#[cfg(unix)]
+fn rotate_log(directory: &Path) -> std::io::Result<()> {
+	use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+	let dir = fs::open(
+		directory,
+		OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+		Mode::empty(),
+	)?;
+	let uid = rustix::process::geteuid().as_raw();
+	if fs::fstat(&dir)?.st_uid != uid {
+		return Err(refused());
+	}
+	let stat = fs::statat(&dir, LOG_FILE, AtFlags::SYMLINK_NOFOLLOW)?;
+	if stat.st_uid != uid
+		|| stat.st_nlink != 1
+		|| FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+	{
+		return Err(refused());
+	}
+	fs::renameat(&dir, LOG_FILE, &dir, PREVIOUS_LOG_FILE)?;
+	Ok(())
+}
+
+#[cfg(not(unix))]
+fn rotate_log(directory: &Path) -> std::io::Result<()> {
+	let path = directory.join(LOG_FILE);
+	let previous = directory.join(PREVIOUS_LOG_FILE);
+	if shared(directory) || shared(&path) || shared(&previous) {
+		return Err(refused());
+	}
+	let _ = std::fs::remove_file(&previous);
+	std::fs::rename(&path, &previous)
 }
 
 /// Creates only missing folders, privately, so a log stays as restricted as the data folder.
@@ -897,7 +960,7 @@ fn format_line(
 			}
 		}
 	}
-	truncate(&mut line, MAX_LINE_BYTES);
+	truncate(&mut line, MAX_LINE_BYTES - 1);
 	line.push('\n');
 	line
 }
@@ -1189,7 +1252,39 @@ mod tests {
 				.unwrap()
 				.contains("synthetic second destination")
 		);
+		let tail = recent(10);
+		assert!(tail.contains("synthetic second destination"));
+		assert!(!tail.contains("\n\n"));
+		assert!(!tail.ends_with('\n'));
 		install(Level::Off, disabled);
 		flush(Duration::from_secs(2));
+	}
+
+	#[test]
+	fn oversized_lines_keep_bounds_pending_count_and_symlink_safe_rotation() {
+		let long_label = "a".repeat(MAX_LINE_BYTES + 64);
+		let formatted = line(Level::Info, &long_label, &[]);
+		assert!(formatted.len() <= MAX_LINE_BYTES);
+		assert!(formatted.ends_with('\n'));
+
+		let sink = Sink::new();
+		sink.push("x".repeat(MAX_QUEUE_BYTES + 1));
+		let shared = sink.lock();
+		assert!(shared.queue.is_empty());
+		assert_eq!(shared.pending, 0);
+		drop(shared);
+
+		#[cfg(unix)]
+		{
+			let directory = tempfile::tempdir().unwrap();
+			let real_dir = directory.path().join("real");
+			std::fs::create_dir(&real_dir).unwrap();
+			std::fs::write(real_dir.join(LOG_FILE), b"data\n").unwrap();
+			let link_dir = directory.path().join("linked");
+			std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+			let mut linked_sink = FileSink::new(link_dir.join(LOG_FILE), 0);
+			assert!(!linked_sink.rotate(), "rotation refuses a symlinked folder");
+			assert!(!real_dir.join(PREVIOUS_LOG_FILE).exists());
+		}
 	}
 }

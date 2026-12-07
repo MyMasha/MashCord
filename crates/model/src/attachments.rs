@@ -91,20 +91,26 @@ pub fn sanitize_attachment_description(raw: &str) -> String {
 	out.trim().to_owned()
 }
 
+fn strip_forbidden_filename_chars(raw: &str) -> String {
+	raw.chars()
+		.filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
+		.collect()
+}
+
 /// Sanitize a user-edited upload filename, rejecting path separators and control characters,
 /// preserving the original extension when omitted, and clamping to [`MAX_UPLOAD_FILENAME_BYTES`].
 pub fn sanitize_upload_filename(raw: &str, original: &str) -> Option<String> {
-	let cleaned: String = raw
-		.chars()
-		.filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
-		.collect();
+	let cleaned = strip_forbidden_filename_chars(raw);
 	let trimmed = cleaned.trim();
 	if trimmed.is_empty() || matches!(trimmed, "." | "..") {
 		return None;
 	}
 	let orig_ext = original
 		.rsplit_once('.')
-		.and_then(|(stem, ext)| (!stem.is_empty() && !ext.is_empty()).then_some(ext));
+		.and_then(|(stem, ext)| (!stem.is_empty()).then_some(ext))
+		.map(strip_forbidden_filename_chars)
+		.map(|ext| ext.trim().to_owned())
+		.filter(|ext| !ext.is_empty());
 	let mut candidate = match orig_ext {
 		Some(ext) => {
 			let base = trimmed.trim_end_matches('.');
@@ -132,27 +138,14 @@ pub fn sanitize_upload_filename(raw: &str, original: &str) -> Option<String> {
 			&& ext.len() + 1 < MAX_UPLOAD_FILENAME_BYTES
 		{
 			let max_stem = MAX_UPLOAD_FILENAME_BYTES - ext.len() - 1;
-			let mut end = 0;
-			for (idx, ch) in stem.char_indices() {
-				if idx + ch.len_utf8() > max_stem {
-					break;
-				}
-				end = idx + ch.len_utf8();
-			}
-			let truncated_stem = stem[..end].trim_end();
+			let truncated_stem = crate::validation::truncate_utf8_str(stem, max_stem).trim_end();
 			if truncated_stem.is_empty() {
 				return None;
 			}
 			candidate = format!("{truncated_stem}.{ext}");
 		} else {
-			let mut end = 0;
-			for (idx, ch) in candidate.char_indices() {
-				if idx + ch.len_utf8() > MAX_UPLOAD_FILENAME_BYTES {
-					break;
-				}
-				end = idx + ch.len_utf8();
-			}
-			let truncated = candidate[..end].trim();
+			let truncated =
+				crate::validation::truncate_utf8_str(&candidate, MAX_UPLOAD_FILENAME_BYTES).trim();
 			if truncated.is_empty() || matches!(truncated, "." | "..") {
 				return None;
 			}
@@ -179,37 +172,66 @@ pub struct Attachment {
 /// Audio-only extensions. They win over a `video/*` MIME type, which Discord can report for
 /// MP4-family audio such as `.m4a`.
 const AUDIO_EXTENSIONS: [&str; 7] = ["mp3", "wav", "ogg", "opus", "m4a", "aac", "flac"];
+const VIDEO_EXTENSIONS: [&str; 6] = ["mov", "mp4", "webm", "mkv", "avi", "m4v"];
+const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "avif"];
+const IMAGE_MIME_TYPES: [&str; 7] = [
+	"image/png",
+	"image/jpeg",
+	"image/webp",
+	"image/gif",
+	"image/avif",
+	"image/heic",
+	"image/heif",
+];
+const AUDIO_MIME_TYPES: [&str; 15] = [
+	"audio/mpeg",
+	"audio/mp3",
+	"audio/wav",
+	"audio/x-wav",
+	"audio/wave",
+	"audio/ogg",
+	"audio/opus",
+	"audio/mp4",
+	"audio/m4a",
+	"audio/x-m4a",
+	"audio/aac",
+	"audio/x-aac",
+	"audio/aacp",
+	"audio/flac",
+	"audio/x-flac",
+];
+
+fn mime_essence(kind: &str) -> &str {
+	kind.split(';').next().unwrap_or(kind).trim()
+}
+
+fn has_extension(filename: &str, extensions: &[&str]) -> bool {
+	filename.rsplit_once('.').is_some_and(|(_, extension)| {
+		extensions
+			.iter()
+			.any(|kind| extension.eq_ignore_ascii_case(kind))
+	})
+}
 
 impl Attachment {
 	fn audio_extension(&self) -> bool {
-		self.filename
-			.rsplit_once('.')
-			.is_some_and(|(_, extension)| {
-				AUDIO_EXTENSIONS
-					.iter()
-					.any(|kind| extension.eq_ignore_ascii_case(kind))
-			})
+		has_extension(&self.filename, &AUDIO_EXTENSIONS)
 	}
 	pub fn is_video(&self) -> bool {
 		if self.audio_extension() {
 			return false;
 		}
 		// Metadata selects the player; the native decoder validates the container and codec.
-		self.filename
-			.rsplit_once('.')
-			.is_some_and(|(_, extension)| {
-				["mov", "mp4", "webm", "mkv", "avi", "m4v"]
-					.iter()
-					.any(|kind| extension.eq_ignore_ascii_case(kind))
-			}) || self.content_type.as_deref().is_some_and(|kind| {
-			let kind = kind.split(';').next().unwrap_or(kind).trim();
-			kind.get(..6)
-				.is_some_and(|prefix| prefix.eq_ignore_ascii_case("video/"))
-		})
+		has_extension(&self.filename, &VIDEO_EXTENSIONS)
+			|| self.content_type.as_deref().is_some_and(|kind| {
+				mime_essence(kind)
+					.get(..6)
+					.is_some_and(|prefix| prefix.eq_ignore_ascii_case("video/"))
+			})
 	}
 	pub fn is_voice_message(&self) -> bool {
 		self.filename
-			.trim_start_matches("SPOILER_")
+			.trim_start_matches(SPOILER_PREFIX)
 			.eq_ignore_ascii_case("voice-message.ogg")
 			|| (!self.waveform.is_empty() && self.is_audio())
 	}
@@ -217,68 +239,35 @@ impl Attachment {
 		// Metadata only selects the preview; playback validates the actual bytes.
 		self.audio_extension()
 			|| self.content_type.as_deref().is_some_and(|kind| {
-				let kind = kind.split(';').next().unwrap_or(kind).trim();
-				[
-					"audio/mpeg",
-					"audio/mp3",
-					"audio/wav",
-					"audio/x-wav",
-					"audio/wave",
-					"audio/ogg",
-					"audio/opus",
-					"audio/mp4",
-					"audio/m4a",
-					"audio/x-m4a",
-					"audio/aac",
-					"audio/x-aac",
-					"audio/aacp",
-					"audio/flac",
-					"audio/x-flac",
-				]
-				.iter()
-				.any(|supported| kind.eq_ignore_ascii_case(supported))
+				let kind = mime_essence(kind);
+				AUDIO_MIME_TYPES
+					.iter()
+					.any(|supported| kind.eq_ignore_ascii_case(supported))
 			})
 	}
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.filename.capacity()
-			+ self.description.as_ref().map_or(0, String::capacity)
-			+ self.content_type.as_ref().map_or(0, String::capacity)
+			+ crate::validation::opt_str_capacity(&self.description)
+			+ crate::validation::opt_str_capacity(&self.content_type)
 			+ self.waveform.capacity()
-			+ self.media.url.as_ref().map_or(0, String::capacity)
-			+ self.media.proxy_url.as_ref().map_or(0, String::capacity)
-			+ self.media.placeholder.capacity()
+			+ self.media.bytes()
 	}
 	pub fn is_image(&self) -> bool {
 		if self.is_audio() || self.is_video() {
 			return false;
 		}
 		// Discord can upload HEIC as a generic file without image dimensions or MIME.
-		if self
-			.filename
-			.rsplit_once('.')
-			.is_some_and(|(_, extension)| {
-				extension.eq_ignore_ascii_case("heic") || extension.eq_ignore_ascii_case("heif")
-			}) {
+		if has_extension(&self.filename, &["heic", "heif"]) {
 			return true;
 		}
-		if let Some(kind) = &self.content_type {
-			matches!(
-				kind.to_ascii_lowercase().as_str(),
-				"image/png"
-					| "image/jpeg" | "image/webp"
-					| "image/gif" | "image/avif"
-					| "image/heic" | "image/heif"
-			)
+		if let Some(kind) = self.content_type.as_deref() {
+			let kind = mime_essence(kind);
+			IMAGE_MIME_TYPES
+				.iter()
+				.any(|supported| kind.eq_ignore_ascii_case(supported))
 		} else {
-			self.filename
-				.rsplit_once('.')
-				.is_some_and(|(_, extension)| {
-					matches!(
-						extension.to_ascii_lowercase().as_str(),
-						"png" | "jpg" | "jpeg" | "webp" | "gif" | "avif"
-					)
-				})
+			has_extension(&self.filename, &IMAGE_EXTENSIONS)
 		}
 	}
 }
@@ -294,9 +283,7 @@ pub fn valid_attachments(attachments: &[Attachment]) -> bool {
 				&& a.filename.len() <= 1024
 				&& a.description.as_ref().is_none_or(|s| s.len() <= 4096)
 				&& a.content_type.as_ref().is_none_or(|s| s.len() <= 128)
-				&& [&a.media.url, &a.media.proxy_url]
-					.into_iter()
-					.all(|s| s.as_ref().is_none_or(|s| s.len() <= 2048))
+				&& a.media.valid()
 		})
 }
 
@@ -398,6 +385,7 @@ mod audio_tests {
 			for (filename, kind, image) in [
 				("track.mp3.exe", None, false),
 				("picture.jpg", Some("image/jpeg"), true),
+				("picture", Some(" Image/PNG; charset=binary "), true),
 				("picture.png", None, true),
 			] {
 				file.filename = filename.into();
@@ -445,34 +433,49 @@ mod audio_tests {
 			"SPOILER_cat.png"
 		);
 	}
+
+	#[test]
+	fn attachments_validate_media_placeholder_and_sanitize_original_extension() {
+		let mut attachment = Attachment {
+			id: Id(1),
+			filename: "photo.png".into(),
+			description: None,
+			content_type: Some("image/png".into()),
+			size: 128,
+			media: EmbedMedia {
+				placeholder: vec![1; crate::MAX_PLACEHOLDER_BYTES],
+				..EmbedMedia::default()
+			},
+			spoiler: false,
+			duration_ms: None,
+			waveform: Vec::new(),
+		};
+		assert!(valid_attachments(std::slice::from_ref(&attachment)));
+		attachment.media.placeholder.push(1);
+		assert!(!valid_attachments(&[attachment]));
+
+		for original in ["file.png\r\n/../../evil", "file.png\r\n", "file.png\\evil"] {
+			let sanitized = sanitize_upload_filename("sunset", original)
+				.expect("valid user stem should still sanitize");
+			assert!(
+				!sanitized
+					.chars()
+					.any(|c| c.is_control() || matches!(c, '/' | '\\' | ':')),
+				"{original:?} -> {sanitized:?}"
+			);
+			assert!(!matches!(sanitized.as_str(), "." | ".."));
+		}
+	}
 }
 #[derive(Default)]
 pub struct AttachmentList(pub Vec<Attachment>);
 impl<'de> Deserialize<'de> for AttachmentList {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-		struct Visitor;
-		impl<'de> serde::de::Visitor<'de> for Visitor {
-			type Value = AttachmentList;
-			fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-				f.write_str("at most ten attachments")
-			}
-			fn visit_seq<A: serde::de::SeqAccess<'de>>(
-				self,
-				mut sequence: A,
-			) -> Result<Self::Value, A::Error> {
-				let mut items = Vec::new();
-				for _ in 0..MAX_ATTACHMENTS {
-					match sequence.next_element()? {
-						Some(item) => items.push(item),
-						None => return Ok(AttachmentList(items)),
-					}
-				}
-				if sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {
-					return Err(serde::de::Error::custom("attachment limit"));
-				}
-				Ok(AttachmentList(items))
-			}
-		}
-		deserializer.deserialize_seq(Visitor)
+		crate::validation::deserialize_bounded_seq::<_, Attachment, MAX_ATTACHMENTS>(
+			deserializer,
+			"at most ten attachments",
+			"attachment limit",
+		)
+		.map(Self)
 	}
 }

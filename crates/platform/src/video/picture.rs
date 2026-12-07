@@ -191,7 +191,8 @@ impl<D: AsRef<[u8]>> Picture<D> {
 				// the same taps here keep posters and fallback frames identical up to rounding.
 				let columns = chroma_taps(width, chroma_width);
 				let lines = chroma_taps(height, chroma_height);
-				let mut rgba = vec![0; width * height * 4];
+				let rgba_len = width.checked_mul(height)?.checked_mul(4)?;
+				let mut rgba = vec![0; rgba_len];
 				for (y, row) in rgba.chunks_exact_mut(width * 4).enumerate() {
 					let (top, bottom, down) = lines[y];
 					for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {

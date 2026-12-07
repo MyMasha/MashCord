@@ -152,6 +152,68 @@ pub enum Capability {
 	InterfaceTweaks,
 }
 
+impl Capability {
+	/// Every capability this host supports, in canonical host-discovery order.
+	pub const ALL: &'static [Self] = &[
+		Self::ApiProxy,
+		Self::RichPresence,
+		Self::ActionFeedback,
+		Self::DataQueries,
+		Self::MessagingSettings,
+		Self::GuildFolders,
+		Self::RelationshipControl,
+		Self::AccountControl,
+		Self::AudioSettings,
+		Self::VoiceConnect,
+		Self::CameraControl,
+		Self::MessageSend,
+		Self::MessageManage,
+		Self::ReactionsControl,
+		Self::ReadStateControl,
+		Self::ThreadsControl,
+		Self::ChannelControl,
+		Self::ServerControl,
+		Self::RoleControl,
+		Self::ModerationControl,
+		Self::MediaControl,
+		Self::MessageContent,
+		Self::ForumData,
+		Self::ConversationActivity,
+		Self::ChannelMetadata,
+		Self::MemberDetails,
+		Self::SelectedMessage,
+		Self::Composer,
+		Self::Storage,
+		Self::DeletedMessages,
+		Self::ImageSharing,
+		Self::Appearance,
+		Self::MessageEvents,
+		Self::AppContext,
+		Self::ChannelDirectory,
+		Self::Timeline,
+		Self::Members,
+		Self::Presence,
+		Self::VoiceState,
+		Self::ReadState,
+		Self::LocalSettings,
+		Self::NotificationSettings,
+		Self::Navigation,
+		Self::LocalNotices,
+		Self::ClipboardWrite,
+		Self::VoiceControl,
+		Self::AppEvents,
+		Self::AccountProfile,
+		Self::GuildDirectory,
+		Self::ChannelDetails,
+		Self::DataEvents,
+		Self::MessageDetails,
+		Self::Relationships,
+		Self::ExternalNavigation,
+		Self::ContextMenus,
+		Self::InterfaceTweaks,
+	];
+}
+
 /// Host-defined interface behavior that a plugin may switch on for the whole client from
 /// its activation or panel actions. Each tweak stays on while any enabled plugin requests it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -220,7 +282,91 @@ pub enum Surface {
 impl Surface {
 	/// Context-menu surfaces whose invocation carries a [`MenuTarget`].
 	pub fn is_context_menu(self) -> bool {
-		matches!(self, Self::User | Self::Channel | Self::Server | Self::Role)
+		match self {
+			Self::User | Self::Channel | Self::Server | Self::Role => true,
+			Self::Message
+			| Self::Composer
+			| Self::Panel
+			| Self::Activation
+			| Self::MessageEvent
+			| Self::AppEvent
+			| Self::Tick => false,
+		}
+	}
+
+	/// Capability a plugin manifest must declare to register or invoke an action on this surface.
+	pub fn required_capability(self) -> Option<Capability> {
+		match self {
+			Self::Message => Some(Capability::SelectedMessage),
+			Self::Composer => Some(Capability::Composer),
+			Self::Panel | Self::Activation => None,
+			Self::User | Self::Channel | Self::Server | Self::Role => {
+				Some(Capability::ContextMenus)
+			}
+			Self::MessageEvent => Some(Capability::MessageEvents),
+			Self::AppEvent => Some(Capability::AppEvents),
+			Self::Tick => Some(Capability::Appearance),
+		}
+	}
+
+	/// Surfaces that may appear at most once in a manifest.
+	pub(crate) fn is_unique(self) -> bool {
+		match self {
+			Self::Activation | Self::MessageEvent | Self::AppEvent | Self::Tick => true,
+			Self::Message
+			| Self::Composer
+			| Self::Panel
+			| Self::User
+			| Self::Channel
+			| Self::Server
+			| Self::Role => false,
+		}
+	}
+
+	/// Surfaces that may return a panel UI tree.
+	pub(crate) fn allows_panel(self) -> bool {
+		match self {
+			Self::Message
+			| Self::Composer
+			| Self::Panel
+			| Self::Activation
+			| Self::User
+			| Self::Channel
+			| Self::Server
+			| Self::Role => true,
+			Self::MessageEvent | Self::AppEvent | Self::Tick => false,
+		}
+	}
+
+	/// Foreground surfaces that may propose user-confirmed host effects.
+	pub(crate) fn allows_host_effects(self) -> bool {
+		match self {
+			Self::Message
+			| Self::Composer
+			| Self::Panel
+			| Self::User
+			| Self::Channel
+			| Self::Server
+			| Self::Role => true,
+			Self::Activation | Self::MessageEvent | Self::AppEvent | Self::Tick => false,
+		}
+	}
+
+	/// Surfaces that may update long-lived plugin configuration outputs (`api_proxy`,
+	/// `rich_presence`, `interface_tweaks`).
+	pub(crate) fn allows_config_output(self) -> bool {
+		match self {
+			Self::Activation | Self::Panel => true,
+			Self::Message
+			| Self::Composer
+			| Self::MessageEvent
+			| Self::AppEvent
+			| Self::Tick
+			| Self::User
+			| Self::Channel
+			| Self::Server
+			| Self::Role => false,
+		}
 	}
 }
 
@@ -421,8 +567,7 @@ pub struct Preview {
 impl Preview {
 	pub fn validate(&self) -> Result<(), Error> {
 		if !valid_https_url(&self.url)
-			|| self.sha256.len() != 64
-			|| !self.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+			|| !valid_hex_len(&self.sha256, 64)
 			|| self.download_bytes == 0
 			|| self.download_bytes > MAX_PREVIEW_BYTES as u64
 		{
@@ -595,12 +740,11 @@ impl MenuTarget {
 	/// most `MAX_ROLE_NAME_CHARS` characters without control characters.
 	pub fn validate(&self) -> Result<(), Error> {
 		self.ids().try_for_each(|id| app::entity_id(id))?;
-		if let Self::Role { name, color, .. } = self
-			&& (*color > 0xff_ffff
-				|| name.chars().count() > MAX_ROLE_NAME_CHARS
-				|| name.chars().any(char::is_control))
-		{
-			return Err(Error::Invalid);
+		if let Self::Role { name, color, .. } = self {
+			app::rgb_color(*color)?;
+			if name.chars().count() > MAX_ROLE_NAME_CHARS || name.chars().any(char::is_control) {
+				return Err(Error::Invalid);
+			}
 		}
 		Ok(())
 	}
@@ -674,9 +818,7 @@ impl ApiProxyConfig {
 			if url.contains('@')
 				|| url.contains('\\')
 				|| url.len() > 2048
-				|| url
-					.chars()
-					.any(|c| c.is_control() || c.is_ascii_whitespace())
+				|| url.chars().any(|c| c.is_control() || c.is_whitespace())
 			{
 				return Err(Error::Invalid);
 			}
@@ -780,12 +922,14 @@ pub enum Element {
 }
 
 pub fn valid_id(value: &str) -> bool {
-	!value.is_empty()
-		&& value.len() <= 64
+	value.len() <= 64
+		&& value
+			.as_bytes()
+			.first()
+			.is_some_and(u8::is_ascii_alphanumeric)
 		&& value
 			.bytes()
 			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-		&& value.as_bytes()[0].is_ascii_alphanumeric()
 		&& !matches!(
 			value,
 			"con"
@@ -803,31 +947,73 @@ pub fn valid_id(value: &str) -> bool {
 		)
 }
 
+fn valid_hex_len(value: &str, expected_len: usize) -> bool {
+	value.len() == expected_len && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_short_label(value: &str) -> bool {
+	!value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+}
+
+/// Parses and validates a credential-free, default-port HTTPS URL within the 2 KiB raw budget.
+pub(crate) fn parse_https_url(value: &str) -> Option<url::Url> {
+	if value.len() > 2048
+		|| value
+			.chars()
+			.any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+	{
+		return None;
+	}
+	let (_, rest) = value.split_once("://")?;
+	if rest.starts_with('/')
+		|| rest
+			.split(['/', '?', '#'])
+			.next()
+			.unwrap_or_default()
+			.contains('@')
+	{
+		return None;
+	}
+	let parsed = url::Url::parse(value).ok()?;
+	// `url` reports the default HTTPS port as `None`, so this also rejects
+	// every explicit port except the implicit or explicit 443.
+	(parsed.scheme() == "https"
+		&& parsed.host_str().is_some()
+		&& parsed.username().is_empty()
+		&& parsed.password().is_none()
+		&& parsed.port().is_none())
+	.then_some(parsed)
+}
+
 /// Metadata and extension links never carry credentials, control characters or non-default
 /// ports, and are opened only through an explicit host action.
 pub fn valid_https_url(value: &str) -> bool {
-	value.len() <= 2048
-		&& !value
-			.chars()
-			.any(|c| c.is_control() || c.is_ascii_whitespace() || c == '\\')
-		&& value.split_once("://").is_some_and(|(_, rest)| {
-			!rest
-				.split(['/', '?', '#'])
-				.next()
-				.unwrap_or_default()
-				.contains('@')
-		}) && url::Url::parse(value).is_ok_and(|url| {
-		url.scheme() == "https"
-				&& url.host_str().is_some()
-				&& url.username().is_empty()
-				&& url.password().is_none()
-				// `url` reports the default HTTPS port as `None`, so this also rejects
-				// every explicit port except the implicit or explicit 443.
-				&& url.port().is_none()
-	})
+	parse_https_url(value).is_some()
 }
 
 impl Manifest {
+	/// Whether this manifest declares `capability`.
+	pub fn has_capability(&self, capability: Capability) -> bool {
+		self.capabilities.contains(&capability)
+	}
+
+	/// Returns `Err(Error::Capability)` unless this manifest declares `capability`.
+	pub fn require_capability(&self, capability: Capability) -> Result<(), Error> {
+		self.has_capability(capability)
+			.then_some(())
+			.ok_or(Error::Capability)
+	}
+
+	/// Looks up an action declared by this manifest by its ID.
+	pub fn action(&self, id: &str) -> Option<&Action> {
+		self.actions.iter().find(|action| action.id == id)
+	}
+
+	/// Whether this manifest declares at least one action on `surface`.
+	pub fn has_surface(&self, surface: Surface) -> bool {
+		self.actions.iter().any(|action| action.surface == surface)
+	}
+
 	/// Checks the manifest's version, identity, source URL, capabilities and actions, including
 	/// that each action's surface has the capability it requires.
 	pub fn validate(&self) -> Result<(), Error> {
@@ -841,14 +1027,14 @@ impl Manifest {
 			return Err(Error::Invalid);
 		}
 		for value in [&self.name, &self.version, &self.author, &self.license] {
-			if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+			if !valid_short_label(value) {
 				return Err(Error::Invalid);
 			}
 		}
 		if self.capabilities.len() > MAX_CAPABILITIES || self.actions.len() > 16 {
 			return Err(Error::Limit);
 		}
-		if self.capabilities.contains(&Capability::ApiProxy)
+		if self.has_capability(Capability::ApiProxy)
 			&& (self.kind != ExtensionKind::Plugin
 				|| self
 					.capabilities
@@ -857,7 +1043,7 @@ impl Manifest {
 				|| self
 					.actions
 					.iter()
-					.any(|action| !matches!(action.surface, Surface::Activation | Surface::Panel)))
+					.any(|action| !action.surface.allows_config_output()))
 		{
 			return Err(Error::Capability);
 		}
@@ -870,62 +1056,34 @@ impl Manifest {
 		{
 			return Err(Error::Capability);
 		}
-		if capabilities.contains(&Capability::ActionFeedback)
-			&& (!capabilities.contains(&Capability::AppEvents)
-				|| !self
-					.actions
-					.iter()
-					.any(|action| action.surface == Surface::AppEvent))
-		{
-			return Err(Error::Capability);
-		}
-		if capabilities.contains(&Capability::DataQueries)
-			&& (!capabilities.contains(&Capability::AppEvents)
-				|| !self
-					.actions
-					.iter()
-					.any(|action| action.surface == Surface::AppEvent))
-		{
-			return Err(Error::Capability);
-		}
-		for surface in [
-			Surface::Activation,
-			Surface::MessageEvent,
-			Surface::AppEvent,
-			Surface::Tick,
-		] {
-			if self
-				.actions
-				.iter()
-				.filter(|action| action.surface == surface)
-				.count() > 1
+		for dependent in [Capability::ActionFeedback, Capability::DataQueries] {
+			if capabilities.contains(&dependent)
+				&& (!capabilities.contains(&Capability::AppEvents)
+					|| !self.has_surface(Surface::AppEvent))
 			{
-				return Err(Error::Invalid);
+				return Err(Error::Capability);
 			}
 		}
 		let mut ids = BTreeSet::new();
+		let mut unique_surfaces = Vec::new();
 		for action in &self.actions {
 			if !valid_id(&action.id)
-				|| !ids.insert(&action.id)
-				|| action.label.is_empty()
-				|| action.label.len() > 128
-				|| action.label.chars().any(char::is_control)
+				|| !ids.insert(action.id.as_str())
+				|| !valid_short_label(&action.label)
 			{
 				return Err(Error::Invalid);
 			}
-			let required = match action.surface {
-				Surface::Message => Some(Capability::SelectedMessage),
-				Surface::Composer => Some(Capability::Composer),
-				Surface::Panel => None,
-				Surface::User | Surface::Channel | Surface::Server | Surface::Role => {
-					Some(Capability::ContextMenus)
+			if action.surface.is_unique() {
+				if unique_surfaces.contains(&action.surface) {
+					return Err(Error::Invalid);
 				}
-				Surface::Activation => None,
-				Surface::MessageEvent => Some(Capability::MessageEvents),
-				Surface::AppEvent => Some(Capability::AppEvents),
-				Surface::Tick => Some(Capability::Appearance),
-			};
-			if required.is_some_and(|c| !capabilities.contains(&c)) {
+				unique_surfaces.push(action.surface);
+			}
+			if action
+				.surface
+				.required_capability()
+				.is_some_and(|c| !capabilities.contains(&c))
+			{
 				return Err(Error::Capability);
 			}
 		}
@@ -942,25 +1100,102 @@ impl Manifest {
 }
 
 pub fn parse_color(value: &str) -> Result<[u8; 4], Error> {
-	let bytes = value.as_bytes();
-	if !matches!(bytes.len(), 7 | 9)
-		|| bytes[0] != b'#'
-		|| !bytes[1..].iter().all(u8::is_ascii_hexdigit)
-	{
+	let hex = value.as_bytes().strip_prefix(b"#").ok_or(Error::Invalid)?;
+	if !matches!(hex.len(), 6 | 8) || !hex.iter().all(u8::is_ascii_hexdigit) {
 		return Err(Error::Invalid);
 	}
+	let digit = |b: u8| {
+		if b.is_ascii_digit() {
+			b - b'0'
+		} else {
+			b.to_ascii_lowercase() - b'a' + 10
+		}
+	};
 	let mut rgba = [0, 0, 0, 255];
-	for (i, pair) in bytes[1..].as_chunks::<2>().0.iter().enumerate() {
-		let digit = |b: u8| {
-			if b.is_ascii_digit() {
-				b - b'0'
-			} else {
-				b.to_ascii_lowercase() - b'a' + 10
-			}
-		};
-		rgba[i] = digit(pair[0]) * 16 + digit(pair[1]);
+	for (slot, &[hi, lo]) in rgba.iter_mut().zip(hex.as_chunks::<2>().0) {
+		*slot = digit(hi) * 16 + digit(lo);
 	}
 	Ok(rgba)
+}
+
+impl ThemeStyle {
+	fn overlay(&mut self, other: Self) {
+		self.body_size = other.body_size.or(self.body_size);
+		self.transparency_blur = other.transparency_blur.or(self.transparency_blur);
+		self.transparency = other.transparency.or(self.transparency);
+		self.blur = other.blur.or(self.blur);
+		self.heading_size = other.heading_size.or(self.heading_size);
+		self.button_size = other.button_size.or(self.button_size);
+		self.icon_size = other.icon_size.or(self.icon_size);
+		self.small_size = other.small_size.or(self.small_size);
+		self.monospace_size = other.monospace_size.or(self.monospace_size);
+		self.item_spacing = other.item_spacing.or(self.item_spacing);
+		self.button_padding = other.button_padding.or(self.button_padding);
+		self.control_height = other.control_height.or(self.control_height);
+		self.widget_radius = other.widget_radius.or(self.widget_radius);
+		self.window_radius = other.window_radius.or(self.window_radius);
+		self.menu_radius = other.menu_radius.or(self.menu_radius);
+	}
+
+	fn validate(self) -> Result<(), Error> {
+		if [self.transparency, self.blur]
+			.into_iter()
+			.flatten()
+			.any(|value| value > 100)
+			|| ![
+				self.body_size,
+				self.button_size,
+				self.small_size,
+				self.monospace_size,
+			]
+			.into_iter()
+			.flatten()
+			.all(|size| (10..=28).contains(&size))
+			|| self
+				.heading_size
+				.is_some_and(|size| !(12..=40).contains(&size))
+			|| self
+				.icon_size
+				.is_some_and(|size| !(16..=24).contains(&size))
+			|| self
+				.control_height
+				.is_some_and(|size| !(24..=56).contains(&size))
+			|| self
+				.item_spacing
+				.is_some_and(|sizes| sizes.into_iter().any(|size| size > 24))
+			|| self
+				.button_padding
+				.is_some_and(|sizes| sizes.into_iter().any(|size| size > 24))
+			|| [self.widget_radius, self.window_radius, self.menu_radius]
+				.into_iter()
+				.flatten()
+				.any(|size| size > 24)
+		{
+			return Err(Error::Invalid);
+		}
+		Ok(())
+	}
+}
+
+impl Background {
+	fn validate(self) -> Result<(), Error> {
+		if self.opacity > 100
+			|| self.sections.is_some_and(|s| {
+				[
+					s.top_bar,
+					s.server_list,
+					s.channel_list,
+					s.message_list,
+					s.member_list,
+					s.composer,
+				]
+				.into_iter()
+				.any(|opacity| opacity > 100)
+			}) {
+			return Err(Error::Invalid);
+		}
+		Ok(())
+	}
 }
 
 impl Theme {
@@ -976,63 +1211,11 @@ impl Theme {
 				base.backdrop.clone_from(&overlay.backdrop);
 			}
 		}
-		self.style.body_size = other.style.body_size.or(self.style.body_size);
-		self.style.transparency_blur = other
-			.style
-			.transparency_blur
-			.or(self.style.transparency_blur);
-		self.style.transparency = other.style.transparency.or(self.style.transparency);
-		self.style.blur = other.style.blur.or(self.style.blur);
-		self.style.heading_size = other.style.heading_size.or(self.style.heading_size);
-		self.style.button_size = other.style.button_size.or(self.style.button_size);
-		self.style.icon_size = other.style.icon_size.or(self.style.icon_size);
-		self.style.small_size = other.style.small_size.or(self.style.small_size);
-		self.style.monospace_size = other.style.monospace_size.or(self.style.monospace_size);
-		self.style.item_spacing = other.style.item_spacing.or(self.style.item_spacing);
-		self.style.button_padding = other.style.button_padding.or(self.style.button_padding);
-		self.style.control_height = other.style.control_height.or(self.style.control_height);
-		self.style.widget_radius = other.style.widget_radius.or(self.style.widget_radius);
-		self.style.window_radius = other.style.window_radius.or(self.style.window_radius);
-		self.style.menu_radius = other.style.menu_radius.or(self.style.menu_radius);
+		self.style.overlay(other.style);
 	}
 
 	pub fn validate(&self) -> Result<(), Error> {
-		let style = self.style;
-		if [style.transparency, style.blur]
-			.into_iter()
-			.flatten()
-			.any(|value| value > 100)
-			|| ![
-				style.body_size,
-				style.button_size,
-				style.small_size,
-				style.monospace_size,
-			]
-			.into_iter()
-			.flatten()
-			.all(|size| (10..=28).contains(&size))
-			|| style
-				.heading_size
-				.is_some_and(|size| !(12..=40).contains(&size))
-			|| style
-				.icon_size
-				.is_some_and(|size| !(16..=24).contains(&size))
-			|| style
-				.control_height
-				.is_some_and(|size| !(24..=56).contains(&size))
-			|| style
-				.item_spacing
-				.is_some_and(|sizes| sizes.into_iter().any(|size| size > 24))
-			|| style
-				.button_padding
-				.is_some_and(|sizes| sizes.into_iter().any(|size| size > 24))
-			|| [style.widget_radius, style.window_radius, style.menu_radius]
-				.into_iter()
-				.flatten()
-				.any(|size| size > 24)
-		{
-			return Err(Error::Invalid);
-		}
+		self.style.validate()?;
 		const NAMES: &[&str] = &[
 			"base",
 			"sidebar",
@@ -1054,22 +1237,8 @@ impl Theme {
 			"mention_text",
 		];
 		for palette in [&self.light, &self.dark] {
-			if palette.background.is_some_and(|background| {
-				background.opacity > 100
-					|| background.sections.is_some_and(|s| {
-						[
-							s.top_bar,
-							s.server_list,
-							s.channel_list,
-							s.message_list,
-							s.member_list,
-							s.composer,
-						]
-						.into_iter()
-						.any(|opacity| opacity > 100)
-					})
-			}) {
-				return Err(Error::Invalid);
+			if let Some(background) = palette.background {
+				background.validate()?;
 			}
 			if palette.colors.len() > NAMES.len() {
 				return Err(Error::Limit);
@@ -1160,17 +1329,15 @@ pub fn parse_catalog(bytes: &[u8]) -> Result<Catalog, Error> {
 		if let Some(preview) = &entry.preview {
 			preview.validate()?;
 		}
-		if !ids.insert(&entry.manifest.id)
+		if !ids.insert(entry.manifest.id.as_str())
 			|| !valid_https_url(&entry.release_url)
-			|| entry.sha256.len() != 64
-			|| !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+			|| !valid_hex_len(&entry.sha256, 64)
 		{
 			return Err(Error::Invalid);
 		}
 		if entry.download_bytes == 0
 			|| entry.download_bytes > MAX_PACKAGE_BYTES as u64
-			|| !matches!(entry.source_commit.len(), 40 | 64)
-			|| !entry.source_commit.bytes().all(|b| b.is_ascii_hexdigit())
+			|| !(valid_hex_len(&entry.source_commit, 40) || valid_hex_len(&entry.source_commit, 64))
 		{
 			return Err(Error::Invalid);
 		}
@@ -1182,19 +1349,15 @@ impl Invocation {
 	/// Checks the invocation against the plugin's manifest: the action exists, each optional
 	/// input is allowed for its surface and granted capability, and every field fits its limit.
 	pub fn validate(&self, manifest: &Manifest) -> Result<(), Error> {
-		let action = manifest
-			.actions
-			.iter()
-			.find(|a| a.id == self.action)
-			.ok_or(Error::Invalid)?;
+		let action = manifest.action(&self.action).ok_or(Error::Invalid)?;
+		if let Some(required) = action.surface.required_capability() {
+			manifest.require_capability(required)?;
+		}
 		if let Some(snapshot) = &self.app {
 			snapshot.validate(manifest)?;
 		}
 		if action.surface == Surface::AppEvent {
-			if !manifest.capabilities.contains(&Capability::AppEvents)
-				|| self.selected_message.is_some()
-				|| self.composer.is_some()
-				|| !self.values.is_empty()
+			if self.selected_message.is_some() || self.composer.is_some() || !self.values.is_empty()
 			{
 				return Err(Error::Capability);
 			}
@@ -1203,40 +1366,27 @@ impl Invocation {
 			return Err(Error::Capability);
 		}
 		if let Some(result) = &self.action_result {
-			if action.surface != Surface::AppEvent
-				|| self.app_event != Some(AppEventKind::Context)
-				|| !manifest.capabilities.contains(&Capability::ActionFeedback)
+			if action.surface != Surface::AppEvent || self.app_event != Some(AppEventKind::Context)
 			{
 				return Err(Error::Capability);
 			}
+			manifest.require_capability(Capability::ActionFeedback)?;
 			result.validate()?;
 		}
 		if let Some(queries) = &self.queries {
-			if !manifest.capabilities.contains(&Capability::DataQueries) {
-				return Err(Error::Capability);
-			}
+			manifest.require_capability(Capability::DataQueries)?;
 			queries.validate()?;
 		}
 		if let Some(settings) = &self.messaging_settings {
-			if !manifest
-				.capabilities
-				.contains(&Capability::MessagingSettings)
-			{
-				return Err(Error::Capability);
-			}
+			manifest.require_capability(Capability::MessagingSettings)?;
 			settings.validate()?;
 		}
 		if let Some(folders) = &self.guild_folders {
-			if !manifest.capabilities.contains(&Capability::GuildFolders) {
-				return Err(Error::Capability);
-			}
+			manifest.require_capability(Capability::GuildFolders)?;
 			folders.validate()?;
 		}
 		if action.surface == Surface::MessageEvent {
-			if !manifest.capabilities.contains(&Capability::MessageEvents)
-				|| self.selected_message.is_some()
-				|| self.composer.is_some()
-				|| !self.values.is_empty()
+			if self.selected_message.is_some() || self.composer.is_some() || !self.values.is_empty()
 			{
 				return Err(Error::Capability);
 			}
@@ -1253,9 +1403,7 @@ impl Invocation {
 			(&self.storage, Capability::Storage),
 		] {
 			if let Some(data) = data {
-				if !manifest.capabilities.contains(&capability) {
-					return Err(Error::Capability);
-				}
+				manifest.require_capability(capability)?;
 				if data.len() > MAX_IO_BYTES {
 					return Err(Error::Limit);
 				}
@@ -1293,13 +1441,16 @@ impl Invocation {
 		{
 			return Err(Error::Capability);
 		}
-		if self.values.len() > MAX_PANEL_ELEMENTS
-			|| self
-				.values
-				.iter()
-				.any(|(id, value)| !valid_id(id) || value.len() > 4096)
-		{
+		if self.values.len() > MAX_PANEL_ELEMENTS {
 			return Err(Error::Limit);
+		}
+		for (id, value) in &self.values {
+			if !valid_id(id) {
+				return Err(Error::Invalid);
+			}
+			if value.len() > 4096 {
+				return Err(Error::Limit);
+			}
 		}
 		Ok(())
 	}
@@ -1310,95 +1461,84 @@ impl Output {
 	/// fields that surface may return, each field's limits and that host effects are allowed.
 	pub fn validate(&self, manifest: &Manifest, input: &Invocation) -> Result<(), Error> {
 		let surface = manifest
-			.actions
-			.iter()
-			.find(|action| action.id == input.action)
+			.action(&input.action)
 			.ok_or(Error::Invalid)?
 			.surface;
 		if let Some(tweaks) = &self.interface_tweaks {
-			if !manifest.capabilities.contains(&Capability::InterfaceTweaks)
-				|| !matches!(surface, Surface::Activation | Surface::Panel)
-			{
+			if !surface.allows_config_output() {
 				return Err(Error::Capability);
 			}
-			let unique: std::collections::BTreeSet<_> = tweaks.iter().collect();
-			if unique.len() != tweaks.len() {
+			manifest.require_capability(Capability::InterfaceTweaks)?;
+			if tweaks.len() > InterfaceTweak::ALL.len() {
+				return Err(Error::Invalid);
+			}
+			let mut unique = BTreeSet::new();
+			if tweaks.iter().any(|tweak| !unique.insert(*tweak)) {
 				return Err(Error::Invalid);
 			}
 		}
 		if surface == Surface::Tick
-			&& (self.rich_presence.is_some()
+			&& (self.api_proxy.is_some()
+				|| self.rich_presence.is_some()
 				|| self.image_sharing
 				|| self.preserve_deleted_messages
 				|| self.replacement.is_some()
 				|| !self.panel.is_empty()
 				|| self.storage.is_some()
-				|| !self.effects.is_empty())
+				|| !self.effects.is_empty()
+				|| self.interface_tweaks.is_some())
 		{
 			return Err(Error::Capability);
 		}
 		if let Some(config) = &self.api_proxy {
-			if !manifest.capabilities.contains(&Capability::ApiProxy)
-				|| !matches!(surface, Surface::Activation | Surface::Panel)
-			{
+			if !surface.allows_config_output() {
 				return Err(Error::Capability);
 			}
+			manifest.require_capability(Capability::ApiProxy)?;
 			config.validate()?;
 		}
 		if let Some(update) = &self.rich_presence {
-			if !manifest.capabilities.contains(&Capability::RichPresence)
-				|| !matches!(surface, Surface::Activation | Surface::Panel)
-			{
+			if !surface.allows_config_output() {
 				return Err(Error::Capability);
 			}
+			manifest.require_capability(Capability::RichPresence)?;
 			if let RichPresenceUpdate::Set { presence } = update {
 				presence.validate()?;
 			}
 		}
-		if !self.panel.is_empty() && matches!(surface, Surface::MessageEvent | Surface::AppEvent) {
+		if !self.panel.is_empty() && !surface.allows_panel() {
 			return Err(Error::Capability);
 		}
 		if !self.effects.is_empty() {
-			if self.replacement.is_some()
-				|| matches!(
-					surface,
-					Surface::Activation | Surface::MessageEvent | Surface::AppEvent
-				) {
+			if self.replacement.is_some() || !surface.allows_host_effects() {
 				return Err(Error::Capability);
 			}
 			app::validate_effects(&self.effects, manifest)?;
 		}
 		if let Some(appearance) = &self.appearance {
-			if !manifest.capabilities.contains(&Capability::Appearance) {
-				return Err(Error::Capability);
-			}
+			manifest.require_capability(Capability::Appearance)?;
 			appearance.validate()?;
 		}
-		if self.image_sharing
-			&& (!manifest.capabilities.contains(&Capability::ImageSharing)
-				|| !manifest
-					.actions
-					.iter()
-					.any(|a| a.id == input.action && a.surface == Surface::Activation))
-		{
-			return Err(Error::Capability);
+		if self.image_sharing {
+			if surface != Surface::Activation {
+				return Err(Error::Capability);
+			}
+			manifest.require_capability(Capability::ImageSharing)?;
 		}
-		if self.preserve_deleted_messages
-			&& (!manifest.capabilities.contains(&Capability::DeletedMessages)
-				|| !manifest
-					.actions
-					.iter()
-					.any(|a| a.id == input.action && a.surface == Surface::Activation))
-		{
-			return Err(Error::Capability);
+		if self.preserve_deleted_messages {
+			if surface != Surface::Activation {
+				return Err(Error::Capability);
+			}
+			manifest.require_capability(Capability::DeletedMessages)?;
 		}
-		if self.replacement.is_some()
-			&& (input.composer.is_none() || !manifest.capabilities.contains(&Capability::Composer))
-		{
-			return Err(Error::Capability);
+		if self.replacement.is_some() {
+			if surface != Surface::Composer || input.composer.is_none() {
+				return Err(Error::Capability);
+			}
+			manifest.require_capability(Capability::Composer)?;
 		}
-		if self.storage.is_some() && !manifest.capabilities.contains(&Capability::Storage) {
-			return Err(Error::Capability);
+		if self.storage.is_some() {
+			manifest.require_capability(Capability::Storage)?;
 		}
 		if self
 			.replacement
@@ -1417,11 +1557,11 @@ impl Output {
 	}
 }
 
-fn validate_elements(
-	elements: &[Element],
+fn validate_elements<'a>(
+	elements: &'a [Element],
 	depth: usize,
 	count: &mut usize,
-	ids: &mut BTreeSet<String>,
+	ids: &mut BTreeSet<&'a str>,
 	manifest: &Manifest,
 ) -> Result<(), Error> {
 	if depth > 8 || elements.len() > MAX_PANEL_ELEMENTS {
@@ -1444,7 +1584,7 @@ fn validate_elements(
 				continue;
 			}
 			Element::Heading { text } => {
-				if text.is_empty() || text.len() > 128 || text.chars().any(char::is_control) {
+				if !valid_short_label(text) {
 					return Err(Error::Invalid);
 				}
 				continue;
@@ -1456,9 +1596,8 @@ fn validate_elements(
 			}
 			Element::Button { id, label } => {
 				if !manifest
-					.actions
-					.iter()
-					.any(|a| a.id == *id && a.surface == Surface::Panel)
+					.action(id)
+					.is_some_and(|a| a.surface == Surface::Panel)
 				{
 					return Err(Error::Invalid);
 				}
@@ -1483,11 +1622,10 @@ fn validate_elements(
 				let mut unique = BTreeSet::new();
 				if options.is_empty()
 					|| !options.contains(value)
-					|| options.iter().any(|option| {
-						option.is_empty()
-							|| option.len() > 128 || option.chars().any(char::is_control)
-							|| !unique.insert(option)
-					}) {
+					|| options
+						.iter()
+						.any(|option| !valid_short_label(option) || !unique.insert(option.as_str()))
+				{
 					return Err(Error::Invalid);
 				}
 				(id, label)
@@ -1505,12 +1643,7 @@ fn validate_elements(
 				(id, label)
 			}
 		};
-		if !valid_id(id)
-			|| !ids.insert(id.clone())
-			|| label.is_empty()
-			|| label.len() > 128
-			|| label.chars().any(char::is_control)
-		{
+		if !valid_id(id) || !ids.insert(id.as_str()) || !valid_short_label(label) {
 			return Err(Error::Invalid);
 		}
 	}

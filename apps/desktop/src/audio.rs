@@ -143,26 +143,29 @@ impl Audio {
 					.ok_or("Audio attachment unavailable")?,
 			)
 		};
-		if self.worker.is_none() {
-			let (requests, receiver) = watch::channel(None);
-			let (status, updates) = watch::channel((0, Status::default()));
-			let wake = Arc::new(Notify::new());
-			let gate = self.gate.clone();
-			let worker_wake = wake.clone();
-			let runtime = runtime.clone();
-			let context = context.clone();
-			std::thread::Builder::new()
-				.name("mashcord-attachment-audio".into())
-				.spawn(move || {
-					worker(receiver, status, gate, worker_wake, runtime, context);
+		let worker = match &mut self.worker {
+			Some(worker) => worker,
+			entry => {
+				let (requests, receiver) = watch::channel(None);
+				let (status, updates) = watch::channel((0, Status::default()));
+				let wake = Arc::new(Notify::new());
+				let gate = self.gate.clone();
+				let worker_wake = wake.clone();
+				let runtime = runtime.clone();
+				let context = context.clone();
+				std::thread::Builder::new()
+					.name("mashcord-attachment-audio".into())
+					.spawn(move || {
+						worker(receiver, status, gate, worker_wake, runtime, context);
+					})
+					.map_err(|_| "Could not start audio worker")?;
+				entry.insert(Worker {
+					requests,
+					status: updates,
+					wake,
 				})
-				.map_err(|_| "Could not start audio worker")?;
-			self.worker = Some(Worker {
-				requests,
-				status: updates,
-				wake,
-			});
-		}
+			}
+		};
 		let generation = self.gate.generation.fetch_add(1, Ordering::AcqRel) + 1;
 		self.gate.clear_downloads();
 		self.gate.paused.store(false, Ordering::Release);
@@ -172,7 +175,6 @@ impl Audio {
 			state: State::Loading,
 			..Default::default()
 		};
-		let worker = self.worker.as_ref().expect("worker created");
 		if worker.requests.is_closed() {
 			self.status.state = State::Failed("Audio worker stopped; restart MashCord");
 			return Err("Audio worker stopped; restart MashCord");
@@ -284,6 +286,22 @@ pub(crate) fn playback_config(
 	#[cfg(not(target_os = "linux"))]
 	let _ = host;
 	config
+}
+
+pub(crate) fn clean_sample(sample: f32) -> f32 {
+	if sample.is_finite() {
+		sample.clamp(-1.0, 1.0)
+	} else {
+		0.0
+	}
+}
+
+pub(crate) fn clamp_playback_rate(rate: f32) -> f32 {
+	if rate.is_finite() {
+		rate.clamp(0.25, 3.0)
+	} else {
+		1.0
+	}
 }
 
 fn worker(
@@ -421,13 +439,8 @@ fn decode(mut bytes: Vec<u8>, current: &impl Fn() -> bool) -> Result<Pcm, &'stat
 		&mut |samples, channels, rate, _| {
 			pcm.channels = channels;
 			pcm.rate = rate;
-			pcm.samples.extend(samples.iter().map(|sample| {
-				if sample.is_finite() {
-					sample.clamp(-1.0, 1.0)
-				} else {
-					0.0
-				}
-			}));
+			pcm.samples
+				.extend(samples.iter().copied().map(clean_sample));
 			Ok(())
 		},
 	)?;

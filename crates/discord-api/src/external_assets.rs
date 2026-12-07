@@ -15,14 +15,89 @@ struct Resolved {
 	external_asset_path: String,
 }
 
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+	let [a, b, c, _] = ip.octets();
+	!(a == 0
+		|| ip.is_private()
+		|| ip.is_loopback()
+		|| ip.is_link_local()
+		|| ip.is_broadcast()
+		|| ip.is_multicast()
+		|| ip.is_documentation()
+		|| (a == 100 && (b & 0xc0) == 64)
+		|| (a == 192 && b == 0 && c == 0)
+		|| (a == 192 && b == 88 && c == 99)
+		|| (a == 198 && (b == 18 || b == 19))
+		|| a >= 240)
+}
+
+fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+	if let Some(v4) = ip.to_ipv4_mapped() {
+		return is_public_ipv4(v4);
+	}
+	let s = ip.segments();
+	!(ip.is_loopback()
+		|| ip.is_unspecified()
+		|| ip.is_multicast()
+		|| (s[0] & 0xfe00) == 0xfc00
+		|| (s[0] & 0xffc0) == 0xfe80
+		|| (s[0] & 0xffc0) == 0xfec0
+		|| matches!(s, [0, 0, 0, 0, 0, 0, ..])
+		|| matches!(s, [0, 0, 0, 0, 0xffff, 0, ..])
+		|| matches!(
+			s,
+			[0x0064, 0xff9b, 0, 0, 0, 0, ..] | [0x0064, 0xff9b, 1, ..]
+		) || matches!(s, [0x0100, 0, 0, 0, ..])
+		|| matches!(s, [0x2001, 0x0000 | 0x0db8, ..])
+		|| matches!(s, [0x2001, 0x0002, 0x0000, ..])
+		|| (s[0] == 0x3fff && s[1] < 0x1000)
+		|| s[0] == 0x2002)
+}
+
+fn is_public_domain(domain: &str) -> bool {
+	let host = domain.strip_suffix('.').unwrap_or(domain);
+	if host.is_empty()
+		|| !host.contains('.')
+		|| host.split('.').any(str::is_empty)
+		|| host.parse::<std::net::Ipv4Addr>().is_ok()
+	{
+		return false;
+	}
+	let lower = host.to_ascii_lowercase();
+	!(lower == "localhost"
+		|| lower.ends_with(".localhost")
+		|| lower.ends_with(".local")
+		|| lower.ends_with(".internal")
+		|| lower == "home.arpa"
+		|| lower.ends_with(".home.arpa"))
+}
+
+fn is_public_host(host: url::Host<&str>) -> bool {
+	match host {
+		url::Host::Ipv4(ip) => is_public_ipv4(ip),
+		url::Host::Ipv6(ip) => is_public_ipv6(ip),
+		url::Host::Domain(domain) => is_public_domain(domain),
+	}
+}
+
 /// An external image must be an ordinary absolute HTTPS URL, never a local or credentialed one.
 pub fn external_image_url(value: &str) -> Option<&str> {
 	let rest = value.strip_prefix("https://")?;
-	(!rest.is_empty()
-		&& value.len() <= MAX_EXTERNAL_URL
-		&& !value.chars().any(|c| c.is_control() || c.is_whitespace())
-		&& !rest.contains('@')
-		&& !rest.starts_with('/'))
+	if rest.is_empty()
+		|| value.len() > MAX_EXTERNAL_URL
+		|| value
+			.chars()
+			.any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+		|| rest.contains('@')
+		|| rest.starts_with('/')
+	{
+		return None;
+	}
+	let url = url::Url::parse(value).ok()?;
+	(url.scheme() == "https"
+		&& url.host().is_some_and(is_public_host)
+		&& url.username().is_empty()
+		&& url.password().is_none())
 	.then_some(value)
 }
 
@@ -97,5 +172,40 @@ mod tests {
 		assert!(decode(br#"[{"external_asset_path":"external/../secret"}]"#, 1).is_none());
 		assert!(decode(br#"[{"external_asset_path":"a"}]"#, 2).is_none());
 		assert!(decode(b"{}", 1).is_none());
+	}
+
+	#[test]
+	fn external_image_url_rejects_localhost_loopback_and_private_hosts() {
+		for rejected in [
+			"https://localhost/a.png",
+			"https://127.0.0.1/a.png",
+			"https://[::1]/a.png",
+			"https://[::ffff:127.0.0.1]/a.png",
+			"https://169.254.169.254/a.png",
+			"https://10.0.0.1/a.png",
+			"https://192.168.1.1/a.png",
+			"https://printer.local/a.png",
+		] {
+			assert!(
+				external_image_url(rejected).is_none(),
+				"local/private host must be rejected: {rejected}"
+			);
+		}
+	}
+
+	#[test]
+	fn external_image_url_rejects_multi_trailing_dot_ipv4_and_empty_labels() {
+		for rejected in [
+			"https://127.0.0.1../a.png",
+			"https://169.254.169.254../a.png",
+			"https://10.0.0.1../a.png",
+			"https://192.168.1.1../a.png",
+			"https://example.com../a.png",
+		] {
+			assert!(
+				external_image_url(rejected).is_none(),
+				"multi-trailing-dot host must be rejected: {rejected}"
+			);
+		}
 	}
 }

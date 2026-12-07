@@ -151,11 +151,9 @@ impl Pending {
 			// budget. Linked listening is secondary when their combined payload is too large.
 			if serde_json::json!({"op":3,"d":&payload}).to_string().len() > 4096
 				&& self.spotify.is_some()
+				&& let Some(list) = payload["activities"].as_array_mut()
 			{
-				payload["activities"]
-					.as_array_mut()
-					.expect("activity array")
-					.retain(|activity| activity.get("sync_id").is_none());
+				list.retain(|activity| activity.get("sync_id").is_none());
 			}
 		}
 		if self.sent.as_ref() != Some(&self.current)

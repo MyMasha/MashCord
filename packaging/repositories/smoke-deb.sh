@@ -3,7 +3,7 @@
 set -eu
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT HUP INT TERM
+trap 'gpgconf --kill all >/dev/null 2>&1 || true; rm -rf -- "$work"' EXIT HUP INT TERM
 export GNUPGHOME="$work/gnupg"
 mkdir -m700 "$GNUPGHOME"
 gpg --batch --passphrase '' --quick-generate-key \

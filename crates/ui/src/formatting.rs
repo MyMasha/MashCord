@@ -72,38 +72,30 @@ pub fn apply(
 		(range.start.0.min(count), range.end.0.min(count))
 	});
 	let (prefix_len, suffix_len) = (prefix.chars().count(), suffix.chars().count());
-	let selected: String = draft.chars().skip(start).take(end - start).collect();
+	let (from, to) = (char_to_byte(draft, start), char_to_byte(draft, end));
+	let selected = &draft[from..to];
 
 	// Toggle off: `**text**` selected, or `text` selected with the markers just outside.
-	if let Some(inner) = selected
-		.strip_prefix(prefix)
-		.and_then(|rest| rest.strip_suffix(suffix))
-		&& !selected.is_empty()
+	if !selected.is_empty()
+		&& selected
+			.strip_prefix(prefix)
+			.and_then(|rest| rest.strip_suffix(suffix))
+			.is_some()
 	{
-		let inner = inner.to_owned();
-		let (from, to) = (char_to_byte(draft, start), char_to_byte(draft, end));
-		draft.replace_range(from..to, &inner);
+		draft.drain(to - suffix.len()..to);
+		draft.drain(from..from + prefix.len());
 		return Some(CCursorRange::two(
 			CCursor::new(start),
-			CCursor::new(start + inner.chars().count()),
+			CCursor::new(end - prefix_len - suffix_len),
 		));
 	}
-	if start >= prefix_len && end + suffix_len <= count {
-		let before: String = draft
-			.chars()
-			.skip(start - prefix_len)
-			.take(prefix_len)
-			.collect();
-		let after: String = draft.chars().skip(end).take(suffix_len).collect();
-		if before == prefix && after == suffix {
-			let from = char_to_byte(draft, start - prefix_len);
-			let to = char_to_byte(draft, end + suffix_len);
-			draft.replace_range(from..to, &selected);
-			return Some(CCursorRange::two(
-				CCursor::new(start - prefix_len),
-				CCursor::new(end - prefix_len),
-			));
-		}
+	if draft[..from].ends_with(prefix) && draft[to..].starts_with(suffix) {
+		draft.drain(to..to + suffix.len());
+		draft.drain(from - prefix.len()..from);
+		return Some(CCursorRange::two(
+			CCursor::new(start - prefix_len),
+			CCursor::new(end - prefix_len),
+		));
 	}
 
 	let wrapped = format!("{prefix}{selected}{suffix}");

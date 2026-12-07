@@ -17,6 +17,13 @@ def run(*args, cwd=None):
     return subprocess.check_output(args, cwd=cwd, text=True)
 
 
+def _reject_symlink_ancestors(path: Path):
+    path = Path(path)
+    for candidate in (*reversed(tuple(path.parents)), path):
+        if candidate.is_symlink():
+            raise ValueError(f"Refusing symlink in repository output: {candidate}")
+
+
 def validate(args):
     for value in (args.distribution, args.architecture):
         if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", value):
@@ -24,8 +31,14 @@ def validate(args):
     if not re.fullmatch(r"[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64}", args.key):
         raise ValueError("--key must be a full GPG fingerprint")
     url = urlsplit(args.base_url)
-    if (url.scheme != "https" or not url.hostname or url.username or url.password
-            or url.query or url.fragment or any(c.isspace() for c in args.base_url)):
+    try:
+        _ = url.port
+    except ValueError as exc:
+        raise ValueError("--base-url has an invalid port") from exc
+    if (url.scheme != "https" or not url.hostname
+            or url.username is not None or url.password is not None
+            or url.query or url.fragment
+            or any(c in "@?#" or c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in args.base_url)):
         raise ValueError("--base-url must be an HTTPS URL without credentials/query/fragment")
 
 
@@ -47,8 +60,14 @@ def input_packages(directory, format, distribution=None, architecture=None):
         if distribution is not None:
             if f"-Linux-{distribution}-" not in package.name:
                 continue
-            if format == "deb" and not package.name.endswith(f"_{architecture}.deb"):
-                continue
+            if architecture is not None:
+                arch_suffix = {
+                    "deb": f"_{architecture}.deb",
+                    "rpm": f".{architecture}.rpm",
+                    "arch": f"-{architecture}.pkg.tar.zst",
+                }[format]
+                if not package.name.endswith(arch_suffix):
+                    continue
         packages.append(package)
         if len(packages) > 100:
             raise ValueError("input must contain 1–100 packages of the selected format")
@@ -69,15 +88,24 @@ def build(args):
             raise ValueError(f"unsafe or oversized package: {package}")
     kind = "apt" if args.format == "deb" else args.format
     relative = Path(args.channel) / args.distribution / args.architecture / kind
-    destination = args.output.resolve() / relative
-    if destination.exists():
+    _reject_symlink_ancestors(args.output)
+    output_root = args.output.resolve()
+    current = output_root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Refusing symlink in output path: {current}")
+    destination = current
+    if destination.exists() or destination.is_symlink():
         raise ValueError(f"output already exists: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if not destination.parent.resolve().is_relative_to(output_root):
+        raise ValueError(f"Output path escapes output root: {destination}")
     with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
         stage = Path(temporary) / kind
         stage.mkdir()
         keyfile = stage / "mashcord.asc"
-        keyfile.write_text(run("gpg", "--batch", "--armor", "--export", args.key))
+        keyfile.write_text(run("gpg", "--batch", "--armor", "--export", args.key), encoding="utf-8")
         if not keyfile.stat().st_size:
             raise ValueError("signing public key not found")
         copied = []
@@ -104,7 +132,7 @@ def build(args):
                           "-o", f"APT::FTPArchive::Release::Architectures={args.architecture}",
                           "-o", f"APT::FTPArchive::Release::Suite={args.channel}", "release", ".", cwd=stage)
             expiry = format_datetime(datetime.now(timezone.utc) + timedelta(days=30), usegmt=True)
-            (stage / "Release").write_text(release + f"Valid-Until: {expiry}\n")
+            (stage / "Release").write_text(release + f"Valid-Until: {expiry}\n", encoding="utf-8")
             sign(stage / "Release", args.key, clear=True)
             sign(stage / "Release", args.key).rename(stage / "Release.gpg")
         elif args.format == "rpm":
@@ -126,24 +154,28 @@ def build(args):
             run("gpg", "--batch", "--verify", str(stage / "mashcord.db.tar.gz.sig"),
                 str(stage / "mashcord.db.tar.gz"))
             # Static hosts/artifact uploads often discard symlinks; publish actual aliases.
+            stage_resolved = stage.resolve()
             for alias in stage.iterdir():
                 if alias.is_symlink():
-                    content = alias.read_bytes()
+                    resolved = alias.resolve()
+                    if not resolved.is_relative_to(stage_resolved) or not resolved.is_file():
+                        raise ValueError(f"Unsafe repository symlink: {alias.name}")
+                    content = resolved.read_bytes()
                     alias.unlink()
                     alias.write_bytes(content)
-        (stage / "key-fingerprint.txt").write_text(args.key.upper() + "\n")
+        (stage / "key-fingerprint.txt").write_text(args.key.upper() + "\n", encoding="utf-8")
         url = args.base_url.rstrip("/") + "/" + relative.as_posix()
         if args.format == "rpm":
             (stage / "mashcord.repo").write_text(
                 f"[mashcord-{args.channel}]\nname=MashCord {args.channel}\nbaseurl={url}\n"
-                f"enabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey={url}/mashcord.asc\n")
+                f"enabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey={url}/mashcord.asc\n",
+                encoding="utf-8",
+            )
         stage.chmod(0o755)
         for path in stage.rglob("*"):
             path.chmod(0o755 if path.is_dir() else 0o644)
         stage.rename(destination)
     print(destination)
-
-
 
 
 def generate_index(destination: Path):
@@ -172,8 +204,12 @@ def generate_index(destination: Path):
 </body>
 </html>
 """
+    _reject_symlink_ancestors(destination)
     destination.mkdir(parents=True, exist_ok=True)
-    (destination / "index.html").write_text(html)
+    index_path = destination / "index.html"
+    if index_path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {index_path}")
+    index_path.write_text(html, encoding="utf-8")
 
 
 def main():

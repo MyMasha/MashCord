@@ -272,7 +272,7 @@ impl Worker {
 
 	/// Stops the worker and hands over the channel that reports how it ended.
 	pub fn shutdown(mut self) -> mpsc::Receiver<Result<(), Cow<'static, str>>> {
-		self.done.take().expect("screen worker completion")
+		self.done.take().unwrap_or_else(|| mpsc::sync_channel(0).1)
 	}
 }
 
@@ -450,14 +450,11 @@ fn encode_loop(
 		let target = bitrate
 			.load(Ordering::Acquire)
 			.clamp(250_000, settings.bit_rate());
-		if encoding.is_none() {
-			encoding = Some(ScreenEncoder::new(settings, target)?);
-		}
-		if encoding
-			.as_mut()
-			.expect("secure screen encoder")
-			.set_bitrate(target)?
-		{
+		let encoder = match encoding.as_mut() {
+			Some(encoder) => encoder,
+			None => encoding.insert(ScreenEncoder::new(settings, target)?),
+		};
+		if encoder.set_bitrate(target)? {
 			keyframe.store(true, Ordering::Release);
 		}
 		// Retain one current source snapshot, never encoded media, for a viewer's keyframe
@@ -465,11 +462,10 @@ fn encode_loop(
 		// (ScreenCaptureKit already scales); other encoders convert the source in one pass.
 		#[cfg(target_os = "macos")]
 		{
-			let pixels = fit_frame(
-				latest_frame.take().expect("latest screen frame"),
-				settings.width,
-				settings.height,
-			)?;
+			let Some(snapshot) = latest_frame.take() else {
+				continue;
+			};
+			let pixels = fit_frame(snapshot, settings.width, settings.height)?;
 			latest_frame = Some(RawFrame {
 				width: settings.width,
 				height: settings.height,
@@ -477,12 +473,12 @@ fn encode_loop(
 				data: pixels,
 			});
 		}
+		let Some(snapshot) = latest_frame.take() else {
+			continue;
+		};
 		let force_keyframe = keyframe.swap(false, Ordering::AcqRel);
-		let current = Arc::new(latest_frame.take().expect("latest screen frame"));
-		let encoded = encoding
-			.as_mut()
-			.expect("secure screen encoder")
-			.encode(&current, force_keyframe);
+		let current = Arc::new(snapshot);
+		let encoded = encoder.encode(&current, force_keyframe);
 		latest_frame = Arc::try_unwrap(current).ok();
 		let (data, is_keyframe) = encoded?;
 		if force_keyframe && (data.is_empty() || !is_keyframe) {
@@ -638,8 +634,12 @@ impl ScreenEncoder {
 		)?;
 		let (y, chroma) = self.i420.split_at(width * height);
 		let (u, v) = chroma.split_at(width * height / 4);
+		let software = self
+			.software
+			.as_mut()
+			.ok_or("Screen video encoder is unavailable")?;
 		encode_yuv(
-			self.software.as_mut().expect("software screen encoder"),
+			software,
 			&openh264::formats::YUVSlices::new(
 				(y, u, v),
 				(width, height),
@@ -829,6 +829,9 @@ fn preview_frame_scaled(frame: &RawFrame) -> Result<image::RgbaImage, &'static s
 
 #[cfg(any(test, target_os = "macos"))]
 fn fit_frame(frame: RawFrame, width: u32, height: u32) -> Result<Vec<u8>, &'static str> {
+	if width == 0 || height == 0 || width > 3840 || height > 2160 {
+		return Err("Invalid screen target dimensions");
+	}
 	let (row_bytes, required) = validate_frame(&frame)?;
 
 	let mut packed = if frame.stride == row_bytes {
@@ -849,8 +852,12 @@ fn fit_frame(frame: RawFrame, width: u32, height: u32) -> Result<Vec<u8>, &'stat
 	let scale = (f64::from(width) / f64::from(frame.width))
 		.min(f64::from(height) / f64::from(frame.height));
 	let (scaled_width, scaled_height) = (
-		(f64::from(frame.width) * scale).round().max(1.0) as u32,
-		(f64::from(frame.height) * scale).round().max(1.0) as u32,
+		(f64::from(frame.width) * scale)
+			.round()
+			.clamp(1.0, f64::from(width)) as u32,
+		(f64::from(frame.height) * scale)
+			.round()
+			.clamp(1.0, f64::from(height)) as u32,
 	);
 	let scaled = image::imageops::resize(
 		&image,

@@ -127,10 +127,7 @@ fn read(request: ui::AttachmentPaste) -> Result<Read, &'static str> {
 	if let Some(text) = request.text.or_else(|| clipboard.get_text().ok()) {
 		return supplied_text(text);
 	}
-	let image = clipboard
-		.get_image()
-		.map_err(|_| "Copy a file, image, or text before pasting")?;
-	png(&image.bytes, image.width, image.height)
+	Err("Copy a file, image, or text before pasting")
 }
 
 fn supplied_content(request: ui::AttachmentPaste) -> Option<Result<Read, &'static str>> {

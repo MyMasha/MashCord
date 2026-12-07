@@ -199,7 +199,10 @@ impl H264Decoder {
 
 	/// Queue one complete access unit. Errors surface on the next pipeline call.
 	pub fn decode(&mut self, access_unit: &[u8]) -> Result<(), &'static str> {
-		self.decode_timed(access_unit, (self.pictures + 1) * 33)
+		self.decode_timed(
+			access_unit,
+			self.pictures.saturating_add(1).saturating_mul(33),
+		)
 	}
 	pub fn decode_timed(&mut self, access_unit: &[u8], tag: u64) -> Result<(), &'static str> {
 		if tag > i64::MAX as u64 / 1_000_000 {
@@ -228,7 +231,7 @@ impl H264Decoder {
 				return Err(UNSUPPORTED);
 			}
 		}
-		self.pictures += 1;
+		self.pictures = self.pictures.saturating_add(1);
 		let mut buffer = gst::Buffer::from_slice(access_unit.to_vec());
 		let metadata = buffer.get_mut().ok_or(INVALID)?;
 		metadata.set_offset(self.pictures);

@@ -187,7 +187,9 @@ impl Ticket<'_> {
 			.get("x-ratelimit-bucket")
 			.filter(|value| !value.is_empty() && value.len() <= MAX_BUCKET_BYTES)
 			.map(|value| Key::Bucket(hash(value.as_bytes()), self.route.major));
-		if let Some(key) = bucket.filter(|key| *key != self.key) {
+		if let Some(key) = bucket.filter(|key| *key != self.key)
+			&& let Some(old) = state.slots.iter().position(|slot| slot.key == self.key)
+		{
 			let target = state
 				.slots
 				.iter()
@@ -203,14 +205,9 @@ impl Ticket<'_> {
 					})
 				});
 			if let Some(target) = target {
-				let old = state
-					.slots
-					.iter()
-					.position(|slot| slot.key == self.key)
-					.expect("active admission slot");
 				let until = state.slots[old].until;
-				state.slots[old].busy -= 1;
-				state.slots[target].busy += 1;
+				state.slots[old].busy = state.slots[old].busy.saturating_sub(1);
+				state.slots[target].busy = state.slots[target].busy.saturating_add(1);
 				state.slots[target].until = state.slots[target].until.max(until);
 				if let Some((_, mapped)) = state
 					.routes
@@ -241,7 +238,7 @@ impl Drop for Ticket<'_> {
 		if let Ok(mut state) = self.admission.state.lock()
 			&& let Some(slot) = state.slots.iter_mut().find(|slot| slot.key == self.key)
 		{
-			slot.busy -= 1;
+			slot.busy = slot.busy.saturating_sub(1);
 		}
 		self.admission.changed.notify_waiters();
 	}

@@ -95,77 +95,79 @@ impl Sounds {
 		}
 	}
 	pub fn play(&mut self, sound: Sound, volume: u8, ctx: &eframe::egui::Context) {
-		if self.slot.is_none() {
-			let slot = Arc::new(Slot::new());
-			let worker_slot = slot.clone();
-			let generation = self.generation.clone();
-			let status = self.status.clone();
-			let context = ctx.clone();
-			if std::thread::Builder::new()
-				.name("mashcord-notification-audio".into())
-				.spawn(move || {
-					while let Some((request, sound, volume)) = worker_slot.take_blocking() {
-						if generation.load(Ordering::Acquire) != request {
-							continue;
-						}
-						let finished = Arc::new(AtomicBool::new(false));
-						match open(
-							sound,
-							volume,
-							generation.clone(),
-							request,
-							status.clone(),
-							finished.clone(),
-						) {
-							Ok((stream, duration)) => {
-								let deadline = Instant::now() + duration + Duration::from_secs(2);
-								while !finished.load(Ordering::Acquire) && Instant::now() < deadline
-								{
-									if generation.load(Ordering::Acquire) != request {
-										break;
+		let slot = match &mut self.slot {
+			Some(slot) => slot,
+			entry => {
+				let slot = Arc::new(Slot::new());
+				let worker_slot = slot.clone();
+				let generation = self.generation.clone();
+				let status = self.status.clone();
+				let context = ctx.clone();
+				if std::thread::Builder::new()
+					.name("mashcord-notification-audio".into())
+					.spawn(move || {
+						while let Some((request, sound, volume)) = worker_slot.take_blocking() {
+							if generation.load(Ordering::Acquire) != request {
+								continue;
+							}
+							let finished = Arc::new(AtomicBool::new(false));
+							match open(
+								sound,
+								volume,
+								generation.clone(),
+								request,
+								status.clone(),
+								finished.clone(),
+							) {
+								Ok((stream, duration)) => {
+									let deadline =
+										Instant::now() + duration + Duration::from_secs(2);
+									while !finished.load(Ordering::Acquire)
+										&& Instant::now() < deadline
+									{
+										if generation.load(Ordering::Acquire) != request {
+											break;
+										}
+										worker_slot.wait_until_changed(
+											&generation,
+											request,
+											Duration::from_millis(20),
+										);
 									}
-									worker_slot.wait_until_changed(
-										&generation,
-										request,
-										Duration::from_millis(20),
-									);
+									drop(stream);
+									if generation.load(Ordering::Acquire) == request {
+										let _ = status.compare_exchange(
+											1,
+											if finished.load(Ordering::Acquire) {
+												0
+											} else {
+												2
+											},
+											Ordering::AcqRel,
+											Ordering::Acquire,
+										);
+									}
 								}
-								drop(stream);
-								if generation.load(Ordering::Acquire) == request {
-									let _ = status.compare_exchange(
-										1,
-										if finished.load(Ordering::Acquire) {
-											0
-										} else {
-											2
-										},
-										Ordering::AcqRel,
-										Ordering::Acquire,
-									);
-								}
-							}
-							Err(()) => {
-								if generation.load(Ordering::Acquire) == request {
-									status.store(2, Ordering::Release);
+								Err(()) => {
+									if generation.load(Ordering::Acquire) == request {
+										status.store(2, Ordering::Release);
+									}
 								}
 							}
+							context.request_repaint();
 						}
-						context.request_repaint();
-					}
-				})
-				.is_err()
-			{
-				self.status.store(2, Ordering::Release);
-				return;
+					})
+					.is_err()
+				{
+					self.status.store(2, Ordering::Release);
+					return;
+				}
+				entry.insert(slot)
 			}
-			self.slot = Some(slot);
-		}
+		};
 		let request = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
 		self.status.store(1, Ordering::Release);
-		self.slot
-			.as_ref()
-			.expect("worker started")
-			.push((request, sound, volume));
+		slot.push((request, sound, volume));
 	}
 }
 impl Drop for Sounds {
@@ -219,13 +221,7 @@ fn samples(sound: Sound, rate: u32, current: &impl Fn() -> bool) -> Result<Vec<[
 				return Err("Invalid bundled notification sound");
 			}
 			source_rate = rate;
-			pcm.extend(chunk.iter().map(|sample| {
-				if sample.is_finite() {
-					sample.clamp(-1.0, 1.0)
-				} else {
-					0.0
-				}
-			}));
+			pcm.extend(chunk.iter().copied().map(crate::audio::clean_sample));
 			Ok(())
 		},
 	)

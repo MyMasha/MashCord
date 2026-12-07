@@ -9,6 +9,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    throw 'LOCALAPPDATA environment variable is not set.'
+}
 $appName = 'MashCord'
 $publisher = 'MashCord contributors'
 $website = 'https://github.com/ViceVerse-cz/MashCord'
@@ -52,19 +55,25 @@ $executable = Join-Path $distDir 'mashcord.exe'
 if (!(Test-Path -LiteralPath $executable)) {
     $candidate = Join-Path (Join-Path $distDir '..\..\dist') 'mashcord.exe'
     if (Test-Path -LiteralPath $candidate) {
-        $distDir = (Resolve-Path (Join-Path $distDir '..\..\dist')).Path
-        $executable = $candidate
+        $distDir = (Resolve-Path -LiteralPath (Join-Path $distDir '..\..\dist')).ProviderPath
     } else {
         throw "mashcord.exe not found in $distDir. Run this script from the release package directory or build the project first."
     }
 }
 
 [IO.Directory]::CreateDirectory($installDir) | Out-Null
+$resolvedDistDir = (Resolve-Path -LiteralPath $distDir).ProviderPath
+$resolvedInstallDir = (Resolve-Path -LiteralPath $installDir).ProviderPath
 
-# Copy payload
-Copy-Item -Path "$distDir\*" -Destination $installDir -Recurse -Force
+# Copy payload (using -LiteralPath to avoid PowerShell wildcard issues with '[' or ']')
+if (-not [StringComparer]::OrdinalIgnoreCase.Equals($resolvedDistDir, $resolvedInstallDir)) {
+    Get-ChildItem -LiteralPath $resolvedDistDir -Force | Copy-Item -Destination $resolvedInstallDir -Recurse -Force
+}
 if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
-    Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $installDir 'setup.ps1') -Force
+    $destSetup = Join-Path $resolvedInstallDir 'setup.ps1'
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals((Resolve-Path -LiteralPath $PSCommandPath).ProviderPath, $destSetup)) {
+        Copy-Item -LiteralPath $PSCommandPath -Destination $destSetup -Force
+    }
 }
 
 # Create Start Menu shortcut with AUMID

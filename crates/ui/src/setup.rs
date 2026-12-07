@@ -37,8 +37,9 @@ impl MessagingUi {
 		let height = HEIGHT.min(available.y - 32.0).max(360.0);
 		let mut next = None;
 		let mut finish = false;
-		// Skip is the only way out: a stray click on the backdrop must not lose the flow.
-		egui::Modal::new(egui::Id::unique("first-run-setup"))
+		let popup_was_open = egui::Popup::is_any_open(ctx);
+		// Stray clicks on the backdrop must not lose the flow; close button, Skip, or Escape exit cleanly.
+		let modal = egui::Modal::new(egui::Id::unique("first-run-setup"))
 			.backdrop_color(dialog::backdrop(ctx))
 			.frame(dialog::frame(ctx))
 			.show(ctx, |ui| {
@@ -48,6 +49,10 @@ impl MessagingUi {
 				let p = design::palette(ui);
 				let (title, body) = STEPS[step];
 				let room = height - FOOTER;
+				let close_rect = egui::Rect::from_min_size(
+					ui.max_rect().right_top() + egui::vec2(-40.0, 14.0),
+					egui::Vec2::splat(28.0),
+				);
 				ui.allocate_ui_with_layout(
 					egui::vec2(width, room),
 					egui::Layout::top_down(egui::Align::Center),
@@ -142,7 +147,29 @@ impl MessagingUi {
 						finish = true;
 					}
 				});
+				let mut close_ui = ui.new_child(
+					egui::UiBuilder::new()
+						.id_salt("setup-close")
+						.max_rect(close_rect),
+				);
+				if icons::button(
+					&mut close_ui,
+					icons::Icon::Close,
+					28.0,
+					&translate("dialog-header-close-dialog-esc"),
+				)
+				.clicked()
+				{
+					finish = true;
+				}
 			});
+		let setup_layer = modal.response.layer_id;
+		if !popup_was_open
+			&& ctx.memory(|m| m.top_modal_layer().is_none_or(|top| top == setup_layer))
+			&& ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+		{
+			finish = true;
+		}
 		if let Some(next) = next {
 			self.setup_step = next;
 		}
@@ -356,6 +383,37 @@ mod tests {
 		};
 		ui.clear();
 		assert!(ui.gsync_detected);
+	}
+
+	#[test]
+	fn escape_dismisses_setup_modal_and_resets_step() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut ui = MessagingUi::default();
+		ui.preview_setup(2);
+		assert!(ui.setup_pending);
+		assert_eq!(ui.setup_step, 2);
+
+		let mut out = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					egui::Pos2::ZERO,
+					egui::vec2(960.0, 720.0),
+				)),
+				events: vec![egui::Event::Key {
+					key: egui::Key::Escape,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::NONE,
+				}],
+				..Default::default()
+			},
+			|ui_ctx| ui.show_setup(ui_ctx.ctx()),
+		);
+		out.textures_delta.clear();
+		assert!(!ui.setup_pending);
+		assert_eq!(ui.setup_step, 0);
 	}
 }
 

@@ -75,6 +75,7 @@ unsafe extern "system" fn custom_caption(
 		let result = DefSubclassProc(hwnd, message, wparam, lparam);
 		if message == WM_STYLECHANGING
 			&& wparam.0 as i32 == GWL_STYLE.0
+			&& lparam.0 != 0
 			&& GetPropW(hwnd, TEMPORARY_DRAG).0.is_null()
 		{
 			// WM_STYLECHANGING supplies a writable STYLESTRUCT for this synchronous call.

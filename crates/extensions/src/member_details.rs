@@ -52,24 +52,12 @@ pub struct MemberProfileSnapshot {
 
 use crate::{
 	Error,
-	app::{bounded_bytes, ids, image_hash, label, user},
+	app::{bounded_bytes, entity_id, ids, image_hash, label, profile_text, rgb_color, user},
 };
-fn text(value: &str, limit: usize, multiline: bool) -> Result<(), Error> {
-	if value.len() > limit {
-		return Err(Error::Limit);
-	}
-	if value
-		.chars()
-		.any(|c| c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t')))
-	{
-		return Err(Error::Invalid);
-	}
-	Ok(())
-}
 impl MemberDetailsSnapshot {
 	pub fn validate(&self) -> Result<(), Error> {
-		crate::app::entity_id(&self.channel_id)?;
-		crate::app::entity_id(&self.guild_id)?;
+		entity_id(&self.channel_id)?;
+		entity_id(&self.guild_id)?;
 		ids(
 			self.items.iter().map(|m| m.user.id.as_str()),
 			MAX_MEMBER_DETAILS,
@@ -78,7 +66,7 @@ impl MemberDetailsSnapshot {
 			user(&member.user)?;
 			label(&member.display_name, 256)?;
 			if let Some(nick) = &member.nick {
-				text(nick, 256, false)?;
+				profile_text(nick, 256, false)?;
 			}
 			ids(
 				member.role_ids.iter().map(String::as_str),
@@ -86,12 +74,12 @@ impl MemberDetailsSnapshot {
 			)?;
 			if let Some(profile) = &member.profile {
 				if let Some(nick) = &profile.nick {
-					text(nick, 256, false)?;
+					profile_text(nick, 256, false)?;
 				}
-				text(&profile.bio, 1024, true)?;
-				text(&profile.pronouns, 256, false)?;
+				profile_text(&profile.bio, 1024, true)?;
+				profile_text(&profile.pronouns, 256, false)?;
 				if let Some(joined) = &profile.joined_at {
-					text(joined, 64, false)?;
+					profile_text(joined, 64, false)?;
 				}
 				if let Some(avatar) = &profile.avatar {
 					image_hash(avatar)?;
@@ -101,9 +89,7 @@ impl MemberDetailsSnapshot {
 		if let Some(roles) = &self.roles {
 			ids(roles.iter().map(|r| r.id.as_str()), MAX_MEMBER_ROLE_CATALOG)?;
 			for role in roles {
-				if role.color > 0xffffff {
-					return Err(Error::Invalid);
-				}
+				rgb_color(role.color)?;
 				label(&role.name, 256)?;
 			}
 		}

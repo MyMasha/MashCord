@@ -48,15 +48,15 @@ fn route(method: &Method, path: &str) -> u64 {
 
 /// The conversation a message create addresses.
 fn message_channel(method: &Method, path: &str) -> Option<model::Id> {
+	let path = path.split_once('?').map_or(path, |(path, _)| path);
 	(method == Method::POST)
 		.then(|| {
 			path.strip_prefix("/channels/")?
 				.strip_suffix("/messages")?
-				.parse()
+				.parse::<model::Id>()
 				.ok()
 		})
 		.flatten()
-		.map(model::Id)
 }
 
 impl Restrictions {

@@ -65,7 +65,11 @@ pub(crate) fn ban_reason_picker(ui: &mut egui::Ui, id_salt: &str, reason: &mut S
 					.min_size(egui::vec2(0.0, 26.0))
 					.selected(selected);
 				if ui.add(button).clicked() {
-					*reason = preset.to_owned();
+					if selected {
+						reason.clear();
+					} else {
+						*reason = preset.to_owned();
+					}
 				}
 			}
 		});
@@ -217,14 +221,20 @@ impl Moderation {
 		let error = self.error;
 		let choice = &mut target.choice;
 		let reason = &mut target.reason;
+		let destructive = !matches!(preview_action, Action::Timeout { seconds: None, .. });
+		let submitted = self.submitted;
 		let (mut confirmed, mut cancelled) = (false, false);
-		let response = crate::dialog::Dialog::new("member-moderation", title)
+		let mut dialog = crate::dialog::Dialog::new("member-moderation", title)
 			.subtitle(crate::i18n::translate(detail))
 			.width(460.0)
-			.danger()
-			.show(ctx, |d| {
-				d.content(|ui| {
-					ui.spacing_mut().item_spacing.y = 10.0;
+			.dismissable(!submitted);
+		if destructive {
+			dialog = dialog.danger();
+		}
+		let response = dialog.show(ctx, |d| {
+			d.content(|ui| {
+				ui.spacing_mut().item_spacing.y = 10.0;
+				ui.add_enabled_ui(!submitted, |ui| {
 					let options = kind.options();
 					if let Some(selected) = options.get(*choice) {
 						crate::dialog::label(ui, label);
@@ -244,16 +254,24 @@ impl Moderation {
 					if kind == Kind::Ban {
 						ban_reason_picker(ui, "member-moderation-ban-reason", reason);
 					}
-					if let Some(error) = error {
-						crate::dialog::notice(ui, crate::dialog::Level::Error, error);
-					}
 				});
-				d.footer(|ui| {
-					ui.add_enabled_ui(ready, |ui| {
-						confirmed =
-							crate::dialog::action(ui, confirm, crate::dialog::Action::Danger)
-								.clicked();
-					});
+				if let Some(error) = error {
+					crate::dialog::notice(ui, crate::dialog::Level::Error, error);
+				}
+			});
+			d.footer(|ui| {
+				let confirm_kind = if destructive {
+					crate::dialog::Action::Danger
+				} else {
+					crate::dialog::Action::Primary
+				};
+				ui.add_enabled_ui(ready, |ui| {
+					confirmed = crate::dialog::action(ui, confirm, confirm_kind).clicked();
+				});
+				if submitted {
+					ui.add(egui::Spinner::new().size(16.0));
+				}
+				ui.add_enabled_ui(!submitted, |ui| {
 					cancelled = crate::dialog::action(
 						ui,
 						"server-admin-dialog-cancel",
@@ -262,6 +280,7 @@ impl Moderation {
 					.clicked();
 				});
 			});
+		});
 		let action = kind.action(target.user.id, target.choice, Some(target.reason.clone()));
 		if confirmed && let Some(command) = state.request_server_admin(guild, action) {
 			commands.push(command);

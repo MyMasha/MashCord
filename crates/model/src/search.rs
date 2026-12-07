@@ -8,10 +8,7 @@ pub const MAX_SEARCH_BYTES: usize = 256 * 1024;
 /// the message text, so text actions on such a result need the message itself.
 pub const PREVIEW_LIMIT_NOTICE: &str = "Message exceeds preview limit - open message to read";
 pub fn valid_search_query(query: &str) -> bool {
-	!query.trim().is_empty()
-		&& query.len() <= 1024
-		&& query.chars().count() <= 256
-		&& !query.chars().any(char::is_control)
+	!query.trim().is_empty() && crate::validation::valid_text_chars(query, 256, false)
 }
 /// Bounded query tokens shared by the UI, offline demo and HTTP adapter.
 pub type SearchTerms = (String, Vec<(&'static str, String)>);
@@ -243,16 +240,13 @@ impl SearchPage {
 				h.id.0 > 0
 					&& h.channel.0 > 0
 					&& channel.is_none_or(|channel| h.channel == channel)
+					&& h.author.id.is_valid()
 					&& h.author.name.len() <= 512
 					&& crate::valid_mentions(&h.mentions)
-					&& h.attachments.len() <= crate::MAX_ATTACHMENTS
-					&& h.embeds.len() <= crate::MAX_EMBEDS
+					&& crate::valid_attachments(&h.attachments)
+					&& crate::valid_embeds(&h.embeds)
 					&& h.excerpt.len() <= 8192
-			}) && self
-			.hits
-			.iter()
-			.enumerate()
-			.all(|(i, h)| self.hits[..i].iter().all(|other| other.id != h.id))
+			}) && crate::validation::all_unique_by(&self.hits, |hit| hit.id)
 	}
 }
 
@@ -296,5 +290,73 @@ mod tests {
 		assert!(super::date_day_range("2024-+2-+5").is_err());
 		assert!(super::date_day_range("not-a-date").is_err());
 		assert!(super::search_terms("from:+123").is_err());
+	}
+
+	#[test]
+	fn search_page_validates_author_id_attachments_and_embeds() {
+		let base_hit = || super::SearchHit {
+			id: crate::Id(10),
+			channel: crate::Id(20),
+			author: crate::User {
+				kind: crate::AccountKind::Human,
+				webhook: false,
+				id: crate::Id(30),
+				name: "Alice".into(),
+				avatar: None,
+				discriminator: 0,
+				primary_guild: None,
+				cosmetics: None,
+			},
+			mentions: Vec::new(),
+			excerpt: "hello".into(),
+			attachments: Vec::new(),
+			embeds: Vec::new(),
+		};
+		let page = |hit| super::SearchPage {
+			hits: vec![hit],
+			total: 1,
+			partial: false,
+			pin_cursor: None,
+		};
+		assert!(page(base_hit()).valid(Some(crate::Id(20)), None, false));
+
+		let mut zero_author = base_hit();
+		zero_author.author.id = crate::Id(0);
+		assert!(!page(zero_author).valid(Some(crate::Id(20)), None, false));
+
+		let mut bad_attachment = base_hit();
+		bad_attachment.attachments.push(crate::Attachment {
+			id: crate::Id(1),
+			filename: "voice.ogg".into(),
+			description: None,
+			content_type: Some("audio/ogg".into()),
+			size: 512,
+			media: crate::EmbedMedia::default(),
+			spoiler: false,
+			duration_ms: Some(1_000),
+			waveform: vec![7; 512],
+		});
+		assert!(!page(bad_attachment).valid(Some(crate::Id(20)), None, false));
+
+		let mut too_many_fields = base_hit();
+		too_many_fields.embeds.push(crate::Embed {
+			kind: "rich".into(),
+			fields: (0..30)
+				.map(|index| crate::EmbedField {
+					name: format!("f{index}"),
+					value: "v".into(),
+					inline: false,
+				})
+				.collect(),
+			..crate::Embed::default()
+		});
+		assert!(!page(too_many_fields).valid(Some(crate::Id(20)), None, false));
+
+		let mut long_kind = base_hit();
+		long_kind.embeds.push(crate::Embed {
+			kind: "k".repeat(64),
+			..crate::Embed::default()
+		});
+		assert!(!page(long_kind).valid(Some(crate::Id(20)), None, false));
 	}
 }

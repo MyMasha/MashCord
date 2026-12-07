@@ -75,8 +75,8 @@ impl Captcha {
 		view.set_bounds(
 			(bounds.left() * scale).round() as i32,
 			(bounds.top() * scale).round() as i32,
-			(bounds.width() * scale).round() as u32,
-			(bounds.height() * scale).round() as u32,
+			(bounds.width().max(0.0) * scale).round() as u32,
+			(bounds.height().max(0.0) * scale).round() as u32,
 		);
 		ctx.request_repaint_after(if cfg!(target_os = "linux") {
 			Duration::from_millis(20)
@@ -111,9 +111,9 @@ fn webview_proxy(route: Option<&discord_api::proxy::ApiProxy>) -> Option<platfor
 	let Some(discord_api::proxy::ApiProxy::Url { url }) = route else {
 		return None;
 	};
-	let url = url::Url::parse(url)
-		.ok()
-		.filter(|url| url.scheme() == "http")?;
+	let url = url::Url::parse(url).ok().filter(|url| {
+		url.scheme() == "http" && url.username().is_empty() && url.password().is_none()
+	})?;
 	Some(platform::captcha::Proxy {
 		host: url.host_str()?.to_owned(),
 		port: url.port_or_known_default()?,

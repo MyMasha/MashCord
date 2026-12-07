@@ -1,8 +1,5 @@
 //! One explicit, bounded guild creation write. Gateway state remains authoritative.
-use crate::{
-	Command, State,
-	auth::{AuthState, Failure},
-};
+use crate::{Command, State, auth::Failure};
 use model::{Id, Patch};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,7 +9,10 @@ pub struct Request {
 }
 
 impl Request {
-	pub fn new(name: String, icon: Option<String>) -> Option<Self> {
+	pub fn new(name: String, mut icon: Option<String>) -> Option<Self> {
+		if let Some(uri) = &mut icon {
+			uri.shrink_to_fit();
+		}
 		let request = Self {
 			name: name.trim().to_owned(),
 			icon,
@@ -44,11 +44,7 @@ pub struct Creation {
 
 impl State {
 	pub fn create_guild(&mut self, name: String, icon: Option<String>) -> Option<Command> {
-		if self.demo
-			|| self.auth != AuthState::Authenticated
-			|| !self.gateway_connected
-			|| self.guild_creation.pending
-		{
+		if !self.is_live_online() || self.guild_creation.pending {
 			return None;
 		}
 		let request = Request::new(name, icon)?;

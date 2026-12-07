@@ -147,7 +147,9 @@ impl PlaybackFrame {
 		match (call, stream) {
 			(Some(mut samples), Some(stream)) => {
 				for (out, sample) in samples.iter_mut().zip(stream.samples) {
-					*out = (*out + sample).clamp(-1.0, 1.0);
+					let lhs = if out.is_finite() { *out } else { 0.0 };
+					let rhs = if sample.is_finite() { sample } else { 0.0 };
+					*out = (lhs + rhs).clamp(-1.0, 1.0);
 				}
 				Some(Self {
 					samples,
