@@ -96,16 +96,24 @@ pub fn emojis(bytes: &[u8]) -> Result<Emojis, DecodeError> {
 		return Err(DecodeError);
 	}
 	let m::Result::Emojis(result) = wrapped else {
-		unreachable!();
+		return Err(DecodeError);
 	};
 	Ok(result)
 }
 pub fn emoji(bytes: &[u8]) -> Result<Emoji, DecodeError> {
 	let row = emoji_model(crate::decode(bytes)?);
-	if !row.emoji.valid() {
+	let wrapped = m::Result::Emojis(Emojis {
+		items: vec![row],
+		static_limit: None,
+		animated_limit: None,
+	});
+	if !wrapped.valid() {
 		return Err(DecodeError);
 	}
-	Ok(row)
+	let m::Result::Emojis(mut emojis) = wrapped else {
+		return Err(DecodeError);
+	};
+	emojis.items.pop().ok_or(DecodeError)
 }
 #[derive(Deserialize)]
 struct StickerWire {
@@ -135,7 +143,7 @@ impl StickerWire {
 			return Err(DecodeError);
 		}
 		let m::Result::Stickers(mut stickers) = wrapped else {
-			unreachable!();
+			return Err(DecodeError);
 		};
 		stickers.items.pop().ok_or(DecodeError)
 	}
@@ -159,7 +167,7 @@ pub fn stickers(bytes: &[u8], guild: Id) -> Result<m::Stickers, DecodeError> {
 		return Err(DecodeError);
 	}
 	let m::Result::Stickers(result) = wrapped else {
-		unreachable!();
+		return Err(DecodeError);
 	};
 	Ok(result)
 }
@@ -271,7 +279,7 @@ pub fn members(bytes: &[u8], guild: Id, metadata: GuildMetadata) -> Result<Membe
 		return Err(DecodeError);
 	}
 	let m::Result::Members(result) = wrapped else {
-		unreachable!();
+		return Err(DecodeError);
 	};
 	Ok(result)
 }
@@ -296,6 +304,20 @@ pub fn query(query: &Query, now_millis: i64) -> Result<Value, DecodeError> {
 	}
 	Ok(value)
 }
+fn read_le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+	bytes
+		.get(offset..offset.checked_add(2)?)?
+		.try_into()
+		.ok()
+		.map(u16::from_le_bytes)
+}
+fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+	bytes
+		.get(offset..offset.checked_add(4)?)?
+		.try_into()
+		.ok()
+		.map(u32::from_be_bytes)
+}
 fn valid_image(bytes: &[u8], animated: bool) -> bool {
 	if bytes.is_empty() || bytes.len() > m::MAX_IMAGE_BYTES {
 		return false;
@@ -305,17 +327,13 @@ fn valid_image(bytes: &[u8], animated: bool) -> bool {
 			&& (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
 			&& bytes.last() == Some(&0x3b)
 			&& [6, 8].into_iter().all(|offset| {
-				(1..=4096).contains(&u16::from_le_bytes(
-					bytes[offset..offset + 2].try_into().unwrap(),
-				))
+				read_le_u16(bytes, offset).is_some_and(|dim| (1..=4096).contains(&dim))
 			})
 	} else {
 		bytes.len() >= 33
 			&& bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
 			&& [16, 20].into_iter().all(|offset| {
-				(1..=128).contains(&u32::from_be_bytes(
-					bytes[offset..offset + 4].try_into().unwrap(),
-				))
+				read_be_u32(bytes, offset).is_some_and(|dim| (1..=128).contains(&dim))
 			})
 	}
 }
@@ -355,16 +373,22 @@ pub fn valid_sticker_file(filename: &str, content_type: &str, bytes: &[u8]) -> b
 	{
 		return false;
 	}
-	match (content_type, filename.rsplit('.').next()) {
-		("image/png", Some("png")) => valid_sticker_png(bytes),
-		("image/gif", Some("gif")) => {
+	let Some((stem, extension)) = filename.rsplit_once('.') else {
+		return false;
+	};
+	if stem.trim_matches('.').is_empty() {
+		return false;
+	}
+	match (content_type, extension) {
+		("image/png", "png") => valid_sticker_png(bytes),
+		("image/gif", "gif") => {
 			bytes.len() >= 14
 				&& (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
-				&& u16::from_le_bytes([bytes[6], bytes[7]]) == 320
-				&& u16::from_le_bytes([bytes[8], bytes[9]]) == 320
+				&& read_le_u16(bytes, 6) == Some(320)
+				&& read_le_u16(bytes, 8) == Some(320)
 				&& bytes.last() == Some(&0x3b)
 		}
-		("application/json", Some("json")) => {
+		("application/json", "json") => {
 			let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
 				return false;
 			};
@@ -379,7 +403,8 @@ pub fn valid_sticker_file(filename: &str, content_type: &str, bytes: &[u8]) -> b
 							&& start.is_finite()
 							&& end.is_finite()
 							&& end >= start
-							&& end - start <= rate * 5.0
+							&& (end - start).is_finite()
+							&& (end - start) / rate <= 5.0
 				)
 		}
 		_ => false,
@@ -388,14 +413,16 @@ pub fn valid_sticker_file(filename: &str, content_type: &str, bytes: &[u8]) -> b
 fn valid_sticker_png(bytes: &[u8]) -> bool {
 	if bytes.len() < 45
 		|| !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
-		|| u32::from_be_bytes(bytes[16..20].try_into().unwrap()) != 320
-		|| u32::from_be_bytes(bytes[20..24].try_into().unwrap()) != 320
+		|| read_be_u32(bytes, 16) != Some(320)
+		|| read_be_u32(bytes, 20) != Some(320)
 	{
 		return false;
 	}
 	let mut offset = 8usize;
 	while offset.checked_add(12).is_some_and(|end| end <= bytes.len()) {
-		let length = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+		let Some(length) = read_be_u32(bytes, offset).map(|length| length as usize) else {
+			return false;
+		};
 		let Some(end) = offset
 			.checked_add(12)
 			.and_then(|value| value.checked_add(length))
@@ -405,7 +432,7 @@ fn valid_sticker_png(bytes: &[u8]) -> bool {
 		if end > bytes.len() {
 			return false;
 		}
-		if &bytes[offset + 4..offset + 8] == b"IEND" {
+		if bytes.get(offset + 4..offset + 8) == Some(b"IEND".as_slice()) {
 			return length == 0 && end == bytes.len();
 		}
 		offset = end;
@@ -537,5 +564,68 @@ mod sticker_tests {
 			"application/json",
 			br#"{"w":320,"h":320,"fr":60,"ip":0,"op":301}"#
 		));
+		assert!(!valid_sticker_file(
+			"wave.json",
+			"application/json",
+			br#"{"w":320,"h":320,"fr":1e308,"ip":-1e308,"op":1e308}"#
+		));
+	}
+
+	#[test]
+	fn sticker_files_require_non_empty_stem_and_dot_extension() {
+		let valid_png = png(320, 320);
+		assert!(valid_sticker_file("wave.png", "image/png", &valid_png));
+		for invalid in ["png", ".png", "..png"] {
+			assert!(
+				!valid_sticker_file(invalid, "image/png", &valid_png),
+				"invalid sticker filename {invalid:?} should be rejected"
+			);
+		}
+	}
+}
+
+#[cfg(test)]
+mod emoji_tests {
+	use super::*;
+
+	#[test]
+	fn single_emoji_rejects_oversized_uploader_heap_bytes() {
+		let ok_payload = json!({
+			"id": "4",
+			"name": "wave",
+			"managed": false,
+			"user": {
+				"id": "7",
+				"username": "uploader",
+				"collectibles": {
+					"nameplate": {
+						"asset": "nameplates/v1/",
+						"sku_id": "9",
+						"label": "bonsai"
+					}
+				}
+			}
+		});
+		let decoded = emoji(&serde_json::to_vec(&ok_payload).unwrap()).unwrap();
+		assert_eq!(decoded.uploader.as_ref().unwrap().id, Id(7));
+
+		let oversized_label = "🦀".repeat(model::MAX_COSMETIC_LABEL);
+		let oversized_payload = json!({
+			"id": "4",
+			"name": "wave",
+			"managed": false,
+			"user": {
+				"id": "7",
+				"username": "uploader",
+				"collectibles": {
+					"nameplate": {
+						"asset": "nameplates/v1/",
+						"sku_id": "9",
+						"label": oversized_label
+					}
+				}
+			}
+		});
+		assert!(emoji(&serde_json::to_vec(&oversized_payload).unwrap()).is_err());
 	}
 }

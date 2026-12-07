@@ -296,7 +296,9 @@ async fn listen<A: Applications>(
 			}, if workers.len() < MAX_CLIENTS => {
 				let stream = accepted.map_err(|_| "Game activity stopped. Turn sharing off and on to retry.")?;
 				next_accept_ipc = Instant::now() + Duration::from_secs(5);
-				let slot = claim(&mut slots);
+				let Some(slot) = claim(&mut slots) else {
+					continue;
+				};
 				let (send, user, service, invites) = (send.clone(), user.clone(), service.clone(), invite_send.clone());
 				workers.spawn(async move {
 					(slot, serve_ipc(stream, &user, send, slot, invites, &service).await)
@@ -315,7 +317,9 @@ async fn listen<A: Applications>(
 				next_accept_web = Instant::now() + Duration::from_secs(5);
 				let Ok(Some((stream, peer))) = accepted else { continue };
 				if !peer.ip().is_loopback() { continue; }
-				let slot = claim(&mut slots);
+				let Some(slot) = claim(&mut slots) else {
+					continue;
+				};
 				let (send, user, service, invites) = (send.clone(), user.clone(), service.clone(), invite_send.clone());
 				workers.spawn(async move {
 					(slot, serve_web(stream, &user, send, slot, invites, &service).await)
@@ -351,13 +355,10 @@ async fn listen<A: Applications>(
 	}
 }
 
-fn claim(slots: &mut [bool; MAX_CLIENTS]) -> usize {
-	let slot = slots
-		.iter()
-		.position(|used| !used)
-		.expect("bounded client slots");
+fn claim(slots: &mut [bool; MAX_CLIENTS]) -> Option<usize> {
+	let slot = slots.iter().position(|used| !used)?;
 	slots[slot] = true;
-	slot
+	Some(slot)
 }
 
 /// Discord's RPC WebSocket range. Every slot being taken only disables this transport.
@@ -393,7 +394,7 @@ fn publish(
 		true
 	});
 	if report.send_if_modified(|current| {
-		if *current == Ok(display.clone()) {
+		if current.as_ref().ok() == Some(&display) {
 			return false;
 		}
 		*current = Ok(display);
@@ -491,15 +492,15 @@ impl<'a, A: Applications> Session<'a, A> {
 		}
 	}
 	async fn activity(&mut self, fields: rpc::ActivityFields) -> Result<Activity, &'static str> {
-		if self.metadata.is_none() {
-			self.metadata = Some(self.service.metadata(self.application).await?);
-		}
-		let name = self
-			.metadata
-			.as_ref()
-			.expect("resolved metadata")
-			.name
-			.clone();
+		let name = match &self.metadata {
+			Some(metadata) => metadata.name.clone(),
+			None => {
+				let metadata = self.service.metadata(self.application).await?;
+				let name = metadata.name.clone();
+				self.metadata = Some(metadata);
+				name
+			}
+		};
 		let mut value = fields
 			.into_activity(self.application, name)
 			.map_err(|_| INVALID)?;
@@ -965,8 +966,8 @@ async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<(u32, V
 	stream.read_exact(&mut header[..1]).await?;
 	timeout(Duration::from_secs(5), async {
 		stream.read_exact(&mut header[1..]).await?;
-		let opcode = u32::from_le_bytes(header[..4].try_into().expect("opcode"));
-		let size = u32::from_le_bytes(header[4..].try_into().expect("size")) as usize;
+		let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+		let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
 		if size > rpc::MAX_FRAME_BYTES {
 			return Err(io::Error::new(
 				io::ErrorKind::InvalidData,

@@ -195,6 +195,7 @@ impl ScreenUi {
 			.filter(|c| c.phase != Phase::Failed)
 			.map(|c| (state.generation, c.channel, c.request));
 		if self.context.is_some() && current != self.context {
+			self.context = None;
 			self.preview = None;
 			self.open = false;
 			self.sources.clear();
@@ -208,8 +209,33 @@ impl ScreenUi {
 		if !self.open {
 			return;
 		}
+		if !self.sources.is_empty() && !egui::Popup::is_any_open(ctx) {
+			let step = ctx.input_mut(|i| {
+				if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+					1isize
+				} else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+					-1isize
+				} else {
+					0isize
+				}
+			});
+			if step != 0 {
+				let len = self.sources.len();
+				let next = match self
+					.selected
+					.and_then(|sel| self.sources.iter().position(|s| s.id == sel))
+				{
+					Some(index) if step > 0 => (index + 1) % len,
+					Some(index) => (index + len - 1) % len,
+					None if step > 0 => 0,
+					None => len - 1,
+				};
+				self.selected = Some(self.sources[next].id);
+			}
+		}
 		let mut cancel = false;
 		let mut share = false;
+		let mut double_clicked_source = false;
 		let response = crate::dialog::Dialog::new(
 			"screen-share-settings",
 			crate::i18n::translate("screen-show-share-your-screen"),
@@ -219,21 +245,39 @@ impl ScreenUi {
 		))
 		.width(520.0)
 		.show(ctx, |d| {
-			d.scroll(260.0, |ui| self.body(ui, state));
+			d.scroll(260.0, |ui| {
+				double_clicked_source = self.body(ui, state);
+			});
 			d.footer(|ui| {
+				let call_ready = state.voice.active.as_ref().is_some_and(|call| {
+					matches!(call.phase, Phase::Connected | Phase::Waiting)
+						&& state.can_stream(call.channel)
+				});
 				let allowed = !state.demo
 					&& self.supported
 					&& !self.busy && self.settings().is_some()
-					&& state.voice.active.as_ref().is_some_and(|call| {
-						matches!(call.phase, Phase::Connected | Phase::Waiting)
-							&& state.can_stream(call.channel)
-					});
+					&& call_ready;
+				let disabled_reason = if state.demo {
+					"Screen sharing is unavailable in the offline preview."
+				} else if !self.supported {
+					"Screen sharing is unavailable on this platform."
+				} else if self.busy {
+					"A screen share is already active."
+				} else if self.settings().is_none() {
+					"Choose a screen or window to share."
+				} else {
+					"Screen sharing requires a connected call and video permission."
+				};
+				if double_clicked_source && allowed {
+					share = true;
+				}
 				ui.add_enabled_ui(allowed, |ui| {
-					share = crate::dialog::action(
+					share |= crate::dialog::action(
 						ui,
 						"screen-show-share-screen",
 						crate::dialog::Action::Primary,
 					)
+					.on_disabled_hover_text(disabled_reason)
 					.clicked();
 				});
 				cancel |=
@@ -260,7 +304,8 @@ impl ScreenUi {
 	}
 
 	/// Source list, then the capture options Discord exposes without an entitlement.
-	fn body(&mut self, ui: &mut egui::Ui, state: &State) {
+	/// Returns `true` if a source row was double-clicked to start sharing immediately.
+	fn body(&mut self, ui: &mut egui::Ui, state: &State) -> bool {
 		let colors = crate::design::palette(ui);
 		ui.horizontal(|ui| {
 			ui.label(crate::design::eyebrow(
@@ -270,12 +315,15 @@ impl ScreenUi {
 			));
 			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 				if ui
-					.add_enabled_ui(!state.demo && !cfg!(target_os = "linux"), |ui| {
-						crate::design::text_action(
-							ui,
-							&crate::i18n::translate("screen-body-refresh"),
-						)
-					})
+					.add_enabled_ui(
+						!state.demo && !cfg!(target_os = "linux") && !self.refresh_requested,
+						|ui| {
+							crate::design::text_action(
+								ui,
+								&crate::i18n::translate("screen-body-refresh"),
+							)
+						},
+					)
 					.inner
 					.clicked()
 				{
@@ -288,10 +336,11 @@ impl ScreenUi {
 			});
 		});
 		ui.add_space(6.0);
-		egui::ScrollArea::vertical()
+		let double_clicked = egui::ScrollArea::vertical()
 			.id_salt("screen-sources")
 			.max_height(196.0)
-			.show(ui, |ui| self.source_list(ui));
+			.show(ui, |ui| self.source_list(ui))
+			.inner;
 		self.align_quality();
 		let (width, height, refresh) = self.geometry();
 		ui.add_space(14.0);
@@ -390,11 +439,14 @@ impl ScreenUi {
 					);
 				});
 		}
+		double_clicked
 	}
 
 	/// Selectable source rows; the caller bounds the height so options stay visible.
-	fn source_list(&mut self, ui: &mut egui::Ui) {
+	/// Returns `true` when a row is double-clicked.
+	fn source_list(&mut self, ui: &mut egui::Ui) -> bool {
 		let colors = crate::design::palette(ui);
+		let mut double_clicked = false;
 		if self.sources.is_empty() {
 			egui::Frame::new()
 				.fill(colors.base)
@@ -402,16 +454,35 @@ impl ScreenUi {
 				.inner_margin(egui::Margin::symmetric(12, 14))
 				.show(ui, |ui| {
 					ui.set_width(ui.available_width());
-					ui.add(
-						egui::Label::new(
-							egui::RichText::new(crate::i18n::translate(
-								"screen-source-list-no-screens-or-windows-are-available-yet",
-							))
-							.size(13.0)
-							.color(colors.muted),
-						)
-						.wrap(),
-					);
+					if self.refresh_requested {
+						ui.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = 8.0;
+							ui.add(egui::Spinner::new().size(16.0).color(colors.muted));
+							ui.add(
+								egui::Label::new(
+									egui::RichText::new(if self.status.is_empty() {
+										"Looking for screens and windows…"
+									} else {
+										&*self.status
+									})
+									.size(13.0)
+									.color(colors.muted),
+								)
+								.wrap(),
+							);
+						});
+					} else {
+						ui.add(
+							egui::Label::new(
+								egui::RichText::new(crate::i18n::translate(
+									"screen-source-list-no-screens-or-windows-are-available-yet",
+								))
+								.size(13.0)
+								.color(colors.muted),
+							)
+							.wrap(),
+						);
+					}
 				});
 		}
 		for source in &self.sources {
@@ -499,24 +570,29 @@ impl ScreenUi {
 			response.widget_info(|| {
 				egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, &source_name)
 			});
-			if response.clicked() {
+			if response.double_clicked() {
+				self.selected = Some(source.id);
+				double_clicked = true;
+			} else if response.clicked() {
 				self.selected = Some(source.id);
 			}
 			ui.add_space(4.0);
 		}
+		double_clicked
 	}
 }
 
 fn preferred_resolution(offered: &[Resolution]) -> Resolution {
+	let fallback = || offered.last().copied().unwrap_or(Resolution::Source);
 	if cfg!(target_os = "linux") {
 		offered
 			.iter()
 			.copied()
 			.find(|item| matches!(item, Resolution::Preset { height: 720, .. }))
-			.unwrap_or(offered[offered.len() - 1])
+			.unwrap_or_else(fallback)
 	} else {
 		// Source when the size is known, otherwise the largest preset (listed last).
-		offered[offered.len() - 1]
+		fallback()
 	}
 }
 

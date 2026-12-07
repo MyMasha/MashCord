@@ -83,7 +83,7 @@ impl State {
 	}
 	/// Tray "minimize": hides through the compositor where minimization is ignored, otherwise
 	/// restores the window first so the minimize request lands on a mapped surface.
-	#[allow(dead_code)]
+	#[cfg(target_os = "linux")]
 	pub fn minimize(&mut self, ctx: &egui::Context) {
 		if let Some(compositor) = usable(&self.compositor) {
 			// The user asked to minimize, not to hide in the tray: media treats the
@@ -100,7 +100,6 @@ impl State {
 	}
 	/// macOS Cmd+W: hides the window without the close path, so it never exits the app.
 	#[cfg(target_os = "macos")]
-	#[allow(dead_code)]
 	pub fn hide(&mut self, ctx: &egui::Context) {
 		self.hidden = true;
 		ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));

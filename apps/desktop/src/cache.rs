@@ -28,13 +28,13 @@ impl Budget {
 			return None;
 		}
 		let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-		while *used + bytes > QUEUE_BYTES {
+		while used.saturating_add(bytes) > QUEUE_BYTES {
 			if !wait {
 				return None;
 			}
 			used = self.available.wait(used).unwrap_or_else(|e| e.into_inner());
 		}
-		*used += bytes;
+		*used = used.saturating_add(bytes);
 		Some(Reservation {
 			budget: self.clone(),
 			bytes,
@@ -43,7 +43,8 @@ impl Budget {
 }
 impl Drop for Reservation {
 	fn drop(&mut self) {
-		*self.budget.used.lock().unwrap_or_else(|e| e.into_inner()) -= self.bytes;
+		let mut used = self.budget.used.lock().unwrap_or_else(|e| e.into_inner());
+		*used = used.saturating_sub(self.bytes);
 		self.budget.available.notify_one();
 	}
 }
@@ -378,61 +379,48 @@ impl Cache {
 		let budget = Arc::new(Budget::default());
 		let history = Arc::new(HistorySafety::default());
 		let worker_history = history.clone();
-		std::thread::spawn(move || {
-			let mut store = store.map_or_else(LocalStore::open_default, Ok);
-			let mut opened = std::time::Instant::now();
-			let results = Arc::new(Budget::default());
-			while let Ok((generation, account, epoch, operation, reservation)) = commands.recv() {
-				// A store that could not be opened is tried again, at most once a second, so a
-				// momentary refusal does not leave every later read and save failing until restart.
-				if matches!(store, Err(StoreError::Unavailable))
-					&& opened.elapsed() >= std::time::Duration::from_secs(1)
+		let _ = std::thread::Builder::new()
+			.name("mashcord-cache".into())
+			.spawn(move || {
+				let mut store = store.map_or_else(LocalStore::open_default, Ok);
+				let mut opened = std::time::Instant::now();
+				let results = Arc::new(Budget::default());
+				while let Ok((generation, account, epoch, operation, reservation)) = commands.recv()
 				{
-					store = LocalStore::open_default();
-					opened = std::time::Instant::now();
+					// A store that could not be opened is tried again, at most once a second, so a
+					// momentary refusal does not leave every later read and save failing until restart.
+					if matches!(store, Err(StoreError::Unavailable))
+						&& opened.elapsed() >= std::time::Duration::from_secs(1)
+					{
+						store = LocalStore::open_default();
+						opened = std::time::Instant::now();
+					}
+					let outcome = execute(&mut store, &worker_history, account, epoch, operation);
+					drop(reservation);
+					let bytes = outcome_bytes(&outcome);
+					let (outcome, reservation) = if let Some(reservation) =
+						results.reserve(bytes.saturating_add(64 * 1024), true)
+					{
+						(outcome, reservation)
+					} else if let Some(reservation) = results.reserve(64 * 1024, true) {
+						(
+							Outcome::Failed {
+								error: StoreError::Capacity,
+								message: "Stored data exceeds queue memory limit",
+								draft_restore: false,
+								history_cleanup: false,
+							},
+							reservation,
+						)
+					} else {
+						break;
+					};
+					if events.send((generation, outcome, reservation)).is_err() {
+						break;
+					}
+					ctx.request_repaint();
 				}
-				let outcome = execute(&mut store, &worker_history, account, epoch, operation);
-				drop(reservation);
-				let bytes = match &outcome {
-					Outcome::CustomFont(Ok(Some(font))) => {
-						font.bytes().len() + font.name.capacity()
-					}
-					Outcome::CustomCss(Ok(settings)) => {
-						settings.css.capacity()
-							+ settings
-								.active_theme_file
-								.as_ref()
-								.map_or(0, String::capacity)
-					}
-					Outcome::Channel { messages, .. } => message_bytes(messages),
-					Outcome::Drafts(drafts) => drafts.values().map(String::capacity).sum(),
-					Outcome::GifFavorites(favorites) => {
-						favorites.iter().map(model::Gif::bytes).sum::<usize>()
-							+ favorites.capacity() * size_of::<model::Gif>()
-					}
-					Outcome::Bookmarks(Ok(bookmarks)) => bookmarks
-						.iter()
-						.map(model::MessageBookmark::bytes)
-						.sum::<usize>(),
-					Outcome::Accounts { roster, pruned } => {
-						roster.as_ref().map_or(0, |accounts| {
-							accounts
-								.iter()
-								.map(model::SavedAccount::heap_bytes)
-								.sum::<usize>() + accounts.capacity() * size_of::<model::SavedAccount>()
-						}) + pruned.capacity() * size_of::<Id>()
-					}
-					_ => 0,
-				};
-				let reservation = results
-					.reserve(bytes + 64 * 1024, true)
-					.expect("bounded storage outcome fits queue");
-				if events.send((generation, outcome, reservation)).is_err() {
-					break;
-				}
-				ctx.request_repaint();
-			}
-		});
+			});
 		Self {
 			send,
 			receive,
@@ -442,6 +430,76 @@ impl Cache {
 	}
 }
 
+fn outcome_bytes(outcome: &Outcome) -> usize {
+	match outcome {
+		Outcome::CustomFont(Ok(Some(font))) => font.bytes().len() + font.name.capacity(),
+		Outcome::CustomCss(Ok(settings)) => {
+			settings.css.capacity()
+				+ settings
+					.active_theme_file
+					.as_ref()
+					.map_or(0, String::capacity)
+		}
+		Outcome::Channel { messages, .. } => message_bytes(messages),
+		Outcome::Drafts(drafts) => drafts.values().map(String::capacity).sum(),
+		Outcome::GifFavorites(favorites) => {
+			favorites.iter().map(model::Gif::bytes).sum::<usize>()
+				+ favorites.capacity() * size_of::<model::Gif>()
+		}
+		Outcome::MessageLogs(Ok(entries)) => {
+			entries
+				.iter()
+				.map(model::LoggedMessageEntry::bytes)
+				.sum::<usize>()
+				+ entries.capacity() * size_of::<model::LoggedMessageEntry>()
+		}
+		Outcome::Bookmarks(Ok(bookmarks)) => bookmarks
+			.iter()
+			.map(model::MessageBookmark::bytes)
+			.sum::<usize>(),
+		Outcome::Accounts { roster, pruned } => {
+			roster.as_ref().map_or(0, |accounts| {
+				accounts
+					.iter()
+					.map(model::SavedAccount::heap_bytes)
+					.sum::<usize>() + accounts.capacity() * size_of::<model::SavedAccount>()
+			}) + pruned.capacity() * size_of::<Id>()
+		}
+		_ => 0,
+	}
+}
+
+fn with_store<T>(
+	store: &mut Result<LocalStore, StoreError>,
+	f: impl FnOnce(&mut LocalStore) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+	match store {
+		Ok(store) => f(store),
+		Err(error) => Err(*error),
+	}
+}
+
+fn finish_op(
+	result: Result<Outcome, StoreError>,
+	history: &HistorySafety,
+	message: &'static str,
+	draft_restore: bool,
+	history_cleanup: bool,
+	history_unsafe: bool,
+) -> Outcome {
+	result.unwrap_or_else(|error| {
+		if history_unsafe {
+			history.fail();
+		}
+		Outcome::Failed {
+			error,
+			message,
+			draft_restore,
+			history_cleanup,
+		}
+	})
+}
+
 fn execute(
 	store: &mut Result<LocalStore, StoreError>,
 	history: &HistorySafety,
@@ -449,157 +507,6 @@ fn execute(
 	epoch: u64,
 	operation: Operation,
 ) -> Outcome {
-	// Settings completions have their own pending/error state, independent of history.
-	match &operation {
-		Operation::LoadCustomFont => {
-			return Outcome::CustomFont((|| {
-				let store = store
-					.as_ref()
-					.map_err(|_| "Could not load the saved font.")?;
-				store
-					.custom_font()
-					.map_err(|_| "Could not load the saved font.")?
-					.map(|(name, bytes)| ui::fonts::CustomFont::new(name, bytes))
-					.transpose()
-			})());
-		}
-		Operation::SaveCustomFont(font) => {
-			return Outcome::CustomFont((|| {
-				let store = store
-					.as_ref()
-					.map_err(|_| "Could not save the font. Try importing it again.")?;
-				store
-					.save_custom_font(font.as_ref().map(|font| (font.name.as_str(), font.bytes())))
-					.map_err(|_| "Could not save the font. Try again.")?;
-				Ok(font.clone())
-			})());
-		}
-		Operation::LoadCustomCss => {
-			return Outcome::CustomCss(match store {
-				Ok(store) => store.load_custom_css(),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::SaveCustomCss(settings) => {
-			return Outcome::CustomCssSaved(match store {
-				Ok(store) => store.save_custom_css(settings),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::LoadChannelPreferences => {
-			return Outcome::ChannelPreferences(match store {
-				Ok(store) => store.channel_preferences(account),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::SaveChannelPreferences(value) => {
-			return Outcome::ChannelPreferencesSaved(match store {
-				Ok(store) => store.save_channel_preferences(account, value),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::LoadAccountPresences => {
-			return Outcome::AccountPresences(match store {
-				Ok(store) => store.account_presences(),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::SaveAccountPresence(presence) => {
-			return Outcome::AccountPresenceSaved(match store {
-				Ok(store) => store.save_account_presence(account, presence),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::LoadAccounts => {
-			return Outcome::Accounts {
-				roster: match store {
-					Ok(store) => store.accounts(),
-					Err(error) => Err(*error),
-				},
-				pruned: Vec::new(),
-			};
-		}
-		Operation::SaveAccount(account) => {
-			let (roster, pruned) = match store {
-				Ok(store) => match store.save_account(account) {
-					// Report the committed pruning even when the re-read fails.
-					Ok(pruned) => (store.accounts(), pruned),
-					Err(error) => (Err(error), Vec::new()),
-				},
-				Err(error) => (Err(*error), Vec::new()),
-			};
-			return Outcome::Accounts { roster, pruned };
-		}
-		Operation::SetAccountToken {
-			account: id,
-			has_token,
-		} => {
-			return Outcome::Accounts {
-				roster: match store {
-					Ok(store) => store
-						.set_account_token(*id, *has_token)
-						.and(store.accounts()),
-					Err(error) => Err(*error),
-				},
-				pruned: Vec::new(),
-			};
-		}
-		Operation::SaveAppPreferences(value) => {
-			return Outcome::AppPreferencesSaved(match store {
-				Ok(store) => store.save_app_preferences(value),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::LoadMinimizeToTray => {
-			return Outcome::MinimizeToTray(match store {
-				Ok(store) => store.minimize_to_tray(),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::SaveMinimizeToTray(value) => {
-			return Outcome::MinimizeToTraySaved(match store {
-				Ok(store) => store.save_minimize_to_tray(*value),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::LoadGameActivity => {
-			return Outcome::GameActivity(match store {
-				Ok(store) => store.game_activity_enabled(),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::SaveGameActivity(value) => {
-			return Outcome::GameActivitySaved(match store {
-				Ok(store) => store.save_game_activity_enabled(*value),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::LoadReadingPreferences => {
-			return Outcome::ReadingPreferences(match store {
-				Ok(store) => store.reading_preferences(),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::SaveReadingPreferences(value) => {
-			return Outcome::ReadingPreferencesSaved(match store {
-				Ok(store) => store.save_reading_preferences(*value),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::LoadPowerModules => {
-			return Outcome::PowerModules(match store {
-				Ok(store) => store.load_power_modules(),
-				Err(error) => Err(*error),
-			});
-		}
-		Operation::SavePowerModules(value) => {
-			return Outcome::PowerModulesSaved(match store {
-				Ok(store) => store.save_power_modules(value),
-				Err(error) => Err(*error),
-			});
-		}
-		_ => {}
-	}
 	if matches!(
 		operation,
 		Operation::LoadChannel { .. }
@@ -609,173 +516,316 @@ fn execute(
 	{
 		return Outcome::Saved;
 	}
-	let draft_restore = matches!(operation, Operation::LoadDrafts);
-	let history_cleanup = matches!(operation, Operation::ClearHistory);
-	let history_unsafe = matches!(
-		operation,
-		Operation::DeleteMessages { .. } | Operation::ClearHistory | Operation::Forget
-	);
-	let failure_message = match &operation {
-		Operation::LoadAppearance => "Could not load saved appearance; using system theme",
-		Operation::SaveAppearance(_) | Operation::SaveThemeVariant(_) => {
-			"Could not save appearance; change exists only in this session"
+	// Single exhaustive dispatch: settings completions carry their own typed results,
+	// while account/history operations normalize failures through `finish_op`.
+	match operation {
+		Operation::LoadCustomFont => Outcome::CustomFont((|| {
+			let store = store
+				.as_ref()
+				.map_err(|_| "Could not load the saved font.")?;
+			store
+				.custom_font()
+				.map_err(|_| "Could not load the saved font.")?
+				.map(|(name, bytes)| ui::fonts::CustomFont::new(name, bytes))
+				.transpose()
+		})()),
+		Operation::SaveCustomFont(font) => Outcome::CustomFont((|| {
+			let store = store
+				.as_ref()
+				.map_err(|_| "Could not save the font. Try importing it again.")?;
+			store
+				.save_custom_font(font.as_ref().map(|font| (font.name.as_str(), font.bytes())))
+				.map_err(|_| "Could not save the font. Try again.")?;
+			Ok(font)
+		})()),
+		Operation::LoadCustomCss => Outcome::CustomCss(with_store(store, |s| s.load_custom_css())),
+		Operation::SaveCustomCss(settings) => {
+			Outcome::CustomCssSaved(with_store(store, |s| s.save_custom_css(&settings)))
 		}
-		Operation::Forget => {
-			"Could not remove local account data; history and drafts may remain on disk"
+		Operation::LoadChannelPreferences => {
+			Outcome::ChannelPreferences(with_store(store, |s| s.channel_preferences(account)))
 		}
-		Operation::ClearHistory => {
-			"Could not clear cached history; history cache disabled until restart; messages may remain on disk"
+		Operation::SaveChannelPreferences(value) => {
+			Outcome::ChannelPreferencesSaved(with_store(store, |s| {
+				s.save_channel_preferences(account, &value)
+			}))
 		}
-		Operation::DeleteMessages { .. } => {
-			"Could not remove deleted cached messages; history cache disabled until restart; messages may remain on disk"
+		Operation::LoadAccountPresences => {
+			Outcome::AccountPresences(with_store(store, |s| s.account_presences()))
 		}
-		Operation::SaveDraft { .. } => {
-			"Could not save a draft; latest text may exist only in memory"
+		Operation::SaveAccountPresence(presence) => {
+			Outcome::AccountPresenceSaved(with_store(store, |s| {
+				s.save_account_presence(account, &presence)
+			}))
 		}
-		Operation::SaveChannel { .. } | Operation::SaveChanges { .. } => {
-			"Could not save cached history"
+		Operation::LoadAccounts => Outcome::Accounts {
+			roster: with_store(store, |s| s.accounts()),
+			pruned: Vec::new(),
+		},
+		Operation::SaveAccount(account) => {
+			let (roster, pruned) = match store {
+				Ok(store) => match store.save_account(&account) {
+					// Report the committed pruning even when the re-read fails.
+					Ok(pruned) => (store.accounts(), pruned),
+					Err(error) => (Err(error), Vec::new()),
+				},
+				Err(error) => (Err(*error), Vec::new()),
+			};
+			Outcome::Accounts { roster, pruned }
 		}
-		Operation::LoadDrafts => "Could not restore drafts from local storage",
-		Operation::LoadGifFavorites => "Could not restore GIF favorites from local storage",
-		Operation::SaveGifFavorites(_) => {
-			"Could not save GIF favorites; the change exists only in this session"
+		Operation::SetAccountToken {
+			account: id,
+			has_token,
+		} => Outcome::Accounts {
+			roster: with_store(store, |s| {
+				s.set_account_token(id, has_token).and(s.accounts())
+			}),
+			pruned: Vec::new(),
+		},
+		Operation::SaveAppPreferences(value) => {
+			Outcome::AppPreferencesSaved(with_store(store, |s| s.save_app_preferences(&value)))
 		}
-		Operation::LoadMessageLogs => "Could not load saved message logs from local storage",
-		Operation::AppendMessageLogs(_) => {
-			"Could not persist message logs; latest records exist only in memory"
+		Operation::LoadMinimizeToTray => {
+			Outcome::MinimizeToTray(with_store(store, |s| s.minimize_to_tray()))
 		}
-		Operation::ClearMessageLogs => "Could not clear persisted message logs from local storage",
-		Operation::LoadBookmarks => "Could not load saved message bookmarks from local storage",
-		Operation::UpsertBookmark(_) => {
-			"Could not save message bookmark; change exists only in this session"
+		Operation::SaveMinimizeToTray(value) => {
+			Outcome::MinimizeToTraySaved(with_store(store, |s| s.save_minimize_to_tray(value)))
 		}
-		Operation::RemoveBookmark(_) => "Could not remove message bookmark from local storage",
-		Operation::LoadChannel { .. } => "Could not read cached history",
-		Operation::LoadCustomFont
-		| Operation::SaveCustomFont(_)
-		| Operation::LoadCustomCss
-		| Operation::SaveCustomCss(_)
-		| Operation::LoadAccounts
-		| Operation::SaveAccount(_)
-		| Operation::SetAccountToken { .. }
-		| Operation::LoadChannelPreferences
-		| Operation::SaveChannelPreferences(_)
-		| Operation::SaveAppPreferences(_)
-		| Operation::LoadReadingPreferences
-		| Operation::SaveReadingPreferences(_)
-		| Operation::LoadPowerModules
-		| Operation::SavePowerModules(_)
-		| Operation::LoadGameActivity
-		| Operation::SaveGameActivity(_)
-		| Operation::LoadMinimizeToTray
-		| Operation::SaveMinimizeToTray(_)
-		| Operation::LoadAccountPresences
-		| Operation::SaveAccountPresence(_) => unreachable!(),
-	};
-	let result = match store {
-		Ok(store) => match operation {
-			Operation::LoadCustomFont
-			| Operation::SaveCustomFont(_)
-			| Operation::LoadCustomCss
-			| Operation::SaveCustomCss(_)
-			| Operation::LoadAccounts
-			| Operation::SaveAccount(_)
-			| Operation::SetAccountToken { .. }
-			| Operation::LoadChannelPreferences
-			| Operation::SaveChannelPreferences(_)
-			| Operation::SaveAppPreferences(_)
-			| Operation::LoadReadingPreferences
-			| Operation::SaveReadingPreferences(_)
-			| Operation::LoadPowerModules
-			| Operation::SavePowerModules(_)
-			| Operation::LoadGameActivity
-			| Operation::SaveGameActivity(_)
-			| Operation::LoadMinimizeToTray
-			| Operation::SaveMinimizeToTray(_)
-			| Operation::LoadAccountPresences
-			| Operation::SaveAccountPresence(_) => {
-				unreachable!()
-			}
-			Operation::LoadAppearance => store
-				.appearance()
-				.and_then(|appearance| Ok(Outcome::Appearance(appearance, store.theme_variant()?))),
-			Operation::SaveAppearance(appearance) => {
-				store.save_appearance(appearance).map(|_| Outcome::Saved)
-			}
-			Operation::SaveThemeVariant(variant) => store
-				.save_theme_variant(variant.as_deref())
-				.map(|_| Outcome::Saved),
-			Operation::LoadDrafts => store.load_drafts(account).map(Outcome::Drafts),
-			Operation::LoadGifFavorites => store.gif_favorites(account).map(Outcome::GifFavorites),
-			Operation::SaveGifFavorites(favorites) => store
-				.save_gif_favorites(account, &favorites)
-				.map(|_| Outcome::Saved),
-			Operation::LoadMessageLogs => {
-				Ok(Outcome::MessageLogs(store.load_message_logs(account)))
-			}
-			Operation::AppendMessageLogs(entries) => store
-				.append_message_logs(account, &entries)
-				.map(|_| Outcome::Saved),
-			Operation::ClearMessageLogs => {
-				store.clear_message_logs(account).map(|_| Outcome::Saved)
-			}
-			Operation::LoadBookmarks => Ok(Outcome::Bookmarks(store.load_bookmarks(account))),
-			Operation::UpsertBookmark(bookmark) => store
-				.upsert_bookmark(account, &bookmark)
-				.map(|_| Outcome::Saved),
-			Operation::RemoveBookmark(message_id) => store
-				.remove_bookmark(account, message_id)
-				.map(|_| Outcome::Saved),
-			Operation::LoadChannel { channel, request } => {
-				store.load_channel(account, channel).and_then(|messages| {
+		Operation::LoadGameActivity => {
+			Outcome::GameActivity(with_store(store, |s| s.game_activity_enabled()))
+		}
+		Operation::SaveGameActivity(value) => {
+			Outcome::GameActivitySaved(with_store(store, |s| s.save_game_activity_enabled(value)))
+		}
+		Operation::LoadReadingPreferences => {
+			Outcome::ReadingPreferences(with_store(store, |s| s.reading_preferences()))
+		}
+		Operation::SaveReadingPreferences(value) => {
+			Outcome::ReadingPreferencesSaved(with_store(store, |s| {
+				s.save_reading_preferences(value)
+			}))
+		}
+		Operation::LoadPowerModules => {
+			Outcome::PowerModules(with_store(store, |s| s.load_power_modules()))
+		}
+		Operation::SavePowerModules(value) => {
+			Outcome::PowerModulesSaved(with_store(store, |s| s.save_power_modules(&value)))
+		}
+		Operation::LoadAppearance => finish_op(
+			with_store(store, |s| {
+				s.appearance()
+					.and_then(|appearance| Ok(Outcome::Appearance(appearance, s.theme_variant()?)))
+			}),
+			history,
+			"Could not load saved appearance; using system theme",
+			false,
+			false,
+			false,
+		),
+		Operation::SaveAppearance(appearance) => finish_op(
+			with_store(store, |s| {
+				s.save_appearance(appearance).map(|_| Outcome::Saved)
+			}),
+			history,
+			"Could not save appearance; change exists only in this session",
+			false,
+			false,
+			false,
+		),
+		Operation::SaveThemeVariant(variant) => finish_op(
+			with_store(store, |s| {
+				s.save_theme_variant(variant.as_deref())
+					.map(|_| Outcome::Saved)
+			}),
+			history,
+			"Could not save appearance; change exists only in this session",
+			false,
+			false,
+			false,
+		),
+		Operation::LoadDrafts => finish_op(
+			with_store(store, |s| s.load_drafts(account).map(Outcome::Drafts)),
+			history,
+			"Could not restore drafts from local storage",
+			true,
+			false,
+			false,
+		),
+		Operation::LoadGifFavorites => finish_op(
+			with_store(store, |s| {
+				s.gif_favorites(account).map(Outcome::GifFavorites)
+			}),
+			history,
+			"Could not restore GIF favorites from local storage",
+			false,
+			false,
+			false,
+		),
+		Operation::SaveGifFavorites(favorites) => finish_op(
+			with_store(store, |s| {
+				s.save_gif_favorites(account, &favorites)
+					.map(|_| Outcome::Saved)
+			}),
+			history,
+			"Could not save GIF favorites; the change exists only in this session",
+			false,
+			false,
+			false,
+		),
+		Operation::LoadMessageLogs => finish_op(
+			with_store(store, |s| {
+				s.load_message_logs(account)
+					.map(|v| Outcome::MessageLogs(Ok(v)))
+			}),
+			history,
+			"Could not load saved message logs from local storage",
+			false,
+			false,
+			false,
+		),
+		Operation::AppendMessageLogs(entries) => finish_op(
+			with_store(store, |s| {
+				s.append_message_logs(account, &entries)
+					.map(|_| Outcome::Saved)
+			}),
+			history,
+			"Could not persist message logs; latest records exist only in memory",
+			false,
+			false,
+			false,
+		),
+		Operation::ClearMessageLogs => finish_op(
+			with_store(store, |s| {
+				s.clear_message_logs(account).map(|_| Outcome::Saved)
+			}),
+			history,
+			"Could not clear persisted message logs from local storage",
+			false,
+			false,
+			false,
+		),
+		Operation::LoadBookmarks => finish_op(
+			with_store(store, |s| {
+				s.load_bookmarks(account).map(|v| Outcome::Bookmarks(Ok(v)))
+			}),
+			history,
+			"Could not load saved message bookmarks from local storage",
+			false,
+			false,
+			false,
+		),
+		Operation::UpsertBookmark(bookmark) => finish_op(
+			with_store(store, |s| {
+				s.upsert_bookmark(account, &bookmark)
+					.map(|_| Outcome::Saved)
+			}),
+			history,
+			"Could not save message bookmark; change exists only in this session",
+			false,
+			false,
+			false,
+		),
+		Operation::RemoveBookmark(message_id) => finish_op(
+			with_store(store, |s| {
+				s.remove_bookmark(account, message_id)
+					.map(|_| Outcome::Saved)
+			}),
+			history,
+			"Could not remove message bookmark from local storage",
+			false,
+			false,
+			false,
+		),
+		Operation::LoadChannel { channel, request } => finish_op(
+			with_store(store, |s| {
+				s.load_channel(account, channel).and_then(|messages| {
 					Ok(Outcome::Channel {
 						channel,
 						request,
-						start: store.history_start(account, channel, &messages)?,
+						start: s.history_start(account, channel, &messages)?,
 						messages,
 						epoch,
 					})
 				})
-			}
-			Operation::SaveDraft { channel, content } => store
-				.save_draft(account, channel, &content)
-				.map(|_| Outcome::Saved),
-			Operation::SaveChanges {
-				channel,
-				messages,
-				retained,
-				start,
-			} => store
-				.save_changes(account, channel, &messages, &retained, start)
-				.map(|_| Outcome::Saved),
-			Operation::SaveChannel {
-				channel,
-				messages,
-				start,
-			} => store
-				.save_channel(account, channel, &messages, start)
-				.map(|_| Outcome::Saved),
-			Operation::DeleteMessages { channel, ids } => store
-				.delete_messages(account, channel, &ids)
-				.map(|_| Outcome::Saved),
-			Operation::ClearHistory => store
-				.clear_history(account)
-				.map(|_| Outcome::HistoryCleared),
-			Operation::Forget => store.forget_account(account).map(|_| Outcome::Saved),
-		},
-		Err(error) => Err(*error),
-	};
-	result.unwrap_or_else(|error| {
-		if history_unsafe {
-			history.fail();
-		}
-		Outcome::Failed {
-			error,
-			message: failure_message,
-			draft_restore,
-			history_cleanup,
-		}
-	})
+			}),
+			history,
+			"Could not read cached history",
+			false,
+			false,
+			false,
+		),
+		Operation::SaveDraft { channel, content } => finish_op(
+			with_store(store, |s| {
+				s.save_draft(account, channel, &content)
+					.map(|_| Outcome::Saved)
+			}),
+			history,
+			"Could not save a draft; latest text may exist only in memory",
+			false,
+			false,
+			false,
+		),
+		Operation::SaveChanges {
+			channel,
+			messages,
+			retained,
+			start,
+		} => finish_op(
+			with_store(store, |s| {
+				s.save_changes(account, channel, &messages, &retained, start)
+					.map(|_| Outcome::Saved)
+			}),
+			history,
+			"Could not save cached history",
+			false,
+			false,
+			false,
+		),
+		Operation::SaveChannel {
+			channel,
+			messages,
+			start,
+		} => finish_op(
+			with_store(store, |s| {
+				s.save_channel(account, channel, &messages, start)
+					.map(|_| Outcome::Saved)
+			}),
+			history,
+			"Could not save cached history",
+			false,
+			false,
+			false,
+		),
+		Operation::DeleteMessages { channel, ids } => finish_op(
+			with_store(store, |s| {
+				s.delete_messages(account, channel, &ids)
+					.map(|_| Outcome::Saved)
+			}),
+			history,
+			"Could not remove deleted cached messages; history cache disabled until restart; messages may remain on disk",
+			false,
+			false,
+			true,
+		),
+		Operation::ClearHistory => finish_op(
+			with_store(store, |s| {
+				s.clear_history(account).map(|_| Outcome::HistoryCleared)
+			}),
+			history,
+			"Could not clear cached history; history cache disabled until restart; messages may remain on disk",
+			false,
+			true,
+			true,
+		),
+		Operation::Forget => finish_op(
+			with_store(store, |s| s.forget_account(account).map(|_| Outcome::Saved)),
+			history,
+			"Could not remove local account data; history and drafts may remain on disk",
+			false,
+			false,
+			true,
+		),
+	}
 }
 
 /// Offline restart check; uses only synthetic device preferences and opens no audio devices.
@@ -1442,5 +1492,67 @@ mod tests {
 				content: "still usable".into()
 			}
 		));
+	}
+
+	#[test]
+	fn load_message_logs_and_bookmarks_emit_outcome_failed_on_store_error() {
+		struct TempDir(std::path::PathBuf);
+		impl Drop for TempDir {
+			fn drop(&mut self) {
+				let _ = std::fs::remove_dir_all(&self.0);
+			}
+		}
+
+		let root = TempDir(std::env::temp_dir().join(format!(
+			"mashcord-cache-error-{}-{}",
+			std::process::id(),
+			std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		)));
+		std::fs::create_dir(&root.0).unwrap();
+		let path = root.0.join("client.sqlite3");
+		let mut store = Ok(LocalStore::open(&path).unwrap());
+
+		let drop_script = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DROP TABLE message_logs'); c.execute('DROP TABLE message_bookmarks'); c.commit(); c.close()";
+		let dropped = std::process::Command::new("sqlite3")
+			.arg(&path)
+			.arg("DROP TABLE message_logs; DROP TABLE message_bookmarks;")
+			.status()
+			.is_ok_and(|status| status.success())
+			|| std::process::Command::new("python3")
+				.args(["-c", drop_script])
+				.arg(&path)
+				.status()
+				.is_ok_and(|status| status.success())
+			|| std::process::Command::new("python")
+				.args(["-c", drop_script])
+				.arg(&path)
+				.status()
+				.is_ok_and(|status| status.success());
+		assert!(
+			dropped,
+			"expected sqlite3 or python to drop message_logs and message_bookmarks tables"
+		);
+
+		assert!(store.as_ref().unwrap().load_message_logs(Id(1)).is_err());
+		assert!(store.as_ref().unwrap().load_bookmarks(Id(1)).is_err());
+
+		let safety = HistorySafety::default();
+		assert!(
+			matches!(
+				execute(&mut store, &safety, Id(1), 0, Operation::LoadMessageLogs),
+				Outcome::Failed { .. }
+			),
+			"LoadMessageLogs store error must return Outcome::Failed"
+		);
+		assert!(
+			matches!(
+				execute(&mut store, &safety, Id(1), 0, Operation::LoadBookmarks),
+				Outcome::Failed { .. }
+			),
+			"LoadBookmarks store error must return Outcome::Failed"
+		);
 	}
 }

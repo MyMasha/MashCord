@@ -148,7 +148,7 @@ pub fn prepare_outgoing_chunks(
 /// scalar values, preferring paragraph, newline, and word boundaries while closing and reopening
 /// fenced code blocks (` ```lang ... ``` `) across split points.
 pub fn split_large_message(text: &str, max_chars: usize) -> Vec<String> {
-	if text.is_empty() || max_chars == 0 {
+	if text.trim().is_empty() || max_chars == 0 {
 		return Vec::new();
 	}
 	if text.chars().count() <= max_chars {
@@ -160,6 +160,20 @@ pub fn split_large_message(text: &str, max_chars: usize) -> Vec<String> {
 	let mut open_fence: Option<(usize, String)> = None;
 
 	while !rest.is_empty() && chunks.len() < MAX_SPLIT_CHUNKS {
+		if let Some((ticks, _)) = open_fence {
+			let (first_line, after_first) = match rest.find('\n') {
+				Some(nl) => (&rest[..nl], &rest[nl + 1..]),
+				None => (rest, ""),
+			};
+			if is_closing_fence(strip_cr(first_line), ticks) {
+				open_fence = None;
+				rest = after_first;
+				continue;
+			}
+		} else if rest.trim().is_empty() {
+			break;
+		}
+
 		let prefix = match &open_fence {
 			Some((ticks, fence_line)) => {
 				let candidate = format!("{fence_line}\n");
@@ -179,24 +193,24 @@ pub fn split_large_message(text: &str, max_chars: usize) -> Vec<String> {
 		}
 
 		if rest.chars().count() <= full_budget {
-			chunks.push(format!("{prefix}{rest}"));
+			let chunk = format!("{prefix}{rest}");
+			if !chunk.trim().is_empty() {
+				chunks.push(chunk);
+			}
 			break;
 		}
 
 		let (mut split_end, mut next_start) =
 			find_split_point(rest, full_budget, open_fence.is_some());
 		let mut after_fence = track_fence_state(open_fence.clone(), &rest[..split_end]);
-
-		// Avoid emitting an empty code block if the chunk ends right on an opening fence line.
-		if open_fence.is_none()
-			&& after_fence.is_some()
-			&& let Some(last_nl) = rest[..split_end].rfind('\n')
-			&& last_nl > 0
-			&& opening_fence_info(strip_cr(&rest[last_nl + 1..split_end])).is_some()
-		{
-			split_end = last_nl;
-			next_start = last_nl + 1;
-			after_fence = track_fence_state(None, &rest[..split_end]);
+		if open_fence.is_none() {
+			adjust_opening_fence_split(
+				rest,
+				full_budget,
+				&mut split_end,
+				&mut next_start,
+				&mut after_fence,
+			);
 		}
 
 		let chunk = if let Some((close_ticks, _)) = after_fence {
@@ -209,15 +223,14 @@ pub fn split_large_message(text: &str, max_chars: usize) -> Vec<String> {
 					split_end = new_end;
 					next_start = new_next;
 					after_fence = track_fence_state(open_fence.clone(), &rest[..split_end]);
-					if open_fence.is_none()
-						&& after_fence.is_some()
-						&& let Some(last_nl) = rest[..split_end].rfind('\n')
-						&& last_nl > 0 && opening_fence_info(strip_cr(&rest[last_nl + 1..split_end]))
-						.is_some()
-					{
-						split_end = last_nl;
-						next_start = last_nl + 1;
-						after_fence = track_fence_state(None, &rest[..split_end]);
+					if open_fence.is_none() {
+						adjust_opening_fence_split(
+							rest,
+							full_budget,
+							&mut split_end,
+							&mut next_start,
+							&mut after_fence,
+						);
 					}
 				}
 			}
@@ -235,7 +248,9 @@ pub fn split_large_message(text: &str, max_chars: usize) -> Vec<String> {
 			format!("{prefix}{}", &rest[..split_end])
 		};
 
-		chunks.push(chunk);
+		if !chunk.trim().is_empty() {
+			chunks.push(chunk);
+		}
 		open_fence = after_fence;
 		if next_start == 0 {
 			break;
@@ -719,6 +734,43 @@ fn byte_index_at_chars(text: &str, max_chars: usize) -> usize {
 		.map_or(text.len(), |(index, _)| index)
 }
 
+fn adjust_opening_fence_split(
+	rest: &str,
+	full_budget: usize,
+	split_end: &mut usize,
+	next_start: &mut usize,
+	after_fence: &mut Option<(usize, String)>,
+) {
+	let Some((ticks, _)) = after_fence.as_ref() else {
+		return;
+	};
+	let close_len = 1 + *ticks;
+	let last_line_start = rest[..*split_end].rfind('\n').map_or(0, |i| i + 1);
+	if opening_fence_info(strip_cr(&rest[last_line_start..*split_end])).is_none() {
+		return;
+	}
+	// If non-whitespace prose precedes the opening fence, defer the whole fence to the next chunk.
+	if last_line_start > 0 && !rest[..last_line_start - 1].trim().is_empty() {
+		*split_end = last_line_start - 1;
+		*next_start = last_line_start;
+		*after_fence = track_fence_state(None, &rest[..*split_end]);
+		return;
+	}
+	// Opening fence is on the first line (or preceded only by whitespace): force-split inside the
+	// following content line so we never emit an empty "```lang\n```" chunk.
+	let body_budget = full_budget.saturating_sub(close_len);
+	let header_chars = rest[..*next_start].chars().count();
+	if body_budget > header_chars && *next_start < rest.len() {
+		let (sub_end, sub_next) =
+			find_split_point(&rest[*next_start..], body_budget - header_chars, true);
+		if sub_end > 0 {
+			*split_end = *next_start + sub_end;
+			*next_start += sub_next;
+			*after_fence = track_fence_state(None, &rest[..*split_end]);
+		}
+	}
+}
+
 fn find_split_point(rest: &str, budget: usize, in_code: bool) -> (usize, usize) {
 	let hard_end = byte_index_at_chars(rest, budget);
 	if hard_end >= rest.len() {
@@ -729,19 +781,20 @@ fn find_split_point(rest: &str, budget: usize, in_code: bool) -> (usize, usize) 
 	if !in_code
 		&& let Some(pos) = window.rfind("\n\n")
 		&& pos > 0
+		&& !window[..pos].trim().is_empty()
 	{
 		return (pos, pos + 2);
 	}
 	if let Some(pos) = window.rfind('\n')
 		&& pos > 0
+		&& !window[..pos].trim().is_empty()
 	{
 		return (pos, pos + 1);
 	}
 	if let Some((pos, ch)) = window
 		.char_indices()
 		.rev()
-		.find(|&(_, ch)| ch.is_whitespace())
-		&& pos > 0
+		.find(|&(pos, ch)| ch.is_whitespace() && pos > 0 && !window[..pos].trim().is_empty())
 	{
 		return (pos, pos + ch.len_utf8());
 	}
@@ -924,5 +977,32 @@ mod tests {
 			None
 		);
 		assert_eq!(cycle_reply_target(&messages, None, ReplyCycle::Newer), None);
+	}
+
+	#[test]
+	fn split_large_message_avoids_whitespace_only_chunks_and_empty_first_line_fences() {
+		let leading_ws = format!("   \n{}", "a".repeat(2001));
+		let ws_chunks = split_large_message(&leading_ws, 2000);
+		assert!(!ws_chunks.is_empty());
+		assert!(
+			ws_chunks
+				.iter()
+				.all(|chunk| model::message_options::valid(chunk, 2000, false)),
+			"split_large_message emitted an invalid or whitespace-only chunk: {ws_chunks:?}"
+		);
+
+		let fenced = format!("```rust\n{}\n```", "x".repeat(2000));
+		let fence_chunks = split_large_message(&fenced, 2000);
+		assert!(!fence_chunks.is_empty());
+		assert!(
+			fence_chunks.iter().all(|chunk| chunk != "```rust\n```"),
+			"split_large_message must not emit an empty opening/closing fence chunk: {fence_chunks:?}"
+		);
+		assert!(
+			fence_chunks
+				.iter()
+				.all(|chunk| model::message_options::valid(chunk, 2000, false)),
+			"every fenced chunk must satisfy message length and validity bounds"
+		);
 	}
 }

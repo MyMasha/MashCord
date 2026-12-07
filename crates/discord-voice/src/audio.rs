@@ -556,7 +556,7 @@ impl Audio {
 		self.gate.opened.load(Ordering::Acquire)
 	}
 	pub fn shutdown(mut self) -> mpsc::Receiver<()> {
-		self.done.take().expect("audio owns completion")
+		self.done.take().unwrap_or_else(|| mpsc::sync_channel(0).1)
 	}
 	pub fn set_devices(&self, settings: Devices) {
 		self.settings.send_if_modified(|current| {
@@ -1208,7 +1208,7 @@ impl Capture {
 			self.media_generation = generation;
 			self.reset();
 		}
-		if !gate.capture() {
+		if channels == 0 || !gate.capture() {
 			self.reset();
 			return;
 		}
@@ -1233,6 +1233,7 @@ impl Capture {
 		}
 	}
 	fn new(rate: u32, output: rtrb::Producer<Frame>) -> Self {
+		let rate = rate.max(8_000);
 		Self {
 			media_generation: 0,
 			previous: None,
@@ -1305,6 +1306,10 @@ impl Playback {
 			self.media_generation = generation;
 			self.reset();
 		}
+		if channels == 0 {
+			data.fill(T::from_sample(0.0));
+			return;
+		}
 		if !gate.playback() {
 			self.reset();
 			data.fill(T::from_sample(0.0));
@@ -1335,6 +1340,7 @@ impl Playback {
 		reference: rtrb::Producer<Frame>,
 		recycle: rtrb::Producer<crate::Presentation>,
 	) -> Self {
+		let rate = rate.max(8_000);
 		Self {
 			media_generation: 0,
 			gaps: [0; 2],
@@ -1422,7 +1428,11 @@ impl Playback {
 		while self.phase >= 1.0 {
 			self.previous = self.next;
 			let pull_at = if self.index == 960 {
-				at.map(|(base, n)| base + Duration::from_secs_f64(n as f64 / f64::from(self.rate)))
+				at.map(|(base, n)| {
+					base + Duration::from_nanos(
+						(n as u64).saturating_mul(1_000_000_000) / u64::from(self.rate),
+					)
+				})
 			} else {
 				None
 			};

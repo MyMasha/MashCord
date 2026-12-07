@@ -17,11 +17,45 @@ impl GameMention {
 	}
 }
 
+/// Parses `<prefix><1..=20 ascii digits>>` without scanning past the maximum snowflake length.
+fn snowflake_mention_prefix(text: &str, prefix: &str, optional_bang: bool) -> Option<(Id, usize)> {
+	let rest = text.strip_prefix(prefix)?;
+	let digits = if optional_bang {
+		rest.strip_prefix('!').unwrap_or(rest)
+	} else {
+		rest
+	};
+	let end = digits
+		.as_bytes()
+		.iter()
+		.take(21)
+		.position(|&byte| byte == b'>')?;
+	let id = digits.get(..end)?.parse().ok()?;
+	Some((id, text.len() - digits.len() + end + 1))
+}
+
+fn extract_mention_ids(
+	content: &str,
+	needle: &str,
+	parse: fn(&str) -> Option<(Id, usize)>,
+) -> Vec<Id> {
+	let mut ids = Vec::new();
+	for (start, _) in content.match_indices(needle) {
+		if let Some((id, _)) = parse(&content[start..])
+			&& !ids.contains(&id)
+		{
+			if ids.len() == MAX_MENTIONS {
+				break;
+			}
+			ids.push(id);
+		}
+	}
+	ids
+}
+
 /// Unofficial application reference, distinct from user and role notifications.
 pub fn game_mention_prefix(text: &str) -> Option<(Id, usize)> {
-	let rest = text.strip_prefix("<@$")?;
-	let end = rest.find('>')?;
-	Some((rest[..end].parse().ok()?, end + 4))
+	snowflake_mention_prefix(text, "<@$", false)
 }
 
 #[cfg(test)]
@@ -59,36 +93,14 @@ pub fn valid_mentions(users: &[User]) -> bool {
 }
 /// Return one exact user mention prefix, excluding roles and mass mentions.
 pub fn user_mention_prefix(text: &str) -> Option<(Id, usize)> {
-	let rest = text.strip_prefix("<@")?;
-	let digits = rest.strip_prefix('!').unwrap_or(rest);
-	let end = digits.find('>')?;
-	if end > 20 {
-		return None;
-	}
-	Some((
-		digits[..end].parse().ok()?,
-		text.len() - digits.len() + end + 1,
-	))
+	snowflake_mention_prefix(text, "<@", true)
 }
 /// Return one exact role mention prefix with a nonzero, bounded snowflake.
 pub fn role_mention_prefix(text: &str) -> Option<(Id, usize)> {
-	let rest = text.strip_prefix("<@&")?;
-	let end = rest.find('>')?;
-	Some((rest[..end].parse().ok()?, end + 4))
+	snowflake_mention_prefix(text, "<@&", false)
 }
 pub fn mentioned_role_ids(content: &str) -> Vec<Id> {
-	let mut ids = Vec::new();
-	for (start, _) in content.match_indices("<@&") {
-		if let Some((id, _)) = role_mention_prefix(&content[start..])
-			&& !ids.contains(&id)
-		{
-			if ids.len() == MAX_MENTIONS {
-				break;
-			}
-			ids.push(id);
-		}
-	}
-	ids
+	extract_mention_ids(content, "<@&", role_mention_prefix)
 }
 /// Return one exact mass-mention prefix without matching longer words.
 pub fn mass_mention_prefix(text: &str) -> Option<usize> {
@@ -107,9 +119,7 @@ pub fn has_mass_mention(content: &str) -> bool {
 }
 /// Return one exact channel reference prefix, using the same nonzero snowflake bounds.
 pub fn channel_mention_prefix(text: &str) -> Option<(Id, usize)> {
-	let rest = text.strip_prefix("<#")?;
-	let end = rest.find('>')?;
-	Some((rest[..end].parse().ok()?, end + 3))
+	snowflake_mention_prefix(text, "<#", false)
 }
 /// Return one exact `<t:seconds[:style]>` timestamp reference: its instant, style and length.
 ///
@@ -146,47 +156,17 @@ pub fn timestamp_prefix(text: &str) -> Option<(i64, u8, usize)> {
 	Some((digits.parse().ok()?, style, end + 4))
 }
 pub fn mentioned_user_ids(content: &str) -> Vec<Id> {
-	let mut ids = Vec::new();
-	for (start, _) in content.match_indices("<@") {
-		if let Some((id, _)) = user_mention_prefix(&content[start..])
-			&& !ids.contains(&id)
-		{
-			if ids.len() == MAX_MENTIONS {
-				break;
-			}
-			ids.push(id);
-		}
-	}
-	ids
+	extract_mention_ids(content, "<@", user_mention_prefix)
 }
 /// Shared wire/cache array bound, enforced before parsing an excess item.
 pub fn deserialize_mentions<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
 	deserializer: D,
 ) -> Result<Vec<T>, D::Error> {
-	struct Visitor<T>(std::marker::PhantomData<T>);
-	impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
-		type Value = Vec<T>;
-		fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-			f.write_str("at most 100 mentioned users")
-		}
-		fn visit_seq<A: serde::de::SeqAccess<'de>>(
-			self,
-			mut sequence: A,
-		) -> Result<Self::Value, A::Error> {
-			let mut users = Vec::new();
-			for _ in 0..MAX_MENTIONS {
-				match sequence.next_element()? {
-					Some(user) => users.push(user),
-					None => return Ok(users),
-				}
-			}
-			if sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {
-				return Err(serde::de::Error::custom("mention limit"));
-			}
-			Ok(users)
-		}
-	}
-	deserializer.deserialize_seq(Visitor(std::marker::PhantomData))
+	crate::validation::deserialize_bounded_seq::<_, T, MAX_MENTIONS>(
+		deserializer,
+		"at most 100 mentioned users",
+		"mention limit",
+	)
 }
 
 #[cfg(test)]

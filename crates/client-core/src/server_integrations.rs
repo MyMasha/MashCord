@@ -29,11 +29,14 @@ impl State {
 			.iter()
 			.find(|hook| hook.id == id && hook.guild == guild)
 	}
-	pub(crate) fn integration_action_allowed(&self, guild: Id, action: &Action) -> bool {
-		let webhook_access = action.scope().map_or_else(
+	fn can_manage_webhooks_in_scope(&self, guild: Id, scope: Option<Id>) -> bool {
+		scope.map_or_else(
 			|| self.can_manage_guild_webhooks(guild),
 			|channel| self.can_manage_webhook_channel(guild, channel),
-		);
+		)
+	}
+	pub(crate) fn integration_action_allowed(&self, guild: Id, action: &Action) -> bool {
+		let webhook_access = self.can_manage_webhooks_in_scope(guild, action.scope());
 		match action {
 			Action::Load {
 				integrations,
@@ -112,12 +115,11 @@ impl State {
 	}
 	pub(crate) fn prune_integration_access(&mut self, guild: Id) {
 		let integrations = self.can_manage_guild(guild);
-		let webhooks = self.server_admin.integrations.as_ref().is_some_and(|page| {
-			page.channel.map_or_else(
-				|| self.can_manage_guild_webhooks(guild),
-				|channel| self.can_manage_webhook_channel(guild, channel),
-			)
-		});
+		let webhooks = self
+			.server_admin
+			.integrations
+			.as_ref()
+			.is_some_and(|page| self.can_manage_webhooks_in_scope(guild, page.channel));
 		if let Some(page) = &mut self.server_admin.integrations {
 			if !integrations {
 				page.integrations = None;

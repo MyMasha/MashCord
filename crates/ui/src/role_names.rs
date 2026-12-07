@@ -69,7 +69,9 @@ pub(crate) fn gradient(
 				continue;
 			}
 			let start = glyph.first_vertex as usize;
-			let vertices = &mut row.visuals.mesh.vertices[start..start + 4];
+			let Some(vertices) = row.visuals.mesh.vertices.get_mut(start..start + 4) else {
+				continue;
+			};
 			for index in 0..vertices.len() {
 				let x = vertices[index].pos.x;
 				// A glyph's top/bottom vertices share x; reuse their exact adjusted color.

@@ -7,6 +7,7 @@ use std::io::SeekFrom;
 
 const MAX_MOOV: u64 = 32 * 1024 * 1024;
 const MAX_TOP_LEVEL_BOXES: usize = 256;
+const MAX_TRAKS: usize = 32;
 const MAX_SAMPLES: usize = 1_500_000;
 const MAX_TABLE_ENTRIES: usize = MAX_SAMPLES;
 const MAX_PARAMETER_SETS: usize = 64;
@@ -126,6 +127,7 @@ fn parse_moov(moov: &[u8], length: u64) -> Result<Movie, &'static str> {
 	let mut movie_duration = 0_u64;
 	let mut video = None;
 	let mut audio = None;
+	let mut trak_count = 0_usize;
 	for (kind, body) in Boxes::new(moov) {
 		match &kind {
 			b"mvhd" => {
@@ -135,7 +137,14 @@ fn parse_moov(moov: &[u8], length: u64) -> Result<Movie, &'static str> {
 			}
 			b"mvex" => return Err(UNSUPPORTED),
 			b"trak" => {
-				if let Some(track) = parse_trak(body, length)? {
+				trak_count += 1;
+				if trak_count > MAX_TRAKS {
+					return Err(INVALID);
+				}
+				if video.is_some() && audio.is_some() {
+					continue;
+				}
+				if let Some(track) = parse_trak(body, length, video.is_none(), audio.is_none())? {
 					match track {
 						Parsed::Video(track) if video.is_none() => video = Some(track),
 						Parsed::Audio(track) if audio.is_none() => audio = Some(track),
@@ -178,7 +187,12 @@ enum Parsed {
 	Audio(AudioTrack),
 }
 
-fn parse_trak(trak: &[u8], length: u64) -> Result<Option<Parsed>, &'static str> {
+fn parse_trak(
+	trak: &[u8],
+	length: u64,
+	need_video: bool,
+	need_audio: bool,
+) -> Result<Option<Parsed>, &'static str> {
 	let mut rotation = 0;
 	let mut handler = [0_u8; 4];
 	let mut timescale = 0_u32;
@@ -217,7 +231,8 @@ fn parse_trak(trak: &[u8], length: u64) -> Result<Option<Parsed>, &'static str> 
 	};
 	let is_video = &handler == b"vide";
 	let is_audio = &handler == b"soun";
-	if !is_video && !is_audio {
+	let want_track = (is_video && need_video) || (is_audio && need_audio);
+	if !want_track {
 		return Ok(None);
 	}
 	if timescale == 0 {
@@ -369,7 +384,11 @@ fn read_entries<T>(
 	read: impl Fn(&[u8], usize) -> Result<T, &'static str>,
 ) -> Result<Vec<T>, &'static str> {
 	let count = read_u32(body, 4)? as usize;
-	if count > MAX_TABLE_ENTRIES || body.len() < 8 + count * entry_size {
+	let needed = count
+		.checked_mul(entry_size)
+		.and_then(|bytes| bytes.checked_add(8))
+		.ok_or(INVALID)?;
+	if count > MAX_TABLE_ENTRIES || body.len() < needed {
 		return Err(INVALID);
 	}
 	(0..count).map(|i| read(body, 8 + i * entry_size)).collect()
@@ -382,6 +401,48 @@ fn build_samples(tables: &Tables<'_>, length: u64) -> Result<Vec<SampleEntry>, &
 		Sizes::Table(sizes) => sizes.len(),
 	};
 	if count == 0 || count > MAX_SAMPLES || tables.chunks.is_empty() || tables.stsc.is_empty() {
+		return Err(INVALID);
+	}
+	if let Sizes::Fixed(fixed, _) = tables.sizes
+		&& (fixed == 0
+			|| fixed as usize > MAX_BYTES
+			|| u64::from(fixed)
+				.checked_mul(count as u64)
+				.is_none_or(|total| total > length))
+	{
+		return Err(INVALID);
+	}
+	let chunks_len = u32::try_from(tables.chunks.len()).map_err(|_| INVALID)?;
+	let chunks_end = chunks_len.checked_add(1).ok_or(INVALID)?;
+	let mut stsc_capacity = 0_u64;
+	for (run, &(first_chunk, per_chunk)) in tables.stsc.iter().enumerate() {
+		let next_first = tables.stsc.get(run + 1).map_or(chunks_end, |next| next.0);
+		if first_chunk == 0
+			|| next_first <= first_chunk
+			|| first_chunk > chunks_len
+			|| per_chunk == 0
+		{
+			return Err(INVALID);
+		}
+		let available_end = next_first.min(chunks_end);
+		let run_chunks = u64::from(available_end - first_chunk);
+		stsc_capacity =
+			stsc_capacity.saturating_add(run_chunks.saturating_mul(u64::from(per_chunk)));
+		if stsc_capacity >= count as u64 {
+			break;
+		}
+		if available_end < next_first {
+			return Err(INVALID);
+		}
+	}
+	if stsc_capacity < count as u64 {
+		return Err(INVALID);
+	}
+	let stts_count = tables
+		.stts
+		.iter()
+		.fold(0_u64, |acc, &(run, _)| acc.saturating_add(u64::from(run)));
+	if stts_count < count as u64 {
 		return Err(INVALID);
 	}
 	let size_of = |index: usize| -> Result<u32, &'static str> {
@@ -559,13 +620,15 @@ fn read_parameter_sets(
 ) -> Result<usize, &'static str> {
 	for _ in 0..count {
 		let len = usize::from(read_u16(bytes, at)?);
-		let set = bytes.get(at + 2..at + 2 + len).ok_or(INVALID)?;
+		let start = at.checked_add(2).ok_or(INVALID)?;
+		let end = start.checked_add(len).ok_or(INVALID)?;
+		let set = bytes.get(start..end).ok_or(INVALID)?;
 		if set.is_empty() || set.len() > MAX_PARAMETER_SET_BYTES || out.len() == MAX_PARAMETER_SETS
 		{
 			return Err(INVALID);
 		}
 		out.push(set.to_vec());
-		at += 2 + len;
+		at = end;
 	}
 	Ok(at)
 }
@@ -617,22 +680,29 @@ fn parse_esds(esds: &[u8]) -> Result<Vec<u8>, &'static str> {
 		.checked_add(size)
 		.filter(|end| *end <= esds.len())
 		.ok_or(INVALID)?;
-	let flags = *esds.get(at + 2).ok_or(INVALID)?;
-	at += 3;
+	let es = esds.get(at..end).ok_or(INVALID)?;
+	let flags = *es.get(2).ok_or(INVALID)?;
+	let mut pos = 3;
 	if flags & 0x80 != 0 {
-		at += 2;
+		pos += 2;
 	}
 	if flags & 0x40 != 0 {
-		at += 1 + usize::from(*esds.get(at).ok_or(INVALID)?);
+		pos += 1 + usize::from(*es.get(pos).ok_or(INVALID)?);
 	}
 	if flags & 0x20 != 0 {
-		at += 2;
+		pos += 2;
 	}
-	while at < end {
-		let (tag, size, header) = descriptor(esds, at)?;
-		at += header;
-		let next = at.checked_add(size).filter(|&n| n <= end).ok_or(INVALID)?;
-		let body = esds.get(at..next).ok_or(INVALID)?;
+	if pos > es.len() {
+		return Err(INVALID);
+	}
+	while pos < es.len() {
+		let (tag, size, header) = descriptor(es, pos)?;
+		pos += header;
+		let next = pos
+			.checked_add(size)
+			.filter(|&n| n <= es.len())
+			.ok_or(INVALID)?;
+		let body = es.get(pos..next).ok_or(INVALID)?;
 		if tag == 0x04 {
 			let object_type = *body.first().ok_or(INVALID)?;
 			// 0x40 MPEG-4 Audio, 0x66-0x68 MPEG-2 AAC profiles.
@@ -658,7 +728,7 @@ fn parse_esds(esds: &[u8]) -> Result<Vec<u8>, &'static str> {
 			}
 			return Err(UNSUPPORTED);
 		}
-		at = next;
+		pos = next;
 	}
 	Err(UNSUPPORTED)
 }
@@ -726,7 +796,9 @@ impl BitWriter {
 				self.bytes.push(0);
 			}
 			let bit = ((value >> shift) & 1) as u8;
-			*self.bytes.last_mut().expect("byte pushed") |= bit << (7 - self.length % 8);
+			if let Some(last) = self.bytes.last_mut() {
+				*last |= bit << (7 - self.length % 8);
+			}
 			self.length += 1;
 		}
 	}
@@ -819,22 +891,25 @@ fn find_box<'a>(bytes: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
 }
 
 fn read_u16(bytes: &[u8], at: usize) -> Result<u16, &'static str> {
+	let end = at.checked_add(2).ok_or(INVALID)?;
 	bytes
-		.get(at..at + 2)
+		.get(at..end)
 		.and_then(|b| b.try_into().ok())
 		.map(u16::from_be_bytes)
 		.ok_or(INVALID)
 }
 fn read_u32(bytes: &[u8], at: usize) -> Result<u32, &'static str> {
+	let end = at.checked_add(4).ok_or(INVALID)?;
 	bytes
-		.get(at..at + 4)
+		.get(at..end)
 		.and_then(|b| b.try_into().ok())
 		.map(u32::from_be_bytes)
 		.ok_or(INVALID)
 }
 fn read_u64(bytes: &[u8], at: usize) -> Result<u64, &'static str> {
+	let end = at.checked_add(8).ok_or(INVALID)?;
 	bytes
-		.get(at..at + 8)
+		.get(at..end)
 		.and_then(|b| b.try_into().ok())
 		.map(u64::from_be_bytes)
 		.ok_or(INVALID)
@@ -917,5 +992,85 @@ mod tests {
 		assert!(parse(&mut truncated, 64).is_err());
 		let mut junk = std::io::Cursor::new(vec![0_u8; 64]);
 		assert!(parse(&mut junk, 64).is_err());
+	}
+
+	#[test]
+	fn parse_moov_rejects_excess_trak_boxes() {
+		fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+			let size = u32::try_from(8 + body.len()).unwrap();
+			let mut out = Vec::with_capacity(size as usize);
+			out.extend_from_slice(&size.to_be_bytes());
+			out.extend_from_slice(kind);
+			out.extend_from_slice(body);
+			out
+		}
+		fn build_mp4(trak_count: usize) -> Vec<u8> {
+			let mut mvhd_body = [0_u8; 20];
+			mvhd_body[12..16].copy_from_slice(&1000_u32.to_be_bytes());
+			mvhd_body[16..20].copy_from_slice(&1000_u32.to_be_bytes());
+			let mut hdlr_body = [0_u8; 12];
+			hdlr_body[8..12].copy_from_slice(b"vide");
+			let avcc = mp4_box(
+				b"avcC",
+				&[
+					1, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0x00, 0x01, 0x67, 0x01, 0x00, 0x01, 0x68,
+				],
+			);
+			let mut avc1_body = vec![0_u8; 78];
+			avc1_body[24..26].copy_from_slice(&320_u16.to_be_bytes());
+			avc1_body[26..28].copy_from_slice(&180_u16.to_be_bytes());
+			avc1_body.extend_from_slice(&avcc);
+			let mut stsd_body = Vec::new();
+			stsd_body.extend_from_slice(&0_u32.to_be_bytes());
+			stsd_body.extend_from_slice(&1_u32.to_be_bytes());
+			stsd_body.extend_from_slice(&mp4_box(b"avc1", &avc1_body));
+			let mut stts_body = Vec::new();
+			stts_body.extend_from_slice(&0_u32.to_be_bytes());
+			stts_body.extend_from_slice(&1_u32.to_be_bytes());
+			stts_body.extend_from_slice(&1_u32.to_be_bytes());
+			stts_body.extend_from_slice(&1000_u32.to_be_bytes());
+			let mut stsc_body = Vec::new();
+			stsc_body.extend_from_slice(&0_u32.to_be_bytes());
+			stsc_body.extend_from_slice(&1_u32.to_be_bytes());
+			stsc_body.extend_from_slice(&1_u32.to_be_bytes());
+			stsc_body.extend_from_slice(&1_u32.to_be_bytes());
+			stsc_body.extend_from_slice(&1_u32.to_be_bytes());
+			let mut stsz_body = Vec::new();
+			stsz_body.extend_from_slice(&0_u32.to_be_bytes());
+			stsz_body.extend_from_slice(&4_u32.to_be_bytes());
+			stsz_body.extend_from_slice(&1_u32.to_be_bytes());
+			let mut stco_body = Vec::new();
+			stco_body.extend_from_slice(&0_u32.to_be_bytes());
+			stco_body.extend_from_slice(&1_u32.to_be_bytes());
+			stco_body.extend_from_slice(&24_u32.to_be_bytes());
+			let mut stbl_body = Vec::new();
+			stbl_body.extend_from_slice(&mp4_box(b"stsd", &stsd_body));
+			stbl_body.extend_from_slice(&mp4_box(b"stts", &stts_body));
+			stbl_body.extend_from_slice(&mp4_box(b"stsc", &stsc_body));
+			stbl_body.extend_from_slice(&mp4_box(b"stsz", &stsz_body));
+			stbl_body.extend_from_slice(&mp4_box(b"stco", &stco_body));
+			let minf = mp4_box(b"minf", &mp4_box(b"stbl", &stbl_body));
+			let mut mdia_body = Vec::new();
+			mdia_body.extend_from_slice(&mp4_box(b"mdhd", &mvhd_body));
+			mdia_body.extend_from_slice(&mp4_box(b"hdlr", &hdlr_body));
+			mdia_body.extend_from_slice(&minf);
+			let trak = mp4_box(b"trak", &mp4_box(b"mdia", &mdia_body));
+			let mut moov_body = mp4_box(b"mvhd", &mvhd_body);
+			for _ in 0..trak_count {
+				moov_body.extend_from_slice(&trak);
+			}
+			let mut mp4 = mp4_box(b"ftyp", b"isom\0\0\0\0");
+			mp4.extend_from_slice(&mp4_box(b"mdat", &[0_u8; 4]));
+			mp4.extend_from_slice(&mp4_box(b"moov", &moov_body));
+			mp4
+		}
+
+		let single = build_mp4(1);
+		let mut single_cursor = std::io::Cursor::new(&single);
+		assert!(parse(&mut single_cursor, single.len() as u64).is_ok());
+
+		let excess = build_mp4(65);
+		let mut excess_cursor = std::io::Cursor::new(&excess);
+		assert!(parse(&mut excess_cursor, excess.len() as u64).is_err());
 	}
 }

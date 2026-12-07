@@ -52,6 +52,10 @@ struct State {
 	cookies: Vec<Cookie>,
 	/// The persistent cookies as the file last held them.
 	saved: Vec<Cookie>,
+	/// Monotonic generation incremented whenever persistent device state changes.
+	dirty_generation: u64,
+	/// Last generation flushed to disk.
+	saved_generation: u64,
 }
 
 /// The process's one device; every REST client shares it, so a proxy change keeps it.
@@ -71,10 +75,21 @@ pub(crate) struct Device {
 /// Loads the device saved in `file` and saves it there from now on. A missing, oversized
 /// or unreadable file starts a new device.
 pub fn keep_in(file: PathBuf) {
-	let saved = std::fs::metadata(&file)
+	let saved = std::fs::File::open(&file)
 		.ok()
-		.filter(|meta| meta.len() <= MAX_FILE_BYTES)
-		.and_then(|_| std::fs::read(&file).ok())
+		.and_then(|handle| {
+			let meta = handle.metadata().ok()?;
+			if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+				return None;
+			}
+			let mut bytes = Vec::with_capacity(meta.len().min(MAX_FILE_BYTES) as usize);
+			std::io::Read::read_to_end(
+				&mut std::io::Read::take(handle, MAX_FILE_BYTES + 1),
+				&mut bytes,
+			)
+			.ok()?;
+			(bytes.len() as u64 <= MAX_FILE_BYTES).then_some(bytes)
+		})
 		.and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
 		.unwrap_or_default();
 	if let Some(installation) = &saved.installation {
@@ -91,40 +106,58 @@ pub fn keep_in(file: PathBuf) {
 		.take(MAX_COOKIES)
 		.collect();
 	state.saved = state.cookies.clone();
+	state.saved_generation = state.dirty_generation;
 	state.file = Some(file);
 }
 
 /// Keeps the installation ID Discord issued and saves it with the device.
 pub(crate) fn set_installation(id: &str) {
 	if client_core::fingerprint::set_installation_id(id) {
-		store().save();
+		let device = store();
+		if let Ok(mut state) = device.state.lock() {
+			state.dirty_generation += 1;
+		}
+		device.save();
 	}
 }
 
 impl Device {
 	/// Saves the persistent cookies and the installation ID. The snapshot is taken under the
-	/// cookie lock and written outside it.
+	/// cookie lock and written outside it; any mutation arriving mid-write is flushed before
+	/// releasing the writer lock.
 	fn save(&self) {
 		let Ok(_writing) = self.writing.lock() else {
 			return;
 		};
-		let (file, cookies) = {
-			let Ok(state) = self.state.lock() else {
+		loop {
+			let (file, cookies, generation) = {
+				let Ok(state) = self.state.lock() else {
+					return;
+				};
+				if state.saved_generation >= state.dirty_generation {
+					return;
+				}
+				let Some(file) = state.file.clone() else {
+					return;
+				};
+				(
+					file,
+					persistent(&state.cookies).cloned().collect(),
+					state.dirty_generation,
+				)
+			};
+			let saved = Saved {
+				installation: client_core::fingerprint::installation_id(),
+				cookies,
+			};
+			if !write_private(&file, &saved) {
+				return;
+			}
+			let Ok(mut state) = self.state.lock() else {
 				return;
 			};
-			let Some(file) = state.file.clone() else {
-				return;
-			};
-			(file, persistent(&state.cookies).cloned().collect())
-		};
-		let saved = Saved {
-			installation: client_core::fingerprint::installation_id(),
-			cookies,
-		};
-		if write_private(&file, &saved)
-			&& let Ok(mut state) = self.state.lock()
-		{
 			state.saved = saved.cookies;
+			state.saved_generation = generation;
 		}
 	}
 }
@@ -137,6 +170,7 @@ impl CookieStore for Device {
 		let Ok(mut state) = self.state.lock() else {
 			return;
 		};
+		let before: Vec<Cookie> = persistent(&state.cookies).cloned().collect();
 		let now = unix_now();
 		state
 			.cookies
@@ -206,9 +240,12 @@ impl CookieStore for Device {
 			}
 			state.cookies.push(entry);
 		}
-		let stale = state.file.is_some() && stale(&state.saved, &state.cookies);
+		if stale(&before, &state.cookies) || stale(&state.saved, &state.cookies) {
+			state.dirty_generation += 1;
+		}
+		let should_save = state.file.is_some() && state.saved_generation < state.dirty_generation;
 		drop(state);
-		if stale {
+		if should_save {
 			self.save();
 		}
 	}

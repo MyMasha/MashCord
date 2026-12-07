@@ -431,7 +431,8 @@ fn read_emoji(path: &Path, cancelled: &AtomicBool) -> Result<EmojiPrepared, &'st
 				return Err("Choose a smaller GIF animation");
 			}
 			if preview.is_none() {
-				let pixels = image::imageops::thumbnail(&frame, 128, 128);
+				let (width, height) = ui::fit_edge(frame.width(), frame.height(), 128);
+				let pixels = image::imageops::thumbnail(&frame, width, height);
 				preview = Some(rgba_preview(&pixels));
 			}
 		}
@@ -526,11 +527,9 @@ fn decode_png(
 	} else {
 		image.view(0, 0, image.width(), image.height())
 	};
-	let image = image::DynamicImage::ImageRgba8(image::imageops::thumbnail(
-		&*crop,
-		crop.width().min(output_edge.clamp(1, 512)),
-		crop.height().min(output_edge.clamp(1, 512)),
-	));
+	let max_edge = output_edge.clamp(1, 512);
+	let (width, height) = ui::fit_edge(crop.width(), crop.height(), max_edge);
+	let image = image::DynamicImage::ImageRgba8(image::imageops::thumbnail(&*crop, width, height));
 	let mut png = Cursor::new(Vec::new());
 	image
 		.write_to(&mut png, image::ImageFormat::Png)
@@ -661,5 +660,19 @@ mod tests {
 			let _ = std::fs::remove_file(&link);
 			let _ = std::fs::remove_file(&target);
 		}
+	}
+
+	#[test]
+	fn non_square_emoji_preserves_aspect_ratio() {
+		let mut png_512x128 = Cursor::new(Vec::new());
+		image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+			512,
+			128,
+			image::Rgba([0, 180, 255, 255]),
+		))
+		.write_to(&mut png_512x128, image::ImageFormat::Png)
+		.unwrap();
+		let (_, preview) = decode_image(png_512x128.get_ref(), 128, false).unwrap();
+		assert_eq!(preview.resolution(), [128, 32]);
 	}
 }

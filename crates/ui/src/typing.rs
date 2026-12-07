@@ -138,7 +138,7 @@ const DOT_PERIOD: f64 = 1.2;
 
 /// Whether the indicator has anything to say for this conversation right now.
 pub(super) fn active(state: &State, channel: Id, now: Instant) -> bool {
-	segments(state, channel, now).is_some()
+	state.selected == Some(channel) && state.typing_users(now).next().is_some()
 }
 
 /// Paints the indicator into `rect`, which the timeline reserves above the composer.
@@ -282,11 +282,13 @@ pub(crate) fn slowmode_overlay(
 	}
 	let colors = crate::design::palette(ui);
 	let remaining = state.slowmode_remaining(channel, now);
-	let notice = crate::i18n::translate("slowmode-enabled");
-	let text = remaining.map_or_else(|| notice.clone(), slowmode_countdown);
-	let galley =
-		ui.painter()
-			.layout_no_wrap(text.clone(), egui::FontId::proportional(12.5), colors.muted);
+	let text = remaining.map_or_else(
+		|| crate::i18n::translate("slowmode-enabled"),
+		slowmode_countdown,
+	);
+	let galley = ui
+		.painter()
+		.layout_no_wrap(text, egui::FontId::proportional(12.5), colors.muted);
 	let width = (galley.size().x + GAP + CLOCK).min(rect.width());
 	let area = egui::Rect::from_min_max(egui::pos2(rect.right() - width, rect.top()), rect.max);
 	let response = ui.interact(
@@ -294,6 +296,7 @@ pub(crate) fn slowmode_overlay(
 		ui.make_persistent_id("slowmode-indicator"),
 		egui::Sense::hover(),
 	);
+	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &galley.job.text));
 	let painter = ui.painter_at(area);
 	painter.galley(
 		egui::pos2(area.left(), area.center().y - galley.size().y / 2.0),
@@ -305,9 +308,10 @@ pub(crate) fn slowmode_overlay(
 	painter.circle_stroke(center, CLOCK / 2.0 - 0.75, stroke);
 	painter.line_segment([center, center - egui::vec2(0.0, 3.5)], stroke);
 	painter.line_segment([center, center + egui::vec2(2.6, 0.0)], stroke);
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
 	if let Some(left) = remaining {
-		crate::icons::immediate_tooltip(response, &notice);
+		crate::icons::immediate_tooltip_with(response, || {
+			crate::i18n::translate("slowmode-enabled")
+		});
 		// One frame per shown second, and one as the wait ends.
 		ui.ctx()
 			.request_repaint_after(std::time::Duration::from_nanos(

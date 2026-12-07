@@ -166,6 +166,11 @@ impl Echo {
 				self.processor
 					.process_capture_f32(&[chunk], &mut [&mut output])
 					.map_err(|_| "Microphone processing failed")?;
+				for sample in &mut output {
+					if !sample.is_finite() {
+						*sample = 0.0;
+					}
+				}
 			}
 			if let Some(suppressor) = &mut self.suppressor {
 				let start = time_noise.then(Instant::now);

@@ -176,6 +176,13 @@ mod win {
 				});
 		}
 	}
+
+	impl Drop for Event {
+		fn drop(&mut self) {
+			// SAFETY: Event exclusively owns this kernel handle.
+			let _ = unsafe { CloseHandle(self.0) };
+		}
+	}
 }
 
 #[cfg(target_os = "linux")]
@@ -183,7 +190,7 @@ mod linux {
 	use std::{
 		io::ErrorKind,
 		os::unix::{
-			fs::MetadataExt,
+			fs::{FileTypeExt, MetadataExt, PermissionsExt},
 			net::{UnixListener, UnixStream},
 		},
 		path::{Path, PathBuf},
@@ -221,6 +228,7 @@ mod linux {
 	pub fn claim(path: &Path) -> Option<Option<(UnixListener, Socket)>> {
 		let bind = || {
 			let listener = UnixListener::bind(path)?;
+			let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
 			let inode = inode(path).ok_or(ErrorKind::NotFound)?;
 			let path = path.to_owned();
 			Ok::<_, std::io::Error>((listener, Socket { path, inode }))
@@ -228,12 +236,22 @@ mod linux {
 		match bind() {
 			Ok(claim) => Some(Some(claim)),
 			Err(error) if error.kind() == ErrorKind::AddrInUse => {
-				if UnixStream::connect(path).is_ok() {
-					return None;
+				let Ok(meta) = std::fs::symlink_metadata(path) else {
+					return Some(None);
+				};
+				// Never connect to or unlink regular files, symlinks, or another user's socket.
+				if !meta.file_type().is_socket() || meta.uid() != crate::effective_uid() {
+					return Some(None);
 				}
-				// A crashed instance left its socket behind.
-				let _ = std::fs::remove_file(path);
-				Some(bind().ok())
+				match UnixStream::connect(path) {
+					Ok(_) => None,
+					// A crashed instance left its socket behind.
+					Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+						let _ = std::fs::remove_file(path);
+						Some(bind().ok())
+					}
+					Err(_) => Some(None),
+				}
 			}
 			Err(_) => Some(None),
 		}
@@ -245,8 +263,14 @@ mod linux {
 			.spawn(move || {
 				// Connections carry no data; accepting one is the request.
 				for stream in listener.incoming() {
-					if stream.is_ok() {
-						request();
+					match stream {
+						Ok(_) => request(),
+						Err(error)
+							if matches!(
+								error.kind(),
+								ErrorKind::Interrupted | ErrorKind::WouldBlock
+							) => {}
+						Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
 					}
 				}
 			});
@@ -276,6 +300,36 @@ mod linux {
 			current.remove();
 			assert!(claim(&path).is_none());
 			std::fs::remove_dir_all(&root).unwrap();
+		}
+
+		#[test]
+		fn claim_does_not_unlink_regular_file() {
+			let root = tempfile::tempdir().unwrap();
+			let regular_file_path = root.path().join("instance.sock");
+			std::fs::write(&regular_file_path, b"precious").unwrap();
+			let outcome = claim(&regular_file_path);
+			assert!(
+				regular_file_path.is_file(),
+				"claim must not unlink or replace a regular file"
+			);
+			assert_eq!(std::fs::read(&regular_file_path).unwrap(), b"precious");
+			assert!(matches!(outcome, Some(None)));
+		}
+
+		#[test]
+		fn claim_does_not_unlink_live_non_stream_socket() {
+			let root = tempfile::tempdir().unwrap();
+			let path = root.path().join("instance.sock");
+			let datagram = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+			let before = inode(&path).unwrap();
+			let outcome = claim(&path);
+			assert_eq!(
+				inode(&path),
+				Some(before),
+				"claim must not unlink a live non-stream socket"
+			);
+			assert!(matches!(outcome, Some(None)));
+			drop(datagram);
 		}
 	}
 }

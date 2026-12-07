@@ -168,6 +168,165 @@ impl Drop for AbortTask {
 		self.0.abort();
 	}
 }
+/// Shared transport/termination handles for abortable per-command async workers.
+struct TaskContext<F> {
+	api: Arc<DiscordApi>,
+	emit: Arc<F>,
+	finished: watch::Sender<Option<Failure>>,
+	wake: egui::Context,
+}
+impl<F> Clone for TaskContext<F> {
+	fn clone(&self) -> Self {
+		Self {
+			api: self.api.clone(),
+			emit: self.emit.clone(),
+			finished: self.finished.clone(),
+			wake: self.wake.clone(),
+		}
+	}
+}
+impl<F: Fn(Event) -> Result<(), Failure> + Send + Sync + 'static> TaskContext<F> {
+	fn stop_session(&self, failure: Failure) {
+		self.api.stop_with(failure);
+		publish_terminal(&self.finished, self.api.stop_reason().unwrap_or(failure));
+		self.wake.request_repaint();
+	}
+	/// Emits `event` and terminates the session on a session-ending result or closed/full queue,
+	/// preferring the root-cause protocol/auth failure over a secondary queue-capacity error.
+	fn finish_event(&self, event: Event, session_failure: fn(&Event) -> Option<Failure>) {
+		let failure = session_failure(&event);
+		let emit_err = (self.emit)(event).err();
+		if let Some(error) = failure.or(emit_err) {
+			self.stop_session(error);
+		} else {
+			self.wake.request_repaint();
+		}
+	}
+	fn replace_command(
+		&self,
+		slot: &mut Option<AbortTask>,
+		command: Command,
+		session_failure: fn(&Event) -> Option<Failure>,
+	) {
+		drop(slot.take());
+		let ctx = self.clone();
+		*slot = Some(AbortTask(tokio::spawn(async move {
+			let event = ctx.api.execute(command).await;
+			ctx.finish_event(event, session_failure);
+		})));
+	}
+}
+fn write_session_failure(event: &Event) -> Option<Failure> {
+	let failure = match event {
+		Event::TypingSent(Err(f)) | Event::ProfileEdited { result: Err(f), .. }
+			if *f != Failure::Capacity =>
+		{
+			*f
+		}
+		Event::Interaction(client_core::interactions::Event::Submitted {
+			result: Err(f), ..
+		})
+		| Event::MessagingPermissions { result: Err(f), .. }
+		| Event::ChannelAction(client_core::channel_actions::Event::Finished {
+			result: Err(f),
+			..
+		})
+		| Event::ChannelList(client_core::channel_list::Event::Written {
+			result: Err(f), ..
+		})
+		| Event::ServerAdmin(client_core::server_admin::Event { result: Err(f), .. })
+		| Event::ServerSettings(client_core::server_settings::Event { result: Err(f), .. })
+		| Event::Onboarding(
+			client_core::onboarding::Event::Loaded { result: Err(f), .. }
+			| client_core::onboarding::Event::Submitted { result: Err(f), .. },
+		)
+		| Event::Failure(f)
+		| Event::Edited { result: Err(f), .. }
+		| Event::Pinned { result: Err(f), .. }
+		| Event::GuildFolders { result: Err(f), .. }
+		| Event::JoinInvite { result: Err(f), .. }
+		| Event::GuildCreated { result: Err(f), .. }
+		| Event::PostCreated { result: Err(f), .. }
+		| Event::BadgeSettings { result: Err(f), .. }
+		| Event::SendResult { result: Err(f), .. }
+		| Event::Polls(client_core::polls::Event::Result { result: Err(f), .. })
+		| Event::UserAction(
+			client_core::user_actions::Event::Written { result: Err(f), .. }
+			| client_core::user_actions::Event::DmOpened { result: Err(f), .. }
+			| client_core::user_actions::Event::GroupCreated { result: Err(f), .. },
+		)
+		| Event::ServerAction(
+			client_core::server_actions::Event::Written { result: Err(f), .. }
+			| client_core::server_actions::Event::InviteSent { result: Err(f), .. },
+		)
+		| Event::GroupAction(client_core::group_actions::Event::Written {
+			result: Err(f), ..
+		})
+		| Event::Reactions(client_core::reactions::Event::Written { result: Err(f), .. })
+		| Event::ReadState(
+			client_core::read_state::Event::Result { result: Err(f), .. }
+			| client_core::read_state::Event::GuildAck { result: Err(f), .. }
+			| client_core::read_state::Event::AllAck { result: Err(f), .. },
+		) => *f,
+		_ => return None,
+	};
+	failure.ends_session().then_some(failure)
+}
+fn read_session_failure(event: &Event) -> Option<Failure> {
+	match event {
+		Event::StreamPreview { .. } => stream_preview_session_failure(event),
+		Event::GifFavorites { result: Err(f), .. }
+		| Event::EmojiFrecency { result: Err(f), .. }
+		| Event::ApplicationCommands { result: Err(f), .. }
+		| Event::StickerPacks(Err(f))
+		| Event::Sticker { result: Err(f), .. }
+		| Event::Gifs { result: Err(f), .. }
+		| Event::Search { result: Err(f), .. }
+		| Event::Archives { result: Err(f), .. }
+		| Event::ThreadPreview { result: Err(f), .. }
+		| Event::Profile { result: Err(f), .. }
+			if f.ends_session() && *f != Failure::Capacity =>
+		{
+			Some(*f)
+		}
+		Event::Reactions(client_core::reactions::Event::Read { result: Err(f), .. })
+		| Event::Invite { result: Err(f), .. }
+		| Event::UserAction(client_core::user_actions::Event::NoteLoaded {
+			result: Err(f), ..
+		}) if f.ends_session() => Some(*f),
+		_ => None,
+	}
+}
+fn upload_session_failure(event: &Event) -> Option<Failure> {
+	match event {
+		Event::Interaction(client_core::interactions::Event::Submitted {
+			result: Err(f), ..
+		})
+		| Event::SendResult { result: Err(f), .. }
+		| Event::PostCreated { result: Err(f), .. }
+			if f.ends_session() =>
+		{
+			Some(*f)
+		}
+		_ => None,
+	}
+}
+fn prefetch_session_failure(event: &Event) -> Option<Failure> {
+	match event {
+		Event::Failure(f) | Event::Profile { result: Err(f), .. }
+			if f.ends_session() && *f != Failure::Capacity =>
+		{
+			Some(*f)
+		}
+		_ => None,
+	}
+}
+fn history_session_failure(event: &Event) -> Option<Failure> {
+	match event {
+		Event::Failure(f) if f.ends_session() => Some(*f),
+		_ => None,
+	}
+}
 /// Typing and message writes share one fence, including attachment sends. Pending typing
 /// is superseded by another indicator or a send; an in-flight request finishes before a send.
 #[derive(Default)]
@@ -460,17 +619,23 @@ impl Connection {
                     gateway_api.stop_with(error);publish_terminal(&terminal_send, gateway_api.stop_reason().unwrap_or(error));gateway_wake.request_repaint();
                 }));
                 // Keep hangup/mute controls responsive while an HTTP message write is awaiting Discord.
+                let tasks = TaskContext {
+                    api: api.clone(),
+                    emit: emit.clone(),
+                    finished: finished.clone(),
+                    wake: wake.clone(),
+                };
                 let (write_send,mut write_receive)=mpsc::channel::<(Command,Option<(u64,Instant)>)>(COMMAND_SLOTS);
                 let write_order=Arc::new(WriteOrder::default());
                 let writer_order=write_order.clone();
-                let write_api=api.clone();let write_emit=emit.clone();let write_finished=finished.clone();let write_wake=wake.clone();
+                let write_tasks=tasks.clone();
                 let mut writes=AbortTask(tokio::spawn(async move {
                     while let Some((command,typing))=write_receive.recv().await {
                         let Some(_order)=writer_order.begin(typing).await else {continue;};
-                        let event=write_api.execute_write(command,|nonce|{let _=write_emit(Event::SendThrottled{nonce:nonce.to_owned()});write_wake.request_repaint();}).await;
-                        let failure=match &event {Event::TypingSent(Err(f)) if f.ends_session() && *f!=Failure::Capacity=>Some(*f),Event::Interaction(client_core::interactions::Event::Submitted{result:Err(f),..})=>Some(*f),Event::MessagingPermissions{result:Err(f),..}=>Some(*f),Event::ChannelAction(client_core::channel_actions::Event::Finished{result:Err(f),..})=>Some(*f),Event::ServerAdmin(client_core::server_admin::Event{result:Err(f),..})=>Some(*f),Event::ServerSettings(client_core::server_settings::Event{result:Err(f),..})=>Some(*f),Event::Onboarding(client_core::onboarding::Event::Loaded{result:Err(f),..}|client_core::onboarding::Event::Submitted{result:Err(f),..})=>Some(*f),Event::Failure(f)=>Some(*f),Event::ProfileEdited{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::Edited{result:Err(f),..}|Event::Pinned{result:Err(f),..}=>Some(*f),Event::GuildFolders(Err(f))=>Some(*f),Event::JoinInvite{result:Err(f),..}|Event::GuildCreated{result:Err(f),..}=>Some(*f),Event::SendResult{result:Err(f),..}=>Some(*f),Event::UserAction(client_core::user_actions::Event::Written{result:Err(f),..})=>Some(*f),Event::UserAction(client_core::user_actions::Event::DmOpened{result:Err(f),..})=>Some(*f),Event::ServerAction(client_core::server_actions::Event::Written{result:Err(f),..})=>Some(*f),Event::ServerAction(client_core::server_actions::Event::InviteSent{result:Err(f),..})=>Some(*f),Event::GroupAction(client_core::group_actions::Event::Written{result:Err(f),..})=>Some(*f),Event::Reactions(client_core::reactions::Event::Written{result:Err(f),..})=>Some(*f),Event::ReadState(client_core::read_state::Event::Result{result:Err(f),..})=>Some(*f),_=>None};
-                        let error=write_emit(event).err().or(failure.filter(|f|f.ends_session()));
-                        if let Some(error)=error {write_api.stop_with(error);publish_terminal(&write_finished, write_api.stop_reason().unwrap_or(error));write_wake.request_repaint();break;}
+                        let event=write_tasks.api.execute_write(command,|nonce|{let _=(write_tasks.emit)(Event::SendThrottled{nonce:nonce.to_owned()});write_tasks.wake.request_repaint();}).await;
+                        let failure=write_session_failure(&event);
+                        let emit_err=(write_tasks.emit)(event).err();
+                        if let Some(error)=failure.or(emit_err) {write_tasks.stop_session(error);break;}
                     }
                 }));
                 let mut history:Option<AbortTask>=None;
@@ -512,7 +677,9 @@ impl Connection {
                         }
                         permit=voice_send.reserve(), if pending_abandonment.is_some()=> {
                             if let Ok(permit)=permit {
-                                permit.send(pending_abandonment.take().expect("pending abandonment"));
+                                if let Some(abandon)=pending_abandonment.take() {
+                                    permit.send(abandon);
+                                }
                             } else {
                                 // The Gateway task owns connection termination when its queue closes.
                                 pending_abandonment=None;
@@ -541,7 +708,7 @@ impl Connection {
                             upload_cancel=Some(request.cancel.clone());
                             write_order.invalidate_typing();
                             let upload_order=write_order.clone();
-                            let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
+                            let upload_tasks=tasks.clone();
                             upload=Some(AbortTask(tokio::spawn(async move {
                                 let order=Mutex::new(upload_order.begin(None).await);
                                 let mut updates=request.progress.subscribe();
@@ -549,22 +716,19 @@ impl Connection {
                                 // holding its staged files, for `Command::VerifiedUpload`. The user may take
                                 // minutes, so other writes go ahead meanwhile instead of filling the write
                                 // queue; the send takes its turn back before its request is replayed.
-                                let challenge_emit=emit.clone();let challenge_wake=wake.clone();
-                                let show=|event:Event| {let shown=challenge_emit(event).is_ok();challenge_wake.request_repaint();if shown && let Ok(mut order)=order.lock() {order.take();}shown};
+                                let challenge_tasks=upload_tasks.clone();
+                                let show=|event:Event| {let shown=(challenge_tasks.emit)(event).is_ok();challenge_tasks.wake.request_repaint();if shown && let Ok(mut order)=order.lock() {order.take();}shown};
                                 let resume=|| -> std::pin::Pin<Box<dyn std::future::Future<Output=()>+Send+'_>> {Box::pin(async {let turn=upload_order.begin(None).await;if let Ok(mut order)=order.lock() {*order=turn;}})};
-                                let operation=api.upload_messages(request.command,request.source,request.progress,request.cancel.subscribe(),Some(discord_api::upload::Challenged{show:&show,resume:&resume}));
+                                let operation=upload_tasks.api.upload_messages(request.command,request.source,request.progress,request.cancel.subscribe(),Some(discord_api::upload::Challenged{show:&show,resume:&resume}));
                                 tokio::pin!(operation);
                                 let mut observing=true;
                                 let event=loop {
                                     tokio::select! {
                                         event=&mut operation=>break event,
-                                        changed=updates.changed(), if observing=>{observing=changed.is_ok();wake.request_repaint();}
+                                        changed=updates.changed(), if observing=>{observing=changed.is_ok();upload_tasks.wake.request_repaint();}
                                     }
                                 };
-                                let failure=match &event {Event::Interaction(client_core::interactions::Event::Submitted{result:Err(f),..}) | Event::SendResult{result:Err(f),..} if f.ends_session()=>Some(*f),_=>None};
-                                let error=emit(event).err().or(failure);
-                                if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                wake.request_repaint();
+                                upload_tasks.finish_event(event,upload_session_failure);
                             })));
                         }
                         command=receive.recv()=>{
@@ -589,305 +753,211 @@ impl Connection {
                                 continue;
                             }
                             if matches!(command,Command::GifFavorites{..}) {
-                                drop(gif_favorites.take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
-                                gif_favorites=Some(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(command).await;
-                                    let failure=match &event {Event::GifFavorites{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
-                                    let error=emit(event).err().or(failure);
-                                    if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                    wake.request_repaint();
-                                })));
+                                tasks.replace_command(&mut gif_favorites,command,read_session_failure);
                                 continue;
                             }
                             // Core admits one save at a time, so a replaced task has already reported.
                             if matches!(command,Command::EmojiFrecency{..}) {
-                                drop(emoji_frecency.take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
-                                emoji_frecency=Some(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(command).await;
-                                    let failure=match &event {Event::EmojiFrecency{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
-                                    let error=emit(event).err().or(failure);
-                                    if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                    wake.request_repaint();
-                                })));
+                                tasks.replace_command(&mut emoji_frecency,command,read_session_failure);
                                 continue;
                             }
                             if matches!(command,Command::ApplicationCommands{..}) {
-                                drop(application_commands.take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
-                                application_commands=Some(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(command).await;
-                                    let failure=match &event {Event::ApplicationCommands{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
-                                    let error=emit(event).err().or(failure);
-                                    if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                    wake.request_repaint();
-                                })));
+                                tasks.replace_command(&mut application_commands,command,read_session_failure);
                                 continue;
                             }
                             if matches!(command,Command::StickerPacks|Command::Sticker(_)) {
-                                let task=if matches!(command,Command::StickerPacks) {&mut sticker_packs} else {&mut sticker_detail};
-                                drop(task.take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
-                                *task=Some(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(command).await;
-                                    let failure=match &event {Event::StickerPacks(Err(f))|Event::Sticker{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
-                                    let error=emit(event).err().or(failure);
-                                    if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                    wake.request_repaint();
-                                })));
+                                let slot=if matches!(command,Command::StickerPacks) {&mut sticker_packs} else {&mut sticker_detail};
+                                tasks.replace_command(slot,command,read_session_failure);
                                 continue;
                             }
                             if matches!(command,Command::Gifs{..}) {
-                                drop(gifs.take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
-                                gifs=Some(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(command).await;
-                                    let failure=match &event {Event::Gifs{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
-                                    let error=emit(event).err().or(failure);
-                                    if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                    wake.request_repaint();
-                                })));
+                                tasks.replace_command(&mut gifs,command,read_session_failure);
                                 continue;
                             }
                             if matches!(command,Command::Search{..}|Command::Pins{..}|Command::Archives{..}) {
-                                drop(search.take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
-                                search=Some(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(command).await;
-                                    let failure=match &event {Event::Search{result:Err(f),..}|Event::Archives{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
-                                    let error=emit(event).err().or(failure);
-                                    if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                    wake.request_repaint();
-                                })));
+                                tasks.replace_command(&mut search,command,read_session_failure);
                                 continue;
                             }
                             if matches!(command,Command::Reactions(client_core::reactions::Command::Read{..})) {
-                                drop(reaction_read.take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
-                                reaction_read=Some(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(command).await;
-                                    let failure=match &event {Event::Reactions(client_core::reactions::Event::Read{result:Err(f),..}) if f.ends_session()=>Some(*f),_=>None};
-                                    let error=emit(event).err().or(failure);
-                                    if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                    wake.request_repaint();
-                                })));
+                                tasks.replace_command(&mut reaction_read,command,read_session_failure);
                                 continue;
                             }
                             if matches!(command,Command::ThreadPreview{..}) {
-                                drop(thread_preview.take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
-                                thread_preview=Some(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(command).await;
-                                    let failure=match &event {Event::ThreadPreview{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
-                                    let error=emit(event).err().or(failure);
-                                    if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                    wake.request_repaint();
-                                })));
+                                tasks.replace_command(&mut thread_preview,command,read_session_failure);
                                 continue;
                             }
-							if let Command::Voice(control @ client_core::voice::Command::Sync { channel }) = &command {
-								if *voice_availability.borrow() && dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(channel) {
-									queue_voice_sync(&voice_send, *control).map_err(|failure| api.stop_reason().unwrap_or(failure))?;
-								}
-								continue;
-							}
-							if let Command::Voice(control @ (client_core::voice::Command::StartStream{..}|client_core::voice::Command::StopStream{..}))=&command {
-								use client_core::{screen,voice::Event as E};
-								let control=*control;
-								let (channel,request,stream_request)=match control {
-									client_core::voice::Command::StartStream{channel,request,stream_request}
-									|client_core::voice::Command::StopStream{channel,request,stream_request}=>(channel,request,stream_request),
-									_=>unreachable!(),
-								};
-								let message=if !*voice_availability.borrow() {
-									Some("Voice signaling is disconnected; screen-share action was not sent")
-								} else {
-									match voice_send.try_send(control) {
-										Ok(()) => None,
-										Err(mpsc::error::TrySendError::Full(_)) => Some("Screen-share action was not sent; the voice queue is full"),
-										Err(mpsc::error::TrySendError::Closed(_)) => return Err(api.stop_reason().unwrap_or(Failure::Network)),
-									}
-								};
-								if let Some(message)=message {
-									emit(Event::Voice(E::Stream{channel,request,stream_request,event:screen::Event::Failed(message)}))?;
-								}
-								continue;
-							}
-							if let Command::Voice(control @ (client_core::voice::Command::WatchStream{..}|client_core::voice::Command::StopWatching{..}))=&command {
-								use client_core::{screen,voice::{Command as V,Event as E}};
-								let control=*control;
-								let (channel,request,stream_request,streamer)=match control {
-									V::WatchStream{channel,request,stream_request,streamer}=>(channel,request,stream_request,Some(streamer)),
-									V::StopWatching{channel,request,stream_request}=>(channel,request,stream_request,None),
-									_=>unreachable!(),
-								};
-								let message=if !*voice_availability.borrow() {
-									Some("Voice signaling is disconnected; the stream request was not sent")
-								} else {
-									match voice_send.try_send(control) {
-										Ok(()) => None,
-										Err(mpsc::error::TrySendError::Full(_)) => Some("Stream request was not sent; the voice queue is full"),
-										Err(mpsc::error::TrySendError::Closed(_)) => return Err(api.stop_reason().unwrap_or(Failure::Network)),
-									}
-								};
-								if let (Some(message),Some(streamer))=(message,streamer) {
-									emit(Event::Voice(E::Watch{channel,request,stream_request,streamer,event:screen::Event::Failed(message)}))?;
-								}
-								continue;
-							}
-                            if let Command::Voice(client_core::voice::Command::RingRecipient{channel,request,recipient,stop})=&command {
-                                use client_core::voice::Event as E;
-                                let (channel,request,recipient,stop)=(*channel,*request,*recipient,*stop);
-                                // Consume prior invalidations before starting a write for the current revision.
-                                recipient_scope_changed.borrow_and_update();
-                                let eligible=recipient_action(channel,request,recipient,own_id(&identity.borrow()),voice_request,dm_channels.lock().map_err(|_|Failure::Protocol)?.get(&channel).map(Vec::as_slice))
-                                    && recipient_call.lock().map_err(|_|Failure::Protocol)?.as_ref().is_some_and(|call|call.allows(channel,request,recipient,stop));
-                                let message=if !*voice_availability.borrow() {Some("Recipient ringing unavailable while disconnected")}
-                                    else if !eligible {Some("Recipient ringing expired; no request was sent")}
-                                    else if recipient_ringing.as_ref().is_some_and(|(_,job)|!job.0.is_finished()) {Some("Recipient ringing is already pending; wait for the result")}
-                                    else {None};
-                                if let Some(message)=message {emit(Event::Voice(E::RingFailed{channel,request,message}))?;continue;}
-                                drop(recipient_ringing.take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let ring_wake=wake.clone();
-                                let takeover=takeover_receive.clone();
-                                let members=recipient_scope_changed.clone();
-                                let available=voice_availability.clone();
-                                let call_metadata=recipient_call.clone();let call_members=dm_channels.clone();
-                                let control=client_core::voice::Command::RingRecipient{channel,request,recipient,stop};
-                                recipient_ringing=Some((control,AbortTask(tokio::spawn(async move {
-                                    let result=tokio::select! {
-                                        biased;
-                                        _=wait_for_takeover(takeover,(channel,request))=>return,
-                                        _=wait_for_recipient_invalidation(members,available,control,call_metadata,call_members)=>return,
-                                        result=api.ring_call(channel,Some(recipient),stop)=>result,
-                                    };
-                                    if let Err(failure)=result {
-                                        let _=emit(Event::Voice(E::RingFailed{channel,request,message:failure.label()}));
-                                        if failure.ends_session(){api.stop_with(failure);publish_terminal(&finished, api.stop_reason().unwrap_or(failure));}
-                                    }
-                                    ring_wake.request_repaint();
-                                }))));
-                                continue;
-                            }
-							if let Command::Voice(control)=command {
-                                use client_core::voice::{Command as V,Event as E};
-                                let (channel,request)=match control {V::AbandonSession{channel,request}|V::ConfirmSession{channel,request,..}|V::Join{channel,request,..}|V::Ring{channel,request}|V::Leave{channel,request}|V::SetMute{channel,request,..}|V::SetCamera{channel,request,..}=>(channel,request),V::Decline{channel}=>(channel,0),V::RingRecipient{..}|V::Sync{..}|V::StartStream{..}|V::StopStream{..}|V::WatchStream{..}|V::StopWatching{..}=>unreachable!("sync and stream actions routed above")};
-                                if let V::AbandonSession{channel,request}=control {
-                                    let owner=voice_request.map(|(channel,request,_)|(channel,request));
-                                    if voice_request.is_some_and(|(id,r,_)|id==channel && r==request) {
-                                        let _=takeover_send.send_replace(Some((channel,request)));
-                                        let _=release_taken_over(&mut voice_request,Some((channel,request)));
-                                        drop(ringing.take());drop(recipient_ringing.take());
-                                        recipient_call.lock().map_err(|_|Failure::Protocol)?.active=None;
-                                    }
-                                    queue_abandonment(&voice_send,&mut pending_abandonment,control,owner);
-                                    continue;
-                                }
-                                if matches!(control,V::ConfirmSession{..}) {
-                                    if let Some(error)=queue_confirmation(&voice_send,control,voice_request,*voice_availability.borrow()) {report_confirmation_failure(&confirmation_report,generation,error,voice_request,&wake);}
-                                    continue;
-                                }
-                                if abandonment_blocks_join(pending_abandonment,control) {
-                                    emit(Event::Voice(E::Failed{channel,request,message:"Previous call is releasing locally; retry joining after it finishes"}))?;continue;
-                                }
-                                if let Some(failure)=voice_offline_failure(*voice_availability.borrow(),channel,request) {
-                                    emit(Event::Voice(failure))?;continue;
-                                }
-                                if join_taken_over(control,*takeover_receive.borrow()) {
-                                    emit(Event::Voice(E::Failed{channel,request,message:"Call attempt ended; join again to start a new attempt"}))?;continue;
-                                }
-                                if matches!(control,V::Join{..}) {drop(ringing.take());drop(recipient_ringing.take());}
-                                if let V::Leave{channel,request}=control && voice_request.is_some_and(|(id,r,_)|id==channel && r==request) {drop(ringing.take());drop(recipient_ringing.take());recipient_call.lock().map_err(|_|Failure::Protocol)?.active=None;}
-                                let ring=match ring_action(control,own_id(&identity.borrow()),&mut voice_request,dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(&channel)) {
-                                    Ok(action)=>action,
-                                    Err(())=>{emit(Event::Voice(E::Failed{channel,request,message:"Call action expired; no ringing request was sent"}))?;continue;}
-                                };
-                                if matches!(control,V::Join{..}) {
-                                    if let Some(error)=queue_join(&voice_send,control,(channel,request),&mut voice_request) {
-                                        recipient_call.lock().map_err(|_|Failure::Protocol)?.active=None;
-                                        emit(Event::Voice(error))?;
+                            if let Command::Voice(control)=command {
+                                use client_core::{screen,voice::{Command as V,Event as E}};
+                                match control {
+                                    V::Sync { channel } => {
+                                        if *voice_availability.borrow() && dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(&channel) {
+                                            queue_voice_sync(&voice_send, control).map_err(|failure| api.stop_reason().unwrap_or(failure))?;
+                                        }
                                         continue;
                                     }
-                                    let private=dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(&channel);
-                                    recipient_call.lock().map_err(|_|Failure::Protocol)?.join(channel,request,private);
-                                } else {
-                                    let event=queue_voice_control(&voice_send,&mut pending_abandonment,control).map_err(|failure| api.stop_reason().unwrap_or(failure))?;
-                                    if let Some(event)=event {emit(event)?;wake.request_repaint();}
-                                }
-                                if let Some((recipient,stop))=ring {
-                                    drop(ringing.take());
-                                    let api=api.clone();let emit=emit.clone();let voice_send=voice_send.clone();let finished=finished.clone();let ring_wake=wake.clone();
-                                    let takeover=takeover_receive.clone();
-                                    ringing=Some(AbortTask(tokio::spawn(async move {
-                                        let result=tokio::select! {
-                                            biased;
-                                            _=wait_for_takeover(takeover,(channel,request))=>return,
-                                            result=api.ring_call(channel,recipient,stop)=>result,
+                                    V::StartStream { channel, request, stream_request }
+                                    | V::StopStream { channel, request, stream_request } => {
+                                        let message = if !*voice_availability.borrow() {
+                                            Some("Voice signaling is disconnected; screen-share action was not sent")
+                                        } else {
+                                            match voice_send.try_send(control) {
+                                                Ok(()) => None,
+                                                Err(mpsc::error::TrySendError::Full(_)) => Some("Screen-share action was not sent; the voice queue is full"),
+                                                Err(mpsc::error::TrySendError::Closed(_)) => return Err(api.stop_reason().unwrap_or(Failure::Network)),
+                                            }
                                         };
-                                        if let Err(failure)=result {
-                                            if !stop {let _=voice_send.try_send(V::Leave{channel,request});}
-                                            let _=emit(Event::Voice(E::Failed{channel,request,message:failure.label()}));
-                                            if failure.ends_session(){api.stop_with(failure);publish_terminal(&finished, api.stop_reason().unwrap_or(failure));ring_wake.request_repaint();}
+                                        if let Some(message) = message {
+                                            emit(Event::Voice(E::Stream { channel, request, stream_request, event: screen::Event::Failed(message) }))?;
                                         }
-                                    })));
+                                        continue;
+                                    }
+                                    V::WatchStream { channel, request, stream_request, streamer } => {
+                                        let message = if !*voice_availability.borrow() {
+                                            Some("Voice signaling is disconnected; the stream request was not sent")
+                                        } else {
+                                            match voice_send.try_send(control) {
+                                                Ok(()) => None,
+                                                Err(mpsc::error::TrySendError::Full(_)) => Some("Stream request was not sent; the voice queue is full"),
+                                                Err(mpsc::error::TrySendError::Closed(_)) => return Err(api.stop_reason().unwrap_or(Failure::Network)),
+                                            }
+                                        };
+                                        if let Some(message) = message {
+                                            emit(Event::Voice(E::Watch { channel, request, stream_request, streamer, event: screen::Event::Failed(message) }))?;
+                                        }
+                                        continue;
+                                    }
+                                    V::StopWatching { .. } => {
+                                        if *voice_availability.borrow()
+                                            && let Err(mpsc::error::TrySendError::Closed(_)) = voice_send.try_send(control)
+                                        {
+                                            return Err(api.stop_reason().unwrap_or(Failure::Network));
+                                        }
+                                        continue;
+                                    }
+                                    V::RingRecipient { channel, request, recipient, stop } => {
+                                        // Consume prior invalidations before starting a write for the current revision.
+                                        recipient_scope_changed.borrow_and_update();
+                                        let eligible=recipient_action(channel,request,recipient,own_id(&identity.borrow()),voice_request,dm_channels.lock().map_err(|_|Failure::Protocol)?.get(&channel).map(Vec::as_slice))
+                                            && recipient_call.lock().map_err(|_|Failure::Protocol)?.as_ref().is_some_and(|call|call.allows(channel,request,recipient,stop));
+                                        let message=if !*voice_availability.borrow() {Some("Recipient ringing unavailable while disconnected")}
+                                            else if !eligible {Some("Recipient ringing expired; no request was sent")}
+                                            else if recipient_ringing.as_ref().is_some_and(|(_,job)|!job.0.is_finished()) {Some("Recipient ringing is already pending; wait for the result")}
+                                            else {None};
+                                        if let Some(message)=message {emit(Event::Voice(E::RingFailed{channel,request,message}))?;continue;}
+                                        drop(recipient_ringing.take());
+                                        let ring_tasks=tasks.clone();
+                                        let takeover=takeover_receive.clone();
+                                        let members=recipient_scope_changed.clone();
+                                        let available=voice_availability.clone();
+                                        let call_metadata=recipient_call.clone();let call_members=dm_channels.clone();
+                                        recipient_ringing=Some((control,AbortTask(tokio::spawn(async move {
+                                            let result=tokio::select! {
+                                                biased;
+                                                _=wait_for_takeover(takeover,(channel,request))=>return,
+                                                _=wait_for_recipient_invalidation(members,available,control,call_metadata,call_members)=>return,
+                                                result=ring_tasks.api.ring_call(channel,Some(recipient),stop)=>result,
+                                            };
+                                            if let Err(failure)=result {
+                                                let _=(ring_tasks.emit)(Event::Voice(E::RingFailed{channel,request,message:failure.label()}));
+                                                if failure.ends_session(){ring_tasks.stop_session(failure);return;}
+                                            }
+                                            ring_tasks.wake.request_repaint();
+                                        }))));
+                                        continue;
+                                    }
+                                    control => {
+                                        let (channel,request)=match control {
+                                            V::AbandonSession{channel,request}|V::ConfirmSession{channel,request,..}|V::Join{channel,request,..}|V::Ring{channel,request}|V::Leave{channel,request}|V::SetMute{channel,request,..}|V::SetCamera{channel,request,..}=>(channel,request),
+                                            V::Decline{channel}|V::Sync{channel}=>(channel,0),
+                                            V::RingRecipient{channel,request,..}|V::StartStream{channel,request,..}|V::StopStream{channel,request,..}|V::WatchStream{channel,request,..}|V::StopWatching{channel,request,..}=>(channel,request),
+                                        };
+                                        if let V::AbandonSession{channel,request}=control {
+                                            let owner=voice_request.map(|(channel,request,_)|(channel,request));
+                                            if voice_request.is_some_and(|(id,r,_)|id==channel && r==request) {
+                                                let _=takeover_send.send_replace(Some((channel,request)));
+                                                let _=release_taken_over(&mut voice_request,Some((channel,request)));
+                                                drop(ringing.take());drop(recipient_ringing.take());
+                                                recipient_call.lock().map_err(|_|Failure::Protocol)?.active=None;
+                                            }
+                                            queue_abandonment(&voice_send,&mut pending_abandonment,control,owner);
+                                            continue;
+                                        }
+                                        if matches!(control,V::ConfirmSession{..}) {
+                                            if let Some(error)=queue_confirmation(&voice_send,control,voice_request,*voice_availability.borrow()) {report_confirmation_failure(&confirmation_report,generation,error,voice_request,&wake);}
+                                            continue;
+                                        }
+                                        if abandonment_blocks_join(pending_abandonment,control) {
+                                            emit(Event::Voice(E::Failed{channel,request,message:"Previous call is releasing locally; retry joining after it finishes"}))?;continue;
+                                        }
+                                        if let Some(failure)=voice_offline_failure(*voice_availability.borrow(),channel,request) {
+                                            emit(Event::Voice(failure))?;continue;
+                                        }
+                                        if join_taken_over(control,*takeover_receive.borrow()) {
+                                            emit(Event::Voice(E::Failed{channel,request,message:"Call attempt ended; join again to start a new attempt"}))?;continue;
+                                        }
+                                        if matches!(control,V::Join{..}) {drop(ringing.take());drop(recipient_ringing.take());}
+                                        if let V::Leave{channel,request}=control && voice_request.is_some_and(|(id,r,_)|id==channel && r==request) {drop(ringing.take());drop(recipient_ringing.take());recipient_call.lock().map_err(|_|Failure::Protocol)?.active=None;}
+                                        let ring=match ring_action(control,own_id(&identity.borrow()),&mut voice_request,dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(&channel)) {
+                                            Ok(action)=>action,
+                                            Err(())=>{emit(Event::Voice(E::Failed{channel,request,message:"Call action expired; no ringing request was sent"}))?;continue;}
+                                        };
+                                        if matches!(control,V::Join{..}) {
+                                            if let Some(error)=queue_join(&voice_send,control,(channel,request),&mut voice_request) {
+                                                recipient_call.lock().map_err(|_|Failure::Protocol)?.active=None;
+                                                emit(Event::Voice(error))?;
+                                                continue;
+                                            }
+                                            let private=dm_channels.lock().map_err(|_|Failure::Protocol)?.contains_key(&channel);
+                                            recipient_call.lock().map_err(|_|Failure::Protocol)?.join(channel,request,private);
+                                        } else {
+                                            let event=queue_voice_control(&voice_send,&mut pending_abandonment,control).map_err(|failure| api.stop_reason().unwrap_or(failure))?;
+                                            if let Some(event)=event {emit(event)?;wake.request_repaint();}
+                                        }
+                                        if let Some((recipient,stop))=ring {
+                                            drop(ringing.take());
+                                            let ring_tasks=tasks.clone();let voice_send=voice_send.clone();
+                                            let takeover=takeover_receive.clone();
+                                            ringing=Some(AbortTask(tokio::spawn(async move {
+                                                let result=tokio::select! {
+                                                    biased;
+                                                    _=wait_for_takeover(takeover,(channel,request))=>return,
+                                                    result=ring_tasks.api.ring_call(channel,recipient,stop)=>result,
+                                                };
+                                                if let Err(failure)=result {
+                                                    if !stop {let _=voice_send.try_send(V::Leave{channel,request});}
+                                                    let _=(ring_tasks.emit)(Event::Voice(E::Failed{channel,request,message:failure.label()}));
+                                                    if failure.ends_session(){ring_tasks.stop_session(failure);}
+                                                }
+                                            })));
+                                        }
+                                        continue;
+                                    }
                                 }
-                                continue;
                             }
                             if matches!(command, Command::Invite {..}) {
-                                drop(invite.take());
-                                let api=api.clone(); let emit=emit.clone(); let finished=finished.clone(); let wake=wake.clone();
-                                invite=Some(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(command).await;
-                                    let failure=match &event {Event::Invite{result:Err(f),..} if f.ends_session()=>Some(*f),_=>None};
-                                    if let Some(error)=emit(event).err().or(failure) {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                    wake.request_repaint();
-                                })));
+                                tasks.replace_command(&mut invite,command,read_session_failure);
                                 continue;
                             }
                             if matches!(command,Command::CancelProfile) {drop(profile.take());drop(profile_note.take());continue;}
-							if matches!(command,Command::StreamPreview{..}) {
-								drop(stream_preview.take());
-								let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
-								stream_preview=Some(AbortTask(tokio::spawn(async move {
-									let event=api.execute(command).await;
-									let failure=stream_preview_session_failure(&event);
-									let error=emit(event).err().or(failure);
-									if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-									wake.request_repaint();
-								})));
-								continue;
-							}
-
+                            if matches!(command,Command::StreamPreview{..}) {
+                                tasks.replace_command(&mut stream_preview,command,read_session_failure);
+                                continue;
+                            }
                             if matches!(&command, Command::UserAction { action: client_core::user_actions::Action::LoadNote(_), .. }) {
-                                drop(profile_note.take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
-                                profile_note=Some(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(command).await;
-                                    let failure=match &event {
-                                        Event::UserAction(client_core::user_actions::Event::NoteLoaded{result:Err(f),..}) if f.ends_session()=>Some(*f),
-                                        _=>None,
-                                    };
-                                    if let Some(error)=emit(event).err().or(failure) {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                    wake.request_repaint();
-                                })));
+                                tasks.replace_command(&mut profile_note,command,read_session_failure);
                                 continue;
                             }
                             if matches!(command,Command::Profile{..}) {
-                                drop(profile.take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
-                                profile=Some(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(command).await;
-                                    let failure=match &event {Event::Profile{result:Err(failure),..} if failure.ends_session() && *failure!=Failure::Capacity=>Some(*failure),_=>None};
-                                    let error=emit(event).err().or(failure);
-                                    if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                    wake.request_repaint();
-                                })));
+                                tasks.replace_command(&mut profile,command,read_session_failure);
                                 continue;
                             }
                             if let Command::MemberSearch(request) = command {
                                 if request.valid() {
-                                    member_query_send.send_modify(|queries| { let slot=request.slot; queries[slot]=Some(request); });
+                                    member_query_send.send_modify(|queries| {
+                                        if let Some(target)=queries.get_mut(request.slot) {
+                                            *target=Some(request);
+                                        }
+                                    });
                                 }
                                 continue;
                             }
@@ -906,13 +976,11 @@ impl Connection {
                                     continue;
                                 }
                                 let history = match &*preload { Command::History{channel,request,..} => Some((*channel,*request)), _ => None };
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
+                                let prefetch_tasks=tasks.clone();
                                 prefetches.push(AbortTask(tokio::spawn(async move {
-                                    let event=api.execute(*preload).await;
+                                    let event=prefetch_tasks.api.execute(*preload).await;
                                     let event=match history {Some((channel,request))=>scope_history_failure(event,channel,request),None=>event};
-                                    let failure=match &event {Event::Failure(f)|Event::Profile{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
-                                    if let Some(error)=emit(event).err().or(failure) {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
-                                    wake.request_repaint();
+                                    prefetch_tasks.finish_event(event,prefetch_session_failure);
                                 })));
                                 continue;
                             }
@@ -921,12 +989,10 @@ impl Connection {
                                 drop(reaction_read.take());
                                 let (channel, request) = (*channel, *request);
                                 drop(history.take());
-                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let history_wake=wake.clone();
+                                let history_tasks=tasks.clone();
                                 history=Some(AbortTask(tokio::spawn(async move {
-                                    let event=scope_history_failure(api.execute(command).await,channel,request);
-                                    if let Event::Failure(f)=&event&& f.ends_session(){api.stop_with(*f);publish_terminal(&finished, api.stop_reason().unwrap_or(*f));}
-                                    if let Err(f)=emit(event){api.stop_with(f);publish_terminal(&finished, api.stop_reason().unwrap_or(f));}
-                                    history_wake.request_repaint();
+                                    let event=scope_history_failure(history_tasks.api.execute(command).await,channel,request);
+                                    history_tasks.finish_event(event,history_session_failure);
                                 })));
                             } else {
                                 if matches!(command,Command::Send{..}) {write_order.invalidate_typing();}
@@ -1846,7 +1912,7 @@ fn report_confirmation_failure(
 		message,
 	} = event
 	else {
-		unreachable!("only candidate confirmation failures use this report");
+		return;
 	};
 	if !owner.is_some_and(|(id, attempt, _)| (id, attempt) == (channel, request)) {
 		return;
@@ -1884,7 +1950,7 @@ fn queue_confirmation(
 		revision,
 	} = control
 	else {
-		unreachable!("only local transport confirmations use this admission path");
+		return None;
 	};
 	let message = if !online {
 		"Call confirmation was not sent; voice signaling is disconnected"
@@ -1986,9 +2052,19 @@ fn queue_voice_control(
 					})))
 				}
 			}
-			V::SetCamera { .. } => Ok(Some(Event::Failure(Failure::ProtocolAt(
-				"Camera control was not sent; the voice queue is full",
-			)))),
+			V::AbandonSession { .. } => {
+				if pending_abandonment.is_none() {
+					*pending_abandonment = Some(control);
+				}
+				Ok(None)
+			}
+			V::SetCamera {
+				channel, request, ..
+			} => Ok(Some(Event::Voice(E::Failed {
+				channel,
+				request,
+				message: "Camera control was not sent; the voice queue is full",
+			}))),
 			_ => Ok(Some(Event::Failure(Failure::ProtocolAt(
 				"Call control was not sent; the voice queue is full",
 			)))),
@@ -2088,9 +2164,10 @@ fn write_queue_full_event(command: Command) -> Event {
 			request,
 			result: busy("Write queue is full; invite was not sent"),
 		}),
-		Command::GuildFolders(_) => Event::GuildFolders(busy(
-			"Write queue is full; server organization was not sent",
-		)),
+		Command::GuildFolders { request, .. } => Event::GuildFolders {
+			request,
+			result: busy("Write queue is full; server organization was not sent"),
+		},
 		Command::GroupAction { action, request } => {
 			Event::GroupAction(client_core::group_actions::Event::Written {
 				channel: action.channel(),
@@ -4805,37 +4882,60 @@ mod tests {
 		);
 		assert!(pending.is_none());
 
-		// SetMute and SetCamera report local non-fatal notices and leave the session authenticated.
+		// SetCamera emits a scoped voice failure without poisoning text freshness; SetMute reports a local notice.
 		let mut state = client_core::State {
 			generation: 3,
 			auth: client_core::auth::AuthState::Authenticated,
 			gateway_connected: true,
+			freshness: model::Freshness::Fresh,
 			..Default::default()
 		};
-		for control in [
+		let camera_event = queue_voice_control(
+			&sender,
+			&mut pending,
+			V::SetCamera {
+				channel,
+				request: 1,
+				enabled: true,
+			},
+		)
+		.unwrap()
+		.expect("full voice queue should emit a scoped voice failure for SetCamera");
+		assert!(matches!(
+			camera_event,
+			Event::Voice(E::Failed {
+				channel: model::Id(42),
+				request: 1,
+				..
+			})
+		));
+		state.apply(Envelope {
+			generation: 3,
+			event: camera_event,
+		});
+		assert_eq!(state.auth, client_core::auth::AuthState::Authenticated);
+		assert!(state.gateway_connected);
+		assert_eq!(state.freshness, model::Freshness::Fresh);
+
+		let mute_event = queue_voice_control(
+			&sender,
+			&mut pending,
 			V::SetMute {
 				channel,
 				request: 1,
 				mute: true,
 				deaf: false,
 			},
-			V::SetCamera {
-				channel,
-				request: 1,
-				enabled: true,
-			},
-		] {
-			let event = queue_voice_control(&sender, &mut pending, control)
-				.unwrap()
-				.expect("full voice queue should emit a local notice");
-			assert!(matches!(event, Event::Failure(Failure::ProtocolAt(_))));
-			state.apply(Envelope {
-				generation: 3,
-				event,
-			});
-			assert_eq!(state.auth, client_core::auth::AuthState::Authenticated);
-			assert!(state.gateway_connected);
-		}
+		)
+		.unwrap()
+		.expect("full voice queue should emit a local notice");
+		assert!(matches!(mute_event, Event::Failure(Failure::ProtocolAt(_))));
+		state.apply(Envelope {
+			generation: 3,
+			event: mute_event,
+		});
+		assert_eq!(state.auth, client_core::auth::AuthState::Authenticated);
+		assert!(state.gateway_connected);
 
 		// Leave defers into the single release slot when free, blocking racing joins until sent.
 		let leave = V::Leave {
@@ -5056,6 +5156,153 @@ mod tests {
 				},
 			),
 			Err(Failure::Network)
+		));
+	}
+
+	#[test]
+	fn queue_voice_control_preserves_parked_abandon_session_and_avoids_stale_freshness_on_camera_full()
+	 {
+		use client_core::voice::{Call, Command as V, Event as E, Phase};
+		let (sender, _receiver) = mpsc::channel(1);
+		let channel = model::Id(42);
+		sender.try_send(V::Sync { channel }).unwrap();
+
+		let mut pending = None;
+		assert!(
+			queue_voice_control(
+				&sender,
+				&mut pending,
+				V::AbandonSession {
+					channel,
+					request: 7,
+				},
+			)
+			.unwrap()
+			.is_none()
+		);
+		assert!(matches!(
+			pending,
+			Some(V::AbandonSession {
+				channel: model::Id(42),
+				request: 7,
+			})
+		));
+
+		// A later Leave or AbandonSession must never overwrite the parked AbandonSession.
+		let leave_event = queue_voice_control(
+			&sender,
+			&mut pending,
+			V::Leave {
+				channel,
+				request: 8,
+			},
+		)
+		.unwrap()
+		.expect("Leave while release slot is occupied should report local voice failure");
+		assert!(matches!(
+			leave_event,
+			Event::Voice(E::Failed {
+				channel: model::Id(42),
+				request: 8,
+				..
+			})
+		));
+		assert!(matches!(
+			pending,
+			Some(V::AbandonSession {
+				channel: model::Id(42),
+				request: 7,
+			})
+		));
+		assert!(
+			queue_voice_control(
+				&sender,
+				&mut pending,
+				V::AbandonSession {
+					channel,
+					request: 9,
+				},
+			)
+			.unwrap()
+			.is_none()
+		);
+		assert!(matches!(
+			pending,
+			Some(V::AbandonSession {
+				channel: model::Id(42),
+				request: 7,
+			})
+		));
+
+		// SetCamera on a full queue must reset call.camera without marking text state Stale.
+		let mut state = client_core::State {
+			generation: 4,
+			auth: client_core::auth::AuthState::Authenticated,
+			gateway_connected: true,
+			freshness: model::Freshness::Fresh,
+			..Default::default()
+		};
+		state.voice.active = Some(Call {
+			channel,
+			guild: None,
+			connected_at: None,
+			channel_started_at: None,
+			server_muted: false,
+			server_deafened: false,
+			request: 11,
+			phase: Phase::Connected,
+			muted: false,
+			deafened: false,
+			participants: Vec::new(),
+			camera: true,
+			watching: Vec::new(),
+			error: None,
+			reconnecting: None,
+		});
+		let camera_event = queue_voice_control(
+			&sender,
+			&mut pending,
+			V::SetCamera {
+				channel,
+				request: 11,
+				enabled: true,
+			},
+		)
+		.unwrap()
+		.expect("SetCamera on a full queue must emit a scoped voice event");
+		assert!(
+			!matches!(camera_event, Event::Failure(_)),
+			"SetCamera queue saturation must not emit global Event::Failure"
+		);
+		assert!(matches!(
+			camera_event,
+			Event::Voice(E::Failed {
+				channel: model::Id(42),
+				request: 11,
+				..
+			})
+		));
+		state.apply(Envelope {
+			generation: 4,
+			event: camera_event,
+		});
+		assert_eq!(
+			state.freshness,
+			model::Freshness::Fresh,
+			"SetCamera queue saturation must not corrupt state.freshness to Stale"
+		);
+		assert!(
+			!state.voice.active.as_ref().unwrap().camera,
+			"SetCamera queue saturation must reset call.camera to false"
+		);
+		assert_eq!(state.auth, client_core::auth::AuthState::Authenticated);
+		assert!(state.gateway_connected);
+		assert!(matches!(
+			pending,
+			Some(V::AbandonSession {
+				channel: model::Id(42),
+				request: 7,
+			})
 		));
 	}
 }

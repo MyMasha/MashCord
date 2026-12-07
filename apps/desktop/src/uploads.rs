@@ -20,12 +20,13 @@ pub struct UploadRequest {
 /// Randomizes outgoing attachment wire filenames with OS randomness while preserving
 /// original extensions and `SPOILER_` prefixes.
 pub fn anonymise_sources(sources: &mut [Source]) {
-	for source in sources {
+	for (index, source) in sources.iter_mut().enumerate() {
 		let mut random = [0u8; 8];
 		if getrandom::fill(&mut random).is_err() {
 			let fallback = std::time::SystemTime::now()
 				.duration_since(std::time::UNIX_EPOCH)
-				.map_or(1u64, |d| d.as_nanos() as u64);
+				.map_or(1u64, |d| d.as_nanos() as u64)
+				.wrapping_add(index as u64);
 			random = fallback.to_le_bytes();
 		}
 		source.anonymise_filename(&random);
@@ -136,7 +137,7 @@ async fn download_image_share(url: &str, cancelled: &AtomicBool) -> Result<Vec<u
 		.send()
 		.await
 		.map_err(|_| "Could not download this image")?;
-	if !response.status().is_success()
+	if response.status() != wreq::StatusCode::OK
 		|| response
 			.content_length()
 			.is_some_and(|size| size > SHARE_BYTES as u64)
@@ -154,7 +155,7 @@ async fn download_image_share(url: &str, cancelled: &AtomicBool) -> Result<Vec<u
 		if cancelled.load(Ordering::Acquire) {
 			return Err("Image selection cancelled");
 		}
-		if chunk.len() > SHARE_BYTES - bytes.len() {
+		if chunk.len() > SHARE_BYTES.saturating_sub(bytes.len()) {
 			return Err("Image is larger than 8 MiB");
 		}
 		bytes.extend_from_slice(&chunk);
@@ -181,6 +182,13 @@ fn synthetic_share(format: image::ImageFormat) -> Result<Vec<u8>, &'static str> 
 		let _ = format;
 		Err("Synthetic image sharing requires a demo build")
 	}
+}
+fn artwork_limits() -> image::Limits {
+	let mut limits = image::Limits::default();
+	limits.max_image_width = Some(4096);
+	limits.max_image_height = Some(4096);
+	limits.max_alloc = Some(PREVIEW_ALLOC);
+	limits
 }
 fn open_png_decoder(
 	bytes: &[u8],
@@ -211,10 +219,7 @@ fn compact_artwork(
 	use image::{AnimationDecoder, ImageDecoder};
 	let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
 	reader.set_format(format);
-	let mut limits = image::Limits::default();
-	limits.max_image_width = Some(4096);
-	limits.max_image_height = Some(4096);
-	limits.max_alloc = Some(PREVIEW_ALLOC);
+	let limits = artwork_limits();
 	reader.limits(limits.clone());
 	let (width, height) = reader
 		.into_dimensions()
@@ -288,7 +293,10 @@ fn compact_artwork(
 						.map_err(|_| "Could not decode this artwork safely")?
 						.into_frames(),
 				)?;
-				let (width, height) = frames[0].buffer().dimensions();
+				let Some(first) = frames.first() else {
+					return Err("Artwork animation has no frames");
+				};
+				let (width, height) = first.buffer().dimensions();
 				let mut encoder = png::Encoder::new(&mut output, width, height);
 				encoder.set_color(png::ColorType::Rgba);
 				encoder.set_depth(png::BitDepth::Eight);
@@ -532,7 +540,7 @@ impl Uploads {
 		runtime.spawn(async move {
 			let result = async {
 				let mut selected = Vec::with_capacity(sources.len());
-				let mut total = 0;
+				let mut total = 0u64;
 				for (url, mut filename, format, mut output_format) in sources {
 					let bytes = if demo {
 						synthetic_share(format)?
@@ -554,13 +562,14 @@ impl Uploads {
 						// A restored PNG link may no longer have catalog metadata identifying APNG.
 						if !emoji
 							&& output_format == image::ImageFormat::Png
-							&& image::codecs::png::PngDecoder::new(std::io::Cursor::new(&bytes))
-								.map_err(|_| "Could not inspect this artwork safely")?
+							&& open_png_decoder(&bytes, artwork_limits())?
 								.is_apng()
 								.map_err(|_| "Could not inspect this artwork safely")?
 						{
 							output_format = image::ImageFormat::Gif;
-							filename = filename.replace(".png", ".gif");
+							if let Some(stem) = filename.strip_suffix(".png") {
+								filename = format!("{stem}.gif");
+							}
 						}
 						let edge = if emoji { EMOJI_EDGE } else { STICKER_EDGE };
 						let bytes =
@@ -571,7 +580,7 @@ impl Uploads {
 					})
 					.await
 					.map_err(|_| "Image preparation interrupted")??;
-					total += prepared.0.size();
+					total = total.saturating_add(prepared.0.size());
 					if total > SHARE_BYTES as u64 {
 						return Err("Selected artwork must total at most 8 MiB");
 					}
@@ -741,13 +750,13 @@ impl Uploads {
 				count.store(paths.len(), Ordering::Release);
 				context.request_repaint();
 				let mut selected = Vec::with_capacity(paths.len());
-				let mut total = 0;
+				let mut total = 0u64;
 				for path in paths {
 					if flag.load(Ordering::Acquire) {
 						return Ok(None);
 					}
 					let source = Source::inspect(path).await?;
-					total += source.size();
+					total = total.saturating_add(source.size());
 					if total > discord_api::upload::MAX_TOTAL_BYTES {
 						return Err(
 							"Attachments must total at most 500 MB; account limits may be lower",
@@ -861,18 +870,18 @@ impl Uploads {
 				}
 				Err(mpsc::TryRecvError::Empty) => None,
 			};
-			if let Some(result) = result {
-				let upload = self.external.take().unwrap();
-				if upload.generation == generation {
-					if result.is_ok()
-						&& let Some(key) = upload.key
-					{
-						self.selected.retain(|chosen| chosen.key != key);
-						self.previewing
-							.retain(|(preview_key, _)| *preview_key != key);
-					}
-					self.public_result = Some(result);
+			if let Some(result) = result
+				&& let Some(upload) = self.external.take()
+				&& upload.generation == generation
+			{
+				if result.is_ok()
+					&& let Some(key) = upload.key
+				{
+					self.selected.retain(|chosen| chosen.key != key);
+					self.previewing
+						.retain(|(preview_key, _)| *preview_key != key);
 				}
+				self.public_result = Some(result);
 			}
 		}
 		// Each selection joins the composer as soon as it is ready; admission rechecks bounds.
@@ -955,7 +964,7 @@ impl Uploads {
 	}
 	fn push(&mut self, source: Source, preview: Option<egui::ColorImage>) -> u64 {
 		let key = self.next_key;
-		self.next_key += 1;
+		self.next_key = self.next_key.wrapping_add(1);
 		self.selected.push(Chosen {
 			key,
 			source,

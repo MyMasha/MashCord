@@ -8,6 +8,7 @@ struct Request {
 	/// The message the thread hangs off, when it was started from one.
 	message: Option<Id>,
 	name: String,
+	focus: bool,
 	submitted: bool,
 }
 
@@ -50,6 +51,7 @@ impl ThreadCreateUi {
 			channel,
 			message,
 			name: name.chars().take(100).collect(),
+			focus: true,
 			submitted: false,
 		});
 	}
@@ -63,10 +65,6 @@ impl ThreadCreateUi {
 			return;
 		};
 		let channel = request.channel;
-		if !state.can_create_thread(channel) && !request.submitted {
-			self.request = None;
-			return;
-		}
 		if request.submitted && state.channel_action_succeeded(channel) {
 			// The reducer admitted the new thread; open it like Discord does.
 			let name = request.name.trim().to_owned();
@@ -92,6 +90,17 @@ impl ThreadCreateUi {
 			}
 			return;
 		}
+		if request.submitted && !state.channel_action_pending() {
+			request.submitted = false;
+		}
+		if !state.can_create_thread(channel) && !request.submitted {
+			self.request = None;
+			return;
+		}
+		let submitting = request.submitted && state.channel_action_pending();
+		let ready_state =
+			!state.channel_action_pending() && (state.demo || state.gateway_connected);
+		let mut submit = false;
 		let mut close = false;
 		let result = dialog::Dialog::new(
 			("create-thread", channel),
@@ -105,51 +114,74 @@ impl ThreadCreateUi {
 			},
 		))
 		.width(420.0)
+		.dismissable(!submitting)
 		.show(ctx, |d| {
 			d.content(|ui| {
 				let label = dialog::label(ui, "thread-create-show-thread-name");
-				let input = dialog::input(
-					ui,
-					egui::TextEdit::singleline(&mut request.name)
-						.align(egui::Align2::LEFT_CENTER)
-						.char_limit(100),
-				)
-				.labelled_by(label.id);
+				let input = ui
+					.add_enabled_ui(!submitting, |ui| {
+						dialog::input(
+							ui,
+							egui::TextEdit::singleline(&mut request.name)
+								.align(egui::Align2::LEFT_CENTER)
+								.char_limit(100),
+						)
+						.labelled_by(label.id)
+					})
+					.inner;
+				if std::mem::take(&mut request.focus) {
+					input.request_focus();
+				}
 				if input.changed() {
 					request.name.shrink_to_fit();
 				}
+				let valid = client_core::channel_actions::valid_name(&request.name);
+				if ready_state
+					&& valid && input.lost_focus()
+					&& ui.input(|i| i.key_pressed(egui::Key::Enter))
+				{
+					submit = true;
+				}
+				dialog::hint(ui, &format!("{} / 100", request.name.chars().count()));
 				if let Some(error) = state
 					.channel_action_status(channel)
 					.filter(|_| !state.channel_action_succeeded(channel))
 				{
+					ui.add_space(6.0);
 					dialog::notice(ui, dialog::Level::Error, error);
 				}
 			});
 			d.footer(|ui| {
-				ui.add_enabled_ui(
-					!state.channel_action_pending()
-						&& (state.demo || state.gateway_connected)
-						&& client_core::channel_actions::valid_name(&request.name),
-					|ui| {
-						if dialog::action(ui, "thread-create-show-create", dialog::Action::Primary)
-							.clicked()
-						{
-							let action = Action::CreateThread {
-								name: request.name.trim().to_owned(),
-								message: request.message,
-							};
-							if let Some(command) = state.request_channel_action(channel, action) {
-								commands.push(command);
-								request.submitted = true;
-							}
-						}
-					},
-				);
-				close = dialog::action(ui, "thread-create-show-cancel", dialog::Action::Neutral)
-					.clicked();
+				let can_submit =
+					ready_state && client_core::channel_actions::valid_name(&request.name);
+				ui.add_enabled_ui(can_submit, |ui| {
+					if dialog::action(ui, "thread-create-show-create", dialog::Action::Primary)
+						.clicked()
+					{
+						submit = true;
+					}
+				});
+				if submitting {
+					ui.add(egui::Spinner::new().size(16.0));
+				}
+				ui.add_enabled_ui(!submitting, |ui| {
+					close =
+						dialog::action(ui, "thread-create-show-cancel", dialog::Action::Neutral)
+							.clicked();
+				});
 			});
 		});
-		if close || result.close {
+		let can_submit = ready_state && client_core::channel_actions::valid_name(&request.name);
+		if submit && can_submit {
+			let action = Action::CreateThread {
+				name: request.name.trim().to_owned(),
+				message: request.message,
+			};
+			if let Some(command) = state.request_channel_action(channel, action) {
+				commands.push(command);
+				request.submitted = true;
+			}
+		} else if (close || result.close) && !submitting {
 			self.request = None;
 		}
 	}

@@ -9,7 +9,7 @@ pub(super) struct AccountMenu {
 	open: bool,
 	/// Set inside the popout: the popup owns `open` until its frame finishes.
 	close: bool,
-	generation: u64,
+	generation: Option<u64>,
 	draft: String,
 	custom_open: bool,
 	/// Chosen while the editor is open; only Apply commits it to a deadline.
@@ -45,9 +45,7 @@ impl ClearAfter {
 			Self::Today => "account-menu-label-today",
 		})
 	}
-	/// Absolute deadline in milliseconds since the Unix epoch; `None` never clears.
-	fn deadline(self) -> Option<u64> {
-		let now = crate::local_time::now();
+	fn deadline_at(self, now: time::OffsetDateTime) -> Option<u64> {
 		let seconds = match self {
 			Self::Never => return None,
 			Self::Minutes30 => now.unix_timestamp() + 30 * 60,
@@ -60,6 +58,10 @@ impl ClearAfter {
 			}
 		};
 		u64::try_from(seconds).ok().map(|seconds| seconds * 1000)
+	}
+	/// Absolute deadline in milliseconds since the Unix epoch; `None` never clears.
+	fn deadline(self) -> Option<u64> {
+		self.deadline_at(crate::local_time::now())
 	}
 	/// Plain-language moment this choice lands on, for the line under the dropdown.
 	fn clears_at(self) -> Option<String> {
@@ -93,15 +95,18 @@ impl ClearAfter {
 		let Some(expires) = expires else {
 			return Self::Never;
 		};
-		Self::ALL
+		let now = crate::local_time::now();
+		// Check `Today` first so a local-midnight deadline near midnight wins exact matches
+		// and ties instead of being shadowed by a longer relative duration.
+		[Self::Today, Self::Minutes30, Self::Hour, Self::Hours4]
 			.into_iter()
-			.skip(1)
-			.find(|choice| {
+			.filter_map(|choice| {
 				choice
-					.deadline()
-					.is_some_and(|deadline| expires <= deadline)
+					.deadline_at(now)
+					.map(|deadline| (choice, expires.abs_diff(deadline)))
 			})
-			.unwrap_or(Self::Today)
+			.min_by_key(|&(_, diff)| diff)
+			.map_or(Self::Today, |(choice, _)| choice)
 	}
 }
 
@@ -110,7 +115,7 @@ impl AccountMenu {
 	#[cfg(any(test, feature = "demo"))]
 	pub(super) fn preview(&mut self, generation: u64) {
 		self.open = true;
-		self.generation = generation;
+		self.generation = Some(generation);
 	}
 	/// Fixture-only: open the custom-status editor over the popout.
 	#[cfg(any(test, feature = "demo"))]
@@ -149,18 +154,28 @@ impl MessagingUi {
 		}
 	}
 
+	fn sync_account_menu_generation(&mut self, generation: u64) {
+		if self
+			.account_menu
+			.generation
+			.is_some_and(|g| g != generation)
+		{
+			self.account_menu = AccountMenu {
+				generation: Some(generation),
+				..Default::default()
+			};
+		} else {
+			self.account_menu.generation = Some(generation);
+		}
+	}
+
 	pub(super) fn account_menu(
 		&mut self,
 		anchor: &egui::Response,
 		state: &mut State,
 		commands: &mut Vec<Command>,
 	) {
-		if self.account_menu.generation != state.generation {
-			self.account_menu = AccountMenu {
-				generation: state.generation,
-				..Default::default()
-			};
-		}
+		self.sync_account_menu_generation(state.generation);
 		if anchor.clicked() {
 			self.account_menu.open = !self.account_menu.open;
 			if self.account_menu.open {
@@ -205,23 +220,29 @@ impl MessagingUi {
 					.show(ui, |ui| self.account_menu_contents(ui, state, commands));
 			});
 		self.account_menu.open = open && !std::mem::take(&mut self.account_menu.close);
-		if self.account_menu.custom_open {
-			let ctx = anchor.ctx.clone();
-			let response = crate::dialog::Dialog::new(
-				"custom-status-editor",
-				crate::i18n::translate("account-menu-account-menu-custom-status"),
-			)
-			.subtitle(crate::i18n::translate(
-				"account-menu-account-menu-shown-next-to-your-name-across-discord",
-			))
-			.width(420.0)
-			.show(&ctx, |d| {
-				d.content(|ui| self.custom_status_editor(ui, state));
-				d.footer(|ui| self.custom_status_actions(ui));
-			});
-			if response.close {
-				self.account_menu.custom_open = false;
-			}
+	}
+
+	/// Renders the custom status editor modal independently of the sidebar account card so it
+	/// sits above profile modals and remains reachable while Voice Mode hides the sidebar.
+	pub(super) fn show_custom_status_editor(&mut self, ctx: &egui::Context, state: &State) {
+		self.sync_account_menu_generation(state.generation);
+		if !self.account_menu.custom_open {
+			return;
+		}
+		let response = crate::dialog::Dialog::new(
+			"custom-status-editor",
+			crate::i18n::translate("account-menu-account-menu-custom-status"),
+		)
+		.subtitle(crate::i18n::translate(
+			"account-menu-account-menu-shown-next-to-your-name-across-discord",
+		))
+		.width(420.0)
+		.show(ctx, |d| {
+			d.content(|ui| self.custom_status_editor(ui, state));
+			d.footer(|ui| self.custom_status_actions(ui));
+		});
+		if response.close {
+			self.account_menu.custom_open = false;
 		}
 	}
 
@@ -874,7 +895,7 @@ impl MessagingUi {
 			});
 		ui.add_space(16.0);
 		let label = dialog::label(ui, "account-menu-custom-status-editor-status-text");
-		dialog::input(
+		let input = dialog::input(
 			ui,
 			egui::TextEdit::singleline(&mut self.account_menu.draft)
 				.align(egui::Align2::LEFT_CENTER)
@@ -885,7 +906,10 @@ impl MessagingUi {
 				.char_limit(128),
 		)
 		.labelled_by(label.id);
-		let (_, valid, _) = self.custom_status_draft();
+		let (trimmed, valid, changed) = self.custom_status_draft();
+		if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid && changed {
+			self.apply_custom_status(trimmed);
+		}
 		ui.add_space(4.0);
 		// A bounded row: a bare right-to-left layout here takes the dialog's whole remaining
 		// height and the size never settles.
@@ -946,6 +970,18 @@ impl MessagingUi {
 		(draft, valid, changed)
 	}
 
+	fn apply_custom_status(&mut self, draft: String) {
+		self.own_presence.custom_status = draft.clone();
+		self.account_menu
+			.draft
+			.clone_from(&self.own_presence.custom_status);
+		self.own_presence_expires = (!draft.is_empty())
+			.then(|| self.account_menu.clear_after.deadline())
+			.flatten();
+		self.own_presence.expires_at_ms = self.own_presence_expires;
+		self.own_presence_changed = true;
+	}
+
 	/// Footer actions: Apply publishes the draft, Clear removes the live status.
 	fn custom_status_actions(&mut self, ui: &mut egui::Ui) {
 		let (draft, valid, changed) = self.custom_status_draft();
@@ -960,15 +996,7 @@ impl MessagingUi {
 			.inner
 			.clicked()
 		{
-			self.own_presence.custom_status = draft.clone();
-			self.account_menu
-				.draft
-				.clone_from(&self.own_presence.custom_status);
-			self.own_presence_expires = (!draft.is_empty())
-				.then(|| self.account_menu.clear_after.deadline())
-				.flatten();
-			self.own_presence.expires_at_ms = self.own_presence_expires;
-			self.own_presence_changed = true;
+			self.apply_custom_status(draft);
 		}
 		let clearable =
 			!self.own_presence.custom_status.is_empty() || !self.account_menu.draft.is_empty();
@@ -1042,6 +1070,7 @@ mod tests {
 					view.account_card(ui, state, &mut commands);
 					assert!(commands.is_empty());
 				});
+				view.show_custom_status_editor(ui.ctx(), state);
 			},
 		);
 		fn collect(shape: &egui::Shape, labels: &mut Vec<(String, Rect)>) {

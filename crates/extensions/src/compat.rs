@@ -10,31 +10,52 @@ use std::collections::BTreeMap;
 /// Attempts to parse a BetterDiscord, Vencord, or Equicord `.theme.css` / `.plugin.js` / `definePlugin`
 /// file into a native MashCord [`Package`].
 pub fn parse_external_package(bytes: &[u8]) -> Result<Package, Error> {
+	if bytes.len() > crate::MAX_PACKAGE_BYTES {
+		return Err(Error::Limit);
+	}
 	let text = std::str::from_utf8(bytes).map_err(|_| Error::Invalid)?;
 	let text = text.trim_start_matches('\u{feff}').trim();
 	if text.is_empty() || text.starts_with('{') || text.starts_with('[') {
 		return Err(Error::Invalid);
 	}
 	let meta = parse_metadata(text);
-	let is_plugin = text.contains("definePlugin(")
-		|| text.contains("module.exports")
-		|| text.contains("BdApi")
+	let code = strip_block_comments(text);
+	let is_plugin = code.contains("definePlugin(")
+		|| code.contains("module.exports")
+		|| code.contains("BdApi")
 		|| (meta.has_jsdoc
-			&& (text.contains("start()")
-				|| text.contains("stop()")
-				|| text.contains("getSettingsPanel")));
+			&& (code.contains("start()")
+				|| code.contains("stop()")
+				|| code.contains("getSettingsPanel")));
 	if is_plugin {
 		return build_compat_plugin(text, meta);
 	}
-	let is_css_theme = (meta.has_jsdoc && (text.contains("--") || text.contains("@import")))
-		|| ((text.contains(":root")
-			|| text.contains(".theme-dark")
-			|| text.contains(".theme-light"))
-			&& text.contains("--"));
+	let is_css_theme = (meta.has_jsdoc && (code.contains("--") || code.contains("@import")))
+		|| ((code.contains(":root")
+			|| code.contains(".theme-dark")
+			|| code.contains(".theme-light"))
+			&& code.contains("--"));
 	if is_css_theme {
-		return build_compat_theme(text, meta);
+		return build_compat_theme(&code, text, meta);
 	}
 	Err(Error::Invalid)
+}
+
+fn strip_block_comments(input: &str) -> String {
+	let mut out = String::with_capacity(input.len());
+	let mut rest = input;
+	while let Some(start) = rest.find("/*") {
+		out.push_str(&rest[..start]);
+		out.push(' ');
+		let after_open = &rest[start + 2..];
+		if let Some(end) = after_open.find("*/") {
+			rest = &after_open[end + 2..];
+		} else {
+			return out;
+		}
+	}
+	out.push_str(rest);
+	out
 }
 
 #[derive(Default)]
@@ -51,9 +72,10 @@ struct ExternalMeta {
 fn parse_metadata(text: &str) -> ExternalMeta {
 	let mut meta = ExternalMeta::default();
 	if let Some(start) = text.find("/**")
-		&& let Some(end_rel) = text[start + 3..].find("*/")
+		&& let Some(after) = text.get(start + 3..)
+		&& let Some(end_rel) = after.find("*/")
+		&& let Some(block) = after.get(..end_rel)
 	{
-		let block = &text[start + 3..start + 3 + end_rel];
 		for line in block.lines() {
 			let line = line.trim().trim_start_matches('*').trim();
 			if let Some(rest) = line.strip_prefix('@') {
@@ -84,8 +106,8 @@ fn parse_metadata(text: &str) -> ExternalMeta {
 	}
 	if meta.name.is_none()
 		&& let Some(idx) = text.find("definePlugin(")
+		&& let Some(tail) = text.get(idx..)
 	{
-		let tail = &text[idx..];
 		if let Some(name) = extract_js_string_prop(tail, "name") {
 			meta.name = Some(clean_text(&name));
 		}
@@ -98,16 +120,23 @@ fn parse_metadata(text: &str) -> ExternalMeta {
 
 fn extract_js_string_prop(src: &str, key: &str) -> Option<String> {
 	for pattern in [format!("{key}:"), format!("\"{key}\":")] {
-		if let Some(pos) = src.find(&pattern) {
-			let rest = src[pos + pattern.len()..].trim_start();
-			let quote = rest.chars().next()?;
-			if matches!(quote, '"' | '\'' | '`') {
-				let inner = &rest[quote.len_utf8()..];
-				let end = inner.find(quote)?;
-				let value = inner[..end].trim();
-				if !value.is_empty() {
-					return Some(value.to_owned());
-				}
+		let Some(pos) = src.find(&pattern) else {
+			continue;
+		};
+		let Some(rest) = src.get(pos + pattern.len()..).map(str::trim_start) else {
+			continue;
+		};
+		let Some(quote) = rest.chars().next() else {
+			continue;
+		};
+		if matches!(quote, '"' | '\'' | '`')
+			&& let Some(inner) = rest.get(quote.len_utf8()..)
+			&& let Some(end) = inner.find(quote)
+			&& let Some(raw_val) = inner.get(..end)
+		{
+			let value = raw_val.trim();
+			if !value.is_empty() {
+				return Some(value.to_owned());
 			}
 		}
 	}
@@ -148,7 +177,11 @@ fn slugify_id(name: &str, prefix: &str) -> String {
 	while slug.ends_with('-') {
 		slug.pop();
 	}
-	if slug.is_empty() || !slug.as_bytes()[0].is_ascii_alphanumeric() {
+	if slug
+		.as_bytes()
+		.first()
+		.is_none_or(|b| !b.is_ascii_alphanumeric())
+	{
 		slug = format!("{prefix}-custom");
 	}
 	if slug.len() > 56 {
@@ -173,9 +206,135 @@ fn short_hash(text: &str) -> String {
 	format!("{h:08x}")
 }
 
-fn build_compat_theme(text: &str, meta: ExternalMeta) -> Result<Package, Error> {
-	let vars = parse_css_variables(text);
-	let hash = short_hash(text);
+const DARK_SLOTS: [(&str, &[&str], &str); 14] = [
+	(
+		"accent",
+		&[
+			"--brand-experiment",
+			"--brand-500",
+			"--main-color",
+			"--accent-color",
+			"--accent",
+			"--rgb-highlight",
+		],
+		"#7c3aed",
+	),
+	(
+		"base",
+		&[
+			"--background-tertiary",
+			"--bg-overlay-3",
+			"--background-color",
+			"--bg-3",
+			"--base",
+		],
+		"#0d0f17",
+	),
+	(
+		"sidebar",
+		&[
+			"--background-secondary",
+			"--background-secondary-alt",
+			"--bg-overlay-2",
+			"--bg-2",
+			"--sidebar",
+		],
+		"#131622",
+	),
+	(
+		"chat",
+		&[
+			"--background-primary",
+			"--bg-overlay-1",
+			"--chat-background",
+			"--bg-1",
+			"--chat",
+		],
+		"#181c2b",
+	),
+	(
+		"raised",
+		&[
+			"--background-floating",
+			"--channeltextarea-background",
+			"--background-secondary-alt",
+			"--raised",
+		],
+		"#1f2437",
+	),
+	(
+		"hover",
+		&["--background-modifier-hover", "--hover-color", "--hover"],
+		"#262c42",
+	),
+	(
+		"selected",
+		&[
+			"--background-modifier-selected",
+			"--background-modifier-active",
+			"--selected",
+		],
+		"#313956",
+	),
+	(
+		"border",
+		&["--background-modifier-accent", "--border"],
+		"#2c334d",
+	),
+	(
+		"text_strong",
+		&["--header-primary", "--text-strong", "--interactive-active"],
+		"#f8fafc",
+	),
+	(
+		"text",
+		&[
+			"--text-normal",
+			"--text-primary",
+			"--interactive-normal",
+			"--text",
+		],
+		"#e2e8f0",
+	),
+	(
+		"muted",
+		&[
+			"--text-muted",
+			"--header-secondary",
+			"--interactive-muted",
+			"--muted",
+		],
+		"#94a3b8",
+	),
+	(
+		"positive",
+		&["--status-positive", "--green-360", "--positive"],
+		"#22c55e",
+	),
+	(
+		"warning",
+		&["--status-warning", "--yellow-360", "--warning"],
+		"#f59e0b",
+	),
+	(
+		"danger",
+		&["--status-danger", "--red-400", "--danger"],
+		"#ef4444",
+	),
+];
+
+const LINK_CANDIDATES: &[&str] = &["--text-link", "--link"];
+
+#[derive(Default)]
+struct CssVariableScopes {
+	root: BTreeMap<&'static str, String>,
+	dark: BTreeMap<&'static str, String>,
+	light: BTreeMap<&'static str, String>,
+}
+
+fn build_compat_theme(code: &str, raw_text: &str, meta: ExternalMeta) -> Result<Package, Error> {
+	let scopes = parse_css_variables(code);
+	let hash = short_hash(raw_text);
 	let name = meta
 		.name
 		.unwrap_or_else(|| format!("Imported CSS Theme {hash}"));
@@ -189,133 +348,55 @@ fn build_compat_theme(text: &str, meta: ExternalMeta) -> Result<Package, Error> 
 		.source
 		.unwrap_or_else(|| "https://github.com/MyMasha/MashCord".to_owned());
 
-	const DARK_SLOTS: [(&str, &[&str], &str); 14] = [
-		(
-			"accent",
-			&[
-				"--brand-experiment",
-				"--brand-500",
-				"--main-color",
-				"--accent-color",
-				"--accent",
-				"--rgb-highlight",
-			],
-			"#7c3aed",
-		),
-		(
-			"base",
-			&[
-				"--background-tertiary",
-				"--bg-overlay-3",
-				"--background-color",
-				"--bg-3",
-				"--base",
-			],
-			"#0d0f17",
-		),
-		(
-			"sidebar",
-			&[
-				"--background-secondary",
-				"--background-secondary-alt",
-				"--bg-overlay-2",
-				"--bg-2",
-				"--sidebar",
-			],
-			"#131622",
-		),
-		(
-			"chat",
-			&[
-				"--background-primary",
-				"--bg-overlay-1",
-				"--chat-background",
-				"--bg-1",
-				"--chat",
-			],
-			"#181c2b",
-		),
-		(
-			"raised",
-			&[
-				"--background-floating",
-				"--channeltextarea-background",
-				"--background-secondary-alt",
-				"--raised",
-			],
-			"#1f2437",
-		),
-		(
-			"hover",
-			&["--background-modifier-hover", "--hover-color", "--hover"],
-			"#262c42",
-		),
-		(
-			"selected",
-			&[
-				"--background-modifier-selected",
-				"--background-modifier-active",
-				"--selected",
-			],
-			"#313956",
-		),
-		(
-			"border",
-			&["--background-modifier-accent", "--border"],
-			"#2c334d",
-		),
-		(
-			"text_strong",
-			&["--header-primary", "--text-strong", "--interactive-active"],
-			"#f8fafc",
-		),
-		(
-			"text",
-			&[
-				"--text-normal",
-				"--text-primary",
-				"--interactive-normal",
-				"--text",
-			],
-			"#e2e8f0",
-		),
-		(
-			"muted",
-			&[
-				"--text-muted",
-				"--header-secondary",
-				"--interactive-muted",
-				"--muted",
-			],
-			"#94a3b8",
-		),
-		(
-			"positive",
-			&["--status-positive", "--green-360", "--positive"],
-			"#22c55e",
-		),
-		(
-			"warning",
-			&["--status-warning", "--yellow-360", "--warning"],
-			"#f59e0b",
-		),
-		(
-			"danger",
-			&["--status-danger", "--red-400", "--danger"],
-			"#ef4444",
-		),
-	];
+	let mut dark_vars = scopes.root.clone();
+	dark_vars.extend(scopes.dark);
 
 	let mut dark = BTreeMap::new();
 	for (slot, candidates, fallback) in DARK_SLOTS {
-		let color = pick_color(&vars, candidates).unwrap_or_else(|| fallback.to_owned());
+		let color = pick_color(&dark_vars, candidates).unwrap_or_else(|| fallback.to_owned());
 		dark.insert(slot.into(), color);
 	}
-	let link =
-		pick_color(&vars, &["--text-link", "--link"]).unwrap_or_else(|| dark["accent"].clone());
+	let accent = dark
+		.get("accent")
+		.cloned()
+		.unwrap_or_else(|| "#7c3aed".to_owned());
+	let base = dark
+		.get("base")
+		.cloned()
+		.unwrap_or_else(|| "#0d0f17".to_owned());
+	let chat = dark
+		.get("chat")
+		.cloned()
+		.unwrap_or_else(|| "#181c2b".to_owned());
+	let link = pick_color(&dark_vars, LINK_CANDIDATES).unwrap_or(accent);
 	dark.insert("link".into(), link);
 	dark.insert("accent_text".into(), "#ffffff".into());
-	let backdrop = Some([dark["base"].clone(), dark["chat"].clone()]);
+	let backdrop = Some([base, chat]);
+
+	let light = if scopes.light.is_empty() {
+		ThemePalette::default()
+	} else {
+		let mut light_vars = scopes.root;
+		light_vars.extend(scopes.light);
+		let mut colors = BTreeMap::new();
+		for (slot, candidates, _) in DARK_SLOTS {
+			if let Some(color) = pick_color(&light_vars, candidates) {
+				colors.insert(slot.into(), color);
+			}
+		}
+		if let Some(link) = pick_color(&light_vars, LINK_CANDIDATES) {
+			colors.insert("link".into(), link);
+		}
+		let backdrop = match (colors.get("base"), colors.get("chat")) {
+			(Some(base), Some(chat)) => Some([base.clone(), chat.clone()]),
+			_ => None,
+		};
+		ThemePalette {
+			background: None,
+			colors,
+			backdrop,
+		}
+	};
 
 	let package = Package {
 		manifest: Manifest {
@@ -331,7 +412,7 @@ fn build_compat_theme(text: &str, meta: ExternalMeta) -> Result<Package, Error> 
 			actions: Vec::new(),
 		},
 		theme: Some(Theme {
-			light: ThemePalette::default(),
+			light,
 			dark: ThemePalette {
 				background: None,
 				colors: dark,
@@ -347,35 +428,231 @@ fn build_compat_theme(text: &str, meta: ExternalMeta) -> Result<Package, Error> 
 	Ok(package)
 }
 
-fn parse_css_variables(css: &str) -> BTreeMap<String, String> {
-	let mut vars = BTreeMap::new();
-	for segment in css.split([';', '\n', '{', '}']) {
-		let line = segment.trim();
-		if let Some(rest) = line.strip_prefix("--")
-			&& let Some((name, raw_val)) = rest.split_once(':')
-		{
-			let key = format!("--{}", name.trim().to_ascii_lowercase());
-			let val = raw_val.trim().trim_end_matches("!important").trim();
-			if let Some(hex) = normalize_css_color(val) {
-				vars.insert(key, hex);
-			}
-		}
-	}
-	vars
+fn known_css_var(raw_name: &str) -> Option<&'static str> {
+	DARK_SLOTS
+		.iter()
+		.flat_map(|(_, candidates, _)| candidates.iter().copied())
+		.chain(LINK_CANDIDATES.iter().copied())
+		.find(|candidate| {
+			candidate
+				.strip_prefix("--")
+				.is_some_and(|name| name.eq_ignore_ascii_case(raw_name))
+		})
 }
 
-fn pick_color(vars: &BTreeMap<String, String>, candidates: &[&str]) -> Option<String> {
+fn contains_css_class(selector: &str, class_name: &str) -> bool {
+	let mut rest = selector;
+	while let Some(pos) = rest.find(class_name) {
+		let after = &rest[pos + class_name.len()..];
+		let boundary = after
+			.as_bytes()
+			.first()
+			.is_none_or(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'-' | b'_'));
+		if boundary {
+			return true;
+		}
+		rest = after;
+	}
+	false
+}
+
+fn classify_selector(selector: &str) -> (bool, bool, bool) {
+	let mut dark = false;
+	let mut light = false;
+	let mut root = false;
+	for part in selector.split(',') {
+		let part = part.trim();
+		if part.is_empty() {
+			continue;
+		}
+		let has_dark = contains_css_class(part, ".theme-dark");
+		let has_light = contains_css_class(part, ".theme-light");
+		if has_dark {
+			dark = true;
+		}
+		if has_light {
+			light = true;
+		}
+		if !has_dark && !has_light {
+			root = true;
+		}
+	}
+	if !dark && !light && !root {
+		root = true;
+	}
+	(dark, light, root)
+}
+
+fn strip_important(value: &str) -> &str {
+	let trimmed = value.trim();
+	const SUFFIX: &[u8] = b"!important";
+	if trimmed.len() >= SUFFIX.len()
+		&& trimmed.as_bytes()[trimmed.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+	{
+		trimmed[..trimmed.len() - SUFFIX.len()].trim_end()
+	} else {
+		trimmed
+	}
+}
+
+fn record_css_declaration(decl: &str, selectors: &[String], scopes: &mut CssVariableScopes) {
+	let line = decl.trim();
+	let Some(rest) = line.strip_prefix("--") else {
+		return;
+	};
+	let Some((name, raw_val)) = rest.split_once(':') else {
+		return;
+	};
+	let Some(key) = known_css_var(name.trim()) else {
+		return;
+	};
+	let val = strip_important(raw_val);
+	let Some(hex) = normalize_css_color(val) else {
+		return;
+	};
+	let (dark, light, root) = selectors
+		.iter()
+		.rev()
+		.map(String::as_str)
+		.find(|s| !s.trim_start().starts_with('@'))
+		.map_or((false, false, true), classify_selector);
+	if dark {
+		scopes.dark.insert(key, hex.clone());
+	}
+	if light {
+		scopes.light.insert(key, hex.clone());
+	}
+	if root {
+		scopes.root.insert(key, hex);
+	}
+}
+
+fn parse_css_variables(css: &str) -> CssVariableScopes {
+	let mut scopes = CssVariableScopes::default();
+	let mut selectors: Vec<String> = Vec::new();
+	let mut buf = String::new();
+	for ch in css.chars() {
+		match ch {
+			'{' => {
+				selectors.push(buf.trim().to_owned());
+				buf.clear();
+			}
+			'}' => {
+				record_css_declaration(&buf, &selectors, &mut scopes);
+				buf.clear();
+				selectors.pop();
+			}
+			';' => {
+				record_css_declaration(&buf, &selectors, &mut scopes);
+				buf.clear();
+			}
+			_ => buf.push(ch),
+		}
+	}
+	record_css_declaration(&buf, &selectors, &mut scopes);
+	scopes
+}
+
+fn pick_color(vars: &BTreeMap<&'static str, String>, candidates: &[&str]) -> Option<String> {
 	candidates.iter().find_map(|key| vars.get(*key).cloned())
+}
+
+fn parse_rgb_channel(token: &str) -> Option<u8> {
+	if let Some(pct) = token.strip_suffix('%') {
+		let value: f32 = pct.parse().ok()?;
+		value
+			.is_finite()
+			.then(|| (value.clamp(0.0, 100.0) * 2.55).round() as u8)
+	} else {
+		let value: f32 = token.parse().ok()?;
+		value
+			.is_finite()
+			.then(|| value.clamp(0.0, 255.0).round() as u8)
+	}
+}
+
+fn parse_alpha_channel(token: &str) -> Option<u8> {
+	if let Some(pct) = token.strip_suffix('%') {
+		let value: f32 = pct.parse().ok()?;
+		value
+			.is_finite()
+			.then(|| (value.clamp(0.0, 100.0) * 2.55).round() as u8)
+	} else {
+		let value: f32 = token.parse().ok()?;
+		value
+			.is_finite()
+			.then(|| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+	}
+}
+
+fn parse_rgb_function(raw: &str) -> Option<String> {
+	let (func, rest) = raw.split_once('(')?;
+	if !(func.eq_ignore_ascii_case("rgb") || func.eq_ignore_ascii_case("rgba")) {
+		return None;
+	}
+	let inner = rest.strip_suffix(')')?.trim();
+	if inner.is_empty() || inner.contains(['(', ')']) {
+		return None;
+	}
+	let ([r_tok, g_tok, b_tok], alpha_token): ([&str; 3], Option<&str>) = if inner.contains(',') {
+		if inner.contains('/') {
+			return None;
+		}
+		let mut parts = inner.split(',').map(str::trim);
+		let r = parts.next()?;
+		let g = parts.next()?;
+		let b = parts.next()?;
+		let a = parts.next();
+		if parts.next().is_some() {
+			return None;
+		}
+		([r, g, b], a)
+	} else if let Some((rgb_part, alpha_part)) = inner.split_once('/') {
+		if alpha_part.contains('/') {
+			return None;
+		}
+		let mut rgb = rgb_part.split_whitespace();
+		let r = rgb.next()?;
+		let g = rgb.next()?;
+		let b = rgb.next()?;
+		if rgb.next().is_some() {
+			return None;
+		}
+		let mut alpha = alpha_part.split_whitespace();
+		let a = alpha.next()?;
+		if alpha.next().is_some() {
+			return None;
+		}
+		([r, g, b], Some(a))
+	} else {
+		let mut rgb = inner.split_whitespace();
+		let r = rgb.next()?;
+		let g = rgb.next()?;
+		let b = rgb.next()?;
+		if rgb.next().is_some() {
+			return None;
+		}
+		([r, g, b], None)
+	};
+	let r = parse_rgb_channel(r_tok)?;
+	let g = parse_rgb_channel(g_tok)?;
+	let b = parse_rgb_channel(b_tok)?;
+	match alpha_token {
+		Some(alpha) => {
+			let a = parse_alpha_channel(alpha)?;
+			Some(format!("#{r:02x}{g:02x}{b:02x}{a:02x}"))
+		}
+		None => Some(format!("#{r:02x}{g:02x}{b:02x}")),
+	}
 }
 
 fn normalize_css_color(raw: &str) -> Option<String> {
 	let raw = raw.trim();
 	if let Some(hex) = raw.strip_prefix('#') {
-		let hex = hex.split_whitespace().next().unwrap_or(hex);
 		if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
 			return None;
 		}
-		match hex.len() {
+		return match hex.len() {
 			3 | 4 => {
 				let mut out = String::with_capacity(1 + hex.len() * 2);
 				out.push('#');
@@ -384,36 +661,22 @@ fn normalize_css_color(raw: &str) -> Option<String> {
 					out.push(c);
 					out.push(c);
 				}
-				return Some(out);
+				Some(out)
 			}
-			6 | 8 => return Some(format!("#{}", hex.to_ascii_lowercase())),
-			_ => return None,
-		}
+			6 | 8 => Some(format!("#{}", hex.to_ascii_lowercase())),
+			_ => None,
+		};
 	}
-	if let Some(inner) = raw
-		.strip_prefix("rgb(")
-		.or_else(|| raw.strip_prefix("rgba("))
-		.and_then(|s| s.strip_suffix(')'))
-	{
-		let nums: Vec<f32> = inner
-			.split([',', '/'])
-			.flat_map(|s| s.split_whitespace())
-			.filter_map(|t| t.trim_end_matches('%').parse::<f32>().ok())
-			.collect();
-		if nums.len() >= 3 {
-			let r = (nums[0].clamp(0.0, 255.0)) as u8;
-			let g = (nums[1].clamp(0.0, 255.0)) as u8;
-			let b = (nums[2].clamp(0.0, 255.0)) as u8;
-			return Some(format!("#{r:02x}{g:02x}{b:02x}"));
-		}
+	if let Some(color) = parse_rgb_function(raw) {
+		return Some(color);
 	}
 	// Bare comma-separated RGB triplet (e.g. `--rgb-highlight: 124, 58, 237`)
-	let parts: Vec<u8> = raw
-		.split(',')
-		.filter_map(|p| p.trim().parse::<u8>().ok())
-		.collect();
-	if parts.len() == 3 {
-		return Some(format!("#{:02x}{:02x}{:02x}", parts[0], parts[1], parts[2]));
+	let mut parts = raw.split(',').map(str::trim);
+	if let (Some(r), Some(g), Some(b), None) =
+		(parts.next(), parts.next(), parts.next(), parts.next())
+		&& let (Ok(r), Ok(g), Ok(b)) = (r.parse::<u8>(), g.parse::<u8>(), b.parse::<u8>())
+	{
+		return Some(format!("#{r:02x}{g:02x}{b:02x}"));
 	}
 	None
 }
@@ -578,8 +841,8 @@ fn build_static_output_wasm(activate_json: &[u8], panel_json: &[u8]) -> Result<V
 	// Function section (3): func 0 -> type 0, func 1 -> type 1
 	push_section(&mut wasm, 3, &[0x02, 0x00, 0x01]);
 
-	// Memory section (5): 1 memory, min 2 pages (128 KiB), max 2 pages so ALLOC_PTR + MAX_IO_BYTES fits.
-	push_section(&mut wasm, 5, &[0x01, 0x01, 0x02, 0x02]);
+	// Memory section (5): 1 memory, min 5 pages (320 KiB), max 5 pages so ALLOC_PTR + MAX_IO_BYTES (272 KiB) fits.
+	push_section(&mut wasm, 5, &[0x01, 0x01, 0x05, 0x05]);
 
 	// Export section (7): memory, mashcord_alloc (func 0), mashcord_invoke (func 1)
 	let mut exp_sec = vec![0x03];

@@ -32,28 +32,31 @@ pub fn decode(hash: &[u8]) -> Option<ColorImage> {
 	};
 	let ac_start = if has_alpha { 6 } else { 5 };
 	let mut ac_index = 0usize;
-	let mut channel = |nx: usize, ny: usize, scale: f32| -> Option<Vec<f32>> {
-		let mut ac = Vec::new();
+	let mut channel = |nx: usize, ny: usize, scale: f32, out: &mut [f32]| -> Option<()> {
+		let mut len = 0usize;
 		for cy in 0..ny {
 			let mut cx = usize::from(cy == 0);
 			while cx * ny < nx * (ny - cy) {
 				let byte = *hash.get(ac_start + (ac_index >> 1))?;
 				let nibble = (byte >> ((ac_index & 1) << 2)) & 15;
-				ac.push((f32::from(nibble) / 7.5 - 1.0) * scale);
+				out[len] = (f32::from(nibble) / 7.5 - 1.0) * scale;
+				len += 1;
 				ac_index += 1;
 				cx += 1;
 			}
 		}
-		Some(ac)
+		Some(())
 	};
-	let l_ac = channel(lx, ly, l_scale)?;
-	let p_ac = channel(3, 3, p_scale * 1.25)?;
-	let q_ac = channel(3, 3, q_scale * 1.25)?;
-	let a_ac = if has_alpha {
-		channel(5, 5, a_scale)?
-	} else {
-		Vec::new()
-	};
+	let mut l_ac = [0.0f32; 27];
+	let mut p_ac = [0.0f32; 5];
+	let mut q_ac = [0.0f32; 5];
+	let mut a_ac = [0.0f32; 14];
+	channel(lx, ly, l_scale, &mut l_ac)?;
+	channel(3, 3, p_scale * 1.25, &mut p_ac)?;
+	channel(3, 3, q_scale * 1.25, &mut q_ac)?;
+	if has_alpha {
+		channel(5, 5, a_scale, &mut a_ac)?;
+	}
 
 	let ratio = lx as f32 / ly as f32;
 	let (w, h) = if ratio > 1.0 {
@@ -65,16 +68,20 @@ pub fn decode(hash: &[u8]) -> Option<ColorImage> {
 	let mut pixels = Vec::with_capacity(w * h);
 	let cx_count = lx.max(if has_alpha { 5 } else { 3 });
 	let cy_count = ly.max(if has_alpha { 5 } else { 3 });
-	let mut fx = [0f32; 7];
+	let mut fx_table = [[0f32; 7]; 32];
+	for (x, row) in fx_table.iter_mut().enumerate().take(w) {
+		let base = std::f32::consts::PI / w as f32 * (x as f32 + 0.5);
+		for (cx, value) in row.iter_mut().enumerate().take(cx_count) {
+			*value = (base * cx as f32).cos();
+		}
+	}
 	let mut fy = [0f32; 7];
 	for y in 0..h {
+		let base_y = std::f32::consts::PI / h as f32 * (y as f32 + 0.5);
 		for (cy, value) in fy.iter_mut().enumerate().take(cy_count) {
-			*value = (std::f32::consts::PI / h as f32 * (y as f32 + 0.5) * cy as f32).cos();
+			*value = (base_y * cy as f32).cos();
 		}
-		for x in 0..w {
-			for (cx, value) in fx.iter_mut().enumerate().take(cx_count) {
-				*value = (std::f32::consts::PI / w as f32 * (x as f32 + 0.5) * cx as f32).cos();
-			}
+		for fx in fx_table.iter().take(w) {
 			let (mut l, mut p, mut q, mut a) = (l_dc, p_dc, q_dc, a_dc);
 			let mut j = 0;
 			for (cy, fy) in fy.iter().enumerate().take(ly) {

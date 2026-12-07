@@ -52,8 +52,8 @@ pub struct Page {
 impl Entry {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
-			+ self.target_id.as_ref().map_or(0, String::capacity)
-			+ self.reason.as_ref().map_or(0, String::capacity)
+			+ crate::validation::opt_str_capacity(&self.target_id)
+			+ crate::validation::opt_str_capacity(&self.reason)
 			+ self.changes.capacity() * size_of::<Change>()
 			+ self
 				.changes
@@ -70,15 +70,17 @@ impl Entry {
 				.sum::<usize>()
 	}
 	pub fn valid(&self) -> bool {
-		self.id.0 != 0
+		self.id.is_valid()
 			&& self.action_type != 0
-			&& self.user_id.is_none_or(|id| id.0 != 0)
-			&& self.target_id.as_ref().is_none_or(|id| {
-				!id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
-			}) && self
-			.reason
-			.as_ref()
-			.is_none_or(|reason| reason.len() <= 2048 && reason.chars().count() <= 512)
+			&& self.user_id.is_none_or(Id::is_valid)
+			&& self
+				.target_id
+				.as_deref()
+				.is_none_or(|id| !id.is_empty() && crate::validation::valid_text_bytes(id, 128))
+			&& self
+				.reason
+				.as_ref()
+				.is_none_or(|reason| reason.len() <= 2048 && reason.chars().count() <= 512)
 			&& self.changes.len() <= MAX_CHANGES
 			&& self.changes.iter().all(|change| {
 				key_valid(&change.key) && patch_valid(&change.old) && patch_valid(&change.new)
@@ -94,7 +96,7 @@ impl Page {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.entries.iter().map(Entry::bytes).sum::<usize>()
-			+ self.entries.capacity().saturating_sub(self.entries.len()) * size_of::<Entry>()
+			+ crate::validation::vec_spare_bytes(&self.entries)
 			+ self.users.capacity() * size_of::<User>()
 			+ self.users.iter().map(User::heap_bytes).sum::<usize>()
 	}
@@ -133,17 +135,11 @@ impl Page {
 	}
 }
 fn patch_bytes(value: &Patch<String>) -> usize {
-	match value {
-		Patch::Value(value) => value.capacity(),
-		_ => 0,
-	}
+	value.as_value().map_or(0, String::capacity)
 }
 fn patch_valid(value: &Patch<String>) -> bool {
-	match value {
-		Patch::Value(value) => value.len() <= MAX_VALUE_BYTES,
-		_ => true,
-	}
+	value.is_valid_value(|value| value.len() <= MAX_VALUE_BYTES)
 }
 fn key_valid(key: &str) -> bool {
-	!key.is_empty() && key.len() <= 128 && !key.chars().any(char::is_control)
+	!key.is_empty() && crate::validation::valid_text_bytes(key, 128)
 }

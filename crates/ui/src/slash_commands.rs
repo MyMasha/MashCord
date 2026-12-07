@@ -284,7 +284,14 @@ impl Menu {
 				)
 			});
 			if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
-				self.dismissed = true;
+				if self.active.is_some() {
+					self.active = None;
+					self.error = None;
+					self.dismissed = false;
+					self.focus_argument = false;
+				} else {
+					self.dismissed = true;
+				}
 				return None;
 			}
 			if self.active.is_some() {
@@ -814,6 +821,18 @@ impl Menu {
 							"slash-commands-composer-choose-a-different-command"
 						)
 					));
+					if icons::button(
+						ui,
+						icons::Icon::Close,
+						24.0,
+						&crate::i18n::translate(
+							"slash-commands-composer-choose-a-different-command",
+						),
+					)
+					.clicked()
+					{
+						back = true;
+					}
 					if !allowed {
 						ui.add(
 							egui::Label::new(
@@ -1376,8 +1395,10 @@ fn argument(
 				egui::ScrollArea::vertical()
 					.max_height(180.0)
 					.show(ui, |ui| {
+						let mut any = false;
 						if matches!(option.kind, 6 | 9) {
 							for user in mentions::known_users(state, channel) {
+								any = true;
 								if ui.button(format!("@{}", user.name)).clicked() {
 									*value = user.id.to_string();
 									ui.close();
@@ -1386,6 +1407,7 @@ fn argument(
 						}
 						if matches!(option.kind, 8 | 9) {
 							for role in mentions::known_roles(state, channel) {
+								any = true;
 								if ui.button(format!("@{}", role.name)).clicked() {
 									*value = role.id.to_string();
 									ui.close();
@@ -1407,11 +1429,19 @@ fn argument(
 								})
 								.take(256)
 							{
+								any = true;
 								if ui.button(format!("#{}", target.name)).clicked() {
 									*value = target.id.to_string();
 									ui.close();
 								}
 							}
+						}
+						if !any {
+							ui.weak(crate::i18n::translate(if option.kind == 7 {
+								"search-overlays-no-matching-channels"
+							} else {
+								"search-filters-user-picker-no-matching-users"
+							}));
 						}
 					});
 			});

@@ -8,8 +8,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 #[derive(Deserialize)]
 struct ColorsWire {
-	primary_color: u32,
+	#[serde(default)]
+	primary_color: Option<u32>,
+	#[serde(default)]
 	secondary_color: Option<u32>,
+	#[serde(default)]
 	tertiary_color: Option<u32>,
 }
 #[derive(Deserialize)]
@@ -36,7 +39,7 @@ impl RoleWire {
 				..Colors::default()
 			},
 			|colors| Colors {
-				primary: colors.primary_color,
+				primary: colors.primary_color.unwrap_or(self.color),
 				secondary: colors.secondary_color,
 				tertiary: colors.tertiary_color,
 			},
@@ -224,6 +227,37 @@ mod tests {
 				Some(&role)
 			)
 			.is_err()
+		);
+	}
+
+	#[test]
+	fn server_roles_accept_null_primary_color_fallback() {
+		let bytes = serde_json::to_vec(&json!({
+			"id": "4",
+			"name": "Member",
+			"permissions": "0",
+			"color": 0x5865f2_u32,
+			"colors": {
+				"primary_color": null,
+				"secondary_color": null,
+				"tertiary_color": null
+			},
+			"position": 1,
+			"hoist": false,
+			"mentionable": false,
+			"managed": false,
+			"icon": null,
+			"unicode_emoji": null
+		}))
+		.unwrap();
+		let decoded = role(&bytes).expect("null primary_color should fall back to color");
+		assert_eq!(
+			decoded.colors,
+			Colors {
+				primary: 0x5865f2,
+				secondary: None,
+				tertiary: None,
+			}
 		);
 	}
 }

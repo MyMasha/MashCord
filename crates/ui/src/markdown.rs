@@ -282,11 +282,26 @@ fn bidi_spans(spans: &[(String, Style)]) -> Option<(Vec<(String, Style)>, bool)>
 	}
 	Some((visual, right_aligned))
 }
+/// True when `text` contains any strong RTL or explicit RTL directional character.
+fn text_has_rtl(text: &str) -> bool {
+	!text.is_ascii()
+		&& text.chars().any(|chr| {
+			matches!(
+				unicode_bidi::bidi_class(chr),
+				unicode_bidi::BidiClass::R
+					| unicode_bidi::BidiClass::AL
+					| unicode_bidi::BidiClass::RLE
+					| unicode_bidi::BidiClass::RLO
+					| unicode_bidi::BidiClass::RLI
+			)
+		})
+}
+
 /// Emoji artwork is taller than the body font, so any line carrying it grows. Knowing this at
 /// parse time lets every widget on a line reserve that height before the first one is placed.
 fn has_artwork(spans: &[(String, Style)]) -> bool {
 	spans.iter().any(|(text, style)| {
-		if style.code {
+		if style.code || (text.is_ascii() && !text.contains('<')) {
 			return false;
 		}
 		let mut offset = 0;
@@ -372,6 +387,8 @@ pub struct Formatted {
 	artwork: bool,
 	/// Set when the whole message is emoji, which Discord draws at a larger size.
 	jumbo: bool,
+	/// Set when any span contains an RTL directional character; lets LTR messages skip BiDi scans.
+	has_rtl: bool,
 	pub links: Vec<String>,
 	pub limited: bool,
 	pub spoilers: bool,
@@ -658,7 +675,7 @@ pub(super) fn confirm_external_link_noting(
 fn normalize_fences(input: &str) -> std::borrow::Cow<'_, str> {
 	let bytes = input.as_bytes();
 	let mut out: Option<String> = None;
-	let mut open = false;
+	let mut open_ticks: Option<usize> = None;
 	let mut i = 0;
 	let mut copied = 0;
 	while let Some(offset) = input[i..].find("```") {
@@ -667,22 +684,36 @@ fn normalize_fences(input: &str) -> std::borrow::Cow<'_, str> {
 		while run_end < bytes.len() && bytes[run_end] == b'`' {
 			run_end += 1;
 		}
+		let run_len = run_end - at;
 		let line_end = input[run_end..]
 			.find('\n')
 			.map_or(input.len(), |n| run_end + n);
-		if !open {
-			if input[run_end..line_end].contains("```") {
-				// Single-line fence pair: skip past the closing run on this line.
-				let close = run_end + input[run_end..line_end].find("```").unwrap_or(0);
+		let Some(required_ticks) = open_ticks else {
+			let mut scan = run_end;
+			let mut single_line_close = None;
+			while let Some(rel) = input[scan..line_end].find("```") {
+				let close = scan + rel;
 				let mut close_end = close;
-				while close_end < bytes.len() && bytes[close_end] == b'`' {
+				while close_end < line_end && bytes[close_end] == b'`' {
 					close_end += 1;
 				}
+				if close_end - close >= run_len {
+					single_line_close = Some(close_end);
+					break;
+				}
+				scan = close_end;
+			}
+			if let Some(close_end) = single_line_close {
+				// Single-line fence pair: skip past the closing run on this line.
 				i = close_end;
 				continue;
 			}
-			open = true;
+			open_ticks = Some(run_len);
 			i = line_end;
+			continue;
+		};
+		if run_len < required_ticks {
+			i = run_end;
 			continue;
 		}
 		let line_start = input[..at].rfind('\n').map_or(0, |n| n + 1);
@@ -701,7 +732,7 @@ fn normalize_fences(input: &str) -> std::borrow::Cow<'_, str> {
 				copied = run_end;
 			}
 		}
-		open = false;
+		open_ticks = None;
 		i = run_end;
 	}
 	match out {
@@ -892,6 +923,7 @@ impl Formatted {
 			spoilers: false,
 			artwork: false,
 			jumbo: false,
+			has_rtl: false,
 			link_occurrence: 0,
 		};
 		let mut stack = Vec::new();
@@ -1220,7 +1252,9 @@ impl Formatted {
 				.links
 				.iter()
 				.any(|url| model::ImageShare::from_url(url).is_some());
-		output.jumbo = only_emoji(&output.spans, &output.blocks, output.mention_count);
+		output.jumbo =
+			output.artwork && only_emoji(&output.spans, &output.blocks, output.mention_count);
+		output.has_rtl = output.spans.iter().any(|(text, _)| text_has_rtl(text));
 		output
 	}
 	pub fn missing_channel_reference(
@@ -1257,10 +1291,12 @@ impl Formatted {
 			spoilers: concealed,
 			artwork: false,
 			jumbo: false,
+			has_rtl: text_has_rtl(input),
 			link_occurrence: 0,
 		};
 		formatted.artwork = has_artwork(&formatted.spans);
-		formatted.jumbo = only_emoji(&formatted.spans, &formatted.blocks, formatted.mention_count);
+		formatted.jumbo = formatted.artwork
+			&& only_emoji(&formatted.spans, &formatted.blocks, formatted.mention_count);
 		formatted
 	}
 	fn push_spoiler_literal(
@@ -1689,7 +1725,8 @@ impl Formatted {
 						start += count;
 						continue;
 					}
-					if start >= ltr_until
+					if self.has_rtl
+						&& start >= ltr_until
 						&& spans[start].1.block.is_none()
 						&& (quoted || !spans[start].1.quote)
 					{
@@ -1704,16 +1741,7 @@ impl Formatted {
 							style
 								.spoiler
 								.is_none_or(|region| *render.revealed & (1_u32 << region) != 0)
-								&& text.chars().any(|chr| {
-									matches!(
-										unicode_bidi::bidi_class(chr),
-										unicode_bidi::BidiClass::R
-											| unicode_bidi::BidiClass::AL
-											| unicode_bidi::BidiClass::RLE
-											| unicode_bidi::BidiClass::RLO
-											| unicode_bidi::BidiClass::RLI
-									)
-								})
+								&& text_has_rtl(text)
 						}) {
 							reserve(ui);
 							self.show_rtl(ui, paragraph, render);
@@ -1802,19 +1830,22 @@ impl Formatted {
 								.is_some();
 							// Like Discord, selecting a channel reference copies `#name`.
 							let copied = format!("#{}", pill.name);
-							let response = pill
-								.show(
+							let response = crate::design::LazyHover::on_hover_text_with(
+								pill.show(
 									ui,
 									render.images,
 									render.demo,
 									render.line,
 									Some((&mut *render.surface, &copied)),
-								)
-								.on_hover_text(crate::i18n::translate(if known {
-									"markdown-show-run-open-channel"
-								} else {
-									"markdown-show-run-load-channel"
-								}));
+								),
+								|| {
+									crate::i18n::translate(if known {
+										"markdown-show-run-open-channel"
+									} else {
+										"markdown-show-run-load-channel"
+									})
+								},
+							);
 							if response.clicked() {
 								*render.channel = Some(id);
 							}
@@ -1824,9 +1855,12 @@ impl Formatted {
 							let (galley_pos, galley, response) = egui::Label::new(&spans[start].0)
 								.selectable(true)
 								.layout_in_ui(ui);
-							let response = response.on_hover_text(crate::i18n::translate(
-								"markdown-show-run-channel-unavailable-or-unsupported-in-this-session",
-							));
+							let response =
+								crate::design::LazyHover::on_hover_text_with(response, || {
+									crate::i18n::translate(
+										"markdown-show-run-channel-unavailable-or-unsupported-in-this-session",
+									)
+								});
 							render.surface.keep(&response);
 							render.surface.embed(&response, galley_pos, galley);
 						}
@@ -1867,18 +1901,18 @@ impl Formatted {
 						let colors = crate::design::palette(ui);
 						let user = crate::mentions::find_user(id, render.users, render.source);
 						let label = crate::mentions::mention_label(id, render.users, render.source);
-						let response = crate::channel::pill::mention(
-							ui,
-							&label,
-							colors.mention_text,
-							colors.mention_bg,
-							egui::Sense::click(),
-							render.line,
-							Some(&mut *render.surface),
-						)
-						.on_hover_text(crate::i18n::translate(
-							"markdown-show-run-open-user-profile",
-						));
+						let response = crate::design::LazyHover::on_hover_text_with(
+							crate::channel::pill::mention(
+								ui,
+								&label,
+								colors.mention_text,
+								colors.mention_bg,
+								egui::Sense::click(),
+								render.line,
+								Some(&mut *render.surface),
+							),
+							|| crate::i18n::translate("markdown-show-run-open-user-profile"),
+						);
 						response.widget_info(|| {
 							egui::WidgetInfo::labeled(
 								egui::Role::Link,
@@ -1908,15 +1942,12 @@ impl Formatted {
 						let role = style
 							.role
 							.and_then(|id| render.roles.iter().find(|role| role.id == id));
-						let label = match style.role {
-							Some(id) => format!(
-								"@{}",
-								role.map_or_else(
-									|| format!("unknown-role ({id})"),
-									|role| role.name.clone()
-								)
-							),
-							None => spans[start].0.clone(),
+						let label: std::borrow::Cow<'_, str> = match style.role {
+							Some(id) => std::borrow::Cow::Owned(match role {
+								Some(role) => format!("@{}", role.name),
+								None => format!("@unknown-role ({id})"),
+							}),
+							None => std::borrow::Cow::Borrowed(spans[start].0.as_str()),
 						};
 						let (color, background) =
 							mention_colors(ui, role.map(|role| role.color).or(style.role_color));
@@ -1930,7 +1961,11 @@ impl Formatted {
 							Some(&mut *render.surface),
 						);
 						response.widget_info(|| {
-							egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &label)
+							egui::WidgetInfo::labeled(
+								egui::Role::Label,
+								ui.is_enabled(),
+								label.as_ref(),
+							)
 						});
 						start += 1;
 						continue;
@@ -2031,6 +2066,7 @@ impl Formatted {
 								ui,
 								true,
 								false,
+								false,
 								render.images,
 								render.demo,
 								render.guilds,
@@ -2055,6 +2091,7 @@ impl Formatted {
 								ui,
 								true,
 								self.jumbo,
+								self.has_rtl,
 								render.images,
 								render.demo,
 								render.guilds,
@@ -2082,6 +2119,7 @@ impl Formatted {
 							ui,
 							false,
 							self.jumbo,
+							self.has_rtl,
 							render.images,
 							render.demo,
 							render.guilds,
@@ -2120,7 +2158,7 @@ impl Formatted {
 			.language
 			.map(crate::highlight::Language::name)
 			.filter(|_| !block.tag.is_empty())
-			.map_or_else(|| block.tag.clone(), str::to_owned);
+			.unwrap_or(&block.tag);
 		let display = block.display.as_deref().unwrap_or(&block.code);
 		let plain = [(0, display.len() as u32, crate::highlight::Token::Plain)];
 		let segments: &[crate::highlight::Segment] = if block.segments.is_empty() {
@@ -2146,7 +2184,7 @@ impl Formatted {
 					if !label.is_empty() {
 						ui.horizontal(|ui| {
 							ui.label(
-								egui::RichText::new(&label)
+								egui::RichText::new(label)
 									.small()
 									.color(colors.muted)
 									.family(crate::design::semibold_family(ui.ctx())),
@@ -2399,21 +2437,13 @@ impl Formatted {
 					text
 				}
 			} else if let Some(id) = style.role {
+				let role = render.roles.iter().find(|role| role.id == id);
 				resolved = format!(
 					"@{}",
-					render
-						.roles
-						.iter()
-						.find(|role| role.id == id)
-						.map_or("unknown-role", |role| role.name.as_str())
+					role.map_or("unknown-role", |role| role.name.as_str())
 				);
 				style.mass_mention = true;
-				style.role_color = render
-					.roles
-					.iter()
-					.find(|role| role.id == id)
-					.map(|role| role.color)
-					.filter(|color| *color != 0);
+				style.role_color = role.map(|role| role.color).filter(|color| *color != 0);
 				&resolved
 			} else if let Some((seconds, kind)) = style.timestamp {
 				resolved = crate::local_time::discord_timestamp(seconds, kind)
@@ -2676,7 +2706,7 @@ impl Formatted {
 						*render.channel = Some(*id);
 					}
 				}
-				Action::User(id) => {
+				Action::User(id) if hit.clicked() || hit.contains_pointer() => {
 					let user = crate::mentions::find_user(*id, render.users, render.source)
 						.cloned()
 						.unwrap_or(model::User {
@@ -2728,6 +2758,7 @@ impl Formatted {
 		ui: &mut egui::Ui,
 		link: bool,
 		jumbo: bool,
+		has_rtl: bool,
 		images: &mut crate::avatars::Avatars,
 		demo: bool,
 		guilds: &[model::Guild],
@@ -2746,8 +2777,8 @@ impl Formatted {
 		let mut atlas = None;
 		let body = egui::TextStyle::Body.resolve(ui.style());
 		let mut job = LayoutJob::default();
-		let source: String = spans.iter().map(|(text, _)| text.as_str()).collect();
-		let bidi = if shared.is_none() {
+		let logical_spans = spans;
+		let bidi = if has_rtl && shared.is_none() {
 			bidi_spans(spans)
 		} else {
 			None
@@ -2777,19 +2808,31 @@ impl Formatted {
 		let kept = total.saturating_sub(trailing);
 		// Each blank row keeps the height its newline had in the galley, so the paragraph gap
 		// survives and selection still copies it as a blank line.
-		let blank = spans.last().map_or(0.0, |(_, style)| {
-			let format = Self::format(ui, style);
-			let height = format
-				.line_height
-				.unwrap_or_else(|| ui.fonts_mut(|fonts| fonts.row_height(&format.font_id)));
-			line.map_or(height, |line| height.max(line))
-		});
+		let blank = if trailing > 1 {
+			spans.last().map_or(0.0, |(_, style)| {
+				let format = Self::format(ui, style);
+				let height = format
+					.line_height
+					.unwrap_or_else(|| ui.fonts_mut(|fonts| fonts.row_height(&format.font_id)));
+				line.map_or(height, |line| height.max(line))
+			})
+		} else {
+			0.0
+		};
 		let mut written = 0;
 		for (text, style) in spans {
 			let format = Self::format(ui, style);
 			let available = kept.saturating_sub(written).min(text.len());
 			written += available;
 			let text = &text[..available];
+			if shared.is_none()
+				&& (style.code || line.is_none() || (text.is_ascii() && !text.contains('<')))
+			{
+				if !text.is_empty() {
+					job.append(text, 0.0, format);
+				}
+				continue;
+			}
 			let mut start = 0;
 			let mut offset = 0;
 			while offset < text.len() {
@@ -2891,8 +2934,17 @@ impl Formatted {
 			.selectable(false);
 		let (pos, mut galley, mut response) = label.layout_in_ui(ui);
 		let first_row_leading = galley.job.sections.first().map_or(0.0, |s| s.leading_space);
-		response
-			.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &source));
+		response.widget_info(|| {
+			if logical_spans.len() == 1 {
+				egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &logical_spans[0].0)
+			} else {
+				let source: String = logical_spans
+					.iter()
+					.map(|(text, _)| text.as_str())
+					.collect();
+				egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), source)
+			}
+		});
 		let mut slots: Vec<(usize, egui::Rect)> = Vec::new();
 		if !inlines.is_empty() {
 			let wrap = galley.job.wrap.max_width;
@@ -2936,6 +2988,10 @@ impl Formatted {
 				row.glyphs = glyphs;
 			}
 			// Selection and copy read the galley's text: expose exactly the original characters.
+			let source: String = logical_spans
+				.iter()
+				.map(|(text, _)| text.as_str())
+				.collect();
 			galley_mut.job = std::sync::Arc::new(LayoutJob::simple(
 				source,
 				body,
@@ -3269,22 +3325,19 @@ impl Formatted {
 					pill.clone(),
 				)
 			} else if let Some(id) = style.role {
-				let name = roles
-					.iter()
-					.find(|role| role.id == id)
-					.map_or_else(|| format!("unknown-role ({id})"), |role| role.name.clone());
+				let role = roles.iter().find(|role| role.id == id);
+				let label = match role {
+					Some(role) => format!("@{}", role.name),
+					None => format!("@unknown-role ({id})"),
+				};
 				let style = Style {
 					mass_mention: true,
-					role_color: roles
-						.iter()
-						.find(|role| role.id == id)
-						.map(|role| role.color)
-						.filter(|color| *color != 0),
+					role_color: role.map(|role| role.color).filter(|color| *color != 0),
 					..Default::default()
 				};
 				let mut format = Self::format(ui, &style);
 				format.font_id = pill.font_id.clone();
-				(format!("@{name}"), format)
+				(label, format)
 			} else if let Some(channel) = destination {
 				let prefix: String = channel.prefix().chars().take(remaining).collect();
 				remaining -= prefix.chars().count();
@@ -3462,36 +3515,36 @@ impl Formatted {
 			);
 			crate::icons::paint(ui.painter(), icon, rect, colors.mention_text);
 		}
-		let emojis: Vec<_> = emojis
+		let mut emoji_iter = emojis
 			.iter()
-			.filter(|emoji| matches!(emoji.image, PreviewImage::Emoji(_)))
-			.collect();
-		let atlas = crate::emoji::atlas(ui.ctx());
-		let mut next = 0;
+			.filter_map(|emoji| match emoji.image {
+				PreviewImage::Emoji(cell) => Some((&emoji.text, cell)),
+				PreviewImage::Channel(_) => None,
+			})
+			.peekable();
+		if emoji_iter.peek().is_none() {
+			return;
+		}
+		let Some(atlas) = crate::emoji::atlas(ui.ctx()) else {
+			return;
+		};
 		for placed in &galley.rows {
 			for glyph in &placed.glyphs {
-				if next >= emojis.len()
-					|| glyph.chr != ' '
-					|| glyph.line_height != PREVIEW_EMOJI_SIZE
-				{
+				if glyph.chr != ' ' || glyph.line_height != PREVIEW_EMOJI_SIZE {
 					continue;
 				}
+				let Some((text, cell)) = emoji_iter.next() else {
+					return;
+				};
 				let rect = egui::Rect::from_min_size(
 					galley_pos + placed.pos.to_vec2() + egui::vec2(glyph.pos.x, 0.0),
 					egui::vec2(PREVIEW_EMOJI_SIZE, placed.row.size.y),
 				);
-				let emoji = &emojis[next];
 				let rect = egui::Rect::from_center_size(
 					rect.center(),
 					egui::Vec2::splat(PREVIEW_EMOJI_SIZE),
 				);
-				if let PreviewImage::Emoji(cell) = emoji.image
-					&& let Some(atlas) = atlas
-				{
-					crate::emoji::image_cell(atlas, &emoji.text, cell, PREVIEW_EMOJI_SIZE)
-						.paint_at(ui, rect);
-				}
-				next += 1;
+				crate::emoji::image_cell(atlas, text, cell, PREVIEW_EMOJI_SIZE).paint_at(ui, rect);
 			}
 		}
 	}
@@ -3514,11 +3567,12 @@ impl Formatted {
 	}
 	fn format(ui: &egui::Ui, style: &Style) -> TextFormat {
 		let visuals = ui.visuals();
-		let colors = crate::design::palette(ui);
 		let body = egui::TextStyle::Body.resolve(ui.style());
-		let mention = mention_colors(ui, style.role_color);
-		let color = if style.mass_mention {
-			mention.0
+		let mention = style
+			.mass_mention
+			.then(|| mention_colors(ui, style.role_color));
+		let color = if let Some((fg, _)) = mention {
+			fg
 		} else if style.link.is_some() {
 			visuals.hyperlink_color
 		} else if style.strong {
@@ -3547,11 +3601,11 @@ impl Formatted {
 				FontId::new(size, body.family)
 			},
 			color,
-			background: if style.mass_mention {
-				mention.1
+			background: if let Some((_, bg)) = mention {
+				bg
 			} else if style.spoiler.is_some() {
 				// Only revealed spoilers reach the formatter.
-				colors.muted.gamma_multiply(0.15)
+				crate::design::palette(ui).muted.gamma_multiply(0.15)
 			} else if style.timestamp.is_some() || style.code {
 				visuals.code.bg_color
 			} else {
@@ -7199,6 +7253,22 @@ mod tests {
 		assert!(!contains_mass_mention("@everyone_else"));
 		assert!(!contains_mass_mention("user@here.com"));
 	}
+
+	#[test]
+	fn four_backtick_fences_preserve_inner_fences_and_mass_mention_boundaries() {
+		let parsed = Formatted::parse("````md\n```rust\nfn main() {}\n```\n````");
+		assert_eq!(parsed.blocks.len(), 1);
+		assert_eq!(parsed.blocks[0].code, "```rust\nfn main() {}\n```");
+
+		assert!(
+			contains_mass_mention("````\n```\n````\n@everyone"),
+			"mass mention after a closed 4-backtick fence containing 3-backtick text must be detected"
+		);
+		assert!(
+			!contains_mass_mention("````\n```\n@everyone\n````"),
+			"mass mention inside a 4-backtick fence after an inner 3-backtick run must be ignored"
+		);
+	}
 }
 
 /// Returns `true` when `text` contains an unescaped `@everyone` or `@here` mention outside
@@ -7223,7 +7293,7 @@ pub(crate) fn contains_mass_mention(text: &str) -> bool {
 				}
 				let ticks = i - start;
 				if ticks >= 3 {
-					// Fenced code block: consume until a closing fence of at least 3 backticks.
+					// Fenced code block: consume until a closing fence of at least `ticks` backticks.
 					let mut found = false;
 					while i < len {
 						if bytes[i] == b'`' {
@@ -7231,7 +7301,7 @@ pub(crate) fn contains_mass_mention(text: &str) -> bool {
 							while i < len && bytes[i] == b'`' {
 								i += 1;
 							}
-							if i - close_start >= 3 {
+							if i - close_start >= ticks {
 								found = true;
 								break;
 							}

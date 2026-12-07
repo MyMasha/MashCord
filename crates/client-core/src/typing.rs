@@ -48,50 +48,43 @@ impl Typing {
 				*slot = None;
 			}
 		}
-		for slot in &mut self.direct {
-			if slot.is_some_and(|(at, id, _)| at == channel && id == user) {
-				*slot = None;
-			}
-		}
-		for slot in &mut self.guild_channels {
-			if slot.is_some_and(|(at, id, _)| at == channel && id == user) {
-				*slot = None;
-			}
-		}
+		remove_channel_slot(&mut self.direct, channel, user);
+		remove_channel_slot(&mut self.guild_channels, channel, user);
 	}
 	fn observe_direct(&mut self, channel: Id, user: Id, expires: Instant, now: Instant) {
-		for slot in &mut self.direct {
-			if slot.is_some_and(|(_, _, deadline)| deadline <= now) {
-				*slot = None;
-			}
-		}
-		if let Some(slot) = self
-			.direct
-			.iter_mut()
-			.flatten()
-			.find(|(at, id, _)| *at == channel && *id == user)
-		{
-			slot.2 = slot.2.max(expires);
-		} else if let Some(slot) = self.direct.iter_mut().find(|slot| slot.is_none()) {
-			*slot = Some((channel, user, expires));
-		}
+		observe_channel_slot(&mut self.direct, channel, user, expires, now);
 	}
 	fn observe_guild(&mut self, channel: Id, user: Id, expires: Instant, now: Instant) {
-		for slot in &mut self.guild_channels {
-			if slot.is_some_and(|(_, _, deadline)| deadline <= now) {
-				*slot = None;
-			}
+		observe_channel_slot(&mut self.guild_channels, channel, user, expires, now);
+	}
+}
+fn remove_channel_slot(slots: &mut [Option<(Id, Id, Instant)>], channel: Id, user: Id) {
+	for slot in slots {
+		if slot.is_some_and(|(at, id, _)| at == channel && id == user) {
+			*slot = None;
 		}
-		if let Some(slot) = self
-			.guild_channels
-			.iter_mut()
-			.flatten()
-			.find(|(at, id, _)| *at == channel && *id == user)
-		{
-			slot.2 = slot.2.max(expires);
-		} else if let Some(slot) = self.guild_channels.iter_mut().find(|slot| slot.is_none()) {
-			*slot = Some((channel, user, expires));
+	}
+}
+fn observe_channel_slot(
+	slots: &mut [Option<(Id, Id, Instant)>],
+	channel: Id,
+	user: Id,
+	expires: Instant,
+	now: Instant,
+) {
+	for slot in slots.iter_mut() {
+		if slot.is_some_and(|(_, _, deadline)| deadline <= now) {
+			*slot = None;
 		}
+	}
+	if let Some(slot) = slots
+		.iter_mut()
+		.flatten()
+		.find(|(at, id, _)| *at == channel && *id == user)
+	{
+		slot.2 = slot.2.max(expires);
+	} else if let Some(slot) = slots.iter_mut().find(|slot| slot.is_none()) {
+		*slot = Some((channel, user, expires));
 	}
 }
 impl State {

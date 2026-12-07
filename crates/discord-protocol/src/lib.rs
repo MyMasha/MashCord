@@ -170,6 +170,13 @@ fn truncate_chars(mut s: String, max_chars: usize) -> String {
 	}
 	s
 }
+fn truncate_bytes(mut s: String, max_bytes: usize) -> String {
+	if s.len() > max_bytes {
+		s.truncate(s.floor_char_boundary(max_bytes));
+		s.shrink_to_fit();
+	}
+	s
+}
 impl UserDto {
 	pub fn into_model(self) -> User {
 		let primary_guild = self
@@ -261,6 +268,97 @@ pub struct ChannelDto {
 	#[serde(default, deserialize_with = "threads::lenient")]
 	pub thread_metadata: Option<threads::ThreadMetadata>,
 }
+fn none<T>() -> Option<T> {
+	None
+}
+/// Flat wire layout of [`ChannelDto`] with a caller-defined `thread_metadata` schema, avoiding
+/// `#[serde(flatten)]` buffering so borrowed `lossy::recipients` decoding works directly.
+#[derive(Deserialize)]
+pub(crate) struct ThreadChannel<M> {
+	#[serde(default)]
+	icon: Option<String>,
+	#[serde(default, deserialize_with = "lossy::null_default")]
+	flags: u64,
+	#[serde(default)]
+	last_message_id: Option<Id>,
+	id: Id,
+	#[serde(default)]
+	guild_id: Option<Id>,
+	#[serde(default)]
+	parent_id: Option<Id>,
+	#[serde(default, deserialize_with = "lossy::null_default")]
+	position: i32,
+	#[serde(default)]
+	name: Option<String>,
+	#[serde(rename = "type")]
+	kind: u8,
+	#[serde(default, deserialize_with = "lossy::recipients")]
+	recipients: Vec<UserDto>,
+	#[serde(default)]
+	permission_overwrites: Option<Vec<Overwrite>>,
+	#[serde(default)]
+	message_count: Option<u32>,
+	#[serde(default, deserialize_with = "lossy::null_default")]
+	user_limit: u32,
+	#[serde(default, deserialize_with = "lossy::null_default")]
+	rate_limit_per_user: u32,
+	#[serde(default, deserialize_with = "lossy::null_default")]
+	nsfw: bool,
+	#[serde(default, deserialize_with = "lossy::null_default")]
+	is_message_request: bool,
+	#[serde(default, deserialize_with = "lossy::null_default")]
+	is_spam: bool,
+	#[serde(default)]
+	available_tags: Option<forum::TagList>,
+	#[serde(default)]
+	applied_tags: Option<forum::AppliedTags>,
+	#[serde(default)]
+	default_reaction_emoji: Option<forum::DefaultReaction>,
+	#[serde(default)]
+	default_forum_layout: Option<u8>,
+	#[serde(default)]
+	default_sort_order: Option<u8>,
+	#[serde(default)]
+	default_tag_setting: Option<String>,
+	#[serde(default, deserialize_with = "threads::lenient")]
+	member: Option<threads::ThreadMember>,
+	#[serde(default = "none")]
+	thread_metadata: Option<M>,
+}
+impl<M> ThreadChannel<M> {
+	pub(crate) fn split(self) -> (ChannelDto, Option<M>) {
+		(
+			ChannelDto {
+				icon: self.icon,
+				flags: self.flags,
+				last_message_id: self.last_message_id,
+				id: self.id,
+				guild_id: self.guild_id,
+				parent_id: self.parent_id,
+				position: self.position,
+				name: self.name,
+				kind: self.kind,
+				recipients: self.recipients,
+				permission_overwrites: self.permission_overwrites,
+				message_count: self.message_count,
+				user_limit: self.user_limit,
+				rate_limit_per_user: self.rate_limit_per_user,
+				nsfw: self.nsfw,
+				is_message_request: self.is_message_request,
+				is_spam: self.is_spam,
+				available_tags: self.available_tags,
+				applied_tags: self.applied_tags,
+				default_reaction_emoji: self.default_reaction_emoji,
+				default_forum_layout: self.default_forum_layout,
+				default_sort_order: self.default_sort_order,
+				default_tag_setting: self.default_tag_setting,
+				member: self.member,
+				thread_metadata: None,
+			},
+			self.thread_metadata,
+		)
+	}
+}
 const CHANNEL_FLAG_SPAM: u64 = 1 << 5;
 impl ChannelDto {
 	pub fn is_obfuscated(&self) -> bool {
@@ -310,13 +408,19 @@ impl ChannelDto {
 			guild: self.guild_id,
 			parent_id: self.parent_id,
 			position: self.position,
-			name: self.name.unwrap_or_else(|| {
-				recipients
-					.iter()
-					.map(|u| u.name.as_str())
-					.collect::<Vec<_>>()
-					.join(", ")
-			}),
+			name: self
+				.name
+				.map(|name| truncate_chars(name, 128))
+				.unwrap_or_else(|| {
+					truncate_bytes(
+						recipients
+							.iter()
+							.map(|u| u.name.as_str())
+							.collect::<Vec<_>>()
+							.join(", "),
+						512,
+					)
+				}),
 			tags: forum::tags(
 				self.kind,
 				self.available_tags,
@@ -461,7 +565,11 @@ impl ChannelPatchDto {
 			},
 			last_message: self.last_message_id,
 			id: self.id,
-			name: self.name,
+			name: match self.name {
+				Patch::Value(name) => Patch::Value(truncate_chars(name, 128)),
+				Patch::Null => Patch::Null,
+				Patch::Absent => Patch::Absent,
+			},
 			parent_id: self.parent_id,
 			position: self.position,
 			tags: forum::patched_tags(
@@ -594,6 +702,25 @@ mod channel_tests {
 			"A duplicate never replaces the first (hidden) channel"
 		);
 	}
+	#[test]
+	fn unnamed_group_dm_bounds_synthesized_recipient_name_length() {
+		let username = "界".repeat(128);
+		let recipients: Vec<_> = (1..=10)
+			.map(|id| serde_json::json!({"id": id.to_string(), "username": username}))
+			.collect();
+		let payload = serde_json::json!({
+			"id": "3",
+			"type": 3,
+			"name": null,
+			"recipients": recipients,
+		});
+		let channel = decode::<ChannelDto>(&serde_json::to_vec(&payload).unwrap())
+			.unwrap()
+			.into_model();
+		assert_eq!(channel.recipients.len(), 10);
+		assert!(!channel.name.is_empty());
+		assert!(channel.name.len() <= 512);
+	}
 }
 #[derive(Deserialize)]
 pub struct GuildDto {
@@ -666,11 +793,27 @@ pub struct GuildPatchDto {
 impl GuildPatchDto {
 	pub fn into_model(self) -> model::GuildPatch {
 		model::GuildPatch {
-			default_message_notifications: self.properties.default_message_notifications,
+			default_message_notifications: match self.properties.default_message_notifications {
+				Patch::Value(level) if level <= 1 => Patch::Value(level),
+				Patch::Value(_) | Patch::Null => Patch::Null,
+				Patch::Absent => Patch::Absent,
+			},
 			id: self.id,
-			name: self.properties.name,
-			icon: self.properties.icon,
-			banner: self.properties.banner,
+			name: match self.properties.name {
+				Patch::Value(name) => Patch::Value(truncate_chars(name, 128)),
+				Patch::Null => Patch::Null,
+				Patch::Absent => Patch::Absent,
+			},
+			icon: match self.properties.icon {
+				Patch::Value(hash) if model::valid_avatar_hash(&hash) => Patch::Value(hash),
+				Patch::Value(_) | Patch::Null => Patch::Null,
+				Patch::Absent => Patch::Absent,
+			},
+			banner: match self.properties.banner {
+				Patch::Value(hash) if model::valid_avatar_hash(&hash) => Patch::Value(hash),
+				Patch::Value(_) | Patch::Null => Patch::Null,
+				Patch::Absent => Patch::Absent,
+			},
 		}
 	}
 }
@@ -706,13 +849,14 @@ pub struct Ready {
 }
 impl Ready {
 	pub fn navigation(&mut self) -> Result<(Vec<Guild>, Vec<Channel>), DecodeError> {
-		let incoming = self.private_channels.len()
-			+ self.guilds.len()
-			+ self
-				.guilds
-				.iter()
-				.map(|g| g.channels.len() + g.threads.len())
-				.sum::<usize>();
+		let incoming = self
+			.private_channels
+			.len()
+			.saturating_add(self.guilds.len())
+			.saturating_add(self.guilds.iter().fold(0usize, |acc, g| {
+				acc.saturating_add(g.channels.len())
+					.saturating_add(g.threads.len())
+			}));
 		if incoming > threads::MAX_ITEMS {
 			return Err(DecodeError);
 		}
@@ -844,9 +988,14 @@ impl Ready {
 			})
 			.collect::<Vec<_>>();
 		self.skipped |= skipped;
-		let bytes = channels.iter().map(Channel::bytes).sum::<usize>()
-			+ guilds.iter().map(Guild::bytes).sum::<usize>();
-		if channels.len() + guilds.len() > threads::MAX_ITEMS || bytes > model::account::MAX_BYTES {
+		let bytes = channels
+			.iter()
+			.map(Channel::bytes)
+			.chain(guilds.iter().map(Guild::bytes))
+			.fold(0usize, usize::saturating_add);
+		if channels.len().saturating_add(guilds.len()) > threads::MAX_ITEMS
+			|| bytes > model::account::MAX_BYTES
+		{
 			return Err(DecodeError);
 		}
 		Ok((guilds, channels))
@@ -2152,6 +2301,19 @@ mod member_tests {
 			.into_model();
 		assert_eq!(patch.name, Patch::Value("Renamed".into()));
 		assert_eq!(patch.icon, Patch::Absent);
+		let hostile = decode::<GuildPatchDto>(
+			format!(
+				r#"{{"id":"2","name":"{}","icon":"../bad","banner":"../bad","default_message_notifications":9}}"#,
+				"界".repeat(200)
+			)
+			.as_bytes(),
+		)
+		.unwrap()
+		.into_model();
+		assert_eq!(hostile.name, Patch::Value("界".repeat(128)));
+		assert_eq!(hostile.icon, Patch::Null);
+		assert_eq!(hostile.banner, Patch::Null);
+		assert_eq!(hostile.default_message_notifications, Patch::Null);
 		let mut ready: Ready = decode(br#"{"user":{"id":"1","username":"Synthetic"},"session_id":"synthetic","resume_gateway_url":"wss://gateway.discord.gg","guilds":[{"id":"2","name":"Server","icon":"a_0123456789abcdef0123456789abcdef"},{"id":"3","name":"Missing icon","icon":"../../invalid"}]}"#).unwrap();
 		let (guilds, _) = ready.navigation().unwrap();
 		assert_eq!(

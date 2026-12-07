@@ -279,6 +279,6 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\licenses"
   RMDir /r "$INSTDIR\source"
 
-  ; Remove installation directory if empty or leftover update staging
-  RMDir /r "$INSTDIR"
+  ; Remove installation directory only if empty, preserving unrelated user files
+  RMDir "$INSTDIR"
 SectionEnd

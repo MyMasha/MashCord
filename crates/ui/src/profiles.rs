@@ -2121,8 +2121,9 @@ fn mutuals_panel(
 	theme: &Theme,
 	(card, link, bounds): (Rect, Rect, Rect),
 	user: Id,
-) -> (Rect, Option<Action>) {
+) -> (Rect, Option<Action>, bool) {
 	let mut action = None;
+	let mut close_panel = false;
 	let left = card.left() - 12.0 - MUTUALS_WIDTH;
 	let on_left = left >= bounds.left();
 	let x = if on_left { left } else { card.right() + 12.0 };
@@ -2178,6 +2179,17 @@ fn mutuals_panel(
 								ui.with_layout(
 									egui::Layout::right_to_left(egui::Align::Center),
 									|ui| {
+										ui.spacing_mut().item_spacing.x = 6.0;
+										if icons::button(
+											ui,
+											Icon::Close,
+											24.0,
+											&crate::i18n::translate("search-pane-close"),
+										)
+										.clicked()
+										{
+											close_panel = true;
+										}
 										ui.label(
 											RichText::new(count.to_string())
 												.size(14.0)
@@ -2231,7 +2243,7 @@ fn mutuals_panel(
 		[pos2(tip, y), pos2(edge + (tip - edge) / 8.0, y + 7.0)],
 		Stroke::new(1.0, theme.border),
 	);
-	(rect, action)
+	(rect, action, close_panel)
 }
 
 /// Display name and glyph for a connected account's service.
@@ -3877,13 +3889,12 @@ fn card_view(
 		} else {
 			ui.painter().rect_filled(banner, top_corners, colors.raised);
 		}
-		// Action circles in the banner's top-right corner: add friend, then the overflow menu.
+		// Action circles in the banner's top-right corner: close (popout), overflow menu, add friend.
+		let circle_count = if docked { 2.0 } else { 3.0 };
+		let circles_width = circle_count * CIRCLE + (circle_count - 1.0) * 8.0;
 		let circles = Rect::from_min_size(
-			pos2(
-				banner.right() - PAD - 2.0 * CIRCLE - 8.0,
-				banner.top() + PAD,
-			),
-			vec2(2.0 * CIRCLE + 8.0, CIRCLE),
+			pos2(banner.right() - PAD - circles_width, banner.top() + PAD),
+			vec2(circles_width, CIRCLE),
 		);
 		if !full {
 			ui.scope_builder(
@@ -3892,6 +3903,11 @@ fn card_view(
 					.layout(egui::Layout::right_to_left(egui::Align::Center)),
 				|ui| {
 					ui.spacing_mut().item_spacing.x = 8.0;
+					if !docked
+						&& header_circle(ui, Icon::Close, "search-pane-close", true).clicked()
+					{
+						action = Some(Action::Close);
+					}
 					let more = header_circle(ui, Icon::More, "profiles-show-more", true);
 					egui::Popup::menu(&more).id(menu_id).show(|ui| {
 						if let Some(picked) = more_menu(ui, state, user, dm_channel, &mut expand) {
@@ -4831,6 +4847,7 @@ fn card_view(
 			);
 		}
 	};
+	let mut full_profile_layer = None;
 	let rect = if full {
 		let id = egui::Id::unique("user-profile-full");
 		let modal = egui::Modal::new(id)
@@ -4849,7 +4866,13 @@ fn card_view(
 					Vec2::splat(28.0),
 				);
 				ui.scope_builder(UiBuilder::new().max_rect(close_rect), |ui| {
-					close = icons::button(ui, Icon::Close, 28.0, "Close").clicked();
+					close = icons::button(
+						ui,
+						Icon::Close,
+						28.0,
+						&crate::i18n::translate("search-pane-close"),
+					)
+					.clicked();
 				});
 				ui.add_space(4.0);
 				egui::ScrollArea::vertical()
@@ -4931,6 +4954,7 @@ fn card_view(
 				ui.ctx().request_discard("full profile layout settling");
 			}
 		}
+		full_profile_layer = Some(modal.response.layer_id);
 		modal.response.rect
 	} else if let (Some(card_rect), Some((_, background))) = (dock_card, dock_layers) {
 		ui.painter().set(background, theme.background(card_rect));
@@ -5029,7 +5053,7 @@ fn card_view(
 	if let (Some(kind), Some(link)) = (mutuals, mutual_anchor)
 		&& (kind == Mutuals::GroupDms || data.is_some())
 	{
-		let (panel_rect, panel_action) = mutuals_panel(
+		let (panel_rect, panel_action, close_panel) = mutuals_panel(
 			ui.ctx(),
 			kind,
 			data,
@@ -5041,6 +5065,9 @@ fn card_view(
 		);
 		panel = Some(panel_rect);
 		action = action.or(panel_action);
+		if close_panel {
+			mutuals = None;
+		}
 	} else {
 		mutuals = None;
 	}
@@ -5056,7 +5083,14 @@ fn card_view(
 	if badge_panels && pressed.is_some_and(|pos| !in_badges(pos)) {
 		session.badges.close();
 	}
-	let pressed_outside = !menu_open
+	let top_allows_dismiss = match full_profile_layer {
+		Some(layer) => ui
+			.ctx()
+			.memory(|m| m.top_modal_layer().is_none_or(|top| top == layer)),
+		None => ui.ctx().memory(|m| m.top_modal_layer().is_none()),
+	};
+	let pressed_outside = top_allows_dismiss
+		&& !menu_open
 		&& !badge_panels
 		&& pressed.is_some_and(|pos| !rect.contains(pos) && !in_panel(pos));
 	if pressed.is_some_and(|pos| {
@@ -5065,7 +5099,8 @@ fn card_view(
 		mutuals = None;
 	}
 	// Escape closes the side panel before the card.
-	let panel_escape = mutuals.is_some()
+	let panel_escape = top_allows_dismiss
+		&& mutuals.is_some()
 		&& ui
 			.ctx()
 			.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -5079,7 +5114,8 @@ fn card_view(
 		None => d.remove::<Mutuals>(mutuals_id),
 	});
 	// Escape closes an open badge menu before the card.
-	let badge_escape = badge_panels
+	let badge_escape = top_allows_dismiss
+		&& badge_panels
 		&& !panel_escape
 		&& ui
 			.ctx()
@@ -5088,6 +5124,7 @@ fn card_view(
 		session.badges.close_top();
 	}
 	let escape = !docked
+		&& top_allows_dismiss
 		&& opening.is_none()
 		&& !menu_open
 		&& !panel_escape
@@ -6625,5 +6662,162 @@ mod tests {
 		assert_eq!(found, vec![Id(8001), Id(8005)]);
 		assert!(super::mutual_group_dms(&state, own_id).is_empty());
 		assert!(super::mutual_group_dms(&state, Id(0)).is_empty());
+	}
+
+	#[test]
+	fn remove_friend_and_edit_status_from_full_profile_render_above_profile_modal() {
+		let size = vec2(1200.0, 800.0);
+		let run_two = |ctx: &egui::Context, view: &mut crate::MessagingUi, state: &mut State| {
+			for _ in 0..2 {
+				ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+						focused: true,
+						..Default::default()
+					},
+					|ui| {
+						let _ = view.show(ui, state);
+					},
+				)
+				.drop_without_applying_deltas();
+			}
+		};
+
+		// (a) Remove Friend confirmation opened from a full profile must render above it.
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let friend = state.friends().next().expect("demo friend").clone();
+		let friend_id = friend.id;
+		let mut view = crate::MessagingUi::default();
+		view.preview_full_profile(friend.clone());
+		view.friend_removal = Some((state.generation, friend));
+		run_two(&ctx, &mut view, &mut state);
+		assert_eq!(
+			ctx.memory(|m| m.top_modal_layer().map(|layer| layer.id)),
+			Some(egui::Id::unique(("remove-profile-friend", friend_id))),
+			"remove-friend confirmation must sit above user-profile-full"
+		);
+
+		// (b) Custom status editor opened from own full profile must render above it.
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let own = state.user.clone().expect("demo account");
+		let mut view = crate::MessagingUi::default();
+		view.preview_full_profile(own);
+		view.open_custom_status_editor();
+		run_two(&ctx, &mut view, &mut state);
+		assert_eq!(
+			ctx.memory(|m| m.top_modal_layer().map(|layer| layer.id)),
+			Some(egui::Id::unique("custom-status-editor")),
+			"custom-status-editor must sit above user-profile-full"
+		);
+
+		// Custom status editor must still render when Voice Mode hides the sidebar account card.
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut call_state = test_support::voice_demo_state();
+		let mut call_view = crate::MessagingUi {
+			voice_mode: true,
+			..Default::default()
+		};
+		assert!(call_view.voice_mode_active(&call_state));
+		call_view.open_custom_status_editor();
+		run_two(&ctx, &mut call_view, &mut call_state);
+		assert_eq!(
+			ctx.memory(|m| m.top_modal_layer().map(|layer| layer.id)),
+			Some(egui::Id::unique("custom-status-editor")),
+			"custom-status-editor must still render while Voice Mode is active"
+		);
+	}
+
+	#[test]
+	fn profile_escape_does_not_steal_escape_from_contact_editor_modal() {
+		let size = vec2(1200.0, 800.0);
+		let escape_event = || {
+			vec![egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}]
+		};
+		let run = |ctx: &egui::Context,
+		           view: &mut crate::MessagingUi,
+		           state: &mut State,
+		           events: Vec<egui::Event>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			)
+			.drop_without_applying_deltas();
+		};
+
+		// (a) Contact editor modal open alongside profile popout: Escape closes only contact-editor.
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let friend = state.friends().next().expect("demo friend").clone();
+		let mut view = crate::MessagingUi::default();
+		view.preview_profile_popout(friend.clone());
+		let _ = view.contact_editor.open(friend.clone(), true, &mut state);
+		for _ in 0..2 {
+			run(&ctx, &mut view, &mut state, vec![]);
+		}
+		assert_eq!(
+			ctx.memory(|m| m.top_modal_layer().map(|layer| layer.id)),
+			Some(egui::Id::unique("contact-editor"))
+		);
+		run(&ctx, &mut view, &mut state, escape_event());
+		run(&ctx, &mut view, &mut state, vec![]);
+		assert!(
+			view.profile.open_user().is_some(),
+			"profile popout must remain open when Escape dismisses contact-editor"
+		);
+		assert_ne!(
+			ctx.memory(|m| m.top_modal_layer().map(|layer| layer.id)),
+			Some(egui::Id::unique("contact-editor")),
+			"Escape must dismiss contact-editor"
+		);
+
+		// (b) Foreground modal rendered after profiles (delete-message): profile popout must not steal Escape.
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let channel = state.selected.expect("selected demo channel");
+		let message_id = state.timeline.iter().next().expect("demo message").id;
+		let mut view = crate::MessagingUi::default();
+		view.preview_profile_popout(friend);
+		view.deleting = Some((channel, message_id));
+		for _ in 0..2 {
+			run(&ctx, &mut view, &mut state, vec![]);
+		}
+		assert_eq!(
+			ctx.memory(|m| m.top_modal_layer().map(|layer| layer.id)),
+			Some(egui::Id::unique("delete-message"))
+		);
+		run(&ctx, &mut view, &mut state, escape_event());
+		run(&ctx, &mut view, &mut state, vec![]);
+		assert!(
+			view.profile.open_user().is_some(),
+			"profile popout must not steal Escape from a foreground modal"
+		);
+		assert!(
+			view.deleting.is_none(),
+			"Escape must reach and close the foreground delete-message modal"
+		);
+		assert_ne!(
+			ctx.memory(|m| m.top_modal_layer().map(|layer| layer.id)),
+			Some(egui::Id::unique("delete-message"))
+		);
 	}
 }

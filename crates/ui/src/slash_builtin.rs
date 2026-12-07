@@ -111,10 +111,15 @@ fn split_word(text: &str) -> (&str, &str) {
 }
 
 impl<'a> Invocation<'a> {
+	#[cfg(test)]
 	pub fn action(self) -> Result<Action<'a>, &'static str> {
+		self.action_with_limit(client_core::MAX_CONTENT)
+	}
+
+	pub fn action_with_limit(self, max_content: usize) -> Result<Action<'a>, &'static str> {
 		const TOO_LONG: &str = "The slash command result exceeds the message length limit.";
-		if self.arguments.len() > client_core::MAX_CONTENT * 4
-			|| self.arguments.chars().count() > client_core::MAX_CONTENT
+		if self.arguments.len() > max_content.saturating_mul(4)
+			|| self.arguments.chars().count() > max_content
 		{
 			return Err(TOO_LONG);
 		}
@@ -151,7 +156,7 @@ impl<'a> Invocation<'a> {
 				}
 			}
 		};
-		if content.chars().count() > client_core::MAX_CONTENT {
+		if content.chars().count() > max_content {
 			return Err(TOO_LONG);
 		}
 		Ok(Action::Text(content))
@@ -239,7 +244,7 @@ impl crate::MessagingUi {
 			state.status = "You don't have permission to use this command in this channel.";
 			return true;
 		}
-		let action = match invocation.action() {
+		let action = match invocation.action_with_limit(state.content_limit()) {
 			Ok(action) => action,
 			Err(error) => {
 				state.status = error;
@@ -252,14 +257,21 @@ impl crate::MessagingUi {
 		}
 		match action {
 			Action::Text(content) => {
-				let content = if self
-					.power_modules
-					.is_enabled(model::PowerModuleId::ClearUrls)
+				let upload_limit = state.upload_limit();
+				if self
+					.selected_files()
+					.iter()
+					.any(|file| file.bytes > upload_limit)
 				{
-					crate::privacy_tools::clear_urls(&content)
-				} else {
-					content
-				};
+					self.toasts.push(
+						crate::design::Level::Error,
+						crate::oversized_text(upload_limit),
+					);
+					return true;
+				}
+				if state.demo && self.attachment.is_some() {
+					return true;
+				}
 				let original_bytes = state.drafts.get(&channel).map_or(0, String::capacity);
 				if state.draft_bytes().saturating_sub(original_bytes) + content.capacity()
 					> MAX_DRAFT_BYTES
@@ -269,18 +281,15 @@ impl crate::MessagingUi {
 					return true;
 				}
 				let original = state.drafts.insert(channel, content).expect("source draft");
-				let files = self.selected_files();
-				let wire_names: Vec<String> = files
-					.iter()
-					.map(model::StagedAttachment::wire_filename)
-					.collect();
-				let names: Vec<_> = wire_names.iter().map(String::as_str).collect();
-				if let Some(command) = state.prepare_send_with_attachments(&names) {
-					self.stage_pending_upload(ctx, &command);
+				let before_commands = commands.len();
+				let had_confirm = self.mention_everyone_confirm.is_some();
+				self.submit_composer(state, ctx, commands);
+				if commands.len() > before_commands {
 					self.clear_draft(state, channel);
-					self.timeline.follow_latest(state);
-					commands.push(command);
-				} else {
+				} else if self.mention_everyone_confirm.is_some() && !had_confirm {
+					// Keep the expanded slash text in the draft so confirming the mass-mention
+					// dialog sends the expanded message.
+				} else if self.image_share_requested.is_none() {
 					state.drafts.insert(channel, original);
 				}
 			}

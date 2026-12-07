@@ -349,8 +349,8 @@ pub(crate) fn current() -> Language {
 pub(crate) fn current() -> Language {
 	let value = CURRENT.load(Ordering::Relaxed);
 	Language::ALL
-		.into_iter()
-		.find(|language| *language as u8 == value)
+		.get(value as usize)
+		.copied()
 		.unwrap_or_default()
 }
 

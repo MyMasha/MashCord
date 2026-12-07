@@ -30,10 +30,12 @@ pub mod window_effects;
 use client_core::auth::{Failure, SessionSecret};
 pub use pointer::cursor_position;
 #[cfg(not(target_os = "linux"))]
+use std::sync::Arc;
+#[cfg(any(not(target_os = "linux"), test))]
 use std::{
 	sync::{
-		Arc,
-		mpsc::{self, Receiver},
+		Mutex, PoisonError,
+		atomic::{AtomicBool, Ordering},
 	},
 	time::{Duration, Instant},
 };
@@ -399,7 +401,9 @@ fn forget_login(name: &str) -> Result<(), CredentialError> {
 fn entry(name: &str) -> Result<keyring_core::Entry, CredentialError> {
 	credential_store()?;
 	keyring_core::Entry::new(SERVICE, name).map_err(|error| match error {
-		keyring_core::Error::NoDefaultStore => CredentialError::NoStore,
+		keyring_core::Error::NoDefaultStore if cfg!(target_os = "linux") => {
+			CredentialError::NoStore
+		}
 		_ => CredentialError::Unavailable,
 	})
 }
@@ -461,10 +465,12 @@ fn secret_service_absence() -> CredentialError {
 		"org.kde.kwalletd5",
 	];
 	// Resolve the session bus as zbus does; only a missing socket proves there is none.
-	if std::env::var("DBUS_SESSION_BUS_ADDRESS").is_err() {
-		let runtime = std::env::var("XDG_RUNTIME_DIR")
-			.unwrap_or_else(|_| format!("/run/user/{}", effective_uid()));
-		match std::fs::symlink_metadata(std::path::Path::new(&runtime).join("bus")) {
+	if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+		let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+			.map(std::path::PathBuf::from)
+			.filter(|path| path.is_absolute())
+			.unwrap_or_else(|| std::path::PathBuf::from(format!("/run/user/{}", effective_uid())));
+		match std::fs::symlink_metadata(runtime.join("bus")) {
 			Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
 				return CredentialError::NoStore;
 			}
@@ -472,7 +478,11 @@ fn secret_service_absence() -> CredentialError {
 			Ok(_) => {}
 		}
 	}
-	let Ok(connection) = zbus::blocking::Connection::session() else {
+	let Ok(connection) = zbus::blocking::connection::Builder::session().and_then(|builder| {
+		builder
+			.method_timeout(std::time::Duration::from_secs(2))
+			.build()
+	}) else {
 		return CredentialError::Unavailable;
 	};
 	let Ok(bus) = zbus::blocking::fdo::DBusProxy::new(&connection) else {
@@ -495,7 +505,7 @@ fn secret_service_absence() -> CredentialError {
 }
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn effective_uid() -> u32 {
+pub(crate) fn effective_uid() -> u32 {
 	unsafe extern "C" {
 		fn geteuid() -> u32;
 	}
@@ -508,7 +518,11 @@ fn effective_uid() -> u32 {
 #[cfg(target_os = "linux")]
 fn activate_kwallet() {
 	use zbus::names::WellKnownName;
-	let Ok(connection) = zbus::blocking::Connection::session() else {
+	let Ok(connection) = zbus::blocking::connection::Builder::session().and_then(|builder| {
+		builder
+			.method_timeout(std::time::Duration::from_secs(2))
+			.build()
+	}) else {
 		return;
 	};
 	let Ok(bus) = zbus::blocking::fdo::DBusProxy::new(&connection) else {
@@ -533,33 +547,17 @@ fn activate_kwallet() {
 }
 fn load_entry(name: &str) -> Result<Option<SessionSecret>, CredentialError> {
 	match entry(name)?.get_password() {
-		Ok(value) => {
-			let secret =
-				SessionSecret::from_owner_input(value).map_err(|_| CredentialError::Invalid)?;
-			if let Some(directory) = plaintext_login::configuration() {
-				let _ = plaintext_login::save_encrypted_token(&directory, name, &secret);
-			}
-			Ok(Some(secret))
-		}
-		Err(keyring_core::Error::NoEntry) => {
-			if let Some(directory) = plaintext_login::configuration()
-				&& let Ok(Some(secret)) = plaintext_login::load_encrypted_token(&directory, name)
-			{
-				return Ok(Some(secret));
-			}
-			Ok(None)
-		}
+		Ok(value) => SessionSecret::from_owner_input(value)
+			.map(Some)
+			.map_err(|_| CredentialError::Invalid),
+		Err(keyring_core::Error::NoEntry) => Ok(None),
 		Err(_) => Err(CredentialError::Unavailable),
 	}
 }
 fn save_entry(name: &str, secret: &SessionSecret) -> Result<(), CredentialError> {
 	entry(name)?
 		.set_password(secret.expose())
-		.map_err(|_| CredentialError::Unavailable)?;
-	if let Some(directory) = plaintext_login::configuration() {
-		let _ = plaintext_login::save_encrypted_token(&directory, name, secret);
-	}
-	Ok(())
+		.map_err(|_| CredentialError::Unavailable)
 }
 fn forget_entry(name: &str) -> Result<(), CredentialError> {
 	if let Some(directory) = plaintext_login::configuration() {
@@ -583,13 +581,94 @@ fn discord_origin(value: &str) -> bool {
 fn login_navigation(value: &str) -> bool {
 	discord_origin(value) || captcha::hcaptcha_origin(value)
 }
+#[cfg(any(not(target_os = "linux"), test))]
+const LOGIN_LIFETIME: Duration = Duration::from_secs(600);
+
+#[cfg(any(not(target_os = "linux"), test))]
+struct LoginHandoff {
+	opened: Instant,
+	capability: zeroize::Zeroizing<String>,
+	closed: AtomicBool,
+	delivered: AtomicBool,
+	token: Mutex<Option<SessionSecret>>,
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl LoginHandoff {
+	fn new(opened: Instant, capability: String) -> Self {
+		Self {
+			opened,
+			capability: zeroize::Zeroizing::new(capability),
+			closed: AtomicBool::new(false),
+			delivered: AtomicBool::new(false),
+			token: Mutex::new(None),
+		}
+	}
+
+	fn active_at(&self, now: Instant) -> bool {
+		!self.closed.load(Ordering::Acquire)
+			&& now.saturating_duration_since(self.opened) <= LOGIN_LIFETIME
+	}
+
+	fn active(&self) -> bool {
+		self.active_at(Instant::now())
+	}
+
+	fn accept_at(&self, now: Instant, uri: &str, body: &str) -> bool {
+		if !self.active_at(now)
+			|| self.delivered.load(Ordering::Acquire)
+			|| !discord_origin(uri)
+			|| body.len() > 2113
+		{
+			return false;
+		}
+		let Some(value) = body.strip_prefix(self.capability.as_str()) else {
+			return false;
+		};
+		let Ok(secret) = SessionSecret::from_owner_input(value.to_owned()) else {
+			return false;
+		};
+		let mut slot = self.token.lock().unwrap_or_else(PoisonError::into_inner);
+		if !self.active_at(now) || self.delivered.swap(true, Ordering::AcqRel) {
+			return false;
+		}
+		*slot = Some(secret);
+		true
+	}
+
+	fn accept(&self, uri: &str, body: &str) -> bool {
+		self.accept_at(Instant::now(), uri, body)
+	}
+
+	fn take_at(&self, now: Instant) -> Option<SessionSecret> {
+		let mut slot = self.token.lock().unwrap_or_else(PoisonError::into_inner);
+		if !self.active_at(now) {
+			self.closed.store(true, Ordering::Release);
+			slot.take();
+			return None;
+		}
+		slot.take()
+	}
+
+	fn take(&self) -> Option<SessionSecret> {
+		self.take_at(Instant::now())
+	}
+
+	fn close(&self) {
+		self.closed.store(true, Ordering::Release);
+		self.token
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.take();
+	}
+}
+
 /// Receives only the account token used by THIS ephemeral, owner-operated login page.
 /// No browser-profile reads, password interception, console instructions, or QR exchange implementation.
 #[cfg(not(target_os = "linux"))]
 pub struct LoginView {
 	view: WebView,
-	tokens: Receiver<SessionSecret>,
-	opened: Instant,
+	handoff: Arc<LoginHandoff>,
 }
 #[cfg(not(target_os = "linux"))]
 impl LoginView {
@@ -597,7 +676,6 @@ impl LoginView {
 		parent: Arc<winit::window::Window>,
 		wake: impl Fn() + Send + Sync + 'static,
 	) -> Result<Self, Failure> {
-		let (send, tokens) = mpsc::sync_channel(1);
 		let mut random = [0_u8; 32];
 		getrandom::fill(&mut random).map_err(|_| Failure::Protocol)?;
 		let capability = random
@@ -607,6 +685,8 @@ impl LoginView {
 			+ ":";
 		let script =
 			include_str!("login-handoff.js").replace("__MASHCORD_LOGIN_CAPABILITY__", &capability);
+		let handoff = Arc::new(LoginHandoff::new(Instant::now(), capability));
+		let ipc_handoff = handoff.clone();
 		let builder = WebViewBuilder::new()
 			.with_url("https://discord.com/login")
 			.with_incognito(true)
@@ -616,15 +696,12 @@ impl LoginView {
 			.with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
 			.with_download_started_handler(|_, _| false)
 			.with_ipc_handler(move |request| {
-				if !discord_origin(&request.uri().to_string()) || request.body().len() > 2113 {
+				let uri = request.uri().to_string();
+				if !discord_origin(&uri) || request.body().len() > 2113 {
 					return;
 				}
 				let body = zeroize::Zeroizing::new(request.into_body());
-				let Some(value) = body.strip_prefix(&capability) else {
-					return;
-				};
-				if let Ok(secret) = SessionSecret::from_owner_input(value.to_owned()) {
-					let _ = send.try_send(secret);
+				if ipc_handoff.accept(&uri, &body) {
 					wake();
 				}
 			});
@@ -632,17 +709,13 @@ impl LoginView {
 			.with_bounds(bounds(&parent))
 			.build_as_child(parent.as_ref())
 			.map_err(|_| Failure::Protocol)?;
-		Ok(Self {
-			view,
-			tokens,
-			opened: Instant::now(),
-		})
+		Ok(Self { view, handoff })
 	}
 	pub fn token(&self) -> Option<SessionSecret> {
-		self.tokens.try_recv().ok()
+		self.handoff.take()
 	}
 	pub fn expired(&self) -> bool {
-		self.opened.elapsed() > Duration::from_secs(600)
+		!self.handoff.active()
 	}
 	pub fn crashed(&self) -> bool {
 		false
@@ -653,9 +726,22 @@ impl LoginView {
 	pub fn pump(&self) {}
 }
 #[cfg(not(target_os = "linux"))]
+impl Drop for LoginView {
+	fn drop(&mut self) {
+		self.handoff.close();
+	}
+}
+#[cfg(not(target_os = "linux"))]
 fn bounds(parent: &winit::window::Window) -> wry::Rect {
 	let size = parent.inner_size();
-	let header = (LOGIN_HEADER_HEIGHT as f64 * parent.scale_factor()).round() as u32;
+	let scale = parent.scale_factor();
+	let header = if scale.is_finite() && scale > 0.0 {
+		(f64::from(LOGIN_HEADER_HEIGHT) * scale)
+			.round()
+			.clamp(0.0, f64::from(i32::MAX)) as u32
+	} else {
+		LOGIN_HEADER_HEIGHT as u32
+	};
 	wry::Rect {
 		position: wry::dpi::PhysicalPosition::new(0, header as i32).into(),
 		size: wry::dpi::PhysicalSize::new(size.width, size.height.saturating_sub(header)).into(),
@@ -739,5 +825,46 @@ mod tests {
 			assert!(!login_navigation("http://hcaptcha.com/"));
 			assert!(!login_navigation("https://hcaptcha.com.evil.test/"));
 		}
+	}
+	#[test]
+	fn login_handoff_is_one_shot_and_enforces_expiry_and_close() {
+		let capability = "a".repeat(64) + ":";
+		let valid = capability.clone() + "SYNTHETIC_LOGIN_TOKEN";
+		let opened = Instant::now();
+		let expired = opened + LOGIN_LIFETIME + Duration::from_secs(1);
+
+		let handoff = LoginHandoff::new(opened, capability.clone());
+		assert!(handoff.active());
+		assert!(!handoff.accept("https://evil.test/login", &valid));
+		assert!(!handoff.accept("https://discord.com/login", "wrong:SYNTHETIC_LOGIN_TOKEN"));
+		assert!(handoff.accept("https://discord.com/login", &valid));
+		assert!(!handoff.accept("https://discord.com/login", &valid));
+		assert_eq!(
+			handoff.take().map(|secret| secret.expose().to_owned()),
+			Some("SYNTHETIC_LOGIN_TOKEN".to_owned())
+		);
+		assert!(handoff.take().is_none());
+		// A second payload after draining must still be rejected.
+		assert!(!handoff.accept("https://discord.com/login", &valid));
+		assert!(handoff.take().is_none());
+
+		// A buffered payload must be cleared and refused once the lifetime expires.
+		let buffered = LoginHandoff::new(opened, capability.clone());
+		assert!(buffered.accept_at(opened, "https://discord.com/login", &valid));
+		assert!(!buffered.active_at(expired));
+		assert!(buffered.take_at(expired).is_none());
+		assert!(buffered.take_at(opened).is_none());
+
+		// An expired handoff must reject new payloads outright.
+		let late = LoginHandoff::new(opened, capability.clone());
+		assert!(!late.accept_at(expired, "https://discord.com/login", &valid));
+		assert!(late.take_at(opened).is_none());
+
+		// Closing clears any buffered token and rejects subsequent payloads.
+		let closing = LoginHandoff::new(opened, capability);
+		assert!(closing.accept("https://discord.com/login", &valid));
+		closing.close();
+		assert!(!closing.active());
+		assert!(closing.take().is_none());
 	}
 }

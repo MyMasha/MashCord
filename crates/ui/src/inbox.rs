@@ -146,16 +146,15 @@ pub fn collect_unreads(state: &State) -> Vec<UnreadEntry> {
 	entries
 }
 
-/// Collects loaded messages mentioning the current account (`mentions` contains `me.id` or `mention_everyone`).
+/// Collects loaded messages mentioning the current account (matching [`crate::timeline::mentions_viewer`]).
 pub fn collect_mentions(state: &State) -> Vec<MentionEntry> {
-	let Some(me_id) = state.user.as_ref().map(|u| u.id) else {
+	if state.user.is_none() {
 		return Vec::new();
-	};
+	}
 	let mut seen = std::collections::HashSet::new();
 	let mut mentions = Vec::new();
 	for message in state.loaded_messages() {
-		let hits_me = message.mention_everyone || message.mentions.iter().any(|u| u.id == me_id);
-		if !hits_me || !seen.insert(message.id) {
+		if !crate::timeline::mentions_viewer(message, state) || !seen.insert(message.id) {
 			continue;
 		}
 		let channel = state.channel(message.channel);
@@ -228,7 +227,9 @@ pub struct InboxPopout {
 	bookmarked_ids: BTreeSet<Id>,
 	bookmarks_revision: u64,
 	editing_note: Option<(Id, String)>,
+	focus_note: bool,
 	pending_mutations: Vec<BookmarkMutation>,
+	removed_ids: BTreeSet<Id>,
 	unreads_cache: Option<(u64, u64, Vec<UnreadEntry>)>,
 	mentions_cache: Option<(u64, u64, Vec<MentionEntry>)>,
 }
@@ -238,6 +239,7 @@ impl InboxPopout {
 		self.open = !self.open;
 		if !self.open {
 			self.editing_note = None;
+			self.focus_note = false;
 			self.unreads_cache = None;
 			self.mentions_cache = None;
 		}
@@ -246,6 +248,7 @@ impl InboxPopout {
 	pub fn close(&mut self) {
 		self.open = false;
 		self.editing_note = None;
+		self.focus_note = false;
 		self.unreads_cache = None;
 		self.mentions_cache = None;
 	}
@@ -271,12 +274,17 @@ impl InboxPopout {
 		self.bookmarks.clear();
 		self.bookmarked_ids.clear();
 		self.editing_note = None;
+		self.focus_note = false;
 		self.pending_mutations.clear();
+		self.removed_ids.clear();
 		self.bookmarks_revision = self.bookmarks_revision.wrapping_add(1);
 	}
 
 	/// Hydrates bookmarks loaded from SQLite, preserving any unsaved mutations from this session.
 	pub fn hydrate_bookmarks(&mut self, mut loaded: Vec<MessageBookmark>) {
+		if !self.removed_ids.is_empty() {
+			loaded.retain(|b| !self.removed_ids.contains(&b.message_id));
+		}
 		if !self.bookmarks.is_empty() {
 			let local_ids: BTreeSet<Id> = self.bookmarks.iter().map(|b| b.message_id).collect();
 			loaded.retain(|b| !local_ids.contains(&b.message_id));
@@ -293,10 +301,12 @@ impl InboxPopout {
 		if !bookmark.is_valid() {
 			return false;
 		}
+		let id = bookmark.message_id;
+		let previous_ids = self.bookmarked_ids.clone();
 		if let Some(existing) = self
 			.bookmarks
 			.iter_mut()
-			.find(|entry| entry.message_id == bookmark.message_id)
+			.find(|entry| entry.message_id == id)
 		{
 			*existing = bookmark.clone();
 		} else {
@@ -304,6 +314,11 @@ impl InboxPopout {
 		}
 		enforce_bookmark_bounds(&mut self.bookmarks);
 		self.rebuild_index();
+		self.record_evicted(&previous_ids);
+		if !self.bookmarked_ids.contains(&id) {
+			return false;
+		}
+		self.removed_ids.remove(&id);
 		self.push_mutation(BookmarkMutation::Upsert(bookmark));
 		true
 	}
@@ -322,8 +337,10 @@ impl InboxPopout {
 			.is_some_and(|(id, _)| *id == message_id)
 		{
 			self.editing_note = None;
+			self.focus_note = false;
 		}
 		self.rebuild_index();
+		self.record_removed(message_id);
 		self.push_mutation(BookmarkMutation::Remove(message_id));
 		true
 	}
@@ -331,6 +348,7 @@ impl InboxPopout {
 	/// Updates the reminder note on an existing bookmark and queues an async SQLite upsert.
 	pub fn set_reminder_note(&mut self, message_id: Id, mut note: String) -> bool {
 		sanitize_utf8_in_place(&mut note, MAX_NOTE_BYTES);
+		let previous_ids = self.bookmarked_ids.clone();
 		let updated = {
 			let Some(entry) = self
 				.bookmarks
@@ -345,6 +363,11 @@ impl InboxPopout {
 		};
 		enforce_bookmark_bounds(&mut self.bookmarks);
 		self.rebuild_index();
+		self.record_evicted(&previous_ids);
+		if !self.bookmarked_ids.contains(&message_id) {
+			return false;
+		}
+		self.removed_ids.remove(&message_id);
 		self.push_mutation(BookmarkMutation::Upsert(updated));
 		true
 	}
@@ -376,6 +399,32 @@ impl InboxPopout {
 		self.bookmarks_revision = self.bookmarks_revision.wrapping_add(1);
 	}
 
+	fn record_removed(&mut self, id: Id) {
+		if self.removed_ids.len() >= MAX_BOOKMARKS && !self.removed_ids.contains(&id) {
+			self.removed_ids.pop_first();
+		}
+		self.removed_ids.insert(id);
+	}
+
+	fn record_evicted(&mut self, previous_ids: &BTreeSet<Id>) {
+		let evicted: Vec<Id> = previous_ids
+			.difference(&self.bookmarked_ids)
+			.copied()
+			.collect();
+		for evicted_id in evicted {
+			if self
+				.editing_note
+				.as_ref()
+				.is_some_and(|(id, _)| *id == evicted_id)
+			{
+				self.editing_note = None;
+				self.focus_note = false;
+			}
+			self.record_removed(evicted_id);
+			self.push_mutation(BookmarkMutation::Remove(evicted_id));
+		}
+	}
+
 	fn push_mutation(&mut self, mutation: BookmarkMutation) {
 		if self.pending_mutations.len() >= MAX_PENDING_MUTATIONS {
 			self.pending_mutations.remove(0);
@@ -403,11 +452,13 @@ impl InboxPopout {
 		{
 			if self.editing_note.is_some() {
 				self.editing_note = None;
+				self.focus_note = false;
+				ctx.request_repaint();
 			} else {
 				self.close();
+				ctx.request_repaint();
+				return None;
 			}
-			ctx.request_repaint();
-			return None;
 		}
 
 		let colors = design::palette_for(ctx);
@@ -674,11 +725,14 @@ impl InboxPopout {
 												16.0,
 												colors.muted,
 											);
+											let has_query = !self.saved_query.is_empty();
 											let edit = ui.add(
 												egui::TextEdit::singleline(&mut self.saved_query)
 													.hint_text("Filter saved messages or notes...")
 													.desired_width(
-														(ui.available_width() - 56.0).max(120.0),
+														(ui.available_width()
+															- if has_query { 84.0 } else { 56.0 })
+														.max(100.0),
 													),
 											);
 											if edit.changed() {
@@ -686,6 +740,20 @@ impl InboxPopout {
 													&mut self.saved_query,
 													MAX_SEARCH_QUERY_BYTES,
 												);
+											}
+											if has_query
+												&& icons::button(
+													ui,
+													icons::Icon::Close,
+													24.0,
+													&crate::i18n::translate(
+														"friends-search-clear-search",
+													),
+												)
+												.clicked()
+											{
+												self.saved_query.clear();
+												edit.request_focus();
 											}
 											ui.label(
 												RichText::new(format!(
@@ -739,6 +807,7 @@ impl InboxPopout {
 														Self::bookmark_card(
 															ui,
 															&mut self.editing_note,
+															&mut self.focus_note,
 															&self.bookmarks[idx],
 															&mut navigation,
 															&mut remove_bookmark_id,
@@ -973,6 +1042,7 @@ impl InboxPopout {
 	fn bookmark_card(
 		ui: &mut egui::Ui,
 		editing_note: &mut Option<(Id, String)>,
+		focus_note: &mut bool,
 		bookmark: &MessageBookmark,
 		navigation: &mut Option<InboxNavigation>,
 		remove_bookmark_id: &mut Option<Id>,
@@ -1026,6 +1096,9 @@ impl InboxPopout {
 									.hint_text("Reminder note (max 256 bytes)...")
 									.desired_width(ui.available_width()),
 							);
+							if std::mem::take(focus_note) {
+								edit.request_focus();
+							}
 							if edit.changed() {
 								sanitize_utf8_in_place(draft, MAX_NOTE_BYTES);
 							}
@@ -1113,6 +1186,7 @@ impl InboxPopout {
 						if note_btn.clicked() {
 							*editing_note =
 								Some((bookmark.message_id, bookmark.reminder_note.clone()));
+							*focus_note = true;
 						}
 						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 							let remove_btn = ui.add(
@@ -1549,5 +1623,139 @@ mod tests {
 		// Escape dismisses Inbox cleanly when unblocked.
 		let _ = run(&mut inbox, &mut state, esc, false);
 		assert!(!inbox.open, "Escape should close Inbox popout");
+	}
+
+	#[test]
+	fn inbox_bookmarks_eviction_hydration_mentions_and_escape_note_edit() {
+		let make_bookmark = |id: u64, saved_at_unix_ms: u64| MessageBookmark {
+			message_id: Id(id),
+			channel_id: Id(20),
+			guild_id: Some(Id(10)),
+			author_name: "Alice".into(),
+			channel_name: "general".into(),
+			excerpt: format!("Saved message {id}"),
+			saved_at_unix_ms,
+			reminder_note: String::new(),
+		};
+
+		// 1. Inserting a bookmark older than all MAX_BOOKMARKS retained entries is evicted,
+		//    must return false, and must not queue an Upsert persistence mutation.
+		let mut inbox = InboxPopout::default();
+		for i in 0..MAX_BOOKMARKS as u64 {
+			assert!(inbox.upsert_bookmark(make_bookmark(1_000 + i, 2_000_000 + i)));
+		}
+		let _ = inbox.take_mutations();
+		let evicted = make_bookmark(999_999, 1);
+		assert!(
+			!inbox.upsert_bookmark(evicted),
+			"bookmark immediately evicted by bounds must return false"
+		);
+		assert!(!inbox.is_bookmarked(Id(999_999)));
+		assert!(
+			inbox.take_mutations().is_empty(),
+			"immediately evicted bookmark must not emit BookmarkMutation::Upsert"
+		);
+
+		// 2. Late SQLite hydration must not resurrect a bookmark removed locally in this session.
+		let mut hydration_inbox = InboxPopout::default();
+		let target = make_bookmark(500, 1_700_000_000_000);
+		assert!(hydration_inbox.upsert_bookmark(target.clone()));
+		assert!(hydration_inbox.remove_bookmark(Id(500)));
+		hydration_inbox.hydrate_bookmarks(vec![target]);
+		assert!(
+			!hydration_inbox.is_bookmarked(Id(500)),
+			"hydrate_bookmarks must not resurrect a locally removed bookmark"
+		);
+
+		// 3. collect_mentions excludes self-sent @everyone and includes viewer role mentions.
+		let mut state = sample_inbox_state();
+		let me = sample_user(1, "Masha");
+		let alice = sample_user(2, "Alice");
+		let role_id = Id(777);
+		state
+			.permissions
+			.replace(model::permissions::Snapshot {
+				guilds: vec![model::permissions::Guild {
+					id: Id(10),
+					owner: Some(Id(1)),
+					roles: Some(vec![model::permissions::Role {
+						id: role_id,
+						bits: 0,
+						name: "Deployers".into(),
+						color: 0,
+						secondary_color: None,
+						tertiary_color: None,
+						position: 1,
+						hoist: false,
+						managed: false,
+					}]),
+					member: Some(model::permissions::Member {
+						roles: vec![role_id],
+						timeout_until: None,
+					}),
+				}],
+				channels: Vec::new(),
+			})
+			.unwrap();
+		let self_everyone =
+			sample_message(201, 20, me, "@everyone my own announcement", vec![], true);
+		let mut role_ping = sample_message(202, 20, alice, "<@&777> deploy time", vec![], false);
+		role_ping.mention_roles.push(role_id);
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: Event::Message(self_everyone),
+		});
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: Event::Message(role_ping),
+		});
+		let mentions = collect_mentions(&state);
+		assert!(
+			!mentions.iter().any(|entry| entry.message_id == Id(201)),
+			"collect_mentions must exclude self-sent @everyone messages"
+		);
+		assert!(
+			mentions.iter().any(|entry| entry.message_id == Id(202)),
+			"collect_mentions must include messages mentioning a role held by the viewer"
+		);
+
+		// 4. Pressing Escape to cancel an active note edit must keep rendering the popout
+		//    instead of returning early with empty output.shapes.
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut edit_inbox = InboxPopout {
+			open: true,
+			tab: InboxTab::Saved,
+			..Default::default()
+		};
+		assert!(edit_inbox.upsert_bookmark(make_bookmark(200, 1_700_000_000_000)));
+		edit_inbox.editing_note = Some((Id(200), "in-progress note".into()));
+		let anchor = egui::Rect::from_min_size(egui::pos2(900.0, 12.0), egui::vec2(32.0, 32.0));
+		let esc = egui::RawInput {
+			screen_rect: Some(egui::Rect::from_min_size(
+				egui::Pos2::ZERO,
+				egui::vec2(1024.0, 768.0),
+			)),
+			events: vec![egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+			..Default::default()
+		};
+		let mut commands = Vec::new();
+		let output = ctx.run_ui(esc, |ui| {
+			let _ = edit_inbox.show(ui.ctx(), &mut state, anchor, &mut commands, false);
+		});
+		let painted = !output.shapes.is_empty();
+		output.drop_without_applying_deltas();
+		assert!(edit_inbox.open, "cancelling note edit keeps Inbox open");
+		assert!(edit_inbox.editing_note.is_none());
+		assert!(
+			painted,
+			"cancelling note edit on Escape must still paint the Inbox popout (non-empty shapes)"
+		);
 	}
 }

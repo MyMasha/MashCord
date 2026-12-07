@@ -113,9 +113,10 @@ impl Toasts {
 		let shadow = ctx.style_of(ctx.theme()).visuals.window_shadow;
 		let mut offset = top;
 		// Badge, close button and padding take about 80 points beside the text.
-		let text_width = TEXT_WIDTH.min(ctx.content_rect().width() - 96.0).max(120.0);
+		let text_width = TEXT_WIDTH.min((ctx.content_rect().width() - 96.0).max(60.0));
 		let mut appearing = false;
 		let mut any_dismissed = false;
+		let mut any_restored = false;
 		for toast in &mut self.items {
 			let deadline = *toast.deadline.get_or_insert(now + lifetime(toast.level));
 			let remaining = deadline - now;
@@ -201,6 +202,9 @@ impl Toasts {
 				any_dismissed = true;
 				toast.deadline = Some(now);
 			} else if response.contains_pointer() {
+				if !reduced_motion && remaining < FADE {
+					any_restored = true;
+				}
 				toast.deadline = Some(now + lifetime(toast.level));
 			}
 		}
@@ -216,7 +220,7 @@ impl Toasts {
 			.filter_map(|toast| toast.deadline)
 			.map(|deadline| deadline - fade_lead - now)
 			.fold(f64::INFINITY, f64::min);
-		if appearing || any_dismissed || fade_in <= 0.0 {
+		if appearing || any_dismissed || any_restored || fade_in <= 0.0 {
 			ctx.request_repaint();
 		} else if fade_in.is_finite() {
 			ctx.request_repaint_after(std::time::Duration::from_secs_f64(fade_in));

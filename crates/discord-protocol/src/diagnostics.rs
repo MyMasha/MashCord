@@ -76,18 +76,25 @@ fn describe(error: &serde_json::Error) -> String {
 /// Everything after "expected" describes the local schema; before it, only schema field names
 /// in "missing/duplicate field" survive. Quoted or backticked remote values become `…`.
 fn redact(message: &str) -> String {
-	let (found, expected) = message
-		.find("expected")
-		.map_or((message, ""), |at| message.split_at(at));
-	let keep_first = found.starts_with("missing field") || found.starts_with("duplicate field");
+	let keep_first = message.starts_with("missing field") || message.starts_with("duplicate field");
 	let mut out = String::with_capacity(message.len());
 	let mut quoted = None;
 	let mut quotes = 0;
 	let mut escaped = false;
-	for c in found.chars() {
+	for (index, c) in message.char_indices() {
+		if quoted.is_none()
+			&& message[index..].starts_with("expected")
+			&& message[..index]
+				.chars()
+				.next_back()
+				.is_none_or(|prev| !prev.is_alphanumeric() && prev != '_')
+		{
+			out.push_str(&message[index..]);
+			break;
+		}
 		match quoted {
-			Some(_) if escaped => escaped = false,
-			Some(_) if c == '\\' => escaped = true,
+			Some('"') if escaped => escaped = false,
+			Some('"') if c == '\\' => escaped = true,
 			Some(close) if c == close => {
 				quoted = None;
 				out.push(c);
@@ -98,10 +105,24 @@ fn redact(message: &str) -> String {
 				}
 			}
 			None => {
-				if c == '"' || c == '`' {
-					quoted = Some(c);
+				if c == '`' {
 					quotes += 1;
-					out.push(c);
+					out.push('`');
+					if keep_first && quotes == 1 {
+						quoted = Some('`');
+					} else {
+						out.push('…');
+						if let Some(rel) = message[index + 1..].rfind("`, expected ") {
+							out.push_str(&message[index + 1 + rel..]);
+						} else {
+							out.push('`');
+						}
+						break;
+					}
+				} else if c == '"' {
+					quoted = Some('"');
+					quotes += 1;
+					out.push('"');
 					if !(keep_first && quotes == 1) {
 						out.push('…');
 					}
@@ -111,7 +132,6 @@ fn redact(message: &str) -> String {
 			}
 		}
 	}
-	out.push_str(expected);
 	out.retain(|c| !c.is_control());
 	out
 }
@@ -143,6 +163,14 @@ mod tests {
 			cause,
 			"guilds[0].channels[1].name: invalid type: string \"…\", expected u32"
 		);
+		let with_expected =
+			br#"{"channels":[{"id":"1","name":"secret \"expected\" token"}],"roles":{}}"#;
+		let cause = trace::<Guild>("guilds[0]", with_expected).unwrap();
+		assert_eq!(
+			cause,
+			"guilds[0].channels[0].name: invalid type: string \"…\", expected u32"
+		);
+		assert!(!cause.contains("secret") && !cause.contains("token"));
 	}
 
 	#[test]
@@ -157,6 +185,36 @@ mod tests {
 			trace::<Guild>("", br#"{"channels":[}"#)
 				.unwrap()
 				.contains("malformed JSON")
+		);
+	}
+
+	#[test]
+	fn redact_does_not_leak_backtick_or_backslash_payloads_in_unknown_variant() {
+		#[derive(Deserialize)]
+		#[allow(dead_code)]
+		enum Kind {
+			Alpha,
+			Beta,
+		}
+
+		let with_backtick = trace::<Kind>("kind", br#""a`SECRET expected LEAK""#).unwrap();
+		assert!(
+			!with_backtick.contains("SECRET") && !with_backtick.contains("LEAK"),
+			"redacted cause leaked payload: {with_backtick}"
+		);
+		assert_eq!(
+			with_backtick,
+			"kind: unknown variant `…`, expected `Alpha` or `Beta`"
+		);
+
+		let with_backslash = trace::<Kind>("kind", br#""secret\\""#).unwrap();
+		assert!(
+			!with_backslash.contains("secret"),
+			"redacted cause leaked payload: {with_backslash}"
+		);
+		assert_eq!(
+			with_backslash,
+			"kind: unknown variant `…`, expected `Alpha` or `Beta`"
 		);
 	}
 }

@@ -48,13 +48,11 @@ impl Playback {
 		} else {
 			0.0
 		};
-		let raw_speed = f32::from_bits(self.controls.playback_rate.load(Ordering::Acquire));
-		let speed = if raw_speed.is_finite() {
-			raw_speed.clamp(0.25, 3.0)
-		} else {
-			1.0
-		};
+		let speed = crate::audio::clamp_playback_rate(f32::from_bits(
+			self.controls.playback_rate.load(Ordering::Acquire),
+		));
 		let step = (f64::from(self.rate) / f64::from(rate)) * f64::from(speed);
+		let mut latest_position = None;
 		for output in data.chunks_exact_mut(channels) {
 			// Acquire EOF before examining the queue to observe all final producer writes.
 			let eof = self.controls.eof.load(Ordering::Acquire);
@@ -70,28 +68,41 @@ impl Playback {
 						self.phase -= 1.0;
 					}
 					Err(_) if eof => self.current = None,
-					Err(_) => return,
+					Err(_) => {
+						if let Some(position) = latest_position {
+							self.controls.position.store(position, Ordering::Release);
+						}
+						return;
+					}
 				}
 			}
-			let Some(left) = self.current else { return };
+			let Some(left) = self.current else {
+				if let Some(position) = latest_position {
+					self.controls.position.store(position, Ordering::Release);
+				}
+				return;
+			};
 			let right = match self.frames.peek() {
 				Ok(frame) => *frame,
 				Err(_) if eof => left,
-				Err(_) => return,
+				Err(_) => {
+					if let Some(position) = latest_position {
+						self.controls.position.store(position, Ordering::Release);
+					}
+					return;
+				}
 			};
 			let available = 1.0 + self.frames.slots() as f64 - self.phase;
 			if !eof && step > available {
+				if let Some(position) = latest_position {
+					self.controls.position.store(position, Ordering::Release);
+				}
 				return;
 			}
-			let clean = |sample: f32| {
-				if sample.is_finite() {
-					sample.clamp(-1.0, 1.0)
-				} else {
-					0.0
-				}
-			};
 			let stereo = std::array::from_fn::<_, 2, _>(|i| {
-				(clean(left[i]) + (clean(right[i]) - clean(left[i])) * self.phase as f32) * volume
+				let a = crate::audio::clean_sample(left[i]);
+				let b = crate::audio::clean_sample(right[i]);
+				(a + (b - a) * self.phase as f32) * volume
 			});
 			if channels == 1 {
 				output[0] = T::from_sample((stereo[0] + stereo[1]) * 0.5);
@@ -104,11 +115,13 @@ impl Playback {
 			let step = if eof { step.min(available) } else { step };
 			self.phase += step;
 			// Count source frames exactly instead of accumulating a fractional device-rate clock.
-			let position = if final_frame {
+			latest_position = Some(if final_frame {
 				self.read_frames + self.frames.slots() as u64
 			} else {
 				self.read_frames - 1 + self.phase as u64
-			};
+			});
+		}
+		if let Some(position) = latest_position {
 			self.controls.position.store(position, Ordering::Release);
 		}
 	}

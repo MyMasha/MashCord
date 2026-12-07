@@ -161,42 +161,44 @@ impl Source {
 				let first = self.first();
 				let gap =
 					first.map(|index| self.packets[index].timestamp.wrapping_sub(cursor) as i32);
-				if gap.is_none_or(|gap| gap > 0) {
-					if self.missing >= 3 {
-						break;
+				match (first, gap) {
+					(Some(index), Some(gap)) if gap <= 0 => {
+						let packet = self.packets.swap_remove(index);
+						let next_seq = packet.sequence.wrapping_add(1);
+						self.next = Some(next_seq);
+						self.packets
+							.retain(|packet| packet.sequence.wrapping_sub(next_seq) < 32768);
+						self.pcm_timestamp = packet.timestamp;
+						self.length = self
+							.decoder
+							.decode_float(&packet.opus, self.pcm.as_mut(), false)
+							.inspect_err(|_| self.stats[2] += 1)
+							.unwrap_or(0);
+						self.stats[0] += self.length as u64;
+						self.offset = 0;
+						self.missing = 0;
+						if self.length == 0 {
+							continue;
+						}
 					}
-					self.missing += 1;
-					let count = gap.map_or(960, |gap| gap as usize).min(960);
-					self.pcm_timestamp = cursor;
-					self.length = self
-						.decoder
-						.decode_float(&[], &mut self.pcm[..count], false)
-						.inspect_err(|_| self.stats[2] += 1)
-						.unwrap_or(0);
-					self.stats[1] += self.length as u64;
-					self.offset = 0;
-					if self.length == 0 {
-						filled += count.min(wanted - filled);
-						continue;
-					}
-				} else {
-					let packet = self
-						.packets
-						.swap_remove(first.expect("packet has a timestamp"));
-					self.next = Some(packet.sequence.wrapping_add(1));
-					self.packets
-						.retain(|packet| packet.sequence.wrapping_sub(self.next.unwrap()) < 32768);
-					self.pcm_timestamp = packet.timestamp;
-					self.length = self
-						.decoder
-						.decode_float(&packet.opus, self.pcm.as_mut(), false)
-						.inspect_err(|_| self.stats[2] += 1)
-						.unwrap_or(0);
-					self.stats[0] += self.length as u64;
-					self.offset = 0;
-					self.missing = 0;
-					if self.length == 0 {
-						continue;
+					_ => {
+						if self.missing >= 3 {
+							break;
+						}
+						self.missing += 1;
+						let count = gap.map_or(960, |gap| gap as usize).min(960);
+						self.pcm_timestamp = cursor;
+						self.length = self
+							.decoder
+							.decode_float(&[], &mut self.pcm[..count], false)
+							.inspect_err(|_| self.stats[2] += 1)
+							.unwrap_or(0);
+						self.stats[1] += self.length as u64;
+						self.offset = 0;
+						if self.length == 0 {
+							filled += count.min(wanted - filled);
+							continue;
+						}
 					}
 				}
 			}

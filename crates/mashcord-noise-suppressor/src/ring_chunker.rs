@@ -41,14 +41,17 @@ impl CaptureRingProducer {
 	pub fn push_samples(&mut self, samples: &[f32]) -> usize {
 		let available = self.producer.slots();
 		let to_write = samples.len().min(available);
-		if to_write > 0
+		let written = if to_write > 0
 			&& let Ok(chunk) = self.producer.write_chunk_uninit(to_write)
 		{
 			chunk.fill_from_iter(samples[..to_write].iter().copied());
-		}
-		let dropped = samples.len().saturating_sub(to_write);
+			to_write
+		} else {
+			0
+		};
+		let dropped = samples.len().saturating_sub(written);
 		self.dropped_samples = self.dropped_samples.saturating_add(dropped as u64);
-		to_write
+		written
 	}
 
 	/// Total samples dropped due to ring overrun since construction or reset.

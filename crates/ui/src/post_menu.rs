@@ -17,6 +17,7 @@ struct Editor {
 	channel: Id,
 	name: String,
 	delete: bool,
+	focus_name: bool,
 	submitted: bool,
 }
 
@@ -403,6 +404,7 @@ impl PostMenu {
 						channel: id,
 						name: post.name.chars().take(100).collect(),
 						delete: matches!(intent, Intent::Delete),
+						focus_name: matches!(intent, Intent::Edit),
 						submitted: false,
 					});
 					state.clear_channel_action_result(id);
@@ -468,12 +470,16 @@ impl PostMenu {
 			self.editor = None;
 			return;
 		}
+		if editor.submitted && !state.channel_action_pending() {
+			editor.submitted = false;
+		}
 		let allowed = if editor.delete {
 			state.can_manage_post(editor.channel)
 		} else {
 			state.can_edit_post(editor.channel)
 		};
 		let mut close = false;
+		let mut submit_enter = false;
 		let noun = noun(state, editor.channel);
 		let title = if editor.delete {
 			format!(
@@ -525,8 +531,22 @@ impl PostMenu {
 							.char_limit(100),
 					)
 					.labelled_by(label.id);
+					if editor.focus_name {
+						input.request_focus();
+						editor.focus_name = false;
+					}
 					if input.changed() {
 						editor.name.shrink_to_fit();
+					}
+					if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+						submit_enter = true;
+					}
+					if !client_core::channel_actions::valid_name(&editor.name) {
+						dialog::notice(
+							ui,
+							dialog::Level::Error,
+							"Enter a title (1–100 characters, without control characters).",
+						);
 					}
 				}
 				if !allowed {
@@ -544,48 +564,44 @@ impl PostMenu {
 				}
 			});
 			d.footer(|ui| {
-				ui.add_enabled_ui(
-					allowed
-						&& !state.channel_action_pending()
-						&& (state.demo || state.gateway_connected)
-						&& (editor.delete
-							|| client_core::channel_actions::valid_name(&editor.name)),
-					|ui| {
-						if dialog::action(
-							ui,
-							if editor.delete {
-								delete_label.as_str()
-							} else {
-								"post-menu-show-save-changes"
-							},
-							if editor.delete {
-								dialog::Action::Danger
-							} else {
-								dialog::Action::Primary
-							},
-						)
-						.clicked()
+				let can_submit = allowed
+					&& !state.channel_action_pending()
+					&& (state.demo || state.gateway_connected)
+					&& (editor.delete || client_core::channel_actions::valid_name(&editor.name));
+				ui.add_enabled_ui(can_submit, |ui| {
+					if dialog::action(
+						ui,
+						if editor.delete {
+							delete_label.as_str()
+						} else {
+							"post-menu-show-save-changes"
+						},
+						if editor.delete {
+							dialog::Action::Danger
+						} else {
+							dialog::Action::Primary
+						},
+					)
+					.clicked() || (can_submit && submit_enter)
+					{
+						let action = if editor.delete {
+							Action::Delete
+						} else {
+							Action::PostRename(editor.name.clone())
+						};
+						if let Some(command) = state.request_channel_action(editor.channel, action)
 						{
-							let action = if editor.delete {
-								Action::Delete
-							} else {
-								Action::PostRename(editor.name.clone())
-							};
-							if let Some(command) =
-								state.request_channel_action(editor.channel, action)
-							{
-								commands.push(command);
-								editor.submitted = true;
-							}
+							commands.push(command);
+							editor.submitted = true;
 						}
-					},
-				);
+					}
+				});
 				close =
 					dialog::action(ui, "post-menu-show-cancel", dialog::Action::Neutral).clicked();
 			});
 		});
 		if close || result.close {
-			if editor.submitted {
+			if editor.submitted && state.channel_action_pending() {
 				self.feedback = Some(editor.channel);
 			}
 			self.editor = None;
@@ -608,4 +624,107 @@ fn noun_action(noun: &str, post: &str, thread: &str) -> String {
 	} else {
 		thread
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn dismissing_failed_post_editor_does_not_spawn_duplicate_error_modal() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		state.gateway_connected = true;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		let guild = Id(10);
+		let post = Id(27);
+		assert!(state.can_edit_post(post));
+
+		let mut menu = PostMenu {
+			generation: state.generation,
+			editor: Some(Editor {
+				channel: post,
+				name: "Renamed Post".into(),
+				delete: false,
+				focus_name: false,
+				submitted: false,
+			}),
+			..Default::default()
+		};
+
+		let Some(Command::ChannelAction {
+			guild: cmd_guild,
+			channel,
+			request,
+			..
+		}) = state.request_channel_action(post, Action::PostRename("Renamed Post".into()))
+		else {
+			panic!("expected ChannelAction command for post rename");
+		};
+		menu.editor.as_mut().expect("editor open").submitted = true;
+
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: client_core::Event::ChannelAction(
+				client_core::channel_actions::Event::Finished {
+					guild: cmd_guild,
+					channel,
+					request,
+					result: Err(client_core::auth::Failure::Forbidden),
+				},
+			),
+		});
+		assert!(!state.channel_action_pending());
+		assert!(!state.channel_action_succeeded(post));
+		assert!(state.channel_action_status(post).is_some());
+
+		let mut commands = Vec::new();
+		let run = |menu: &mut PostMenu,
+		           state: &mut State,
+		           commands: &mut Vec<Command>,
+		           events: Vec<egui::Event>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(800.0, 600.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| menu.show(ui.ctx(), state, Some(guild), commands),
+			)
+			.drop_without_applying_deltas();
+		};
+
+		for _ in 0..2 {
+			run(&mut menu, &mut state, &mut commands, Vec::new());
+		}
+		assert!(menu.editor.is_some());
+		assert!(menu.feedback.is_none());
+
+		run(
+			&mut menu,
+			&mut state,
+			&mut commands,
+			vec![egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		);
+
+		assert!(
+			menu.editor.is_none(),
+			"Escape must dismiss the failed post rename editor"
+		);
+		assert!(
+			menu.feedback.is_none(),
+			"dismissing an already-failed post rename editor must not spawn a duplicate error modal"
+		);
+	}
 }

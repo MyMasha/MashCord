@@ -231,6 +231,7 @@ impl MessagingUi {
 			if self.auto_idle {
 				design::card_divider(ui);
 				let shown = self.idle_timeout();
+				let mut selected = shown;
 				design::row(ui, "settings-idle-after", None, |ui| {
 					crate::design::Select::from_id_salt("settings-idle-after")
 						.selected_text(idle_label(shown))
@@ -238,13 +239,16 @@ impl MessagingUi {
 						.show_ui(ui, |ui| {
 							for minutes in [1, 2, 5, 10, 15, 30, 60] {
 								ui.selectable_value(
-									&mut self.idle_timeout_secs,
+									&mut selected,
 									minutes * 60,
 									idle_label(minutes * 60),
 								);
 							}
 						});
 				});
+				if selected != shown {
+					self.idle_timeout_secs = selected;
+				}
 				if !self.idle_timeout_status.is_empty() {
 					design::hint(ui, self.idle_timeout_status);
 				}

@@ -466,3 +466,129 @@ fn every_sdk_panel_and_appearance_field_is_accepted_by_the_host() {
 		serde_json::from_slice(&serde_json::to_vec(&host).unwrap()).unwrap();
 	assert_eq!(roundtrip, expected);
 }
+
+#[test]
+fn valid_https_url_rejects_triple_slash_and_at_bypass() {
+	assert!(extensions::valid_https_url("https://example.com"));
+	assert!(extensions::valid_https_url("https://example.com/path"));
+	for bad in [
+		"https:///@example.com",
+		"https:////@example.com/path",
+		"https:///example.com",
+		"https://@example.com",
+		"https://user@example.com",
+	] {
+		assert!(!extensions::valid_https_url(bad), "{bad}");
+	}
+}
+
+#[test]
+fn compat_css_percentage_rgb_rgba_comments_modes_vars_and_jsdoc_classification() {
+	let colors_css = br#"/**
+ * @name Color Formats
+ * @author Tester
+ * @version 1.0.0
+ */
+:root {
+	--background-primary: rgb(100%, 50%, 0%);
+	--background-secondary: rgb(100%, 100%, 100%);
+	--background-floating: rgba(255, 255, 255, 0.5);
+	--brand-experiment: RGB(255, 42, 133);
+}"#;
+	let colors_pkg = extensions::parse_package(colors_css).expect("CSS color formats should parse");
+	assert_eq!(colors_pkg.manifest.kind, ExtensionKind::Theme);
+	let dark = &colors_pkg.theme.as_ref().unwrap().dark.colors;
+	assert_eq!(dark.get("chat").map(String::as_str), Some("#ff8000"));
+	assert_eq!(dark.get("sidebar").map(String::as_str), Some("#ffffff"));
+	assert_eq!(dark.get("raised").map(String::as_str), Some("#ffffff80"));
+	assert_eq!(dark.get("accent").map(String::as_str), Some("#ff2a85"));
+
+	let comments_css = br#"/**
+ * @name Commented Theme
+ * @author Tester
+ * @version 1.0.0
+ */
+:root {
+	--brand-experiment: #224466;
+	/*
+	--brand-experiment: #111111;
+	*/
+	/* inline */ --background-primary: rgb(17, 34, 51) /* chat bg */;
+}"#;
+	let comments_pkg = extensions::parse_package(comments_css).expect("commented CSS should parse");
+	assert_eq!(comments_pkg.manifest.kind, ExtensionKind::Theme);
+	let dark = &comments_pkg.theme.as_ref().unwrap().dark.colors;
+	assert_eq!(dark.get("accent").map(String::as_str), Some("#224466"));
+	assert_eq!(dark.get("chat").map(String::as_str), Some("#112233"));
+
+	let modes_css = br#"/**
+ * @name Dual Mode Theme
+ * @author Tester
+ * @version 1.0.0
+ */
+.theme-dark {
+	--background-primary: #101420;
+	--brand-experiment: #ff2a85;
+}
+.theme-light {
+	--background-primary: #f8fafc;
+	--brand-experiment: #2563eb;
+}"#;
+	let modes_pkg = extensions::parse_package(modes_css).expect("dual-mode CSS should parse");
+	assert_eq!(modes_pkg.manifest.kind, ExtensionKind::Theme);
+	let theme = modes_pkg.theme.as_ref().unwrap();
+	assert_eq!(
+		theme.dark.colors.get("chat").map(String::as_str),
+		Some("#101420")
+	);
+	assert_eq!(
+		theme.dark.colors.get("accent").map(String::as_str),
+		Some("#ff2a85")
+	);
+	assert_eq!(
+		theme.light.colors.get("chat").map(String::as_str),
+		Some("#f8fafc")
+	);
+	assert_eq!(
+		theme.light.colors.get("accent").map(String::as_str),
+		Some("#2563eb")
+	);
+
+	let var_css = br#"/**
+ * @name Var Color Theme
+ * @author Tester
+ * @version 1.0.0
+ */
+:root {
+	--brand-experiment: #123456;
+	--brand-experiment: rgba(var(--accent-r), 255, 0, 0.5);
+}"#;
+	let var_pkg = extensions::parse_package(var_css).expect("var() CSS should parse");
+	assert_eq!(var_pkg.manifest.kind, ExtensionKind::Theme);
+	let accent = var_pkg
+		.theme
+		.as_ref()
+		.unwrap()
+		.dark
+		.colors
+		.get("accent")
+		.map(String::as_str);
+	assert_ne!(accent, Some("#ff0000"));
+	assert_eq!(accent, Some("#123456"));
+
+	let jsdoc_css = br#"/**
+ * @name Pure CSS Theme
+ * @author Tester
+ * @version 1.0.0
+ * @description Pure CSS theme that runs natively without BdApi
+ */
+:root {
+	--background-primary: #141625;
+	--brand-experiment: #ff2a85;
+}"#;
+	let jsdoc_pkg = extensions::parse_package(jsdoc_css)
+		.expect("CSS theme mentioning BdApi in JSDoc should parse");
+	assert_eq!(jsdoc_pkg.manifest.kind, ExtensionKind::Theme);
+	assert!(jsdoc_pkg.theme.is_some());
+	assert!(jsdoc_pkg.wasm.is_empty());
+}

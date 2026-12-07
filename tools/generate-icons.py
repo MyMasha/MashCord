@@ -127,7 +127,8 @@ ICONS = [
     ("corners-out", "bold/corners-out-bold.svg", "df74ba3c2a496a344f98e80c0782f43aa3760ed4b8b6103a4c621bfc59575e16"),
     ("scissors", "bold/scissors-bold.svg", "10d7c433d8284923caa353edbfa984be5c9b12aab331c36d3f250f3bd7656a1d"),
     ("clipboard-text", "bold/clipboard-text-bold.svg", "3d1f047a9ea53283cada888642cc9427e3ec7ac766beeefee19581454b4b26b4"),
-    ("selection-all", "bold/selection-all-bold.svg", "a5db79d398382ba9c9bf0abe75290e46cf11c41464be439b66c8e3ee30a716a3"),    ("monitor-x", "repo:assets/icons/monitor-x.svg", "5850e9e31daefe53ac6e117abd690e5171c055b40cbdd9337948bd2fbbfc11a9"),
+    ("selection-all", "bold/selection-all-bold.svg", "a5db79d398382ba9c9bf0abe75290e46cf11c41464be439b66c8e3ee30a716a3"),
+    ("monitor-x", "repo:assets/icons/monitor-x.svg", "5850e9e31daefe53ac6e117abd690e5171c055b40cbdd9337948bd2fbbfc11a9"),
 ]
 LICENSE_SHA256 = "ddbe6082ec3cf979db47e5af549d2849c5d6182b3e005ef91ce1dbb9eb122f11"
 
@@ -151,14 +152,27 @@ SIMPLE_LICENSE_SHA256 = "9046848b63a5c92bff14e4accca80bd987e0623b74adf9226ce5198
 SIMPLE_SCALE = 0.8  # Phosphor fill glyphs span roughly 205 of their 256 units.
 
 
-def fetch(path, base=BASE):
+MAX_ASSET_BYTES = 1024 * 1024
+
+
+def fetch(path, base=BASE, cache=None):
+    key = (base, path)
+    if cache is not None and key in cache:
+        return cache[key]
     with urllib.request.urlopen(f"{base}/{path}", timeout=60) as response:
-        return response.read(1024 * 1024)
+        data = response.read(MAX_ASSET_BYTES + 1)
+    if len(data) > MAX_ASSET_BYTES:
+        raise ValueError(f"{base}/{path} exceeds {MAX_ASSET_BYTES} bytes")
+    if cache is not None:
+        cache[key] = data
+    return data
 
 
 def inner_svg(svg):
     start = svg.index(">", svg.index("<svg")) + 1
     end = svg.rindex("</svg>")
+    if end < start:
+        raise ValueError("Malformed SVG: closing </svg> before opening <svg>")
     return svg[start:end]
 
 
@@ -167,16 +181,17 @@ def main():
     parser.add_argument("--resvg", default="resvg", help="path to the resvg executable")
     parser.add_argument("--print-hashes", action="store_true", help="print SHA-256 values instead of checking")
     args = parser.parse_args()
-    destination = Path(__file__).resolve().parents[1] / "assets" / "icons"
-    destination.mkdir(parents=True, exist_ok=True)
+    root = Path(__file__).resolve().parents[1]
+    destination = root / "assets" / "icons"
+    cache = {}
 
-    license_text = fetch("LICENSE")
+    license_text = fetch("LICENSE", cache=cache)
     if args.print_hashes:
         print("LICENSE", hashlib.sha256(license_text).hexdigest())
     elif hashlib.sha256(license_text).hexdigest() != LICENSE_SHA256:
         raise ValueError("LICENSE SHA-256 mismatch")
 
-    simple_license = fetch("LICENSE.md", SIMPLE_BASE)
+    simple_license = fetch("LICENSE.md", SIMPLE_BASE, cache=cache)
     if args.print_hashes:
         print("SIMPLE LICENSE", hashlib.sha256(simple_license).hexdigest())
     elif hashlib.sha256(simple_license).hexdigest() != SIMPLE_LICENSE_SHA256:
@@ -185,7 +200,8 @@ def main():
     sources = [(name, asset, sha256, False) for name, asset, sha256 in ICONS]
     sources += [(name, asset, sha256, True) for name, asset, sha256 in SIMPLE_ICONS]
     names = [name for name, _, _, _ in sources]
-    assert len(set(names)) == len(names)
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate icon names in icon manifest")
     rows = (len(sources) + COLUMNS - 1) // COLUMNS
     width, height = COLUMNS * CELL, rows * CELL
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">']
@@ -195,13 +211,12 @@ def main():
         '<path d="M40 24 L232 216" stroke="#000" stroke-width="44" stroke-linecap="round"/></mask></defs>'
     )
     index = []
-    root = Path(__file__).resolve().parents[1]
     for cell, (name, asset, sha256, simple) in enumerate(sources):
         local = asset.startswith("repo:")
         if local:
             svg = (root / asset.removeprefix("repo:")).read_bytes()
         else:
-            svg = fetch(asset, SIMPLE_BASE) if simple else fetch(f"assets/{asset}")
+            svg = fetch(asset, SIMPLE_BASE, cache=cache) if simple else fetch(f"assets/{asset}", cache=cache)
         digest = hashlib.sha256(svg).hexdigest()
         if args.print_hashes:
             print(name, asset, digest)
@@ -213,16 +228,24 @@ def main():
         y = (cell // COLUMNS) * CELL + PAD
         if local:
             # Our own mark is trimmed to its bounding box; honour its view box offset.
+            if 'viewBox="' not in text:
+                raise ValueError(f"{asset} missing viewBox")
             box = text.split('viewBox="', 1)[1].split('"', 1)[0].split()
-            left, top, size = float(box[0]), float(box[1]), float(box[2])
+            if len(box) != 4:
+                raise ValueError(f"{asset} invalid viewBox: {box}")
+            left, top, size, box_height = (float(v) for v in box)
+            if size <= 0 or size != box_height:
+                raise ValueError(f"{asset} expected positive square viewBox: {box}")
             scale = GLYPH / size
             x, y = x - left * scale, y - top * scale
         elif simple:
-            assert 'viewBox="0 0 24 24"' in text, asset
+            if 'viewBox="0 0 24 24"' not in text:
+                raise ValueError(f"Unexpected Simple Icons viewBox: {asset}")
             inset = GLYPH * (1 - SIMPLE_SCALE) / 2
             x, y, scale = x + inset, y + inset, GLYPH * SIMPLE_SCALE / 24
         else:
-            assert 'viewBox="0 0 256 256"' in text, asset
+            if 'viewBox="0 0 256 256"' not in text:
+                raise ValueError(f"Unexpected Phosphor viewBox: {asset}")
             scale = GLYPH / 256
         if name.endswith("-slash") and "slash" not in asset:
             # Phosphor has no slashed headphones; compose the upstream glyph with a knocked-out
@@ -236,19 +259,23 @@ def main():
     parts.append("</svg>")
     if args.print_hashes:
         return
+    destination.mkdir(parents=True, exist_ok=True)
     atlas_svg = destination / "atlas.svg"
-    atlas_svg.write_text("".join(parts), encoding="utf-8")
-    subprocess.run([args.resvg, str(atlas_svg), str(destination / "atlas.png")], check=True)
-    atlas_svg.unlink()
+    atlas_png = destination / "atlas.png"
+    try:
+        atlas_svg.write_text("".join(parts), encoding="utf-8")
+        subprocess.run([args.resvg, str(atlas_svg), str(atlas_png)], check=True)
+    finally:
+        atlas_svg.unlink(missing_ok=True)
     # Lossless; resvg writes an unoptimized PNG about 4x larger. Install with `cargo install oxipng`.
     if shutil.which("oxipng"):
-        subprocess.run(["oxipng", "-o", "max", "--strip", "all", "-q", destination / "atlas.png"], check=True)
+        subprocess.run(["oxipng", "-o", "max", "--strip", "all", "-q", str(atlas_png)], check=True)
     else:
         print("oxipng not found; atlas.png left at resvg compression", file=sys.stderr)
     (destination / "index.tsv").write_text("".join(f"{name}\t{cell}\n" for name, cell in index), encoding="utf-8")
     (destination / "LICENSE").write_bytes(license_text)
     (destination / "LICENSE-SIMPLE-ICONS").write_bytes(simple_license)
-    print(f"{len(sources)} icons; {width}x{height}; atlas {(destination / 'atlas.png').stat().st_size} bytes")
+    print(f"{len(sources)} icons; {width}x{height}; atlas {atlas_png.stat().st_size} bytes")
     for file in ["atlas.png", "index.tsv", "LICENSE", "LICENSE-SIMPLE-ICONS"]:
         print(file, hashlib.sha256((destination / file).read_bytes()).hexdigest())
 

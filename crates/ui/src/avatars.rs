@@ -193,8 +193,17 @@ fn paint_texture(
 }
 
 /// Playback key for an animated custom emoji, or `None` when it should show its still.
+#[cfg(test)]
 fn animated_emoji_key(id: model::Id, play: bool) -> Option<String> {
 	(play && id.0 != 0).then(|| format!("anim:emoji-{id}"))
+}
+
+fn format_key_buf<'a>(buf: &'a mut [u8], args: std::fmt::Arguments<'_>) -> &'a str {
+	use std::io::Write as _;
+	let mut cursor = std::io::Cursor::new(&mut buf[..]);
+	let _ = cursor.write_fmt(args);
+	let len = cursor.position() as usize;
+	std::str::from_utf8(&buf[..len]).expect("ascii key")
 }
 
 fn is_animated_profile_or_avatar_key(key: &str) -> bool {
@@ -281,6 +290,7 @@ impl Avatars {
 		}
 	}
 	pub fn accept_animation(&mut self, key: String, frames: GifFrames) {
+		self.attempts.remove(&key);
 		self.effect_decoding.remove(&key);
 		if key.starts_with("media:") {
 			if self.animate_gifs
@@ -424,6 +434,10 @@ impl Avatars {
 				false
 			});
 		}
+		self.attempts.retain(|_, (at, failed)| {
+			let limit = if *failed { RETRY } else { STALLED * 2 };
+			now.saturating_duration_since(*at) < limit
+		});
 		self.media.release_idle(now);
 	}
 	/// Next idle frame/artwork release or request stall; the host wakes then to trim an idle
@@ -449,24 +463,35 @@ impl Avatars {
 			)
 			.min()
 	}
+	#[cfg(any(test, feature = "demo"))]
+	fn accept_demo_image(&mut self, ctx: &egui::Context, key: String, image: ColorImage) {
+		self.attempts.insert(key.clone(), (Instant::now(), false));
+		self.accept(ctx, key, Some(image));
+	}
 	fn request(&mut self, key: String) {
-		let now = Instant::now();
-		self.attempts
-			.retain(|_, (at, failed)| !*failed || now.duration_since(*at) < RETRY);
-		if self.attempts.len() >= ATTEMPTS {
-			// Failed ThumbHash placeholders are local decode markers and must never starve
-			// real image loads while waiting for RETRY to expire.
-			self.attempts
-				.retain(|k, (_, failed)| !(*failed && k.starts_with("thumb:")));
+		if key.len() > 2054 || self.requests.len() >= REQUESTS {
+			return;
 		}
-		if key.len() <= 2054
-			&& self.attempts.len() < ATTEMPTS
-			&& self.requests.len() < REQUESTS
-			&& self
-				.attempts
-				.get(&key)
-				.is_none_or(|(at, failed)| *failed && now.duration_since(*at) >= RETRY)
-		{
+		let now = Instant::now();
+		if self.attempts.get(&key).is_some_and(|(at, failed)| {
+			let limit = if *failed { RETRY } else { STALLED * 2 };
+			now.saturating_duration_since(*at) < limit
+		}) {
+			return;
+		}
+		if self.attempts.len() >= ATTEMPTS {
+			self.attempts.retain(|_, (at, failed)| {
+				let limit = if *failed { RETRY } else { STALLED * 2 };
+				now.saturating_duration_since(*at) < limit
+			});
+			if self.attempts.len() >= ATTEMPTS {
+				// Failed ThumbHash placeholders are local decode markers and must never starve
+				// real image loads while waiting for RETRY to expire.
+				self.attempts
+					.retain(|k, (_, failed)| !(*failed && k.starts_with("thumb:")));
+			}
+		}
+		if self.attempts.len() < ATTEMPTS {
 			self.attempts.insert(key.clone(), (now, false));
 			self.requests.push(key);
 		}
@@ -740,12 +765,8 @@ impl Avatars {
 	}
 	/// Read-only admission hint; this never queues an image request or changes recency.
 	pub(crate) fn custom_image_cached(&self, id: model::Id) -> bool {
-		use std::io::Write as _;
 		let mut buf = [0u8; 32];
-		let mut cursor = std::io::Cursor::new(&mut buf[..]);
-		let _ = write!(cursor, "emoji-{id}");
-		let len = cursor.position() as usize;
-		let key = std::str::from_utf8(&buf[..len]).expect("ascii key");
+		let key = format_key_buf(&mut buf, format_args!("emoji-{id}"));
 		self.emoji_textures.contains_key(key)
 	}
 	pub(crate) fn unicode_image(
@@ -765,12 +786,13 @@ impl Avatars {
 		} else {
 			256
 		};
-		let key = format!("emoji-unicode-{cell}-{edge}");
-		if let Some(entry) = self.emoji_textures.get_mut(&key) {
+		let mut buf = [0u8; 48];
+		let key = format_key_buf(&mut buf, format_args!("emoji-unicode-{cell}-{edge}"));
+		if let Some(entry) = self.emoji_textures.get_mut(key) {
 			entry.0 = Instant::now();
 			Some(egui::Image::new(&entry.1).fit_to_exact_size(egui::Vec2::splat(size)))
 		} else {
-			self.request(key);
+			self.request(key.to_owned());
 			None
 		}
 	}
@@ -781,9 +803,10 @@ impl Avatars {
 		size: f32,
 		demo: bool,
 	) -> Option<egui::Image<'static>> {
-		let key = format!("emoji-{id}");
+		let mut buf = [0u8; 32];
+		let key = format_key_buf(&mut buf, format_args!("emoji-{id}"));
 		#[cfg(any(test, feature = "demo"))]
-		if demo && matches!(id.0, 9001 | 9002) && !self.emoji_textures.contains_key(&key) {
+		if demo && matches!(id.0, 9001 | 9002) && !self.emoji_textures.contains_key(key) {
 			let mut image = ColorImage::filled([32, 32], egui::Color32::TRANSPARENT);
 			for y in 3..29 {
 				for x in 3..29 {
@@ -796,16 +819,14 @@ impl Avatars {
 					}
 				}
 			}
-			self.attempts.insert(key.clone(), (Instant::now(), false));
-			self.accept(_ctx, key.clone(), Some(image));
+			self.accept_demo_image(_ctx, key.to_owned(), image);
 		}
-		if let Some(entry) = self.emoji_textures.get_mut(&key) {
+		if let Some(entry) = self.emoji_textures.get_mut(key) {
 			entry.0 = Instant::now();
-			let image = egui::Image::new(&entry.1).fit_to_exact_size(egui::Vec2::splat(size));
-			Some(image)
+			Some(egui::Image::new(&entry.1).fit_to_exact_size(egui::Vec2::splat(size)))
 		} else {
 			if !demo {
-				self.request(key);
+				self.request(key.to_owned());
 			}
 			None
 		}
@@ -821,34 +842,35 @@ impl Avatars {
 		size: f32,
 		demo: bool,
 	) -> Option<egui::Image<'static>> {
-		if let Some(key) = animated_emoji_key(id, animated && self.animate_gifs && !demo)
-			&& !self.no_animations.contains(&key)
-		{
-			let frame = self.advance_animation(ctx, &key, false);
-			// Frames evicted from the shared pool come back while the emoji is visible.
-			if frame.is_none()
-				&& self.textures.contains_key(&key)
-				&& !self.animations.contains_key(&key)
-				&& !self.released.contains(&key)
-			{
-				self.request(key.clone());
-			}
-			if let Some(entry) = self.textures.get_mut(&key) {
-				entry.0 = Instant::now();
-				return Some(
-					egui::Image::new(frame.as_ref().unwrap_or(&entry.1))
-						.fit_to_exact_size(egui::Vec2::splat(size)),
-				);
-			}
-			self.request(key);
-			// A still cached earlier bridges the download without fetching it as well.
-			return self
-				.emoji_textures
-				.get_mut(&format!("emoji-{id}"))
-				.map(|entry| {
+		if animated && self.animate_gifs && !demo && id.0 != 0 {
+			let mut anim_buf = [0u8; 32];
+			let key = format_key_buf(&mut anim_buf, format_args!("anim:emoji-{id}"));
+			if !self.no_animations.contains(key) {
+				let frame = self.advance_animation(ctx, key, false);
+				// Frames evicted from the shared pool come back while the emoji is visible.
+				if frame.is_none()
+					&& self.textures.contains_key(key)
+					&& !self.animations.contains_key(key)
+					&& !self.released.contains(key)
+				{
+					self.request(key.to_owned());
+				}
+				if let Some(entry) = self.textures.get_mut(key) {
+					entry.0 = Instant::now();
+					return Some(
+						egui::Image::new(frame.as_ref().unwrap_or(&entry.1))
+							.fit_to_exact_size(egui::Vec2::splat(size)),
+					);
+				}
+				self.request(key.to_owned());
+				// A still cached earlier bridges the download without fetching it as well.
+				let mut still_buf = [0u8; 32];
+				let still_key = format_key_buf(&mut still_buf, format_args!("emoji-{id}"));
+				return self.emoji_textures.get_mut(still_key).map(|entry| {
 					entry.0 = Instant::now();
 					egui::Image::new(&entry.1).fit_to_exact_size(egui::Vec2::splat(size))
 				});
+			}
 		}
 		self.custom_image(ctx, id, size, demo)
 	}
@@ -946,7 +968,11 @@ impl Avatars {
 			return self.share_image(ctx, asset, size, true);
 		}
 		let texture = match asset {
-			model::ImageShare::Emoji { id, .. } => self.emoji_textures.get(&format!("emoji-{id}")),
+			model::ImageShare::Emoji { id, .. } => {
+				let mut buf = [0u8; 32];
+				let key = format_key_buf(&mut buf, format_args!("emoji-{id}"));
+				self.emoji_textures.get(key)
+			}
 			model::ImageShare::Sticker { id, format_type } => {
 				let key = self.sticker_key(ctx, id, format_type, false);
 				self.textures.get(&key)
@@ -1014,9 +1040,9 @@ impl Avatars {
 			let placeholder = rect.shrink(8.0);
 			ui.painter().rect_filled(placeholder, 8, colors.raised);
 			if failed || !supported {
-				response.clone().on_hover_text(crate::i18n::translate(
-					"avatars-sticker-image-image-unavailable",
-				));
+				crate::design::LazyHover::on_hover_text_with(response.clone(), || {
+					crate::i18n::translate("avatars-sticker-image-image-unavailable")
+				});
 			}
 			if !demo && supported {
 				// Retry uses the shared bounded cooldown, including when the pointer is idle.
@@ -1439,8 +1465,10 @@ impl Avatars {
 				return false;
 			}
 			let now = Instant::now();
-			self.attempts
-				.retain(|_, (at, failed)| !*failed || now.duration_since(*at) < RETRY);
+			self.attempts.retain(|_, (at, failed)| {
+				let limit = if *failed { RETRY } else { STALLED * 2 };
+				now.saturating_duration_since(*at) < limit
+			});
 			if self.attempts.len() >= ATTEMPTS {
 				if let Some(evict) = self
 					.attempts
@@ -1532,13 +1560,21 @@ impl Avatars {
 				.as_deref()
 				.filter(|hash| model::valid_avatar_hash(hash))
 		{
-			let key = format!("group-icon-{}-{hash}", channel.id);
+			let mut buf = [0u8; 128];
+			let key = if hash.len() <= 80 {
+				std::borrow::Cow::Borrowed(format_key_buf(
+					&mut buf,
+					format_args!("group-icon-{}-{hash}", channel.id),
+				))
+			} else {
+				std::borrow::Cow::Owned(format!("group-icon-{}-{hash}", channel.id))
+			};
 			painted = self.paint(ui, &key, rect, (size / 2.0) as u8);
 			if !painted {
 				// The generic group icon would claim the group has no picture of its own.
 				painted = self.paint_loading(ui, &key, demo, rect, size / 2.0);
 				if !demo {
-					self.request(key);
+					self.request(key.into_owned());
 				}
 			}
 		}
@@ -1687,13 +1723,6 @@ impl Avatars {
 			return;
 		}
 		let size = rect.width().min(rect.height());
-		let initials_size = (size * 0.5).clamp(7.0, 16.0);
-		let short: String = guild
-			.name
-			.split_whitespace()
-			.filter_map(|word| word.chars().next())
-			.take(2)
-			.collect();
 		let colors = crate::design::palette(ui);
 		let mut painted = false;
 		if let Some(key) = guild.icon_key() {
@@ -1715,8 +1744,7 @@ impl Avatars {
 						}
 					}
 				}
-				self.attempts.insert(key.clone(), (Instant::now(), false));
-				self.accept(ui.ctx(), key.clone(), Some(image));
+				self.accept_demo_image(ui.ctx(), key.clone(), image);
 			}
 			painted = self.paint(ui, &key, rect, radius);
 			if !painted {
@@ -1728,6 +1756,13 @@ impl Avatars {
 			}
 		}
 		if !painted {
+			let initials_size = (size * 0.5).clamp(7.0, 16.0);
+			let short: String = guild
+				.name
+				.split_whitespace()
+				.filter_map(|word| word.chars().next())
+				.take(2)
+				.collect();
 			ui.painter().rect_filled(
 				rect,
 				radius,
@@ -3551,6 +3586,34 @@ mod tests {
 		assert!(
 			requests.iter().all(|req| !req.contains(":x1x")),
 			"zero-width GIF must not request a 1xH exact rendition: {requests:?}"
+		);
+	}
+
+	#[test]
+	fn stalled_pending_attempts_expire_and_cannot_starve_image_loads() {
+		let mut avatars = Avatars::default();
+		let now = Instant::now();
+		let stale_age = STALLED * 2 + Duration::from_secs(1);
+		let stale = now.checked_sub(stale_age).unwrap_or(now);
+		let release_at = stale + stale_age;
+		for i in 0..ATTEMPTS {
+			avatars
+				.attempts
+				.insert(format!("stalled-pending-{i}"), (stale, false));
+		}
+		assert_eq!(avatars.attempts.len(), ATTEMPTS);
+
+		avatars.release_idle(release_at);
+		assert!(
+			avatars.attempts.is_empty(),
+			"stalled pending attempts must expire in release_idle instead of remaining forever"
+		);
+
+		avatars.request("avatar-after-stall".into());
+		assert_eq!(
+			avatars.take_requests(),
+			vec!["avatar-after-stall"],
+			"expired pending attempts must not starve subsequent image loads"
 		);
 	}
 }

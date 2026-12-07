@@ -206,8 +206,12 @@ impl Equipped {
 			.filter_map(|item| Lenient::value(Some(item)))
 		{
 			let expired = Lenient::value(item.expires_at).is_some_and(|at| {
-				time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
-					.is_ok_and(|at| at.unix_timestamp() <= now as i64)
+				at.len() <= 64
+					&& time::OffsetDateTime::parse(
+						&at,
+						&time::format_description::well_known::Rfc3339,
+					)
+					.is_ok_and(|at| i64::try_from(now).is_ok_and(|now| at.unix_timestamp() <= now))
 			});
 			if item.sku_id.0 == 0 || expired {
 				continue;

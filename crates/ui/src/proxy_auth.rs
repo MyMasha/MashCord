@@ -27,36 +27,83 @@ impl Form {
 
 	pub fn show(&mut self, ui: &mut egui::Ui, endpoint: &str, manual: bool) {
 		ui.collapsing("Proxy authentication", |ui| {
-            ui.label("Credentials stay in MashCord's OS credential store and are never shared with the plugin. Apply the proxy URL before saving credentials.");
-            ui.add_enabled_ui(manual && !self.busy, |ui| {
-                if url::Url::parse(endpoint).is_ok_and(|url| url.scheme() == "http") {
-                    ui.label("HTTP proxy authentication is unencrypted: anyone observing the connection to the proxy can recover these credentials. Use an HTTPS proxy for encrypted authentication.");
-                }
-                credential_input(ui, "Username", &mut self.username, false, 256);
-                credential_input(ui, "Password", &mut self.password, true, 1024);
-                ui.horizontal(|ui| {
-                    if ui.button("Save credentials").clicked() {
-                        self.queue_save(endpoint);
-                    }
-                    if ui.button("Remove saved credentials").clicked() {
-                        self.clear_draft();
-                        self.request = Some(Request { endpoint: endpoint.into(), credentials: None });
-                    }
-                });
-            });
-            if !manual { ui.label("Choose URL mode to configure proxy authentication."); }
-            if !self.status.is_empty() { ui.label(&self.status); }
-        });
+			ui.label("Credentials stay in MashCord's OS credential store and are never shared with the plugin. Apply the proxy URL before saving credentials.");
+			let has_endpoint = !endpoint.trim().is_empty();
+			let mut submit = false;
+			ui.add_enabled_ui(manual && !self.busy, |ui| {
+				if url::Url::parse(endpoint).is_ok_and(|url| url.scheme() == "http") {
+					crate::design::notice(
+						ui,
+						crate::design::Level::Warning,
+						"HTTP proxy authentication is unencrypted: anyone observing the connection to the proxy can recover these credentials. Use an HTTPS proxy for encrypted authentication.",
+					);
+				}
+				let user_response =
+					credential_input_response(ui, "Username", &mut self.username, false, 256);
+				let pass_response =
+					credential_input_response(ui, "Password", &mut self.password, true, 1024);
+				let can_save =
+					has_endpoint && (!self.username.trim().is_empty() || !self.password.is_empty());
+				if can_save
+					&& (user_response.lost_focus() || pass_response.lost_focus())
+					&& ui.input(|i| i.key_pressed(egui::Key::Enter))
+				{
+					submit = true;
+				}
+				ui.horizontal(|ui| {
+					ui.add_enabled_ui(can_save, |ui| {
+						if crate::design::button(
+							ui,
+							"Save credentials",
+							crate::design::ButtonKind::Primary,
+						)
+						.clicked()
+						{
+							submit = true;
+						}
+					});
+					ui.add_enabled_ui(has_endpoint, |ui| {
+						if crate::design::button(
+							ui,
+							"Remove saved credentials",
+							crate::design::ButtonKind::Danger,
+						)
+						.clicked()
+						{
+							self.clear_draft();
+							self.request = Some(Request {
+								endpoint: endpoint.into(),
+								credentials: None,
+							});
+						}
+					});
+					if self.busy {
+						ui.add(egui::Spinner::new().size(14.0));
+					}
+				});
+			});
+			let can_save =
+				has_endpoint && (!self.username.trim().is_empty() || !self.password.is_empty());
+			if submit && manual && !self.busy && can_save {
+				self.queue_save(endpoint);
+			}
+			if !manual {
+				ui.label("Choose URL mode to configure proxy authentication.");
+			}
+			if !self.status.is_empty() {
+				ui.label(&self.status);
+			}
+		});
 	}
 }
 
-fn credential_input(
+fn credential_input_response(
 	ui: &mut egui::Ui,
 	label: &str,
 	value: &mut Zeroizing<String>,
 	password: bool,
 	limit: usize,
-) -> egui::Id {
+) -> egui::Response {
 	let label = ui.label(label);
 	let mut edit = egui::TextEdit::singleline(&mut **value)
 		.align(egui::Align2::LEFT_CENTER)
@@ -67,9 +114,18 @@ fn credential_input(
 	// Password masking still records raw text in egui's persistent undo history.
 	edit.state.clear_undoer();
 	edit.state.store(ui.ctx(), edit.response.id);
-	let id = edit.response.id;
-	edit.response.response.labelled_by(label.id);
-	id
+	edit.response.response.labelled_by(label.id)
+}
+
+#[cfg(test)]
+fn credential_input(
+	ui: &mut egui::Ui,
+	label: &str,
+	value: &mut Zeroizing<String>,
+	password: bool,
+	limit: usize,
+) -> egui::Id {
+	credential_input_response(ui, label, value, password, limit).id
 }
 #[cfg(test)]
 mod tests {

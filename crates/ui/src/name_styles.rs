@@ -65,35 +65,44 @@ pub(crate) fn label(
 	};
 	let backdrop = ui.painter().add(Shape::Noop);
 	let row = ui.fonts_mut(|fonts| fonts.row_height(&font));
+	let size = font.size;
 	let font = crate::fonts::name_family(ui.ctx(), style.font)
-		.map_or(font.clone(), |family| egui::FontId::new(font.size, family));
-	// Colours never change the layout, so the plain galley sizes the allocation.
-	let plain =
-		crate::role_names::galley(ui, text, font.clone(), colors, background, fallback, width);
-	let (rect, mut response) = ui.allocate_exact_size(vec2(plain.size().x, row), sense);
-	// `contains_pointer` ignores the row or message widget that sits over the name.
-	let styled = always || ROW_HOVER.get() || response.contains_pointer();
-	let galley = if styled {
+		.map_or(font, |family| egui::FontId::new(size, family));
+	let pre_styled = always || ROW_HOVER.get();
+	let layout_gradient = |ui: &egui::Ui, font: egui::FontId| {
 		crate::role_names::gradient(
 			ui,
 			text,
-			font.clone(),
+			font,
 			style.colors.first().copied(),
 			stops(style),
 			background,
 			fallback,
 			width,
 		)
-	} else {
-		plain
 	};
+	// Colours never change the layout, so the first galley sizes the allocation.
+	let initial = if pre_styled {
+		layout_gradient(ui, font.clone())
+	} else {
+		crate::role_names::galley(ui, text, font.clone(), colors, background, fallback, width)
+	};
+	let (rect, mut response) = ui.allocate_exact_size(vec2(initial.size().x, row), sense);
+	// `contains_pointer` ignores the row or message widget that sits over the name.
+	let styled = pre_styled || response.contains_pointer();
+	let galley = if styled && !pre_styled {
+		layout_gradient(ui, font)
+	} else {
+		initial
+	};
+	let elided = galley.elided;
 	let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
 	if styled {
 		paint_backdrop(ui, backdrop, style, &galley, pos);
 	}
-	ui.painter().galley(pos, galley.clone(), fallback);
+	ui.painter().galley(pos, galley, fallback);
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
-	if galley.elided {
+	if elided {
 		response = response.on_hover_text(text);
 	}
 	response
@@ -119,27 +128,31 @@ pub(crate) fn backdrop(style: &NameStyle, galley: &Arc<Galley>, pos: Pos2) -> Ve
 	let copy = |offset: egui::Vec2, color: Color32| {
 		Shape::galley_with_override_text_color(pos + offset, galley.clone(), color)
 	};
-	let ring = |radius: f32, color: Color32| {
-		(0..8)
-			.map(|step| {
-				let angle = step as f32 * std::f32::consts::FRAC_PI_4;
-				copy(vec2(angle.cos(), angle.sin()) * radius, color)
-			})
-			.collect::<Vec<_>>()
+	let push_ring = |out: &mut Vec<Shape>, radius: f32, color: Color32| {
+		for step in 0..8 {
+			let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+			out.push(copy(vec2(angle.cos(), angle.sin()) * radius, color));
+		}
 	};
 	let glow = rgb(style.colors.first().copied().unwrap_or(0));
 	let shadow = rgb(style.colors.get(1).copied().unwrap_or(0));
 	match style.effect {
 		// Faint, so the halo lifts the name without smearing its letters.
 		NameEffect::Neon => {
-			let mut shapes = ring(2.0, glow.gamma_multiply(0.1));
-			shapes.extend(ring(1.0, glow.gamma_multiply(0.16)));
+			let mut shapes = Vec::with_capacity(16);
+			push_ring(&mut shapes, 2.0, glow.gamma_multiply(0.1));
+			push_ring(&mut shapes, 1.0, glow.gamma_multiply(0.16));
 			shapes
 		}
-		NameEffect::Glow => ring(1.2, glow.gamma_multiply(0.12)),
+		NameEffect::Glow => {
+			let mut shapes = Vec::with_capacity(8);
+			push_ring(&mut shapes, 1.2, glow.gamma_multiply(0.12));
+			shapes
+		}
 		NameEffect::Toon => {
-			let mut shapes = vec![copy(vec2(0.0, 1.5), Color32::from_black_alpha(220))];
-			shapes.extend(ring(1.0, Color32::from_black_alpha(220)));
+			let mut shapes = Vec::with_capacity(9);
+			shapes.push(copy(vec2(0.0, 1.5), Color32::from_black_alpha(220)));
+			push_ring(&mut shapes, 1.0, Color32::from_black_alpha(220));
 			shapes
 		}
 		NameEffect::Pop => vec![copy(vec2(1.5, 1.5), shadow.gamma_multiply(0.9))],
@@ -156,6 +169,8 @@ pub(crate) fn paint_backdrop(
 	galley: &Arc<Galley>,
 	pos: Pos2,
 ) {
-	ui.painter()
-		.set(layer, Shape::Vec(backdrop(style, galley, pos)));
+	let shapes = backdrop(style, galley, pos);
+	if !shapes.is_empty() {
+		ui.painter().set(layer, Shape::Vec(shapes));
+	}
 }

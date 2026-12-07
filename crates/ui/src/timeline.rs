@@ -2185,9 +2185,12 @@ fn message_actions(
 			&& ui
 				.add_enabled(
 					can_delete,
-					egui::Button::new(crate::i18n::translate(
-						"timeline-message-actions-delete-message",
-					)),
+					egui::Button::new(
+						RichText::new(crate::i18n::translate(
+							"timeline-message-actions-delete-message",
+						))
+						.color(crate::design::palette(ui).danger),
+					),
 				)
 				.clicked()
 		{

@@ -86,6 +86,14 @@ pub struct Overwrite {
 	pub allow: u128,
 	pub deny: u128,
 }
+impl Overwrite {
+	pub const fn is_valid(self) -> bool {
+		self.id.is_valid() && self.kind <= 1
+	}
+	pub const fn apply(self, bits: u128) -> u128 {
+		(bits & !self.deny) | self.allow
+	}
+}
 // Unofficial list identity observed by discord.py-self (abc.GuildChannel.member_list_id).
 // This hash selects a server list; it never grants permissions.
 pub fn member_list_id(everyone: u128, overwrites: &[Overwrite]) -> Option<String> {
@@ -121,8 +129,7 @@ pub fn everyone_can_view(everyone: u128, guild: Id, overwrites: &[Overwrite]) ->
 	let mut seen = BTreeSet::new();
 	let mut selected = None;
 	for overwrite in overwrites {
-		if overwrite.id.0 == 0 || overwrite.kind > 1 || !seen.insert((overwrite.kind, overwrite.id))
-		{
+		if !overwrite.is_valid() || !seen.insert((overwrite.kind, overwrite.id)) {
 			return None;
 		}
 		if overwrite.kind == 0 && overwrite.id == guild {
@@ -131,9 +138,22 @@ pub fn everyone_can_view(everyone: u128, guild: Id, overwrites: &[Overwrite]) ->
 	}
 	let mut bits = everyone;
 	if let Some(overwrite) = selected {
-		bits = (bits & !overwrite.deny) | overwrite.allow;
+		bits = overwrite.apply(bits);
 	}
 	Some(bits & VIEW_CHANNEL != 0)
+}
+
+fn index_roles(roles: &[Role]) -> Option<BTreeMap<Id, u128>> {
+	if roles.len() > MAX_ROLES {
+		return None;
+	}
+	let mut role_bits = BTreeMap::new();
+	for role in roles {
+		if !role.id.is_valid() || role_bits.insert(role.id, role.bits).is_some() {
+			return None;
+		}
+	}
+	Some(role_bits)
 }
 
 /// Computes whether a hypothetical member holding only `@everyone` plus `role` can view
@@ -144,14 +164,13 @@ pub fn role_can_view(
 	role: Id,
 	overwrites: Option<&[Overwrite]>,
 ) -> Option<bool> {
-	if guild.0 == 0 || role.0 == 0 || roles.len() > MAX_ROLES {
+	if !guild.is_valid() || !role.is_valid() {
 		return None;
 	}
-	let everyone = roles.iter().find(|entry| entry.id == guild)?;
-	let mut bits = everyone.bits;
+	let role_bits = index_roles(roles)?;
+	let mut bits = *role_bits.get(&guild)?;
 	if role != guild {
-		let target = roles.iter().find(|entry| entry.id == role)?;
-		bits |= target.bits;
+		bits |= *role_bits.get(&role)?;
 	}
 	if bits & ADMINISTRATOR != 0 {
 		return Some(true);
@@ -164,8 +183,7 @@ pub fn role_can_view(
 	let mut everyone_overwrite = None;
 	let mut role_overwrite = None;
 	for overwrite in overwrites {
-		if overwrite.id.0 == 0 || overwrite.kind > 1 || !seen.insert((overwrite.kind, overwrite.id))
-		{
+		if !overwrite.is_valid() || !seen.insert((overwrite.kind, overwrite.id)) {
 			return None;
 		}
 		if overwrite.kind == 0 {
@@ -177,10 +195,10 @@ pub fn role_can_view(
 		}
 	}
 	if let Some(overwrite) = everyone_overwrite {
-		bits = (bits & !overwrite.deny) | overwrite.allow;
+		bits = overwrite.apply(bits);
 	}
 	if let Some(overwrite) = role_overwrite {
-		bits = (bits & !overwrite.deny) | overwrite.allow;
+		bits = overwrite.apply(bits);
 	}
 	Some(bits & VIEW_CHANNEL != 0)
 }
@@ -269,8 +287,8 @@ impl Channel {
 impl Snapshot {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
-			+ self.guilds.capacity().saturating_sub(self.guilds.len()) * size_of::<Guild>()
-			+ self.channels.capacity().saturating_sub(self.channels.len()) * size_of::<Channel>()
+			+ crate::validation::vec_spare_bytes(&self.guilds)
+			+ crate::validation::vec_spare_bytes(&self.channels)
 			+ self.guilds.iter().map(Guild::bytes).sum::<usize>()
 			+ self.channels.iter().map(Channel::bytes).sum::<usize>()
 	}
@@ -293,15 +311,10 @@ pub fn effective(
 	}
 	let roles = guild.roles.as_ref()?;
 	let member = guild.member.as_ref()?;
-	if roles.len() > MAX_ROLES || member.roles.len() > MAX_MEMBER_ROLES {
+	if member.roles.len() > MAX_MEMBER_ROLES {
 		return None;
 	}
-	let mut role_bits = BTreeMap::new();
-	for role in roles {
-		if role.id.0 == 0 || role_bits.insert(role.id, role.bits).is_some() {
-			return None;
-		}
-	}
+	let role_bits = index_roles(roles)?;
 	let mut bits = *role_bits.get(&guild.id)?;
 	let mut self_roles = BTreeSet::new();
 	for id in &member.roles {
@@ -325,8 +338,7 @@ pub fn effective(
 	let mut role_deny = 0;
 	let mut own = None;
 	for overwrite in overwrites {
-		if overwrite.id.0 == 0
-			|| overwrite.kind > 1
+		if !overwrite.is_valid()
 			|| !seen.insert((overwrite.kind, overwrite.id))
 			|| (overwrite.kind == 0 && !role_bits.contains_key(&overwrite.id))
 		{
@@ -343,11 +355,11 @@ pub fn effective(
 		}
 	}
 	if let Some(overwrite) = everyone {
-		bits = (bits & !overwrite.deny) | overwrite.allow;
+		bits = overwrite.apply(bits);
 	}
 	bits = (bits & !role_deny) | role_allow;
 	if let Some(overwrite) = own {
-		bits = (bits & !overwrite.deny) | overwrite.allow;
+		bits = overwrite.apply(bits);
 	}
 	if member.timeout_until.is_some_and(|until| until > now) {
 		bits &= VIEW_CHANNEL | READ_MESSAGE_HISTORY;
@@ -663,6 +675,49 @@ mod tests {
 		assert!(
 			snapshot.bytes() >= before + 50 * size_of::<Channel>(),
 			"Accounting includes spare vector capacity and nested member/overwrite storage"
+		);
+	}
+
+	#[test]
+	fn role_can_view_rejects_duplicate_and_zero_role_ids() {
+		let make_role = |id: u64, bits: u128| Role {
+			id: Id(id),
+			bits,
+			name: String::new(),
+			color: 0,
+			secondary_color: None,
+			tertiary_color: None,
+			position: 0,
+			hoist: false,
+			managed: false,
+		};
+		let valid_roles = [make_role(1, VIEW_CHANNEL), make_role(2, 0)];
+		assert_eq!(
+			role_can_view(&valid_roles, Id(1), Id(2), Some(&[])),
+			Some(true)
+		);
+
+		for invalid_roles in [
+			vec![make_role(1, VIEW_CHANNEL), make_role(1, 0), make_role(2, 0)],
+			vec![make_role(1, 0), make_role(2, VIEW_CHANNEL), make_role(2, 0)],
+			vec![
+				make_role(1, VIEW_CHANNEL),
+				make_role(2, 0),
+				make_role(3, 0),
+				make_role(3, 0),
+			],
+			vec![make_role(1, VIEW_CHANNEL), make_role(2, 0), make_role(0, 0)],
+		] {
+			assert_eq!(role_can_view(&invalid_roles, Id(1), Id(2), Some(&[])), None);
+		}
+		assert_eq!(
+			role_can_view(
+				&[make_role(1, ADMINISTRATOR), make_role(0, 0)],
+				Id(1),
+				Id(1),
+				Some(&[]),
+			),
+			None
 		);
 	}
 }

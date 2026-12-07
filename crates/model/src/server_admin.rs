@@ -256,8 +256,15 @@ impl Action {
 				name.capacity() <= 128
 					&& valid_emoji_name(name)
 					&& image.capacity() <= MAX_IMAGE_URI
-					&& (image.starts_with("data:image/png;base64,")
-						|| image.starts_with("data:image/gif;base64,"))
+					&& (crate::validation::valid_base64_data_uri(
+						image,
+						"data:image/png;base64,",
+						MAX_IMAGE_URI,
+					) || crate::validation::valid_base64_data_uri(
+						image,
+						"data:image/gif;base64,",
+						MAX_IMAGE_URI,
+					))
 			}
 			Self::RenameEmoji { id, name } => {
 				id.0 != 0 && name.capacity() <= 128 && valid_emoji_name(name)
@@ -280,12 +287,15 @@ impl Action {
 					&& filename.bytes().all(|byte| {
 						byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
 					}) && content_type.capacity() <= 32
-					&& matches!(
-						(content_type.as_str(), filename.rsplit('.').next()),
-						("image/png", Some("png"))
-							| ("image/gif", Some("gif"))
-							| ("application/json", Some("json"))
-					) && !file.is_empty()
+					&& filename.rsplit_once('.').is_some_and(|(stem, ext)| {
+						!stem.is_empty()
+							&& !stem.bytes().all(|byte| byte == b'.')
+							&& matches!(
+								(content_type.as_str(), ext),
+								("image/png", "png")
+									| ("image/gif", "gif") | ("application/json", "json")
+							)
+					}) && !file.is_empty()
 					&& file.len() <= MAX_STICKER_FILE_BYTES
 					&& file.capacity() <= MAX_STICKER_FILE_BYTES
 			}
@@ -305,10 +315,9 @@ impl Action {
 			Self::LoadMembers(query) => query.valid(),
 			Self::SetRole { user, role, .. } => user.0 != 0 && role.0 != 0,
 			Self::SetNickname { user, nick } => {
-				user.0 != 0
+				user.is_valid()
 					&& nick.capacity() <= 128
-					&& nick.chars().count() <= 32
-					&& !nick.chars().any(char::is_control)
+					&& crate::validation::valid_text_chars(nick, 32, false)
 			}
 			Self::Kick { user } => user.0 != 0,
 			Self::Ban {
@@ -323,10 +332,17 @@ impl Action {
 			} => {
 				user.0 != 0
 					&& *delete_seconds <= MAX_BAN_DELETE_SECONDS
-					&& reason.as_deref().is_none_or(valid_audit_reason)
+					&& reason.as_ref().is_none_or(|reason| {
+						reason.capacity() <= MAX_AUDIT_LOG_REASON_CHARS * 4
+							&& valid_audit_reason(reason)
+					})
 			}
 			Self::Unban { user, reason } => {
-				user.0 != 0 && reason.as_deref().is_none_or(valid_audit_reason)
+				user.0 != 0
+					&& reason.as_ref().is_none_or(|reason| {
+						reason.capacity() <= MAX_AUDIT_LOG_REASON_CHARS * 4
+							&& valid_audit_reason(reason)
+					})
 			}
 			Self::Timeout { user, seconds } => {
 				user.0 != 0
@@ -356,9 +372,7 @@ pub enum Result {
 	ChannelList(bool),
 }
 pub fn valid_audit_reason(reason: &str) -> bool {
-	reason.chars().count() <= MAX_AUDIT_LOG_REASON_CHARS
-		&& reason.len() <= MAX_AUDIT_LOG_REASON_CHARS * 4
-		&& !reason.chars().any(char::is_control)
+	crate::validation::valid_text_chars(reason, MAX_AUDIT_LOG_REASON_CHARS, false)
 }
 pub fn valid_emoji_name(name: &str) -> bool {
 	(2..=32).contains(&name.len())
@@ -378,10 +392,10 @@ impl Ban {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.user.heap_bytes()
-			+ self.reason.as_ref().map_or(0, String::capacity)
+			+ crate::validation::opt_str_capacity(&self.reason)
 	}
 	pub fn valid(&self) -> bool {
-		self.user.id.0 != 0
+		self.user.id.is_valid()
 			&& self.user.heap_bytes() <= 1024
 			&& self.reason.as_deref().is_none_or(|reason| {
 				reason.chars().count() <= MAX_AUDIT_LOG_REASON_CHARS
@@ -392,22 +406,23 @@ impl Ban {
 impl Bans {
 	pub fn bytes(&self) -> usize {
 		self.items.iter().map(Ban::bytes).sum::<usize>()
-			+ self.items.capacity().saturating_sub(self.items.len()) * size_of::<Ban>()
+			+ crate::validation::vec_spare_bytes(&self.items)
 	}
 	pub fn valid(&self) -> bool {
-		self.guild.0 != 0
+		self.guild.is_valid()
 			&& self.items.len() <= MAX_BANS_PAGE
 			&& self.bytes() <= MAX_BYTES
 			&& self.items.iter().all(Ban::valid)
+			&& crate::validation::all_unique_by(&self.items, |ban| ban.user.id)
 	}
 }
 impl Member {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.user.heap_bytes()
-			+ self.nick.as_ref().map_or(0, String::capacity)
+			+ crate::validation::opt_str_capacity(&self.nick)
 			+ self.roles.capacity() * size_of::<Id>()
-			+ self.invite_code.as_ref().map_or(0, String::capacity)
+			+ crate::validation::opt_str_capacity(&self.invite_code)
 	}
 	pub fn valid(&self) -> bool {
 		self.user.id.0 != 0
@@ -484,35 +499,32 @@ impl Result {
 									.uploader
 									.as_ref()
 									.is_none_or(|user| user.id.0 != 0 && user.heap_bytes() <= 1024)
-						})
+						}) && crate::validation::all_unique_by(&page.items, |row| row.emoji.id)
 				}
 				Self::Stickers(page) => {
 					page.items.len() <= crate::MAX_GUILD_STICKERS
 						&& page
 							.limit
 							.is_none_or(|limit| limit <= crate::MAX_GUILD_STICKERS)
-						&& page
-							.items
-							.iter()
-							.map(|row| row.sticker.heap_bytes() + size_of::<crate::Sticker>())
-							.sum::<usize>() <= crate::MAX_STICKER_BYTES
-						&& page.items.iter().enumerate().all(|(index, row)| {
+						&& crate::validation::vec_spare_bytes(&page.items)
+							+ page
+								.items
+								.iter()
+								.map(|row| row.sticker.heap_bytes() + size_of::<crate::Sticker>())
+								.sum::<usize>() <= crate::MAX_STICKER_BYTES
+						&& page.items.iter().all(|row| {
 							row.sticker.valid()
 								&& row.sticker.guild_id.is_some()
 								&& row.sticker.pack_id.is_none()
 								&& matches!(row.sticker.format_type, 1..=4)
-								&& !page.items[..index]
-									.iter()
-									.any(|other| other.sticker.id == row.sticker.id)
-								&& row
-									.uploader
-									.as_ref()
-									.is_none_or(|user| user.id.0 != 0 && user.heap_bytes() <= 1024)
-						})
+								&& row.uploader.as_ref().is_none_or(|user| {
+									user.id.is_valid() && user.heap_bytes() <= 1024
+								})
+						}) && crate::validation::all_unique_by(&page.items, |row| row.sticker.id)
 				}
 				Self::Members(page) => page.valid(),
 				Self::Member(member) => member.valid(),
-				Self::Kicked(id) | Self::Unbanned(id) | Self::VoiceUpdated(id) => id.0 != 0,
+				Self::Kicked(id) | Self::Unbanned(id) | Self::VoiceUpdated(id) => id.is_valid(),
 				_ => true,
 			}
 	}
@@ -521,7 +533,7 @@ impl Result {
 impl Members {
 	pub fn bytes(&self) -> usize {
 		self.items.iter().map(Member::bytes).sum::<usize>()
-			+ self.items.capacity().saturating_sub(self.items.len()) * size_of::<Member>()
+			+ crate::validation::vec_spare_bytes(&self.items)
 			+ self.roles.capacity() * size_of::<Role>()
 			+ self
 				.roles
@@ -535,12 +547,200 @@ impl Members {
 		self.bytes() <= MAX_BYTES
 			&& self.items.len() <= PAGE_SIZE
 			&& self.items.iter().all(Member::valid)
+			&& crate::validation::all_unique_by(&self.items, |member| member.user.id)
 			&& self.roles.len() <= permissions::MAX_ROLES
 			&& self
 				.roles
 				.iter()
-				.all(|role| role.role.id.0 != 0 && role.role.name.len() <= 400)
+				.all(|role| role.role.id.is_valid() && role.role.name.len() <= 400)
+			&& crate::validation::all_unique_by(&self.roles, |role| role.role.id)
 			&& self.features.len() <= 256
 			&& self.features.iter().all(|value| value.len() <= 128)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn create_emoji_rejects_empty_and_non_base64_image_uris() {
+		assert!(
+			Action::CreateEmoji {
+				name: "wave".into(),
+				image: "data:image/png;base64,iVBORw0KGgo=".into(),
+			}
+			.valid()
+		);
+		assert!(
+			Action::CreateEmoji {
+				name: "wave".into(),
+				image: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+					.into(),
+			}
+			.valid()
+		);
+		for bad in [
+			"data:image/png;base64,",
+			"data:image/gif;base64,",
+			"data:image/png;base64,bad!",
+			"data:image/gif;base64,a b",
+		] {
+			assert!(
+				!Action::CreateEmoji {
+					name: "wave".into(),
+					image: bad.into(),
+				}
+				.valid(),
+				"{bad}"
+			);
+		}
+	}
+
+	#[test]
+	fn create_sticker_rejects_missing_dot_or_empty_stem_filenames() {
+		let sticker = |filename: &str, content_type: &str| Action::CreateSticker {
+			name: "wave".into(),
+			description: "friendly wave".into(),
+			tags: "wave".into(),
+			filename: filename.into(),
+			content_type: content_type.into(),
+			file: vec![1, 2, 3, 4],
+		};
+		for (filename, content_type) in [
+			("wave.png", "image/png"),
+			("wave.gif", "image/gif"),
+			("wave.json", "application/json"),
+		] {
+			assert!(sticker(filename, content_type).valid(), "{filename}");
+		}
+		for (filename, content_type) in [
+			("png", "image/png"),
+			(".png", "image/png"),
+			("gif", "image/gif"),
+			(".gif", "image/gif"),
+			("json", "application/json"),
+			(".json", "application/json"),
+		] {
+			assert!(!sticker(filename, content_type).valid(), "{filename}");
+		}
+	}
+
+	fn user(id: u64) -> User {
+		User {
+			kind: crate::AccountKind::Human,
+			webhook: false,
+			id: Id(id),
+			name: format!("user_{id}"),
+			avatar: None,
+			discriminator: 0,
+			primary_guild: None,
+			cosmetics: None,
+		}
+	}
+
+	fn emoji_row(id: u64) -> Emoji {
+		Emoji {
+			emoji: CustomEmoji {
+				id: Id(id),
+				name: format!("emoji_{id}"),
+				animated: false,
+				available: true,
+				managed: false,
+				roles: Some(Vec::new()),
+			},
+			uploader: None,
+		}
+	}
+
+	#[test]
+	fn ban_and_unban_actions_reject_oversized_reason_capacity() {
+		assert!(
+			Action::Ban {
+				user: Id(1),
+				delete_seconds: 0,
+				reason: Some("spam".into()),
+			}
+			.valid()
+		);
+		assert!(
+			!Action::Ban {
+				user: Id(1),
+				delete_seconds: 0,
+				reason: Some(String::with_capacity(1_000_000)),
+			}
+			.valid()
+		);
+		assert!(
+			!Action::BanById {
+				user: Id(1),
+				delete_seconds: 0,
+				reason: Some(String::with_capacity(1_000_000)),
+			}
+			.valid()
+		);
+		assert!(
+			!Action::Unban {
+				user: Id(1),
+				reason: Some(String::with_capacity(1_000_000)),
+			}
+			.valid()
+		);
+	}
+
+	#[test]
+	fn bans_and_emojis_reject_duplicate_ids() {
+		let valid_bans = Bans {
+			guild: Id(1),
+			items: vec![
+				Ban {
+					user: user(10),
+					reason: None,
+				},
+				Ban {
+					user: user(11),
+					reason: None,
+				},
+			],
+		};
+		assert!(valid_bans.valid());
+		let dup_bans = Bans {
+			guild: Id(1),
+			items: vec![
+				Ban {
+					user: user(10),
+					reason: None,
+				},
+				Ban {
+					user: user(10),
+					reason: None,
+				},
+			],
+		};
+		assert!(!dup_bans.valid());
+
+		let valid_emojis = Result::Emojis(Emojis {
+			items: vec![emoji_row(10), emoji_row(11)],
+			static_limit: None,
+			animated_limit: None,
+		});
+		assert!(valid_emojis.valid());
+		let dup_emojis = Result::Emojis(Emojis {
+			items: vec![emoji_row(10), emoji_row(10)],
+			static_limit: None,
+			animated_limit: None,
+		});
+		assert!(!dup_emojis.valid());
+	}
+
+	#[test]
+	fn stickers_result_counts_spare_item_capacity_against_sticker_budget() {
+		let capacity = crate::MAX_STICKER_BYTES / size_of::<crate::Sticker>() + 1;
+		let result = Result::Stickers(Stickers {
+			items: Vec::with_capacity(capacity),
+			limit: None,
+		});
+		assert!(result.bytes() <= MAX_BYTES);
+		assert!(!result.valid());
 	}
 }

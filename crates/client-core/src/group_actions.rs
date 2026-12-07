@@ -1,8 +1,5 @@
 //! One explicit group write at a time; image data is never retained in state or echoed back.
-use crate::{
-	Command, State,
-	auth::{AuthState, Failure},
-};
+use crate::{ActionLane, Command, State, auth::Failure};
 use model::{ChannelPatch, Id, Patch};
 
 pub const MAX_ICON_DATA_URI: usize = 22 + 4 * (256_usize * 1024).div_ceil(3);
@@ -58,29 +55,44 @@ pub enum Event {
 		result: Result<Option<ChannelPatch>, Failure>,
 	},
 }
+impl Event {
+	pub(crate) fn bytes(&self) -> usize {
+		match self {
+			Self::Written {
+				result: Ok(Some(patch)),
+				..
+			} => [&patch.name, &patch.icon]
+				.into_iter()
+				.map(|p| match p {
+					Patch::Value(s) => s.capacity(),
+					_ => 0,
+				})
+				.sum(),
+			Self::Written { .. } => 0,
+		}
+	}
+}
+struct PendingGroupAction {
+	channel: Id,
+	leaving: bool,
+	renaming: bool,
+}
 #[derive(Default)]
 pub struct Actions {
-	sequence: u64,
-	// channel, request, leaving, renaming, newer service change observed
-	pending: Option<(Id, u64, bool, bool, bool)>,
+	lane: ActionLane<PendingGroupAction>,
 	status: Option<(Id, &'static str)>,
 	completed: Option<(Id, u64, bool)>,
 }
 impl Actions {
 	pub(crate) fn reset(&mut self) {
-		*self = Self {
-			sequence: self.sequence,
-			// READY can follow a canceled write without changing session generation.
-			// Keep its bounded outcome so an open editor can leave the busy state.
-			completed: self.completed,
-			status: self.status,
-			..Self::default()
-		};
+		// READY can follow a canceled write without changing session generation.
+		// Keep its bounded outcome so an open editor can leave the busy state.
+		self.lane.reset();
 	}
 }
 impl State {
 	pub fn group_action_pending(&self) -> bool {
-		self.group_actions.pending.is_some()
+		self.group_actions.lane.is_pending()
 	}
 	pub fn group_action_status(&self, channel: Id) -> Option<&'static str> {
 		self.group_actions
@@ -111,13 +123,7 @@ impl State {
 		if !self.is_group_dm(channel) {
 			return Some("Group is no longer available");
 		}
-		if self.pending.iter().any(|p| p.channel == channel)
-			|| self
-				.voice
-				.active
-				.as_ref()
-				.is_some_and(|call| call.channel == channel)
-		{
+		if self.channel_has_active_work(channel) {
 			return Some("Finish pending messages and leave the call before leaving this group");
 		}
 		None
@@ -153,38 +159,32 @@ impl State {
 			));
 			return None;
 		}
-		if !self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected) {
+		if !self.is_online() {
 			self.group_actions.status =
 				Some((channel, "Group actions unavailable while disconnected"));
 			return None;
 		}
-		self.group_actions.sequence = self.group_actions.sequence.wrapping_add(1);
-		let request = self.group_actions.sequence;
-		self.group_actions.pending = Some((
+		let request = self.group_actions.lane.start(PendingGroupAction {
 			channel,
-			request,
-			matches!(action, Action::Leave(_)),
-			matches!(&action, Action::Edit { name: Some(_), .. }),
-			false,
-		));
+			leaving: matches!(action, Action::Leave(_)),
+			renaming: matches!(&action, Action::Edit { name: Some(_), .. }),
+		});
 		self.group_actions.status = None;
 		self.group_actions.completed = None;
 		Some(Command::GroupAction { action, request })
 	}
 	pub(crate) fn cancel_group_action(&mut self) {
-		if let Some((channel, request, _, _, _)) = self.group_actions.pending.take() {
+		if let Some(flight) = self.group_actions.lane.cancel() {
+			let channel = flight.data.channel;
 			self.group_actions.status =
 				Some((channel, "Outcome unknown; check Discord before retrying"));
-			self.group_actions.completed = Some((channel, request, false));
+			self.group_actions.completed = Some((channel, flight.request, false));
 		}
 	}
 	pub(crate) fn observe_group_change(&mut self, channel: Id, recreated: bool) {
-		if let Some((target, _, leaving, _, observed)) = &mut self.group_actions.pending
-			&& *target == channel
-			&& (recreated || !*leaving)
-		{
-			*observed = true;
-		}
+		self.group_actions
+			.lane
+			.observe_if(|pending| pending.channel == channel && (recreated || !pending.leaving));
 	}
 	pub(crate) fn apply_group_action(&mut self, event: Event) -> Result<(), &'static str> {
 		let Event::Written {
@@ -192,14 +192,17 @@ impl State {
 			request,
 			result,
 		} = event;
-		let Some((target, sequence, leaving, renaming, observed)) = self.group_actions.pending
+		let Some(flight) = self
+			.group_actions
+			.lane
+			.take_matching(request, |pending| pending.channel == channel)
 		else {
 			return Ok(());
 		};
-		if channel != target || request != sequence {
-			return Ok(());
-		}
-		self.group_actions.pending = None;
+		let PendingGroupAction {
+			leaving, renaming, ..
+		} = flight.data;
+		let observed = flight.observed;
 		let result = result.and_then(|patch| {
 			if leaving && patch.is_none() {
 				return Ok(None);
@@ -256,10 +259,7 @@ impl State {
 				"Group updated"
 			}
 			Ok(None) => {
-				self.remove_channels(&std::collections::BTreeSet::from([channel]));
-				if self.selected == Some(channel) {
-					self.arrived_home();
-				}
+				self.remove_channel_and_leave(channel);
 				"Left group"
 			}
 		};

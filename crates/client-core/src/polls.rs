@@ -175,7 +175,7 @@ impl State {
 							patch.poll = Patch::Value(updated.poll);
 							patch.extra_content.poll = Patch::Value(true);
 							self.timeline.patch(patch)?;
-							self.revision += 1;
+							self.revision = self.revision.wrapping_add(1);
 						}
 					}
 					result => {
@@ -184,14 +184,13 @@ impl State {
 							self.fail(failure);
 							return Ok(());
 						}
-						self.polls.error = Some(
-							if matches!(failure, Failure::Network | Failure::Ambiguous) {
-								"Poll action could not be confirmed. Refresh before trying again."
-							} else {
-								"Poll action failed. Check permissions and refresh the conversation."
-							},
-						);
-						self.status = self.polls.error.unwrap();
+						let error = if matches!(failure, Failure::Network | Failure::Ambiguous) {
+							"Poll action could not be confirmed. Refresh before trying again."
+						} else {
+							"Poll action failed. Check permissions and refresh the conversation."
+						};
+						self.polls.error = Some(error);
+						self.status = error;
 					}
 				}
 			}
@@ -236,7 +235,7 @@ impl State {
 				patch.content = Patch::Absent;
 				patch.poll = Patch::Value(Some(poll));
 				self.timeline.patch(patch)?;
-				self.revision += 1;
+				self.revision = self.revision.wrapping_add(1);
 			}
 		}
 		Ok(())

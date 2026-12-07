@@ -68,11 +68,29 @@ impl ChannelBrowser {
 						change = Some(Change::ShowAll(toggled));
 					}
 				});
-				ui.add(
-					egui::TextEdit::singleline(&mut self.query)
-						.hint_text(crate::i18n::translate("channel-browser-search"))
-						.desired_width(f32::INFINITY),
-				);
+				ui.horizontal(|ui| {
+					let clear_pad = if self.query.is_empty() { 0.0 } else { 30.0 };
+					ui.add(
+						egui::TextEdit::singleline(&mut self.query)
+							.char_limit(100)
+							.hint_text(crate::i18n::translate("channel-browser-search"))
+							.desired_width((ui.available_width() - clear_pad).max(120.0)),
+					);
+					if let Some((end, _)) = self.query.char_indices().nth(100) {
+						self.query.truncate(end);
+					}
+					if !self.query.is_empty()
+						&& icons::button(
+							ui,
+							icons::Icon::Close,
+							22.0,
+							&crate::i18n::translate("friends-search-clear-search"),
+						)
+						.clicked()
+					{
+						self.query.clear();
+					}
+				});
 				if let Some(status) = state.channel_list_status(guild) {
 					ui.small(crate::i18n::translate_if_key(status));
 				} else if !enabled {
@@ -100,6 +118,19 @@ impl ChannelBrowser {
 					let Some(cache) = self.cache.as_ref() else {
 						return;
 					};
+					if cache.groups.is_empty() {
+						design::empty_state(
+							ui,
+							icons::Icon::Search,
+							if self.query.trim().is_empty() {
+								"No channels available"
+							} else {
+								"extensions-ui-settings-no-matches"
+							},
+							"",
+						);
+						return;
+					}
 					for (category_id, channels) in &cache.groups {
 						if let Some(category) = category_id.and_then(|id| state.channel(id))
 							&& let Some(listed) = category_row(ui, state, category)
@@ -277,4 +308,105 @@ fn channel_row(ui: &mut egui::Ui, state: &State, channel: &Channel) -> Option<bo
 	);
 	checkbox(ui, response.rect, on);
 	response.clicked().then_some(!on)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn channel_browser_bounds_pasted_search_query() {
+		fn find_text_center(
+			shapes: &[egui::epaint::ClippedShape],
+			needle: &str,
+		) -> Option<egui::Pos2> {
+			fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+				match shape {
+					egui::Shape::Text(text) if text.galley.text() == needle => {
+						Some(text.visual_bounding_rect().center())
+					}
+					egui::Shape::Vec(items) => items.iter().find_map(|item| walk(item, needle)),
+					_ => None,
+				}
+			}
+			shapes
+				.iter()
+				.find_map(|clipped| walk(&clipped.shape, needle))
+		}
+
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let guild = Id(10);
+		let mut browser = ChannelBrowser::default();
+		browser.open(&state, guild);
+		browser.query = "findme".into();
+
+		let mut commands = Vec::new();
+		let run = |browser: &mut ChannelBrowser,
+		           state: &mut State,
+		           commands: &mut Vec<Command>,
+		           events: Vec<egui::Event>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(800.0, 600.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| browser.show(ui.ctx(), state, Some(guild), commands),
+			)
+		};
+
+		let mut search_pos = None;
+		for _ in 0..2 {
+			let output = run(&mut browser, &mut state, &mut commands, Vec::new());
+			search_pos = find_text_center(&output.shapes, "findme");
+			output.drop_without_applying_deltas();
+		}
+		let search_pos = search_pos.expect("ChannelBrowser search input text must render");
+
+		for pressed in [true, false] {
+			run(
+				&mut browser,
+				&mut state,
+				&mut commands,
+				vec![
+					egui::Event::PointerMoved(search_pos),
+					egui::Event::PointerButton {
+						pos: search_pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			)
+			.drop_without_applying_deltas();
+		}
+		assert!(
+			ctx.memory(|m| m.focused().is_some()),
+			"ChannelBrowser search input should be focused before paste"
+		);
+
+		run(
+			&mut browser,
+			&mut state,
+			&mut commands,
+			vec![egui::Event::Paste("a".repeat(10_000))],
+		)
+		.drop_without_applying_deltas();
+
+		let count = browser.query.chars().count();
+		assert!(
+			count > "findme".len(),
+			"paste event must reach the focused ChannelBrowser search input"
+		);
+		assert!(
+			count <= 100,
+			"ChannelBrowser search query must stay bounded on large paste, got {count} chars"
+		);
+	}
 }

@@ -22,7 +22,7 @@ pub const NAMEPLATE_ASPECT: f32 = 16.0 / 3.0;
 pub const FRAME_RAIL_MIN_ASPECT: f32 = 0.625;
 
 fn label_bytes(label: &str) -> bool {
-	label.len() <= MAX_COSMETIC_LABEL * 4 && !label.chars().any(char::is_control)
+	crate::validation::valid_text_bytes(label, MAX_COSMETIC_LABEL * 4)
 }
 
 /// Seconds since the Unix epoch; collectibles carry their own expiry.
@@ -146,16 +146,19 @@ impl NameplatePalette {
 /// A nameplate asset folder below `/assets/collectibles/`, ending in `/`.
 pub fn valid_nameplate_asset(asset: &str) -> bool {
 	asset.len() <= MAX_NAMEPLATE_ASSET
-		&& asset.starts_with("nameplates/")
-		&& asset.ends_with('/')
-		&& asset[..asset.len() - 1].split('/').all(|segment| {
-			!segment.is_empty()
-				&& segment != "."
-				&& segment != ".."
-				&& segment
-					.chars()
-					.all(|c| !c.is_control() && !matches!(c, '?' | '#' | '%' | '\\' | '/'))
-		})
+		&& asset
+			.strip_prefix("nameplates/")
+			.and_then(|rest| rest.strip_suffix('/'))
+			.is_some_and(|trimmed| {
+				!trimmed.is_empty()
+					&& trimmed.split('/').all(|segment| {
+						!segment.is_empty()
+							&& segment != "." && segment != ".."
+							&& segment.chars().all(|c| {
+								!c.is_control() && !matches!(c, '?' | '#' | '%' | '\\' | '/')
+							})
+					})
+			})
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,7 +201,10 @@ impl NameStyle {
 	pub fn valid(&self) -> bool {
 		!self.colors.is_empty()
 			&& self.colors.len() <= Self::MAX_COLORS
-			&& self.colors.iter().all(|color| *color <= 0xff_ffff)
+			&& self
+				.colors
+				.iter()
+				.all(|color| crate::validation::valid_rgb_color(*color))
 	}
 }
 /// The official client's display name effects.
@@ -348,7 +354,7 @@ impl EffectLayer {
 			return None;
 		}
 		let period = u64::from(self.duration_ms) + u64::from(self.loop_delay_ms);
-		Some(timeline_ms - (timeline_ms - start) % period + period)
+		(timeline_ms - (timeline_ms - start) % period).checked_add(period)
 	}
 }
 
@@ -501,6 +507,8 @@ mod tests {
 		let forever = layer(0, 1000, true, 0);
 		assert_eq!(forever.local_ms(2500), Some(500));
 		assert_eq!(layer(0, 0, true, 0).local_ms(10), Some(0));
+		// Regression: looping layer near u64::MAX returns None instead of overflowing.
+		assert_eq!(looped.next_visible_ms(u64::MAX), None);
 	}
 
 	#[test]
@@ -574,5 +582,19 @@ mod tests {
 			};
 			assert!(!invalid.valid());
 		}
+	}
+
+	#[test]
+	fn nameplate_asset_rejects_bare_root_folder() {
+		assert!(valid_nameplate_asset("nameplates/bonsai/"));
+		assert!(!valid_nameplate_asset("nameplates/"));
+		let bare = Nameplate {
+			asset: "nameplates/".into(),
+			sku: Id(1),
+			label: String::new(),
+			palette: NameplatePalette::None,
+			expires_at: None,
+		};
+		assert!(!bare.valid());
 	}
 }

@@ -7,6 +7,10 @@ use std::{
 pub type Cache = BTreeMap<String, (Instant, Option<Result<model::InvitePreview, Failure>>)>;
 pub use model::server_invites::valid_code;
 
+const MAX_CACHE_ENTRIES: usize = 32;
+const MAX_PREVIEW_BYTES: usize = 4096;
+const CACHE_TTL: Duration = Duration::from_secs(300);
+
 impl State {
 	pub fn expire_invite_challenge(&mut self) {
 		if self
@@ -40,11 +44,7 @@ impl State {
 		request: u64,
 		solution: crate::captcha::Solution,
 	) -> Option<Command> {
-		if self.demo
-			|| !self.gateway_connected
-			|| self.auth != crate::auth::AuthState::Authenticated
-			|| self.invite_challenge()?.0 != request
-		{
+		if !self.is_live_online() || self.invite_challenge()?.0 != request {
 			return None;
 		}
 		let (at, challenge) = self.invite_join.challenge.take()?;
@@ -86,27 +86,23 @@ impl State {
 	}
 	/// Explicit invite lookup from the join dialog does not require a selected conversation.
 	pub fn request_join_preview(&mut self, code: String) -> Option<Command> {
-		if self.demo
-			|| !valid_code(&code)
-			|| self.auth != crate::auth::AuthState::Authenticated
-			|| !self.gateway_connected
-		{
+		if !self.is_live_online() || !valid_code(&code) {
 			return None;
 		}
-		self.invites
-			.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
+		self.invites.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
 		if self.invites.contains_key(&code) || self.invites.values().any(|(_, v)| v.is_none()) {
 			return None;
 		}
-		if self.invites.len() >= 32 {
-			let oldest = self
+		while self.invites.len() >= MAX_CACHE_ENTRIES {
+			let Some(oldest) = self
 				.invites
 				.iter()
 				.min_by_key(|(_, (at, _))| *at)
-				.map(|(code, _)| code.clone());
-			if let Some(oldest) = oldest {
-				self.invites.remove(&oldest);
-			}
+				.map(|(code, _)| code.clone())
+			else {
+				break;
+			};
+			self.invites.remove(&oldest);
 		}
 		self.invites.insert(code.clone(), (Instant::now(), None));
 		Some(Command::Invite { code })
@@ -115,7 +111,7 @@ impl State {
 		let result = result.and_then(|embed| {
 			if (embed.guild.is_some_and(|g| g.0 != 0) || embed.channel.is_some_and(|c| c.0 != 0))
 				&& model::valid_embeds(std::slice::from_ref(&embed.embed))
-				&& embed.bytes() <= 4096
+				&& embed.bytes() <= MAX_PREVIEW_BYTES
 			{
 				Ok(embed)
 			} else {
@@ -260,13 +256,11 @@ impl State {
 	}
 
 	pub fn can_join_invite(&self, code: &str) -> bool {
-		!self.demo
-			&& self.auth == crate::auth::AuthState::Authenticated
-			&& self.gateway_connected
+		self.is_live_online()
 			&& !self.invite_join.pending
 			&& valid_code(code)
 			&& self.invites.get(code).is_some_and(|(at, value)| {
-				at.elapsed() < Duration::from_secs(300)
+				at.elapsed() < CACHE_TTL
 					&& value.as_ref().is_some_and(|v| {
 						v.as_ref().is_ok_and(|p| {
 							if let Some(guild) = p.guild {

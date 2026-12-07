@@ -14,9 +14,11 @@ impl std::fmt::Debug for Credentials {
 }
 impl Credentials {
 	pub fn validate(&self) -> Result<(), CredentialError> {
+		if self.endpoint.len() > 2048 || self.endpoint.chars().any(char::is_control) {
+			return Err(CredentialError::Invalid);
+		}
 		let url = url::Url::parse(&self.endpoint).map_err(|_| CredentialError::Invalid)?;
-		if self.endpoint.len() > 2048
-			|| !matches!(url.scheme(), "http" | "https")
+		if !matches!(url.scheme(), "http" | "https")
 			|| url.host_str().is_none()
 			|| !url.username().is_empty()
 			|| url.password().is_some()
@@ -95,5 +97,25 @@ mod tests {
 		value.username = Zeroizing::new("owner".into());
 		value.password = Zeroizing::new("x".repeat(1025));
 		assert_eq!(value.validate(), Err(CredentialError::Invalid));
+	}
+	#[test]
+	fn credentials_validate_rejects_control_chars_in_endpoint() {
+		for endpoint in [
+			"http://local\r\nhost:8080/",
+			"http://localhost:8080/\r\n",
+			"\0http://localhost:8080/",
+			"http://local\thost:8080/",
+		] {
+			let value = Credentials {
+				endpoint: endpoint.into(),
+				username: Zeroizing::new("owner".into()),
+				password: Zeroizing::new("synthetic-password".into()),
+			};
+			assert_eq!(
+				value.validate(),
+				Err(CredentialError::Invalid),
+				"endpoint {endpoint:?} should be rejected"
+			);
+		}
 	}
 }

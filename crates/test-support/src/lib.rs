@@ -79,58 +79,100 @@ pub fn gif_page(query: Option<&str>) -> model::GifPage {
 	}
 }
 
-pub fn message(id: u64, channel: Id) -> Message {
-	let mut content = match id % 6 {
-		0 => "A short synthetic message.".into(),
-		1 => "A longer synthetic message which wraps at smaller window sizes. ".repeat(8),
-		2 => "Unicode: 日本語 · čeština · العربية · e\u{301} · 👩🏽‍💻".into(),
-		3 => "```rust\nfn main() {\n    println!(\"synthetic fixture\");\n}\n```".into(),
-		4 => "> A quoted thought\nA second line, and a third.\nThis stays only in session memory."
-			.into(),
-		_ => "**Synthetic history** — this is an offline fixture, never a Discord reply.".into(),
-	};
-	if id == 500 {
-		content = format!("Hey <@2> — see <#21>. {content}");
+fn plain_user(id: u64, name: &str) -> User {
+	User {
+		id: Id(id),
+		name: name.into(),
+		avatar: None,
+		webhook: false,
+		kind: Default::default(),
+		discriminator: 0,
+		primary_guild: None,
+		cosmetics: None,
 	}
+}
+
+fn demo_author(is_self: bool) -> User {
+	if is_self {
+		plain_user(1, "You (synthetic)")
+	} else {
+		User {
+			primary_guild: Some(Box::new(model::ClanTag {
+				guild: Id(10),
+				tag: "SPDY".into(),
+				badge: Some("f".repeat(32)),
+			})),
+			cosmetics: Some(Box::new(synthetic_cosmetics())),
+			..plain_user(2, "Robin (synthetic)")
+		}
+	}
+}
+
+pub(crate) fn apply_event(state: &mut State, event: Event) {
+	state.apply(Envelope {
+		generation: state.generation,
+		event,
+	});
+}
+
+fn demo_snowflake(minute_offset: usize) -> Id {
+	// September 9, 2026, 23:55 UTC, one minute between records.
+	Id(((1_788_998_100_000u64 + minute_offset as u64 * 60_000 - 1_420_070_400_000) << 22) | 1)
+}
+
+fn base_channel(
+	id: u64,
+	guild: Option<Id>,
+	parent_id: Option<Id>,
+	position: i32,
+	kind: u8,
+	name: &str,
+) -> Channel {
+	Channel {
+		user_limit: None,
+		slowmode: 0,
+		nsfw: false,
+		last_message: None,
+		id: Id(id),
+		guild,
+		parent_id,
+		position,
+		name: name.into(),
+		kind,
+		recipients: vec![],
+		icon: None,
+		member_list_id: None,
+		tags: None,
+		message_count: None,
+	}
+}
+
+fn notification_setting(
+	guild: Option<Id>,
+	level: u8,
+	channels: Vec<(Id, Option<bool>, Option<u8>)>,
+) -> client_core::notifications::Setting {
+	client_core::notifications::Setting {
+		overrides_known: true,
+		guild,
+		muted: Some(false),
+		level: Some(level),
+		suppress_everyone: Some(false),
+		suppress_roles: Some(false),
+		channels,
+		flags: Some(0),
+		..Default::default()
+	}
+}
+
+pub(crate) fn clean_message(id: u64, channel: Id, content: impl Into<String>) -> Message {
 	Message {
 		poll: None,
-		reactions: Some(if id == 500 {
-			vec![Reaction {
-				emoji: ReactionEmoji {
-					id: None,
-					name: Some("👍".into()),
-				},
-				count: 3,
-				me: false,
-				me_burst: false,
-			}]
-		} else {
-			vec![]
-		}),
+		reactions: Some(vec![]),
 		id: Id(id),
 		channel,
-		author: User {
-			avatar: None,
-			webhook: false,
-			kind: Default::default(),
-			discriminator: 0,
-			id: Id(if id.is_multiple_of(2) { 1 } else { 2 }),
-			primary_guild: (!id.is_multiple_of(2)).then(|| {
-				Box::new(model::ClanTag {
-					guild: Id(10),
-					tag: "SPDY".into(),
-					badge: Some("f".repeat(32)),
-				})
-			}),
-			cosmetics: (!id.is_multiple_of(2)).then(|| Box::new(synthetic_cosmetics())),
-			name: if id.is_multiple_of(2) {
-				"You (synthetic)"
-			} else {
-				"Robin (synthetic)"
-			}
-			.into(),
-		},
-		content,
+		author: demo_author(id.is_multiple_of(2)),
+		content: content.into(),
 		edited: false,
 		edited_at: None,
 		revision: 0,
@@ -147,88 +189,104 @@ pub fn message(id: u64, channel: Id) -> Message {
 		flags: 0,
 		ephemeral: false,
 		extra_content: Default::default(),
-		embeds: demo_embeds(id),
-		attachments: if id == 500 {
-			vec![
-                Attachment {
-                    duration_ms: None,
-                    waveform: Vec::new(),
-                    id: Id(700),
-                    filename: "synthetic-landscape.png".into(),
-                    description: Some("Original synthetic landscape · offline preview".into()),
-                    content_type: Some("image/png".into()),
-                    size: 2048,
-                    spoiler: false,
-                    media: EmbedMedia {
-                        url: Some(
-                            "https://cdn.discordapp.com/attachments/1/700/synthetic-landscape.png"
-                                .into(),
-                        ),
-                        proxy_url: None,
-                        width: 640,
-                        height: 240,
-                        ..Default::default()
-                    },
-                },
-                Attachment {
-                    duration_ms: None,
-                    waveform: Vec::new(),
-                    id: Id(702),
-                    filename: "synthetic-second-landscape.png".into(),
-                    description: Some("Second original landscape · offline gallery preview".into()),
-                    content_type: Some("image/png".into()),
-                    size: 2048,
-                    spoiler: false,
-                    media: EmbedMedia {
-                        url: Some("https://cdn.discordapp.com/attachments/1/702/synthetic-second-landscape.png".into()),
-                        proxy_url: None,
-                        width: 480,
-                        height: 320,
-                        ..Default::default()
-                    },
-                },
-                Attachment {
-                    duration_ms: None,
-                    waveform: Vec::new(),
-                    id: Id(701),
-                    filename: "synthetic-notes.txt".into(),
-                    description: None,
-                    content_type: Some("text/plain".into()),
-                    size: 128,
-                    spoiler: false,
-                    media: EmbedMedia {
-                        url: Some(
-                            "https://cdn.discordapp.com/attachments/1/701/synthetic-notes.txt"
-                                .into(),
-                        ),
-                        ..Default::default()
-                    },
-                },
-            ]
-		} else {
-			vec![]
-		},
+		embeds: vec![],
+		attachments: vec![],
 		author_nick: None,
 		author_roles: vec![],
 		mention_roles: vec![],
 		mention_everyone: false,
 		suppress_notifications: false,
-		mentions: if id == 500 {
-			vec![User {
-				id: Id(2),
-				name: "Robin (synthetic)".into(),
-				avatar: None,
-				webhook: false,
-				kind: Default::default(),
-				discriminator: 0,
-				primary_guild: None,
-				cosmetics: None,
-			}]
-		} else {
-			Vec::new()
-		},
+		mentions: vec![],
 		embeds_suppressed: false,
 	}
+}
+
+pub fn message(id: u64, channel: Id) -> Message {
+	let mut content = match id % 6 {
+		0 => "A short synthetic message.".into(),
+		1 => "A longer synthetic message which wraps at smaller window sizes. ".repeat(8),
+		2 => "Unicode: 日本語 · čeština · العربية · e\u{301} · 👩🏽‍💻".into(),
+		3 => "```rust\nfn main() {\n    println!(\"synthetic fixture\");\n}\n```".into(),
+		4 => "> A quoted thought\nA second line, and a third.\nThis stays only in session memory."
+			.into(),
+		_ => "**Synthetic history** — this is an offline fixture, never a Discord reply.".into(),
+	};
+	if id == 500 {
+		content = format!("Hey <@2> — see <#21>. {content}");
+	}
+	let mut record = clean_message(id, channel, content);
+	if id == 500 {
+		record.reactions = Some(vec![Reaction {
+			emoji: ReactionEmoji {
+				id: None,
+				name: Some("👍".into()),
+			},
+			count: 3,
+			me: false,
+			me_burst: false,
+		}]);
+		record.embeds = demo_embeds();
+		record.attachments = vec![
+			Attachment {
+				duration_ms: None,
+				waveform: Vec::new(),
+				id: Id(700),
+				filename: "synthetic-landscape.png".into(),
+				description: Some("Original synthetic landscape · offline preview".into()),
+				content_type: Some("image/png".into()),
+				size: 2048,
+				spoiler: false,
+				media: EmbedMedia {
+					url: Some(
+						"https://cdn.discordapp.com/attachments/1/700/synthetic-landscape.png"
+							.into(),
+					),
+					proxy_url: None,
+					width: 640,
+					height: 240,
+					..Default::default()
+				},
+			},
+			Attachment {
+				duration_ms: None,
+				waveform: Vec::new(),
+				id: Id(702),
+				filename: "synthetic-second-landscape.png".into(),
+				description: Some("Second original landscape · offline gallery preview".into()),
+				content_type: Some("image/png".into()),
+				size: 2048,
+				spoiler: false,
+				media: EmbedMedia {
+					url: Some(
+						"https://cdn.discordapp.com/attachments/1/702/synthetic-second-landscape.png"
+							.into(),
+					),
+					proxy_url: None,
+					width: 480,
+					height: 320,
+					..Default::default()
+				},
+			},
+			Attachment {
+				duration_ms: None,
+				waveform: Vec::new(),
+				id: Id(701),
+				filename: "synthetic-notes.txt".into(),
+				description: None,
+				content_type: Some("text/plain".into()),
+				size: 128,
+				spoiler: false,
+				media: EmbedMedia {
+					url: Some(
+						"https://cdn.discordapp.com/attachments/1/701/synthetic-notes.txt".into(),
+					),
+					..Default::default()
+				},
+			},
+		];
+		record.mentions = vec![plain_user(2, "Robin (synthetic)")];
+	}
+	record
 }
 /// Offline cosmetics; the UI draws their artwork locally and never downloads it.
 pub fn synthetic_cosmetics() -> model::Cosmetics {
@@ -249,32 +307,68 @@ pub fn synthetic_cosmetics() -> model::Cosmetics {
 	}
 }
 
-fn demo_embeds(id: u64) -> Vec<Embed> {
-	if id != 500 {
-		return vec![];
-	}
-	vec![Embed {
-        kind: "rich".into(),
-        title: Some("A quieter place for your conversations".into()),
-        description: Some("**Native embed preview**\nFormatted descriptions, *useful details*, and a static image.\n[Markdown link](https://example.com/synthetic) · https://example.org".into()),
-        url: Some("https://example.com/synthetic".into()),
-        color: Some(0x68ada4),
-        author: Some(EmbedAuthor { name: "MashCord · synthetic example".into(), ..Default::default() }),
-        fields: vec![EmbedField { name:"Interface".into(),value:"Rust + egui".into(),inline:true },EmbedField { name:"Preview".into(),value:"Offline only".into(),inline:true }],
-        image: Some(EmbedMedia { url:Some("https://example.com/synthetic-image.png".into()),width:640,height:240,..Default::default() }),
-        footer: Some(EmbedFooter { text:"Synthetic content · no service request".into(),..Default::default() }),
-        ..Default::default()
-    }, Embed {
-        kind: "rich".into(),
-        url: Some("https://example.com/synthetic".into()),
-        image: Some(EmbedMedia { url: Some("https://example.com/synthetic-image-2.png".into()), width: 320, height: 320, ..Default::default() }),
-        ..Default::default()
-    }, Embed {
-        kind: "rich".into(),
-        url: Some("https://example.com/synthetic".into()),
-        image: Some(EmbedMedia { url: Some("https://example.com/synthetic-image-3.png".into()), width: 320, height: 320, ..Default::default() }),
-        ..Default::default()
-    }]
+fn demo_embeds() -> Vec<Embed> {
+	vec![
+		Embed {
+			kind: "rich".into(),
+			title: Some("A quieter place for your conversations".into()),
+			description: Some(
+				"**Native embed preview**\nFormatted descriptions, *useful details*, and a static image.\n[Markdown link](https://example.com/synthetic) · https://example.org"
+					.into(),
+			),
+			url: Some("https://example.com/synthetic".into()),
+			color: Some(0x68ada4),
+			author: Some(EmbedAuthor {
+				name: "MashCord · synthetic example".into(),
+				..Default::default()
+			}),
+			fields: vec![
+				EmbedField {
+					name: "Interface".into(),
+					value: "Rust + egui".into(),
+					inline: true,
+				},
+				EmbedField {
+					name: "Preview".into(),
+					value: "Offline only".into(),
+					inline: true,
+				},
+			],
+			image: Some(EmbedMedia {
+				url: Some("https://example.com/synthetic-image.png".into()),
+				width: 640,
+				height: 240,
+				..Default::default()
+			}),
+			footer: Some(EmbedFooter {
+				text: "Synthetic content · no service request".into(),
+				..Default::default()
+			}),
+			..Default::default()
+		},
+		Embed {
+			kind: "rich".into(),
+			url: Some("https://example.com/synthetic".into()),
+			image: Some(EmbedMedia {
+				url: Some("https://example.com/synthetic-image-2.png".into()),
+				width: 320,
+				height: 320,
+				..Default::default()
+			}),
+			..Default::default()
+		},
+		Embed {
+			kind: "rich".into(),
+			url: Some("https://example.com/synthetic".into()),
+			image: Some(EmbedMedia {
+				url: Some("https://example.com/synthetic-image-3.png".into()),
+				width: 320,
+				height: 320,
+				..Default::default()
+			}),
+			..Default::default()
+		},
+	]
 }
 /// Synthetic tags offered by the fixture forum, one moderated and one with an emoji.
 fn forum_tags() -> model::forum::Tags {
@@ -311,20 +405,11 @@ pub fn demo_state() -> State {
 		demo: true,
 		..State::default()
 	};
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::Ready {
+	apply_event(
+		&mut state,
+		Event::Ready {
 			permissions: model::permissions::Snapshot::default(),
-			user: User {
-				avatar: None,
-				webhook: false,
-				kind: Default::default(),
-				discriminator: 0,
-				primary_guild: None,
-				cosmetics: None,
-				id: Id(1),
-				name: "You (synthetic)".into(),
-			},
+			user: plain_user(1, "You (synthetic)"),
 			guilds: vec![Guild {
 				banner: None,
 				default_message_notifications: None,
@@ -353,285 +438,100 @@ pub fn demo_state() -> State {
 			}],
 			channels: vec![
 				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					last_message: None,
-					id: Id(20),
-					guild: Some(Id(10)),
-					parent_id: Some(Id(23)),
-					position: 0,
-					name: "getting-started".into(),
-					kind: 0,
-					recipients: vec![],
-					icon: None,
 					member_list_id: Some("everyone".into()),
-					tags: None,
-					message_count: None,
+					..base_channel(20, Some(Id(10)), Some(Id(23)), 0, 0, "getting-started")
 				},
 				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					last_message: None,
-					id: Id(21),
-					guild: Some(Id(10)),
-					parent_id: Some(Id(24)),
-					position: 0,
-					name: "long-form".into(),
-					kind: 0,
-					recipients: vec![],
-					icon: None,
 					member_list_id: Some("everyone".into()),
-					tags: None,
-					message_count: None,
+					..base_channel(21, Some(Id(10)), Some(Id(24)), 0, 0, "long-form")
 				},
 				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					last_message: None,
-					id: Id(22),
-					guild: None,
-					parent_id: None,
-					position: 0,
-					name: "Robin (synthetic)".into(),
-					kind: 1,
-					recipients: vec![message(1, Id(22)).author],
-					icon: None,
-					member_list_id: None,
-					tags: None,
-					message_count: None,
+					recipients: vec![demo_author(false)],
+					..base_channel(22, None, None, 0, 1, "Robin (synthetic)")
+				},
+				base_channel(23, Some(Id(10)), None, 0, 4, "WELCOME"),
+				Channel {
+					recipients: vec![plain_user(8004, "Rowan (synthetic)")],
+					..base_channel(40, None, None, 0, 1, "Message request (synthetic)")
 				},
 				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					last_message: None,
-					id: Id(23),
-					guild: Some(Id(10)),
-					parent_id: None,
-					position: 0,
-					name: "WELCOME".into(),
-					kind: 4,
-					recipients: vec![],
-					icon: None,
-					member_list_id: None,
-					tags: None,
-					message_count: None,
-				},
-				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					id: Id(40),
-					guild: None,
-					parent_id: None,
-					position: 0,
-					name: "Message request (synthetic)".into(),
-					kind: 1,
-					recipients: vec![User {
-						id: Id(8004),
-						name: "Rowan (synthetic)".into(),
-						avatar: None,
-						webhook: false,
-						kind: Default::default(),
-						discriminator: 0,
-						primary_guild: None,
-						cosmetics: None,
-					}],
-					last_message: None,
-					icon: None,
-					member_list_id: None,
-					tags: None,
-					message_count: None,
-				},
-				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					id: Id(43),
-					guild: None,
-					parent_id: None,
-					position: 0,
-					name: "Spam request (synthetic)".into(),
-					kind: 1,
-					recipients: vec![User {
-						id: Id(8005),
-						name: "Spam (synthetic)".into(),
-						avatar: None,
-						webhook: false,
-						kind: Default::default(),
-						discriminator: 0,
-						primary_guild: None,
-						cosmetics: None,
-					}],
+					recipients: vec![plain_user(8005, "Spam (synthetic)")],
 					last_message: Some(Id(900)),
-					icon: None,
-					member_list_id: None,
-					tags: None,
-					message_count: None,
+					..base_channel(43, None, None, 0, 1, "Spam request (synthetic)")
 				},
 				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					id: Id(29),
-					guild: None,
-					parent_id: None,
-					position: 0,
-					name: "Weekend plans (synthetic)".into(),
-					kind: 3,
-					recipients: vec![
-						message(1, Id(29)).author,
-						User {
-							id: Id(3),
-							name: "Casey (synthetic)".into(),
-							avatar: None,
-							webhook: false,
-							kind: Default::default(),
-							discriminator: 0,
-							primary_guild: None,
-							cosmetics: None,
-						},
-					],
-					last_message: None,
-					icon: None,
-					member_list_id: None,
-					tags: None,
-					message_count: None,
+					recipients: vec![demo_author(false), plain_user(3, "Casey (synthetic)")],
+					..base_channel(29, None, None, 0, 3, "Weekend plans (synthetic)")
 				},
+				base_channel(24, Some(Id(10)), None, 1, 4, "CONVERSATIONS"),
+				base_channel(25, Some(Id(10)), Some(Id(24)), 1, 2, "hangout"),
 				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					last_message: None,
-					id: Id(24),
-					guild: Some(Id(10)),
-					parent_id: None,
-					position: 1,
-					name: "CONVERSATIONS".into(),
-					kind: 4,
-					recipients: vec![],
-					icon: None,
-					member_list_id: None,
-					tags: None,
-					message_count: None,
-				},
-				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					last_message: None,
-					id: Id(25),
-					guild: Some(Id(10)),
-					parent_id: Some(Id(24)),
-					position: 1,
-					name: "hangout".into(),
-					kind: 2,
-					recipients: vec![],
-					icon: None,
-					member_list_id: None,
-					tags: None,
-					message_count: None,
-				},
-				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					id: Id(26),
-					guild: Some(Id(10)),
-					parent_id: Some(Id(24)),
-					position: 2,
-					name: "ideas".into(),
-					kind: 15,
-					recipients: vec![],
-					last_message: None,
-					icon: None,
-					member_list_id: None,
 					tags: Some(Box::new(forum_tags())),
-					message_count: None,
+					..base_channel(26, Some(Id(10)), Some(Id(24)), 2, 15, "ideas")
 				},
 				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					id: Id(27),
-					guild: Some(Id(10)),
-					parent_id: Some(Id(26)),
-					position: 0,
-					name: "A synthetic forum post".into(),
-					kind: 11,
-					recipients: vec![],
 					last_message: Some(Id(1_542_322_755_993_600_000)),
-					icon: None,
-					member_list_id: None,
 					tags: Some(Box::new(model::forum::Tags {
 						applied: vec![Id(2601)],
 						..Default::default()
 					})),
 					message_count: Some(10),
+					..base_channel(
+						27,
+						Some(Id(10)),
+						Some(Id(26)),
+						0,
+						11,
+						"A synthetic forum post",
+					)
 				},
 				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					id: Id(41),
-					guild: Some(Id(10)),
-					parent_id: Some(Id(26)),
-					position: 0,
-					name: "Automatic model retraining on app data".into(),
-					kind: 11,
-					recipients: vec![],
 					last_message: Some(Id(1_546_671_410_380_800_000)),
-					icon: None,
-					member_list_id: None,
 					tags: Some(Box::new(model::forum::Tags {
 						applied: vec![Id(2602), Id(2603), Id(2604), Id(2605)],
 						..Default::default()
 					})),
 					message_count: Some(0),
+					..base_channel(
+						41,
+						Some(Id(10)),
+						Some(Id(26)),
+						0,
+						11,
+						"Automatic model retraining on app data",
+					)
 				},
 				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					id: Id(42),
-					guild: Some(Id(10)),
-					parent_id: Some(Id(26)),
-					position: 0,
-					name: "Different model weights for differently powerful phones".into(),
-					kind: 11,
-					recipients: vec![],
 					last_message: Some(Id(1_547_722_335_191_040_000)),
-					icon: None,
-					member_list_id: None,
 					tags: Some(Box::new(model::forum::Tags {
 						applied: vec![Id(2603), Id(2602)],
 						..Default::default()
 					})),
 					message_count: Some(6),
+					..base_channel(
+						42,
+						Some(Id(10)),
+						Some(Id(26)),
+						0,
+						11,
+						"Different model weights for differently powerful phones",
+					)
 				},
 				Channel {
-					user_limit: None,
-					slowmode: 0,
-					nsfw: false,
-					id: Id(28),
-					guild: Some(Id(10)),
-					parent_id: Some(Id(20)),
-					position: 0,
-					name: "Introductions thread".into(),
-					kind: 11,
-					recipients: vec![],
 					last_message: Some(Id(1_547_722_335_191_040_000)),
-					icon: None,
-					member_list_id: None,
-					tags: None,
 					message_count: Some(4),
+					..base_channel(
+						28,
+						Some(Id(10)),
+						Some(Id(20)),
+						0,
+						11,
+						"Introductions thread",
+					)
 				},
 			],
 		},
-	});
+	);
 	state
 		.permissions
 		.replace(permission_snapshot(&state))
@@ -663,81 +563,46 @@ pub fn demo_state() -> State {
 	}
 	state
 		.apply_notification_preferences(client_core::notifications::Event::Settings {
-			entries: vec![client_core::notifications::Setting {
-				overrides_known: true,
-				mute_until: None,
-				guild: Some(Id(10)),
-				muted: Some(false),
-				level: Some(3),
-				suppress_everyone: Some(false),
-				suppress_roles: Some(false),
-				hide_muted_channels: None,
-				channels: vec![(Id(21), Some(true), Some(3))],
-				channel_mute_until: vec![],
-				flags: Some(0),
-				channel_flags: vec![],
-			}],
+			entries: vec![notification_setting(
+				Some(Id(10)),
+				3,
+				vec![(Id(21), Some(true), Some(3))],
+			)],
 			replace: true,
 		})
 		.unwrap();
 	state.select(Id(20));
 	load_page(&mut state, None);
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::ReadState(client_core::read_state::Event::Snapshot {
+	apply_event(
+		&mut state,
+		Event::ReadState(client_core::read_state::Event::Snapshot {
 			partial: false,
 			entries: Some(vec![(Id(20), Some(Id(495)), 0)]),
 			version: Some(1),
 		}),
-	});
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::UserAction(client_core::user_actions::Event::Requests(Some(vec![
-			(
-				User {
-					id: Id(8001),
-					name: "Avery".into(),
-					avatar: None,
-					discriminator: 0,
-					primary_guild: None,
-					cosmetics: None,
-					webhook: false,
-					kind: Default::default(),
-				},
-				"avery.synthetic".into(),
-				true,
-			),
-			(
-				User {
-					id: Id(8003),
-					name: "Rowan".into(),
-					avatar: None,
-					discriminator: 0,
-					primary_guild: None,
-					cosmetics: None,
-					webhook: false,
-					kind: Default::default(),
-				},
-				"rowan.synthetic".into(),
-				true,
-			),
+	);
+	apply_event(
+		&mut state,
+		Event::UserAction(client_core::user_actions::Event::Requests(Some(vec![
+			(plain_user(8001, "Avery"), "avery.synthetic".into(), true),
+			(plain_user(8003, "Rowan"), "rowan.synthetic".into(), true),
 		]))),
-	});
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::UserAction(client_core::user_actions::Event::MessageRequests(Some(
+	);
+	apply_event(
+		&mut state,
+		Event::UserAction(client_core::user_actions::Event::MessageRequests(Some(
 			vec![Id(40)],
 		))),
-	});
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::UserAction(client_core::user_actions::Event::MessageSpams(Some(vec![
+	);
+	apply_event(
+		&mut state,
+		Event::UserAction(client_core::user_actions::Event::MessageSpams(Some(vec![
 			Id(43),
 		]))),
-	});
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::UserAction(client_core::user_actions::Event::Friends(Some(
+	);
+	apply_event(
+		&mut state,
+		Event::UserAction(client_core::user_actions::Event::Friends(Some(
 			[
 				"Robin", "Casey", "Morgan", "Alex", "Sam", "Taylor", "Jamie", "Jordan", "Avery",
 				"Quinn", "Riley", "Skyler", "Cameron", "Drew", "Reese", "Parker",
@@ -746,22 +611,13 @@ pub fn demo_state() -> State {
 			.enumerate()
 			.map(|(i, name)| {
 				(
-					User {
-						id: Id(1001 + i as u64),
-						name: name.into(),
-						avatar: None,
-						webhook: false,
-						kind: Default::default(),
-						discriminator: 0,
-						primary_guild: None,
-						cosmetics: None,
-					},
+					plain_user(1001 + i as u64, name),
 					format!("{}.synthetic", name.to_lowercase()),
 				)
 			})
 			.collect(),
 		))),
-	});
+	);
 	state.status = "Offline fixture · no network access";
 	state
 }
@@ -783,10 +639,7 @@ pub fn notification_demo_state() -> State {
 	for (id, channel) in [(1001, dm), (1003, dm), (1005, guild)] {
 		let mut message = message(id, channel);
 		message.mentions = vec![state.user.clone().unwrap()];
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(message),
-		});
+		apply_event(&mut state, Event::Message(message));
 	}
 	state.status = "Offline notification fixture · no network or OS alerts";
 	state
@@ -805,27 +658,18 @@ pub fn voice_demo_state() -> State {
 	// A full two-person room shows the user-limit pill and refuses joins.
 	state.channels.push(Channel {
 		user_limit: Some(2),
-		slowmode: 0,
-		nsfw: false,
-		id: Id(26),
-		guild: Some(Id(10)),
-		parent_id: Some(Id(24)),
-		position: 2,
-		name: "Quiet room".into(),
-		kind: 2,
-		recipients: vec![],
-		icon: None,
-		member_list_id: None,
-		tags: None,
-		message_count: None,
-		last_message: None,
+		..base_channel(30, Some(Id(10)), Some(Id(24)), 2, 2, "Quiet room")
 	});
+	state
+		.permissions
+		.replace(permission_snapshot(&state))
+		.unwrap();
 	state.voice.roster = [
 		(1, "You (synthetic)", false, false, 25),
 		(2, "Robin with a rather long display name", true, true, 25),
 		(3, "Fern and the midnight orchestra", true, false, 25),
-		(4, "Ash", false, false, 26),
-		(5, "Wren", true, false, 26),
+		(4, "Ash", false, false, 30),
+		(5, "Wren", true, false, 30),
 	]
 	.into_iter()
 	.map(|(id, name, muted, deafened, channel)| RosterEntry {
@@ -842,16 +686,7 @@ pub fn voice_demo_state() -> State {
 		},
 		member: Some(Member {
 			roles: vec![],
-			user: User {
-				id: Id(id),
-				name: name.into(),
-				avatar: None,
-				webhook: false,
-				kind: Default::default(),
-				discriminator: 0,
-				primary_guild: None,
-				cosmetics: None,
-			},
+			user: plain_user(id, name),
 			nick: None,
 			status: None,
 			custom_status: None,
@@ -862,6 +697,8 @@ pub fn voice_demo_state() -> State {
 	.collect();
 	// Fern streams in the fixture so the LIVE pill and watch action render offline.
 	state.voice.roster[2].participant.streaming = true;
+	let now = Instant::now();
+	let started = Some(now.checked_sub(Duration::from_secs(3663)).unwrap_or(now));
 	state.voice.active = Some(Call {
 		camera: false,
 		watching: Vec::new(),
@@ -869,8 +706,8 @@ pub fn voice_demo_state() -> State {
 		guild: Some(Id(10)),
 		request: 0,
 		phase: Phase::Connected,
-		connected_at: Some(Instant::now() - Duration::from_secs(3663)),
-		channel_started_at: Some(Instant::now() - Duration::from_secs(3663)),
+		connected_at: started,
+		channel_started_at: started,
 		muted: false,
 		deafened: false,
 		server_muted: false,
@@ -906,6 +743,7 @@ pub fn call_demo_state() -> State {
 		video: false,
 		streaming: false,
 	};
+	let now = Instant::now();
 	state.voice.active = Some(Call {
 		camera: false,
 		watching: Vec::new(),
@@ -913,7 +751,7 @@ pub fn call_demo_state() -> State {
 		guild: None,
 		request: 0,
 		phase: Phase::Connected,
-		connected_at: Some(Instant::now() - Duration::from_secs(754)),
+		connected_at: Some(now.checked_sub(Duration::from_secs(754)).unwrap_or(now)),
 		channel_started_at: None,
 		muted: false,
 		deafened: false,
@@ -964,15 +802,15 @@ pub fn load_page_with_cursors(state: &mut State, before: Option<Id>, after: Opti
 		let end = before.map_or_else(|| latest.saturating_add(1), |id| id.0);
 		(end.saturating_sub(50).max(1), end)
 	};
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::History {
+	apply_event(
+		state,
+		Event::History {
 			channel,
 			request: state.request,
 			older: before.is_some(),
 			messages: (start..end).map(|id| message(id, channel)).collect(),
 		},
-	});
+	);
 }
 /// A confirmed empty guild channel, using the ordinary history response path.
 pub fn empty_channel_demo_state(long_name: bool) -> State {
@@ -983,15 +821,16 @@ pub fn empty_channel_demo_state(long_name: bool) -> State {
 			"🌙-a-place-for-project-updates-and-the-little-things-that-make-a-community-feel-like-home".into();
 	}
 	let _ = state.history(None);
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::History {
+	let request = state.request;
+	apply_event(
+		&mut state,
+		Event::History {
 			channel,
-			request: state.request,
+			request,
 			older: false,
 			messages: vec![],
 		},
-	});
+	);
 	state
 }
 
@@ -1030,22 +869,8 @@ pub fn seed_access_marks(state: &mut State) {
 	const GUILD: Id = Id(10);
 	const STAFF: Id = Id(11);
 	const ACCESS: Id = Id(60);
-	let channel = |id, kind, parent, position, name: &str| Channel {
-		user_limit: None,
-		slowmode: 0,
-		nsfw: false,
-		last_message: None,
-		id: Id(id),
-		guild: Some(GUILD),
-		parent_id: parent,
-		position,
-		name: name.into(),
-		kind,
-		recipients: vec![],
-		icon: None,
-		member_list_id: None,
-		tags: None,
-		message_count: None,
+	let channel = |id, kind, parent, position, name: &str| {
+		base_channel(id, Some(GUILD), parent, position, kind, name)
 	};
 	state.channels.extend([
 		channel(60, 4, None, 2, "ACCESS"),
@@ -1104,20 +929,11 @@ pub fn seed_access_marks(state: &mut State) {
 	state.permissions.replace(snapshot).unwrap();
 	state
 		.apply_notification_preferences(client_core::notifications::Event::Settings {
-			entries: vec![client_core::notifications::Setting {
-				overrides_known: true,
-				mute_until: None,
-				guild: Some(GUILD),
-				muted: Some(false),
-				level: Some(3),
-				suppress_everyone: Some(false),
-				suppress_roles: Some(false),
-				hide_muted_channels: None,
-				channels: vec![(Id(21), Some(true), Some(3)), (Id(25), Some(true), Some(3))],
-				channel_mute_until: vec![],
-				flags: Some(0),
-				channel_flags: vec![],
-			}],
+			entries: vec![notification_setting(
+				Some(GUILD),
+				3,
+				vec![(Id(21), Some(true), Some(3)), (Id(25), Some(true), Some(3))],
+			)],
 			replace: true,
 		})
 		.unwrap();
@@ -1163,9 +979,9 @@ pub fn seed_demo_folder_mosaic(state: &mut State) {
 /// Additional native chat scenario: fixed dates, grouped authors and unread events.
 pub fn chat_demo_state() -> State {
 	let mut state = demo_state();
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::Permissions(client_core::permissions::Event::Role {
+	apply_event(
+		&mut state,
+		Event::Permissions(client_core::permissions::Event::Role {
 			guild: Id(10),
 			role: model::permissions::Role {
 				id: Id(101),
@@ -1179,7 +995,7 @@ pub fn chat_demo_state() -> State {
 				managed: false,
 			},
 		}),
-	});
+	);
 	state.timeline.clear();
 	state.older_exhausted = true;
 	let texts = [
@@ -1194,23 +1010,12 @@ pub fn chat_demo_state() -> State {
 		"Welcome back. All of this is synthetic, offline data.",
 	];
 	for (i, text) in texts.iter().enumerate() {
-		let mut m = message(i as u64 + 1, Id(20));
-		// September 9, 2026, 23:55 UTC, one minute between records.
-		m.id = Id(((1_788_998_100_000u64 + i as u64 * 60_000 - 1_420_070_400_000) << 22) | 1);
-		m.author = message(if !(3..7).contains(&i) { 1 } else { 2 }, Id(20)).author;
-		m.content = (*text).into();
+		let mut m = clean_message(i as u64 + 1, Id(20), *text);
+		m.id = demo_snowflake(i);
+		m.author = demo_author((3..7).contains(&i));
 		m.author_roles = vec![Id(101)];
 		if i == 6 {
-			m.mentions = vec![User {
-				id: Id(2),
-				name: "𝖘𝖓𝖎𝖎𝖝. (synthetic)".into(),
-				avatar: None,
-				webhook: false,
-				kind: Default::default(),
-				discriminator: 0,
-				primary_guild: None,
-				cosmetics: None,
-			}];
+			m.mentions = vec![plain_user(2, "𝖘𝖓𝖎𝖎𝖝. (synthetic)")];
 		}
 		if i == 8 {
 			m.reply_to = state.timeline.iter().nth(6).map(|original| original.id);
@@ -1218,23 +1023,20 @@ pub fn chat_demo_state() -> State {
 		if i < 7 {
 			state.timeline.insert(m, false, false).unwrap();
 		} else {
-			state.apply(Envelope {
-				generation: state.generation,
-				event: Event::Message(m),
-			});
+			apply_event(&mut state, Event::Message(m));
 		}
 	}
 	let read = state.timeline.iter().nth(6).unwrap().id;
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::ReadState(client_core::read_state::Event::Ack {
+	apply_event(
+		&mut state,
+		Event::ReadState(client_core::read_state::Event::Ack {
 			channel: Id(20),
 			message: Some(read),
 			manual: true,
 			mention_count: None,
 			version: Some(2),
 		}),
-	});
+	);
 	state.revision += 1;
 	state
 }
@@ -1262,10 +1064,11 @@ pub fn audio_demo_state() -> State {
 			"audio/mpeg",
 		),
 	] {
-		let mut message = message(id, Id(20));
-		message.content =
-			"Synthetic audio attachment · click Play to preview a locally generated tone.".into();
-		message.embeds.clear();
+		let mut message = clean_message(
+			id,
+			Id(20),
+			"Synthetic audio attachment · click Play to preview a locally generated tone.",
+		);
 		message.attachments = vec![Attachment {
 			duration_ms: (id == 499).then_some(3000),
 			waveform: if id == 499 {
@@ -1301,7 +1104,7 @@ pub fn permission_snapshot(state: &State) -> model::permissions::Snapshot {
 		| 1 // CREATE_INSTANT_INVITE, synthetic demo only.
 		| p::READ_MESSAGE_HISTORY
 		| p::SEND_MESSAGES
-        | p::SEND_POLLS
+		| p::SEND_POLLS
 		| p::SEND_MESSAGES_IN_THREADS
 		| p::ATTACH_FILES
 		| p::ADD_REACTIONS
@@ -1375,24 +1178,11 @@ pub fn system_demo_state() -> State {
 	.into_iter()
 	.enumerate()
 	{
-		let mut m = message(i as u64 + 1, Id(20));
-		m.id = Id(((1_788_998_100_000u64 + i as u64 * 60_000 - 1_420_070_400_000) << 22) | 1);
+		let mut m = clean_message(i as u64 + 1, Id(20), content);
+		m.id = demo_snowflake(i);
 		m.kind = kind;
 		m.unsupported = true;
-		m.content = content.into();
-		m.embeds.clear();
-		m.attachments.clear();
-		m.reactions = Some(vec![]);
-		m.mentions = vec![User {
-			id: Id(42),
-			name: "Casey (synthetic)".into(),
-			avatar: None,
-			webhook: false,
-			kind: Default::default(),
-			discriminator: 0,
-			primary_guild: None,
-			cosmetics: None,
-		}];
+		m.mentions = vec![plain_user(42, "Casey (synthetic)")];
 		state.timeline.insert(m, false, false).unwrap();
 	}
 	state.revision += 1;
@@ -1411,13 +1201,9 @@ pub fn code_demo_state() -> State {
 		"```js\nconst rows = await db.query(\"select id from users where active = $1\", [true]);\nconsole.log(`${rows.length} active`); // synthetic\n```",
 	];
 	for (i, text) in texts.iter().enumerate() {
-		let mut m = message(i as u64 + 1, Id(20));
-		m.id = Id(((1_788_998_100_000u64 + i as u64 * 60_000 - 1_420_070_400_000) << 22) | 1);
-		m.author = message(if i % 2 == 0 { 1 } else { 2 }, Id(20)).author;
-		m.content = (*text).into();
-		m.embeds.clear();
-		m.attachments.clear();
-		m.reactions = Some(vec![]);
+		let mut m = clean_message(i as u64 + 1, Id(20), *text);
+		m.id = demo_snowflake(i);
+		m.author = demo_author(!i.is_multiple_of(2));
 		state.timeline.insert(m, false, false).unwrap();
 	}
 	state.revision += 1;
@@ -1428,10 +1214,11 @@ pub fn code_demo_state() -> State {
 pub fn video_demo_state() -> State {
 	let mut state = chat_demo_state();
 	state.timeline.clear();
-	let mut message = message(601, Id(20));
-	message.content =
-		"Synthetic video attachment: three seconds of animated test colors and a tone.".into();
-	message.embeds.clear();
+	let mut message = clean_message(
+		601,
+		Id(20),
+		"Synthetic video attachment: three seconds of animated test colors and a tone.",
+	);
 	message.attachments = vec![Attachment {
 		id: Id(801),
 		filename: "synthetic-video.mov".into(),
@@ -1456,76 +1243,32 @@ pub fn video_demo_state() -> State {
 /// Offline friends overview using existing synthetic relationship data.
 pub fn friends_demo_state() -> State {
 	let mut state = demo_state();
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::UserAction(client_core::user_actions::Event::Restrictions(Some(vec![
+	apply_event(
+		&mut state,
+		Event::UserAction(client_core::user_actions::Event::Restrictions(Some(vec![
 			(
-				User {
-					id: Id(8101),
-					name: "Blocked Example".into(),
-					avatar: None,
-					webhook: false,
-					kind: Default::default(),
-					discriminator: 0,
-					primary_guild: None,
-					cosmetics: None,
-				},
+				plain_user(8101, "Blocked Example"),
 				"blocked.synthetic".into(),
 				false,
 			),
 			(
-				User {
-					id: Id(8102),
-					name: "Ignored Example".into(),
-					avatar: None,
-					webhook: false,
-					kind: Default::default(),
-					discriminator: 0,
-					primary_guild: None,
-					cosmetics: None,
-				},
+				plain_user(8102, "Ignored Example"),
 				"ignored.synthetic".into(),
 				true,
 			),
 		]))),
-	});
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::UserAction(client_core::user_actions::Event::Requests(Some(vec![
-			(
-				model::User {
-					id: Id(8001),
-					name: "Avery".into(),
-					avatar: None,
-					discriminator: 0,
-					primary_guild: None,
-					cosmetics: None,
-					webhook: false,
-					kind: Default::default(),
-				},
-				"avery.synthetic".into(),
-				true,
-			),
-			(
-				model::User {
-					id: Id(8002),
-					name: "Morgan".into(),
-					avatar: None,
-					discriminator: 0,
-					primary_guild: None,
-					cosmetics: None,
-					webhook: false,
-					kind: Default::default(),
-				},
-				"morgan.synthetic".into(),
-				false,
-			),
+	);
+	apply_event(
+		&mut state,
+		Event::UserAction(client_core::user_actions::Event::Requests(Some(vec![
+			(plain_user(8001, "Avery"), "avery.synthetic".into(), true),
+			(plain_user(8002, "Morgan"), "morgan.synthetic".into(), false),
 		]))),
-	});
+	);
 	state.selected = None;
-	state.apply(Envelope {
-		generation: state.generation,
-		event: Event::DirectPresence(
+	apply_event(
+		&mut state,
+		Event::DirectPresence(
 			(0..16)
 				.map(|i| client_core::presence::Update {
 					user: Id(1001 + i),
@@ -1541,7 +1284,7 @@ pub fn friends_demo_state() -> State {
 				})
 				.collect(),
 		),
-	});
+	);
 	state
 }
 
@@ -1578,22 +1321,27 @@ pub fn seed_stickers(state: &mut State) {
 	state.stickers.loaded = true;
 	if let Some(channel) = state.selected {
 		state.timeline.clear();
-		let mut message = message(501, channel);
-		message.content.clear();
-		message.embeds.clear();
-		message.attachments.clear();
+		let mut message = clean_message(501, channel, "");
 		message.sticker_items = vec![state.stickers.packs[0].stickers[0].clone()];
 		message.extra_content.sticker_items = true;
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(message),
-		});
+		apply_event(state, Event::Message(message));
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	fn search_hit(id: u64, excerpt: &str) -> SearchHit {
+		SearchHit {
+			id: Id(id),
+			channel: Id(20),
+			author: demo_author(false),
+			mentions: vec![],
+			excerpt: excerpt.into(),
+			attachments: vec![],
+			embeds: vec![],
+		}
+	}
 	#[test]
 	fn existing_dm_calls_survive_ringing_hangup_and_resume_but_not_deletion_or_logout() {
 		use client_core::voice::{Command as V, Event as E, MAX_DM_CALLS};
@@ -1619,16 +1367,10 @@ mod tests {
 		));
 		state.leave_call();
 		assert!(state.voice.has_dm_call(Id(22)));
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Disconnected,
-		});
+		apply_event(&mut state, Event::Disconnected);
 		assert!(state.voice.has_dm_call(Id(22)));
 		assert!(state.start_call(Id(22), false).is_none());
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Resumed,
-		});
+		apply_event(&mut state, Event::Resumed);
 		assert!(state.voice.has_dm_call(Id(22)));
 		state.apply(Envelope {
 			generation: state.generation + 1,
@@ -1673,13 +1415,13 @@ mod tests {
 		state.apply_voice(call(Id(9999), None, false));
 		assert!(!state.voice.has_dm_call(Id(25)));
 		assert!(!state.voice.has_dm_call(Id(9999)));
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::RecipientRemoved {
+		apply_event(
+			&mut state,
+			Event::RecipientRemoved {
 				channel: Id(101),
 				user: Id(1),
 			},
-		});
+		);
 		assert!(!state.voice.has_dm_call(Id(101)));
 		state.logout();
 		assert!(
@@ -1782,20 +1524,7 @@ mod tests {
 			.id;
 		state
 			.apply_notification_preferences(n::Event::Settings {
-				entries: vec![n::Setting {
-					overrides_known: true,
-					mute_until: None,
-					channel_mute_until: vec![],
-					flags: Some(0),
-					channel_flags: vec![],
-					guild: None,
-					muted: Some(false),
-					suppress_everyone: Some(false),
-					suppress_roles: Some(false),
-					hide_muted_channels: None,
-					level: Some(0),
-					channels: vec![],
-				}],
+				entries: vec![notification_setting(None, 0, vec![])],
 				replace: true,
 			})
 			.unwrap();
@@ -1803,10 +1532,7 @@ mod tests {
 			.apply_notification_preferences(n::Event::Presence(Some(false)))
 			.unwrap();
 		for id in [1001, 1001, 1000, 1003] {
-			state.apply(Envelope {
-				generation: state.generation,
-				event: Event::Message(message(id, channel)),
-			});
+			apply_event(&mut state, Event::Message(message(id, channel)));
 		}
 		assert_eq!(state.unread_count(channel), 2);
 		assert_eq!(state.mention_count(channel), 2);
@@ -1823,10 +1549,7 @@ mod tests {
 			})
 			.unwrap();
 		assert_eq!(state.unread_count(channel), 1);
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(message(1001, channel)),
-		});
+		apply_event(&mut state, Event::Message(message(1001, channel)));
 		assert_eq!(state.unread_count(channel), 1);
 		assert!(state.take_notification().is_none());
 		state
@@ -1859,10 +1582,7 @@ mod tests {
 			})
 			.unwrap();
 		assert_eq!(state.mention_count(channel), 7);
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(message(1004, channel)),
-		});
+		apply_event(&mut state, Event::Message(message(1004, channel)));
 		assert_eq!(state.unread_count(channel), 0);
 		assert_eq!(state.unread(channel), Some(false));
 		assert!(state.take_notification().is_none());
@@ -1874,20 +1594,11 @@ mod tests {
 			.clone();
 		new_dm.id = Id(909);
 		new_dm.last_message = Some(Id(2001));
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::ChannelCreated(new_dm),
-		});
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(message(2001, Id(909))),
-		});
+		apply_event(&mut state, Event::ChannelCreated(new_dm));
+		apply_event(&mut state, Event::Message(message(2001, Id(909))));
 		assert_eq!(state.unread_count(Id(909)), 1);
 		assert_eq!(state.take_notification().unwrap().message, Id(2001));
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Unavailable(channel),
-		});
+		apply_event(&mut state, Event::Unavailable(channel));
 		assert_eq!(state.unread_count(channel), 0);
 		assert!(state.take_notification().is_none());
 	}
@@ -1901,20 +1612,7 @@ mod tests {
 			.find(|c| c.guild.is_some() && c.supports_text())
 			.unwrap()
 			.clone();
-		let setting = n::Setting {
-			overrides_known: true,
-			mute_until: None,
-			channel_mute_until: vec![],
-			flags: Some(0),
-			channel_flags: vec![],
-			guild: channel.guild,
-			muted: Some(false),
-			suppress_everyone: Some(false),
-			suppress_roles: Some(false),
-			hide_muted_channels: None,
-			level: Some(1),
-			channels: vec![],
-		};
+		let setting = notification_setting(channel.guild, 1, vec![]);
 		state
 			.apply_notification_preferences(n::Event::Settings {
 				entries: vec![setting.clone()],
@@ -1924,17 +1622,11 @@ mod tests {
 		state
 			.apply_notification_preferences(n::Event::Presence(Some(false)))
 			.unwrap();
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(message(1001, channel.id)),
-		});
+		apply_event(&mut state, Event::Message(message(1001, channel.id)));
 		assert!(state.take_notification().is_none());
 		let mut mention = message(1003, channel.id);
 		mention.mentions = vec![state.user.clone().unwrap()];
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(mention),
-		});
+		apply_event(&mut state, Event::Message(mention));
 		assert_eq!(state.take_notification().unwrap().message, Id(1003));
 		let mut all = setting.clone();
 		all.level = Some(0);
@@ -1944,10 +1636,7 @@ mod tests {
 				replace: true,
 			})
 			.unwrap();
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(message(1005, channel.id)),
-		});
+		apply_event(&mut state, Event::Message(message(1005, channel.id)));
 		assert_eq!(state.take_notification().unwrap().message, Id(1005));
 		all.channels = vec![(channel.parent_id.unwrap_or(channel.id), Some(true), Some(0))];
 		state
@@ -1980,89 +1669,42 @@ mod tests {
 			.find(|c| c.guild.is_none() && c.supports_text())
 			.unwrap()
 			.id;
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(message(1001, channel)),
-		});
+		apply_event(&mut state, Event::Message(message(1001, channel)));
 		assert!(state.take_notification().is_none());
 		state
 			.apply_notification_preferences(n::Event::Settings {
-				entries: vec![n::Setting {
-					overrides_known: true,
-					mute_until: None,
-					channel_mute_until: vec![],
-					flags: Some(0),
-					channel_flags: vec![],
-					guild: None,
-					muted: Some(false),
-					suppress_everyone: Some(false),
-					suppress_roles: Some(false),
-					hide_muted_channels: None,
-					level: Some(0),
-					channels: vec![],
-				}],
+				entries: vec![notification_setting(None, 0, vec![])],
 				replace: true,
 			})
 			.unwrap();
 		state
 			.apply_notification_preferences(n::Event::Presence(Some(true)))
 			.unwrap();
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(message(1003, channel)),
-		});
+		apply_event(&mut state, Event::Message(message(1003, channel)));
 		assert!(state.take_notification().is_none());
 		state
 			.apply_notification_preferences(n::Event::Presence(Some(false)))
 			.unwrap();
 		state
 			.apply_notification_preferences(n::Event::Settings {
-				entries: vec![n::Setting {
-					overrides_known: true,
-					mute_until: None,
-					channel_mute_until: vec![],
-					flags: Some(0),
-					channel_flags: vec![],
-					guild: None,
-					muted: Some(false),
-					suppress_everyone: Some(false),
-					suppress_roles: Some(false),
-					hide_muted_channels: None,
-					level: Some(0),
-					channels: vec![(channel, Some(true), Some(0))],
-				}],
+				entries: vec![notification_setting(
+					None,
+					0,
+					vec![(channel, Some(true), Some(0))],
+				)],
 				replace: true,
 			})
 			.unwrap();
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(message(1005, channel)),
-		});
+		apply_event(&mut state, Event::Message(message(1005, channel)));
 		assert!(state.take_notification().is_none());
 		state
 			.apply_notification_preferences(n::Event::Settings {
-				entries: vec![n::Setting {
-					overrides_known: true,
-					mute_until: None,
-					channel_mute_until: vec![],
-					flags: Some(0),
-					channel_flags: vec![],
-					guild: None,
-					muted: Some(false),
-					suppress_everyone: Some(false),
-					suppress_roles: Some(false),
-					hide_muted_channels: None,
-					level: Some(0),
-					channels: vec![],
-				}],
+				entries: vec![notification_setting(None, 0, vec![])],
 				replace: true,
 			})
 			.unwrap();
 		for id in (1007..11007).step_by(2) {
-			state.apply(Envelope {
-				generation: state.generation,
-				event: Event::Message(message(id, channel)),
-			});
+			apply_event(&mut state, Event::Message(message(id, channel)));
 		}
 		assert_eq!(state.unread_count(channel), 4096);
 		let mut count = 0;
@@ -2070,15 +1712,9 @@ mod tests {
 			count += 1;
 		}
 		assert_eq!(count, 32);
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(message(1007, channel)),
-		});
+		apply_event(&mut state, Event::Message(message(1007, channel)));
 		assert!(state.take_notification().is_none());
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(message(11009, channel)),
-		});
+		apply_event(&mut state, Event::Message(message(11009, channel)));
 		state.logout();
 		assert!(state.take_notification().is_none());
 		assert_eq!(state.unread_count(channel), 0);
@@ -2090,15 +1726,7 @@ mod tests {
 		let page = || SearchPage {
 			hits: [480, 499]
 				.into_iter()
-				.map(|id| SearchHit {
-					id: Id(id),
-					channel: Id(20),
-					author: crate::message(1, Id(20)).author,
-					mentions: vec![],
-					excerpt: "pin".into(),
-					attachments: vec![],
-					embeds: vec![],
-				})
+				.map(|id| search_hit(id, "pin"))
 				.collect(),
 			total: 0,
 			partial: true,
@@ -2223,15 +1851,7 @@ mod tests {
 		let mut state = demo_state();
 		let page = |id, total| {
 			Outcome::Page(SearchPage {
-				hits: vec![SearchHit {
-					id: Id(id),
-					channel: Id(20),
-					author: crate::message(1, Id(20)).author,
-					mentions: vec![],
-					excerpt: "synthetic match".into(),
-					attachments: vec![],
-					embeds: vec![],
-				}],
+				hits: vec![search_hit(id, "synthetic match")],
 				total,
 				partial: false,
 				pin_cursor: None,
@@ -2338,15 +1958,7 @@ mod tests {
 		let mut state = demo_state();
 		let page = || {
 			Outcome::Page(SearchPage {
-				hits: vec![SearchHit {
-					id: Id(499),
-					channel: Id(20),
-					author: crate::message(1, Id(20)).author,
-					mentions: vec![],
-					excerpt: "index text".into(),
-					attachments: vec![],
-					embeds: vec![],
-				}],
+				hits: vec![search_hit(499, "index text")],
 				total: 50,
 				partial: false,
 				pin_cursor: None,
@@ -2405,13 +2017,13 @@ mod tests {
 		else {
 			panic!()
 		};
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Delete {
+		apply_event(
+			&mut state,
+			Event::Delete {
 				channel: Id(20),
 				id: Id(499),
 			},
-		});
+		);
 		state.apply_search(Id(20), request, Ok(page()));
 		assert!(state.search.is_none());
 		let Command::Search { request, .. } = state.request_search("fifth".into(), None).unwrap()
@@ -2435,10 +2047,7 @@ mod tests {
 				.unwrap()
 				.contains("indexing")
 		);
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Disconnected,
-		});
+		apply_event(&mut state, Event::Disconnected);
 		assert!(state.search.is_none());
 		assert!(state.request_search("offline".into(), None).is_none());
 		state.logout();
@@ -2544,10 +2153,7 @@ mod tests {
 		let Command::MarkRead { request, .. } = state.prepare_mark_read(Id(600)).unwrap() else {
 			panic!()
 		};
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Disconnected,
-		});
+		apply_event(&mut state, Event::Disconnected);
 		state
 			.apply_read_state(R::Result {
 				channel,
@@ -2598,13 +2204,13 @@ mod tests {
 			})
 			.unwrap();
 		assert_eq!(state.unread(channel), Some(false));
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::RecipientRemoved {
+		apply_event(
+			&mut state,
+			Event::RecipientRemoved {
 				channel,
 				user: Id(1),
 			},
-		});
+		);
 		assert_eq!(state.read_marker(channel), None);
 		assert!(
 			state
@@ -2645,18 +2251,34 @@ mod tests {
 		};
 		let mut m = message(900, Id(20));
 		m.nonce = Some(nonce.clone());
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::Message(m.clone()),
-		});
-		state.apply(Envelope {
-			generation: state.generation,
-			event: Event::SendResult {
+		apply_event(&mut state, Event::Message(m.clone()));
+		apply_event(
+			&mut state,
+			Event::SendResult {
 				nonce,
 				result: Ok(m),
 			},
-		});
+		);
 		assert_eq!(state.timeline.iter().filter(|m| m.id == Id(900)).count(), 1);
 		assert!(state.pending.is_empty());
+	}
+	#[test]
+	fn voice_demo_state_has_unique_channel_ids() {
+		let state = voice_demo_state();
+		let mut seen = std::collections::HashSet::new();
+		for channel in &state.channels {
+			assert!(
+				seen.insert(channel.id),
+				"duplicate channel id {:?} in voice_demo_state ({:?})",
+				channel.id,
+				channel.name
+			);
+		}
+		let forum = state
+			.channels
+			.iter()
+			.find(|channel| channel.id == Id(26))
+			.expect("forum channel Id(26) must remain present");
+		assert_eq!(forum.kind, 15);
 	}
 }

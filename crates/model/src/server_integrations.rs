@@ -135,10 +135,10 @@ impl Snapshot {
 		size_of::<Self>()
 			+ self.integrations.as_ref().map_or(0, |items| {
 				items.iter().map(Integration::bytes).sum::<usize>()
-					+ items.capacity().saturating_sub(items.len()) * size_of::<Integration>()
+					+ crate::validation::vec_spare_bytes(items)
 			}) + self.webhooks.as_ref().map_or(0, |items| {
 			items.iter().map(Webhook::bytes).sum::<usize>()
-				+ items.capacity().saturating_sub(items.len()) * size_of::<Webhook>()
+				+ crate::validation::vec_spare_bytes(items)
 		})
 	}
 	pub fn valid(&self) -> bool {
@@ -260,25 +260,21 @@ impl Action {
 	}
 }
 pub fn valid_webhook_name(name: &str) -> bool {
-	if name.len() > 320 {
+	if !crate::validation::valid_text_chars(name, 80, false) || name.trim().is_empty() {
 		return false;
 	}
 	let lower = name.to_ascii_lowercase();
-	!name.trim().is_empty()
-		&& name.chars().count() <= 80
-		&& !name.chars().any(char::is_control)
-		&& !lower.contains("discord")
-		&& !lower.contains("clyde")
+	!lower.contains("discord") && !lower.contains("clyde")
 }
 fn string_bytes(value: &Option<String>) -> usize {
-	value.as_ref().map_or(0, String::capacity)
+	crate::validation::opt_str_capacity(value)
 }
 fn text(value: &str, limit: usize) -> bool {
-	value.len() <= limit && !value.chars().any(char::is_control)
+	crate::validation::valid_text_bytes(value, limit)
 }
 fn user_valid(user: &Option<User>) -> bool {
 	user.as_ref()
-		.is_none_or(|user| user.id.0 != 0 && user.heap_bytes() <= 1024)
+		.is_none_or(|user| user.id.is_valid() && user.heap_bytes() <= 1024)
 }
 
 /// A one-shot clipboard handoff; never serialized, cloned or included in metadata.
@@ -290,14 +286,10 @@ pub struct WebhookUrl {
 }
 impl WebhookUrl {
 	pub fn new(guild: Id, webhook: Id, channel: Id, token: &str) -> Option<Self> {
-		if guild.0 == 0
-			|| webhook.0 == 0
-			|| channel.0 == 0
-			|| token.is_empty()
-			|| token.len() > 256
-			|| !token
-				.bytes()
-				.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+		if !guild.is_valid()
+			|| !webhook.is_valid()
+			|| !channel.is_valid()
+			|| !crate::validation::valid_ascii_slug(token, 1, 256)
 		{
 			return None;
 		}

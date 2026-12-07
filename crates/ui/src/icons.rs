@@ -524,12 +524,20 @@ pub(crate) fn button_immediate(ui: &mut egui::Ui, icon: Icon, size: f32, label: 
 }
 
 pub(crate) fn immediate_tooltip(response: Response, label: &str) -> Response {
+	immediate_tooltip_with(response, || label.to_owned())
+}
+
+pub(crate) fn immediate_tooltip_with(
+	response: Response,
+	label: impl FnOnce() -> String,
+) -> Response {
 	if (response.hovered() || response.has_focus())
 		&& !response.ctx.input(|input| input.pointer.any_down())
 		&& !egui::Popup::is_any_open(&response.ctx)
 	{
+		let text = label();
 		egui::Tooltip::for_widget(&response).show(|ui| {
-			ui.label(label);
+			ui.label(&text);
 		});
 	}
 	response
@@ -542,55 +550,41 @@ fn button_with_tooltip(
 	label: &str,
 	immediate: bool,
 ) -> Response {
-	let label = crate::i18n::translate_if_key(label);
-	let colors = design::palette(ui);
-	let hit_size = size.max(MIN_BUTTON_SIZE);
-	let (rect, response) = ui.allocate_exact_size(Vec2::splat(hit_size), Sense::click());
-	if response.hovered() || response.has_focus() {
-		ui.painter().rect_filled(rect, 6, colors.hover);
-	}
-	let color = if !ui.is_enabled() {
-		colors.muted.gamma_multiply(0.5)
-	} else if icon == Icon::Trash {
-		colors
-			.danger
-			.gamma_multiply(if response.hovered() || response.has_focus() {
-				1.0
-			} else {
-				0.8
-			})
-	} else if response.hovered() || response.has_focus() {
-		colors.text_strong
-	} else {
-		colors.muted
-	};
-	paint(
-		ui.painter(),
-		icon,
-		Rect::from_center_size(rect.center(), Vec2::splat(button_glyph_size(size))),
-		color,
-	);
-	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
-	if immediate {
-		immediate_tooltip(response, &label)
-	} else {
-		response.on_hover_text(&label)
-	}
+	icon_control(ui, icon, size, None, label, immediate)
 }
 
 /// Toggleable variant: `active` keeps the icon in the strong text colour.
 pub fn toggle(ui: &mut egui::Ui, icon: Icon, size: f32, active: bool, label: &str) -> Response {
-	let label = crate::i18n::translate_if_key(label);
+	icon_control(ui, icon, size, Some(active), label, false)
+}
+
+fn icon_control(
+	ui: &mut egui::Ui,
+	icon: Icon,
+	size: f32,
+	selected: Option<bool>,
+	label: &str,
+	immediate: bool,
+) -> Response {
 	let colors = design::palette(ui);
 	let hit_size = size.max(MIN_BUTTON_SIZE);
 	let (rect, response) = ui.allocate_exact_size(Vec2::splat(hit_size), Sense::click());
-	if response.hovered() || response.has_focus() {
+	let hot = response.hovered() || response.has_focus();
+	if hot {
 		ui.painter().rect_filled(rect, 6, colors.hover);
 	}
-	let color = if active || response.hovered() || response.has_focus() {
-		colors.text_strong
-	} else {
-		colors.muted
+	let color = match selected {
+		Some(active) => {
+			if active || hot {
+				colors.text_strong
+			} else {
+				colors.muted
+			}
+		}
+		None if !ui.is_enabled() => colors.muted.gamma_multiply(0.5),
+		None if icon == Icon::Trash => colors.danger.gamma_multiply(if hot { 1.0 } else { 0.8 }),
+		None if hot => colors.text_strong,
+		None => colors.muted,
 	};
 	paint(
 		ui.painter(),
@@ -599,9 +593,19 @@ pub fn toggle(ui: &mut egui::Ui, icon: Icon, size: f32, active: bool, label: &st
 		color,
 	);
 	response.widget_info(|| {
-		egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, &label)
+		let translated = crate::i18n::translate_if_key(label);
+		match selected {
+			Some(active) => {
+				egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, &translated)
+			}
+			None => egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &translated),
+		}
 	});
-	response.on_hover_text(&label)
+	if immediate {
+		immediate_tooltip_with(response, || crate::i18n::translate_if_key(label))
+	} else {
+		design::LazyHover::on_hover_text_with(response, || crate::i18n::translate_if_key(label))
+	}
 }
 
 /// Inline glyph used beside labels (channel kinds, section headers).

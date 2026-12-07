@@ -170,9 +170,14 @@ impl State {
 	}
 
 	pub fn request_post_summaries(&mut self, channels: Vec<Id>) -> Option<Command> {
+		let new_entries = channels
+			.iter()
+			.filter(|channel| !self.posts.summaries.contains_key(channel))
+			.count();
 		if self.posts.summary_pending.is_some()
 			|| channels.is_empty()
 			|| channels.len() > SUMMARY_BATCH
+			|| self.posts.summaries.len().saturating_add(new_entries) > model::forum::MAX_POSTS
 			|| channels.iter().enumerate().any(|(i, channel)| {
 				channels[..i].contains(channel) || !self.needs_post_summary(*channel)
 			}) {
@@ -249,7 +254,7 @@ impl State {
 			.iter()
 			.filter(|c| c.parent_id == Some(parent) && matches!(c.kind, 11 | 12))
 			.collect();
-		posts.sort_by_key(|c| std::cmp::Reverse(c.last_message.unwrap_or(c.id)));
+		posts.sort_by_key(|c| std::cmp::Reverse((c.last_message.unwrap_or(c.id), c.id)));
 		posts
 	}
 
@@ -509,11 +514,13 @@ impl State {
 				if existing.parent_id == Some(parent) && existing.guild == Some(guild) {
 					let tag_bytes =
 						|channel: &Channel| channel.tags.as_ref().map_or(0, |tags| tags.bytes());
-					let bytes =
-						self.navigation_bytes() - existing.name.capacity() - tag_bytes(existing)
-							+ post.name.capacity()
-							+ tag_bytes(&post);
-					if bytes + self.permissions.bytes() > model::account::MAX_BYTES {
+					let bytes = self
+						.navigation_bytes()
+						.saturating_sub(existing.name.capacity())
+						.saturating_sub(tag_bytes(existing))
+						.saturating_add(post.name.capacity())
+						.saturating_add(tag_bytes(&post));
+					if bytes.saturating_add(self.permissions.bytes()) > model::account::MAX_BYTES {
 						self.posts.error = Some("Posts exceed the navigation budget");
 						self.posts.more = false;
 						return;
@@ -665,8 +672,11 @@ impl State {
 			}
 			let tag_bytes =
 				|channel: &Channel| channel.tags.as_ref().map_or(0, |tags| tags.bytes());
-			let bytes = self.navigation_bytes() - tag_bytes(existing) + tag_bytes(&post);
-			if bytes + self.permissions.bytes() > model::account::MAX_BYTES {
+			let bytes = self
+				.navigation_bytes()
+				.saturating_sub(tag_bytes(existing))
+				.saturating_add(tag_bytes(&post));
+			if bytes.saturating_add(self.permissions.bytes()) > model::account::MAX_BYTES {
 				self.posting.error = Some("Post exceeds the navigation budget");
 				return;
 			}

@@ -120,9 +120,11 @@ impl PermissionsUi {
 						egui::ScrollArea::vertical()
 							.max_height(210.0)
 							.show(ui, |ui| {
+								let mut any_match = false;
 								for role in roles.iter().filter(|r| {
 									query.is_empty() || r.name.to_lowercase().contains(&query)
 								}) {
+									any_match = true;
 									if ui
 										.selectable_label(
 											false,
@@ -143,6 +145,7 @@ impl PermissionsUi {
 									}
 								}
 								// ponytail: suggestions use the loaded member window; add service search when broader discovery is needed.
+								let mut seen_users = std::collections::HashSet::new();
 								for user in state
 									.members
 									.iter()
@@ -156,44 +159,66 @@ impl PermissionsUi {
 									.map(|m| &m.user)
 									.chain(state.user.iter())
 								{
-									if (query.is_empty()
-										|| user.name.to_lowercase().contains(&query))
-										&& ui
+									if !seen_users.insert(user.id) {
+										continue;
+									}
+									if query.is_empty() || user.name.to_lowercase().contains(&query)
+									{
+										any_match = true;
+										if ui
 											.selectable_label(
 												false,
 												format!("{member_prefix}: {}", user.name),
 											)
 											.clicked()
-									{
-										self.add(rows, (1, user.id));
-										ui.close();
+										{
+											self.add(rows, (1, user.id));
+											ui.close();
+										}
 									}
+								}
+								if !any_match {
+									ui.weak(crate::i18n::translate(
+										"extensions-ui-settings-no-matches",
+									));
 								}
 							});
 						ui.separator();
 						let label = dialog::label(ui, "channel-permissions-targets-member-id");
-						ui.add(
-							egui::TextEdit::singleline(&mut self.member_id)
-								.align(egui::Align2::LEFT_CENTER)
-								.char_limit(20)
-								.desired_width(f32::INFINITY),
-						)
-						.labelled_by(label.id);
-						let id = self.member_id.parse::<u64>().ok().filter(|id| {
+						let member_input = ui
+							.add(
+								egui::TextEdit::singleline(&mut self.member_id)
+									.align(egui::Align2::LEFT_CENTER)
+									.char_limit(20)
+									.desired_width(f32::INFINITY),
+							)
+							.labelled_by(label.id);
+						let trimmed = self.member_id.trim();
+						let id = trimmed.parse::<u64>().ok().filter(|id| {
 							*id != 0
 								&& Id(*id) != guild && !roles.iter().any(|r| r.id == Id(*id))
 								&& !rows.iter().any(|o| o.id == Id(*id) && o.kind != 1)
 						});
-						if ui
+						if !trimmed.is_empty() && id.is_none() {
+							ui.colored_label(
+								design::palette(ui).danger,
+								"Enter a valid numeric member ID.",
+							);
+						}
+						let enter = member_input.lost_focus()
+							&& ui.input(|i| i.key_pressed(egui::Key::Enter));
+						let clicked = ui
 							.add_enabled(
 								id.is_some(),
 								egui::Button::new(crate::i18n::translate(
 									"channel-permissions-targets-add-member",
 								)),
 							)
-							.clicked()
+							.clicked();
+						if let Some(member_id) = id
+							&& (clicked || enter)
 						{
-							self.add(rows, (1, Id(id.unwrap())));
+							self.add(rows, (1, Id(member_id)));
 							self.member_id.clear();
 							ui.close();
 						}

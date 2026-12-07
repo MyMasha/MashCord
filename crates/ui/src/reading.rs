@@ -145,8 +145,10 @@ impl MessagingUi {
 				&mut value.show_members_dms,
 			);
 		});
+		let was_minimal = self.minimal_mode;
+		let was_voice_mode = self.voice_mode;
+		let was_server_columns = self.effective_server_columns();
 		design::group(ui, "Layout & Visual Modes", |ui| {
-			let was_minimal = self.minimal_mode;
 			design::switch(
 				ui,
 				"Minimal Mode",
@@ -222,6 +224,20 @@ impl MessagingUi {
 			self.server_columns = model::DEFAULT_SERVER_COLUMNS;
 			self.custom_folder_icons.clear();
 			self.reading_save_requested = true;
+		}
+		if self.minimal_mode != was_minimal || reset {
+			power_next.set_enabled(model::PowerModuleId::MinimalMode, self.minimal_mode);
+		}
+		if self.voice_mode != was_voice_mode || reset {
+			power_next.set_enabled(model::PowerModuleId::VoiceMode, self.voice_mode);
+		}
+		let next_server_columns = self.effective_server_columns();
+		if next_server_columns != was_server_columns || reset {
+			power_next.set_enabled(
+				model::PowerModuleId::ServerColumns,
+				next_server_columns > model::DEFAULT_SERVER_COLUMNS,
+			);
+			power_next.server_columns = next_server_columns;
 		}
 		power_next.sanitize();
 		if power_next != *self.power_modules {
@@ -876,6 +892,107 @@ mod tests {
 		assert!(
 			!view.voice_mode,
 			"clicking Exit Voice Mode pill must disable Voice Mode and restore sidebars"
+		);
+	}
+
+	#[test]
+	fn appearance_layout_changes_sync_back_to_power_modules_config() {
+		fn labels(shape: &egui::Shape, found: &mut Vec<(String, egui::Rect)>) {
+			match shape {
+				egui::Shape::Text(text) => found.push((
+					text.galley.job.text.clone(),
+					text.galley.rect.translate(text.pos.to_vec2()),
+				)),
+				egui::Shape::Vec(shapes) => {
+					for shape in shapes {
+						labels(shape, found);
+					}
+				}
+				_ => {}
+			}
+		}
+
+		crate::i18n::set_current(crate::i18n::Language::English);
+		let ctx = egui::Context::default();
+		let mut view = MessagingUi::default();
+		view.set_power_module_enabled(model::PowerModuleId::MinimalMode, true);
+		assert!(view.minimal_mode);
+		assert!(
+			view.power_modules()
+				.is_enabled(model::PowerModuleId::MinimalMode)
+		);
+
+		let run_settings = |view: &mut MessagingUi, events: Vec<egui::Event>| {
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(520.0, 1400.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| view.layout_settings(ui, false),
+			);
+			let mut found = Vec::new();
+			for shape in &output.shapes {
+				labels(&shape.shape, &mut found);
+			}
+			output.drop_without_applying_deltas();
+			found
+		};
+
+		let click_label = |view: &mut MessagingUi, title: &str| {
+			let found = run_settings(view, vec![]);
+			let target = found
+				.iter()
+				.find(|(text, _)| text == title)
+				.unwrap_or_else(|| panic!("expected Appearance control '{title}'"))
+				.1
+				.center();
+			for pressed in [true, false] {
+				run_settings(
+					view,
+					vec![
+						egui::Event::PointerMoved(target),
+						egui::Event::PointerButton {
+							pos: target,
+							button: egui::PointerButton::Primary,
+							pressed,
+							modifiers: egui::Modifiers::NONE,
+						},
+					],
+				);
+			}
+		};
+
+		// Turning off Minimal Mode in Appearance must also update PowerModulesConfig.
+		click_label(&mut view, "Minimal Mode");
+		assert!(!view.minimal_mode);
+		assert!(
+			!view
+				.power_modules()
+				.is_enabled(model::PowerModuleId::MinimalMode),
+			"toggling Minimal Mode off in Appearance must sync back to PowerModulesConfig"
+		);
+
+		let mut restored = MessagingUi::default();
+		restored.set_power_modules(view.power_modules().clone());
+		assert!(
+			!restored.minimal_mode,
+			"restoring persisted PowerModulesConfig must keep minimal_mode disabled"
+		);
+
+		// Re-enabling MinimalMode then clicking Reset layout must also clear it in PowerModulesConfig.
+		view.set_power_module_enabled(model::PowerModuleId::MinimalMode, true);
+		assert!(view.minimal_mode);
+		click_label(&mut view, "Reset layout");
+		assert!(!view.minimal_mode);
+		assert!(
+			!view
+				.power_modules()
+				.is_enabled(model::PowerModuleId::MinimalMode),
+			"Reset layout must clear MinimalMode in PowerModulesConfig"
 		);
 	}
 }

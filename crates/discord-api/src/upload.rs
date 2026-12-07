@@ -274,8 +274,17 @@ impl Source {
 		if !self.matches(&metadata) {
 			return None;
 		}
-		let bytes = tokio::fs::read(&self.path).await.ok()?;
-		(bytes.len() as u64 == self.size).then(|| bytes.into())
+		let file = File::open(&self.path).await.ok()?;
+		if !self.matches(&file.metadata().await.ok()?) {
+			return None;
+		}
+		let mut bytes = Vec::with_capacity(self.size.min(64 * 1024) as usize);
+		file.take(self.size.saturating_add(1))
+			.read_to_end(&mut bytes)
+			.await
+			.ok()?;
+		let after = tokio::fs::symlink_metadata(&self.path).await.ok()?;
+		(self.matches(&after) && bytes.len() as u64 == self.size).then(|| bytes.into())
 	}
 	fn matches(&self, metadata: &std::fs::Metadata) -> bool {
 		metadata.is_file()
@@ -453,16 +462,32 @@ impl DiscordApi {
 				tags,
 				request,
 				..
-			} => (
-				parent,
-				content,
-				Destination::Post {
-					guild,
-					title,
-					tags,
-					request,
-				},
-			),
+			} => {
+				let trimmed = title.trim();
+				if parent.0 == 0
+					|| guild.0 == 0 || trimmed.is_empty()
+					|| title.chars().count() > client_core::forum::MAX_TITLE
+					|| tags.len() > model::forum::MAX_APPLIED_TAGS
+				{
+					let failure = Failure::ProtocolAt("Invalid forum post; no file was uploaded");
+					progress.send_replace(Status::Failed(failure.label()));
+					return Event::PostCreated {
+						parent,
+						request,
+						result: Err(failure),
+					};
+				}
+				(
+					parent,
+					content,
+					Destination::Post {
+						guild,
+						title,
+						tags,
+						request,
+					},
+				)
+			}
 			_ => {
 				progress.send_replace(Status::Failed("Invalid upload request"));
 				return Event::Failure(Failure::ProtocolAt("Invalid upload request"));
@@ -775,14 +800,14 @@ impl DiscordApi {
 		{
 			return Err(Failure::ProtocolAt("Upload response exceeded its limit"));
 		}
-		let mut received = 0;
+		let mut received = 0usize;
 		let mut body = std::pin::pin!(response.bytes_stream());
 		while let Some(chunk) = futures_util::StreamExt::next(&mut body)
 			.await
 			.transpose()
 			.map_err(|_| Failure::Network)?
 		{
-			received += chunk.len();
+			received = received.saturating_add(chunk.len());
 			if received > MAX_RESPONSE {
 				return Err(Failure::ProtocolAt("Upload response exceeded its limit"));
 			}
@@ -1532,5 +1557,90 @@ mod tests {
 		})
 		.await
 		.unwrap();
+	}
+
+	#[tokio::test]
+	async fn invalid_create_post_title_rejected_before_uploading_files() {
+		use std::sync::atomic::AtomicBool;
+		let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let storage = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = api();
+		api.base = format!("http://{}", api_listener.local_addr().unwrap());
+		api.upload_origin = Some(storage.local_addr().unwrap());
+		let upload_url = format!("http://{}/signed", storage.local_addr().unwrap());
+		let hit_attachments = Arc::new(AtomicBool::new(false));
+		let hit_storage = Arc::new(AtomicBool::new(false));
+		let server = tokio::spawn({
+			let hit_attachments = hit_attachments.clone();
+			let hit_storage = hit_storage.clone();
+			async move {
+				if let Ok((mut socket, _)) = api_listener.accept().await {
+					hit_attachments.store(true, Ordering::SeqCst);
+					let (_head, _bytes) = request(&mut socket).await;
+					respond(
+						&mut socket,
+						"200 OK",
+						&serde_json::json!({
+							"attachments": [{
+								"id": 0,
+								"upload_url": upload_url,
+								"upload_filename": "synthetic-upload/0/pasted-image.png",
+							}]
+						})
+						.to_string(),
+					)
+					.await;
+				}
+				if let Ok((mut socket, _)) = storage.accept().await {
+					hit_storage.store(true, Ordering::SeqCst);
+					let (_head, _bytes) = request(&mut socket).await;
+					respond(&mut socket, "200 OK", "").await;
+				}
+			}
+		});
+		let source = Source::pasted_png(vec![1, 2, 3]).unwrap();
+		let (progress, status) = watch::channel(Status::Preparing);
+		let (_cancel, cancelled) = watch::channel(false);
+		let event = tokio::time::timeout(
+			Duration::from_secs(5),
+			api.upload_messages(
+				Command::CreatePost {
+					parent: model::Id(1),
+					guild: model::Id(2),
+					title: "   ".into(),
+					content: "Body".into(),
+					tags: vec![],
+					attachments: vec![source.filename().into()],
+					request: 9,
+				},
+				vec![source],
+				progress,
+				cancelled,
+				None,
+			),
+		)
+		.await
+		.unwrap();
+		server.abort();
+		assert!(
+			matches!(
+				event,
+				Event::PostCreated {
+					parent: model::Id(1),
+					request: 9,
+					result: Err(_),
+				}
+			),
+			"invalid forum post title must fail as PostCreated"
+		);
+		assert!(matches!(*status.borrow(), Status::Failed(_)));
+		assert!(
+			!hit_attachments.load(Ordering::SeqCst),
+			"invalid post title must be rejected before calling /attachments"
+		);
+		assert!(
+			!hit_storage.load(Ordering::SeqCst),
+			"invalid post title must be rejected before PUTting to storage"
+		);
 	}
 }

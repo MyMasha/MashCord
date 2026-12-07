@@ -104,7 +104,7 @@ impl RosterEntry {
 			+ self
 				.member
 				.as_ref()
-				.map_or(0, |m| m.bytes() - size_of::<Member>())
+				.map_or(0, |m| m.bytes().saturating_sub(size_of::<Member>()))
 	}
 }
 
@@ -155,6 +155,14 @@ impl Call {
 	}
 	pub fn primary_watched(&self) -> Option<Id> {
 		self.watching.last().copied()
+	}
+	fn fail(&mut self, reason: &'static str) {
+		self.phase = Phase::Failed;
+		self.camera = false;
+		self.watching.clear();
+		self.reconnecting = None;
+		self.error.get_or_insert(reason);
+		self.participants.clear();
 	}
 }
 /// Applies one local mute (`deafen == false`) or deafen toggle to the latest `(muted, deafened)`.
@@ -1298,12 +1306,7 @@ impl ClientState {
 					&& call.request == request
 				{
 					self.voice.outgoing = None;
-					call.phase = Phase::Failed;
-					call.camera = false;
-					call.watching.clear();
-					call.reconnecting = None;
-					call.error.get_or_insert(message);
-					call.participants.clear();
+					call.fail(message);
 				}
 			}
 			Event::SessionConfirmed { .. }
@@ -1342,13 +1345,16 @@ impl ClientState {
 		let _ = self.remove_roster_entry(entry.guild, entry.participant.user);
 		let bytes = self.voice.roster_bytes();
 		let entry_bytes = entry.bytes();
-		if self.voice.roster.len() >= MAX_ROSTER || bytes + entry_bytes > MAX_ROSTER_BYTES {
+		if self.voice.roster.len() >= MAX_ROSTER
+			|| bytes.saturating_add(entry_bytes) > MAX_ROSTER_BYTES
+		{
 			self.disconnect_voice("Voice roster exceeds safe capacity; reconnect to refresh");
 			self.status = "Voice roster exceeds safe capacity; reconnect to refresh";
 			return false;
 		}
 		self.voice.roster.push(entry);
-		self.voice.set_roster_bytes(bytes + entry_bytes);
+		self.voice
+			.set_roster_bytes(bytes.saturating_add(entry_bytes));
 		true
 	}
 	fn refresh_voice_participants(&mut self) {
@@ -1440,12 +1446,7 @@ impl ClientState {
 		self.voice.preview = None;
 		self.voice.incoming = None;
 		if let Some(call) = &mut self.voice.active {
-			call.phase = Phase::Failed;
-			call.camera = false;
-			call.watching.clear();
-			call.reconnecting = None;
-			call.error.get_or_insert(reason);
-			call.participants.clear();
+			call.fail(reason);
 		}
 	}
 }

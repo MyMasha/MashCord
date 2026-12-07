@@ -65,26 +65,31 @@ pub struct MessageLoggerModal {
 	pub query: String,
 	pub kind: LogKindFilter,
 	pub scope: LogScopeFilter,
+	confirm_clear: bool,
 }
 
 impl MessageLoggerModal {
 	pub fn open_all(&mut self) {
 		self.open = true;
 		self.scope = LogScopeFilter::All;
+		self.confirm_clear = false;
 	}
 
 	pub fn open_for_guild(&mut self, guild_id: Id) {
 		self.open = true;
 		self.scope = LogScopeFilter::Guild(guild_id);
+		self.confirm_clear = false;
 	}
 
 	pub fn open_for_channel(&mut self, channel_id: Id) {
 		self.open = true;
 		self.scope = LogScopeFilter::Channel(channel_id);
+		self.confirm_clear = false;
 	}
 
 	pub fn close(&mut self) {
 		self.open = false;
+		self.confirm_clear = false;
 	}
 
 	/// Returns matching log entries, newest first.
@@ -164,6 +169,7 @@ impl MessageLoggerModal {
 
 		let mut action = None;
 		let mut close_clicked = false;
+		let had_confirm = self.confirm_clear;
 
 		let response = dialog::Dialog::new("message-logger-modal", "Message Logs")
 			.icon(icons::Icon::FileText)
@@ -242,6 +248,19 @@ impl MessageLoggerModal {
 							)
 						};
 						design::empty_state(ui, icons::Icon::FileText, heading, body);
+						if total_entries > 0
+							&& (!self.query.is_empty()
+								|| self.kind != LogKindFilter::All
+								|| self.scope != LogScopeFilter::All)
+						{
+							ui.vertical_centered(|ui| {
+								if filter_pill(ui, "Reset filters", false, colors).clicked() {
+									self.query.clear();
+									self.kind = LogKindFilter::All;
+									self.scope = LogScopeFilter::All;
+								}
+							});
+						}
 						return;
 					}
 
@@ -266,16 +285,39 @@ impl MessageLoggerModal {
 						.inner
 						.clicked()
 					{
-						action = Some(ModalAction::ClearAll);
+						self.confirm_clear = true;
 					}
 				});
 			});
 
-		if response.close || close_clicked {
+		if self.confirm_clear {
+			match dialog::Confirm::new(
+				"message-logger-clear-confirm",
+				"Clear all message logs?",
+				"All captured deleted messages, edits, and ghost pings will be permanently removed. This cannot be undone.",
+			)
+			.confirm_label("Clear logs")
+			.danger()
+			.show(ctx)
+			{
+				Some(dialog::Choice::Confirmed) => {
+					self.confirm_clear = false;
+					action = Some(ModalAction::ClearAll);
+				}
+				Some(dialog::Choice::Cancelled) => {
+					self.confirm_clear = false;
+				}
+				None => {}
+			}
+		}
+
+		if (response.close && !had_confirm && !self.confirm_clear) || close_clicked {
 			self.open = false;
+			self.confirm_clear = false;
 		}
 		if matches!(action, Some(ModalAction::Jump { .. })) {
 			self.open = false;
+			self.confirm_clear = false;
 		}
 		action
 	}
@@ -325,7 +367,7 @@ impl MessageLoggerModal {
 				}
 			}
 			if !logged_guilds.is_empty() || !logged_channels.is_empty() {
-				egui::ComboBox::from_id_salt("message-logger-scope-picker")
+				design::Select::from_id_salt("message-logger-scope-picker")
 					.selected_text(current_label)
 					.width(210.0)
 					.show_ui(ui, |ui| {
@@ -729,18 +771,21 @@ mod tests {
 		let mut modal = MessageLoggerModal::default();
 		modal.open_all();
 
-		let run_frame = |modal: &mut MessageLoggerModal, state: &State, input: egui::RawInput| {
+		let run_frame = |modal: &mut MessageLoggerModal,
+		                 state: &State,
+		                 input: egui::RawInput,
+		                 target_label: &str| {
 			let mut action = None;
-			let mut clear_rect = None;
+			let mut button_rect = None;
 			let mut output = ctx.run_ui(input, |ui| {
 				action = modal.show(ui.ctx(), state, false);
 			});
 			if let Some(update) = output.platform_output.accesskit_update.as_ref() {
 				for (_, node) in &update.nodes {
-					if node.label() == Some("Clear All Logs")
+					if node.label() == Some(target_label)
 						&& let Some(bounds) = node.bounds()
 					{
-						clear_rect = Some(egui::Rect::from_min_max(
+						button_rect = Some(egui::Rect::from_min_max(
 							egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
 							egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
 						));
@@ -748,7 +793,7 @@ mod tests {
 				}
 			}
 			output.textures_delta.clear();
-			(action, clear_rect)
+			(action, button_rect)
 		};
 
 		// All filter shows all 3 entries (newest first).
@@ -806,39 +851,123 @@ mod tests {
 		assert_eq!(modal.filtered_entries(&state).len(), 1);
 		modal.scope = LogScopeFilter::All;
 
-		// Headless egui pass renders Clear All Logs with >= 24px hitbox and triggers ClearAll on click.
+		// Headless egui pass renders Clear All Logs with >= 24px hitbox and requires confirmation before clearing.
 		ctx.enable_accesskit();
-		let mut base = egui::RawInput {
+		let base = egui::RawInput {
 			screen_rect: Some(egui::Rect::from_min_size(
 				egui::Pos2::ZERO,
 				egui::vec2(1024.0, 768.0),
 			)),
 			..Default::default()
 		};
-		let _ = run_frame(&mut modal, &state, base.clone());
-		let (_, clear_rect) = run_frame(&mut modal, &state, base.clone());
+		let click = |center: egui::Pos2| {
+			let mut input = base.clone();
+			input.events = vec![
+				egui::Event::PointerMoved(center),
+				egui::Event::PointerButton {
+					pos: center,
+					button: egui::PointerButton::Primary,
+					pressed: true,
+					modifiers: egui::Modifiers::NONE,
+				},
+				egui::Event::PointerButton {
+					pos: center,
+					button: egui::PointerButton::Primary,
+					pressed: false,
+					modifiers: egui::Modifiers::NONE,
+				},
+			];
+			input
+		};
+		let _ = run_frame(&mut modal, &state, base.clone(), "Clear All Logs");
+		let (_, clear_rect) = run_frame(&mut modal, &state, base.clone(), "Clear All Logs");
 		let rect = clear_rect.expect("Clear All Logs button should be rendered");
 		assert!(rect.height() >= 24.0, "button hitbox must be >= 24px tall");
 
-		let center = rect.center();
-		base.events = vec![
-			egui::Event::PointerMoved(center),
-			egui::Event::PointerButton {
-				pos: center,
-				button: egui::PointerButton::Primary,
-				pressed: true,
-				modifiers: egui::Modifiers::NONE,
-			},
-			egui::Event::PointerButton {
-				pos: center,
-				button: egui::PointerButton::Primary,
-				pressed: false,
-				modifiers: egui::Modifiers::NONE,
-			},
-		];
-		let (action, _) = run_frame(&mut modal, &state, base);
+		// First click opens the confirmation dialog instead of wiping immediately.
+		let (action, _) = run_frame(&mut modal, &state, click(rect.center()), "Clear All Logs");
+		assert_eq!(action, None);
+		assert!(modal.confirm_clear);
+
+		// Escape cancels only the confirmation dialog, keeping Message Logs open.
+		let _ = run_frame(&mut modal, &state, base.clone(), "Clear logs");
+		let mut esc = base.clone();
+		esc.events = vec![egui::Event::Key {
+			key: egui::Key::Escape,
+			physical_key: None,
+			pressed: true,
+			repeat: false,
+			modifiers: egui::Modifiers::NONE,
+		}];
+		let (action, _) = run_frame(&mut modal, &state, esc, "Clear logs");
+		assert_eq!(action, None);
+		assert!(!modal.confirm_clear);
+		assert!(modal.open);
+
+		// Render one frame without the dismissed confirmation backdrop before clicking again.
+		let _ = run_frame(&mut modal, &state, base.clone(), "Clear All Logs");
+
+		// Confirming emits ModalAction::ClearAll.
+		let (action, _) = run_frame(&mut modal, &state, click(rect.center()), "Clear All Logs");
+		assert_eq!(action, None);
+		let _ = run_frame(&mut modal, &state, base.clone(), "Clear logs");
+		let (_, confirm_rect) = run_frame(&mut modal, &state, base.clone(), "Clear logs");
+		let confirm = confirm_rect.expect("Clear logs confirmation button should be rendered");
+		let (action, _) = run_frame(&mut modal, &state, click(confirm.center()), "Clear logs");
 		assert_eq!(action, Some(ModalAction::ClearAll));
 		state.clear_message_logs();
 		assert!(modal.filtered_entries(&state).is_empty());
+	}
+
+	#[test]
+	fn ctrl_shift_l_toggles_message_logger_modal_closed_after_opening() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		let mut view = crate::MessagingUi::default();
+		view.set_power_module_enabled(model::PowerModuleId::MessageLogger, true);
+
+		let shortcut_mods = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+		let shortcut = || {
+			vec![egui::Event::Key {
+				key: egui::Key::L,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: shortcut_mods,
+			}]
+		};
+		let run = |view: &mut crate::MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1024.0, 720.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			)
+			.drop_without_applying_deltas();
+		};
+
+		// First Ctrl+Shift+L opens the modal; second frame settles its modal layer.
+		run(&mut view, &mut state, shortcut());
+		run(&mut view, &mut state, vec![]);
+		assert!(
+			view.message_logger_modal.open,
+			"Ctrl+Shift+L must open message_logger_modal when MessageLogger is enabled"
+		);
+
+		// Second Ctrl+Shift+L must toggle the already-open modal closed.
+		run(&mut view, &mut state, shortcut());
+		assert!(
+			!view.message_logger_modal.open,
+			"second Ctrl+Shift+L must toggle message_logger_modal closed"
+		);
 	}
 }

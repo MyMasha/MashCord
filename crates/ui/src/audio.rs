@@ -90,6 +90,9 @@ impl AudioUi {
 	pub fn stop(&mut self) {
 		self.active = None;
 		self.state = AudioState::Idle;
+		self.position = 0.0;
+		self.duration = 0.0;
+		self.seen = false;
 		self.command = Some(AudioCommand::Stop);
 	}
 	pub fn show(
@@ -114,7 +117,7 @@ impl AudioUi {
 			*channel == message.channel && *id == message.id && file == attachment
 		});
 		let state = if active { self.state } else { AudioState::Idle };
-		let duration = if active && self.duration > 0.0 {
+		let duration = if active && self.duration.is_finite() && self.duration > 0.0 {
 			self.duration
 		} else {
 			attachment.duration_ms.map_or(0.0, |ms| ms as f64 / 1000.0)
@@ -249,29 +252,57 @@ impl AudioUi {
 							}
 						});
 					}
-					let mut position = if active { self.position } else { 0.0 };
+					let mut position = if active && self.position.is_finite() {
+						self.position.max(0.0)
+					} else {
+						0.0
+					};
 					ui.spacing_mut().slider_width = ui.available_width().max(24.0);
 					// Buffering after a seek reports Loading; stay seekable so clicks are not dropped.
-					let can_seek = duration > 0.0
-						&& matches!(
-							state,
-							AudioState::Playing | AudioState::Paused | AudioState::Loading
-						);
+					let can_seek = duration.is_finite()
+						&& duration > 0.0 && matches!(
+						state,
+						AudioState::Playing | AudioState::Paused | AudioState::Loading
+					);
 					if voice {
-						if waveform(
+						let (seeked, toggle_play) = waveform(
 							ui,
 							&attachment.waveform,
 							&mut position,
 							duration,
 							can_seek,
 							&colors,
-						) {
+						);
+						if seeked {
 							self.command = Some(AudioCommand::Seek(position));
+						} else if toggle_play {
+							self.command = Some(match state {
+								AudioState::Loading => {
+									self.active = None;
+									self.state = AudioState::Idle;
+									AudioCommand::Stop
+								}
+								AudioState::Playing => AudioCommand::Pause(true),
+								AudioState::Paused => AudioCommand::Pause(false),
+								_ => {
+									self.active =
+										Some((message.channel, message.id, attachment.clone()));
+									self.state = AudioState::Loading;
+									self.position = 0.0;
+									self.duration = 0.0;
+									AudioCommand::Play(attachment.clone())
+								}
+							});
 						}
 					} else {
+						let seek_max = if duration.is_finite() && duration > 0.0 {
+							duration
+						} else {
+							1.0
+						};
 						let seek = ui.add_enabled(
 							can_seek,
-							egui::Slider::new(&mut position, 0.0..=duration.max(1.0))
+							egui::Slider::new(&mut position, 0.0..=seek_max)
 								.show_value(false)
 								.trailing_fill(true)
 								.handle_shape(egui::style::HandleShape::Circle),
@@ -300,7 +331,11 @@ impl AudioUi {
 					{
 						self.set_playback_speed(1.0);
 					}
-					let position = if active { self.position } else { 0.0 };
+					let position = if active && self.position.is_finite() {
+						self.position.max(0.0)
+					} else {
+						0.0
+					};
 					let duration_label = if duration > 0.0 {
 						timestamp(duration)
 					} else {
@@ -323,6 +358,11 @@ impl AudioUi {
 						ui.spacing_mut().item_spacing.x = 6.0;
 						if !voice {
 							ui.spacing_mut().slider_width = 52.0;
+							if !self.volume.is_finite() {
+								self.volume = 1.0;
+							} else {
+								self.volume = self.volume.clamp(0.0, 1.0);
+							}
 							let volume = ui.add(
 								egui::Slider::new(&mut self.volume, 0.0..=1.0)
 									.show_value(false)
@@ -443,7 +483,15 @@ fn waveform(
 	duration: f64,
 	enabled: bool,
 	colors: &crate::design::Palette,
-) -> bool {
+) -> (bool, bool) {
+	let duration = if duration.is_finite() && duration > 0.0 {
+		duration
+	} else {
+		0.0
+	};
+	if !position.is_finite() {
+		*position = 0.0;
+	}
 	let enabled = enabled && ui.is_enabled();
 	let (rect, response) = ui.allocate_exact_size(
 		egui::vec2(ui.available_width().max(1.0), 32.0),
@@ -455,17 +503,22 @@ fn waveform(
 	);
 	let before = *position;
 	let mut seek = false;
+	let mut toggle_play = false;
 	if enabled {
 		// Dragging only previews; each seek restarts decoding, so commit on click or release.
 		if (response.clicked() || response.dragged() || response.drag_stopped())
 			&& let Some(pointer) = response.interact_pointer_pos()
 		{
 			*position =
-				f64::from(((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0)) * duration;
+				f64::from(((pointer.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0))
+					* duration;
 			seek = !response.dragged();
 		}
 		if response.has_focus() {
 			ui.input_mut(|input| {
+				if input.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
+					toggle_play = true;
+				}
 				for (key, value) in [
 					(egui::Key::ArrowLeft, *position - 1.0),
 					(egui::Key::ArrowRight, *position + 1.0),
@@ -520,11 +573,15 @@ fn waveform(
 		)
 	});
 	response.on_hover_text(crate::i18n::translate("audio-waveform-seek-voice-message"));
-	seek && *position != before
+	(seek && *position != before, toggle_play)
 }
 
 fn timestamp(seconds: f64) -> String {
-	let seconds = seconds.max(0.0) as u64;
+	let seconds = if seconds.is_finite() && seconds > 0.0 {
+		seconds as u64
+	} else {
+		0
+	};
 	format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
@@ -727,5 +784,103 @@ mod tests {
 		audio.set_playback_speed(0.1);
 		assert_eq!(audio.playback_speed, 0.25);
 		assert!(matches!(audio.command.take(), Some(AudioCommand::Speed(s)) if s == 0.25));
+	}
+
+	#[test]
+	fn short_audio_seek_slider_stays_within_duration() {
+		let state = test_support::audio_demo_state();
+		let mut message = state.timeline.iter().last().unwrap().clone();
+		message.attachments.truncate(1);
+		message.attachments[0].duration_ms = Some(500);
+		message.attachments[0].waveform.clear();
+		let file = message.attachments[0].clone();
+		assert!(!file.is_voice_message());
+
+		let ctx = egui::Context::default();
+		ctx.enable_accesskit();
+		crate::design::apply(&ctx);
+		let mut audio = AudioUi {
+			active: Some((message.channel, message.id, file.clone())),
+			state: AudioState::Playing,
+			position: 0.0,
+			duration: 0.5,
+			..Default::default()
+		};
+		let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0));
+		let frame = |audio: &mut AudioUi, events: Vec<egui::Event>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(screen),
+					events,
+					focused: true,
+					..Default::default()
+				},
+				|ui| {
+					let _ = audio.show(ui, &message, &file);
+				},
+			)
+		};
+		frame(&mut audio, Vec::new()).drop_without_applying_deltas();
+		let output = frame(&mut audio, Vec::new());
+		let seek_label = crate::i18n::translate("audio-show-seek");
+		let slider_rect = output
+			.platform_output
+			.accesskit_update
+			.as_ref()
+			.and_then(|update| {
+				update.nodes.iter().find_map(|(_, node)| {
+					if node.label() == Some(seek_label.as_str())
+						&& let Some(bounds) = node.bounds()
+					{
+						Some(egui::Rect::from_min_max(
+							egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+							egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+						))
+					} else {
+						None
+					}
+				})
+			})
+			.expect("seek slider accesskit rect");
+		output.drop_without_applying_deltas();
+
+		let click_pos = egui::pos2(
+			slider_rect.left() + slider_rect.width() * 0.85,
+			slider_rect.center().y,
+		);
+		frame(
+			&mut audio,
+			vec![
+				egui::Event::PointerMoved(click_pos),
+				egui::Event::PointerButton {
+					pos: click_pos,
+					button: egui::PointerButton::Primary,
+					pressed: true,
+					modifiers: egui::Modifiers::NONE,
+				},
+			],
+		)
+		.drop_without_applying_deltas();
+		frame(
+			&mut audio,
+			vec![
+				egui::Event::PointerMoved(click_pos),
+				egui::Event::PointerButton {
+					pos: click_pos,
+					button: egui::PointerButton::Primary,
+					pressed: false,
+					modifiers: egui::Modifiers::NONE,
+				},
+			],
+		)
+		.drop_without_applying_deltas();
+
+		let Some(AudioCommand::Seek(pos)) = audio.command.take() else {
+			panic!("clicking seek slider on 0.5s clip must emit AudioCommand::Seek");
+		};
+		assert!(
+			pos > 0.0 && pos <= 0.5,
+			"seeking 85% across a 0.5s clip must stay within 0.5s, got {pos}"
+		);
 	}
 }

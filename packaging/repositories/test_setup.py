@@ -56,7 +56,7 @@ class SetupTest(unittest.TestCase):
                     "uname": f"echo {architecture}",
                     "apt-get": ":",
                     "curl": 'printf "DOWNLOAD %s\\n" "$5"; printf "fixture\\n" > "$7"',
-                    "gpg": f'printf "fpr:::::::::{key}:\\n"',
+                    "gpg": f'printf "pub:-:::::::::::\\nfpr:::::::::{key}:\\n"',
                     "rpm": 'echo "SIMULATED WRITE rpm $*"',
                     "install": 'echo "SIMULATED WRITE install $*"',
                     "pacman-key": 'echo "SIMULATED WRITE pacman-key $*"',
@@ -119,7 +119,7 @@ class SetupTest(unittest.TestCase):
                     path = (
                         "/arch/x86_64/arch/mashcord.asc"
                         if id_like == "arch"
-                        else f"/fedora-{version}/x86_64/rpm/mashcord.repo"
+                        else f"/fedora-{version}/x86_64/rpm/mashcord.asc"
                     )
                     self.assertIn(path, output)
                     if id_like == "arch":

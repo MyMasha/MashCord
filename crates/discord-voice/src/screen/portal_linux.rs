@@ -105,7 +105,13 @@ impl Portal {
 		.await?
 		.map_err(|_| UNAVAILABLE)?;
 		let portal = proxy(connection, &owner, DESKTOP, SCREENCAST).await?;
-		let sender = connection.unique_name().ok_or(UNAVAILABLE)?.as_str()[1..].replace('.', "_");
+		let sender = connection
+			.unique_name()
+			.ok_or(UNAVAILABLE)?
+			.as_str()
+			.strip_prefix(':')
+			.ok_or(INVALID)?
+			.replace('.', "_");
 		let session = OwnedObjectPath::try_from(format!(
 			"/org/freedesktop/portal/desktop/session/{sender}/mashcord"
 		))

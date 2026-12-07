@@ -223,7 +223,10 @@ fn titles(entry: &CatalogBadge) -> (Option<String>, String) {
 		let name = translate("badges-nitro");
 		return (
 			None,
-			tier.map_or(name.clone(), |tier| format!("{name} {tier}")),
+			match tier {
+				Some(tier) => format!("{name} {tier}"),
+				None => name,
+			},
 		);
 	}
 	match tier {
@@ -394,16 +397,18 @@ fn customize_menu(
 					ui.horizontal_wrapped(|ui| {
 						ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
 						for entry in &pinned_badges {
-							tile(
-								ui,
-								avatars,
-								entry,
-								TILE,
-								(false, false),
-								Sense::hover(),
-								demo,
-							)
-							.on_hover_text(translate("badges-always-visible"));
+							design::LazyHover::on_hover_text_with(
+								tile(
+									ui,
+									avatars,
+									entry,
+									TILE,
+									(false, false),
+									Sense::hover(),
+									demo,
+								),
+								|| translate("badges-always-visible"),
+							);
 						}
 						for (index, (id, hidden)) in ordered.iter().enumerate() {
 							let Some(entry) = catalog.get(*id) else {
@@ -601,7 +606,7 @@ fn directory_modal(
 			ui.scope_builder(
 				egui::UiBuilder::new().max_rect(Rect::from_min_size(corner, Vec2::splat(28.0))),
 				|ui| {
-					if icons::button(ui, Icon::Close, 28.0, &translate("badges-close")).clicked() {
+					if icons::button(ui, Icon::Close, 28.0, "badges-close").clicked() {
 						close = true;
 					}
 				},

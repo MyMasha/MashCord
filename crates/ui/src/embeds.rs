@@ -242,6 +242,9 @@ fn gallery(
 	download: &mut DownloadUi,
 	demo: bool,
 ) {
+	if embeds.is_empty() {
+		return;
+	}
 	let width = ui
 		.available_width()
 		.clamp(1.0, crate::avatars::media::MEDIA_MAX_WIDTH);
@@ -254,7 +257,9 @@ fn gallery(
 				.id_salt(("gallery", index))
 				.max_rect(rect),
 			|ui| {
-				let media = embed.image.as_ref().expect("gallery has images");
+				let Some(media) = embed.image.as_ref() else {
+					return;
+				};
 				let target = media
 					.url
 					.as_deref()
@@ -531,6 +536,11 @@ fn image_preview(
 			crate::i18n::translate("embeds-image-preview-image-actions"),
 		)
 	});
+	let response = if image.valid() && image.bytes() <= 8 * 1024 {
+		response.on_hover_cursor(egui::CursorIcon::PointingHand)
+	} else {
+		response
+	};
 	embed_context_menu(&response, image, download, demo);
 	if response.clicked() {
 		download.view_embed(message, image);
@@ -680,7 +690,7 @@ pub fn show(
 						.max_height(640.0)
 						.auto_shrink([false, true])
 						.show(ui, |ui| {
-							let part = 1 + index as u16 * 64;
+							let part = 1u16.saturating_add((index as u16).saturating_mul(64));
 							let large = large_thumbnail(embed).filter(|_| count == 1);
 							let thumbnail = embed
 								.thumbnail
@@ -782,7 +792,11 @@ pub fn show(
 											text(
 												column,
 												message,
-												(part + 1 + (field + offset) as u16, &f.value),
+												(
+													part.saturating_add(1)
+														.saturating_add((field + offset) as u16),
+													&f.value,
+												),
 												cache,
 												opening,
 												profile,
@@ -831,15 +845,14 @@ pub fn show(
 								ui.small(crate::i18n::translate(
 									"embeds-show-video-preview-playback-opens-in-your-browser",
 								));
-								link(
-									ui,
-									"Open video…",
-									embed.url.as_deref().or_else(|| {
-										embed.video.as_ref().and_then(|v| v.url.as_deref())
-									}),
-									opening,
-									false,
-								);
+								let video_url = embed
+									.url
+									.as_deref()
+									.or_else(|| embed.video.as_ref().and_then(|v| v.url.as_deref()))
+									.and_then(external_url);
+								if let Some(url) = video_url.as_deref() {
+									link(ui, "Open video…", Some(url), opening, false);
+								}
 							}
 							// One footer line, as on Discord: icon, text, then " • " and the
 							// embed time in the chosen clock style.

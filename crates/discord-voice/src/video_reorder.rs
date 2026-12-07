@@ -84,8 +84,8 @@ impl Window {
 			let behind = u64::from((next as u16).wrapping_sub(sequence));
 			if let Some(old) = next.checked_sub(behind)
 				&& let Some(index) = self.expired.iter().position(|(known, _)| *known == old)
+				&& let Some((_, missing)) = self.expired.remove(index)
 			{
-				let (_, missing) = self.expired.remove(index).expect("known expired hole");
 				self.late_packets += 1;
 				self.observe_repair(&missing, now);
 			}
@@ -115,7 +115,8 @@ impl Window {
 			self.next = Some(extended + 1);
 			return true;
 		}
-		for missing in self.next.unwrap()..extended {
+		let start = if reset { extended } else { next };
+		for missing in start..extended {
 			if !self.packets.contains_key(&missing) {
 				self.missing.entry(missing).or_insert(Missing {
 					since: now,
@@ -167,7 +168,9 @@ impl Window {
 				.first_key_value()
 				.is_some_and(|(sequence, _)| *sequence < next)
 			{
-				let hole = self.missing.pop_first().expect("expired hole exists");
+				let Some(hole) = self.missing.pop_first() else {
+					break;
+				};
 				self.expired_packets += 1;
 				if self.expired.len() == MAX_PACKETS as usize {
 					self.expired.pop_front();
@@ -176,8 +179,10 @@ impl Window {
 			}
 			lost = true;
 		}
-		let packet = self.packets.remove(&next).expect("ordered packet exists");
-		self.bytes -= packet.payload.len();
+		let Some(packet) = self.packets.remove(&next) else {
+			return (None, lost);
+		};
+		self.bytes = self.bytes.saturating_sub(packet.payload.len());
 		self.next = Some(next + 1);
 		(Some(packet), lost)
 	}
@@ -220,7 +225,7 @@ impl Window {
 			let mut mask = 0u16;
 			while at < requests.len() {
 				let distance = requests[at].wrapping_sub(pid);
-				if distance > 16 {
+				if distance == 0 || distance > 16 {
 					break;
 				}
 				mask |= 1 << (distance - 1);

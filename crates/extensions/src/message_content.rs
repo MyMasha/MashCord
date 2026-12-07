@@ -77,20 +77,8 @@ pub enum PollAvailability {
 
 use crate::{
 	Error,
-	app::{bounded_bytes, entity_id, ids, label},
+	app::{bounded_bytes, entity_id, ids, label, profile_text, rgb_color},
 };
-fn text(value: &str, limit: usize) -> Result<(), Error> {
-	if value.len() > limit {
-		return Err(Error::Limit);
-	}
-	if value
-		.chars()
-		.any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
-	{
-		return Err(Error::Invalid);
-	}
-	Ok(())
-}
 impl MessageContentSnapshot {
 	pub fn validate(&self) -> Result<(), Error> {
 		entity_id(&self.channel_id)?;
@@ -100,7 +88,7 @@ impl MessageContentSnapshot {
 				return Err(Error::Limit);
 			}
 			for embed in &message.embeds {
-				text(&embed.kind, 32)?;
+				profile_text(&embed.kind, 32, true)?;
 				for (value, limit) in [
 					(&embed.title, 256),
 					(&embed.description, 512),
@@ -108,18 +96,18 @@ impl MessageContentSnapshot {
 					(&embed.footer, 256),
 				] {
 					if let Some(value) = value {
-						text(value, limit)?;
+						profile_text(value, limit, true)?;
 					}
 				}
-				if embed.color.is_some_and(|color| color > 0xffffff) {
-					return Err(Error::Invalid);
+				if let Some(color) = embed.color {
+					rgb_color(color)?;
 				}
 				if embed.fields.len() > MAX_MESSAGE_EMBED_FIELDS {
 					return Err(Error::Limit);
 				}
 				for field in &embed.fields {
-					text(&field.name, 128)?;
-					text(&field.value, 256)?;
+					profile_text(&field.name, 128, true)?;
+					profile_text(&field.value, 256, true)?;
 				}
 			}
 			ids(

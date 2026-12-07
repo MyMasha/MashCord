@@ -292,7 +292,9 @@ pub fn publish_new(source: &std::path::Path, destination: &std::path::Path) -> s
 	}
 	#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 	{
-		std::fs::hard_link(source, destination)
+		std::fs::hard_link(source, destination)?;
+		let _ = std::fs::remove_file(source);
+		Ok(())
 	}
 }
 
@@ -306,28 +308,144 @@ fn attachment_extension(filename: &str) -> Option<&str> {
 	.then_some(extension)
 }
 
-pub fn safe_filename(filename: &str) -> String {
-	let name: String = filename
-		.chars()
-		.filter(|c| {
-			!c.is_control() && !matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+fn is_safe_filename_char(c: char) -> bool {
+	!c.is_control()
+		&& !matches!(
+			c,
+			'/' | '\\'
+				| ':' | '<' | '>' | '"' | '|' | '?' | '*'
+				| '\u{061C}' | '\u{200E}' | '\u{200F}'
+				| '\u{202A}'..='\u{202E}'
+				| '\u{2066}'..='\u{2069}'
+		)
+}
+
+fn truncate_filename(value: &str, max_chars: usize, max_bytes: usize) -> &str {
+	let mut end = 0;
+	for (count, (index, ch)) in value.char_indices().enumerate() {
+		let next = index + ch.len_utf8();
+		if count >= max_chars || next > max_bytes {
+			break;
+		}
+		end = next;
+	}
+	&value[..end]
+}
+
+fn is_windows_reserved_stem(name: &str) -> bool {
+	let stem = name
+		.split('.')
+		.next()
+		.unwrap_or("")
+		.trim_end_matches(' ')
+		.to_ascii_uppercase();
+	matches!(
+		stem.as_str(),
+		"CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+	) || stem
+		.strip_prefix("COM")
+		.or_else(|| stem.strip_prefix("LPT"))
+		.is_some_and(|suffix| {
+			matches!(suffix.as_bytes(), [b'0'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
 		})
-		.take(120)
-		.collect();
-	let name = name.trim_matches(['.', ' ']);
-	let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+}
+
+pub fn safe_filename(filename: &str) -> String {
+	const MAX_CHARS: usize = 120;
+	const MAX_BYTES: usize = 255;
+
+	let mut filtered_prefix = String::new();
+	let mut truncated = false;
+	for (prefix_chars, c) in filename
+		.chars()
+		.filter(|&c| is_safe_filename_char(c))
+		.enumerate()
+	{
+		if prefix_chars >= MAX_CHARS || filtered_prefix.len() + c.len_utf8() > MAX_BYTES {
+			truncated = true;
+			break;
+		}
+		filtered_prefix.push(c);
+	}
+
+	let trimmed_prefix = filtered_prefix.trim_matches(['.', ' ']);
+	if trimmed_prefix.is_empty() {
+		return "attachment".into();
+	}
+
+	let needs_prefix = is_windows_reserved_stem(trimmed_prefix);
+	let max_bytes = if needs_prefix {
+		MAX_BYTES - 1
+	} else {
+		MAX_BYTES
+	};
+	let max_chars = if needs_prefix {
+		MAX_CHARS - 1
+	} else {
+		MAX_CHARS
+	};
+
+	let mut name = if !truncated
+		&& trimmed_prefix.chars().count() <= max_chars
+		&& trimmed_prefix.len() <= max_bytes
+	{
+		trimmed_prefix.to_owned()
+	} else {
+		let extension = filename
+			.rsplit_once('.')
+			.filter(|(_, ext)| !ext.contains(['/', '\\']))
+			.and_then(|(_, ext)| {
+				let mut candidate = String::with_capacity(16);
+				let mut trailing_trim = false;
+				for c in ext.chars().filter(|&c| is_safe_filename_char(c)) {
+					if matches!(c, '.' | ' ') {
+						trailing_trim = true;
+					} else if trailing_trim || !c.is_ascii_alphanumeric() || candidate.len() >= 16 {
+						return None;
+					} else {
+						candidate.push(c);
+					}
+				}
+				(!candidate.is_empty()).then_some(candidate)
+			});
+		// Neutralize interior dots when truncating without a valid extension so an
+		// interior `.exe`/`.bat`/`.lnk` fragment cannot become the final extension.
+		let fallback_without_extension = || {
+			truncate_filename(trimmed_prefix, max_chars, max_bytes)
+				.trim_end_matches(['.', ' '])
+				.replace('.', "_")
+		};
+		if let Some(ext) = extension {
+			let dot_ext_len = 1 + ext.len();
+			let stem_max_chars = max_chars.saturating_sub(dot_ext_len);
+			let stem_max_bytes = max_bytes.saturating_sub(dot_ext_len);
+			let stem = truncate_filename(trimmed_prefix, stem_max_chars, stem_max_bytes)
+				.trim_end_matches(['.', ' ']);
+			if stem.is_empty() {
+				fallback_without_extension()
+			} else {
+				format!("{stem}.{ext}")
+			}
+		} else {
+			fallback_without_extension()
+		}
+	};
+
 	if name.is_empty() {
-		"attachment".into()
-	} else if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-		|| stem
-			.strip_prefix("COM")
-			.or_else(|| stem.strip_prefix("LPT"))
-			.is_some_and(|suffix| {
-				matches!(suffix.as_bytes(), [b'0'..=b'9']) || matches!(suffix, "¹" | "²" | "³")
-			}) {
+		return "attachment".into();
+	}
+	if is_windows_reserved_stem(&name) {
+		if name.len() >= MAX_BYTES {
+			name = truncate_filename(&name, MAX_CHARS - 1, MAX_BYTES - 1)
+				.trim_end_matches(['.', ' '])
+				.to_owned();
+		}
+		if name.is_empty() {
+			return "attachment".into();
+		}
 		format!("_{name}")
 	} else {
-		name.into()
+		name
 	}
 }
 
@@ -380,6 +498,81 @@ mod tests {
 			for name in ["COM10.png", "LPT12.png", "COM¹photo.png", "COM⁴.png"] {
 				assert_eq!(super::safe_filename(name), name);
 			}
+			for name in ["CON .png", "NUL   .txt", "COM1 .png", "LPT² .bin"] {
+				assert_eq!(super::safe_filename(name), format!("_{name}"));
+			}
+			assert_eq!(
+				super::safe_filename("invoice_\u{202E}gnp.exe"),
+				"invoice_gnp.exe"
+			);
+		}
+	}
+
+	#[test]
+	fn safe_filename_bounds_utf8_bytes_and_prefixes_console_devices() {
+		let emoji = super::safe_filename(&"😀".repeat(120));
+		assert!(!emoji.is_empty() && emoji.len() <= 255);
+		let cjk = super::safe_filename(&"界".repeat(100));
+		assert!(!cjk.is_empty() && cjk.len() <= 255);
+		for name in ["CONIN$", "CONOUT$", "conin$.txt", "CONOUT$ .png"] {
+			assert_eq!(super::safe_filename(name), format!("_{name}"));
+		}
+	}
+
+	#[test]
+	fn safe_filename_does_not_fabricate_executable_extension_from_truncated_tail() {
+		let spoofed = format!("{}.exe{}txt", "a".repeat(120), " ".repeat(15));
+		assert!(!super::safe_filename(&spoofed).ends_with(".exe"));
+		for (ext, trailing) in [("bat", "png"), ("lnk", "pdf")] {
+			let spoofed = format!("{}.{ext}{}{trailing}", "a".repeat(120), " ".repeat(15));
+			let safe = super::safe_filename(&spoofed);
+			assert!(
+				!safe.ends_with(&format!(".{ext}")),
+				"safe_filename fabricated .{ext} from truncated tail: {safe}"
+			);
+		}
+	}
+
+	#[test]
+	fn safe_filename_does_not_fabricate_extension_when_truncated_without_valid_extension() {
+		let cases = [
+			(
+				format!("{}.exe{}txt", "a".repeat(116), " ".repeat(15)),
+				".exe",
+			),
+			(
+				format!("{}.exe{}txt", "a".repeat(100), " ".repeat(20)),
+				".exe",
+			),
+			(
+				format!("{}invoice.exe{}txt", ".".repeat(100), " ".repeat(20)),
+				".exe",
+			),
+			(
+				format!("{}.bat{}png", "a".repeat(100), " ".repeat(20)),
+				".bat",
+			),
+			(
+				format!("{}.lnk{}pdf", "a".repeat(100), " ".repeat(20)),
+				".lnk",
+			),
+			(format!("{}.exe.tar gz", "a".repeat(116)), ".exe"),
+		];
+		for (input, forbidden_ext) in cases {
+			let safe = super::safe_filename(&input);
+			assert!(
+				!safe.is_empty() && safe.len() <= 255 && safe.chars().count() <= 120,
+				"safe_filename returned out-of-bounds name: {safe}"
+			);
+			assert!(
+				!safe.ends_with(forbidden_ext),
+				"safe_filename fabricated {forbidden_ext} from truncated input: {safe}"
+			);
+			assert_eq!(
+				super::attachment_extension(&safe),
+				None,
+				"safe_filename unexpectedly exposed an extension: {safe}"
+			);
 		}
 	}
 }

@@ -373,7 +373,7 @@ impl Dave {
 		identity: Arc<Identity>,
 	) -> Result<Self, &'static str> {
 		Ok(Self {
-			session: DaveSession::new(NonZeroU16::new(1).unwrap(), own, channel, Some(&identity.0))
+			session: DaveSession::new(NonZeroU16::MIN, own, channel, Some(&identity.0))
 				.map_err(|_| "DAVE initialization failed")?,
 			own,
 			peer,
@@ -464,33 +464,55 @@ impl Dave {
 		}
 		Ok(changed)
 	}
+	/// Clear immediate (transition ID 0) placeholders while preserving non-zero
+	/// in-flight transitions awaiting Discord's opcode 22 execution.
+	fn clear_immediate_transitions(&mut self) {
+		if self.pending == Some(0) {
+			self.pending = None;
+		}
+		if self.pending_protocol == Some(0) {
+			self.pending_protocol = None;
+		}
+	}
 	/// Epoch zero has no media ratchets in Davey. Remain joined without opening audio devices.
 	pub fn wait_for_peer(&mut self) -> Result<(), &'static str> {
 		self.validate_group()?;
 		if !self.alone() || self.session.epoch().is_none_or(|epoch| epoch.as_u64() != 0) {
 			return Err("Unexpected sole-member DAVE transition");
 		}
-		self.pending = None;
-		self.pending_protocol = None;
+		self.clear_immediate_transitions();
 		self.ready = false;
 		self.waiting = true;
 		Ok(())
 	}
-	/// Safely transition a sole member into waiting mode, reinitializing the group
-	/// if it still contains departed peers or has advanced beyond epoch zero.
+	/// Safely transition a sole member into waiting mode while preserving any
+	/// active MLS group and in-flight transitions so subsequent server removal
+	/// commits, executions, and rejoins succeed.
 	pub fn enter_sole_member_waiting(&mut self) -> Result<(), &'static str> {
 		if !self.alone() {
 			return Err("Cannot enter sole member waiting with peers announced");
 		}
-		if self.session.epoch().is_none_or(|epoch| epoch.as_u64() != 0)
-			|| self.validate_group().is_err()
-		{
-			self.reinitialize()?;
+		if self.session.group().is_none() {
+			self.clear_immediate_transitions();
+			self.ready = false;
+			self.waiting = true;
+			return Ok(());
 		}
-		self.wait_for_peer()
+		if self
+			.session
+			.epoch()
+			.is_some_and(|epoch| epoch.as_u64() == 0)
+		{
+			return self.wait_for_peer();
+		}
+		self.validate_group()?;
+		self.clear_immediate_transitions();
+		self.ready = false;
+		self.waiting = true;
+		Ok(())
 	}
 	pub fn reset(&mut self) -> Result<(), &'static str> {
-		self.resets += 1;
+		self.resets = self.resets.saturating_add(1);
 		if self.resets > 3 {
 			return Err("DAVE recovery limit reached; rejoin the call");
 		}
@@ -505,7 +527,7 @@ impl Dave {
 		self.pending_commit = None;
 		self.session
 			.reinit(
-				NonZeroU16::new(1).unwrap(),
+				NonZeroU16::MIN,
 				self.own,
 				self.channel,
 				Some(&self.identity.0),
@@ -578,15 +600,15 @@ impl Dave {
 		}
 		match result {
 			Some(result) => {
-				self.pending_commit = Some(result.commit.clone());
 				let mut frame = vec![28];
-				frame.extend(result.commit);
+				frame.extend_from_slice(&result.commit);
 				if let Some(welcome) = result.welcome {
 					frame.extend(welcome);
 				}
 				if frame.len() > MAX_SIGNAL {
 					return Err("DAVE response exceeds call budget");
 				}
+				self.pending_commit = Some(result.commit);
 				Ok(Some(frame))
 			}
 			None => {
@@ -701,8 +723,12 @@ impl Dave {
 			return Ok(());
 		}
 		self.validate_group()?;
-		self.pending = None;
-		self.ready = true;
+		if is_mls {
+			self.pending = None;
+		}
+		if !self.waiting {
+			self.ready = true;
+		}
 		Ok(())
 	}
 }
@@ -1063,5 +1089,61 @@ mod tests {
 		alice.enter_sole_member_waiting().unwrap();
 		assert!(alice.waiting);
 		assert!(!alice.ready);
+	}
+	#[test]
+	fn enter_sole_member_waiting_before_external_sender_does_not_error() {
+		let mut dave = Dave::new(1, Some(2), 3).unwrap();
+		assert!(dave.alone());
+		assert!(dave.session.group().is_none());
+		dave.prepare_protocol(0);
+		assert_eq!(dave.enter_sole_member_waiting(), Ok(()));
+		assert!(dave.waiting);
+		assert!(!dave.ready);
+		assert_eq!(dave.pending, None);
+		assert_eq!(dave.pending_protocol, None);
+		assert!(dave.session.group().is_none());
+	}
+	#[test]
+	fn enter_sole_member_waiting_preserves_in_flight_dave_transitions() {
+		fn established_pair() -> (crate::test_mls::Delivery, Dave) {
+			let server = crate::test_mls::Delivery::new();
+			let mut alice = Dave::new(1, Some(2), 3).unwrap();
+			let mut bob = Dave::new(2, Some(1), 3).unwrap();
+			alice.session.set_external_sender(&server.external).unwrap();
+			bob.session.set_external_sender(&server.external).unwrap();
+			alice.connect(&[2]).unwrap();
+			bob.connect(&[1]).unwrap();
+			let (commit, welcome) = server.add(&mut alice, &bob.key_package().unwrap());
+			alice
+				.group_changed(29, &[&[0, 0], commit.as_slice()].concat())
+				.unwrap();
+			bob.group_changed(30, &[&[0, 0], welcome.as_slice()].concat())
+				.unwrap();
+			assert!(alice.ready && bob.ready);
+			(server, alice)
+		}
+
+		// Case A: in-flight protocol transition must survive entering sole-member waiting.
+		let (_server, mut alice) = established_pair();
+		alice.prepare_protocol(5);
+		alice.disconnect(2).unwrap();
+		alice.enter_sole_member_waiting().unwrap();
+		assert!(alice.execute(5).is_ok());
+
+		// Case B: in-flight MLS removal transition must survive entering sole-member waiting.
+		let (server, mut alice) = established_pair();
+		let remove = server.remove_proposal(&alice, 2);
+		let commit_frame = alice.proposals(&remove).unwrap().unwrap();
+		let (remove_commit, welcome) = crate::test_mls::Delivery::split(&commit_frame);
+		assert!(welcome.is_empty());
+		alice
+			.group_changed(
+				29,
+				&[7u16.to_be_bytes().as_slice(), remove_commit.as_slice()].concat(),
+			)
+			.unwrap();
+		alice.disconnect(2).unwrap();
+		alice.enter_sole_member_waiting().unwrap();
+		assert!(alice.execute(7).is_ok());
 	}
 }

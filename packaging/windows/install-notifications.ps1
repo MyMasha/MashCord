@@ -48,7 +48,9 @@ public static class MashCordShortcut {
     }
 }
 '@
+[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($shortcut)) | Out-Null
 $shell = New-Object -ComObject WScript.Shell
+$link = $null
 try {
     $link = $shell.CreateShortcut($shortcut)
     $link.TargetPath = $executable
@@ -57,7 +59,7 @@ try {
     $link.Save()
     [MashCordShortcut]::SetAppId($shortcut)
 } catch {
-    if (Test-Path -LiteralPath $shortcut) { Remove-Item -LiteralPath $shortcut }
+    if (Test-Path -LiteralPath $shortcut) { Remove-Item -LiteralPath $shortcut -Force }
     throw
 } finally {
     if ($null -ne $link) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link) }

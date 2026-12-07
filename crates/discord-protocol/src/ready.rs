@@ -48,15 +48,38 @@ impl<'a> Envelope<'a> {
 			#[serde(default, borrow)]
 			presences: Option<&'a RawValue>,
 		}
-		serde_json::from_str::<Vec<&'a RawValue>>(self.guilds.get())
-			.unwrap_or_default()
-			.into_iter()
-			.filter_map(|guild| {
-				serde_json::from_str::<Presences<'a>>(guild.get())
-					.ok()?
-					.presences
-			})
-			.collect()
+		struct GuildPresences;
+		impl<'de> Visitor<'de> for GuildPresences {
+			type Value = Vec<&'de RawValue>;
+			fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+				f.write_str("bounded guild list")
+			}
+			fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+				let mut out = Vec::new();
+				let mut count = 0usize;
+				while let Some(guild) = seq.next_element::<&'de RawValue>()? {
+					if count == MAX_ENTRIES {
+						return Err(serde::de::Error::custom("Guild capacity exceeded"));
+					}
+					count += 1;
+					if let Ok(Presences {
+						presences: Some(list),
+					}) = serde_json::from_str::<Presences<'de>>(guild.get())
+					{
+						out.push(list);
+					}
+				}
+				Ok(out)
+			}
+		}
+		let mut json = serde_json::Deserializer::from_str(self.guilds.get());
+		let Ok(list) = json.deserialize_seq(GuildPresences) else {
+			return Vec::new();
+		};
+		if json.end().is_err() {
+			return Vec::new();
+		}
+		list
 	}
 }
 pub(crate) fn empty_array() -> &'static RawValue {
@@ -258,10 +281,52 @@ fn checked_merged_presences(
 }
 
 /// Guild presence lists are only a fallback, so a malformed entry is skipped at use rather
-/// than discarding the rest; the outer shape must still be a list of lists.
+/// than discarding the rest; the outer shape must still be a bounded list of lists.
 fn checked_guild_presences(raw: Option<&RawValue>, warning: &mut bool) -> Option<Box<RawValue>> {
+	struct Inner;
+	impl<'de> Deserialize<'de> for Inner {
+		fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+			struct List;
+			impl<'de> Visitor<'de> for List {
+				type Value = Inner;
+				fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+					f.write_str("a guild presence list")
+				}
+				fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Inner, A::Error> {
+					while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+					Ok(Inner)
+				}
+			}
+			d.deserialize_seq(List)
+		}
+	}
+	struct Outer;
+	impl<'de> Deserialize<'de> for Outer {
+		fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+			struct Lists;
+			impl<'de> Visitor<'de> for Lists {
+				type Value = Outer;
+				fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+					f.write_str("bounded guild presence lists")
+				}
+				fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Outer, A::Error> {
+					let mut count = 0usize;
+					while seq.next_element::<Inner>()?.is_some() {
+						if count == MAX_ENTRIES {
+							return Err(serde::de::Error::custom(
+								"Guild presence list capacity exceeded",
+							));
+						}
+						count += 1;
+					}
+					Ok(Outer)
+				}
+			}
+			d.deserialize_seq(Lists)
+		}
+	}
 	let raw = raw?;
-	if serde_json::from_str::<Vec<Vec<&RawValue>>>(raw.get()).is_ok() {
+	if serde_json::from_str::<Outer>(raw.get()).is_ok() {
 		Some(raw.to_owned())
 	} else {
 		*warning = true;
@@ -479,6 +544,14 @@ mod tests {
 		payload["guilds"] = json!({"not":"a list"});
 		let bytes = serde_json::to_vec(&payload).unwrap();
 		assert!(decode(&bytes).is_err() || decode(&bytes).unwrap().guild_presences().is_empty());
+		let mut warning = false;
+		let bad_merged: &RawValue = serde_json::from_str(r#"[[{"user":{"id":"1"}}],7]"#).unwrap();
+		assert!(checked_guild_presences(Some(bad_merged), &mut warning).is_none());
+		assert!(warning);
+		let mut warning = false;
+		let good_merged: &RawValue = serde_json::from_str(r#"[[{"user":{"id":"1"}}],[]]"#).unwrap();
+		assert!(checked_guild_presences(Some(good_merged), &mut warning).is_some());
+		assert!(!warning);
 	}
 	#[test]
 	fn guild_notification_defaults_survive_flat_nested_and_patch_payloads() {

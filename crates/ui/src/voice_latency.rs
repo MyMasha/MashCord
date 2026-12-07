@@ -202,7 +202,8 @@ impl VoiceLatency {
 		};
 		let popup_id = trigger.id.with("rtc-info-state");
 		let code_open_id = popup_id.with("dave-code-open");
-		let copied_id = popup_id.with("debug-copied");
+		let copied_id = popup_id.with("debug-copied-at");
+		let fp_copied_id = popup_id.with("fingerprint-copied-at");
 		show_popup(&trigger, |ui| {
 			let colors = design::palette(ui);
 			ui.spacing_mut().item_spacing.y = 6.0;
@@ -348,14 +349,39 @@ impl VoiceLatency {
 								.wrap(),
 							);
 							ui.add_space(4.0);
+							let now = ui.input(|i| i.time);
+							let fp_copied_at = ui.ctx().data(|d| d.get_temp::<f64>(fp_copied_id));
+							let fp_copied =
+								fp_copied_at.is_some_and(|t| (0.0..2.0).contains(&(now - t)));
+							if let Some(t) = fp_copied_at {
+								let remaining = 2.0 - (now - t);
+								if remaining > 0.0 {
+									ui.ctx().request_repaint_after(Duration::from_secs_f64(
+										remaining.min(2.0),
+									));
+								}
+							}
 							if ui
 								.add_sized(
 									vec2(ui.available_width(), 24.0),
-									egui::Button::new(RichText::new("Copy Fingerprint").size(11.5)),
+									egui::Button::new(
+										RichText::new(if fp_copied {
+											"Copied Fingerprint"
+										} else {
+											"Copy Fingerprint"
+										})
+										.size(11.5)
+										.color(if fp_copied {
+											colors.positive
+										} else {
+											colors.text_strong
+										}),
+									),
 								)
 								.clicked()
 							{
 								ui.ctx().copy_text(code.to_owned());
+								ui.ctx().data_mut(|d| d.insert_temp(fp_copied_id, now));
 							}
 						});
 				}
@@ -364,9 +390,16 @@ impl VoiceLatency {
 			ui.separator();
 
 			// Copy redacted debug info button
-			let mut copied = ui
-				.ctx()
-				.data_mut(|d| *d.get_temp_mut_or_default::<bool>(copied_id));
+			let now = ui.input(|i| i.time);
+			let copied_at = ui.ctx().data(|d| d.get_temp::<f64>(copied_id));
+			let copied = copied_at.is_some_and(|t| (0.0..2.0).contains(&(now - t)));
+			if let Some(t) = copied_at {
+				let remaining = 2.0 - (now - t);
+				if remaining > 0.0 {
+					ui.ctx()
+						.request_repaint_after(Duration::from_secs_f64(remaining.min(2.0)));
+				}
+			}
 			let copy_label = if copied {
 				"Copied Debug Info"
 			} else {
@@ -388,8 +421,7 @@ impl VoiceLatency {
 				.clicked()
 			{
 				ui.ctx().copy_text(self.debug_summary(info));
-				copied = true;
-				ui.ctx().data_mut(|d| d.insert_temp(copied_id, copied));
+				ui.ctx().data_mut(|d| d.insert_temp(copied_id, now));
 			}
 
 			ui.label(
@@ -427,19 +459,36 @@ fn show_popup(trigger: &Response, contents: impl FnOnce(&mut Ui)) {
 		.width(300.0)
 		.show(|ui| {
 			ui.set_width(300.0);
-			ui.heading(i18n::translate("voice-connection-title"));
+			ui.horizontal(|ui| {
+				ui.heading(i18n::translate("voice-connection-title"));
+				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+					if icons::button(
+						ui,
+						icons::Icon::Close,
+						24.0,
+						&i18n::translate("dialog-header-close-dialog-esc"),
+					)
+					.clicked()
+					{
+						ui.close();
+					}
+				});
+			});
 			ui.separator();
 			contents(ui);
 		});
 }
 
 fn graph(ui: &mut Ui, samples: &[u16]) {
+	if samples.is_empty() {
+		return;
+	}
 	let colors = design::palette(ui);
 	let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 88.0), Sense::hover());
 	let painter = ui.painter_at(rect);
 	painter.rect_filled(rect, 4, colors.base);
 	let plot = rect.shrink(8.0);
-	let right = plot.right() - 36.0;
+	let right = (plot.right() - 36.0).max(plot.left() + 1.0);
 	let max = u32::from(samples.iter().copied().max().unwrap_or(0)).max(100);
 	let max = max.div_ceil(100) * 100;
 	for (fraction, label) in [(0.0, max), (0.5, max / 2), (1.0, 0)] {
@@ -457,11 +506,13 @@ fn graph(ui: &mut Ui, samples: &[u16]) {
 			colors.muted,
 		);
 	}
+	let span = samples.len().max(SAMPLES);
+	let denom = (span.saturating_sub(1)).max(1) as f32;
 	let points: Vec<_> = samples
 		.iter()
 		.enumerate()
 		.map(|(index, &millis)| {
-			let x = (SAMPLES - samples.len() + index) as f32 / (SAMPLES - 1) as f32;
+			let x = (span.saturating_sub(samples.len()) + index) as f32 / denom;
 			let y = f32::from(millis) / max as f32;
 			Pos2::new(
 				egui::lerp(plot.left()..=right, x),
@@ -471,7 +522,7 @@ fn graph(ui: &mut Ui, samples: &[u16]) {
 		.collect();
 	if let [point] = points.as_slice() {
 		painter.circle_filled(*point, 2.0, colors.accent);
-	} else {
+	} else if points.len() >= 2 {
 		painter.add(Shape::line(points, Stroke::new(1.5, colors.accent)));
 	}
 }

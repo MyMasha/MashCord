@@ -22,6 +22,7 @@ struct Request {
 	clock: String,
 	offset: String,
 	style: Option<u8>,
+	focus: bool,
 	rejected: bool,
 }
 
@@ -71,6 +72,7 @@ impl Picker {
 					offset.abs() % 3600 / 60
 				),
 				style: None,
+				focus: true,
 				rejected: false,
 			});
 			return None;
@@ -100,27 +102,46 @@ impl Picker {
 		let request = self.request.as_mut()?;
 		let mut picked = None;
 		let mut cancel = false;
+		let mut enter_submit = false;
 		let response =
 			dialog::Dialog::new("composer-timestamp", translate("timestamp-picker-title"))
 				.icon(crate::icons::Icon::Calendar)
 				.width(400.0)
 				.show(ctx, |d| {
 					d.content(|ui| {
-						for (label, value, limit) in [
+						let mut edited = false;
+						let focus_date = std::mem::take(&mut request.focus);
+						for (index, (label, value, limit)) in [
 							("timestamp-picker-date", &mut request.date, 10),
 							("timestamp-picker-clock", &mut request.clock, 8),
 							("timestamp-picker-offset", &mut request.offset, 6),
-						] {
+						]
+						.into_iter()
+						.enumerate()
+						{
 							ui.label(translate(label));
-							ui.add(
+							let edit = ui.add(
 								egui::TextEdit::singleline(value)
 									.id_salt(label)
 									.char_limit(limit)
 									.desired_width(f32::INFINITY),
 							);
+							if index == 0 && focus_date {
+								edit.request_focus();
+							}
+							if edit.changed() {
+								edited = true;
+							}
+							if edit.lost_focus()
+								&& ui.input(|input| input.key_pressed(egui::Key::Enter))
+								&& !egui::Popup::is_any_open(ctx)
+							{
+								enter_submit = true;
+							}
 						}
 						ui.weak(translate("timestamp-picker-offset-hint"));
 						ui.label(translate("timestamp-picker-format"));
+						let previous_style = request.style;
 						egui::ComboBox::from_id_salt("timestamp-style")
 							.selected_text(translate(style_key(request.style)))
 							.show_ui(ui, |ui| {
@@ -143,6 +164,9 @@ impl Picker {
 									);
 								}
 							});
+						if edited || request.style != previous_style {
+							request.rejected = false;
+						}
 						if let Some(seconds) = parse(&request.date, &request.clock, &request.offset)
 						{
 							if request.style == Some(b'R') {
@@ -171,12 +195,6 @@ impl Picker {
 						}
 					});
 					d.footer(|ui| {
-						cancel = dialog::action(
-							ui,
-							&translate("timestamp-picker-cancel"),
-							dialog::Action::Neutral,
-						)
-						.clicked();
 						let seconds = parse(&request.date, &request.clock, &request.offset);
 						let insert = ui
 							.add_enabled_ui(seconds.is_some(), |ui| {
@@ -187,7 +205,13 @@ impl Picker {
 								)
 							})
 							.inner
-							.clicked();
+							.clicked() || (enter_submit && seconds.is_some());
+						cancel = dialog::action(
+							ui,
+							&translate("timestamp-picker-cancel"),
+							dialog::Action::Neutral,
+						)
+						.clicked();
 						if insert && let Some(seconds) = seconds {
 							picked = Some(mentions::Pick::timestamp(
 								request.range.clone(),

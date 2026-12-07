@@ -296,9 +296,18 @@ impl MessagingUi {
 	/// Update controls for the signed-out header, rendered inside its menu popup so the
 	/// screen never grows a second, movable window.
 	pub fn updates_menu(&mut self, ui: &mut egui::Ui, demo: bool) {
-		ui.set_min_width(340.0);
-		ui.set_max_width(340.0);
-		self.update_settings(ui, demo);
+		let available = ui.ctx().content_rect().size();
+		let width = (available.x - 24.0).clamp(240.0, 340.0);
+		ui.set_min_width(width);
+		ui.set_max_width(width);
+		egui::ScrollArea::vertical()
+			.id_salt("signed-out-updates-menu")
+			.max_height((available.y - 120.0).max(200.0))
+			.auto_shrink([false, true])
+			.show(ui, |ui| {
+				ui.set_width(ui.available_width());
+				self.update_settings(ui, demo);
+			});
 	}
 
 	pub(super) fn update_settings(&mut self, ui: &mut egui::Ui, demo: bool) {
@@ -383,7 +392,8 @@ impl MessagingUi {
 									.color(colors.muted),
 							)
 							.truncate(),
-						);
+						)
+						.on_hover_text(&self.updates.status);
 					});
 				});
 			});

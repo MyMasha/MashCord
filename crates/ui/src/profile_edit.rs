@@ -369,7 +369,12 @@ impl Editor {
 					.as_ref()
 					.map_or(Picture::Remote, Picture::Pending),
 				Some(None) => Picture::Removed,
-				None => Picture::Remote,
+				None => match &self.saved_picture {
+					Some((hash, texture)) if hash.is_some() && *hash == profile.user.avatar => {
+						Picture::Saved(texture)
+					}
+					_ => Picture::Remote,
+				},
 			};
 			preview(
 				ui,

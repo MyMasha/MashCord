@@ -85,7 +85,7 @@ impl State {
 		let effective = self.extension_preserve_deleted || self.message_logger.enabled();
 		if self.preserve_deleted_messages != effective {
 			self.preserve_deleted_messages = effective;
-			self.revision += 1;
+			self.revision = self.revision.wrapping_add(1);
 		}
 		self.timeline.set_preserve_deleted_messages(effective);
 		for entry in &mut self.resident.entries {
@@ -96,7 +96,7 @@ impl State {
 	/// Remove one session-retained deleted row from the active timeline.
 	pub fn discard_preserved_deleted(&mut self, id: Id) {
 		if self.timeline.discard_preserved(id) {
-			self.revision += 1;
+			self.revision = self.revision.wrapping_add(1);
 		}
 	}
 
@@ -267,7 +267,7 @@ impl State {
 			return;
 		}
 		self.resident.remove(channel);
-		if self
+		while self
 			.resident
 			.entries
 			.iter()
@@ -276,7 +276,7 @@ impl State {
 		{
 			self.evict_resident(true);
 		}
-		if self.resident.entries.len() == MAX_WINDOWS {
+		while self.resident.entries.len() >= MAX_WINDOWS {
 			self.evict_resident(false);
 		}
 		self.resident.entries.push_back(Window {
@@ -325,7 +325,7 @@ impl State {
 				self.timeline = timeline;
 			} else {
 				self.resident.remove(identity.id);
-				if self.resident.entries.len() == MAX_WINDOWS {
+				while self.resident.entries.len() >= MAX_WINDOWS {
 					self.evict_resident(false);
 				}
 				let older_exhausted = self.older_exhausted && !timeline.older_evicted();

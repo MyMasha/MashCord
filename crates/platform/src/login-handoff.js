@@ -13,7 +13,7 @@
     } catch { return false; }
   };
   const deliver = value => {
-    if (delivered || Date.now() - opened > 600000 || typeof value !== "string" || value.length < 16 || value.length > 2048 || /\s/.test(value)) return;
+    if (delivered || Date.now() - opened > 600000 || typeof value !== "string" || value.length < 16 || value.length > 2048 || !/^[\x21-\x7e]+$/.test(value)) return;
     delivered = true;
     window.ipc.postMessage(capability + value);
   };

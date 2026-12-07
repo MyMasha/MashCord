@@ -600,8 +600,12 @@ fn reorder(
 				if used + advance > width && end > start {
 					break;
 				}
+				let candidate = range.end.min(line.end);
+				if candidate < start || !text.is_char_boundary(candidate) {
+					continue;
+				}
 				used += advance;
-				end = range.end;
+				end = candidate;
 				if text[start..end].ends_with(char::is_whitespace) {
 					word = Some(end);
 				}
@@ -628,11 +632,13 @@ fn reorder(
 					} else {
 						rect.min.x + share * index as f32
 					};
-					cells[char] = Cell {
-						left,
-						width: share,
-						rtl,
-					};
+					if let Some(slot) = cells.get_mut(char) {
+						*slot = Cell {
+							left,
+							width: share,
+							rtl,
+						};
+					}
 				}
 			}
 			let template = row.glyphs.first().copied().unwrap_or(fallback_template);
@@ -750,9 +756,13 @@ fn shape_line(
 			let (range, from, rtl) = pieces.iter().find(|(range, from, _)| {
 				(*from..from + range.len()).contains(&cluster.bytes.start)
 			})?;
-			let bytes =
-				range.start + cluster.bytes.start - from..range.start + cluster.bytes.end - from;
-			Some((bytes, cluster.rect.translate(-origin), *rtl))
+			let end = cluster
+				.bytes
+				.end
+				.clamp(cluster.bytes.start, from + range.len());
+			let bytes = range.start + cluster.bytes.start - from..range.start + end - from;
+			(job.text.is_char_boundary(bytes.start) && job.text.is_char_boundary(bytes.end))
+				.then(|| (bytes, cluster.rect.translate(-origin), *rtl))
 		})
 		.collect();
 	((*placed.row).clone(), clusters)
@@ -827,7 +837,7 @@ impl Bidi {
 		let Some((index, cell)) = row
 			.chars
 			.clone()
-			.map(|i| (i, self.cells[i]))
+			.filter_map(|i| self.cells.get(i).copied().map(|cell| (i, cell)))
 			.min_by(|a, b| {
 				let distance = |cell: &Cell| (x - x.clamp(cell.left, cell.left + cell.width)).abs();
 				distance(&a.1).total_cmp(&distance(&b.1))

@@ -1,6 +1,6 @@
 //! Offline lifecycle pressure using the shipping reducer and cache budgets.
 use client_core::{Command, Envelope, Event, State};
-use model::{Channel, Freshness, Id, Message, MessagePatch, Patch};
+use model::{Freshness, Id, Message, MessagePatch, Patch};
 use std::time::{Duration, Instant};
 
 fn apply(state: &mut State, event: Event) {
@@ -23,23 +23,7 @@ fn ready(state: &mut State) {
 			guilds: vec![],
 			permissions: Default::default(),
 			channels: (20..52)
-				.map(|id| Channel {
-					user_limit: None,
-					slowmode: 0,
-					id: Id(id),
-					guild: None,
-					parent_id: None,
-					kind: 1,
-					position: 0,
-					name: format!("Synthetic soak {id}"),
-					recipients: vec![],
-					last_message: None,
-					member_list_id: None,
-					tags: None,
-					message_count: None,
-					icon: None,
-					nsfw: false,
-				})
+				.map(|id| crate::dm_channel(Id(id), format!("Synthetic soak {id}"), None))
 				.collect(),
 		},
 	);
@@ -113,14 +97,14 @@ pub fn run(duration: Duration) {
 			apply(
 				&mut state,
 				Event::Patch(MessagePatch {
-					poll: model::Patch::Absent,
+					poll: Patch::Absent,
 					sticker_items: Patch::Absent,
 					id: Id(base + 2),
 					channel,
 					content: Patch::Value("Edited during load".into()),
-					components: model::Patch::Absent,
-					flags: model::Patch::Absent,
-					application_id: model::Patch::Absent,
+					components: Patch::Absent,
+					flags: Patch::Absent,
+					application_id: Patch::Absent,
 					extra_content: Default::default(),
 					reactions: Patch::Absent,
 					mentions: Patch::Absent,

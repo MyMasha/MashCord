@@ -17,6 +17,24 @@ use std::{
 use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
 use zeroize::Zeroizing;
 
+fn voice_popout_viewport_id() -> egui::ViewportId {
+	egui::ViewportId::from_hash_of("mashcord-voice-popout")
+}
+
+fn request_voice_repaint(ctx: &egui::Context, popout_open: bool) {
+	ctx.request_repaint();
+	if popout_open {
+		ctx.request_repaint_of(voice_popout_viewport_id());
+	}
+}
+
+fn request_voice_repaint_after(ctx: &egui::Context, wait: Duration, popout_open: bool) {
+	ctx.request_repaint_after(wait);
+	if popout_open {
+		ctx.request_repaint_after_for(wait, voice_popout_viewport_id());
+	}
+}
+
 fn permission_mutes_microphone(
 	state: &State,
 	channel: Id,
@@ -273,20 +291,23 @@ fn store_remote_frame(
 	if !frame.picture.is_valid() {
 		return false;
 	}
-	let entry = if let Some(index) = pictures.iter().position(|(user, _, _)| *user == frame.user) {
-		&mut pictures[index]
+	if let Some(entry) = pictures.iter_mut().find(|(user, _, _)| *user == frame.user) {
+		let mut data = std::mem::take(&mut entry.1.data);
+		data.clear();
+		data.extend_from_slice(frame.picture.data);
+		entry.1 = frame.picture.with_data(data);
+		entry.2 = true;
+		true
 	} else if pictures.len() < MAX_REMOTE_VIDEO {
-		pictures.push((frame.user, frame.picture.with_data(Vec::new()), false));
-		pictures.last_mut().expect("remote frame inserted")
+		pictures.push((
+			frame.user,
+			frame.picture.with_data(frame.picture.data.to_vec()),
+			true,
+		));
+		true
 	} else {
-		return false;
-	};
-	let mut data = std::mem::take(&mut entry.1.data);
-	data.clear();
-	data.extend_from_slice(frame.picture.data);
-	entry.1 = frame.picture.with_data(data);
-	entry.2 = true;
-	true
+		false
+	}
 }
 
 #[allow(clippy::chunks_exact_to_as_chunks)] // Matches egui's allocation fallback loop.
@@ -382,14 +403,15 @@ pub struct Voice {
 	retiring: Option<mpsc::Receiver<()>>,
 	device_scan: Option<mpsc::Receiver<Result<discord_voice::audio::DeviceList, &'static str>>>,
 	camera_scan: Option<mpsc::Receiver<Result<discord_voice::camera::DeviceList, &'static str>>>,
-	/// Remote camera textures behind `ui.voice_remote_video`, by user.
-	remote_textures: Vec<(Id, crate::gpu_video::VideoTexture)>,
+	/// Remote camera textures behind `ui.voice_remote_video`, by user, with cached upload labels.
+	remote_textures: Vec<(Id, String, crate::gpu_video::VideoTexture)>,
 	/// A joined call failed; the next poll plays the leave cue a hangup would.
 	leave_cue: bool,
 	rejoin: Option<Rejoin>,
 	/// Media dropped and a rejoin is scheduled: the main gateway may have died with it, so the
 	/// app should confirm that socket before the rejoin depends on it.
 	pub gateway_check: bool,
+	popout_open: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Voice {
 	pub fn stop(&mut self) {
@@ -643,8 +665,8 @@ impl Voice {
 				.as_ref()
 				.is_some_and(|pending| pending.changed(event))
 		});
-		if restart {
-			let pending = self.live.as_mut().unwrap().negotiation.take();
+		if restart && let Some(live) = self.live.as_mut() {
+			let pending = live.negotiation.take();
 			self.stop();
 			self.pending = pending;
 		}
@@ -916,7 +938,7 @@ impl Voice {
 			if elapsed >= REJOIN_STABLE {
 				self.rejoin = None;
 			} else {
-				ctx.request_repaint_after(REJOIN_STABLE - elapsed);
+				request_voice_repaint_after(ctx, REJOIN_STABLE - elapsed, ui.voice_popout_open);
 			}
 			return None;
 		}
@@ -927,9 +949,11 @@ impl Voice {
 			return None;
 		}
 		if now < at || self.retiring.is_some() {
-			ctx.request_repaint_after(
+			request_voice_repaint_after(
+				ctx,
 				at.saturating_duration_since(now)
 					.max(Duration::from_millis(50)),
+				ui.voice_popout_open,
 			);
 			return None;
 		}
@@ -981,13 +1005,16 @@ impl Voice {
 		ui: &mut ui::MessagingUi,
 		ctx: &egui::Context,
 	) -> Option<Command> {
+		let popout_open = ui.voice_popout_open;
+		self.popout_open
+			.store(popout_open, std::sync::atomic::Ordering::Release);
 		self.reap();
 		if !state.demo {
 			ui.voice_latency = ui::VoiceLatency::default();
 		}
 		if std::mem::take(&mut self.leave_cue) && ui.notification_options.allows(Sound::UserLeave) {
 			ui.notification_preview = Some(Sound::UserLeave);
-			ctx.request_repaint();
+			request_voice_repaint(ctx, popout_open);
 		}
 		if let Some(command) = self.poll_rejoin(state, ui, ctx) {
 			return Some(command);
@@ -1085,7 +1112,7 @@ impl Voice {
 				&& ui.notification_options.allows(Sound::UserLeave)
 			{
 				ui.notification_preview = Some(Sound::UserLeave);
-				ctx.request_repaint();
+				request_voice_repaint(ctx, popout_open);
 			}
 			let command = current.map(|(_, channel, request)| self.end_control(channel, request));
 			self.stop();
@@ -1131,8 +1158,10 @@ impl Voice {
                     "Discord did not answer the voice join within 30 seconds; the account may still be in the channel",
                 );
 			}
-			ctx.request_repaint_after(
+			request_voice_repaint_after(
+				ctx,
 				Duration::from_secs(30).saturating_sub(pending.started.elapsed()),
+				popout_open,
 			);
 		}
 		if self.retiring.is_none()
@@ -1141,8 +1170,8 @@ impl Voice {
 					&& p.session.is_some()
 					&& p.negotiation_revision.is_some()
 					&& p.server.is_some()
-			}) {
-			let pending = self.pending.take().expect("pending negotiation");
+			}) && let Some(pending) = self.pending.take()
+		{
 			let listen_only = permission_mutes_microphone(
 				state,
 				pending.channel,
@@ -1159,12 +1188,13 @@ impl Voice {
 			}
 		}
 		if self.pending.is_some() && self.retiring.is_some() {
-			ctx.request_repaint_after(Duration::from_millis(50));
+			request_voice_repaint_after(ctx, Duration::from_millis(50), popout_open);
 		}
 		let mut failure = None;
 		let mut command = None;
-		if let Some(live) = &mut self.live {
-			let call = state.voice.active.as_ref().expect("matching active call");
+		if let Some(live) = &mut self.live
+			&& let Some(call) = state.voice.active.as_ref()
+		{
 			let deafened = call.deafened || call.server_deafened;
 			let muted = call.muted
 				|| permission_mutes_microphone(
@@ -1312,7 +1342,7 @@ impl Voice {
 								Phase::Waiting
 							},
 						});
-						ctx.request_repaint_after(remaining);
+						request_voice_repaint_after(ctx, remaining, popout_open);
 					}
 					Ok(None) => {}
 					Err(error) => failure = Some(error),
@@ -1356,13 +1386,21 @@ impl Voice {
 				) && ui.notification_options.allows(cue)
 				{
 					ui.notification_preview = Some(cue);
-					ctx.request_repaint();
+					request_voice_repaint(ctx, popout_open);
 				}
 			}
 			// Uploading is a plane copy into GPU staging, so it runs under the slot lock
 			// instead of cloning each picture out first. Skip uploads while minimized/occluded.
+			let popout_id = voice_popout_viewport_id();
 			let hidden = ctx.input(|input| {
-				input.viewport().minimized == Some(true) || input.viewport().occluded == Some(true)
+				let root_hidden = input.viewport().minimized == Some(true)
+					|| input.viewport().occluded == Some(true);
+				let popout_hidden =
+					!popout_open
+						|| input.raw.viewports.get(&popout_id).is_some_and(|vp| {
+							vp.minimized == Some(true) || vp.occluded == Some(true)
+						});
+				root_hidden && popout_hidden
 			});
 			if !hidden && let Ok(mut slot) = live.remote_video.try_lock() {
 				for (user, picture, dirty) in slot.iter_mut() {
@@ -1370,45 +1408,53 @@ impl Voice {
 						continue;
 					}
 					let user = Id(*user);
-					let index = match self.remote_textures.iter().position(|(id, _)| *id == user) {
+					let index = match self
+						.remote_textures
+						.iter()
+						.position(|(id, _, _)| *id == user)
+					{
 						Some(index) => index,
 						None if self.remote_textures.len() < MAX_REMOTE_VIDEO => {
-							self.remote_textures.push((user, Default::default()));
+							self.remote_textures.push((
+								user,
+								format!("remote-camera-{}", user.0),
+								Default::default(),
+							));
 							self.remote_textures.len() - 1
 						}
 						None => continue,
 					};
-					let name = format!("remote-camera-{}", user.0);
-					let Some(texture) =
-						self.remote_textures[index]
-							.1
-							.upload(ctx, &name, picture.borrow())
-					else {
+					let (_, name, video_texture) = &mut self.remote_textures[index];
+					let Some(texture) = video_texture.upload(ctx, name, picture.borrow()) else {
 						continue;
 					};
 					match ui.voice_remote_video.iter_mut().find(|(id, _)| *id == user) {
 						Some((_, shown)) => *shown = texture,
 						None => ui.voice_remote_video.push((user, texture)),
 					}
+					if popout_open {
+						ctx.request_repaint_of(popout_id);
+					}
 				}
 			}
 			// Cameras announced off, or participants who left, release their textures.
-			let visible: Vec<Id> = state
-				.voice
-				.active
-				.as_ref()
-				.map(|call| {
+			let is_visible = |id: Id| {
+				state.voice.active.as_ref().is_some_and(|call| {
 					call.participants
 						.iter()
-						.filter(|participant| participant.video)
-						.map(|participant| participant.user)
-						.collect()
+						.any(|participant| participant.video && participant.user == id)
 				})
-				.unwrap_or_default();
-			ui.voice_remote_video.retain(|(id, _)| visible.contains(id));
-			self.remote_textures.retain(|(id, _)| visible.contains(id));
-			if let Ok(mut pictures) = live.remote_video.try_lock() {
-				pictures.retain(|(id, _, _)| visible.contains(&Id(*id)));
+			};
+			if !ui.voice_remote_video.is_empty() {
+				ui.voice_remote_video.retain(|(id, _)| is_visible(*id));
+			}
+			if !self.remote_textures.is_empty() {
+				self.remote_textures.retain(|(id, _, _)| is_visible(*id));
+			}
+			if let Ok(mut pictures) = live.remote_video.try_lock()
+				&& !pictures.is_empty()
+			{
+				pictures.retain(|(id, _, _)| is_visible(Id(*id)));
 			}
 		}
 		if failure.is_none()
@@ -1438,18 +1484,14 @@ impl Voice {
 			return self.give_up_rejoin(state, discord_voice::DISCONNECTED_BY_DISCORD, true);
 		}
 		if failure.is_some()
-			&& self
-				.live
-				.as_ref()
-				.is_some_and(|live| live.negotiation.is_some())
+			&& let Some(mut pending) = self.live.as_mut().and_then(|live| live.negotiation.take())
 		{
-			let mut pending = self.live.as_mut().unwrap().negotiation.take().unwrap();
 			pending.failed_candidate = true;
 			self.stop();
 			self.pending = Some(pending);
 			// Only new service credentials can retry. Do not hang up another client's candidate.
 			state.status = "Waiting for current voice connection details";
-			ctx.request_repaint_after(Duration::from_millis(50));
+			request_voice_repaint_after(ctx, Duration::from_millis(50), popout_open);
 			return None;
 		}
 		if failure == Some(discord_voice::DISCONNECTED_BY_DISCORD)
@@ -1464,7 +1506,7 @@ impl Voice {
 		{
 			let waited = live.closed.get_or_insert_with(Instant::now).elapsed();
 			if waited < MOVE_GRACE {
-				ctx.request_repaint_after(MOVE_GRACE - waited);
+				request_voice_repaint_after(ctx, MOVE_GRACE - waited, popout_open);
 				return None;
 			}
 		}
@@ -1476,28 +1518,25 @@ impl Voice {
 		if command.is_some() {
 			return command;
 		}
-		let call = self.live.as_ref().map(|live| crate::screen::Call {
-			generation: live.generation,
-			channel: live.channel,
-			request: live.request,
-			user: live.user,
-			peer: live.peer,
-			session: live.session.as_str(),
-			identity: live.identity.clone(),
-		});
-		let watched = self.live.as_ref().map(|live| crate::screen::Call {
-			generation: live.generation,
-			channel: live.channel,
-			request: live.request,
-			user: live.user,
-			peer: live.peer,
-			session: live.session.as_str(),
-			identity: live.identity.clone(),
-		});
-		let stream_audio = self.live.as_ref().map(|live| live.stream_audio.clone());
-		if let Some(command) = self.screen.poll(runtime, state, ui, ctx, call) {
+		fn screen_call(live: &Live) -> crate::screen::Call<'_> {
+			crate::screen::Call {
+				generation: live.generation,
+				channel: live.channel,
+				request: live.request,
+				user: live.user,
+				peer: live.peer,
+				session: live.session.as_str(),
+				identity: live.identity.clone(),
+			}
+		}
+		if let Some(command) =
+			self.screen
+				.poll(runtime, state, ui, ctx, self.live.as_ref().map(screen_call))
+		{
 			return Some(command);
 		}
+		let watched = self.live.as_ref().map(screen_call);
+		let stream_audio = self.live.as_ref().map(|live| live.stream_audio.clone());
 		self.watch
 			.poll(runtime, state, ui, ctx, watched, stream_audio)
 	}
@@ -1521,24 +1560,25 @@ impl Voice {
 			ui.voice_preview_telemetry = None;
 			return;
 		}
-		if self.mic_preview.is_none() {
-			let failure = Arc::new(OnceLock::new());
-			let worker_failure = failure.clone();
-			let wake = ctx.clone();
-			match Audio::preview(
-				Devices {
-					input: ui.voice_input.clone(),
-					output: ui.voice_output.clone(),
-				},
-				move |result| {
-					if let Err(error) = result {
-						let _ = worker_failure.set(error);
-					}
-					wake.request_repaint();
-				},
-			) {
-				Ok(audio) => {
-					self.mic_preview = Some(MicPreview {
+		let preview = match &mut self.mic_preview {
+			Some(preview) => preview,
+			entry => {
+				let failure = Arc::new(OnceLock::new());
+				let worker_failure = failure.clone();
+				let wake = ctx.clone();
+				match Audio::preview(
+					Devices {
+						input: ui.voice_input.clone(),
+						output: ui.voice_output.clone(),
+					},
+					move |result| {
+						if let Err(error) = result {
+							let _ = worker_failure.set(error);
+						}
+						wake.request_repaint();
+					},
+				) {
+					Ok(audio) => entry.insert(MicPreview {
 						audio,
 						devices: Devices {
 							input: ui.voice_input.clone(),
@@ -1546,22 +1586,21 @@ impl Voice {
 						},
 						failure,
 						started: Instant::now(),
-					})
-				}
-				Err(error) => {
-					ui.voice_preview_status = error;
-					ui.voice_preview_requested = false;
-					ui.voice_preview_telemetry = None;
-					return;
+					}),
+					Err(error) => {
+						ui.voice_preview_status = error;
+						ui.voice_preview_requested = false;
+						ui.voice_preview_telemetry = None;
+						return;
+					}
 				}
 			}
-		}
-		let preview = self.mic_preview.as_mut().expect("preview started");
-		let devices = Devices {
-			input: ui.voice_input.clone(),
-			output: ui.voice_output.clone(),
 		};
-		if devices != preview.devices {
+		if preview.devices.input != ui.voice_input || preview.devices.output != ui.voice_output {
+			let devices = Devices {
+				input: ui.voice_input.clone(),
+				output: ui.voice_output.clone(),
+			};
 			preview.audio.set_devices(devices.clone());
 			preview.devices = devices;
 			preview.started = Instant::now();
@@ -1777,7 +1816,7 @@ impl Voice {
 			self.camera_restart_deadline = Some(Instant::now() + Duration::from_secs(5));
 			ui.voice_camera_preview = None;
 			ui.voice_camera_status = "Updating camera frame rate…";
-			ctx.request_repaint_after(Duration::from_millis(50));
+			request_voice_repaint_after(ctx, Duration::from_millis(50), ui.voice_popout_open);
 			return None;
 		}
 		let preview_allowed = camera_preview_allowed(state);
@@ -1801,7 +1840,11 @@ impl Voice {
 					.camera_restart_deadline
 					.is_some_and(|deadline| Instant::now() < deadline)
 				{
-					ctx.request_repaint_after(Duration::from_millis(50));
+					request_voice_repaint_after(
+						ctx,
+						Duration::from_millis(50),
+						ui.voice_popout_open,
+					);
 					return None;
 				}
 				self.camera_restart_deadline = None;
@@ -1826,6 +1869,7 @@ impl Voice {
 			let preview = receive.clone();
 			let start = live.camera_clock;
 			let wake = ctx.clone();
+			let frame_popout = self.popout_open.clone();
 			// Numbers every encoded picture, so the transport sees any picture lost on the way.
 			let sequence = std::sync::atomic::AtomicU64::new(0);
 			let on_frame = std::sync::Arc::new(move |frame: discord_voice::camera::Frame| {
@@ -1846,15 +1890,24 @@ impl Voice {
 				if let Ok(mut slot) = preview.try_lock()
 					&& store_camera_frame(&mut slot, &frame.rgb)
 				{
-					wake.request_repaint();
+					request_voice_repaint(
+						&wake,
+						frame_popout.load(std::sync::atomic::Ordering::Acquire),
+					);
 				}
 			});
 			let wake = ctx.clone();
+			let stop_popout = self.popout_open.clone();
 			match discord_voice::camera::Camera::start_with_frame_rate(
 				ui.voice_camera_device.clone(),
 				ui.voice_camera_rate,
 				on_frame,
-				std::sync::Arc::new(move || wake.request_repaint()),
+				std::sync::Arc::new(move || {
+					request_voice_repaint(
+						&wake,
+						stop_popout.load(std::sync::atomic::Ordering::Acquire),
+					);
+				}),
 			) {
 				Ok(camera) => {
 					self.camera_device = ui.voice_camera_device.clone();
@@ -1887,8 +1940,11 @@ impl Voice {
 				let cue = model::notification_preferences::Sound::CameraOn;
 				if ui.notification_options.allows(cue) {
 					ui.notification_preview = Some(cue);
-					ctx.request_repaint();
+					request_voice_repaint(ctx, ui.voice_popout_open);
 				}
+			}
+			if ui.voice_popout_open {
+				ctx.request_repaint_of(voice_popout_viewport_id());
 			}
 			// The local tile is the confirmation; no lingering status line.
 			ui.voice_camera_status = "";
@@ -1917,6 +1973,7 @@ impl Voice {
 		let (speaking, speakers) = watch::channel([0; 64]);
 		let (latency_send, latency) = watch::channel(ui::VoiceLatency::default());
 		let wake = ctx.clone();
+		let audio_popout = self.popout_open.clone();
 		let devices = Devices {
 			input: ui.voice_input.clone(),
 			output: ui.voice_output.clone(),
@@ -1929,7 +1986,10 @@ impl Voice {
 				if let Err(error) = result {
 					let _ = audio_failure.set(error);
 				}
-				wake.request_repaint();
+				request_voice_repaint(
+					&wake,
+					audio_popout.load(std::sync::atomic::Ordering::Acquire),
+				);
 			},
 		)?;
 		let (controls, control_receive) = watch::channel(Controls {
@@ -1949,12 +2009,16 @@ impl Voice {
 			Arc::new(std::sync::Mutex::new(Vec::new()));
 		let pictures = remote_video.clone();
 		let picture_wake = ctx.clone();
+		let picture_popout = self.popout_open.clone();
 		let sink: discord_voice::VideoSink = Arc::new(move |frame: discord_voice::RemoteFrame| {
 			if pictures
 				.lock()
 				.is_ok_and(|mut pictures| store_remote_frame(&mut pictures, frame))
 			{
-				picture_wake.request_repaint();
+				request_voice_repaint(
+					&picture_wake,
+					picture_popout.load(std::sync::atomic::Ordering::Acquire),
+				);
 			}
 		});
 		audio.set_controls(listen_only || ui.voice_push_to_talk, false);
@@ -1992,8 +2056,10 @@ impl Voice {
 		let media_identity = identity.clone();
 		let transport_failure = failure.clone();
 		let wake = ctx.clone();
+		let task_popout = self.popout_open.clone();
 		let task = runtime.spawn(async move {
 			let status_wake = wake.clone();
+			let status_popout = task_popout.clone();
 			let result = discord_voice::run_with_identity(
 				credentials,
 				capture,
@@ -2014,19 +2080,28 @@ impl Voice {
 							} else {
 								latency_send.send_replace(ui::VoiceLatency::default());
 							}
-							status_wake.request_repaint();
+							request_voice_repaint(
+								&status_wake,
+								status_popout.load(std::sync::atomic::Ordering::Acquire),
+							);
 							return Ok(());
 						}
 						Status::Speaking(users) => {
 							speaking.send_replace(*users);
-							status_wake.request_repaint();
+							request_voice_repaint(
+								&status_wake,
+								status_popout.load(std::sync::atomic::Ordering::Acquire),
+							);
 							return Ok(());
 						}
 						Status::RemoteAudio => {
 							if status_events.strong_count() == 0 {
 								return Err(());
 							}
-							status_wake.request_repaint();
+							request_voice_repaint(
+								&status_wake,
+								status_popout.load(std::sync::atomic::Ordering::Acquire),
+							);
 							return Ok(());
 						}
 						_ => {}
@@ -2063,7 +2138,10 @@ impl Voice {
 						Status::RemoteAudio | Status::Latency(_) | Status::Speaking(_) => {}
 					}
 					drop(notices);
-					status_wake.request_repaint();
+					request_voice_repaint(
+						&status_wake,
+						status_popout.load(std::sync::atomic::Ordering::Acquire),
+					);
 					Ok(())
 				},
 				media_identity,
@@ -2072,7 +2150,10 @@ impl Voice {
 			if let Err(error) = result {
 				let _ = transport_failure.set(error);
 			}
-			wake.request_repaint();
+			request_voice_repaint(
+				&wake,
+				task_popout.load(std::sync::atomic::Ordering::Acquire),
+			);
 		});
 		self.live = Some(Live {
 			generation: pending.generation,

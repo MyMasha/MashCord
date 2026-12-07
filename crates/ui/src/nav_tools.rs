@@ -689,7 +689,7 @@ pub fn show_channel_tabs_bar(
 					ui.allocate_exact_size(Vec2::splat(MIN_HITBOX_HEIGHT), Sense::click());
 				#[cfg(test)]
 				out.hitboxes.push(add_rect);
-				let add_fill = if add_resp.hovered() {
+				let add_fill = if current_channel.is_some() && add_resp.hovered() {
 					colors.hover
 				} else {
 					colors.raised.gamma_multiply(0.75)
@@ -706,10 +706,12 @@ pub fn show_channel_tabs_bar(
 					},
 				);
 				if add_resp
-					.on_hover_text(
-						"Open tab for current conversation (Ctrl+Shift+T reopens closed)",
-					)
-					.clicked()
+					.on_hover_text(if current_channel.is_some() {
+						"Open tab for current conversation (Ctrl+Shift+T reopens closed)"
+					} else {
+						"Select a conversation to open a tab (Ctrl+Shift+T reopens closed)"
+					})
+					.clicked() && current_channel.is_some()
 				{
 					clicked_add = true;
 				}
@@ -924,20 +926,26 @@ pub fn show_server_search_control(
 		);
 	}
 	response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Search servers"));
-	if response.on_hover_text("Filter servers by name").clicked() {
+	let trigger_clicked = response.on_hover_text("Filter servers by name").clicked();
+	if trigger_clicked {
 		search.toggle();
 	}
 
 	if !search.open {
 		return;
 	}
-	if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+	let no_modal = ui.ctx().memory(|memory| memory.top_modal_layer().is_none());
+	if no_modal
+		&& !egui::Popup::is_any_open(ui.ctx())
+		&& ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+	{
 		search.close();
 		return;
 	}
 	let anchor = Pos2::new(rect.right() + 10.0, rect.top());
-	egui::Area::new(egui::Id::unique("server-search-popover"))
+	let area = egui::Area::new(egui::Id::unique("server-search-popover"))
 		.order(egui::Order::Foreground)
+		.constrain(true)
 		.fixed_pos(anchor)
 		.show(ui.ctx(), |ui| {
 			egui::Frame::new()
@@ -959,13 +967,6 @@ pub fn show_server_search_control(
 						search.clamp_query();
 						if std::mem::take(&mut search.focus_requested) {
 							edit.request_focus();
-						}
-						if edit.has_focus()
-							&& ui.input_mut(|i| {
-								i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-							}) {
-							search.close();
-							return;
 						}
 						if search.is_filtering() {
 							ui.label(
@@ -1007,6 +1008,16 @@ pub fn show_server_search_control(
 					});
 				});
 		});
+	let clicked_outside_rail = ui.ctx().input(|input| {
+		input.pointer.any_pressed()
+			&& input
+				.pointer
+				.interact_pos()
+				.is_some_and(|pos| !area.response.rect.contains(pos) && pos.x > rect.right() + 8.0)
+	});
+	if !trigger_clicked && no_modal && clicked_outside_rail {
+		search.close();
+	}
 }
 
 #[cfg(test)]

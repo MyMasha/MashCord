@@ -161,12 +161,17 @@ impl Selection {
 		}
 		let text = source.text();
 		let hash = egui::epaint::util::hash(text);
-		let pointer = ui.input(|input| input.pointer.hover_pos());
-		let pressed = !egui::Popup::is_any_open(ui.ctx())
-			&& ui.input(|input| input.pointer.primary_pressed());
-		let down =
-			!egui::Popup::is_any_open(ui.ctx()) && ui.input(|input| input.pointer.primary_down());
-		let shift = ui.input(|input| input.modifiers.shift);
+		let popup_open = egui::Popup::is_any_open(ui.ctx());
+		let (pointer, primary_pressed, primary_down, shift) = ui.input(|input| {
+			(
+				input.pointer.hover_pos(),
+				input.pointer.primary_pressed(),
+				input.pointer.primary_down(),
+				input.modifiers.shift,
+			)
+		});
+		let pressed = !popup_open && primary_pressed;
+		let down = !popup_open && primary_down;
 		if pressed
 			&& response.contains_pointer()
 			&& let Some(pos) = pointer
@@ -299,7 +304,7 @@ impl Selection {
 		if self.focus.is_some_and(|end| end.id == response.id) {
 			self.focus_seen = true;
 		}
-		if self.requested || (self.mapped && egui::Popup::is_any_open(ui.ctx())) {
+		if self.requested || (self.mapped && popup_open) {
 			let bytes = source.bytes();
 			if self
 				.observed_bytes
@@ -438,14 +443,13 @@ pub(super) fn native(
 			.nth(index)
 			.map_or(text.len(), |(byte, _)| byte)
 	};
-	let selected = ui.ctx().plugin_or_default::<Selection>().lock().run(
-		ui,
-		response,
-		Source::Native(galley.clone()),
-		false,
-		bytes,
-	);
-	if !ui.ctx().plugin_or_default::<Selection>().lock().mapped {
+	let (selected, mapped) = {
+		let plugin = ui.ctx().plugin_or_default::<Selection>();
+		let mut selection = plugin.lock();
+		let selected = selection.run(ui, response, Source::Native(galley.clone()), false, bytes);
+		(selected, selection.mapped)
+	};
+	if !mapped {
 		egui::text_selection::LabelSelectionState::label_text_selection(
 			ui,
 			response,

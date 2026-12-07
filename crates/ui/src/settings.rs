@@ -23,6 +23,8 @@ pub(super) struct Settings {
 	pub(super) messaging_permissions: crate::messaging_permissions::Navigation,
 	pub(super) games: crate::registered_games::Page,
 	pub(super) power_modules: crate::power_modules::PageState,
+	confirm_logout: bool,
+	layer: Option<egui::LayerId>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -280,15 +282,22 @@ impl MessagingUi {
 		if !self.server_settings.is_open()
 			&& !self.switcher.is_open()
 			&& !self.ime_active
+			&& self.keybind_capture.is_none()
 			&& !egui::Popup::is_any_open(ctx)
-			&& ctx.memory(|memory| memory.top_modal_layer().is_none() || self.settings.open)
-			&& ctx.input(|input| {
-				input.focused
-					&& !input
-						.events
-						.iter()
-						.any(|event| matches!(event, egui::Event::Ime(_)))
-			}) && ctx.input_mut(|input| {
+			&& ctx.memory(|memory| {
+				let top = memory.top_modal_layer();
+				top.is_none()
+					|| (self.settings.open
+						&& !self.settings.confirm_logout
+						&& self.settings.layer.is_some()
+						&& top == self.settings.layer)
+			}) && ctx.input(|input| {
+			input.focused
+				&& !input
+					.events
+					.iter()
+					.any(|event| matches!(event, egui::Event::Ime(_)))
+		}) && ctx.input_mut(|input| {
 			self.keybinds
 				.chords(model::KeybindAction::ShowShortcuts)
 				.any(|chord| crate::keybinds::pressed(input, chord))
@@ -358,6 +367,10 @@ impl MessagingUi {
 		let height = size.y.clamp(240.0, 820.0);
 		let wide = width >= 620.0;
 		let was_capturing_keybind = self.keybind_capture.is_some();
+		let had_confirm_logout = self.settings.confirm_logout;
+		let top_modal_before = ctx.memory(|memory| memory.top_modal_layer());
+		let popup_was_open = egui::Popup::is_any_open(ctx);
+		let mut settings_layer = None;
 		let modal = egui::Modal::new(egui::Id::unique("user-settings"))
 			.backdrop_color(egui::Color32::from_black_alpha(180))
 			.frame(
@@ -368,6 +381,7 @@ impl MessagingUi {
 					.stroke(egui::Stroke::new(1.0, colors.border)),
 			)
 			.show(ctx, |ui| {
+				settings_layer = Some(ui.layer_id());
 				ui.set_width(width);
 				ui.set_height(height);
 				if wide {
@@ -514,6 +528,17 @@ impl MessagingUi {
 										.color(colors.text_strong),
 									);
 									ui.weak(self.language.text("search-suggestion"));
+									if !self.settings.query.is_empty()
+										&& design::text_action(
+											ui,
+											&crate::i18n::translate(
+												"extensions-ui-toolbar-clear-search",
+											),
+										)
+										.clicked()
+									{
+										self.settings.query.clear();
+									}
 									return;
 								}
 								match self.settings.page {
@@ -597,11 +622,44 @@ impl MessagingUi {
 							});
 					});
 			});
-		if modal.should_close() {
+		if self.settings.confirm_logout {
+			let title = self.language.text("log-out");
+			match crate::dialog::Confirm::new(
+				"confirm-log-out",
+				title.clone(),
+				"settings-account-page-removes-the-saved-login-and-clears-this-account-s-local",
+			)
+			.confirm_label(title)
+			.danger()
+			.show(ctx)
+			{
+				Some(crate::dialog::Choice::Confirmed) => {
+					self.settings.confirm_logout = false;
+					self.logout_requested = true;
+					self.settings.open = false;
+				}
+				Some(crate::dialog::Choice::Cancelled) => {
+					self.settings.confirm_logout = false;
+				}
+				None => {}
+			}
+		}
+		self.settings.layer = settings_layer;
+		let child_modal_active = had_confirm_logout
+			|| self.settings.confirm_logout
+			|| settings_layer.is_some_and(|layer| {
+				top_modal_before.is_some_and(|top| top != layer)
+					|| ctx
+						.memory(|memory| memory.top_modal_layer())
+						.is_some_and(|top| top != layer)
+			});
+		if modal.should_close() && !child_modal_active && !popup_was_open {
 			self.settings.open = false;
 		}
 		if !was_capturing_keybind
 			&& self.keybind_capture.is_none()
+			&& !popup_was_open
+			&& !child_modal_active
 			&& ctx.input_mut(|input| {
 				self.keybinds
 					.chords(model::KeybindAction::CloseOverlay)
@@ -611,6 +669,9 @@ impl MessagingUi {
 		}
 		if !self.settings.open {
 			self.settings.messaging_permissions.requested = false;
+			self.settings.confirm_logout = false;
+			self.settings.layer = None;
+			self.settings.games.reset_transient();
 			self.keybind_capture = None;
 		} else if !matches!(self.settings.page, Page::Keybinds | Page::Voice) {
 			self.keybind_capture = None;
@@ -720,9 +781,29 @@ impl MessagingUi {
 							.hint_text(language.text("search"))
 							.char_limit(64)
 							.frame(egui::Frame::NONE)
-							.desired_width(ui.available_width() - 24.0),
+							.desired_width((ui.available_width() - 26.0).max(60.0)),
 					);
-					icons::inline(ui, icons::Icon::Search, 16.0, colors.muted);
+					if !self.settings.query.is_empty() {
+						if icons::button(
+							ui,
+							icons::Icon::Close,
+							20.0,
+							&crate::i18n::translate("extensions-ui-toolbar-clear-search"),
+						)
+						.clicked()
+						{
+							self.settings.query.clear();
+						}
+					} else {
+						icons::inline(ui, icons::Icon::Search, 16.0, colors.muted);
+					}
+					if (response.has_focus() || response.lost_focus())
+						&& !self.settings.query.is_empty()
+						&& ui.input_mut(|input| {
+							input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+						}) {
+						self.settings.query.clear();
+					}
 					if response.changed() {
 						let query = self.settings.query.to_lowercase();
 						if !self.settings.page.matches(&query, language)
@@ -765,8 +846,12 @@ impl MessagingUi {
 			colors.danger,
 		);
 		if response.clicked() {
-			self.logout_requested = true;
-			self.settings.open = false;
+			if demo {
+				self.logout_requested = true;
+				self.settings.open = false;
+			} else {
+				self.settings.confirm_logout = true;
+			}
 		}
 	}
 
@@ -918,8 +1003,12 @@ impl MessagingUi {
 				)
 				.clicked()
 				{
-					self.logout_requested = true;
-					self.settings.open = false;
+					if state.demo {
+						self.logout_requested = true;
+						self.settings.open = false;
+					} else {
+						self.settings.confirm_logout = true;
+					}
 				}
 			},
 		);
@@ -2370,5 +2459,245 @@ mod keybind_tests {
 		view.settings.open = false;
 		run_frame(&mut view, &mut state, &mut commands);
 		assert_eq!(view.keybind_capture, None);
+	}
+
+	#[test]
+	fn settings_escape_clears_search_and_respects_open_popup_and_power_modules_sync() {
+		fn find_text_center(
+			shapes: &[egui::epaint::ClippedShape],
+			needle: &str,
+		) -> Option<egui::Pos2> {
+			fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+				match shape {
+					egui::Shape::Text(text) if text.galley.text() == needle => {
+						Some(text.visual_bounding_rect().center())
+					}
+					egui::Shape::Vec(items) => items.iter().find_map(|item| walk(item, needle)),
+					_ => None,
+				}
+			}
+			shapes
+				.iter()
+				.find_map(|clipped| walk(&clipped.shape, needle))
+		}
+
+		fn escape_event() -> egui::Event {
+			egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}
+		}
+
+		fn click_events(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+			vec![
+				egui::Event::PointerMoved(pos),
+				egui::Event::PointerButton {
+					pos,
+					button: egui::PointerButton::Primary,
+					pressed,
+					modifiers: egui::Modifiers::NONE,
+				},
+			]
+		}
+
+		// (a) Escape in focused settings_search clears query and keeps settings open.
+		{
+			let ctx = egui::Context::default();
+			design::apply(&ctx);
+			let mut state = test_support::demo_state();
+			let mut commands = Vec::new();
+			let mut view = MessagingUi::default();
+			view.settings.open = true;
+			view.settings.page = Page::Appearance;
+			view.settings.query = "zzzquery".into();
+
+			let run = |view: &mut MessagingUi,
+			           state: &mut State,
+			           commands: &mut Vec<client_core::Command>,
+			           events: Vec<egui::Event>| {
+				ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(1280.0, 800.0),
+						)),
+						focused: true,
+						events,
+						..Default::default()
+					},
+					|ui| view.show_settings(ui.ctx(), state, commands),
+				)
+			};
+
+			let mut search_pos = None;
+			for _ in 0..2 {
+				let output = run(&mut view, &mut state, &mut commands, Vec::new());
+				search_pos = find_text_center(&output.shapes, "zzzquery");
+				output.drop_without_applying_deltas();
+			}
+			let search_pos = search_pos.expect("settings search text must render");
+			for pressed in [true, false] {
+				run(
+					&mut view,
+					&mut state,
+					&mut commands,
+					click_events(search_pos, pressed),
+				)
+				.drop_without_applying_deltas();
+			}
+			assert!(
+				ctx.memory(|m| m.focused().is_some()),
+				"settings_search input should be focused before Escape"
+			);
+
+			run(&mut view, &mut state, &mut commands, vec![escape_event()])
+				.drop_without_applying_deltas();
+			assert!(
+				view.settings.query.is_empty(),
+				"Escape in focused settings_search must clear the search query"
+			);
+			assert!(
+				view.settings.open,
+				"Escape clearing settings_search must keep User Settings open"
+			);
+		}
+
+		// (b) Escape with an open Select popup closes the popup and keeps settings open.
+		{
+			let ctx = egui::Context::default();
+			design::apply(&ctx);
+			let mut state = test_support::demo_state();
+			let mut commands = Vec::new();
+			let mut view = MessagingUi {
+				language: Language::English,
+				..Default::default()
+			};
+			view.settings.open = true;
+			view.settings.page = Page::LanguageTime;
+
+			let run = |view: &mut MessagingUi,
+			           state: &mut State,
+			           commands: &mut Vec<client_core::Command>,
+			           events: Vec<egui::Event>| {
+				ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(1280.0, 800.0),
+						)),
+						focused: true,
+						events,
+						..Default::default()
+					},
+					|ui| view.show_settings(ui.ctx(), state, commands),
+				)
+			};
+
+			let mut select_pos = None;
+			for _ in 0..2 {
+				let output = run(&mut view, &mut state, &mut commands, Vec::new());
+				select_pos = find_text_center(&output.shapes, "English");
+				output.drop_without_applying_deltas();
+			}
+			let select_pos = select_pos.expect("display-language Select button must render");
+			for pressed in [true, false] {
+				run(
+					&mut view,
+					&mut state,
+					&mut commands,
+					click_events(select_pos, pressed),
+				)
+				.drop_without_applying_deltas();
+			}
+			run(&mut view, &mut state, &mut commands, Vec::new()).drop_without_applying_deltas();
+			assert!(
+				egui::Popup::is_any_open(&ctx),
+				"clicking Select must open its popup before Escape"
+			);
+
+			run(&mut view, &mut state, &mut commands, vec![escape_event()])
+				.drop_without_applying_deltas();
+			assert!(
+				view.settings.open,
+				"Escape dismissing an open Select popup must keep User Settings open"
+			);
+		}
+
+		// (c) Enabling ServerColumns(3), MinimalMode, and VoiceMode via set_power_modules syncs UI getters.
+		{
+			let mut state = State::default();
+			state.voice.active = Some(client_core::voice::Call {
+				channel: model::Id(25),
+				guild: Some(model::Id(10)),
+				connected_at: None,
+				channel_started_at: None,
+				server_muted: false,
+				server_deafened: false,
+				request: 1,
+				phase: client_core::voice::Phase::Connected,
+				muted: false,
+				deafened: false,
+				participants: Vec::new(),
+				camera: false,
+				watching: Vec::new(),
+				error: None,
+				reconnecting: None,
+			});
+			let mut view = MessagingUi::default();
+			let mut cfg = model::PowerModulesConfig::default();
+			cfg.set_enabled(model::PowerModuleId::ServerColumns, true);
+			cfg.server_columns = 3;
+			cfg.set_enabled(model::PowerModuleId::MinimalMode, true);
+			cfg.set_enabled(model::PowerModuleId::VoiceMode, true);
+			view.set_power_modules(cfg);
+
+			assert_eq!(
+				view.effective_server_columns(),
+				3,
+				"enabling ServerColumns(3) via set_power_modules must update effective_server_columns"
+			);
+			assert_eq!(
+				view.header_height(),
+				40.0,
+				"enabling MinimalMode via set_power_modules must update header_height to 40.0"
+			);
+			assert!(
+				view.voice_mode_active(&state),
+				"enabling VoiceMode via set_power_modules must activate voice mode during a connected call"
+			);
+		}
+
+		// (d) Ctrl+/ during keybind_capture stays on Page::Voice.
+		{
+			let ctx = egui::Context::default();
+			let mut view = MessagingUi::default();
+			view.settings.open = true;
+			view.settings.page = Page::Voice;
+			view.keybind_capture = Some(crate::keybinds::CaptureTarget::BuiltIn(
+				model::KeybindAction::PushToTalk,
+			));
+			let mut output = ctx.run_ui(
+				egui::RawInput {
+					focused: true,
+					events: vec![egui::Event::Key {
+						key: egui::Key::Slash,
+						physical_key: None,
+						pressed: true,
+						repeat: false,
+						modifiers: egui::Modifiers::COMMAND,
+					}],
+					..Default::default()
+				},
+				|ui| view.keybinds_shortcut(ui.ctx()),
+			);
+			output.textures_delta.clear();
+			assert!(
+				view.settings.page == Page::Voice,
+				"Ctrl+/ during active keybind capture must stay on Page::Voice"
+			);
+		}
 	}
 }

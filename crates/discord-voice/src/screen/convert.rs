@@ -5,7 +5,7 @@
 //! split into row bands across a persistent worker pool, and written into the encoder's
 //! input buffer. Coefficients match openh264's converter, so both encoders look the same.
 use super::{RawFrame, validate_frame};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 /// Destination chroma layout after the full-size luma plane.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,7 +225,7 @@ impl BandPool {
 		}
 		let (lock, work_ready, work_done) = &*self.shared;
 		{
-			let mut state = lock.lock().expect("converter pool lock");
+			let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
 			state.job = Some(job.clone());
 			state.remaining = active;
 			state.generation = state.generation.wrapping_add(1);
@@ -233,9 +233,11 @@ impl BandPool {
 		}
 		local(output);
 		{
-			let mut state = lock.lock().expect("converter pool lock");
+			let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
 			while state.remaining > 0 {
-				state = work_done.wait(state).expect("converter pool wait");
+				state = work_done
+					.wait(state)
+					.unwrap_or_else(PoisonError::into_inner);
 			}
 			state.job = None;
 		}
@@ -243,7 +245,7 @@ impl BandPool {
 		match chroma {
 			Chroma::Interleaved => {
 				for (slot, slice) in self.outputs.iter().zip(job.slices.iter()).take(active) {
-					let buf = slot.lock().expect("converter worker output");
+					let buf = slot.lock().unwrap_or_else(PoisonError::into_inner);
 					let luma_len = slice.count * width;
 					let uv_len = slice.count / 2 * width;
 					luma_all[slice.luma_offset..slice.luma_offset + luma_len]
@@ -256,7 +258,7 @@ impl BandPool {
 				let plane_len = width * height / 4;
 				let (u_all, v_all) = chroma_planes.split_at_mut(plane_len);
 				for (slot, slice) in self.outputs.iter().zip(job.slices.iter()).take(active) {
-					let buf = slot.lock().expect("converter worker output");
+					let buf = slot.lock().unwrap_or_else(PoisonError::into_inner);
 					let luma_len = slice.count * width;
 					let c_len = slice.count / 2 * width / 2;
 					luma_all[slice.luma_offset..slice.luma_offset + luma_len]
@@ -295,75 +297,82 @@ fn worker_loop(
 	let mut scratch = RowScratch::default();
 	loop {
 		let job = {
-			let mut state = lock.lock().expect("converter worker lock");
+			let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
 			while !state.shutdown && state.generation == seen_generation {
-				state = work_ready.wait(state).expect("converter worker wait");
+				state = work_ready
+					.wait(state)
+					.unwrap_or_else(PoisonError::into_inner);
 			}
 			if state.shutdown {
 				return;
 			}
 			seen_generation = state.generation;
-			state.job.clone()
+			state
+				.job
+				.as_ref()
+				.filter(|job| index < job.slices.len())
+				.cloned()
 		};
-		if let Some(job) = job {
-			if let Some(slice) = job.slices.get(index) {
-				let luma_len = slice.count * job.width;
-				let chroma_bytes = slice.count / 2 * job.width / 2;
-				let mut buf = output.lock().expect("converter worker output");
-				if buf.luma.len() != luma_len {
-					buf.luma.resize(luma_len, 0);
+		let Some(job) = job else {
+			continue;
+		};
+		let Some(slice) = job.slices.get(index) else {
+			continue;
+		};
+		let (first, count) = (slice.first, slice.count);
+		let luma_len = count * job.width;
+		let chroma_bytes = count / 2 * job.width / 2;
+		let mut buf = output.lock().unwrap_or_else(PoisonError::into_inner);
+		if buf.luma.len() != luma_len {
+			buf.luma.resize(luma_len, 0);
+		}
+		match job.chroma {
+			Chroma::Interleaved => {
+				let uv_len = chroma_bytes * 2;
+				if buf.chroma_a.len() != uv_len {
+					buf.chroma_a.resize(uv_len, 0);
 				}
-				match job.chroma {
-					Chroma::Interleaved => {
-						let uv_len = chroma_bytes * 2;
-						if buf.chroma_a.len() != uv_len {
-							buf.chroma_a.resize(uv_len, 0);
-						}
-					}
-					Chroma::Planar => {
-						if buf.chroma_a.len() != chroma_bytes {
-							buf.chroma_a.resize(chroma_bytes, 0);
-						}
-						if buf.chroma_b.len() != chroma_bytes {
-							buf.chroma_b.resize(chroma_bytes, 0);
-						}
-					}
-				}
-				let WorkerOutput {
-					luma,
-					chroma_a,
-					chroma_b,
-				} = &mut *buf;
-				let band_chroma = match job.chroma {
-					Chroma::Interleaved => Out::Interleaved(&mut chroma_a[..chroma_bytes * 2]),
-					Chroma::Planar => {
-						Out::Planar(&mut chroma_a[..chroma_bytes], &mut chroma_b[..chroma_bytes])
-					}
-				};
-				run_band(
-					&job.frame.data,
-					job.frame.width as usize,
-					job.frame.height as usize,
-					job.frame.stride,
-					job.axes.as_ref().map(|(c, r)| (&**c, &**r)),
-					job.width,
-					slice.first,
-					&mut luma[..luma_len],
-					band_chroma,
-					&mut scratch,
-				);
-				drop(buf);
-				// Release our Arc<RawFrame> reference before notifying completion so the
-				// caller can unwrap or recycle the frame immediately after dispatch returns.
-				drop(job);
-				let mut state = lock.lock().expect("converter worker done lock");
-				state.remaining = state.remaining.saturating_sub(1);
-				if state.remaining == 0 {
-					work_done.notify_one();
-				}
-			} else {
-				drop(job);
 			}
+			Chroma::Planar => {
+				if buf.chroma_a.len() != chroma_bytes {
+					buf.chroma_a.resize(chroma_bytes, 0);
+				}
+				if buf.chroma_b.len() != chroma_bytes {
+					buf.chroma_b.resize(chroma_bytes, 0);
+				}
+			}
+		}
+		let WorkerOutput {
+			luma,
+			chroma_a,
+			chroma_b,
+		} = &mut *buf;
+		let band_chroma = match job.chroma {
+			Chroma::Interleaved => Out::Interleaved(&mut chroma_a[..chroma_bytes * 2]),
+			Chroma::Planar => {
+				Out::Planar(&mut chroma_a[..chroma_bytes], &mut chroma_b[..chroma_bytes])
+			}
+		};
+		run_band(
+			&job.frame.data,
+			job.frame.width as usize,
+			job.frame.height as usize,
+			job.frame.stride,
+			job.axes.as_ref().map(|(c, r)| (&**c, &**r)),
+			job.width,
+			first,
+			&mut luma[..luma_len],
+			band_chroma,
+			&mut scratch,
+		);
+		drop(buf);
+		// Release our Arc<RawFrame> reference before notifying completion so the
+		// caller can unwrap or recycle the frame immediately after dispatch returns.
+		drop(job);
+		let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+		state.remaining = state.remaining.saturating_sub(1);
+		if state.remaining == 0 {
+			work_done.notify_one();
 		}
 	}
 }
@@ -418,11 +427,15 @@ impl Converter {
 		output: &mut [u8],
 	) -> Result<(), &'static str> {
 		validate_frame(frame)?;
+		let expected_len = width
+			.checked_mul(height)
+			.and_then(|pixels| pixels.checked_mul(3))
+			.map(|bytes| bytes / 2);
 		if width == 0
 			|| height == 0
 			|| !width.is_multiple_of(2)
 			|| !height.is_multiple_of(2)
-			|| output.len() != width * height * 3 / 2
+			|| expected_len != Some(output.len())
 		{
 			return Err("Invalid screen encoder picture size");
 		}
@@ -566,11 +579,15 @@ pub(crate) fn bgra_to_yuv420(
 	output: &mut [u8],
 ) -> Result<(), &'static str> {
 	validate_frame(frame)?;
+	let expected_len = width
+		.checked_mul(height)
+		.and_then(|pixels| pixels.checked_mul(3))
+		.map(|bytes| bytes / 2);
 	if width == 0
 		|| height == 0
 		|| !width.is_multiple_of(2)
 		|| !height.is_multiple_of(2)
-		|| output.len() != width * height * 3 / 2
+		|| expected_len != Some(output.len())
 	{
 		return Err("Invalid screen encoder picture size");
 	}

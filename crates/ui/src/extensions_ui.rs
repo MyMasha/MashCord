@@ -328,6 +328,7 @@ pub struct ExtensionUi {
 	theme_editor: Option<crate::theme_editor::ThemeEditor>,
 	theme_editor_visible: bool,
 	gallery_preview: Option<String>,
+	confirm_disable: Option<(String, String, bool)>,
 }
 impl ExtensionUi {
 	pub fn editing_theme(&self) -> bool {
@@ -651,6 +652,13 @@ impl ExtensionUi {
 		}) {
 			self.details = None;
 		}
+		if self.confirm_disable.as_ref().is_some_and(|(id, _, _)| {
+			!entries
+				.iter()
+				.any(|entry| &entry.manifest.id == id && entry.enabled && !entry.cleanup_pending)
+		}) {
+			self.confirm_disable = None;
+		}
 		self.previews.retain(|id, _| {
 			let old = self.entries.iter().find(|entry| &entry.manifest.id == id);
 			let new = entries.iter().find(|entry| &entry.manifest.id == id);
@@ -750,6 +758,7 @@ impl ExtensionUi {
 			self.query.clear();
 			self.enlarged = None;
 			self.details = None;
+			self.confirm_disable = None;
 		}
 	}
 	pub fn receive_preview(&mut self, id: String, image: Option<egui::ColorImage>) {
@@ -1077,12 +1086,14 @@ impl ExtensionUi {
 			.any(|entry| entry.manifest.id == id && entry.manifest.kind == ExtensionKind::Plugin)
 		{
 			self.enlarged = None;
+			self.confirm_disable = None;
 			self.details = Some(id.into());
 		}
 	}
 	pub fn offer_import(&mut self, entry: ExtensionEntry) {
 		self.enlarged = None;
 		self.details = None;
+		self.confirm_disable = None;
 		self.consent = Some(Consent {
 			entry,
 			grants: vec![],
@@ -1108,6 +1119,7 @@ impl ExtensionUi {
 		self.result = None;
 		self.details = None;
 		self.consent = None;
+		self.confirm_disable = None;
 		self.requests.clear();
 		self.previews.clear();
 		self.enlarged = None;
@@ -1119,6 +1131,13 @@ impl ExtensionUi {
 		}
 		if self.details.as_deref() == Some(id) {
 			self.details = None;
+		}
+		if self
+			.confirm_disable
+			.as_ref()
+			.is_some_and(|(target, _, _)| target == id)
+		{
+			self.confirm_disable = None;
 		}
 		self.requests.retain(
 			|request| !matches!(request, ExtensionRequest::Invoke { id: plugin, .. } if plugin == id),
@@ -1721,18 +1740,74 @@ impl ExtensionUi {
 			self.offer_import(entry);
 		}
 		if let Some(id) = disable {
-			self.remove_runtime(&id);
-			self.queue(ui.ctx(), ExtensionRequest::Disable { id });
+			let entry_info = self
+				.entries
+				.iter()
+				.find(|entry| entry.manifest.id == id)
+				.map(|entry| {
+					(
+						entry.manifest.name.clone(),
+						entry.manifest.kind == ExtensionKind::Theme,
+						entry.cleanup_pending,
+					)
+				});
+			if let Some((name, is_theme, false)) = entry_info {
+				self.confirm_disable = Some((id, name, is_theme));
+			} else {
+				self.remove_runtime(&id);
+				self.queue(ui.ctx(), ExtensionRequest::Disable { id });
+			}
 		}
 		if let Some((id, action)) = invoke {
 			self.invoke_panel(ui.ctx(), state, id, action);
 		}
+		self.confirm_disable_modal(ui.ctx());
 		self.consent_modal(ui.ctx(), &colors);
 		crate::markdown::confirm_external_link(
 			ui.ctx(),
 			&mut self.opening,
 			!self.skip_link_confirmation,
 		);
+	}
+	fn confirm_disable_modal(&mut self, ctx: &egui::Context) {
+		let Some((id, name, is_theme)) = self.confirm_disable.clone() else {
+			return;
+		};
+		let (title, message, confirm_label) = if is_theme {
+			(
+				format!(
+					"{} {name}?",
+					crate::i18n::translate("extensions-ui-card-body-remove")
+				),
+				"extensions-ui-card-body-remove-this-theme-and-delete-its-local-data",
+				"extensions-ui-card-body-remove",
+			)
+		} else {
+			(
+				format!(
+					"{}: {name}?",
+					crate::i18n::translate("extensions-ui-details-modal-disable")
+				),
+				"extensions-ui-card-body-removes-this-extension-and-deletes-its-local-data",
+				"extensions-ui-details-modal-disable",
+			)
+		};
+		match crate::dialog::Confirm::new("extension-confirm-disable", title, message)
+			.confirm_label(confirm_label)
+			.cancel_label("extensions-ui-consent-modal-cancel")
+			.danger()
+			.show(ctx)
+		{
+			Some(crate::dialog::Choice::Confirmed) => {
+				self.confirm_disable = None;
+				self.remove_runtime(&id);
+				self.queue(ctx, ExtensionRequest::Disable { id });
+			}
+			Some(crate::dialog::Choice::Cancelled) => {
+				self.confirm_disable = None;
+			}
+			None => {}
+		}
 	}
 	fn details_modal(
 		&mut self,
@@ -2662,17 +2737,7 @@ impl ExtensionUi {
 			self.queue(ctx, ExtensionRequest::Disable { id });
 		}
 	}
-	/// Shows the result window of the last foreground plugin action: its panel, proposed draft
-	/// replacement and host effects, each applied only after the user confirms.
-	pub(crate) fn show_result(
-		&mut self,
-		ctx: &egui::Context,
-		state: &mut State,
-		changes: &mut Vec<Id>,
-		editing: bool,
-		avatars: &mut crate::avatars::Avatars,
-		activity_status: (&str, bool),
-	) -> Option<crate::extension_app::ConfirmedEffect> {
+	fn show_error_modal(&mut self, ctx: &egui::Context) {
 		if let Some(message) = self.error.take() {
 			let mut dismissed = false;
 			let response = crate::dialog::Dialog::new(
@@ -2697,13 +2762,28 @@ impl ExtensionUi {
 				self.error = Some(message);
 			}
 		}
+	}
+	/// Shows the result window of the last foreground plugin action: its panel, proposed draft
+	/// replacement and host effects, each applied only after the user confirms.
+	pub(crate) fn show_result(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		changes: &mut Vec<Id>,
+		editing: bool,
+		avatars: &mut crate::avatars::Avatars,
+		activity_status: (&str, bool),
+	) -> Option<crate::extension_app::ConfirmedEffect> {
+		let had_error = self.error.is_some();
 		let Some(mut result) = self.result.take() else {
 			self.proxy_auth.clear_draft();
+			self.show_error_modal(ctx);
 			return None;
 		};
 		if !result.context.is_current(state) {
 			self.proxy_auth.clear_draft();
 			self.status = "Result discarded because the conversation or draft changed.".into();
+			self.show_error_modal(ctx);
 			return None;
 		}
 		let mut applied = false;
@@ -2799,42 +2879,56 @@ impl ExtensionUi {
 							self.busy,
 						);
 					}
-					if let Some(effect) = result.output.effects.first()
-						&& crate::dialog::action(
+					if let Some(effect) = result.output.effects.first() {
+						let style = if crate::extension_app::effect_is_danger(effect) {
+							crate::dialog::Action::Danger
+						} else {
+							crate::dialog::Action::Primary
+						};
+						if crate::dialog::action(
 							ui,
 							crate::extension_app::effect_button(effect),
-							crate::dialog::Action::Primary,
+							style,
 						)
 						.clicked()
-					{
-						confirmed = Some(crate::extension_app::ConfirmedEffect {
-							plugin: result.id.clone(),
-							context: result.context.clone(),
-							effect: effect.clone(),
-						});
-						applied = true;
+						{
+							confirmed = Some(crate::extension_app::ConfirmedEffect {
+								plugin: result.id.clone(),
+								context: result.context.clone(),
+								effect: effect.clone(),
+							});
+							applied = true;
+						}
 					}
 					if let Some(replacement) = result.output.replacement.clone() {
-						ui.add_enabled_ui(!editing && result.context.draft.is_some(), |ui| {
-							if crate::dialog::action(
-								ui,
-								"extensions-ui-show-result-apply-to-draft",
-								crate::dialog::Action::Primary,
-							)
-							.clicked()
-							{
-								if apply_proposal(state, &result.context, &replacement) {
-									if let Some(channel) = state.selected {
-										changes.push(channel);
-									}
-									applied = true;
-								} else {
-									self.status =
-										"The draft changed or the proposal exceeds the draft limit."
-											.into();
+						let can_apply = !editing && result.context.draft.is_some();
+						let apply_btn = ui
+							.add_enabled_ui(can_apply, |ui| {
+								crate::dialog::action(
+									ui,
+									"extensions-ui-show-result-apply-to-draft",
+									crate::dialog::Action::Primary,
+								)
+							})
+							.inner;
+						if !can_apply {
+							apply_btn.on_disabled_hover_text(if editing {
+								"Finish or cancel editing the current message before applying a draft."
+							} else {
+								"No active message draft is available for this action."
+							});
+						} else if apply_btn.clicked() {
+							if apply_proposal(state, &result.context, &replacement) {
+								if let Some(channel) = state.selected {
+									changes.push(channel);
 								}
+								applied = true;
+							} else {
+								self.status =
+									"The draft changed or the proposal exceeds the draft limit."
+										.into();
 							}
-						});
+						}
 					}
 					close |= crate::dialog::action(
 						ui,
@@ -2854,11 +2948,12 @@ impl ExtensionUi {
 				},
 			);
 		}
-		if !close && !response.close && !applied {
+		if !close && (!response.close || had_error) && !applied {
 			self.result = Some(result);
 		} else {
 			self.proxy_auth.clear_draft();
 		}
+		self.show_error_modal(ctx);
 		confirmed
 	}
 }
@@ -4102,18 +4197,38 @@ mod tests {
 		assert_eq!(shop.details.as_deref(), Some("synthetic.words"));
 		frame(&ctx, &mut shop, 320.0, vec![]);
 		let labels = frame(&ctx, &mut shop, 320.0, vec![]);
+		let disable_label = crate::i18n::translate("extensions-ui-details-modal-disable");
+		click(&ctx, &mut shop, 320.0, &labels, &disable_label);
+		assert!(shop.details.is_none(), "disable closes its details");
+		assert!(
+			shop.requests.is_empty(),
+			"disabling an enabled plugin must ask for confirmation first"
+		);
+		assert!(shop.confirm_disable.is_some());
+		// Cancelling confirmation leaves the plugin intact.
+		frame(&ctx, &mut shop, 320.0, vec![]);
+		let labels = frame(&ctx, &mut shop, 320.0, vec![]);
 		click(
 			&ctx,
 			&mut shop,
 			320.0,
 			&labels,
-			&crate::i18n::translate("extensions-ui-details-modal-disable"),
+			&crate::i18n::translate("extensions-ui-consent-modal-cancel"),
 		);
+		assert!(shop.confirm_disable.is_none());
+		assert!(shop.requests.is_empty());
+		// Re-open details, click disable, and confirm to emit Disable.
+		shop.open_details(&plugin.manifest.id);
+		frame(&ctx, &mut shop, 320.0, vec![]);
+		let labels = frame(&ctx, &mut shop, 320.0, vec![]);
+		click(&ctx, &mut shop, 320.0, &labels, &disable_label);
+		frame(&ctx, &mut shop, 320.0, vec![]);
+		let labels = frame(&ctx, &mut shop, 320.0, vec![]);
+		click(&ctx, &mut shop, 320.0, &labels, &disable_label);
 		assert!(matches!(
 			shop.requests.as_slice(),
 			[ExtensionRequest::Disable { id }] if id == "synthetic.words"
 		));
-		assert!(shop.details.is_none(), "disable closes its details");
 		shop.open_details(&plugin.manifest.id);
 		shop.set_entries(vec![]);
 		assert!(shop.details.is_none(), "removed plugin closes its details");

@@ -12,6 +12,8 @@ case "$MACOS_SIGNING_IDENTITY" in
   'Developer ID Application: '*) ;;
   *) echo 'A Developer ID Application identity is required' >&2; exit 1 ;;
 esac
+[[ "${VERSION%%-*}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'VERSION must start with semantic major.minor.patch' >&2; exit 1; }
+[[ "$GITHUB_RUN_NUMBER" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]] || { echo 'GITHUB_RUN_NUMBER and GITHUB_RUN_ATTEMPT must be numeric' >&2; exit 1; }
 
 app=${1:?Expected a packaged .app path}
 test -d "$app/Contents/MacOS"
@@ -25,9 +27,12 @@ keychain="$temporary/signing.keychain-db"
 cleanup() {
   security list-keychains -d user -s ${original_keychains[@]+"${original_keychains[@]}"} >/dev/null 2>&1 || true
   security delete-keychain "$keychain" >/dev/null 2>&1 || true
-  rm -rf "$temporary"
+  rm -rf -- "$temporary"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 umask 077
 keychain_password=$(openssl rand -hex 32)
 printf '::add-mask::%s\n' "$keychain_password"
@@ -39,7 +44,7 @@ security import "$temporary/certificate.p12" -k "$keychain" \
   -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign >/dev/null
 security set-key-partition-list -S apple-tool:,apple:,codesign: \
   -s -k "$keychain_password" "$keychain" >/dev/null
-rm "$temporary/certificate.p12"
+rm -f -- "$temporary/certificate.p12"
 # --keychain limits identity lookup; certificate-chain lookup still uses this list.
 security list-keychains -d user -s "$keychain" ${original_keychains[@]+"${original_keychains[@]}"}
 identities=$(security find-identity -v -p codesigning "$keychain")

@@ -20,6 +20,24 @@ const MAX_RECYCLED_BUFFERS: usize = 2;
 // missing by <1 ms and getting skipped 16 ms later.
 const PRESENT_LEAD: Duration = Duration::from_millis(4);
 
+fn voice_popout_viewport_id() -> egui::ViewportId {
+	egui::ViewportId::from_hash_of("mashcord-voice-popout")
+}
+
+fn request_voice_repaint(ctx: &egui::Context, popout_open: bool) {
+	ctx.request_repaint();
+	if popout_open {
+		ctx.request_repaint_of(voice_popout_viewport_id());
+	}
+}
+
+fn request_voice_repaint_after(ctx: &egui::Context, wait: Duration, popout_open: bool) {
+	ctx.request_repaint_after(wait);
+	if popout_open {
+		ctx.request_repaint_after_for(wait, voice_popout_viewport_id());
+	}
+}
+
 /// Latest stream picture and whether the UI still has to upload it.
 type Slot = Option<(platform::video::Picture, bool)>;
 
@@ -122,7 +140,10 @@ impl Scheduled {
 		}
 		self.bytes += required;
 		self.pending.push_back((picture, presentation));
-		let head_deadline = self.pending.front().expect("pushed frame").1.deadline(now);
+		let head_deadline = self
+			.pending
+			.front()
+			.map_or(now, |(_, stamp)| stamp.deadline(now));
 		let lead_now = now + PRESENT_LEAD;
 		let wake = if head_deadline <= lead_now {
 			WakePlan::Now
@@ -169,7 +190,9 @@ impl Scheduled {
 			if stamp.is_current() && stamp.deadline(now) > now {
 				return Some(stamp.deadline(now));
 			}
-			let (picture, stamp) = self.pending.pop_front().expect("front exists");
+			let Some((picture, stamp)) = self.pending.pop_front() else {
+				break;
+			};
 			self.bytes -= picture.data.capacity();
 			if stamp.is_current() {
 				if let Some((old, _)) = self.latest.replace((picture, true)) {
@@ -422,6 +445,7 @@ pub(super) struct Watch {
 	mixer: StreamAudioMixer,
 	pending_commands: std::collections::VecDeque<Command>,
 	sequence: u64,
+	popout_open: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Watch {
 	pub fn stop(&mut self) {
@@ -505,25 +529,33 @@ impl Watch {
 		call: Option<super::screen::Call<'_>>,
 		audio: Option<std::sync::mpsc::SyncSender<discord_voice::PlaybackFrame>>,
 	) -> Option<Command> {
-		let active_call = state
+		let popout_open = ui.voice_popout_open;
+		self.popout_open
+			.store(popout_open, std::sync::atomic::Ordering::Release);
+		let active = state
 			.voice
 			.active
 			.as_ref()
-			.filter(|active| active.phase != voice::Phase::Failed)
-			.map(|active| (state.generation, active.channel, active.request));
-		let mut wanted_streamers: Vec<Id> = state
-			.voice
-			.active
-			.as_ref()
-			.filter(|active| active.phase != voice::Phase::Failed)
-			.map_or_else(Vec::new, |active| {
-				active
-					.watching
-					.iter()
-					.copied()
-					.take(voice::MAX_WATCHED_STREAMS)
-					.collect()
-			});
+			.filter(|active| active.phase != voice::Phase::Failed);
+		if !state.demo
+			&& self.slots.is_empty()
+			&& active.is_none_or(|active| active.watching.is_empty())
+		{
+			ui.voice_stream_views.clear();
+			ui.voice_stream_statuses.clear();
+			ui.voice_stream_view = None;
+			ui.voice_stream_status = "";
+			return self.next_command(ctx);
+		}
+		let active_call = active.map(|active| (state.generation, active.channel, active.request));
+		let mut wanted_streamers: Vec<Id> = active.map_or_else(Vec::new, |active| {
+			active
+				.watching
+				.iter()
+				.copied()
+				.take(voice::MAX_WATCHED_STREAMS)
+				.collect()
+		});
 
 		// 1. Stop any slot that is no longer wanted or belongs to an earlier call.
 		let stale: Vec<Id> =
@@ -661,8 +693,17 @@ impl Watch {
 		}
 
 		// 4. Advance pending negotiations, start transports, and upload fresh frames per stream.
+		let popout_id = voice_popout_viewport_id();
 		let hidden = ctx.input(|input| {
-			input.viewport().minimized == Some(true) || input.viewport().occluded == Some(true)
+			let root_hidden =
+				input.viewport().minimized == Some(true) || input.viewport().occluded == Some(true);
+			let popout_hidden = !popout_open
+				|| input
+					.raw
+					.viewports
+					.get(&popout_id)
+					.is_some_and(|vp| vp.minimized == Some(true) || vp.occluded == Some(true));
+			root_hidden && popout_hidden
 		});
 		for (&streamer, slot) in &mut self.slots {
 			if let Some(pending) = &slot.pending {
@@ -672,9 +713,13 @@ impl Watch {
 						ui::design::Level::Warning,
 						"Discord did not provide the stream connection; try again",
 					));
-					ctx.request_repaint();
+					request_voice_repaint(ctx, popout_open);
 				} else {
-					ctx.request_repaint_after(SIGNAL_TIMEOUT.saturating_sub(elapsed));
+					request_voice_repaint_after(
+						ctx,
+						SIGNAL_TIMEOUT.saturating_sub(elapsed),
+						popout_open,
+					);
 				}
 			}
 			let ready_pending = if slot.ended.is_none()
@@ -696,10 +741,18 @@ impl Watch {
 					.audio
 					.clone()
 					.map(|out| self.mixer.add_lane(runtime, streamer, muted.clone(), out));
-				if let Err(error) = start_slot(slot, runtime, pending, lane_audio, muted, ctx) {
+				if let Err(error) = start_slot(
+					slot,
+					runtime,
+					pending,
+					lane_audio,
+					muted,
+					Arc::clone(&self.popout_open),
+					ctx,
+				) {
 					slot.ended_context = Some(context);
 					slot.ended = Some((ui::design::Level::Warning, error));
-					ctx.request_repaint();
+					request_voice_repaint(ctx, popout_open);
 				}
 			}
 			let is_muted = ui.voice_stream_muted_ids.contains(&streamer);
@@ -712,13 +765,13 @@ impl Watch {
 					Some(Notice::Status(status)) => slot.status = status,
 					Some(Notice::Failed(error)) => {
 						slot.ended = Some((ui::design::Level::Warning, error));
-						ctx.request_repaint();
+						request_voice_repaint(ctx, popout_open);
 					}
 					None => {}
 				}
 				if live.task.is_finished() && slot.ended.is_none() {
 					slot.ended = Some((ui::design::Level::Warning, "The stream connection ended"));
-					ctx.request_repaint();
+					request_voice_repaint(ctx, popout_open);
 				}
 				let ready_picture = match live.frames.try_lock() {
 					Ok(mut queue) => {
@@ -727,17 +780,19 @@ impl Watch {
 						if let Some(deadline) = queue.advance(lead_now)
 							&& !hidden
 						{
-							ctx.request_repaint_after(
+							request_voice_repaint_after(
+								ctx,
 								deadline
 									.saturating_duration_since(lead_now)
 									.max(Duration::from_millis(1)),
+								popout_open,
 							);
 						}
 						queue.take_fresh()
 					}
 					Err(_) => {
 						if !hidden {
-							ctx.request_repaint();
+							request_voice_repaint(ctx, popout_open);
 						}
 						None
 					}
@@ -753,6 +808,9 @@ impl Watch {
 							.is_some()
 						{
 							slot.status = "Watching the stream";
+							if popout_open {
+								ctx.request_repaint_of(popout_id);
+							}
 						}
 					}
 					if let Ok(mut queue) = live.frames.lock() {
@@ -809,6 +867,7 @@ fn start_slot(
 	mut pending: Pending,
 	audio: Option<std::sync::mpsc::SyncSender<discord_voice::PlaybackFrame>>,
 	muted: Arc<std::sync::atomic::AtomicBool>,
+	popout_open: Arc<std::sync::atomic::AtomicBool>,
 	ctx: &egui::Context,
 ) -> Result<(), &'static str> {
 	let (rtc_server, rtc_channel) = pending.rtc.take().ok_or("Missing stream RTC identity")?;
@@ -829,6 +888,7 @@ fn start_slot(
 	let visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
 	let queue = frames.clone();
 	let sink_visible = visible.clone();
+	let sink_popout = popout_open.clone();
 	let wake = ctx.clone();
 	let streamer = pending.context.streamer.0;
 	let sink: discord_voice::VideoSink = Arc::new(move |frame: discord_voice::RemoteFrame| {
@@ -864,17 +924,20 @@ fn start_slot(
 		if !sink_visible.load(std::sync::atomic::Ordering::Acquire) {
 			return;
 		}
+		let popout = sink_popout.load(std::sync::atomic::Ordering::Acquire);
 		match wake_plan {
 			WakePlan::None => {}
-			WakePlan::Now => wake.request_repaint(),
-			WakePlan::After(wait) => wake.request_repaint_after(wait),
+			WakePlan::Now => request_voice_repaint(&wake, popout),
+			WakePlan::After(wait) => request_voice_repaint_after(&wake, wait, popout),
 		}
 	});
 	let (send, events) = watch::channel(None);
 	let wake = ctx.clone();
 	let identity = pending.identity;
+	let task_popout = popout_open;
 	let task = runtime.spawn(async move {
-		let (status_send, status_wake) = (send.clone(), wake.clone());
+		let (status_send, status_wake, status_popout) =
+			(send.clone(), wake.clone(), task_popout.clone());
 		let result =
 			discord_voice::watch_stream(credentials, identity, sink, audio, move |event| {
 				let status = match event {
@@ -891,14 +954,20 @@ fn start_slot(
 					}
 				};
 				status_send.send_replace(Some(Notice::Status(status)));
-				status_wake.request_repaint();
+				request_voice_repaint(
+					&status_wake,
+					status_popout.load(std::sync::atomic::Ordering::Acquire),
+				);
 				Ok(())
 			})
 			.await;
 		if let Err(error) = result {
 			send.send_replace(Some(Notice::Failed(error)));
 		}
-		wake.request_repaint();
+		request_voice_repaint(
+			&wake,
+			task_popout.load(std::sync::atomic::Ordering::Acquire),
+		);
 	});
 	slot.status = "Connecting to the stream…";
 	slot.live = Some(Live {
@@ -1213,5 +1282,71 @@ mod tests {
 		assert!(!watch.slots.contains_key(&Id(3)));
 		assert!(watch.slots.contains_key(&Id(4)));
 		assert_eq!(state.voice.active.as_ref().unwrap().watching, vec![Id(4)]);
+	}
+
+	#[test]
+	fn voice_popout_keeps_streams_active_when_root_viewport_minimized() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let mut state = test_support::voice_demo_state();
+		state.demo = false;
+		state.watch_stream(Id(3)).unwrap();
+		let call = state.voice.active.as_ref().unwrap();
+		let context = Context {
+			generation: state.generation,
+			channel: call.channel,
+			request: call.request,
+			stream_request: 2,
+			streamer: Id(3),
+		};
+		let frames = Arc::new(Mutex::new(Scheduled::default()));
+		assert!(frames.lock().unwrap().store(frame(4, 4, &i420(4, 4, 128))));
+		let visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
+		let (_send, events) = watch::channel(None);
+		let mut watch = Watch::default();
+		watch.slots.insert(
+			context.streamer,
+			StreamSlot {
+				pending: None,
+				live: Some(Live {
+					context,
+					task: runtime.spawn(std::future::pending()),
+					events,
+					frames,
+					muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+					visible: Arc::clone(&visible),
+				}),
+				ended: None,
+				ended_context: None,
+				status: "",
+				label: String::new(),
+				texture: Default::default(),
+			},
+		);
+
+		let ctx = egui::Context::default();
+		let mut raw = egui::RawInput::default();
+		raw.viewports
+			.entry(egui::ViewportId::ROOT)
+			.or_default()
+			.minimized = Some(true);
+		ctx.run_ui(raw, |_ui| {}).drop_without_applying_deltas();
+		assert_eq!(ctx.input(|input| input.viewport().minimized), Some(true));
+
+		let mut ui = ui::MessagingUi::default();
+		ui.voice_popout_open = true;
+		let _ = watch.poll(&runtime, &mut state, &mut ui, &ctx, None, None);
+		assert!(
+			visible.load(std::sync::atomic::Ordering::Acquire),
+			"live.visible must stay true while voice pop-out is open even if root viewport is minimized"
+		);
+		assert!(
+			ui.voice_stream_views
+				.iter()
+				.any(|(id, _)| *id == context.streamer),
+			"watch.poll must populate ui.voice_stream_views while voice pop-out is open even when root viewport is minimized"
+		);
 	}
 }

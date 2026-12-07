@@ -39,6 +39,10 @@ impl KeyChord {
 			&& self.key.bytes().all(|byte| byte.is_ascii_alphanumeric())
 			&& self.modifiers & !(PRIMARY | SHIFT | ALT | CTRL) == 0
 	}
+
+	pub fn is_unassigned(&self) -> bool {
+		self.key.is_empty() && self.modifiers == 0
+	}
 }
 
 /// Mouse buttons a binding may use. Left and right click stay reserved for ordinary pointing.
@@ -222,7 +226,12 @@ where
 		Known(CustomBinding),
 		Dropped(serde::de::IgnoredAny),
 	}
-	let entries = <Vec<Entry> as serde::Deserialize>::deserialize(deserializer)?;
+	let entries =
+		crate::validation::deserialize_bounded_seq::<_, Entry, { MAX_CUSTOM_BINDINGS * 2 }>(
+			deserializer,
+			"a bounded custom keybinds array",
+			"too many custom keybind entries",
+		)?;
 	Ok(entries
 		.into_iter()
 		.filter_map(|entry| match entry {
@@ -266,65 +275,45 @@ impl Default for Keybinds {
 	}
 }
 
+macro_rules! keybind_field {
+	($self:ident, $action:ident $(, $mut:ident)?) => {
+		match $action {
+			KeybindAction::ShowShortcuts => &$( $mut )? $self.show_shortcuts,
+			KeybindAction::SwitchConversation => &$( $mut )? $self.switch_conversation,
+			KeybindAction::SearchConversation => &$( $mut )? $self.search_conversation,
+			KeybindAction::CloseOverlay => &$( $mut )? $self.close_overlay,
+			KeybindAction::NavigateBack => &$( $mut )? $self.navigate_back,
+			KeybindAction::NavigateForward => &$( $mut )? $self.navigate_forward,
+			KeybindAction::PreviousChannel => &$( $mut )? $self.previous_channel,
+			KeybindAction::NextChannel => &$( $mut )? $self.next_channel,
+			KeybindAction::PreviousUnreadChannel => &$( $mut )? $self.previous_unread_channel,
+			KeybindAction::NextUnreadChannel => &$( $mut )? $self.next_unread_channel,
+			KeybindAction::SendMessage => &$( $mut )? $self.send_message,
+			KeybindAction::InsertNewLine => &$( $mut )? $self.insert_new_line,
+			KeybindAction::EditLastMessage => &$( $mut )? $self.edit_last_message,
+			KeybindAction::Bold => &$( $mut )? $self.bold,
+			KeybindAction::Italic => &$( $mut )? $self.italic,
+			KeybindAction::Underline => &$( $mut )? $self.underline,
+			KeybindAction::Strikethrough => &$( $mut )? $self.strikethrough,
+			KeybindAction::InlineCode => &$( $mut )? $self.inline_code,
+			KeybindAction::CodeBlock => &$( $mut )? $self.code_block,
+			KeybindAction::Spoiler => &$( $mut )? $self.spoiler,
+			KeybindAction::PushToTalk => &$( $mut )? $self.push_to_talk,
+			KeybindAction::PushToMute => &$( $mut )? $self.push_to_mute,
+			KeybindAction::ToggleMute => &$( $mut )? $self.toggle_mute,
+			KeybindAction::ToggleDeafen => &$( $mut )? $self.toggle_deafen,
+			KeybindAction::CopyIssueDiagnostics => &$( $mut )? $self.copy_issue_diagnostics,
+		}
+	};
+}
+
 impl Keybinds {
 	pub fn chord(&self, action: KeybindAction) -> &KeyChord {
-		match action {
-			KeybindAction::ShowShortcuts => &self.show_shortcuts,
-			KeybindAction::SwitchConversation => &self.switch_conversation,
-			KeybindAction::SearchConversation => &self.search_conversation,
-			KeybindAction::CloseOverlay => &self.close_overlay,
-			KeybindAction::NavigateBack => &self.navigate_back,
-			KeybindAction::NavigateForward => &self.navigate_forward,
-			KeybindAction::PreviousChannel => &self.previous_channel,
-			KeybindAction::NextChannel => &self.next_channel,
-			KeybindAction::PreviousUnreadChannel => &self.previous_unread_channel,
-			KeybindAction::NextUnreadChannel => &self.next_unread_channel,
-			KeybindAction::SendMessage => &self.send_message,
-			KeybindAction::InsertNewLine => &self.insert_new_line,
-			KeybindAction::EditLastMessage => &self.edit_last_message,
-			KeybindAction::Bold => &self.bold,
-			KeybindAction::Italic => &self.italic,
-			KeybindAction::Underline => &self.underline,
-			KeybindAction::Strikethrough => &self.strikethrough,
-			KeybindAction::InlineCode => &self.inline_code,
-			KeybindAction::CodeBlock => &self.code_block,
-			KeybindAction::Spoiler => &self.spoiler,
-			KeybindAction::PushToTalk => &self.push_to_talk,
-			KeybindAction::PushToMute => &self.push_to_mute,
-			KeybindAction::ToggleMute => &self.toggle_mute,
-			KeybindAction::ToggleDeafen => &self.toggle_deafen,
-			KeybindAction::CopyIssueDiagnostics => &self.copy_issue_diagnostics,
-		}
+		keybind_field!(self, action)
 	}
 
 	pub fn chord_mut(&mut self, action: KeybindAction) -> &mut KeyChord {
-		match action {
-			KeybindAction::ShowShortcuts => &mut self.show_shortcuts,
-			KeybindAction::SwitchConversation => &mut self.switch_conversation,
-			KeybindAction::SearchConversation => &mut self.search_conversation,
-			KeybindAction::CloseOverlay => &mut self.close_overlay,
-			KeybindAction::NavigateBack => &mut self.navigate_back,
-			KeybindAction::NavigateForward => &mut self.navigate_forward,
-			KeybindAction::PreviousChannel => &mut self.previous_channel,
-			KeybindAction::NextChannel => &mut self.next_channel,
-			KeybindAction::PreviousUnreadChannel => &mut self.previous_unread_channel,
-			KeybindAction::NextUnreadChannel => &mut self.next_unread_channel,
-			KeybindAction::SendMessage => &mut self.send_message,
-			KeybindAction::InsertNewLine => &mut self.insert_new_line,
-			KeybindAction::EditLastMessage => &mut self.edit_last_message,
-			KeybindAction::Bold => &mut self.bold,
-			KeybindAction::Italic => &mut self.italic,
-			KeybindAction::Underline => &mut self.underline,
-			KeybindAction::Strikethrough => &mut self.strikethrough,
-			KeybindAction::InlineCode => &mut self.inline_code,
-			KeybindAction::CodeBlock => &mut self.code_block,
-			KeybindAction::Spoiler => &mut self.spoiler,
-			KeybindAction::PushToTalk => &mut self.push_to_talk,
-			KeybindAction::PushToMute => &mut self.push_to_mute,
-			KeybindAction::ToggleMute => &mut self.toggle_mute,
-			KeybindAction::ToggleDeafen => &mut self.toggle_deafen,
-			KeybindAction::CopyIssueDiagnostics => &mut self.copy_issue_diagnostics,
-		}
+		keybind_field!(self, action, mut)
 	}
 
 	/// The built-in chord when assigned, then every custom chord for `action`.
@@ -347,6 +336,9 @@ impl Keybinds {
 		ignore_builtin: Option<KeybindAction>,
 		ignore_custom: Option<usize>,
 	) -> Option<KeybindAction> {
+		if chord.is_unassigned() {
+			return None;
+		}
 		KeybindAction::ALL
 			.into_iter()
 			.filter(|action| Some(*action) != ignore_builtin)
@@ -365,13 +357,11 @@ impl Keybinds {
 	pub fn is_valid(&self) -> bool {
 		KeybindAction::ALL.into_iter().all(|action| {
 			let chord = self.chord(action);
-			chord.is_valid()
-				|| (action.is_optional() && chord.key.is_empty() && chord.modifiers == 0)
+			chord.is_valid() || (action.is_optional() && chord.is_unassigned())
 		}) && self.custom.len() <= MAX_CUSTOM_BINDINGS
 			&& self.custom.iter().all(|binding| {
 				// A row the user added but has not recorded yet is not an invalid preference.
-				binding.chord.is_valid()
-					|| (binding.chord.key.is_empty() && binding.chord.modifiers == 0)
+				binding.chord.is_valid() || binding.chord.is_unassigned()
 			})
 	}
 }
@@ -446,5 +436,24 @@ mod tests {
 			})
 			.collect();
 		assert!(!bindings.is_valid());
+	}
+
+	#[test]
+	fn unassigned_chord_never_conflicts_with_optional_actions() {
+		let mut bindings = Keybinds::default();
+		let unassigned = KeyChord::new("", 0);
+		assert!(unassigned.is_unassigned());
+		assert_eq!(bindings.conflict(&unassigned, None, None), None);
+		assert_eq!(
+			bindings.conflict(&unassigned, Some(KeybindAction::PushToMute), None),
+			None
+		);
+		bindings.push_to_mute = KeyChord::new("M", ALT);
+		bindings.copy_issue_diagnostics = KeyChord::new("D", ALT);
+		bindings.custom.push(CustomBinding {
+			action: KeybindAction::Bold,
+			chord: unassigned.clone(),
+		});
+		assert_eq!(bindings.conflict(&unassigned, None, None), None);
 	}
 }

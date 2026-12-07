@@ -104,13 +104,14 @@ impl Change {
 					value.default_filter_requests = *enabled;
 					&mut value.unfiltered_guilds
 				};
-				let targets: std::collections::BTreeSet<_> = guilds.iter().copied().collect();
-				ids.retain(|id| !targets.contains(id));
+				let targets: std::collections::BTreeSet<_> =
+					guilds.iter().copied().filter(|id| id.is_valid()).collect();
+				ids.retain(|id| id.is_valid() && !targets.contains(id));
 				if !enabled {
-					ids.extend(targets);
+					let remaining = MAX_GUILDS.saturating_sub(ids.len());
+					ids.extend(targets.into_iter().take(remaining));
 				}
-				ids.sort_unstable();
-				ids.shrink_to_fit();
+				normalize_guild_list(ids);
 			}
 			Self::SpamFilter(v) => value.spam_filter = *v,
 			Self::DefaultAllowDms(v) => value.default_allow_dms = *v,
@@ -121,12 +122,11 @@ impl Change {
 				} else {
 					&mut value.unfiltered_guilds
 				};
-				ids.retain(|v| v != id);
-				if !allow {
+				ids.retain(|v| v.is_valid() && v != id);
+				if !allow && id.is_valid() && ids.len() < MAX_GUILDS {
 					ids.push(*id);
 				}
-				ids.sort_unstable();
-				ids.shrink_to_fit();
+				normalize_guild_list(ids);
 			}
 			Self::Everyone(v) => {
 				if *v {
@@ -151,5 +151,63 @@ impl Change {
 			Self::GameFriendDms(v) => value.game_friend_dms = *v,
 			Self::GameDms(v) => value.game_dms = *v,
 		}
+	}
+}
+
+fn normalize_guild_list(ids: &mut Vec<Id>) {
+	ids.sort_unstable();
+	ids.dedup();
+	ids.truncate(MAX_GUILDS);
+	ids.shrink_to_fit();
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn applying_valid_change_preserves_snapshot_max_guilds_invariant() {
+		let full_ids = || -> Vec<Id> {
+			let mut ids = Vec::with_capacity(MAX_GUILDS);
+			ids.extend((1..=MAX_GUILDS as u64).map(Id));
+			ids.shrink_to_fit();
+			ids
+		};
+		let mut snapshot = Snapshot {
+			restricted_guilds: full_ids(),
+			unfiltered_guilds: full_ids(),
+			..Snapshot::default()
+		};
+		assert!(snapshot.valid());
+
+		let extra_dms = Change::AllowGuildDms(Id(MAX_GUILDS as u64 + 1), false);
+		assert!(extra_dms.valid());
+		extra_dms.apply(&mut snapshot);
+		assert!(snapshot.valid());
+		assert!(snapshot.restricted_guilds.len() <= MAX_GUILDS);
+
+		let extra_req = Change::FilterGuildRequests(Id(MAX_GUILDS as u64 + 1), false);
+		assert!(extra_req.valid());
+		extra_req.apply(&mut snapshot);
+		assert!(snapshot.valid());
+		assert!(snapshot.unfiltered_guilds.len() <= MAX_GUILDS);
+
+		let batch_dms = Change::AllowAllDms {
+			guilds: vec![Id(MAX_GUILDS as u64 + 2), Id(MAX_GUILDS as u64 + 3)],
+			enabled: false,
+		};
+		assert!(batch_dms.valid());
+		batch_dms.apply(&mut snapshot);
+		assert!(snapshot.valid());
+		assert!(snapshot.restricted_guilds.len() <= MAX_GUILDS);
+
+		let batch_req = Change::FilterAllRequests {
+			guilds: vec![Id(MAX_GUILDS as u64 + 2), Id(MAX_GUILDS as u64 + 3)],
+			enabled: false,
+		};
+		assert!(batch_req.valid());
+		batch_req.apply(&mut snapshot);
+		assert!(snapshot.valid());
+		assert!(snapshot.unfiltered_guilds.len() <= MAX_GUILDS);
 	}
 }

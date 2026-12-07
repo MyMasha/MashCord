@@ -123,6 +123,7 @@ fn hyprland_socket() -> Option<std::path::PathBuf> {
 	}
 	let runtime = std::env::var_os("XDG_RUNTIME_DIR")
 		.map(std::path::PathBuf::from)
+		.filter(|dir| dir.is_absolute())
 		.map(|dir| dir.join("hypr"));
 	runtime
 		.into_iter()
@@ -157,6 +158,12 @@ fn move_window(
 	// Workspace names are data, never Lua source. Control characters are rejected above.
 	let pid = std::process::id();
 	let native_workspace = legacy_workspace.unwrap_or(workspace);
+	if native_workspace.is_empty()
+		|| native_workspace.len() > 1024
+		|| native_workspace.chars().any(char::is_control)
+	{
+		return Err("invalid workspace address".into());
+	}
 	let reply = request(
 		socket,
 		&format!("dispatch movetoworkspacesilent {native_workspace},pid:{pid}"),

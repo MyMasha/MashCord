@@ -216,7 +216,10 @@ impl Cards {
 							if ui
 								.add_enabled(
 									enabled,
-									egui::Button::new(translate("polls-card-end-now")),
+									egui::Button::new(
+										RichText::new(translate("polls-card-end-now"))
+											.color(colors.danger),
+									),
 								)
 								.clicked()
 							{
@@ -520,6 +523,7 @@ impl Creator {
 		let posting = draft.posting;
 		let narrow = ctx.content_rect().width() < 380.0;
 		let mut action = None;
+		let was_picking = picker.choosing();
 		let response = dialog::Dialog::new("poll-create", translate("polls-creator-title"))
 			.width(480.0)
 			.show(ctx, |body| {
@@ -560,7 +564,7 @@ impl Creator {
 					});
 				});
 			});
-		if response.close && !posting {
+		if response.close && !posting && !was_picking {
 			*slot = None;
 			picker.dismiss(state, &mut Vec::new());
 		}

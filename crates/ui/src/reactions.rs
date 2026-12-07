@@ -426,24 +426,41 @@ pub fn show_users(
 				);
 			}
 			for user in &details.users {
+				let bg = ui.painter().add(egui::Shape::Noop);
 				let row = ui
 					.horizontal(|ui| {
 						avatars.show_plain(ui, user, REACTOR.avatar, state.demo);
 						ui.label(crate::design::medium(ui, &user.name, 15.0));
 					})
 					.response;
+				let clickable = !user.webhook;
 				// The avatar and name open the full profile, which takes this dialog's place.
-				let person = ui
-					.interact(
-						row.rect,
-						ui.make_persistent_id(("reactor", user.id)),
-						egui::Sense::click(),
-					)
-					.on_hover_cursor(egui::CursorIcon::PointingHand);
+				let mut person = ui.interact(
+					row.rect,
+					ui.make_persistent_id(("reactor", user.id)),
+					if clickable {
+						egui::Sense::click()
+					} else {
+						egui::Sense::hover()
+					},
+				);
+				if clickable {
+					person = person.on_hover_cursor(egui::CursorIcon::PointingHand);
+					if person.hovered() || person.has_focus() {
+						ui.painter().set(
+							bg,
+							egui::Shape::rect_filled(
+								row.rect.expand2(egui::vec2(4.0, 2.0)),
+								6,
+								crate::design::palette(ui).hover,
+							),
+						);
+					}
+				}
 				person.widget_info(|| {
-					egui::WidgetInfo::labeled(egui::Role::Button, true, &user.name)
+					egui::WidgetInfo::labeled(egui::Role::Button, clickable, &user.name)
 				});
-				if person.clicked() && !user.webhook {
+				if clickable && person.clicked() {
 					profile = Some(user.clone());
 				}
 			}

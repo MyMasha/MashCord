@@ -7,6 +7,7 @@ pub use egui;
 // `tray_window.rs` addresses the compositor helper through `platform::compositor`, so this
 // tool depends on the real crate; it's already built for other workspace members.
 use platform as _;
+#[allow(dead_code)]
 #[path = "../../../apps/desktop/src/tray_window.rs"]
 mod tray_window;
 
@@ -65,6 +66,29 @@ mod linux {
 		}
 	}
 
+	async fn item_proxy<'a>(
+		bus: &zbus::Connection,
+		service: &'a str,
+	) -> zbus::Result<zbus::Proxy<'a>> {
+		zbus::Proxy::new(
+			bus,
+			service,
+			"/StatusNotifierItem",
+			"org.kde.StatusNotifierItem",
+		)
+		.await
+	}
+
+	async fn wait_unregistered(
+		dbus: &zbus::fdo::DBusProxy<'_>,
+		service: &str,
+	) -> Result<(), Box<dyn std::error::Error>> {
+		while dbus.name_has_owner(service.try_into()?).await? {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		Ok(())
+	}
+
 	pub async fn check() -> Result<(), Box<dyn std::error::Error>> {
 		assert!(tray::supported());
 		let bus = zbus::Connection::session().await?;
@@ -78,9 +102,9 @@ mod linux {
 		let wake = Arc::new(Notify::new());
 		let start = || {
 			let wake = wake.clone();
-			Tray::new(move || wake.notify_one(), || {}).unwrap()
+			Tray::new(move || wake.notify_one(), || {})
 		};
-		let missing = start();
+		let missing = start()?;
 		event(&missing, &wake, Event::Unavailable).await;
 		assert!(!missing.is_available());
 		drop(missing);
@@ -96,7 +120,7 @@ mod linux {
 			)?
 			.build()
 			.await?;
-		let tray = start();
+		let tray = start()?;
 		// A call row ahead of the actions enables Disconnect and shifts every menu id.
 		tray.set_menu(&tray::Menu {
 			call: Some("Synthetic"),
@@ -116,13 +140,7 @@ mod linux {
 		}
 		println!("PASS: registration");
 		let service = registration.borrow_and_update().clone();
-		let item = zbus::Proxy::new(
-			&bus,
-			service.as_str(),
-			"/StatusNotifierItem",
-			"org.kde.StatusNotifierItem",
-		)
-		.await?;
+		let item = item_proxy(&bus, &service).await?;
 		assert_eq!(item.get_property::<String>("Title").await?, "MashCord");
 		let icon: Vec<(i32, i32, Vec<u8>)> = item.get_property("IconPixmap").await?;
 		assert_eq!(icon.len(), 1);
@@ -159,28 +177,18 @@ mod linux {
 		assert!(!tray.is_available());
 		drop(tray);
 		println!("PASS: host loss");
-		while dbus.name_has_owner(service.as_str().try_into()?).await? {
-			tokio::time::sleep(Duration::from_millis(10)).await;
-		}
+		wait_unregistered(&dbus, &service).await?;
 		host.request_name("org.kde.StatusNotifierWatcher").await?;
-		let tray = start();
+		let tray = start()?;
 		registration.changed().await?;
 		let service = registration.borrow_and_update().clone();
-		let item = zbus::Proxy::new(
-			&bus,
-			service.as_str(),
-			"/StatusNotifierItem",
-			"org.kde.StatusNotifierItem",
-		)
-		.await?;
+		let item = item_proxy(&bus, &service).await?;
 		item.call::<_, _, ()>("Activate", &(0i32, 0i32)).await?;
 		event(&tray, &wake, Event::Show).await;
 		drop(tray);
-		while dbus.name_has_owner(service.as_str().try_into()?).await? {
-			tokio::time::sleep(Duration::from_millis(10)).await;
-		}
+		wait_unregistered(&dbus, &service).await?;
 		lose_during_registration.store(true, Ordering::Relaxed);
-		let tray = start();
+		let tray = start()?;
 		event(&tray, &wake, Event::Unavailable).await;
 		assert!(!tray.is_available());
 		drop(tray);
@@ -212,6 +220,12 @@ fn check_window() {
 		});
 	}
 	state.cancel_quit();
+	let has_cmd = |output: &egui::LogicOutput, cmd: &Cmd| {
+		output
+			.viewport_commands
+			.get(&ViewportId::ROOT)
+			.is_some_and(|cmds| cmds.contains(cmd))
+	};
 	for can_hide in [true, false] {
 		// Each case starts from a mapped window.
 		state.show(&ctx);
@@ -223,13 +237,15 @@ fn check_window() {
 				"the hide stays pending until it is confirmed"
 			);
 		});
-		let cmds = &output.viewport_commands[&ViewportId::ROOT];
-		assert!(cmds.contains(&Cmd::CancelClose));
-		assert!(cmds.contains(&if can_hide {
-			Cmd::Visible(false)
-		} else {
-			Cmd::Minimized(true)
-		}));
+		assert!(has_cmd(&output, &Cmd::CancelClose));
+		assert!(has_cmd(
+			&output,
+			&if can_hide {
+				Cmd::Visible(false)
+			} else {
+				Cmd::Minimized(true)
+			}
+		));
 		// The compositor applies the request: unmapped for a winit hide, minimized otherwise.
 		let mut confirmed = egui::RawInput::default();
 		if !can_hide {
@@ -247,10 +263,7 @@ fn check_window() {
 			"a confirmed hide parks the window in the tray"
 		);
 		assert!(
-			output
-				.viewport_commands
-				.get(&ViewportId::ROOT)
-				.is_none_or(|cmds| !cmds.contains(&Cmd::Close)),
+			!has_cmd(&output, &Cmd::Close),
 			"a confirmed hide must not also close"
 		);
 	}
@@ -261,10 +274,7 @@ fn check_window() {
 		assert!(ctx.input(|i| i.viewport().close_requested()));
 	});
 	assert!(
-		output
-			.viewport_commands
-			.get(&ViewportId::ROOT)
-			.is_none_or(|cmds| !cmds.contains(&Cmd::CancelClose)),
+		!has_cmd(&output, &Cmd::CancelClose),
 		"the session close must not wait for the window to be shown"
 	);
 	assert!(state.system_close());
@@ -280,12 +290,12 @@ fn check_window() {
 		state.logic(ctx, false, true, Some(true))
 	});
 	assert!(!state.hidden);
-	assert!(output.viewport_commands[&ViewportId::ROOT].contains(&Cmd::Visible(true)));
+	assert!(has_cmd(&output, &Cmd::Visible(true)));
 	let output = ctx.run_logic(&close, |ctx| {
 		state.quit(ctx);
 		state.logic(ctx, true, true, Some(true));
 	});
-	assert!(!output.viewport_commands[&ViewportId::ROOT].contains(&Cmd::Close));
+	assert!(!has_cmd(&output, &Cmd::Close));
 	let mut output = ctx.run_ui(egui::RawInput::default(), |ui| state.ui(ui.ctx()));
 	output.textures_delta.clear();
 	assert!(
@@ -314,11 +324,7 @@ fn check_window() {
 		let output = ctx.run_logic(&egui::RawInput::default(), |ctx| {
 			state.logic(ctx, true, true, Some(true))
 		});
-		if output
-			.viewport_commands
-			.get(&ViewportId::ROOT)
-			.is_some_and(|cmds| cmds.contains(&Cmd::Close))
-		{
+		if has_cmd(&output, &Cmd::Close) {
 			closed = true;
 			break;
 		}
@@ -342,10 +348,7 @@ fn check_window() {
 		let output = ctx.run_logic(&egui::RawInput::default(), |ctx| {
 			state.logic(ctx, true, false, None);
 		});
-		wayland_closed |= output
-			.viewport_commands
-			.get(&ViewportId::ROOT)
-			.is_some_and(|cmds| cmds.contains(&Cmd::Close));
+		wayland_closed |= has_cmd(&output, &Cmd::Close);
 	}
 	assert!(
 		!wayland_closed,

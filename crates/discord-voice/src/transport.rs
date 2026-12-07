@@ -60,6 +60,7 @@ fn negotiation_timeout(
 fn endpoint(raw: &str) -> Result<String, &'static str> {
 	if raw.len() > 256
 		|| raw.contains('/')
+		|| raw.contains('\\')
 		|| raw.contains('@')
 		|| raw.contains('?')
 		|| raw.contains('#')
@@ -69,7 +70,11 @@ fn endpoint(raw: &str) -> Result<String, &'static str> {
 	let url = url::Url::parse(&format!("wss://{raw}/?v=8"))
 		.map_err(|_| "Invalid Discord voice endpoint")?;
 	let host = url.host_str().ok_or("Missing Discord voice host")?;
-	if !host.ends_with(".discord.media") || url.username() != "" || url.password().is_some() {
+	if !host.ends_with(".discord.media")
+		|| url.username() != ""
+		|| url.password().is_some()
+		|| url.path() != "/"
+	{
 		return Err("Voice endpoint is outside Discord media");
 	}
 	Ok(url.into())
@@ -519,7 +524,7 @@ async fn run_inner(
 	let mut random = [0; 6];
 	getrandom::fill(&mut random).map_err(|_| "Voice random initialization failed")?;
 	let mut sequence = u16::from_be_bytes([random[0], random[1]]);
-	let mut timestamp = u32::from_be_bytes(random[2..].try_into().unwrap());
+	let mut timestamp = u32::from_be_bytes([random[2], random[3], random[4], random[5]]);
 	let mut packet = [0u8; MAX_PACKET + 1];
 	let mut encoded = [0u8; 1275];
 	let mut stereo = [0.0f32; 1_920];
@@ -718,8 +723,7 @@ async fn run_inner(
 					   if !active && speaking && silence==0 {silence=5;}
 					   if enabled && (active || silence>0) {
 						   let start = metrics.start();
-						   let data=if active {
-							   let frame=latest.unwrap();
+						   let data=if let Some(frame)=latest.filter(|_| active) {
 							   for (sample, pair) in frame.iter().zip(stereo.as_chunks_mut::<2>().0) {
 								   let sample = if sample.is_finite() {sample.clamp(-1.0,1.0)} else {0.0};
 								   pair[0] = sample;
@@ -902,10 +906,14 @@ async fn run_inner(
 											   capture_reset=true;
 											   mixer.clear();
 											   dave.enter_sole_member_waiting()?;
-											   deadline=None;
-											   waiting_announced=true;
-											   ready_announced=false;
-											   emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
+											   if encryption.is_some() && !discovering && !resuming {
+												   deadline=None;
+												   ready_announced=false;
+												   if !waiting_announced {
+													   waiting_announced=true;
+													   emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
+												   }
+											   }
 										   } else if was_ready {
 											   // The remaining members still share the current epoch until the removal commit.
 											   dave.ready=true;
@@ -929,10 +937,14 @@ async fn run_inner(
 											   dave.execute(0)?;
 										   } else if dave.alone(){
 											   dave.enter_sole_member_waiting()?;
-											   deadline=None;
-											   waiting_announced=true;
-											   ready_announced=false;
-											   emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
+											   if encryption.is_some() && !discovering && !resuming {
+												   deadline=None;
+												   ready_announced=false;
+												   if !waiting_announced {
+													   waiting_announced=true;
+													   emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
+												   }
+											   }
 										   } else {
 											   dave.pending_protocol=None;dave.ready=false;
 										   }
@@ -1564,7 +1576,11 @@ async fn run_stream_inner(
 		}
 		if let Some(decoder) = &decoder {
 			playout.set_decode_lead(Duration::from_micros(
-				decoder.counters.decode_us.load(Ordering::Relaxed) + 3000,
+				decoder
+					.counters
+					.decode_us
+					.load(Ordering::Relaxed)
+					.saturating_add(3000),
 			));
 		}
 		tokio::select! {
@@ -1909,8 +1925,8 @@ async fn run_stream_inner(
 									if audio.is_some() && let Some(value)=data["audio_ssrc"].as_u64().and_then(|v|u32::try_from(v).ok()).filter(|v|*v!=0) {mixer.announce(user,value)?;}
 								}
 							},
-							13=>{let user=id(data,"user_id")?;receivers.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}mixer.remove(user);let was_group_member=dave.is_group_member(user);let was_ready=dave.ready;if dave.disconnect(user)?{if dave.alone(){announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);dave.enter_sole_member_waiting()?;deadline=None;}else if was_group_member{deadline=Some(Instant::now()+Duration::from_secs(30));announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);}else if was_ready{dave.ready=true;deadline=None;}}},
-							21=>{if number(data,"protocol_version")?!=1{return Err("Discord requested a stream encryption downgrade");}announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);let id=transition(data)?;dave.prepare_protocol(id);if id==0{if dave.session.is_ready(){dave.execute(0)?;}else if dave.alone(){dave.enter_sole_member_waiting()?;deadline=None;}else{dave.pending_protocol=None;dave.ready=false;}}else{json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;}},
+							13=>{let user=id(data,"user_id")?;receivers.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}mixer.remove(user);let was_group_member=dave.is_group_member(user);let was_ready=dave.ready;if dave.disconnect(user)?{if dave.alone(){announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);dave.enter_sole_member_waiting()?;if encryption.is_some() && !discovering {deadline=None;}}else if was_group_member{deadline=Some(Instant::now()+Duration::from_secs(30));announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);}else if was_ready{dave.ready=true;deadline=None;}}},
+							21=>{if number(data,"protocol_version")?!=1{return Err("Discord requested a stream encryption downgrade");}announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);let id=transition(data)?;dave.prepare_protocol(id);if id==0{if dave.session.is_ready(){dave.execute(0)?;}else if dave.alone(){dave.enter_sole_member_waiting()?;if encryption.is_some() && !discovering {deadline=None;}}else{dave.pending_protocol=None;dave.ready=false;}}else{json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await?;}},
 							22=>{dave.execute(transition(data)?)?;},
 							24=>{if number(data,"protocol_version")?!=1{return Err("Unsupported stream DAVE version");}
 							if number(data,"epoch")?==1{announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);dave.reinitialize()?;send(&mut ws,Message::Binary(dave.key_package()?.into())).await?;}},

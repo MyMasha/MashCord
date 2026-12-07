@@ -70,7 +70,7 @@ mod native {
 					Err(error) => last = Some(error),
 				}
 			}
-			Err(last.expect("ten slots were attempted"))
+			Err(last.unwrap_or_else(|| io::Error::other("no IPC slot available")))
 		}
 
 		fn bind_named(name: &str) -> io::Result<Self> {
@@ -307,7 +307,7 @@ mod native {
 					Err(error) => last = Some(error),
 				}
 			}
-			Err(last.expect("ten slots were attempted"))
+			Err(last.unwrap_or_else(|| io::Error::other("no IPC slot available")))
 		}
 
 		fn bind_named(path: &Path) -> io::Result<Self> {

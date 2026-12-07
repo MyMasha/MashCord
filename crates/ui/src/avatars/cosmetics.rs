@@ -66,34 +66,50 @@ fn clipped_rounded(
 	if !visible.is_positive() || !rect.is_positive() {
 		return None;
 	}
+	let r = radius
+		.min(card.width() * 0.5)
+		.min(card.height() * 0.5)
+		.max(0.0);
+	if r <= 0.0
+		|| (card.contains_rect(visible)
+			&& ((visible.left() >= card.left() + r && visible.right() <= card.right() - r)
+				|| (visible.top() >= card.top() + r && visible.bottom() <= card.bottom() - r)))
+	{
+		return clipped(texture, rect, visible, tint);
+	}
 	// Sutherland–Hodgman against the convex outline, which runs clockwise on screen.
-	let mut polygon = vec![
+	let mut polygon = Vec::with_capacity(40);
+	polygon.extend_from_slice(&[
 		visible.left_top(),
 		visible.right_top(),
 		visible.right_bottom(),
 		visible.left_bottom(),
-	];
-	let outline = rounded_outline(card, radius);
+	]);
+	let mut next = Vec::with_capacity(40);
+	let outline = rounded_outline(card, r);
 	for (index, &a) in outline.iter().enumerate() {
 		let b = outline[(index + 1) % outline.len()];
 		let edge = b - a;
 		let side = |p: Pos2| edge.x * (p.y - a.y) - edge.y * (p.x - a.x);
-		let input = std::mem::take(&mut polygon);
-		for (at, &p) in input.iter().enumerate() {
-			let q = input[(at + 1) % input.len()];
+		next.clear();
+		for (at, &p) in polygon.iter().enumerate() {
+			let q = polygon[(at + 1) % polygon.len()];
 			let (sp, sq) = (side(p), side(q));
 			if sp >= 0.0 {
-				polygon.push(p);
+				next.push(p);
 			}
 			if (sp >= 0.0) != (sq >= 0.0) {
-				polygon.push(p + (q - p) * (sp / (sp - sq)));
+				next.push(p + (q - p) * (sp / (sp - sq)));
 			}
 		}
+		std::mem::swap(&mut polygon, &mut next);
 		if polygon.len() < 3 {
 			return None;
 		}
 	}
 	let mut mesh = egui::Mesh::with_texture(texture.id());
+	mesh.vertices.reserve(polygon.len());
+	mesh.indices.reserve((polygon.len() - 2) * 3);
 	for point in &polygon {
 		let uv = pos2(
 			(point.x - rect.min.x) / rect.width(),
@@ -223,10 +239,8 @@ impl Avatars {
 		let allow_motion = self.animate_gifs && !crate::power_modules::reduced_motion(ui.ctx());
 		if hovered && !demo && allow_motion {
 			let animated = nameplate.animated_key();
-			if self.textures.contains_key(&animated) {
-				if let Some((used, _)) = self.textures.get_mut(&animated) {
-					*used = Instant::now();
-				}
+			if let Some((used, _)) = self.textures.get_mut(&animated) {
+				*used = Instant::now();
 				if let Some(frame) = self.advance_animation(ui.ctx(), &animated, true) {
 					texture = Some(frame);
 				}

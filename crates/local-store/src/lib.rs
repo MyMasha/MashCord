@@ -281,6 +281,8 @@ impl CustomCssSettings {
 			&& !name.contains('\0')
 			&& !name.contains('/')
 			&& !name.contains('\\')
+			&& !name.contains(':')
+			&& !name.chars().any(char::is_control)
 			&& name != "."
 			&& name != ".."
 			&& !name.contains("..")
@@ -428,7 +430,10 @@ impl LocalStore {
 	}
 	fn initialize(mut connection: Connection) -> Result<Self> {
 		connection.busy_timeout(std::time::Duration::from_secs(2))?;
-		let version: u32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+		let raw_version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
+		let Ok(version) = u32::try_from(raw_version) else {
+			return Err(StoreError::Incompatible);
+		};
 		if version > READABLE_SCHEMA {
 			return Err(StoreError::Incompatible);
 		}
@@ -715,7 +720,7 @@ impl LocalStore {
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 name TEXT NOT NULL CHECK(typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128),
                 data BLOB NOT NULL CHECK(typeof(data)='blob' AND length(data) BETWEEN 1 AND 33554432));
-                INSERT INTO custom_font_v27 SELECT * FROM custom_font;
+                INSERT INTO custom_font_v27(singleton,name,data) SELECT singleton,name,data FROM custom_font;
                 DROP TABLE custom_font;
                 ALTER TABLE custom_font_v27 RENAME TO custom_font;")?;
 		}
@@ -766,13 +771,22 @@ impl LocalStore {
 	}
 	/// One device-local font, atomically replaced; account logout leaves it intact.
 	pub fn custom_font(&self) -> Result<Option<(String, Vec<u8>)>> {
-		self.0.query_row(
-			"SELECT
-             CASE WHEN typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128 THEN name ELSE NULL END,
-             CASE WHEN typeof(data)='blob' AND length(data) BETWEEN 1 AND 33554432 THEN data ELSE NULL END
-             FROM custom_font WHERE singleton=1",
-			[], |row| Ok((row.get(0)?, row.get(1)?)),
-		).optional().map_err(Into::into)
+		let stored: Option<(Option<String>, Option<Vec<u8>>)> = self
+			.0
+			.query_row(
+				"SELECT
+                 CASE WHEN typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 128 THEN name ELSE NULL END,
+                 CASE WHEN typeof(data)='blob' AND length(data) BETWEEN 1 AND 33554432 THEN data ELSE NULL END
+                 FROM custom_font WHERE singleton=1",
+				[],
+				|row| Ok((row.get(0)?, row.get(1)?)),
+			)
+			.optional()?;
+		match stored {
+			None => Ok(None),
+			Some((Some(name), Some(data))) => Ok(Some((name, data))),
+			Some(_) => Err(StoreError::Incompatible),
+		}
 	}
 	pub fn save_custom_font(&self, font: Option<(&str, &[u8])>) -> Result<()> {
 		if let Some((name, bytes)) = font {
@@ -799,7 +813,12 @@ impl LocalStore {
 		let stored = self
 			.0
 			.query_row(
-				"SELECT enabled,css,active_theme_file FROM custom_css WHERE singleton=1",
+				"SELECT
+                 CASE WHEN typeof(enabled)='integer' AND enabled IN (0,1) THEN enabled ELSE NULL END,
+                 CASE WHEN typeof(css)='text' AND length(CAST(css AS BLOB))<=262144 THEN css ELSE NULL END,
+                 active_theme_file IS NULL,
+                 CASE WHEN typeof(active_theme_file)='text' AND length(CAST(active_theme_file AS BLOB)) BETWEEN 1 AND 256 THEN active_theme_file ELSE NULL END
+                 FROM custom_css WHERE singleton=1",
 				[],
 				|row| {
 					let enabled = match row.get_ref(0)? {
@@ -813,13 +832,17 @@ impl LocalStore {
 							.map(str::to_owned),
 						_ => None,
 					};
-					let active_theme_file = match row.get_ref(2)? {
-						ValueRef::Null => Some(None),
-						ValueRef::Text(bytes) => std::str::from_utf8(bytes)
-							.ok()
-							.filter(|name| CustomCssSettings::is_valid_theme_file(name))
-							.map(|name| Some(name.to_owned())),
-						_ => None,
+					let active_is_null = matches!(row.get_ref(2)?, ValueRef::Integer(1));
+					let active_theme_file = if active_is_null {
+						Some(None)
+					} else {
+						match row.get_ref(3)? {
+							ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+								.ok()
+								.filter(|name| CustomCssSettings::is_valid_theme_file(name))
+								.map(|name| Some(name.to_owned())),
+							_ => None,
+						}
 					};
 					Ok(match (enabled, css, active_theme_file) {
 						(Some(enabled), Some(css), Some(active_theme_file)) => {
@@ -979,7 +1002,9 @@ impl LocalStore {
 				"SELECT seq,
                         length(CAST(author_name AS BLOB))
                         + length(CAST(content AS BLOB))
-                        + coalesce(length(CAST(before_content AS BLOB)), 0)
+                        + CASE WHEN kind='edited'
+                               THEN length(CAST(content AS BLOB)) + coalesce(length(CAST(before_content AS BLOB)), 0)
+                               ELSE 0 END
                  FROM message_logs
                  WHERE account=?1
                  ORDER BY seq DESC",
@@ -1018,9 +1043,16 @@ impl LocalStore {
 			"SELECT message_id,channel_id,guild_id,author_id,author_name,timestamp,kind,content,before_content,ghost_ping
              FROM message_logs
              WHERE account=?1
+               AND typeof(message_id)='text' AND length(CAST(message_id AS BLOB)) BETWEEN 1 AND 20
+               AND typeof(channel_id)='text' AND length(CAST(channel_id AS BLOB)) BETWEEN 1 AND 20
+               AND (guild_id IS NULL OR (typeof(guild_id)='text' AND length(CAST(guild_id AS BLOB)) BETWEEN 1 AND 20))
+               AND typeof(author_id)='text' AND length(CAST(author_id AS BLOB)) BETWEEN 1 AND 20
                AND typeof(author_name)='text' AND length(CAST(author_name AS BLOB))<=128
+               AND typeof(timestamp)='integer'
+               AND typeof(kind)='text' AND length(CAST(kind AS BLOB))<=16
                AND typeof(content)='text' AND length(CAST(content AS BLOB))<=4096
                AND (before_content IS NULL OR (typeof(before_content)='text' AND length(CAST(before_content AS BLOB))<=4096))
+               AND typeof(ghost_ping)='integer' AND ghost_ping IN (0,1)
              ORDER BY seq DESC
              LIMIT ?2",
 		)?;
@@ -1135,9 +1167,13 @@ impl LocalStore {
 			"SELECT message_id,channel_id,guild_id,author_name,channel_name,excerpt,saved_at_unix_ms,reminder_note
              FROM message_bookmarks
              WHERE account=?1
+               AND typeof(message_id)='text' AND length(CAST(message_id AS BLOB)) BETWEEN 1 AND 20
+               AND typeof(channel_id)='text' AND length(CAST(channel_id AS BLOB)) BETWEEN 1 AND 20
+               AND (guild_id IS NULL OR (typeof(guild_id)='text' AND length(CAST(guild_id AS BLOB)) BETWEEN 1 AND 20))
                AND typeof(author_name)='text' AND length(CAST(author_name AS BLOB))<=128
                AND typeof(channel_name)='text' AND length(CAST(channel_name AS BLOB))<=128
                AND typeof(excerpt)='text' AND length(CAST(excerpt AS BLOB))<=512
+               AND typeof(saved_at_unix_ms)='integer' AND saved_at_unix_ms>=0
                AND typeof(reminder_note)='text' AND length(CAST(reminder_note AS BLOB))<=256
              ORDER BY saved_at_unix_ms DESC, length(message_id) DESC, message_id DESC
              LIMIT ?2",
@@ -1272,13 +1308,19 @@ impl LocalStore {
 			)?;
 			let mut rows = query.query([&account_key])?;
 			let mut total_bytes: usize = 0;
+			let mut over_cap = false;
 			let mut excess = Vec::new();
 			while let Some(row) = rows.next()? {
 				let id: String = row.get(0)?;
+				if over_cap {
+					excess.push(id);
+					continue;
+				}
 				let payload = usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0);
 				let row_bytes = model::bookmarks::BOOKMARK_OVERHEAD_BYTES.saturating_add(payload);
 				let next = total_bytes.saturating_add(row_bytes);
 				if next > model::bookmarks::MAX_BOOKMARKS_TOTAL_BYTES {
+					over_cap = true;
 					excess.push(id);
 				} else {
 					total_bytes = next;
@@ -1440,17 +1482,18 @@ impl LocalStore {
 	}
 	/// One account-independent application preference. System deletes the override.
 	pub fn appearance(&self) -> Result<Appearance> {
-		match self
+		let theme: Option<Option<String>> = self
 			.0
-			.query_row("SELECT theme FROM appearance WHERE singleton=1", [], |r| {
-				r.get::<_, String>(0)
-			})
-			.optional()?
-			.as_deref()
-		{
+			.query_row(
+				"SELECT CASE WHEN typeof(theme)='text' AND length(CAST(theme AS BLOB))<=16 THEN theme ELSE NULL END FROM appearance WHERE singleton=1",
+				[],
+				|r| r.get(0),
+			)
+			.optional()?;
+		match theme.as_ref().map(Option::as_deref) {
 			None => Ok(Appearance::System),
-			Some("light") => Ok(Appearance::Light),
-			Some("dark") => Ok(Appearance::Dark),
+			Some(Some("light")) => Ok(Appearance::Light),
+			Some(Some("dark")) => Ok(Appearance::Dark),
 			Some(_) => Err(StoreError::Incompatible),
 		}
 	}
@@ -1510,7 +1553,13 @@ impl LocalStore {
 	) -> Result<()> {
 		if retained.len() > 500
 			|| messages.len() > 500
-			|| messages.iter().map(Message::bytes).sum::<usize>() > MAX_WINDOW_BYTES
+			|| messages
+				.iter()
+				.try_fold(0usize, |acc, m| {
+					acc.checked_add(m.bytes())
+						.filter(|&b| b <= MAX_WINDOW_BYTES)
+				})
+				.is_none()
 		{
 			return Err(StoreError::Capacity);
 		}
@@ -1531,7 +1580,7 @@ impl LocalStore {
 			account,
 			channel,
 			&window.into_values().collect::<Vec<_>>(),
-			&existing,
+			Some(&existing),
 			start,
 		)
 	}
@@ -1546,12 +1595,16 @@ impl LocalStore {
 		if messages.len() > 500 {
 			return Err(StoreError::Capacity);
 		}
-		let existing = self.load_channel(account, channel)?;
+		let existing = match self.load_channel(account, channel) {
+			Ok(existing) => Some(existing),
+			Err(StoreError::Incompatible | StoreError::Capacity) => None,
+			Err(error) => return Err(error),
+		};
 		self.save_channel_loaded(
 			account,
 			channel,
 			&messages.iter().collect::<Vec<_>>(),
-			&existing,
+			existing.as_deref(),
 			start,
 		)
 	}
@@ -1560,17 +1613,33 @@ impl LocalStore {
 		account: Id,
 		channel: Id,
 		messages: &[&Message],
-		existing: &[Message],
+		existing: Option<&[Message]>,
 		start: bool,
 	) -> Result<()> {
 		if messages.len() > 500
 			|| messages
 				.iter()
-				.map(|message| message.bytes())
-				.sum::<usize>()
-				> MAX_WINDOW_BYTES
+				.try_fold(0usize, |acc, message| {
+					acc.checked_add(message.bytes())
+						.filter(|&b| b <= MAX_WINDOW_BYTES)
+				})
+				.is_none()
 			|| messages.iter().any(|m| {
 				m.channel != channel
+					|| m.id.0 == 0 || m.author.id.0 == 0
+					|| m.reply_to == Some(Id(0))
+					|| m.content.len() > 64 * 1024
+					|| m.author.name.len() > 512
+					|| m.author.discriminator > 9999
+					|| m.author.avatar.as_deref().is_some_and(|a| a.len() > 34)
+					|| m.interaction.as_deref().is_some_and(|interaction| {
+						interaction.user.id.0 == 0
+							|| interaction.user.name.len() > 512
+							|| interaction.command.len() > 256
+					}) || m
+					.author_nick
+					.as_deref()
+					.is_some_and(|nick| nick.len() > 512 || nick.chars().count() > 128)
 					|| (m.reply_deleted
 						&& (!matches!(m.kind, 19 | 23)
 							|| !m.reply_to.is_some_and(|id| id.0 > 0 && id < m.id)))
@@ -1591,19 +1660,40 @@ impl LocalStore {
 		let transaction = self.0.transaction()?;
 		let account = account.to_string();
 		let channel = channel.to_string();
-		let retained: std::collections::BTreeSet<_> = messages.iter().map(|m| m.id).collect();
-		let previous: BTreeMap<_, _> = existing.iter().map(|m| (m.id, m)).collect();
 		let mut deleted = false;
-		{
-			let mut delete = transaction
-				.prepare_cached("DELETE FROM messages WHERE account=?1 AND channel=?2 AND id=?3")?;
-			for message in existing {
-				if !retained.contains(&message.id) {
-					deleted |=
-						delete.execute(params![account, channel, message.id.to_string()])? > 0;
+		let stored_count: i64 = transaction.query_row(
+			"SELECT count(*) FROM messages WHERE account=?1 AND channel=?2",
+			params![account, channel],
+			|row| row.get(0),
+		)?;
+		let incremental = if messages.is_empty() {
+			None
+		} else {
+			existing.filter(|rows| usize::try_from(stored_count).ok() == Some(rows.len()))
+		};
+		let previous: BTreeMap<_, _> = match incremental {
+			Some(existing) => {
+				let retained: std::collections::BTreeSet<_> =
+					messages.iter().map(|m| m.id).collect();
+				let mut delete = transaction.prepare_cached(
+					"DELETE FROM messages WHERE account=?1 AND channel=?2 AND id=?3",
+				)?;
+				for message in existing {
+					if !retained.contains(&message.id) {
+						deleted |=
+							delete.execute(params![account, channel, message.id.to_string()])? > 0;
+					}
 				}
+				existing.iter().map(|m| (m.id, m)).collect()
 			}
-		}
+			None => {
+				deleted |= transaction.execute(
+					"DELETE FROM messages WHERE account=?1 AND channel=?2",
+					params![account, channel],
+				)? > 0;
+				BTreeMap::new()
+			}
+		};
 		let mut insert = transaction.prepare_cached(
             "INSERT OR REPLACE INTO messages(account,channel,id,author,name,content,edited,reply,unsupported,avatar,discriminator,embeds,embeds_suppressed,attachments,mentions,extra_content,message_kind,reply_deleted,webhook,account_kind,forwarded,author_roles,author_nick,components,application_id,original_flags,sticker_items,interaction,reactions,verified_bot) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)")?;
 		for message in messages {
@@ -1639,13 +1729,6 @@ impl LocalStore {
 				}
 			}
 			let author_roles = serialize_list(&message.author_roles, 16 * 1024)?;
-			if message
-				.author_nick
-				.as_ref()
-				.is_some_and(|nick| nick.len() > 512)
-			{
-				return Err(StoreError::Capacity);
-			}
 			let sticker_items = serialize_list(&message.sticker_items, 32768)?;
 			let interaction = message
 				.interaction
@@ -1708,7 +1791,10 @@ impl LocalStore {
 			])?;
 		}
 		drop(insert);
-		transaction.execute("INSERT INTO channels VALUES(?1,?2,unixepoch('subsec')*1000) ON CONFLICT(account,channel) DO UPDATE SET touched=excluded.touched",params![account,channel])?;
+		transaction.execute(
+			"INSERT INTO channels VALUES(?1,?2,MAX(CAST(round(unixepoch('subsec')*1000) AS INTEGER),IFNULL((SELECT MAX(touched) FROM channels WHERE typeof(touched)='integer' AND touched < 9223372036854775807),0)+1)) ON CONFLICT(account,channel) DO UPDATE SET touched=excluded.touched",
+			params![account, channel],
+		)?;
 		// The start holds only while the window still begins at the same first message.
 		match messages
 			.iter()
@@ -1749,8 +1835,8 @@ impl LocalStore {
 			}
 			let Some((a, c)): Option<(String, String)> = transaction
 				.query_row(
-					"SELECT account,channel FROM channels ORDER BY touched,account,channel LIMIT 1",
-					[],
+					"SELECT account,channel FROM channels WHERE NOT (account=?1 AND channel=?2) ORDER BY touched,account,channel LIMIT 1",
+					params![account, channel],
 					|r| Ok((r.get(0)?, r.get(1)?)),
 				)
 				.optional()?
@@ -1782,21 +1868,23 @@ impl LocalStore {
 		let Some(first) = messages.iter().map(|message| message.id).min() else {
 			return Ok(false);
 		};
-		let saved: Option<String> = self
+		let saved: Option<Option<String>> = self
 			.0
 			.query_row(
-				"SELECT first FROM history_starts WHERE account=?1 AND channel=?2",
+				"SELECT CASE WHEN typeof(first)='text' AND length(CAST(first AS BLOB)) BETWEEN 1 AND 20 THEN first ELSE NULL END FROM history_starts WHERE account=?1 AND channel=?2",
 				params![account.to_string(), channel.to_string()],
 				|row| row.get(0),
 			)
 			.optional()?;
-		Ok(saved.is_some_and(|saved| saved.parse::<Id>().ok() == Some(first)))
+		Ok(saved
+			.flatten()
+			.is_some_and(|saved| saved.parse::<Id>().ok() == Some(first)))
 	}
 	pub fn load_channel(&self, account: Id, channel: Id) -> Result<Vec<Message>> {
 		let mut query = self.0.prepare_cached("SELECT id,author,name,content,edited,reply,unsupported,avatar,discriminator,embeds,embeds_suppressed,attachments,mentions,extra_content,message_kind,reply_deleted,webhook,account_kind,forwarded,author_roles,author_nick,components,application_id,original_flags,sticker_items,interaction,reactions,verified_bot FROM messages WHERE account=?1 AND channel=?2 ORDER BY length(id),id LIMIT 500")?;
 		let mut rows = query.query(params![account.to_string(), channel.to_string()])?;
 		let mut messages = Vec::new();
-		let mut bytes = 0;
+		let mut bytes = 0usize;
 		while let Some(row) = rows.next()? {
 			let mut account_kind = match row.get_ref(17)? {
 				rusqlite::types::ValueRef::Integer(0) => model::AccountKind::Human,
@@ -1976,6 +2064,21 @@ impl LocalStore {
 				_,
 			>(row, 24, |w| w.0)?;
 			let components = parse_json_col::<model::ComponentList, _>(row, 21, |w| w.0)?;
+			let parse_bool_col = |column: usize| -> Result<bool> {
+				match row.get_ref(column)? {
+					rusqlite::types::ValueRef::Integer(0) => Ok(false),
+					rusqlite::types::ValueRef::Integer(1) => Ok(true),
+					_ => Err(StoreError::Incompatible),
+				}
+			};
+			let discriminator = match row.get_ref(8)? {
+				rusqlite::types::ValueRef::Integer(value @ 0..=9999) => value as u16,
+				_ => return Err(StoreError::Incompatible),
+			};
+			let kind = match row.get_ref(14)? {
+				rusqlite::types::ValueRef::Integer(value @ 0..=255) => value as u8,
+				_ => return Err(StoreError::Incompatible),
+			};
 			let message = Message {
 				poll: None,
 				sticker_items,
@@ -1994,17 +2097,17 @@ impl LocalStore {
 					avatar: row.get(7)?,
 					webhook,
 					kind: account_kind,
-					discriminator: row.get(8)?,
+					discriminator,
 				},
 				content: row.get(3)?,
-				edited: row.get(4)?,
+				edited: parse_bool_col(4)?,
 				edited_at: None,
 				reply_to: parse_opt_id_col(5)?,
-				unsupported: row.get(6)?,
+				unsupported: parse_bool_col(6)?,
 				extra_content,
-				kind: row.get(14)?,
+				kind,
 				reply_deleted,
-				forwarded: row.get(18)?,
+				forwarded: parse_bool_col(18)?,
 				interaction,
 				nonce: None,
 				revision: 0,
@@ -2015,7 +2118,7 @@ impl LocalStore {
 				mention_everyone: false,
 				suppress_notifications: false,
 				mentions,
-				embeds_suppressed: row.get(10)?,
+				embeds_suppressed: parse_bool_col(10)?,
 				attachments,
 			};
 			if message.reply_deleted
@@ -2026,7 +2129,7 @@ impl LocalStore {
 			{
 				return Err(StoreError::Incompatible);
 			}
-			bytes += message.bytes();
+			bytes = bytes.saturating_add(message.bytes());
 			if bytes > MAX_WINDOW_BYTES {
 				return Err(StoreError::Capacity);
 			}
@@ -2035,7 +2138,7 @@ impl LocalStore {
 		Ok(messages)
 	}
 	pub fn save_draft(&mut self, account: Id, channel: Id, content: &str) -> Result<()> {
-		if content.len() > 8192 {
+		if account.0 == 0 || channel.0 == 0 || content.len() > 8192 {
 			return Err(StoreError::Capacity);
 		}
 		let account = account.to_string();
@@ -2050,29 +2153,38 @@ impl LocalStore {
 				"INSERT INTO drafts VALUES(?1,?2,?3)",
 				params![account, channel, content],
 			)?;
-		}
-		let (count, bytes): (i64, i64) = transaction.query_row(
-			"SELECT count(*),coalesce(sum(length(CAST(content AS BLOB))),0) FROM drafts",
-			[],
-			|r| Ok((r.get(0)?, r.get(1)?)),
-		)?;
-		if count > 64 || bytes > 2 * 1024 * 1024 {
-			return Err(StoreError::Capacity);
+			let (count, bytes): (i64, i64) = transaction.query_row(
+				"SELECT count(*),coalesce(sum(length(CAST(content AS BLOB))),0) FROM drafts",
+				[],
+				|r| Ok((r.get(0)?, r.get(1)?)),
+			)?;
+			if count > 64 || bytes > 2 * 1024 * 1024 {
+				return Err(StoreError::Capacity);
+			}
 		}
 		transaction.commit()?;
 		Ok(())
 	}
 	pub fn load_drafts(&self, account: Id) -> Result<BTreeMap<Id, String>> {
 		let mut query = self.0.prepare(
-			"SELECT channel, CASE WHEN typeof(content)='text' AND length(CAST(content AS BLOB))<=8192 THEN content ELSE NULL END FROM drafts WHERE account=?1 LIMIT 64",
+			"SELECT
+             CASE WHEN typeof(channel)='text' AND length(CAST(channel AS BLOB)) BETWEEN 1 AND 20 THEN channel ELSE NULL END,
+             CASE WHEN typeof(content)='text' AND length(CAST(content AS BLOB))<=8192 THEN content ELSE NULL END
+             FROM drafts WHERE account=?1 LIMIT 64",
 		)?;
 		let rows = query.query_map([account.to_string()], |r| {
-			Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+			Ok((
+				r.get::<_, Option<String>>(0)?,
+				r.get::<_, Option<String>>(1)?,
+			))
 		})?;
 		let mut drafts = BTreeMap::new();
 		let mut bytes: usize = 0;
 		for row in rows {
 			let (id, content) = row?;
+			let Some(id) = id else {
+				return Err(StoreError::Incompatible);
+			};
 			let Some(content) = content else {
 				return Err(StoreError::Capacity);
 			};
@@ -2124,6 +2236,8 @@ impl LocalStore {
                AND typeof(title)='text' AND length(CAST(title AS BLOB))<=1024
                AND typeof(url)='text' AND length(CAST(url AS BLOB))<=512
                AND typeof(preview)='text' AND length(CAST(preview AS BLOB))<=512
+               AND typeof(width)='integer' AND width BETWEEN 1 AND 4096
+               AND typeof(height)='integer' AND height BETWEEN 1 AND 4096
              ORDER BY position
              LIMIT 100",
 		)?;
@@ -2179,41 +2293,85 @@ impl LocalStore {
 	}
 	/// Switcher roster, most recently used first. Damaged rows are skipped, never fatal.
 	pub fn accounts(&self) -> Result<Vec<model::SavedAccount>> {
-		Ok(Self::ordered_accounts_from(&self.0)?.0)
+		Ok(Self::ordered_accounts_from(&self.0)?
+			.into_iter()
+			.map(|(_, account)| account)
+			.collect())
 	}
-	/// Valid rows newest first, bounded, plus the IDs of every row that cannot produce a
-	/// usable account. Filtering happens before the bound, so a row the switcher could never
-	/// offer — a damaged ID or avatar written outside this client — cannot hide a real one.
-	fn ordered_accounts_from(
-		connection: &Connection,
-	) -> Result<(Vec<model::SavedAccount>, Vec<String>)> {
+	/// Valid rows newest first, bounded by `MAX_SAVED_ACCOUNTS`, paired with their SQLite rowid.
+	/// Filtering happens before the bound, so a row the switcher could never offer — a damaged ID
+	/// or avatar written outside this client — cannot hide a real one.
+	fn ordered_accounts_from(connection: &Connection) -> Result<Vec<(i64, model::SavedAccount)>> {
 		let mut query = connection.prepare(
-			"SELECT account,name,display,avatar,discriminator,has_token FROM accounts ORDER BY touched DESC,account",
+			"SELECT rowid,
+                    CASE WHEN typeof(account)='text' AND length(CAST(account AS BLOB)) BETWEEN 1 AND 20 THEN account ELSE NULL END,
+                    CASE WHEN typeof(name)='text' AND length(CAST(name AS BLOB)) BETWEEN 1 AND 64 THEN name ELSE NULL END,
+                    display IS NULL,
+                    CASE WHEN typeof(display)='text' AND length(CAST(display AS BLOB)) BETWEEN 1 AND 64 THEN display ELSE NULL END,
+                    avatar IS NULL,
+                    CASE WHEN typeof(avatar)='text' AND length(CAST(avatar AS BLOB)) BETWEEN 1 AND 34 THEN avatar ELSE NULL END,
+                    CASE WHEN typeof(discriminator)='integer' AND discriminator BETWEEN 0 AND 9999 THEN discriminator ELSE NULL END,
+                    CASE WHEN typeof(has_token)='integer' AND has_token IN (0,1) THEN has_token ELSE NULL END
+             FROM accounts
+             WHERE typeof(touched)='integer'
+             ORDER BY touched DESC, account",
 		)?;
 		let mut rows = query.query([])?;
-		let mut accounts = Vec::new();
-		let mut damaged = Vec::new();
-		while let Some(row) = rows.next()? {
-			let stored: String = row.get(0)?;
-			let account = stored.parse::<Id>().ok().map(|id| {
-				Ok::<_, rusqlite::Error>(model::SavedAccount {
-					id,
-					name: row.get(1)?,
-					display: row.get(2)?,
-					avatar: row.get(3)?,
-					discriminator: row.get::<_, i64>(4)?.clamp(0, 9999) as u16,
-					has_token: row.get::<_, i64>(5)? == 1,
-				})
-			});
-			match account {
-				Some(account) if account.as_ref().is_ok_and(model::SavedAccount::is_valid) => {
-					accounts.push(account?);
-				}
-				_ => damaged.push(stored),
+		let mut accounts = Vec::with_capacity(model::MAX_SAVED_ACCOUNTS);
+		while accounts.len() < model::MAX_SAVED_ACCOUNTS {
+			let Some(row) = rows.next()? else {
+				break;
+			};
+			let rowid: i64 = row.get(0)?;
+			let Some(stored) = row.get::<_, Option<String>>(1)? else {
+				continue;
+			};
+			let Ok(id) = stored.parse::<Id>() else {
+				continue;
+			};
+			let Some(name) = row.get::<_, Option<String>>(2)? else {
+				continue;
+			};
+			let display_is_null = row.get::<_, i64>(3)? != 0;
+			let display = if display_is_null {
+				None
+			} else {
+				let Some(display) = row.get::<_, Option<String>>(4)? else {
+					continue;
+				};
+				Some(display)
+			};
+			let avatar_is_null = row.get::<_, i64>(5)? != 0;
+			let avatar = if avatar_is_null {
+				None
+			} else {
+				let Some(avatar) = row.get::<_, Option<String>>(6)? else {
+					continue;
+				};
+				Some(avatar)
+			};
+			let Some(discriminator) = row
+				.get::<_, Option<i64>>(7)?
+				.and_then(|value| u16::try_from(value).ok())
+			else {
+				continue;
+			};
+			let Some(has_token) = row.get::<_, Option<i64>>(8)?.map(|value| value == 1) else {
+				continue;
+			};
+			let account = model::SavedAccount {
+				id,
+				name,
+				display,
+				avatar,
+				discriminator,
+				has_token,
+			};
+			if account.is_valid() {
+				accounts.push((rowid, account));
 			}
 		}
-		accounts.truncate(model::MAX_SAVED_ACCOUNTS);
-		Ok((accounts, damaged))
+		Ok(accounts)
 	}
 	/// Records whether the credential store holds this account's own entry. Separate from
 	/// `save_account` so an identity refresh can never claim a token that was never written.
@@ -2227,16 +2385,18 @@ impl LocalStore {
 	/// Remembers one account and returns the IDs pruned to keep the roster bounded.
 	/// Callers own removing the pruned accounts' credential-store entries.
 	pub fn save_account(&mut self, account: &model::SavedAccount) -> Result<Vec<Id>> {
+		const _: () = assert!(model::MAX_SAVED_ACCOUNTS == 8);
 		if !account.is_valid() {
 			return Err(StoreError::Capacity);
 		}
 		let transaction = self.0.transaction()?;
+		let account_key = account.id.to_string();
 		transaction.execute(
 			"INSERT INTO accounts(account,name,display,avatar,discriminator,touched) VALUES(?1,?2,?3,?4,?5,
-             MAX(unixepoch('subsec')*1000,(SELECT IFNULL(MAX(touched),0)+1 FROM accounts)))
+             MAX(CAST(round(unixepoch('subsec')*1000) AS INTEGER),IFNULL((SELECT MAX(touched) FROM accounts WHERE typeof(touched)='integer' AND touched < 9223372036854775807),0)+1))
              ON CONFLICT(account) DO UPDATE SET name=excluded.name,display=excluded.display,avatar=excluded.avatar,discriminator=excluded.discriminator,touched=excluded.touched",
 			params![
-				account.id.to_string(),
+				account_key,
 				account.name,
 				account.display,
 				account.avatar,
@@ -2245,23 +2405,59 @@ impl LocalStore {
 		)?;
 		// Keep the newest valid rows and drop everything else, damaged rows included, so a row
 		// that cannot be offered never costs a real account its place.
-		let (keep, damaged) = Self::ordered_accounts_from(&transaction)?;
-		let keep: std::collections::BTreeSet<Id> = keep.into_iter().map(|a| a.id).collect();
-		let mut pruned = Vec::new();
+		let mut keep = Self::ordered_accounts_from(&transaction)?;
+		if !keep.iter().any(|(_, entry)| entry.id == account.id)
+			&& let Some(saved_rowid) = transaction
+				.query_row(
+					"SELECT rowid FROM accounts WHERE account=?1",
+					[&account_key],
+					|row| row.get::<_, i64>(0),
+				)
+				.optional()?
 		{
-			let mut query = transaction.prepare("SELECT account FROM accounts")?;
-			let mut rows = query.query([])?;
-			while let Some(row) = rows.next()? {
-				let stored: String = row.get(0)?;
-				match stored.parse::<Id>() {
-					Ok(id) if keep.contains(&id) => {}
-					Ok(id) => pruned.push(id),
-					Err(_) => {}
+			if keep.len() >= model::MAX_SAVED_ACCOUNTS {
+				keep.pop();
+			}
+			keep.insert(0, (saved_rowid, account.clone()));
+		}
+		let keep_ids: BTreeSet<Id> = keep.iter().map(|(_, entry)| entry.id).collect();
+		let mut pruned = Vec::new();
+		if let Some(&(first_rowid, _)) = keep.first() {
+			let mut slot = [first_rowid; model::MAX_SAVED_ACCOUNTS];
+			for (dest, &(rowid, _)) in slot.iter_mut().zip(&keep) {
+				*dest = rowid;
+			}
+			{
+				let mut query = transaction.prepare(
+					"SELECT CASE WHEN typeof(account)='text' AND length(CAST(account AS BLOB)) BETWEEN 1 AND 20 THEN account ELSE NULL END
+                     FROM accounts
+                     WHERE rowid NOT IN (?1,?2,?3,?4,?5,?6,?7,?8)",
+				)?;
+				let mut rows = query.query(params![
+					slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7]
+				])?;
+				while let Some(row) = rows.next()? {
+					let stored: Option<String> = row.get(0)?;
+					if let Some(id) = stored.and_then(|value| value.parse::<Id>().ok())
+						&& !keep_ids.contains(&id)
+						&& pruned.len() < 1024
+					{
+						pruned.push(id);
+					}
 				}
 			}
-		}
-		for id in pruned.iter().map(Id::to_string).chain(damaged) {
-			transaction.execute("DELETE FROM accounts WHERE account=?1", [id])?;
+			transaction.execute(
+				"DELETE FROM accounts WHERE rowid NOT IN (?1,?2,?3,?4,?5,?6,?7,?8)",
+				params![
+					slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7]
+				],
+			)?;
+			for id in &pruned {
+				transaction.execute(
+					"DELETE FROM account_presence WHERE account=?1",
+					[id.to_string()],
+				)?;
+			}
 		}
 		transaction.commit()?;
 		Ok(pruned)
@@ -4795,8 +4991,8 @@ mod component_storage_tests {
 
 	#[test]
 	fn rejects_oversized_tampered_rows_and_zero_presence_expiry() {
-		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
-		// Tampered oversized app_preferences must classify as Incompatible, not Unavailable.
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		// Tampered oversized rows must classify as Incompatible, not Unavailable.
 		store
 			.0
 			.execute_batch(
@@ -4804,12 +5000,59 @@ mod component_storage_tests {
 				 INSERT INTO app_preferences VALUES(1, printf('%.*c', 16385, 'x'));
 				 INSERT INTO theme_variant VALUES(1, printf('%.*c', 33, 'x'));
 				 INSERT INTO drafts VALUES('1', '2', printf('%.*c', 8193, 'x'));
+				 INSERT INTO custom_font VALUES(1, printf('%.*c', 129, 'x'), X'01');
+				 INSERT INTO appearance VALUES(1, 12345);
+				 INSERT INTO accounts(account,name,display,avatar,discriminator,touched,has_token)
+				   VALUES(x'deadbeef', 'bad', NULL, NULL, 99999, 9999999999999, 9);
+				 INSERT INTO account_presence(account,status,custom_status,expires)
+				   VALUES(x'deadbeef', 'online', 'hi', NULL);
+				 INSERT INTO gif_favorites(account,position,id,title,url,preview,width,height)
+				   VALUES('1', 0, 'bad-gif', 't', 'https://static.klipy.com/a.gif', 'https://static.klipy.com/a.png', -5, 10);
+				 INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported,forwarded)
+				   VALUES('1', '2', '3', '4', 'Synthetic', 'body', 0, 0, 2);
 				 PRAGMA ignore_check_constraints=OFF;",
 			)
 			.unwrap();
 		assert_eq!(store.app_preferences(), Err(StoreError::Incompatible));
 		assert_eq!(store.theme_variant(), Err(StoreError::Incompatible));
+		assert_eq!(store.custom_font(), Err(StoreError::Incompatible));
+		assert_eq!(store.appearance(), Err(StoreError::Incompatible));
 		assert_eq!(store.load_drafts(Id(1)), Err(StoreError::Capacity));
+		assert!(matches!(
+			store.load_channel(Id(1), Id(2)),
+			Err(StoreError::Incompatible)
+		));
+		assert!(store.accounts().unwrap().is_empty());
+		assert!(store.account_presences().unwrap().is_empty());
+		assert!(store.gif_favorites(Id(1)).unwrap().is_empty());
+		assert!(
+			store
+				.save_account(&model::SavedAccount {
+					id: Id(9),
+					name: "valid".into(),
+					display: None,
+					avatar: None,
+					discriminator: 0,
+					has_token: false,
+				})
+				.unwrap()
+				.is_empty()
+		);
+		let total_accounts: i64 = store
+			.0
+			.query_row("SELECT count(*) FROM accounts", [], |row| row.get(0))
+			.unwrap();
+		assert_eq!(total_accounts, 1);
+
+		assert!(!CustomCssSettings::is_valid_theme_file("C:evil.theme.css"));
+		assert!(!CustomCssSettings::is_valid_theme_file("bad\n.theme.css"));
+
+		let neg = Connection::open_in_memory().unwrap();
+		neg.pragma_update(None, "user_version", -1_i32).unwrap();
+		assert!(matches!(
+			LocalStore::initialize(neg),
+			Err(StoreError::Incompatible)
+		));
 
 		// Zero expiry would be silently dropped by account_presences(), so save must reject it.
 		let bad_presence = model::OwnPresence {
@@ -4821,6 +5064,312 @@ mod component_storage_tests {
 			store.save_account_presence(Id(1), &bad_presence),
 			Err(StoreError::Capacity)
 		);
+	}
+
+	fn sample_message(id: Id, channel: Id) -> Message {
+		Message {
+			poll: None,
+			sticker_items: Vec::new(),
+			flags: 0,
+			ephemeral: false,
+			components: Vec::new(),
+			application_id: None,
+			reactions: None,
+			id,
+			channel,
+			author: User {
+				kind: model::AccountKind::Human,
+				webhook: false,
+				id: Id(4),
+				name: "Synthetic".into(),
+				avatar: None,
+				discriminator: 0,
+				primary_guild: None,
+				cosmetics: None,
+			},
+			author_roles: Vec::new(),
+			author_nick: None,
+			content: "valid".into(),
+			mentions: Vec::new(),
+			mention_roles: Vec::new(),
+			mention_everyone: false,
+			suppress_notifications: false,
+			edited: false,
+			edited_at: None,
+			revision: 0,
+			nonce: None,
+			reply_to: None,
+			kind: 0,
+			reply_deleted: false,
+			forwarded: false,
+			interaction: None,
+			unsupported: false,
+			extra_content: model::ExtraContent::default(),
+			embeds: Vec::new(),
+			embeds_suppressed: false,
+			attachments: Vec::new(),
+		}
+	}
+
+	#[test]
+	fn save_channel_rejects_fields_that_load_channel_rejects() {
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		let valid = sample_message(Id(10), Id(2));
+		let expected = vec![valid.clone()];
+		store
+			.save_channel(Id(1), Id(2), std::slice::from_ref(&valid), false)
+			.unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap() == expected);
+
+		type MutateMessage = fn(&mut Message);
+		let cases: [(&str, MutateMessage); 8] = [
+			("content > 64 KiB", |m| {
+				m.content = "x".repeat(64 * 1024 + 1)
+			}),
+			("author.name > 512", |m| m.author.name = "n".repeat(513)),
+			("discriminator == 10_000", |m| {
+				m.author.discriminator = 10_000
+			}),
+			("id == Id(0)", |m| m.id = Id(0)),
+			("author.id == Id(0)", |m| m.author.id = Id(0)),
+			("reply_to == Some(Id(0))", |m| m.reply_to = Some(Id(0))),
+			("author.avatar > 34", |m| {
+				m.author.avatar = Some("a".repeat(35))
+			}),
+			("interaction.command > 256", |m| {
+				m.interaction = Some(Box::new(model::Interaction {
+					user: m.author.clone(),
+					command: "c".repeat(257),
+				}));
+			}),
+		];
+
+		for (label, mutate) in cases {
+			let mut bad = valid.clone();
+			mutate(&mut bad);
+			assert!(
+				store
+					.save_channel(Id(1), Id(2), std::slice::from_ref(&bad), false)
+					.is_err(),
+				"save_channel must reject {label}"
+			);
+			let loaded = store.load_channel(Id(1), Id(2)).unwrap();
+			assert!(
+				loaded == expected,
+				"load_channel must remain readable with prior valid row after rejecting {label}"
+			);
+		}
+	}
+
+	#[test]
+	fn save_account_handles_i64_max_and_tampered_text_touched() {
+		// (a) A damaged row with touched = i64::MAX must not overflow touched+1 into REAL.
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		store
+			.0
+			.execute(
+				"INSERT INTO accounts(account,name,display,avatar,discriminator,touched,has_token)
+				 VALUES('0','damaged',NULL,NULL,0,9223372036854775807,0)",
+				[],
+			)
+			.unwrap();
+		let valid = model::SavedAccount {
+			id: Id(42),
+			name: "valid".into(),
+			display: None,
+			avatar: None,
+			discriminator: 0,
+			has_token: false,
+		};
+		assert!(
+			store.save_account(&valid).is_ok(),
+			"save_account must succeed despite a damaged row with touched = i64::MAX"
+		);
+		assert!(
+			store.accounts().unwrap().iter().any(|a| a.id == valid.id),
+			"saved account must be readable after saving alongside i64::MAX touched"
+		);
+
+		// (b) 8 tampered rows with TEXT touched = 'zzz' must not outrank and prune a freshly saved account.
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		store
+			.0
+			.execute_batch("PRAGMA ignore_check_constraints=ON;")
+			.unwrap();
+		for id in 1..=(model::MAX_SAVED_ACCOUNTS as u64) {
+			store
+				.0
+				.execute(
+					"INSERT INTO accounts(account,name,display,avatar,discriminator,touched,has_token)
+					 VALUES(?1,?2,NULL,NULL,0,'zzz',0)",
+					params![id.to_string(), format!("tampered{id}")],
+				)
+				.unwrap();
+		}
+		store
+			.0
+			.execute_batch("PRAGMA ignore_check_constraints=OFF;")
+			.unwrap();
+		let fresh = model::SavedAccount {
+			id: Id(99),
+			name: "fresh".into(),
+			display: None,
+			avatar: None,
+			discriminator: 0,
+			has_token: false,
+		};
+		let pruned = store.save_account(&fresh).unwrap();
+		assert!(
+			!pruned.contains(&fresh.id),
+			"save_account must not prune the freshly saved account"
+		);
+		assert!(
+			store.accounts().unwrap().iter().any(|a| a.id == fresh.id),
+			"freshly saved account must remain present after save_account"
+		);
+	}
+
+	#[test]
+	fn account_presences_bounded_and_retains_active_account_after_eviction() {
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		let total = model::MAX_SAVED_ACCOUNTS as u64 + 1;
+		for id in 1..=total {
+			let account = model::SavedAccount {
+				id: Id(id),
+				name: format!("account{id}"),
+				display: None,
+				avatar: None,
+				discriminator: 0,
+				has_token: false,
+			};
+			store.save_account(&account).unwrap();
+			let presence = model::OwnPresence {
+				status: model::PresenceStatus::Idle,
+				custom_status: format!("status-{id}"),
+				expires_at_ms: None,
+			};
+			store.save_account_presence(Id(id), &presence).unwrap();
+		}
+		let newest = Id(total);
+		let expected_status = format!("status-{total}");
+		let presences = store.account_presences().unwrap();
+		assert!(
+			presences.len() <= model::MAX_SAVED_ACCOUNTS,
+			"account_presences() must stay bounded to MAX_SAVED_ACCOUNTS"
+		);
+		assert_eq!(
+			presences.get(&newest).map(|p| p.custom_status.as_str()),
+			Some(expected_status.as_str()),
+			"newest active account presence must be retained after evicting oldest account"
+		);
+		let row_count: i64 = store
+			.0
+			.query_row("SELECT count(*) FROM account_presence", [], |row| {
+				row.get(0)
+			})
+			.unwrap();
+		assert!(
+			row_count <= model::MAX_SAVED_ACCOUNTS as i64,
+			"account_presence table rows must remain bounded to MAX_SAVED_ACCOUNTS (got {row_count})"
+		);
+	}
+
+	#[test]
+	fn save_draft_rejects_zero_channel_id_without_bricking_load_drafts() {
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		store.save_draft(Id(1), Id(2), "good").unwrap();
+		assert_eq!(
+			store.save_draft(Id(1), Id(0), "bad"),
+			Err(StoreError::Capacity)
+		);
+		let drafts = store.load_drafts(Id(1)).unwrap();
+		assert_eq!(drafts.len(), 1);
+		assert_eq!(drafts.get(&Id(2)).map(String::as_str), Some("good"));
+	}
+
+	#[test]
+	fn save_channel_never_evicts_just_saved_channel_when_clock_behind() {
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		for channel in 100_u64..120 {
+			let msg = sample_message(Id(channel), Id(channel));
+			store
+				.save_channel(Id(1), Id(channel), std::slice::from_ref(&msg), false)
+				.unwrap();
+		}
+		store
+			.0
+			.execute(
+				"UPDATE channels SET touched = 4102444800000 + CAST(channel AS INTEGER)",
+				[],
+			)
+			.unwrap();
+		let mut msg = sample_message(Id(500), Id(1));
+		msg.content = "freshly saved".into();
+		store
+			.save_channel(Id(1), Id(1), std::slice::from_ref(&msg), false)
+			.unwrap();
+		let loaded = store.load_channel(Id(1), Id(1)).unwrap();
+		assert!(
+			loaded == vec![msg],
+			"save_channel must retain the just-saved channel even when existing channels have future touched timestamps"
+		);
+		let channel_count: i64 = store
+			.0
+			.query_row("SELECT count(*) FROM channels", [], |row| row.get(0))
+			.unwrap();
+		assert!(
+			channel_count <= 20,
+			"channel cache must remain bounded to 20 channels"
+		);
+	}
+
+	#[test]
+	fn save_channel_recovers_from_corrupt_rows_and_purges_rows_past_limit() {
+		// Part A: save_channel must recover when an existing cached row in the channel is corrupt.
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		let old_msg = sample_message(Id(10), Id(2));
+		store
+			.save_channel(Id(1), Id(2), std::slice::from_ref(&old_msg), false)
+			.unwrap();
+		store
+			.0
+			.execute(
+				"UPDATE messages SET embeds='not-json' WHERE account='1' AND channel='2'",
+				[],
+			)
+			.unwrap();
+		assert!(matches!(
+			store.load_channel(Id(1), Id(2)),
+			Err(StoreError::Incompatible)
+		));
+		let mut fresh_msg = sample_message(Id(20), Id(2));
+		fresh_msg.content = "recovered".into();
+		assert!(
+			store
+				.save_channel(Id(1), Id(2), std::slice::from_ref(&fresh_msg), false)
+				.is_ok()
+		);
+		assert!(store.load_channel(Id(1), Id(2)).unwrap() == [fresh_msg]);
+
+		// Part B: save_channel must purge rows beyond load_channel's 500-row LIMIT.
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		{
+			let tx = store.0.transaction().unwrap();
+			let mut insert = tx
+				.prepare(
+					"INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported)
+					 VALUES('1','2',?1,'4','Synthetic','msg',0,0)",
+				)
+				.unwrap();
+			for id in 1_u64..=501 {
+				insert.execute(params![id.to_string()]).unwrap();
+			}
+			drop(insert);
+			tx.commit().unwrap();
+		}
+		assert_eq!(store.load_channel(Id(1), Id(2)).unwrap().len(), 500);
+		store.save_channel(Id(1), Id(2), &[], false).unwrap();
+		assert!(store.load_channel(Id(1), Id(2)).unwrap().is_empty());
 	}
 }
 

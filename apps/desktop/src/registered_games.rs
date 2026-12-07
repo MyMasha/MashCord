@@ -195,15 +195,15 @@ fn write(path: &std::path::Path, list: &[RegisteredGame]) -> Option<()> {
 
 /// Operating-system helpers can never be the game, and listing them buries the real choices.
 const SYSTEM: [&str; 9] = [
-	"/system/",
-	"/library/apple/",
-	"/usr/libexec/",
-	"/usr/sbin/",
-	"/sbin/",
-	"/usr/lib/",
-	"/lib/",
-	"/lib64/",
-	"/c:/windows/",
+	"system/",
+	"library/apple/",
+	"usr/libexec/",
+	"usr/sbin/",
+	"sbin/",
+	"usr/lib/",
+	"lib/",
+	"lib64/",
+	"c:/windows/",
 ];
 
 /// Running programs the user may pick, one per executable, sorted by their display name.
@@ -218,9 +218,7 @@ fn programs(paths: Vec<String>, own: Option<PathBuf>) -> Vec<String> {
 			};
 			// Unix lists bare argv[0] words next to the real image path; Windows has only names.
 			(cfg!(windows) || path.contains(['/', '\\']))
-				&& !SYSTEM
-					.iter()
-					.any(|prefix| format!("/{key}").starts_with(prefix))
+				&& !SYSTEM.iter().any(|prefix| key.starts_with(prefix))
 				&& Some(&key) != own.as_ref()
 				&& seen.insert(key)
 		})

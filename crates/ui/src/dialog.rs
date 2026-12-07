@@ -106,8 +106,14 @@ impl Dialog {
 		self.width = width;
 		self
 	}
+	/// Controls whether the header close button, Escape key and backdrop click can dismiss
+	/// the dialog. Defaults to `true`.
+	pub fn dismissable(mut self, dismissable: bool) -> Self {
+		self.dismissable = dismissable;
+		self
+	}
 	pub fn show<R>(self, ctx: &egui::Context, add: impl FnOnce(&mut Body<'_>) -> R) -> Response<R> {
-		self.show_inner(ctx, None::<fn(&mut egui::Ui)>, add)
+		self.show_inner(ctx, None::<fn(&mut egui::Ui)>, add).0
 	}
 	/// Uses the title row for compact search or action controls.
 	pub fn show_with_toolbar<R>(
@@ -116,14 +122,14 @@ impl Dialog {
 		add: impl FnOnce(&mut Body<'_>) -> R,
 		toolbar: impl FnOnce(&mut egui::Ui),
 	) -> Response<R> {
-		self.show_inner(ctx, Some(toolbar), add)
+		self.show_inner(ctx, Some(toolbar), add).0
 	}
 	fn show_inner<R, T>(
 		self,
 		ctx: &egui::Context,
 		toolbar: Option<T>,
 		add: impl FnOnce(&mut Body<'_>) -> R,
-	) -> Response<R>
+	) -> (Response<R>, egui::LayerId)
 	where
 		T: FnOnce(&mut egui::Ui),
 	{
@@ -137,7 +143,9 @@ impl Dialog {
 			dismissable,
 		} = self;
 		let available = ctx.content_rect().size();
-		let width = width.min(available.x - 32.0).max(200.0);
+		let width = width
+			.min((available.x - 32.0).max(1.0))
+			.max(available.x.min(200.0));
 		let mut close = false;
 		let mut toolbar = toolbar;
 		let modal = egui::Modal::new(id)
@@ -176,11 +184,19 @@ impl Dialog {
 				ctx.request_discard("dialog layout settling");
 			}
 		}
-		let close = close || modal.should_close();
-		Response {
-			inner: modal.inner,
-			close,
+		let modal_close = modal.should_close();
+		if modal_close {
+			ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 		}
+		let close = dismissable && (close || modal_close);
+		let layer_id = modal.response.layer_id;
+		(
+			Response {
+				inner: modal.inner,
+				close,
+			},
+			layer_id,
+		)
 	}
 }
 
@@ -313,8 +329,8 @@ impl SettingsShell {
 		let Self { id, save_bar } = self;
 		let colors = design::palette_for(ctx);
 		let size = ctx.content_rect().size();
-		let width = (size.x - 32.0).clamp(260.0, 1160.0);
-		let height = (size.y - 32.0).max(220.0);
+		let width = (size.x - 32.0).clamp(260.0, 1160.0).min(size.x.max(1.0));
+		let height = (size.y - 32.0).max(220.0).min(size.y.max(1.0));
 		let wide = width >= 720.0;
 		let mut close = false;
 		let modal = egui::Modal::new(id)
@@ -371,7 +387,7 @@ impl SettingsShell {
 							close = crate::settings::close_control(&mut close_ui).clicked();
 						} else {
 							ui.horizontal_top(|ui| {
-								let width = (ui.available_width() - 48.0).max(120.0);
+								let width = (ui.available_width() - 48.0).max(1.0);
 								ui.allocate_ui_with_layout(
 									egui::vec2(width, 0.0),
 									egui::Layout::top_down(egui::Align::Min),
@@ -394,7 +410,11 @@ impl SettingsShell {
 						add(ui, ShellRegion::Body);
 					});
 			});
-		close || modal.should_close()
+		let modal_close = modal.should_close();
+		if modal_close {
+			ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+		}
+		close || modal_close
 	}
 }
 
@@ -553,7 +573,7 @@ fn toolbar_header(
 					);
 					ui.separator();
 					let toolbar_width =
-						(ui.available_width() - if dismissable { 38.0 } else { 0.0 }).max(80.0);
+						(ui.available_width() - if dismissable { 38.0 } else { 0.0 }).max(1.0);
 					ui.allocate_ui_with_layout(
 						egui::vec2(toolbar_width, 38.0),
 						egui::Layout::left_to_right(egui::Align::Center),
@@ -619,7 +639,8 @@ fn header(
 			ui.set_width(ui.available_width());
 			ui.horizontal_top(|ui| {
 				header_icon(ui, tone, icon, &colors);
-				let text_width = (ui.available_width() - 34.0).max(1.0);
+				let text_width =
+					(ui.available_width() - if dismissable { 34.0 } else { 0.0 }).max(1.0);
 				ui.allocate_ui_with_layout(
 					egui::vec2(text_width, 0.0),
 					egui::Layout::top_down(egui::Align::Min),
@@ -732,7 +753,8 @@ impl Confirm {
 		let message = crate::i18n::translate_if_key(&message);
 		let dialog_id = dialog.id;
 		let mut choice = None;
-		let response = dialog.show(ctx, |d| {
+		let popup_was_open = egui::Popup::is_any_open(ctx);
+		let (response, layer_id) = dialog.show_inner(ctx, None::<fn(&mut egui::Ui)>, |d| {
 			d.content(|ui| {
 				let colors = design::palette(ui);
 				ui.add(
@@ -762,7 +784,10 @@ impl Confirm {
 		if response.close {
 			choice.get_or_insert(Choice::Cancelled);
 		}
-		enter_after_shown_frame(ctx, dialog_id, enabled, &mut choice);
+		let is_top_modal = ctx.memory(|m| m.top_modal_layer()) == Some(layer_id);
+		let can_enter_confirm =
+			enabled && is_top_modal && !popup_was_open && !egui::Popup::is_any_open(ctx);
+		enter_after_shown_frame(ctx, dialog_id, can_enter_confirm, &mut choice);
 		choice
 	}
 }
@@ -802,5 +827,71 @@ fn enter_after_shown_frame(
 		ctx.data_mut(|data| data.remove_temp::<u64>(key));
 	} else if !ctx.will_discard() {
 		ctx.data_mut(|data| data.insert_temp(key, frame));
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn occluded_confirm_does_not_confirm_on_enter_behind_foreground_modal() {
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let raw = |events: Vec<egui::Event>| egui::RawInput {
+			screen_rect: Some(egui::Rect::from_min_size(
+				egui::Pos2::ZERO,
+				egui::vec2(800.0, 600.0),
+			)),
+			focused: true,
+			events,
+			..Default::default()
+		};
+
+		let mut fg_saw_enter = false;
+		let mut bg_choice = None;
+		for _ in 0..2 {
+			ctx.run_ui(raw(Vec::new()), |ui| {
+				bg_choice =
+					Confirm::new("occluded-confirm", "Delete item?", "Cannot undo.").show(ui.ctx());
+				Dialog::new("foreground-modal", "Foreground").show(ui.ctx(), |d| {
+					d.content(|ui| {
+						ui.label("Blocking modal");
+					});
+				});
+			})
+			.drop_without_applying_deltas();
+			assert_eq!(bg_choice, None);
+		}
+
+		ctx.run_ui(
+			raw(vec![egui::Event::Key {
+				key: egui::Key::Enter,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}]),
+			|ui| {
+				bg_choice =
+					Confirm::new("occluded-confirm", "Delete item?", "Cannot undo.").show(ui.ctx());
+				Dialog::new("foreground-modal", "Foreground").show(ui.ctx(), |d| {
+					d.content(|ui| {
+						fg_saw_enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+						ui.label("Blocking modal");
+					});
+				});
+			},
+		)
+		.drop_without_applying_deltas();
+
+		assert_eq!(
+			bg_choice, None,
+			"occluded Confirm behind a foreground Dialog must not confirm on Enter"
+		);
+		assert!(
+			fg_saw_enter,
+			"Enter must remain unconsumed for the foreground Dialog"
+		);
 	}
 }

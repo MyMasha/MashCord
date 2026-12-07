@@ -27,6 +27,7 @@ impl RegisteredGame {
 	pub fn valid(&self) -> bool {
 		normalize(&self.executable).as_deref() == Some(self.executable.as_str())
 			&& valid_name(&self.name)
+			&& self.application.is_none_or(Id::is_valid)
 	}
 	/// Found through Discord's detectable list rather than added by the user.
 	pub fn detected(&self) -> bool {
@@ -90,22 +91,34 @@ pub fn valid_name(name: &str) -> bool {
 	let trimmed = name.trim();
 	!trimmed.is_empty()
 		&& trimmed.len() == name.len()
-		&& name.len() <= MAX_NAME
-		&& !name.chars().any(char::is_control)
+		&& crate::validation::valid_text_bytes(name, MAX_NAME)
 }
 
 /// Executables are compared as path suffixes, so both sides use one normal form.
 pub fn normalize(name: &str) -> Option<String> {
-	let name = name.trim().trim_start_matches('>');
-	if name.is_empty() || name.len() > MAX_EXECUTABLE || name.chars().any(char::is_control) {
+	let mut trimmed = name;
+	loop {
+		let next = trimmed
+			.trim()
+			.trim_start_matches('>')
+			.trim_matches(['/', '\\']);
+		if next.len() == trimmed.len() {
+			break;
+		}
+		trimmed = next;
+	}
+	if trimmed.is_empty() || !crate::validation::valid_text_bytes(trimmed, MAX_EXECUTABLE) {
 		return None;
 	}
-	let name = name
-		.to_lowercase()
-		.replace('\\', "/")
-		.trim_matches('/')
-		.to_owned();
-	(!name.is_empty()).then_some(name)
+	let mut out = trimmed.replace('\\', "/").to_lowercase();
+	loop {
+		let next = out.trim().trim_start_matches('>').trim_matches('/');
+		if next.len() == out.len() {
+			break;
+		}
+		out = next.to_owned();
+	}
+	(!out.is_empty() && crate::validation::valid_text_bytes(&out, MAX_EXECUTABLE)).then_some(out)
 }
 
 /// A readable default title for a newly added executable: its file name without extension.
@@ -116,14 +129,12 @@ pub fn default_name(executable: &str) -> String {
 		.rsplit_once('.')
 		.filter(|(stem, extension)| !stem.is_empty() && extension.len() <= 4)
 		.map_or(file, |(stem, _)| stem);
-	let mut name: String = stem.trim().chars().take(MAX_NAME).collect();
-	while name.len() > MAX_NAME {
-		name.pop();
-	}
+	let cleaned: String = stem.chars().filter(|c| !c.is_control()).collect();
+	let name = crate::validation::truncate_utf8_str(cleaned.trim(), MAX_NAME).trim_end();
 	if name.is_empty() {
 		"Unknown game".into()
 	} else {
-		name
+		name.to_owned()
 	}
 }
 
@@ -147,6 +158,11 @@ mod tests {
 		assert_eq!(default_name("c:/games/lms.exe"), "lms");
 		assert_eq!(default_name("/applications/foo.app"), "foo");
 		assert_eq!(default_name("/usr/bin/.hidden"), ".hidden");
+		assert_eq!(default_name("/games/bad\n\0name.exe"), "badname");
+		assert!(valid_name(&default_name(&format!(
+			"/games/{}.exe",
+			"🦀".repeat(60)
+		))));
 		let game = |executable: &str, name: &str| RegisteredGame {
 			executable: executable.into(),
 			name: name.into(),
@@ -211,5 +227,31 @@ mod tests {
 		}
 		record(&mut games, &running("e.exe", Some(Id(9))), 40);
 		assert!(games.iter().all(|g| g.executable != "e.exe"));
+	}
+
+	#[test]
+	fn normalize_is_idempotent_within_max_executable_and_valid_rejects_zero_app_id() {
+		let expanding = "İ".repeat(128);
+		if let Some(norm) = normalize(&expanding) {
+			assert!(
+				norm.len() <= MAX_EXECUTABLE,
+				"normalized executable exceeded MAX_EXECUTABLE: {}",
+				norm.len()
+			);
+			assert_eq!(normalize(&norm).as_deref(), Some(norm.as_str()));
+		}
+		for raw in ["> a.exe", "/  a.exe  /", "/>>>a.exe"] {
+			let norm = normalize(raw).expect("valid executable should normalize");
+			assert_eq!(norm, "a.exe", "{raw}");
+			assert_eq!(normalize(&norm).as_deref(), Some(norm.as_str()), "{raw}");
+		}
+		let zero_app = RegisteredGame {
+			executable: "a.exe".into(),
+			name: "Game".into(),
+			application: Some(Id(0)),
+			hidden: false,
+			last_played: None,
+		};
+		assert!(!zero_app.valid());
 	}
 }

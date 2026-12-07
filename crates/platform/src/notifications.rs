@@ -354,8 +354,10 @@ fn worker(
 			publish(&status, generation, outcome);
 			wake();
 		}
+		let Some(alert) = command.alert.as_ref() else {
+			continue;
+		};
 		if outcome != Status::Ready
-			|| command.alert.is_none()
 			|| command.generation != generation
 			|| current.load(Ordering::Acquire) != generation
 		{
@@ -370,7 +372,7 @@ fn worker(
 			wake: Arc::clone(&wake),
 			restore: Arc::clone(&restore),
 		};
-		outcome = match show(command.alert.as_ref().expect("checked above"), activation) {
+		outcome = match show(alert, activation) {
 			Ok(handle) => {
 				outstanding = Some(handle);
 				Status::Ready

@@ -13,6 +13,18 @@ pub(super) struct Page {
 	selected: Option<String>,
 	/// Executable being renamed and its draft name.
 	editing: Option<(String, String)>,
+	/// Whether the active inline rename is rendered in the "Current Game" card.
+	editing_in_current: bool,
+}
+
+impl Page {
+	pub(super) fn reset_transient(&mut self) {
+		self.adding = false;
+		self.query.clear();
+		self.selected = None;
+		self.editing = None;
+		self.editing_in_current = false;
+	}
 }
 
 /// Rows past this stay reachable through the filter instead of one very long list.
@@ -28,6 +40,20 @@ impl MessagingUi {
 		heading(ui, "settings-activity-current-game");
 		ui.add_space(4.0);
 		let running = self.running_game.clone();
+		if let Some((target, _)) = &self.settings.games.editing {
+			let in_running = running
+				.as_ref()
+				.is_some_and(|game| !self.settings.games.adding && game.executable == *target);
+			let in_registered = self
+				.registered_games
+				.iter()
+				.any(|game| !game.hidden && game.executable == *target);
+			if self.settings.games.editing_in_current && !in_running && in_registered {
+				self.settings.games.editing_in_current = false;
+			} else if !self.settings.games.editing_in_current && !in_registered && in_running {
+				self.settings.games.editing_in_current = true;
+			}
+		}
 		design::card(ui, |ui| {
 			ui.spacing_mut().item_spacing.y = 4.0;
 			if self.settings.games.adding {
@@ -39,7 +65,13 @@ impl MessagingUi {
 					self.game_icon(ui, game.application, &game.name, demo);
 					ui.vertical(|ui| {
 						ui.spacing_mut().item_spacing.y = 2.0;
-						self.editable_name(ui, &game.executable, &game.name, game.application);
+						self.editable_name(
+							ui,
+							&game.executable,
+							&game.name,
+							game.application,
+							true,
+						);
 						ui.label(
 							RichText::new(tr("settings-activity-now-playing"))
 								.size(13.0)
@@ -145,7 +177,13 @@ impl MessagingUi {
 						if game.hidden {
 							ui.label(design::semibold(ui, &game.name, 16.0).color(p.muted));
 						} else {
-							self.editable_name(ui, &game.executable, &game.name, game.application);
+							self.editable_name(
+								ui,
+								&game.executable,
+								&game.name,
+								game.application,
+								false,
+							);
 						}
 						let (detail, color) = if game.hidden {
 							(tr("settings-activity-hidden"), p.muted)
@@ -233,10 +271,15 @@ impl MessagingUi {
 		executable: &str,
 		name: &str,
 		application: Option<model::Id>,
+		in_current: bool,
 	) {
 		let p = design::palette(ui);
+		let editing_here = self.settings.games.editing_in_current == in_current;
 		let editing = &mut self.settings.games.editing;
-		if let Some((target, draft)) = editing.as_mut().filter(|(target, _)| target == executable) {
+		if editing_here
+			&& let Some((target, draft)) =
+				editing.as_mut().filter(|(target, _)| target == executable)
+		{
 			let response = design::input(
 				ui,
 				egui::TextEdit::singleline(draft)
@@ -252,6 +295,7 @@ impl MessagingUi {
 				let draft = clamp(draft);
 				let target = target.clone();
 				*editing = None;
+				self.settings.games.editing_in_current = false;
 				if !cancel && games::valid_name(&draft) && draft != name {
 					rename(&mut self.registered_games, &target, draft, application);
 				}
@@ -275,11 +319,15 @@ impl MessagingUi {
 		}
 		if label.clicked() {
 			*editing = Some((executable.to_owned(), name.to_owned()));
+			self.settings.games.editing_in_current = in_current;
 		}
 	}
 
 	fn process_picker(&mut self, ui: &mut egui::Ui, demo: bool) {
 		let p = design::palette(ui);
+		let mut add = false;
+		let mut cancel =
+			ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 		ui.label(
 			design::semibold(ui, tr("settings-activity-add-a-game"), 16.0).color(p.text_strong),
 		);
@@ -300,6 +348,7 @@ impl MessagingUi {
 		ui.add_space(4.0);
 		match &self.running_processes {
 			None => {
+				picker.selected = None;
 				// As many rows as fill the list once it scrolls, glyph centred like the real one.
 				crate::skeleton::rows(
 					ui,
@@ -328,6 +377,13 @@ impl MessagingUi {
 					})
 					.take(MAX_PICKER_ROWS)
 					.collect();
+				if picker
+					.selected
+					.as_ref()
+					.is_some_and(|selected| !candidates.contains(&selected))
+				{
+					picker.selected = None;
+				}
 				if candidates.is_empty() {
 					design::hint(ui, "settings-activity-no-matching-programs");
 				}
@@ -345,29 +401,54 @@ impl MessagingUi {
 							}
 							if response.double_clicked() {
 								picker.selected = Some(path.clone());
+								add = true;
 							}
 						}
 					});
 			}
 		}
+		let at_limit = self.registered_games.len() >= games::MAX_GAMES
+			&& picker.selected.as_deref().is_none_or(|path| {
+				let key = games::normalize(path);
+				!self
+					.registered_games
+					.iter()
+					.any(|g| Some(&g.executable) == key.as_ref())
+			});
+		if at_limit {
+			ui.add_space(4.0);
+			design::notice(
+				ui,
+				design::Level::Warning,
+				&format!(
+					"You have reached the maximum of {} added games. Remove one before adding another.",
+					games::MAX_GAMES
+				),
+			);
+		}
+		if picker.selected.is_some()
+			&& !at_limit
+			&& ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+		{
+			add = true;
+		}
 		ui.add_space(8.0);
-		let mut add = false;
-		let mut cancel = false;
 		ui.horizontal(|ui| {
 			ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-				ui.add_enabled_ui(picker.selected.is_some(), |ui| {
-					add = design::button(
+				ui.add_enabled_ui(picker.selected.is_some() && !at_limit, |ui| {
+					add |= design::button(
 						ui,
 						"settings-activity-add-game",
 						design::ButtonKind::Primary,
 					)
 					.clicked();
 				});
-				cancel = design::button(ui, "dialog-module-cancel", design::ButtonKind::Neutral)
+				cancel |= design::button(ui, "dialog-module-cancel", design::ButtonKind::Neutral)
 					.clicked();
 			});
 		});
 		if add
+			&& !at_limit
 			&& let Some(path) = picker.selected.take()
 			&& let Some(executable) = games::normalize(&path)
 		{
@@ -641,5 +722,168 @@ mod tests {
 		// A subsequent Escape with no active rename still closes User Settings.
 		frame(&ctx, &mut view, &mut state, vec![escape()]);
 		assert!(!view.settings.open);
+	}
+
+	#[test]
+	fn escape_cancels_process_picker_without_closing_settings_and_enter_adds_selected() {
+		let ctx = egui::Context::default();
+		let mut state = client_core::State::default();
+		let mut view = MessagingUi::default();
+		view.preview_settings("activity");
+		view.settings.games.adding = true;
+		view.running_processes = Some(vec!["/opt/games/alpha.x86_64".into()]);
+
+		let run =
+			|view: &mut MessagingUi, state: &mut client_core::State, events: Vec<egui::Event>| {
+				let mut commands = Vec::new();
+				let mut output = ctx.run_ui(
+					egui::RawInput {
+						screen_rect: Some(egui::Rect::from_min_size(
+							egui::Pos2::ZERO,
+							egui::vec2(1200.0, 800.0),
+						)),
+						focused: true,
+						events,
+						..Default::default()
+					},
+					|ui| view.show_settings(ui.ctx(), state, &mut commands),
+				);
+				output.textures_delta.clear();
+			};
+
+		for _ in 0..2 {
+			run(&mut view, &mut state, vec![]);
+		}
+		assert!(view.settings.open);
+		assert!(view.settings.games.adding);
+
+		// Escape closes the picker without closing User Settings.
+		run(
+			&mut view,
+			&mut state,
+			vec![egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		);
+		assert!(!view.settings.games.adding);
+		assert!(view.settings.open);
+
+		// Re-open with a selected process and press Enter to add it.
+		view.settings.games.adding = true;
+		view.running_processes = Some(vec!["/opt/games/alpha.x86_64".into()]);
+		view.settings.games.selected = Some("/opt/games/alpha.x86_64".into());
+		run(
+			&mut view,
+			&mut state,
+			vec![egui::Event::Key {
+				key: egui::Key::Enter,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		);
+		assert!(!view.settings.games.adding);
+		assert_eq!(view.registered_games.len(), 1);
+	}
+
+	#[test]
+	fn inline_rename_survives_when_game_is_running_and_picker_ignores_filtered_selection() {
+		let run = |ctx: &egui::Context,
+		           view: &mut MessagingUi,
+		           state: &mut client_core::State,
+		           events: Vec<egui::Event>| {
+			let mut commands = Vec::new();
+			let mut output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1200.0, 800.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| view.show_settings(ui.ctx(), state, &mut commands),
+			);
+			output.textures_delta.clear();
+		};
+
+		// (a) Editing a game present in both running_game and registered_games must survive 3 frames.
+		{
+			let ctx = egui::Context::default();
+			let mut state = client_core::State::default();
+			let mut view = MessagingUi {
+				running_game: Some(games::RunningGame {
+					executable: "lms.exe".into(),
+					name: "Last Man Standing".into(),
+					application: Some(model::Id(7)),
+					renamed: false,
+				}),
+				..Default::default()
+			};
+			view.registered_games.push(RegisteredGame {
+				executable: "lms.exe".into(),
+				name: "Last Man Standing".into(),
+				application: Some(model::Id(7)),
+				hidden: false,
+				last_played: None,
+			});
+			view.preview_settings("activity");
+			view.settings.games.editing = Some(("lms.exe".into(), "Draft Rename".into()));
+
+			for frame_idx in 0..3 {
+				run(&ctx, &mut view, &mut state, Vec::new());
+				assert_eq!(
+					view.settings.games.editing,
+					Some(("lms.exe".into(), "Draft Rename".into())),
+					"inline rename must survive frame {} when game is both running and registered",
+					frame_idx + 1
+				);
+			}
+		}
+
+		// (b) Pressing Enter in process_picker when selected is filtered out by query must not add it.
+		{
+			let ctx = egui::Context::default();
+			let mut state = client_core::State::default();
+			let mut view = MessagingUi::default();
+			view.preview_settings("activity");
+			view.settings.games.adding = true;
+			view.running_processes = Some(vec![
+				"/opt/games/alpha.x86_64".into(),
+				"/opt/games/beta.x86_64".into(),
+			]);
+			view.settings.games.selected = Some("/opt/games/alpha.x86_64".into());
+			view.settings.games.query = "beta".into();
+
+			for _ in 0..2 {
+				run(&ctx, &mut view, &mut state, Vec::new());
+			}
+			run(
+				&ctx,
+				&mut view,
+				&mut state,
+				vec![egui::Event::Key {
+					key: egui::Key::Enter,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::NONE,
+				}],
+			);
+			assert!(
+				view.registered_games.is_empty(),
+				"Enter in process_picker must not add a selected process hidden by the filter query"
+			);
+			assert!(
+				view.settings.games.adding,
+				"process_picker must stay open when Enter does not add a visible selection"
+			);
+		}
 	}
 }

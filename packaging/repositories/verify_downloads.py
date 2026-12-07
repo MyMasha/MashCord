@@ -12,7 +12,7 @@ def verify(directory):
     if manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_size > 1024 * 1024:
         raise ValueError("missing, unsafe or oversized checksum manifest")
     checksums = {}
-    for line in manifest.read_text().splitlines():
+    for line in manifest.read_text(encoding="utf-8").splitlines():
         match = re.fullmatch(r"([0-9a-fA-F]{64}) [ *](?:\./)?([A-Za-z0-9][A-Za-z0-9_.+~-]*)", line)
         if not match:
             raise ValueError("invalid checksum entry or unsafe filename")

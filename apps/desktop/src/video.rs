@@ -24,17 +24,9 @@ struct Session {
 	seek: Arc<AtomicU64>,
 	update: Mutex<Update>,
 }
-fn clamp_playback_rate(rate: f32) -> f32 {
-	if rate.is_finite() {
-		rate.clamp(0.25, 3.0)
-	} else {
-		1.0
-	}
-}
-
 impl Session {
 	fn new(volume: f32, playback_rate: f32) -> Self {
-		let rate = clamp_playback_rate(playback_rate);
+		let rate = crate::audio::clamp_playback_rate(playback_rate);
 		Self {
 			cancelled: Arc::new(AtomicBool::new(false)),
 			paused: Arc::new(AtomicBool::new(false)),
@@ -212,33 +204,35 @@ impl Video {
 					.ok_or("Video attachment unavailable")?,
 			)
 		};
-		if self.requests.is_none() {
-			let (sender, mut receiver) = tokio::sync::watch::channel::<Option<Request>>(None);
-			let runtime = runtime.clone();
-			let ctx = ctx.clone();
-			std::thread::Builder::new()
-				.name("mashcord-attachment-video".into())
-				.spawn(move || {
-					while runtime.block_on(receiver.changed()).is_ok() {
-						let Some(request) = receiver.borrow_and_update().clone() else {
-							continue;
-						};
-						let result = play(&request, &runtime, &ctx);
-						platform::memory::release_freed_memory();
-						if let Err(error) = result
-							&& !request.session.cancelled.load(Ordering::Acquire)
-						{
-							if let Ok(mut update) = request.session.update.lock() {
-								update.state = VideoState::Failed(error);
+		let requests = match &mut self.requests {
+			Some(requests) => requests,
+			entry => {
+				let (sender, mut receiver) = tokio::sync::watch::channel::<Option<Request>>(None);
+				let runtime = runtime.clone();
+				let ctx = ctx.clone();
+				std::thread::Builder::new()
+					.name("mashcord-attachment-video".into())
+					.spawn(move || {
+						while runtime.block_on(receiver.changed()).is_ok() {
+							let Some(request) = receiver.borrow_and_update().clone() else {
+								continue;
+							};
+							let result = play(&request, &runtime, &ctx);
+							platform::memory::release_freed_memory();
+							if let Err(error) = result
+								&& !request.session.cancelled.load(Ordering::Acquire)
+							{
+								if let Ok(mut update) = request.session.update.lock() {
+									update.state = VideoState::Failed(error);
+								}
+								ctx.request_repaint();
 							}
-							ctx.request_repaint();
 						}
-					}
-				})
-				.map_err(|_| "Could not start video worker")?;
-			self.requests = Some(sender);
-		}
-		let requests = self.requests.as_ref().expect("worker created");
+					})
+					.map_err(|_| "Could not start video worker")?;
+				entry.insert(sender)
+			}
+		};
 		if requests.is_closed() {
 			return Err("Video worker stopped; restart MashCord");
 		}
@@ -589,7 +583,7 @@ fn play_decoded(
 			let elapsed = now.duration_since(last_tick).as_secs_f64();
 			last_tick = now;
 			let paused = session.paused.load(Ordering::Acquire);
-			let speed = f64::from(clamp_playback_rate(f32::from_bits(
+			let speed = f64::from(crate::audio::clamp_playback_rate(f32::from_bits(
 				session.playback_rate.load(Ordering::Acquire),
 			)));
 			if !paused && !preview_needed {
@@ -615,9 +609,10 @@ fn play_decoded(
 				.front()
 				.is_some_and(|(pts, _)| *pts <= current + 0.01 || preview_needed)
 			{
-				let (_, picture) = frames.pop_front().expect("front exists");
-				frame = Some(picture);
-				preview_needed = false;
+				if let Some((_, picture)) = frames.pop_front() {
+					frame = Some(picture);
+					preview_needed = false;
+				}
 			}
 			let finished = video_ended && audio_drained && frames.is_empty();
 			let mut changed = false;

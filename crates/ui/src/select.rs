@@ -240,7 +240,8 @@ impl Surface {
 			pointer.is_some_and(|pos| self.holes.iter().any(|hole| hole.rect.contains(pos)));
 		let menu_open = Popup::is_any_open(ui.ctx());
 		let highlight = crate::design::palette(ui).search_highlight();
-		let holes: Vec<Rect> = self.holes.iter().map(|hole| hole.rect).collect();
+		let mut pieces = Vec::new();
+		let mut scratch = Vec::new();
 		for (position, run) in runs.into_iter().enumerate() {
 			while embeds
 				.get(embedded)
@@ -289,7 +290,8 @@ impl Surface {
 			let mut response: Option<Response> = None;
 			let mut index = 0;
 			for line in &run.lines {
-				for piece in punch(*line, &holes) {
+				punch_into(*line, &self.holes, &mut pieces, &mut scratch);
+				for &piece in &pieces {
 					let id = if index == 0 {
 						run.band
 					} else {
@@ -633,27 +635,27 @@ fn show_embed(ui: &mut egui::Ui, embed: &Embed, menu_open: bool) {
 	);
 }
 
-fn punch(rect: Rect, holes: &[Rect]) -> Vec<Rect> {
+fn punch_into(rect: Rect, holes: &[Hole], parts: &mut Vec<Rect>, next: &mut Vec<Rect>) {
+	parts.clear();
 	if !rect.is_positive() || rect.width() < 1.0 || rect.height() < 1.0 {
-		return Vec::new();
+		return;
 	}
-	let mut parts = vec![rect];
-	let mut next = Vec::new();
-	for &hole in holes {
+	parts.push(rect);
+	for hole in holes {
+		let hole = hole.rect;
 		if !hole.is_positive() || !rect.intersect(hole).is_positive() {
 			continue;
 		}
 		next.clear();
 		for part in parts.drain(..) {
-			subtract_into(part, hole, &mut next);
+			subtract_into(part, hole, next);
 		}
-		std::mem::swap(&mut parts, &mut next);
+		std::mem::swap(parts, next);
 		if parts.is_empty() {
-			break;
+			return;
 		}
 	}
 	parts.retain(|part| part.is_positive() && part.width() >= 1.0 && part.height() >= 1.0);
-	parts
 }
 
 fn subtract_into(rect: Rect, hole: Rect, parts: &mut Vec<Rect>) {
@@ -738,6 +740,11 @@ fn line_bands(galley: &Galley, galley_pos: Pos2, rect: Rect) -> Vec<Rect> {
 }
 
 fn tile(runs: &mut [Run], block: Rect, stitch: bool) {
+	if runs.len() == 1 && runs[0].lines.len() == 1 {
+		runs[0].lines[0] = block;
+		runs[0].rect = block;
+		return;
+	}
 	let mut index: Vec<(usize, usize)> = Vec::new();
 	let mut lines: Vec<Rect> = Vec::new();
 	for (run_index, run) in runs.iter().enumerate() {

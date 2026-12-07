@@ -92,6 +92,7 @@ impl Authentication {
 			extensions::ApiProxyConfig::Url { url } => {
 				if let Ok(url) = endpoint(&url) {
 					if self.endpoint.as_ref() != Some(&url) {
+						self.endpoint = None;
 						self.route = None;
 					}
 					if self.endpoint.as_ref() != Some(&url) && self.pending.is_none() {

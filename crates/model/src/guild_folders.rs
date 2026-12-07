@@ -35,16 +35,14 @@ impl Settings {
 		self.folders.iter().all(|folder| {
 			folder.id.is_none_or(|id| id != 0 && folders.insert(id))
 				&& (folder.id.is_some() || folder.guild_ids.len() == 1)
-				&& folder.color.is_none_or(|color| color <= 0xffffff)
-				&& folder.name.as_ref().is_none_or(|name| {
-					name.len() <= MAX_NAME_BYTES
-						&& name.chars().count() <= MAX_NAME_CHARS
-						&& !name.chars().any(char::is_control)
+				&& folder.color.is_none_or(crate::validation::valid_rgb_color)
+				&& folder.name.as_deref().is_none_or(|name| {
+					crate::validation::valid_text_chars(name, MAX_NAME_CHARS, false)
 				}) && folder.guild_ids.len() <= MAX_GUILDS
 				&& folder
 					.guild_ids
 					.iter()
-					.all(|id| id.0 != 0 && guilds.insert(*id))
+					.all(|id| id.is_valid() && guilds.insert(*id))
 		}) && guilds.len() <= MAX_GUILDS
 	}
 
@@ -60,7 +58,7 @@ impl Settings {
 							.guild_ids
 							.capacity()
 							.saturating_mul(size_of::<Id>())
-							.saturating_add(folder.name.as_ref().map_or(0, String::capacity))
+							.saturating_add(crate::validation::opt_str_capacity(&folder.name))
 					})
 					.fold(0usize, usize::saturating_add),
 			)

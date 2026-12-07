@@ -97,6 +97,8 @@ impl VerificationUi {
 					ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(16.0)), |ui| {
 						ui.vertical_centered(|ui| {
 							ui.add_space(28.0);
+							ui.add(egui::Spinner::new().size(20.0));
+							ui.add_space(8.0);
 							ui.label(design::semibold(
 								ui,
 								crate::i18n::translate("verification-show-loading-verification"),

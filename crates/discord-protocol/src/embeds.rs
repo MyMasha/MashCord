@@ -55,6 +55,12 @@ fn text(value: String, chars: usize, limited: &mut bool) -> String {
 	// Copy the bounded slice so a small truncated string cannot retain a large capacity.
 	value[..end].to_owned()
 }
+fn text_bytes(value: String, max_bytes: usize, limited: &mut bool) -> String {
+	let end = value.floor_char_boundary(max_bytes);
+	*limited |= end < value.len();
+	// Copy the bounded slice so a small truncated string cannot retain a large capacity.
+	value[..end].to_owned()
+}
 fn url(value: Option<String>, limited: &mut bool) -> Option<String> {
 	value.filter(|s| {
 		let valid = s.len() <= 2048 && !s.chars().any(char::is_control);
@@ -100,7 +106,7 @@ impl EmbedDto {
 		limited |= fields.len() > 25;
 		fields.truncate(25);
 		let mut embed = Embed {
-			kind: text(self.kind.unwrap_or_else(|| "rich".into()), 32, &mut limited),
+			kind: text_bytes(self.kind.unwrap_or_else(|| "rich".into()), 32, &mut limited),
 			title: self.title.map(|s| text(s, 256, &mut limited)),
 			description: self.description.map(|s| text(s, 4096, &mut limited)),
 			url: url(self.url, &mut limited),
@@ -204,6 +210,23 @@ mod tests {
 		let p: crate::PatchDto =
 			crate::decode(br#"{"id":"1","channel_id":"2","flags":4}"#).unwrap();
 		assert_eq!(p.into_model().embeds_suppressed, model::Patch::Value(true));
+	}
+
+	#[test]
+	fn multibyte_embed_type_stays_within_model_valid_embeds() {
+		let payload = serde_json::to_vec(&serde_json::json!({
+			"id": "1",
+			"channel_id": "2",
+			"author": {"id": "3", "username": "Synthetic"},
+			"content": "",
+			"embeds": [{"type": "界".repeat(11), "title": "A card"}]
+		}))
+		.unwrap();
+		let msg = crate::decode::<crate::MessageDto>(&payload)
+			.unwrap()
+			.into_model();
+		assert_eq!(msg.embeds.len(), 1);
+		assert!(model::valid_embeds(&msg.embeds));
 	}
 }
 

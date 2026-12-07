@@ -82,7 +82,7 @@ impl State {
 			pin.value = pin.previous;
 			pin.pending = false;
 		}
-		self.revision += 1;
+		self.revision = self.revision.wrapping_add(1);
 	}
 	pub(crate) fn optimistic_edit(
 		&mut self,
@@ -124,7 +124,7 @@ impl State {
 				observed: false,
 			},
 		);
-		self.revision += 1;
+		self.revision = self.revision.wrapping_add(1);
 		Some(request)
 	}
 	pub fn apply_edit_result(
@@ -182,7 +182,7 @@ impl State {
 				}
 			}
 		}
-		self.revision += 1;
+		self.revision = self.revision.wrapping_add(1);
 	}
 	pub(crate) fn optimistic_pin(&mut self, channel: Id, message: Id, pinned: bool) -> Option<u64> {
 		if self.message_actions.pin_pending(channel, message)
@@ -197,7 +197,8 @@ impl State {
 			return None;
 		}
 		let previous = self.is_pinned(channel, message);
-		if self.message_actions.pins.len() >= 128
+		if !self.message_actions.pins.contains_key(&(channel, message))
+			&& self.message_actions.pins.len() >= 128
 			&& let Some(key) = self
 				.message_actions
 				.pins
@@ -217,7 +218,7 @@ impl State {
 				pending: true,
 			},
 		);
-		self.revision += 1;
+		self.revision = self.revision.wrapping_add(1);
 		Some(request)
 	}
 	pub fn apply_pin_result(
@@ -259,7 +260,7 @@ impl State {
 			}
 			self.pins_changed = Some(channel);
 		}
-		self.revision += 1;
+		self.revision = self.revision.wrapping_add(1);
 	}
 }
 pub(crate) fn content_patch(channel: Id, id: Id, content: String) -> MessagePatch {

@@ -10,9 +10,9 @@ pub struct ReactionEmoji {
 }
 impl ReactionEmoji {
 	pub fn valid(&self) -> bool {
-		self.id.is_none_or(|id| id.0 != 0)
-			&& self.name.as_ref().is_none_or(|name| {
-				!name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
+		self.id.is_none_or(Id::is_valid)
+			&& self.name.as_deref().is_none_or(|name| {
+				!name.is_empty() && crate::validation::valid_text_bytes(name, 128)
 			}) && (self.id.is_some() || self.name.is_some())
 	}
 	pub fn label(&self) -> String {
@@ -43,7 +43,7 @@ pub fn reaction_bytes(reactions: &[Reaction]) -> usize {
 	std::mem::size_of_val(reactions)
 		+ reactions
 			.iter()
-			.map(|r| r.emoji.name.as_ref().map_or(0, String::capacity))
+			.map(|r| crate::validation::opt_str_capacity(&r.emoji.name))
 			.sum::<usize>()
 }
 pub fn valid_reactions(reactions: &[Reaction]) -> bool {

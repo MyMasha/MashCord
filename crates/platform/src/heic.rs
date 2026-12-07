@@ -5,7 +5,7 @@ pub fn is_heic(bytes: &[u8]) -> bool {
 	let Some(header) = bytes.get(..16) else {
 		return false;
 	};
-	let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+	let size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
 	if &header[4..8] != b"ftyp"
 		|| size < 16
 		|| size > bytes.len()

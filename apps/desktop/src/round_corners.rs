@@ -148,7 +148,9 @@ impl CallbackTrait for Mask {
 		if !resources.contains::<Resources>() {
 			resources.insert(self.create(device));
 		}
-		let state = resources.get_mut::<Resources>().expect("inserted above");
+		let Some(state) = resources.get_mut::<Resources>() else {
+			return Vec::new();
+		};
 		let [width, height] = screen.size_in_pixels;
 		let params = [width as f32, height as f32, self.radius_px, 0.0];
 		if state.written != Some(params) {

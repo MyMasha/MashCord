@@ -41,6 +41,10 @@ pub(crate) struct StickersUi {
 }
 
 impl StickersUi {
+	pub fn overlay_open(&self) -> bool {
+		self.dialog.is_some()
+	}
+
 	pub fn has_changes(&self) -> bool {
 		self.choosing || self.upload.is_some() || self.dialog_submitted
 	}
@@ -101,14 +105,7 @@ impl StickersUi {
 		}
 	}
 
-	pub fn show(
-		&mut self,
-		ui: &mut egui::Ui,
-		state: &mut State,
-		guild: Id,
-		avatars: &mut Avatars,
-		commands: &mut Vec<Command>,
-	) {
+	pub fn sync(&mut self, state: &State, guild: Id) {
 		if self.submitted_upload && !state.server_admin.pending {
 			self.submitted_upload = false;
 			if state.server_admin.error.is_none() {
@@ -126,6 +123,17 @@ impl StickersUi {
 			self.choosing = false;
 			self.request_started = false;
 		}
+	}
+
+	pub fn show(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		guild: Id,
+		avatars: &mut Avatars,
+		commands: &mut Vec<Command>,
+	) {
+		self.sync(state, guild);
 
 		design::page_header(
 			ui,
@@ -417,16 +425,16 @@ impl StickersUi {
 					}
 				});
 		}
-		self.dialog(ui.ctx(), state, guild, commands);
 	}
 
-	fn dialog(
+	pub fn overlays(
 		&mut self,
 		ctx: &egui::Context,
 		state: &mut State,
 		guild: Id,
 		commands: &mut Vec<Command>,
 	) {
+		let saving = state.server_admin.saving || self.dialog_submitted;
 		let Some(dialog) = &mut self.dialog else {
 			return;
 		};
@@ -444,6 +452,7 @@ impl StickersUi {
 		};
 		let mut action = None;
 		let mut cancel = false;
+		let mut submit_enter = false;
 		let mut builder = crate::dialog::Dialog::new("server-sticker-dialog", title)
 			.subtitle(subtitle)
 			.width(440.0);
@@ -451,42 +460,69 @@ impl StickersUi {
 			builder = builder.danger();
 		}
 		let response = builder.show(ctx, |dialog_ui| {
-			dialog_ui.content(|ui| match dialog {
-				Dialog::Edit {
-					name,
-					description,
-					tags,
-					..
-				} => {
-					let label = crate::dialog::label(ui, "server-stickers-dialog-name");
-					crate::dialog::input(
-						ui,
-						egui::TextEdit::singleline(name)
-							.align(egui::Align2::LEFT_CENTER)
-							.char_limit(30),
-					)
-					.labelled_by(label.id);
-					ui.add_space(12.0);
-					let label =
-						crate::dialog::label(ui, "server-stickers-dialog-description-optional");
-					crate::dialog::input(
-						ui,
-						egui::TextEdit::singleline(description)
-							.align(egui::Align2::LEFT_CENTER)
-							.char_limit(100),
-					)
-					.labelled_by(label.id);
-					ui.add_space(12.0);
-					let label = crate::dialog::label(ui, "server-stickers-dialog-related-emoji");
-					crate::dialog::input(
-						ui,
-						egui::TextEdit::singleline(tags)
-							.align(egui::Align2::LEFT_CENTER)
-							.char_limit(200),
-					)
-					.labelled_by(label.id);
+			dialog_ui.content(|ui| {
+				match dialog {
+					Dialog::Edit {
+						name,
+						description,
+						tags,
+						..
+					} => {
+						let label = crate::dialog::label(ui, "server-stickers-dialog-name");
+						let name_input = crate::dialog::input(
+							ui,
+							egui::TextEdit::singleline(name)
+								.align(egui::Align2::LEFT_CENTER)
+								.char_limit(30),
+						)
+						.labelled_by(label.id);
+						if name_input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+						{
+							submit_enter = true;
+						}
+						ui.add_space(12.0);
+						let label =
+							crate::dialog::label(ui, "server-stickers-dialog-description-optional");
+						let desc_input = crate::dialog::input(
+							ui,
+							egui::TextEdit::singleline(description)
+								.align(egui::Align2::LEFT_CENTER)
+								.char_limit(100),
+						)
+						.labelled_by(label.id);
+						if desc_input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+						{
+							submit_enter = true;
+						}
+						ui.add_space(12.0);
+						let label =
+							crate::dialog::label(ui, "server-stickers-dialog-related-emoji");
+						let tags_input = crate::dialog::input(
+							ui,
+							egui::TextEdit::singleline(tags)
+								.align(egui::Align2::LEFT_CENTER)
+								.char_limit(200),
+						)
+						.labelled_by(label.id);
+						if tags_input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+						{
+							submit_enter = true;
+						}
+						if !valid_fields(name, description, tags) {
+							ui.add_space(8.0);
+							crate::dialog::notice(
+								ui,
+								crate::dialog::Level::Error,
+								"server-stickers-show-use-a-230-character-name-an-optional-description-up-to",
+							);
+						}
+					}
+					Dialog::Delete { .. } => {}
 				}
-				Dialog::Delete { .. } => {}
+				if let Some(error) = state.server_admin.error {
+					ui.add_space(8.0);
+					crate::dialog::notice(ui, crate::dialog::Level::Error, error);
+				}
 			});
 			dialog_ui.footer(|ui| {
 				match dialog {
@@ -496,21 +532,19 @@ impl StickersUi {
 						description,
 						tags,
 					} => {
+						let can_save = !state.server_admin.pending
+							&& state.can_edit_guild_sticker(guild, *id)
+							&& valid_fields(name, description, tags);
 						if ui
-							.add_enabled_ui(
-								!state.server_admin.pending
-									&& state.can_edit_guild_sticker(guild, *id)
-									&& valid_fields(name, description, tags),
-								|ui| {
-									crate::dialog::action(
-										ui,
-										"server-stickers-dialog-save",
-										crate::dialog::Action::Primary,
-									)
-								},
-							)
+							.add_enabled_ui(can_save, |ui| {
+								crate::dialog::action(
+									ui,
+									"server-stickers-dialog-save",
+									crate::dialog::Action::Primary,
+								)
+							})
 							.inner
-							.clicked()
+							.clicked() || (can_save && submit_enter)
 						{
 							action = Some(Action::EditSticker {
 								id: *id,
@@ -540,19 +574,21 @@ impl StickersUi {
 						}
 					}
 				}
-				cancel = crate::dialog::action(
-					ui,
-					"server-stickers-dialog-cancel",
-					crate::dialog::Action::Neutral,
-				)
-				.clicked();
+				ui.add_enabled_ui(!saving, |ui| {
+					cancel = crate::dialog::action(
+						ui,
+						"server-stickers-dialog-cancel",
+						crate::dialog::Action::Neutral,
+					)
+					.clicked();
+				});
 			});
 		});
 		if let Some(action) = action.and_then(|action| state.request_server_admin(guild, action)) {
 			self.dialog_submitted = true;
 			commands.push(action);
 		}
-		if (response.close || cancel) && !self.dialog_submitted {
+		if (response.close || cancel) && !self.dialog_submitted && !state.server_admin.saving {
 			self.dialog = None;
 		}
 	}

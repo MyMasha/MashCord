@@ -52,7 +52,8 @@ impl Pacer {
 		self.packets = Vec::new().into_iter();
 	}
 	pub fn stale(&self, now: Instant) -> bool {
-		!self.is_empty() && now.duration_since(self.progress) >= Duration::from_millis(500)
+		!self.is_empty()
+			&& now.saturating_duration_since(self.progress) >= Duration::from_millis(500)
 	}
 	pub fn queue(&mut self, packets: Vec<Packet>, now: Instant) {
 		// Idle time is not banked into a burst; only the small initial allowance carries over.
@@ -108,7 +109,8 @@ impl Pacer {
 				.max((MTU as f64 - self.credit) / (target * PACING_FACTOR))
 				.max(0.0)
 		};
-		self.deadline = now + Duration::from_secs_f64(wait.min(0.1)).max(Duration::from_millis(1));
+		self.deadline =
+			now + Duration::from_secs_f64(wait.clamp(0.0, 0.1)).max(Duration::from_millis(1));
 		// A large IDR at a reduced bitrate needs time to drain. Only a lack of
 		// progress expires it, otherwise every replacement IDR could be cut off too.
 		if count > 0 {
@@ -151,7 +153,7 @@ impl Rate {
 		}
 	}
 	pub fn tick(&mut self, now: Instant) -> Option<u32> {
-		if now.duration_since(self.at) < Duration::from_secs(1) {
+		if now.saturating_duration_since(self.at) < Duration::from_secs(1) {
 			return None;
 		}
 		self.at = now;
@@ -162,7 +164,7 @@ impl Rate {
 		}
 		let ceiling = self
 			.limit
-			.filter(|(_, at)| now.duration_since(*at) < Duration::from_secs(5))
+			.filter(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(5))
 			.map_or(self.maximum, |(limit, _)| limit.min(self.maximum))
 			.max(250_000.min(self.maximum));
 		let mut target = self.target.min(ceiling);
@@ -173,7 +175,7 @@ impl Rate {
 		} else if target < self.target {
 			self.last_congestion = now;
 		} else if (loss.is_some_and(|loss| loss <= 5) || (loss.is_none() && estimate.is_some()))
-			&& now.duration_since(self.last_congestion) >= Duration::from_secs(2)
+			&& now.saturating_duration_since(self.last_congestion) >= Duration::from_secs(2)
 		{
 			target = target
 				.saturating_add((target / 10).max(100_000))
@@ -220,9 +222,12 @@ impl History {
 		while self
 			.packets
 			.front()
-			.is_some_and(|sent| now.duration_since(sent.at) >= HISTORY_AGE)
+			.is_some_and(|sent| now.saturating_duration_since(sent.at) >= HISTORY_AGE)
 		{
-			self.bytes -= self.packets.pop_front().unwrap().bytes();
+			let Some(old) = self.packets.pop_front() else {
+				break;
+			};
+			self.bytes = self.bytes.saturating_sub(old.bytes());
 		}
 		if self.packets.is_empty() {
 			self.pending.clear();
@@ -241,7 +246,10 @@ impl History {
 			return;
 		}
 		while self.packets.len() >= HISTORY_PACKETS || self.bytes + bytes > HISTORY_BYTES {
-			self.bytes -= self.packets.pop_front().unwrap().bytes();
+			let Some(old) = self.packets.pop_front() else {
+				break;
+			};
+			self.bytes = self.bytes.saturating_sub(old.bytes());
 		}
 		self.bytes += bytes;
 		self.packets.push_back(sent);
@@ -267,7 +275,7 @@ impl History {
 				&& !self.pending.contains(&seq)
 				&& sent
 					.last_retry
-					.is_none_or(|at| now.duration_since(at) >= Duration::from_millis(50))
+					.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(50))
 			{
 				self.pending.push_back(seq);
 			}

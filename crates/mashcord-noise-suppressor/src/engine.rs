@@ -256,6 +256,8 @@ impl NoiseSuppressor {
 		let next = next.sanitized();
 		let mode_changed = next.mode != self.config.mode;
 
+		self.ensure_backend_for(next)?;
+
 		if (next.high_pass_hz - self.config.high_pass_hz).abs() > 0.1 {
 			self.hpf = BiquadHighPass::new(SAMPLE_RATE, next.high_pass_hz);
 		}
@@ -264,8 +266,6 @@ impl NoiseSuppressor {
 			next.vad_soft_gate && next.mode != SuppressorMode::Maximum,
 		);
 		self.dynamics.set_agc_enabled(next.soft_agc);
-
-		self.ensure_backend_for(next)?;
 
 		if let Some(df) = &mut self.deep_filter {
 			if (next.attenuation_limit_db - self.config.attenuation_limit_db).abs() > 0.05 {
@@ -379,7 +379,11 @@ impl NoiseSuppressor {
 					};
 				}
 				// Convert RNNoise probability (0..1) into an equivalent LSNR estimate (-15..+25 dB).
-				let prob = vad_prob.clamp(0.0, 1.0);
+				let prob = if vad_prob.is_finite() {
+					vad_prob.clamp(0.0, 1.0)
+				} else {
+					0.0
+				};
 				let approx_lsnr = -15.0 + prob * 40.0;
 				(prob, 0.0, approx_lsnr, raw_input_db)
 			}
@@ -394,9 +398,12 @@ impl NoiseSuppressor {
 				for (dst, &src) in self.rnnoise_in.iter_mut().zip(frame.iter()) {
 					*dst = (src * 32768.0).clamp(-32768.0, 32767.0);
 				}
-				let rn_cur_prob = rn
-					.process_frame(&mut self.rnnoise_out, &self.rnnoise_in)
-					.clamp(0.0, 1.0);
+				let raw_prob = rn.process_frame(&mut self.rnnoise_out, &self.rnnoise_in);
+				let rn_cur_prob = if raw_prob.is_finite() {
+					raw_prob.clamp(0.0, 1.0)
+				} else {
+					0.0
+				};
 				let rn_slot = &mut self.rn_align_frames[self.rn_align_idx];
 				for (dst, &src) in rn_slot.iter_mut().zip(self.rnnoise_out.iter()) {
 					*dst = if src.is_finite() {
@@ -451,6 +458,7 @@ impl NoiseSuppressor {
 					.map_err(|_| "DeepFilterNet3 frame processing failed")?;
 				if let Some(out_slice) = self.df_out.as_slice() {
 					frame.copy_from_slice(out_slice);
+					sanitize_frame(frame);
 				}
 
 				let finite_lsnr = if lsnr.is_finite() {
@@ -535,7 +543,7 @@ impl NoiseSuppressor {
 
 		// Stage 3: Adaptive ambient noise floor estimation (calibrates over initial 500 ms).
 		let likely_noise = neural_conf < 0.22;
-		let noise_floor_db = self.floor.update(raw_input_db, likely_noise);
+		let noise_floor_db = self.floor.update(aligned_input_db, likely_noise);
 
 		// Stage 4: Dual-confirmed lookahead hangover VAD + gentle -12 dB deep-pause polish.
 		let denoised_db = rms_db(frame);
@@ -667,4 +675,69 @@ pub fn rms_db(samples: &[f32]) -> f32 {
 		})
 		.sum();
 	(10.0 * (energy / samples.len() as f32).max(1e-10).log10()).clamp(-100.0, 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn scaled_rms(mut frame: [f32; FRAME_SAMPLES], target_db: f32) -> [f32; FRAME_SAMPLES] {
+		let target_rms = 10.0_f32.powf(target_db / 20.0);
+		let energy = frame.iter().map(|&s| s * s).sum::<f32>() / FRAME_SAMPLES as f32;
+		let rms = energy.sqrt();
+		if rms > 0.0 {
+			let scale = target_rms / rms;
+			for s in &mut frame {
+				*s = (*s * scale).clamp(-1.0, 1.0);
+			}
+		}
+		frame
+	}
+
+	#[test]
+	fn maximum_mode_floor_update_uses_time_aligned_input_db() {
+		let mut sup = NoiseSuppressor::new(SuppressorConfig {
+			mode: SuppressorMode::Maximum,
+			..Default::default()
+		})
+		.unwrap();
+
+		let mut rng: u64 = 0x5eed_cafe_1234_5678;
+		for _ in 0..60 {
+			let mut noise = [0.0_f32; FRAME_SAMPLES];
+			for s in &mut noise {
+				rng ^= rng << 13;
+				rng ^= rng >> 7;
+				rng ^= rng << 17;
+				*s = ((rng >> 40) as f32 / 16_777_216.0_f32) * 2.0 - 1.0;
+			}
+			let mut noise = scaled_rms(noise, -55.0);
+			sup.process_frame(&mut noise).unwrap();
+		}
+
+		let before = sup.telemetry();
+		assert!(before.calibrated);
+		let floor_before = before.noise_floor_db;
+		assert!(
+			(floor_before + 55.0).abs() < 0.5,
+			"expected calibrated noise floor near -55 dBFS, got {floor_before}"
+		);
+
+		let mut speech = [0.0_f32; FRAME_SAMPLES];
+		let tau = std::f32::consts::TAU;
+		for (i, s) in speech.iter_mut().enumerate() {
+			let t = i as f32 / SAMPLE_RATE as f32;
+			*s = (tau * 200.0 * t).sin()
+				+ 0.7 * (tau * 400.0 * t).sin()
+				+ 0.4 * (tau * 800.0 * t).sin();
+		}
+		let mut speech = scaled_rms(speech, -45.0);
+		sup.process_frame(&mut speech).unwrap();
+
+		let floor_after = sup.telemetry().noise_floor_db;
+		assert!(
+			floor_after <= floor_before + 1e-4,
+			"ambient floor jumped from {floor_before} dBFS to {floor_after} dBFS on speech onset"
+		);
+	}
 }

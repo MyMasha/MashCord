@@ -125,6 +125,19 @@ impl Field {
 			_ => false,
 		}
 	}
+	fn valid_answer(&self, answer: &Answer) -> bool {
+		match (&self.kind, answer) {
+			(FieldKind::Terms, Answer::Terms(_)) => true,
+			(FieldKind::TextInput | FieldKind::Paragraph, Answer::Text(text)) => {
+				text.chars().count() <= self.max_chars()
+			}
+			(FieldKind::MultipleChoice, Answer::Choice(choice)) => {
+				choice.is_none_or(|c| c < self.choices.len())
+			}
+			(FieldKind::Unknown, Answer::Text(text)) => text.is_empty(),
+			_ => false,
+		}
+	}
 	pub fn max_chars(&self) -> usize {
 		if self.kind == FieldKind::Paragraph {
 			MAX_TEXT
@@ -148,24 +161,21 @@ impl Verification {
 		answers.len() == self.fields.len()
 			&& self.supported()
 			&& self.fields.iter().zip(answers).all(|(field, answer)| {
-				(!field.required || field.answered(answer))
-					&& match answer {
-						Answer::Text(text) => text.chars().count() <= field.max_chars(),
-						_ => true,
-					}
+				field.valid_answer(answer) && (!field.required || field.answered(answer))
 			})
 	}
 }
 impl Onboarding {
 	pub fn complete(&self, chosen: &[Id]) -> bool {
-		self.prompts.iter().all(|prompt| {
-			let picked = prompt
-				.options
-				.iter()
-				.filter(|option| chosen.contains(&option.id))
-				.count();
-			(!prompt.required || picked > 0) && (!prompt.single_select || picked <= 1)
-		}) && chosen.iter().all(|id| {
+		crate::validation::all_unique_by(chosen, |id| *id)
+			&& self.prompts.iter().all(|prompt| {
+				let picked = prompt
+					.options
+					.iter()
+					.filter(|option| chosen.contains(&option.id))
+					.count();
+				(!prompt.required || picked > 0) && (!prompt.single_select || picked <= 1)
+			}) && chosen.iter().all(|id| {
 			self.prompts
 				.iter()
 				.any(|prompt| prompt.options.iter().any(|option| option.id == *id))
@@ -297,5 +307,67 @@ mod tests {
 		assert!(onboarding.complete(&[Id(10)]));
 		assert!(!onboarding.complete(&[Id(10), Id(11)]));
 		assert!(!onboarding.complete(&[Id(99)]));
+	}
+
+	#[test]
+	fn onboarding_rejects_duplicate_ids_and_verification_validates_optional_answers() {
+		let option = |id| PromptOption {
+			id: Id(id),
+			title: "Option".into(),
+			description: None,
+			emoji: None,
+		};
+		let onboarding = Onboarding {
+			prompts: vec![Prompt {
+				id: Id(1),
+				title: "Pick".into(),
+				single_select: true,
+				required: true,
+				options: vec![option(10), option(11)],
+			}],
+			responses: Vec::new(),
+		};
+		assert!(onboarding.complete(&[Id(10)]));
+		assert!(!onboarding.complete(&[Id(10), Id(10)]));
+
+		let form = Verification {
+			version: None,
+			description: None,
+			fields: vec![
+				field(FieldKind::Terms, false),
+				field(FieldKind::MultipleChoice, false),
+				field(FieldKind::TextInput, false),
+			],
+		};
+		assert!(form.complete(&[
+			Answer::Terms(false),
+			Answer::Choice(None),
+			Answer::Text(String::new()),
+		]));
+		assert!(form.complete(&[
+			Answer::Terms(true),
+			Answer::Choice(Some(1)),
+			Answer::Text("ok".into()),
+		]));
+		assert!(!form.complete(&[
+			Answer::Terms(false),
+			Answer::Choice(Some(99)),
+			Answer::Text(String::new()),
+		]));
+		assert!(!form.complete(&[
+			Answer::Terms(false),
+			Answer::Text("A".into()),
+			Answer::Text(String::new()),
+		]));
+		assert!(!form.complete(&[
+			Answer::Terms(false),
+			Answer::Choice(None),
+			Answer::Terms(false),
+		]));
+		assert!(!form.complete(&[
+			Answer::Choice(None),
+			Answer::Choice(None),
+			Answer::Text(String::new()),
+		]));
 	}
 }

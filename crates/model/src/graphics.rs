@@ -61,7 +61,7 @@ impl serde::Serialize for GpuPreference {
 impl<'de> serde::Deserialize<'de> for GpuPreference {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 		// Tolerate a value written by a newer build rather than rejecting every preference.
-		Ok(Self::from(String::deserialize(deserializer)?))
+		crate::validation::deserialize_keyed_enum(deserializer, &Self::ALL, Self::key)
 	}
 }
 

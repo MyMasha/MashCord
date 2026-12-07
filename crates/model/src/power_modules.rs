@@ -22,9 +22,9 @@ pub const MAX_TIMESTAMP_FORMAT_BYTES: usize = 64;
 /// Default strftime-style format for custom timestamps.
 pub const DEFAULT_TIMESTAMP_FORMAT: &str = "%H:%M";
 /// Minimum server rail column count.
-pub const MIN_SERVER_COLUMNS: u8 = 1;
+pub const MIN_SERVER_COLUMNS: u8 = crate::appearance::MIN_SERVER_COLUMNS;
 /// Maximum server rail column count.
-pub const MAX_SERVER_COLUMNS: u8 = 4;
+pub const MAX_SERVER_COLUMNS: u8 = crate::appearance::MAX_SERVER_COLUMNS;
 /// Default vertical gap between message groups, in logical pixels.
 pub const DEFAULT_MESSAGE_GROUP_SPACING_PX: u8 = 16;
 /// Maximum vertical gap between message groups, in logical pixels.
@@ -1079,11 +1079,28 @@ fn deserialize_toggles<'de, D: Deserializer<'de>>(
 	deserializer.deserialize_map(TogglesVisitor)
 }
 
+fn deserialize_text_replace_rules<'de, D: Deserializer<'de>>(
+	deserializer: D,
+) -> Result<Vec<(String, String)>, D::Error> {
+	crate::validation::deserialize_bounded_seq::<_, (String, String), MAX_TEXT_REPLACE_RULES>(
+		deserializer,
+		"a bounded list of text replace rules",
+		"too many text replace rules",
+	)
+}
+
+fn deserialize_keyword_notify_patterns<'de, D: Deserializer<'de>>(
+	deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+	crate::validation::deserialize_bounded_seq::<_, String, MAX_KEYWORD_PATTERNS>(
+		deserializer,
+		"a bounded list of keyword notify patterns",
+		"too many keyword notify patterns",
+	)
+}
+
 fn truncate_utf8(value: &mut String, max_bytes: usize) {
-	if value.len() > max_bytes {
-		let end = value.floor_char_boundary(max_bytes);
-		value.truncate(end);
-	}
+	crate::validation::truncate_utf8_in_place(value, max_bytes);
 }
 
 /// Device-local native Modules & Tweaks configuration.
@@ -1096,8 +1113,10 @@ pub struct PowerModulesConfig {
 	/// Maximum per-user voice boost percentage when [`PowerModuleId::VolumeBooster`] is enabled.
 	pub volume_booster_max_percent: u16,
 	/// Outgoing message `(find, replace)` rules for [`PowerModuleId::TextReplace`].
+	#[serde(deserialize_with = "deserialize_text_replace_rules")]
 	pub text_replace_rules: Vec<(String, String)>,
 	/// Case-insensitive alert patterns for [`PowerModuleId::KeywordNotify`].
+	#[serde(deserialize_with = "deserialize_keyword_notify_patterns")]
 	pub keyword_notify_patterns: Vec<String>,
 	/// Custom strftime-style format for [`PowerModuleId::CustomTimestamps`].
 	pub custom_timestamp_format: String,
@@ -1390,5 +1409,157 @@ mod tests {
 		config.set_enabled(PowerModuleId::DeveloperMode, false);
 		assert!(!config.is_enabled(PowerModuleId::DeveloperMode));
 		assert_eq!(config.enabled_count(), default_on - 1);
+	}
+
+	#[test]
+	fn power_modules_deserialize_rejects_excess_rules_and_patterns() {
+		struct PairSeq {
+			step: u8,
+		}
+		impl<'de> serde::de::SeqAccess<'de> for PairSeq {
+			type Error = DeError;
+			fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(
+				&mut self,
+				seed: T,
+			) -> Result<Option<T::Value>, Self::Error> {
+				let item = match self.step {
+					0 => "find",
+					1 => "replace",
+					_ => return Ok(None),
+				};
+				self.step += 1;
+				seed.deserialize(StrDeserializer::<DeError>::new(item))
+					.map(Some)
+			}
+		}
+		struct PairDe;
+		impl<'de> serde::Deserializer<'de> for PairDe {
+			type Error = DeError;
+			fn deserialize_any<V: serde::de::Visitor<'de>>(
+				self,
+				visitor: V,
+			) -> Result<V::Value, Self::Error> {
+				visitor.visit_seq(PairSeq { step: 0 })
+			}
+			serde::forward_to_deserialize_any! {
+				bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
+				bytes byte_buf option unit unit_struct newtype_struct seq tuple
+				tuple_struct map struct enum identifier ignored_any
+			}
+		}
+		enum FieldSeq {
+			Strings(usize),
+			Pairs(usize),
+		}
+		impl<'de> serde::de::SeqAccess<'de> for FieldSeq {
+			type Error = DeError;
+			fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(
+				&mut self,
+				seed: T,
+			) -> Result<Option<T::Value>, Self::Error> {
+				match self {
+					Self::Strings(remaining) if *remaining > 0 => {
+						*remaining -= 1;
+						seed.deserialize(StrDeserializer::<DeError>::new("alert"))
+							.map(Some)
+					}
+					Self::Pairs(remaining) if *remaining > 0 => {
+						*remaining -= 1;
+						seed.deserialize(PairDe).map(Some)
+					}
+					_ => Ok(None),
+				}
+			}
+		}
+		struct FieldSeqDe(FieldSeq);
+		impl<'de> serde::Deserializer<'de> for FieldSeqDe {
+			type Error = DeError;
+			fn deserialize_any<V: serde::de::Visitor<'de>>(
+				self,
+				visitor: V,
+			) -> Result<V::Value, Self::Error> {
+				visitor.visit_seq(self.0)
+			}
+			serde::forward_to_deserialize_any! {
+				bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
+				bytes byte_buf option unit unit_struct newtype_struct seq tuple
+				tuple_struct map struct enum identifier ignored_any
+			}
+		}
+		struct SingleFieldMap {
+			field: Option<&'static str>,
+			seq: Option<FieldSeq>,
+		}
+		impl<'de> serde::de::MapAccess<'de> for SingleFieldMap {
+			type Error = DeError;
+			fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+				&mut self,
+				seed: K,
+			) -> Result<Option<K::Value>, Self::Error> {
+				self.field
+					.take()
+					.map(|name| seed.deserialize(StrDeserializer::<DeError>::new(name)))
+					.transpose()
+			}
+			fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+				&mut self,
+				seed: V,
+			) -> Result<V::Value, Self::Error> {
+				seed.deserialize(FieldSeqDe(self.seq.take().expect("value once")))
+			}
+		}
+		struct SingleFieldDe(SingleFieldMap);
+		impl<'de> serde::Deserializer<'de> for SingleFieldDe {
+			type Error = DeError;
+			fn deserialize_any<V: serde::de::Visitor<'de>>(
+				self,
+				visitor: V,
+			) -> Result<V::Value, Self::Error> {
+				visitor.visit_map(self.0)
+			}
+			serde::forward_to_deserialize_any! {
+				bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string
+				bytes byte_buf option unit unit_struct newtype_struct seq tuple
+				tuple_struct map struct enum identifier ignored_any
+			}
+		}
+
+		let deserialize_field = |field: &'static str, seq: FieldSeq| {
+			PowerModulesConfig::deserialize(SingleFieldDe(SingleFieldMap {
+				field: Some(field),
+				seq: Some(seq),
+			}))
+		};
+
+		let at_keyword_cap = deserialize_field(
+			"keyword_notify_patterns",
+			FieldSeq::Strings(MAX_KEYWORD_PATTERNS),
+		)
+		.expect("exact keyword pattern limit should deserialize");
+		assert_eq!(
+			at_keyword_cap.keyword_notify_patterns.len(),
+			MAX_KEYWORD_PATTERNS
+		);
+		assert!(
+			deserialize_field(
+				"keyword_notify_patterns",
+				FieldSeq::Strings(MAX_KEYWORD_PATTERNS + 1),
+			)
+			.is_err()
+		);
+
+		let at_rule_cap = deserialize_field(
+			"text_replace_rules",
+			FieldSeq::Pairs(MAX_TEXT_REPLACE_RULES),
+		)
+		.expect("exact text replace rule limit should deserialize");
+		assert_eq!(at_rule_cap.text_replace_rules.len(), MAX_TEXT_REPLACE_RULES);
+		assert!(
+			deserialize_field(
+				"text_replace_rules",
+				FieldSeq::Pairs(MAX_TEXT_REPLACE_RULES + 1),
+			)
+			.is_err()
+		);
 	}
 }

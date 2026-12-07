@@ -126,12 +126,32 @@ pub(crate) fn show(
 				ui.vertical(|ui| {
 					ui.set_width(ui.available_width().max(52.0));
 					let name = name(text, guilds);
-					ui.add(
-						egui::Label::new(
-							design::semibold(ui, name, 16.0).color(colors.text_strong),
-						)
-						.wrap(),
-					);
+					ui.horizontal(|ui| {
+						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+							if crate::icons::button(
+								ui,
+								crate::icons::Icon::Close,
+								24.0,
+								&crate::i18n::translate("search-pane-close"),
+							)
+							.clicked()
+							{
+								ui.close();
+							}
+							ui.with_layout(
+								egui::Layout::left_to_right(egui::Align::Center),
+								|ui| {
+									ui.add(
+										egui::Label::new(
+											design::semibold(ui, name, 16.0)
+												.color(colors.text_strong),
+										)
+										.wrap(),
+									);
+								},
+							);
+						});
+					});
 					if custom.is_some() {
 						ui.label(crate::i18n::translate("emoji-details-show-a-custom-emoji"));
 						if let Some((guild, _)) = source {
@@ -161,6 +181,17 @@ pub(crate) fn show(
 					}
 				});
 			});
+			ui.add_space(6.0);
+			ui.separator();
+			if design::secondary_button(
+				ui,
+				&crate::i18n::translate("emoji-details-show-copy-emoji"),
+			)
+			.clicked()
+			{
+				ui.ctx().copy_text(text.to_owned());
+				ui.close();
+			}
 		});
 	response.context_menu(|ui| {
 		if ui

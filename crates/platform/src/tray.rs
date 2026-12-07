@@ -614,12 +614,10 @@ mod native {
 				// SAFETY: Rc makes Tray !Send; only restore our hook if it is still atop the chain.
 				unsafe {
 					let hwnd = self.state.icon.hWnd;
-					if GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == callback as *const () as isize
-						&& SetWindowLongPtrW(
-							hwnd,
-							GWLP_WNDPROC,
-							self.state.previous.unwrap() as *const () as isize,
-						) != 0
+					if let Some(previous) = self.state.previous
+						&& GetWindowLongPtrW(hwnd, GWLP_WNDPROC) == callback as *const () as isize
+						&& SetWindowLongPtrW(hwnd, GWLP_WNDPROC, previous as *const () as isize)
+							!= 0
 					{
 						self.state.hooked.set(false);
 						let _ = RemovePropW(hwnd, w!("MashCord.TrayState"));
@@ -655,6 +653,13 @@ mod native {
 		) -> Option<HICON> {
 			let base_x = ((cell % 8) * 64) as u32;
 			let base_y = ((cell / 8) * 64) as u32;
+			if base_x.checked_add(64).is_none_or(|end| end > atlas.width())
+				|| base_y
+					.checked_add(64)
+					.is_none_or(|end| end > atlas.height())
+			{
+				return None;
+			}
 			let mut bgra = [0u8; ICON_SIZE * ICON_SIZE * 4];
 
 			for dy in 0..ICON_SIZE {
@@ -708,8 +713,20 @@ mod native {
 		};
 		use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
 
-		let mask_stride = width.div_ceil(32) * 4;
-		let mask_bytes = vec![0u8; (mask_stride * height) as usize];
+		if width == 0
+			|| height == 0
+			|| width > i32::MAX as u32
+			|| height > i32::MAX as u32
+			|| (width as usize)
+				.checked_mul(height as usize)
+				.and_then(|px| px.checked_mul(4))
+				!= Some(bgra.len())
+		{
+			return None;
+		}
+		let mask_stride = width.div_ceil(32).checked_mul(4)?;
+		let mask_len = (mask_stride as usize).checked_mul(height as usize)?;
+		let mask_bytes = vec![0u8; mask_len];
 		// SAFETY: mask_bytes has valid stride and length for width * height monochrome bitmap.
 		let mask = unsafe {
 			CreateBitmap(
@@ -748,11 +765,14 @@ mod native {
 				}
 			};
 
-		if !bits.is_null() {
-			// SAFETY: bits points to a valid DIB buffer of width * height * 4 bytes.
-			unsafe {
-				std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast(), bgra.len());
-			}
+		if bits.is_null() {
+			let _ = unsafe { DeleteObject(mask.into()) };
+			let _ = unsafe { DeleteObject(color.into()) };
+			return None;
+		}
+		// SAFETY: bits points to a valid DIB buffer of width * height * 4 bytes, verified above.
+		unsafe {
+			std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast(), bgra.len());
 		}
 
 		let icon_info = ICONINFO {

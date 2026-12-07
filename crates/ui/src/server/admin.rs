@@ -41,6 +41,12 @@ enum Dialog {
 		name: String,
 		reason: String,
 	},
+	BanById {
+		user: Id,
+		delete_seconds: u32,
+		delete_label_key: &'static str,
+		reason: String,
+	},
 	Prune {
 		days: u8,
 		counted: Option<u8>,
@@ -71,6 +77,9 @@ pub(crate) struct Admin {
 impl Admin {
 	pub fn preparing(&self) -> bool {
 		self.preparing || self.uploading
+	}
+	pub fn overlay_open(&self) -> bool {
+		self.dialog.is_some()
 	}
 	pub fn has_changes(&self) -> bool {
 		self.preparing || !self.uploads.is_empty() || self.dialog_submitted || self.ban_submitted
@@ -165,18 +174,7 @@ impl Admin {
 			},
 		)
 	}
-	#[allow(clippy::too_many_arguments)]
-	pub fn show(
-		&mut self,
-		ui: &mut egui::Ui,
-		state: &mut State,
-		guild: Id,
-		tab: AdminTab,
-		avatars: &mut Avatars,
-		profile: &mut crate::profiles::ProfileSession,
-		commands: &mut Vec<Command>,
-	) {
-		ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+	pub fn sync(&mut self, state: &mut State, guild: Id, commands: &mut Vec<Command>) {
 		if self.submitted_upload && !state.server_admin.pending {
 			self.submitted_upload = false;
 			if state.server_admin.error.is_none() {
@@ -233,6 +231,20 @@ impl Admin {
 				self.uploading = false;
 			}
 		}
+	}
+	#[allow(clippy::too_many_arguments)]
+	pub fn show(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		guild: Id,
+		tab: AdminTab,
+		avatars: &mut Avatars,
+		profile: &mut crate::profiles::ProfileSession,
+		commands: &mut Vec<Command>,
+	) {
+		ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+		self.sync(state, guild, commands);
 		match tab {
 			AdminTab::Members => {
 				design::page_header(
@@ -359,9 +371,8 @@ impl Admin {
 		ui.add_enabled_ui(!state.server_admin.needs_refresh, |ui| match tab {
 			AdminTab::Members => self.members(ui, state, guild, avatars, profile, commands),
 			AdminTab::Emoji => self.emojis(ui, state, guild, avatars, profile),
-			AdminTab::Bans => self.bans(ui, state, guild, avatars, profile, commands),
+			AdminTab::Bans => self.bans(ui, state, guild, avatars, profile),
 		});
-		self.dialog(ui.ctx(), state, guild, commands);
 	}
 	fn bans(
 		&mut self,
@@ -370,7 +381,6 @@ impl Admin {
 		guild: Id,
 		avatars: &mut Avatars,
 		profile: &mut crate::profiles::ProfileSession,
-		commands: &mut Vec<Command>,
 	) {
 		let colors = design::palette(ui);
 		// Inline Ban User by ID form with BetterBanReasons presets.
@@ -430,20 +440,13 @@ impl Admin {
 					.inner
 					.clicked() && let Some(user) = parsed_id
 				{
-					let reason = (!self.ban_reason.trim().is_empty())
-						.then(|| self.ban_reason.trim().to_owned());
-					if let Some(command) = state.request_server_admin(
-						guild,
-						Action::BanById {
-							user,
-							delete_seconds: selected_history.0,
-							reason,
-						},
-					) {
-						commands.push(command);
-						self.ban_submitted = true;
-						self.error = None;
-					}
+					self.dialog = Some(Dialog::BanById {
+						user,
+						delete_seconds: selected_history.0,
+						delete_label_key: selected_history.1,
+						reason: self.ban_reason.trim().to_owned(),
+					});
+					self.error = None;
 				}
 				if !self.ban_user_id.trim().is_empty() && parsed_id.is_none() {
 					ui.label(
@@ -464,15 +467,31 @@ impl Admin {
 			.show(ui, |ui| {
 				ui.horizontal(|ui| {
 					icons::inline(ui, icons::Icon::Search, 14.0, colors.muted);
+					let clear_pad = if self.ban_search.is_empty() {
+						0.0
+					} else {
+						24.0
+					};
 					ui.add(
 						egui::TextEdit::singleline(&mut self.ban_search)
 							.align(egui::Align2::LEFT_CENTER)
 							.frame(egui::Frame::NONE)
 							.font(egui::FontId::proportional(13.0))
 							.hint_text("Search banned users by username, ID, or reason...")
-							.desired_width(search_width)
+							.desired_width((search_width - clear_pad).max(100.0))
 							.char_limit(100),
 					);
+					if !self.ban_search.is_empty()
+						&& icons::button(
+							ui,
+							icons::Icon::Close,
+							18.0,
+							&crate::i18n::translate("friends-search-clear-search"),
+						)
+						.clicked()
+					{
+						self.ban_search.clear();
+					}
 				});
 			});
 		ui.add_space(10.0);
@@ -878,6 +897,11 @@ impl Admin {
 				.show(ui, |ui| {
 					ui.horizontal(|ui| {
 						icons::inline(ui, icons::Icon::Search, 14.0, colors.muted);
+						let clear_pad = if self.query.search.is_empty() {
+							0.0
+						} else {
+							24.0
+						};
 						if ui
 							.add(
 								egui::TextEdit::singleline(&mut self.query.search)
@@ -887,13 +911,26 @@ impl Admin {
 									.hint_text(crate::i18n::translate(
 										"server-admin-members-search-by-username-or-id",
 									))
-									.desired_width(search_width)
+									.desired_width((search_width - clear_pad).max(80.0))
 									.char_limit(100),
 							)
 							.changed()
 						{
 							self.query.after = None;
 							self.query_changed = Some(ui.input(|input| input.time));
+						}
+						if !self.query.search.is_empty()
+							&& icons::button(
+								ui,
+								icons::Icon::Close,
+								18.0,
+								&crate::i18n::translate("friends-search-clear-search"),
+							)
+							.clicked()
+						{
+							self.query.search.clear();
+							self.query.after = None;
+							self.query_changed = Some(0.0);
 						}
 					});
 				});
@@ -1413,7 +1450,7 @@ impl Admin {
 			}
 		}
 	}
-	fn dialog(
+	pub fn overlays(
 		&mut self,
 		ctx: &egui::Context,
 		state: &mut State,
@@ -1425,6 +1462,7 @@ impl Admin {
 		};
 		let mut close = false;
 		let mut action = None;
+		let mut submit_enter = false;
 		let ready = !state.server_admin.pending && !state.server_admin.needs_refresh;
 		let (title, subtitle) = match &*dialog {
 			Dialog::Rename { .. } => (
@@ -1447,6 +1485,11 @@ impl Admin {
 				format!("Unban {name}?"),
 				"This user will be able to rejoin the server with a new invite.".to_owned(),
 			),
+			Dialog::BanById { user, .. } => (
+				format!("Ban user {user}?"),
+				"This user will be banned from this server and unable to rejoin until unbanned."
+					.to_owned(),
+			),
 			Dialog::Prune { .. } => (
 				"Prune members".to_owned(),
 				"Removes inactive members who hold no additional roles.".to_owned(),
@@ -1454,7 +1497,10 @@ impl Admin {
 		};
 		let destructive = matches!(
 			&*dialog,
-			Dialog::Delete { .. } | Dialog::Kick { .. } | Dialog::Prune { .. }
+			Dialog::Delete { .. }
+				| Dialog::Kick { .. }
+				| Dialog::BanById { .. }
+				| Dialog::Prune { .. }
 		);
 		let mut builder = crate::dialog::Dialog::new("server-admin-confirmation", title)
 			.subtitle(subtitle)
@@ -1468,18 +1514,51 @@ impl Admin {
 				match dialog {
 					Dialog::Rename { name, .. } => {
 						let label = crate::dialog::label(ui, "server-admin-dialog-emoji-name");
-						crate::dialog::input(
+						let input = crate::dialog::input(
 							ui,
 							egui::TextEdit::singleline(name)
 								.align(egui::Align2::LEFT_CENTER)
 								.char_limit(32),
 						)
 						.labelled_by(label.id);
+						if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+							submit_enter = true;
+						}
+						if !model::server_admin::valid_emoji_name(name) {
+							crate::dialog::notice(
+								ui,
+								crate::dialog::Level::Error,
+								"server-admin-emojis-emoji-names-must-use-232-letters-numbers-or-underscores",
+							);
+						}
 					}
 					Dialog::Delete { .. } | Dialog::Kick { .. } => {}
+					Dialog::BanById {
+						delete_label_key,
+						reason,
+						..
+					} => {
+						let colors = design::palette(ui);
+						ui.label(
+							RichText::new(format!(
+								"{}: {}",
+								crate::i18n::translate("moderation-delete-history"),
+								crate::i18n::translate(delete_label_key)
+							))
+							.size(13.0)
+							.color(colors.text),
+						);
+						if !reason.is_empty() {
+							ui.label(
+								RichText::new(format!("Reason: {reason}"))
+									.size(13.0)
+									.color(colors.muted),
+							);
+						}
+					}
 					Dialog::Unban { reason, .. } => {
 						let label = crate::dialog::label(ui, "Audit log reason (optional)");
-						crate::dialog::input(
+						let input = crate::dialog::input(
 							ui,
 							egui::TextEdit::singleline(reason)
 								.align(egui::Align2::LEFT_CENTER)
@@ -1488,10 +1567,13 @@ impl Admin {
 						)
 						.labelled_by(label.id);
 						crate::moderation::sanitize_ban_reason(reason);
+						if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+							submit_enter = true;
+						}
 					}
 					Dialog::Nickname { name, .. } => {
 						let label = crate::dialog::label(ui, "server-admin-dialog-nickname");
-						crate::dialog::input(
+						let input = crate::dialog::input(
 							ui,
 							egui::TextEdit::singleline(name)
 								.align(egui::Align2::LEFT_CENTER)
@@ -1501,6 +1583,9 @@ impl Admin {
 								.char_limit(32),
 						)
 						.labelled_by(label.id);
+						if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+							submit_enter = true;
+						}
 						crate::dialog::hint(
 							ui,
 							"server-admin-dialog-leave-blank-to-use-their-username",
@@ -1550,21 +1635,19 @@ impl Admin {
 				};
 				match dialog {
 					Dialog::Rename { id, name } => {
-						ui.add_enabled_ui(
-							ready
-								&& state.can_edit_guild_emoji(guild, *id)
-								&& model::server_admin::valid_emoji_name(name),
-							|ui| {
-								if crate::dialog::action(ui, "server-admin-dialog-save", kind)
-									.clicked()
-								{
-									action = Some(Action::RenameEmoji {
-										id: *id,
-										name: name.clone(),
-									});
-								}
-							},
-						);
+						let can_save = ready
+							&& state.can_edit_guild_emoji(guild, *id)
+							&& model::server_admin::valid_emoji_name(name);
+						ui.add_enabled_ui(can_save, |ui| {
+							if crate::dialog::action(ui, "server-admin-dialog-save", kind).clicked()
+								|| (can_save && submit_enter)
+							{
+								action = Some(Action::RenameEmoji {
+									id: *id,
+									name: name.clone(),
+								});
+							}
+						});
 					}
 					Dialog::Delete { id, .. } => {
 						ui.add_enabled_ui(ready && state.can_edit_guild_emoji(guild, *id), |ui| {
@@ -1576,21 +1659,19 @@ impl Admin {
 						});
 					}
 					Dialog::Nickname { user, name } => {
-						ui.add_enabled_ui(
-							ready
-								&& state.can_edit_guild_nickname(guild, *user)
-								&& !name.chars().any(char::is_control),
-							|ui| {
-								if crate::dialog::action(ui, "server-admin-dialog-save", kind)
-									.clicked()
-								{
-									action = Some(Action::SetNickname {
-										user: *user,
-										nick: name.clone(),
-									});
-								}
-							},
-						);
+						let can_save = ready
+							&& state.can_edit_guild_nickname(guild, *user)
+							&& !name.chars().any(char::is_control);
+						ui.add_enabled_ui(can_save, |ui| {
+							if crate::dialog::action(ui, "server-admin-dialog-save", kind).clicked()
+								|| (can_save && submit_enter)
+							{
+								action = Some(Action::SetNickname {
+									user: *user,
+									nick: name.clone(),
+								});
+							}
+						});
 					}
 					Dialog::Kick { user, .. } => {
 						ui.add_enabled_ui(
@@ -1609,18 +1690,35 @@ impl Admin {
 						);
 					}
 					Dialog::Unban { user, reason, .. } => {
-						ui.add_enabled_ui(
-							ready && state.can_unban_guild_member(guild, *user),
-							|ui| {
-								if crate::dialog::action(ui, "Unban", kind).clicked() {
-									action = Some(Action::Unban {
-										user: *user,
-										reason: (!reason.trim().is_empty())
-											.then(|| reason.trim().to_owned()),
-									});
-								}
-							},
-						);
+						let can_unban = ready && state.can_unban_guild_member(guild, *user);
+						ui.add_enabled_ui(can_unban, |ui| {
+							if crate::dialog::action(ui, "Unban", kind).clicked()
+								|| (can_unban && submit_enter)
+							{
+								action = Some(Action::Unban {
+									user: *user,
+									reason: (!reason.trim().is_empty())
+										.then(|| reason.trim().to_owned()),
+								});
+							}
+						});
+					}
+					Dialog::BanById {
+						user,
+						delete_seconds,
+						reason,
+						..
+					} => {
+						let can_ban = ready && state.can_ban_by_id(guild, *user);
+						ui.add_enabled_ui(can_ban, |ui| {
+							if crate::dialog::action(ui, "Ban User", kind).clicked() {
+								action = Some(Action::BanById {
+									user: *user,
+									delete_seconds: *delete_seconds,
+									reason: (!reason.is_empty()).then(|| reason.clone()),
+								});
+							}
+						});
 					}
 					Dialog::Prune { days, counted } => {
 						let previewed = *counted == Some(*days)
@@ -1675,6 +1773,9 @@ impl Admin {
 		if let Some(action) = action
 			&& let Some(command) = state.request_server_admin(guild, action)
 		{
+			if matches!(self.dialog, Some(Dialog::BanById { .. })) {
+				self.ban_submitted = true;
+			}
 			commands.push(command);
 			self.dialog_submitted = true;
 		}

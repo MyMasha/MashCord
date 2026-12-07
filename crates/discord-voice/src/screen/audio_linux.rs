@@ -512,6 +512,7 @@ impl Capture {
 			prebuf: u32::MAX,
 			minreq: u32::MAX,
 		};
+		let monitor = capture.input.monitor.as_ref().ok_or(UNAVAILABLE)?.as_ptr();
 		// Pulse requires the sink's monitor source before it can isolate one sink input.
 		// DONT_MOVE forbids policy/device fallback to a microphone or another monitor.
 		// SAFETY: valid unconnected stream. Set monitor BEFORE connecting; failure returns
@@ -520,7 +521,7 @@ impl Capture {
 			if pulse::pa_stream_set_monitor_stream(stream, capture.input.index) < 0
 				|| pulse::pa_stream_connect_record(
 					stream,
-					capture.input.monitor.as_ref().unwrap().as_ptr(),
+					monitor,
 					&attr,
 					pulse::PA_STREAM_DONT_MOVE | pulse::PA_STREAM_ADJUST_LATENCY,
 				) < 0

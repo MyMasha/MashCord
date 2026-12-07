@@ -178,6 +178,7 @@ impl MessagingUi {
 						.clicked()
 					{
 						nav.jump = Some(tab);
+						nav.active = tab;
 					}
 				}
 			});

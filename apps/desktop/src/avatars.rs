@@ -550,9 +550,18 @@ impl AvatarWorker {
 	pub fn usage(&self) -> Option<Usage> {
 		*self.usage.borrow()
 	}
+	pub fn try_request(&self, key: String) -> Result<(), String> {
+		if ui::emoji::bundled_svg(&key).is_some() || (!self.bundled_only && cdn_url(&key).is_some())
+		{
+			self.requests
+				.try_send(key)
+				.map_err(|error| error.into_inner())
+		} else {
+			Err(key)
+		}
+	}
 	pub fn request(&self, key: String) -> bool {
-		(ui::emoji::bundled_svg(&key).is_some() || (!self.bundled_only && cdn_url(&key).is_some()))
-			&& self.requests.try_send(key).is_ok()
+		self.try_request(key).is_ok()
 	}
 	pub fn poll(&mut self) -> Option<AvatarResult> {
 		let result = self.results.try_recv().ok()?;
@@ -1467,15 +1476,9 @@ fn rasterize_emoji(source: &[u8], edge: u32) -> Option<egui::ColorImage> {
 	let scale = (edge as f32 - padding * 2.0) / tree.size().width().max(tree.size().height());
 	let transform = resvg::tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, padding, padding);
 	resvg::render(&tree, transform, &mut pixels.as_mut());
-	Some(egui::ColorImage::new(
+	Some(egui::ColorImage::from_rgba_premultiplied(
 		[edge as usize, edge as usize],
-		pixels
-			.data()
-			.as_chunks::<4>()
-			.0
-			.iter()
-			.map(|p| egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
-			.collect(),
+		pixels.data(),
 	))
 }
 
@@ -1675,8 +1678,10 @@ async fn decode_blocking(
 		let preview = std::sync::Mutex::new(None);
 		let post = |image: &egui::ColorImage| {
 			// Keep the opening frame if decoding the rest fails, without opening the clip again.
-			if is_isobmff(&bytes) {
-				*preview.lock().expect("preview decode owns its mutex") = Some(image.clone());
+			if is_isobmff(&bytes)
+				&& let Ok(mut slot) = preview.lock()
+			{
+				*slot = Some(image.clone());
 			}
 			if let Some(results) = &early {
 				results.preview(AvatarResult {

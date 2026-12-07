@@ -1138,7 +1138,11 @@ fn lookup_member_roles_and_nick(state: &State, guild: Id, user: Id) -> (Vec<Id>,
 		}
 	}
 	for msg in state.timeline.iter().rev() {
-		if msg.author.id == user && (!msg.author_roles.is_empty() || msg.author_nick.is_some()) {
+		if !msg.author.webhook
+			&& msg.author.id == user
+			&& state.channel(msg.channel).and_then(|c| c.guild) == Some(guild)
+			&& (!msg.author_roles.is_empty() || msg.author_nick.is_some())
+		{
 			return (msg.author_roles.clone(), msg.author_nick.clone());
 		}
 	}
@@ -1667,7 +1671,9 @@ fn show_raw_json_modal(
 						for (start, end, token) in
 							highlight::tokenize(highlight::Language::Json, json)
 						{
-							let slice = &json[start as usize..end as usize];
+							let Some(slice) = json.get(start as usize..end as usize) else {
+								continue;
+							};
 							job.append(
 								slice,
 								0.0,
@@ -1727,6 +1733,9 @@ fn show_permissions_modal(
 	let total_count = decoded.len();
 	let bits_str = current.bits.to_string();
 
+	let filter_id = egui::Id::unique("inspect-permissions-filter");
+	let mut filter = ctx.data(|data| data.get_temp::<usize>(filter_id).unwrap_or(0));
+
 	let mut keep_open = true;
 	let response = dialog::Dialog::new("inspect-permissions", title)
 		.subtitle(subtitle)
@@ -1735,20 +1744,31 @@ fn show_permissions_modal(
 		.show(ctx, |d| {
 			if targets.len() > 1 {
 				d.content(|ui| {
-					ui.horizontal_wrapped(|ui| {
-						ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-						for (idx, target) in targets.iter().enumerate() {
-							let active = idx == *selected;
-							let kind = if active {
-								design::ButtonKind::Primary
-							} else {
-								design::ButtonKind::Outline
-							};
-							if design::button(ui, &target.label, kind).clicked() {
-								*selected = idx;
+					let mut render_targets = |ui: &mut egui::Ui| {
+						ui.horizontal_wrapped(|ui| {
+							ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+							for (idx, target) in targets.iter().enumerate() {
+								let active = idx == *selected;
+								let kind = if active {
+									design::ButtonKind::Primary
+								} else {
+									design::ButtonKind::Outline
+								};
+								if design::button(ui, &target.label, kind).clicked() {
+									*selected = idx;
+								}
 							}
-						}
-					});
+						});
+					};
+					if targets.len() > 6 {
+						egui::ScrollArea::vertical()
+							.id_salt("inspect-perm-targets")
+							.max_height(88.0)
+							.auto_shrink([false, true])
+							.show(ui, render_targets);
+					} else {
+						render_targets(ui);
+					}
 				});
 			}
 			d.content(|ui| {
@@ -1771,10 +1791,30 @@ fn show_permissions_modal(
 				if let Some(note) = &current.note {
 					ui.label(RichText::new(note).size(12.0).color(colors.muted));
 				}
+				ui.add_space(6.0);
+				if let Some(next) = design::segmented(ui, &["All", "Allowed", "Denied"], filter) {
+					filter = next;
+				}
 			});
 			d.scroll(220.0, |ui| {
 				let colors = design::palette(ui);
+				let mut any_shown = false;
 				for group in PermissionGroup::ALL {
+					let matching: Vec<&DecodedPermission> = decoded
+						.iter()
+						.filter(|p| {
+							p.group == group
+								&& match filter {
+									1 => p.allowed,
+									2 => !p.allowed,
+									_ => true,
+								}
+						})
+						.collect();
+					if matching.is_empty() {
+						continue;
+					}
+					any_shown = true;
 					ui.add_space(4.0);
 					ui.label(design::semibold(ui, group.label(), 13.5).color(colors.text_strong));
 					ui.add_space(2.0);
@@ -1785,7 +1825,7 @@ fn show_permissions_modal(
 						.inner_margin(egui::Margin::symmetric(10, 6))
 						.show(ui, |ui| {
 							ui.set_width(ui.available_width());
-							for perm in decoded.iter().filter(|p| p.group == group) {
+							for perm in matching {
 								ui.horizontal(|ui| {
 									ui.label(
 										RichText::new(perm.name).size(13.0).color(colors.text),
@@ -1818,6 +1858,17 @@ fn show_permissions_modal(
 							}
 						});
 				}
+				if !any_shown {
+					let message = if filter == 1 {
+						"No permissions are allowed for this target."
+					} else {
+						"No permissions are denied for this target."
+					};
+					design::hint(ui, message);
+					if design::text_action(ui, "Show all").clicked() {
+						filter = 0;
+					}
+				}
 			});
 			d.footer(|ui| {
 				if dialog::action(ui, "Close", dialog::Action::Neutral).clicked() {
@@ -1833,7 +1884,15 @@ fn show_permissions_modal(
 				}
 			});
 		});
-	keep_open && !response.close
+	let open = keep_open && !response.close;
+	ctx.data_mut(|data| {
+		if open {
+			data.insert_temp(filter_id, filter);
+		} else {
+			data.remove_temp::<usize>(filter_id);
+		}
+	});
+	open
 }
 
 fn show_server_info_modal(ctx: &egui::Context, info: &ServerInfoSnapshot) -> bool {
@@ -2171,5 +2230,58 @@ mod tests {
 			esc_out.drop_without_applying_deltas();
 			assert!(!after_escape, "Escape must dismiss InspectModal");
 		}
+	}
+
+	#[test]
+	fn raw_user_modal_does_not_leak_cross_guild_timeline_roles_or_nick() {
+		let mut state = test_support::demo_state();
+		let guild_a = Id(10);
+		let guild_b = Id(99_999);
+		let user = state
+			.timeline
+			.iter()
+			.find(|msg| {
+				state.channel(msg.channel).and_then(|c| c.guild) == Some(guild_a)
+					&& state
+						.user
+						.as_ref()
+						.is_none_or(|own| own.id != msg.author.id)
+			})
+			.expect("demo Guild A timeline message from another user")
+			.author
+			.clone();
+		assert!(
+			state
+				.timeline
+				.apply_author_membership(user.id, &[Id(777_001)], Some("GuildANick")),
+			"timeline message should accept Guild A author membership"
+		);
+		state.members = None;
+
+		let InspectModal::RawJson {
+			json: guild_b_json, ..
+		} = raw_user_modal(&user, &state, Some(guild_b))
+		else {
+			panic!("expected RawJson modal for Guild B");
+		};
+		assert!(
+			!guild_b_json.contains("GuildANick"),
+			"inspecting a user in Guild B must not leak Guild A timeline author_nick: {guild_b_json}"
+		);
+		assert!(
+			!guild_b_json.contains("777001"),
+			"inspecting a user in Guild B must not leak Guild A timeline author_roles: {guild_b_json}"
+		);
+
+		let InspectModal::RawJson {
+			json: guild_a_json, ..
+		} = raw_user_modal(&user, &state, Some(guild_a))
+		else {
+			panic!("expected RawJson modal for Guild A");
+		};
+		assert!(
+			guild_a_json.contains("GuildANick") && guild_a_json.contains("777001"),
+			"inspecting a user in Guild A should retain Guild A timeline nick and roles: {guild_a_json}"
+		);
 	}
 }

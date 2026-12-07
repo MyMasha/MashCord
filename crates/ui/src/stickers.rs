@@ -270,8 +270,14 @@ impl Browser {
 								break;
 							}
 						}
-						if results == 0 && !query.is_empty() {
-							ui.label(crate::i18n::translate("stickers-show-no-stickers-found"));
+						if results == 0 && !state.stickers.loading && state.stickers.error.is_none()
+						{
+							ui.label(
+								egui::RichText::new(crate::i18n::translate(
+									"stickers-show-no-stickers-found",
+								))
+								.color(colors.muted),
+							);
 						}
 						if state.stickers.loading {
 							pending_pack(ui, size, columns);

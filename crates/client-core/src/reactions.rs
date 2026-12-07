@@ -175,6 +175,10 @@ impl State {
 		}))
 	}
 	pub fn next_reaction_users_page(&mut self) -> Option<crate::Command> {
+		let channel = self.reactions.users.as_ref()?.channel;
+		if !self.is_online() || self.selected != Some(channel) || !self.can_read_history(channel) {
+			return None;
+		}
 		let details = self.reactions.users.as_mut()?;
 		if details.loading || details.exhausted || details.users.len() >= MAX_REACTION_USERS {
 			return None;
@@ -245,13 +249,13 @@ impl State {
 		if let Some(preview) = preview {
 			self.reactions.preview = Some(preview);
 		}
-		self.revision += 1;
+		self.revision = self.revision.wrapping_add(1);
 		Ok(())
 	}
 	pub fn refresh_reactions(&mut self, message: Id) {
 		if self.queue_reaction_read(message) {
 			let _ = self.timeline.set_reactions(message, None);
-			self.revision += 1;
+			self.revision = self.revision.wrapping_add(1);
 		}
 	}
 	pub(super) fn queue_reaction_read(&mut self, message: Id) -> bool {
@@ -386,7 +390,7 @@ impl State {
 		after.retain(|r| r.count > 0);
 		self.reactions.cancel_read();
 		self.reactions.preview = Some((message, before, after));
-		self.revision += 1;
+		self.revision = self.revision.wrapping_add(1);
 		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
 		let request = self.reactions.sequence;
 		self.reactions.writing = Some((message, request));
@@ -530,7 +534,7 @@ impl State {
 						{
 							self.timeline.set_reactions(message, Some(before))?;
 						}
-						self.revision += 1;
+						self.revision = self.revision.wrapping_add(1);
 						self.status = failure.label();
 						if failure.ends_session() {
 							self.fail(failure);
@@ -545,16 +549,25 @@ impl State {
 				request,
 				result,
 			} => {
+				let matches = self.reactions.users.as_ref().is_some_and(|details| {
+					details.channel == channel
+						&& details.message == message
+						&& details.emoji.same(&emoji)
+						&& details.request == request
+				});
+				if !matches {
+					return Ok(());
+				}
+				if !self.is_online()
+					|| self.selected != Some(channel)
+					|| !self.can_read_history(channel)
+				{
+					self.reactions.users = None;
+					return Ok(());
+				}
 				let Some(details) = &mut self.reactions.users else {
 					return Ok(());
 				};
-				if details.channel != channel
-					|| details.message != message
-					|| !details.emoji.same(&emoji)
-					|| details.request != request
-				{
-					return Ok(());
-				}
 				details.loading = false;
 				match result {
 					Ok(users) => {
@@ -1555,5 +1568,124 @@ mod tests {
 			state.read_marker(Id(10)).flatten().is_none(),
 			"A late success cannot record a revoked read marker"
 		);
+	}
+
+	#[test]
+	fn next_reaction_users_page_stops_after_open_home_and_permission_loss() {
+		let emoji = ReactionEmoji {
+			id: None,
+			name: Some("👍".into()),
+		};
+		let user = |id| User {
+			primary_guild: None,
+			cosmetics: None,
+			id: Id(id),
+			name: format!("User {id}"),
+			avatar: None,
+			discriminator: 0,
+			kind: Default::default(),
+			webhook: false,
+		};
+		let mut state = State {
+			selected: Some(Id(10)),
+			user: Some(user(2)),
+			guilds: vec![model::Guild {
+				banner: None,
+				default_message_notifications: None,
+				stickers: None,
+				emojis: None,
+				id: Id(1),
+				name: "Synthetic".into(),
+				icon: None,
+			}],
+			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
+				nsfw: false,
+				id: Id(10),
+				guild: Some(Id(1)),
+				parent_id: None,
+				kind: 0,
+				name: "general".into(),
+				position: 0,
+				recipients: vec![],
+				last_message: None,
+				icon: None,
+				member_list_id: None,
+				tags: None,
+				message_count: None,
+			}],
+			gateway_connected: true,
+			auth: AuthState::Authenticated,
+			freshness: Freshness::Fresh,
+			..State::default()
+		};
+		state
+			.permissions
+			.replace(p::Snapshot {
+				guilds: vec![p::Guild {
+					id: Id(1),
+					owner: Some(Id(99)),
+					roles: Some(vec![p::Role {
+						id: Id(1),
+						name: "@everyone".into(),
+						bits: p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY,
+						color: 0,
+						secondary_color: None,
+						tertiary_color: None,
+						position: 0,
+						hoist: false,
+						managed: false,
+					}]),
+					member: Some(p::Member {
+						roles: vec![],
+						timeout_until: None,
+					}),
+				}],
+				channels: vec![p::Channel {
+					id: Id(10),
+					guild: Id(1),
+					overwrites: Some(vec![]),
+				}],
+			})
+			.unwrap();
+		let mut message = crate::tests::message(50);
+		message.channel = Id(10);
+		message.reactions = Some(vec![Reaction {
+			emoji: emoji.clone(),
+			count: 101,
+			me: false,
+			me_burst: false,
+		}]);
+		state.timeline.insert(message, false, false).unwrap();
+		let Some(crate::Command::Reactions(Command::Users { request, .. })) =
+			state.request_reaction_users(Id(50), emoji.clone(), true)
+		else {
+			panic!("expected reaction users request");
+		};
+		state
+			.apply_reactions(Event::Users {
+				channel: Id(10),
+				message: Id(50),
+				emoji,
+				request,
+				result: Ok((1..=REACTION_USER_PAGE as u64).map(user).collect()),
+			})
+			.unwrap();
+		state.open_home();
+		state.apply(crate::Envelope {
+			generation: state.generation,
+			event: crate::Event::Permissions(crate::permissions::Event::Channel {
+				channel: Id(10),
+				guild: Some(Id(1)),
+				overwrites: model::Patch::Value(vec![p::Overwrite {
+					id: Id(1),
+					kind: 0,
+					allow: 0,
+					deny: p::VIEW_CHANNEL | p::READ_MESSAGE_HISTORY,
+				}]),
+			}),
+		});
+		assert!(state.next_reaction_users_page().is_none());
 	}
 }

@@ -13,6 +13,15 @@ pub const DEFAULT_HPF_CUTOFF_HZ: f32 = 75.0;
 /// Threshold below which filter state values are flushed to zero to prevent subnormal stalls.
 const DENORMAL_FLUSH: f32 = 1e-24;
 
+#[inline]
+fn sanitize_sample(sample: f32) -> f32 {
+	if sample.is_finite() {
+		sample.clamp(-1.0, 1.0)
+	} else {
+		0.0
+	}
+}
+
 /// 2nd-order Butterworth high-pass biquad filter (Direct Form II Transposed).
 ///
 /// Runs strictly allocation-free in `f32` with denormal flushing.
@@ -70,11 +79,7 @@ impl BiquadHighPass {
 	/// Processes a single sample in-place without heap allocation.
 	#[inline]
 	pub fn process_sample(&mut self, x: f32) -> f32 {
-		let x = if x.is_finite() {
-			x.clamp(-1.0, 1.0)
-		} else {
-			0.0
-		};
+		let x = sanitize_sample(x);
 		let y = self.b0 * x + self.z1;
 		let mut z1 = self.b1 * x - self.a1 * y + self.z2;
 		let mut z2 = self.b2 * x - self.a2 * y;
@@ -126,7 +131,7 @@ impl MonoResampler {
 			return Ok(Self {
 				input_rate,
 				inner: ResamplerBackend::Passthrough,
-				in_buf: Vec::with_capacity(FRAME_SAMPLES),
+				in_buf: vec![0.0; FRAME_SAMPLES],
 				in_len: 0,
 				out_scratch: Vec::new(),
 			});
@@ -206,27 +211,31 @@ impl MonoResampler {
 		mut on_frame: impl FnMut(&[f32; FRAME_SAMPLES]),
 	) -> Result<(), &'static str> {
 		if matches!(self.inner, ResamplerBackend::Passthrough) {
-			// Direct zero-copy fast path when already 48 kHz.
+			// Allocation-free sanitized passthrough when already at 48 kHz.
+			let mut frame = [0.0_f32; FRAME_SAMPLES];
 			while !input.is_empty() {
 				if self.in_len == 0 && input.len() >= FRAME_SAMPLES {
 					let (chunk, rest) = input.split_at(FRAME_SAMPLES);
-					let frame: &[f32; FRAME_SAMPLES] =
-						chunk.try_into().expect("exact 480-sample slice");
-					on_frame(frame);
+					for (dst, &src) in frame.iter_mut().zip(chunk) {
+						*dst = sanitize_sample(src);
+					}
+					on_frame(&frame);
 					input = rest;
 				} else {
-					if self.in_buf.len() < FRAME_SAMPLES {
-						self.in_buf.resize(FRAME_SAMPLES, 0.0);
-					}
 					let take = (FRAME_SAMPLES - self.in_len).min(input.len());
-					self.in_buf[self.in_len..self.in_len + take].copy_from_slice(&input[..take]);
+					for (dst, &src) in self.in_buf[self.in_len..self.in_len + take]
+						.iter_mut()
+						.zip(&input[..take])
+					{
+						*dst = sanitize_sample(src);
+					}
 					self.in_len += take;
 					input = &input[take..];
 					if self.in_len == FRAME_SAMPLES {
-						let frame: &[f32; FRAME_SAMPLES] = self.in_buf[..FRAME_SAMPLES]
+						let buffered: &[f32; FRAME_SAMPLES] = self.in_buf[..FRAME_SAMPLES]
 							.try_into()
-							.expect("exact 480-sample buffer");
-						on_frame(frame);
+							.map_err(|_| "Invalid passthrough buffer size")?;
+						on_frame(buffered);
 						self.in_len = 0;
 					}
 				}
@@ -238,7 +247,12 @@ impl MonoResampler {
 			let space = self.in_buf.len().saturating_sub(self.in_len);
 			let take = space.min(input.len());
 			if take > 0 {
-				self.in_buf[self.in_len..self.in_len + take].copy_from_slice(&input[..take]);
+				for (dst, &src) in self.in_buf[self.in_len..self.in_len + take]
+					.iter_mut()
+					.zip(&input[..take])
+				{
+					*dst = sanitize_sample(src);
+				}
 				self.in_len += take;
 				input = &input[take..];
 			}
@@ -267,6 +281,7 @@ impl MonoResampler {
 						.process_into_buffer(&in_adapter, &mut out_adapter, None)
 						.map_err(|_| "Sinc resampler failed")?,
 				};
+				let consumed = consumed.min(self.in_len);
 				if consumed > 0 {
 					let remaining = self.in_len - consumed;
 					self.in_buf.copy_within(consumed..self.in_len, 0);
@@ -275,7 +290,7 @@ impl MonoResampler {
 				if produced >= FRAME_SAMPLES {
 					let frame: &[f32; FRAME_SAMPLES] = self.out_scratch[..FRAME_SAMPLES]
 						.try_into()
-						.expect("exact 480-sample output");
+						.map_err(|_| "Invalid resampler output size")?;
 					on_frame(frame);
 				}
 				if consumed == 0 {
@@ -300,6 +315,43 @@ mod tests {
 			let mut filter = BiquadHighPass::new(SAMPLE_RATE, cutoff);
 			for sample in [0.5, -0.25, 0.75, 0.0] {
 				assert!(filter.process_sample(sample).is_finite());
+			}
+		}
+	}
+
+	#[test]
+	fn passthrough_48k_sanitizes_non_finite_and_out_of_range_samples() {
+		let mut resampler = MonoResampler::new(48_000).unwrap();
+		let mut dirty = [0.25_f32; FRAME_SAMPLES];
+		dirty[0] = f32::NAN;
+		dirty[1] = f32::INFINITY;
+		dirty[2] = f32::NEG_INFINITY;
+		dirty[3] = 10.0;
+		dirty[4] = -10.0;
+		dirty[250] = f32::NAN;
+		dirty[251] = f32::INFINITY;
+		dirty[252] = f32::NEG_INFINITY;
+		dirty[253] = 10.0;
+		dirty[254] = -10.0;
+
+		let mut emitted = Vec::new();
+		resampler
+			.push_and_drain(&dirty, |frame| emitted.push(*frame))
+			.unwrap();
+		resampler
+			.push_and_drain(&dirty[..200], |frame| emitted.push(*frame))
+			.unwrap();
+		resampler
+			.push_and_drain(&dirty[200..], |frame| emitted.push(*frame))
+			.unwrap();
+
+		assert_eq!(emitted.len(), 2);
+		for frame in &emitted {
+			for &s in frame {
+				assert!(
+					s.is_finite() && (-1.0..=1.0).contains(&s),
+					"passthrough emitted unsanitized sample {s}"
+				);
 			}
 		}
 	}

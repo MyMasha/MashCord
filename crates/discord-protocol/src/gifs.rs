@@ -85,6 +85,16 @@ fn truncated<'de, D: Deserializer<'de>, T: Deserialize<'de>, const N: usize>(
 	d.deserialize_seq(Truncated::<T, N>(std::marker::PhantomData))
 }
 
+fn truncate_trimmed_bytes(s: &str, max_bytes: usize) -> String {
+	let s = s.trim();
+	let end = if s.len() <= max_bytes {
+		s.len()
+	} else {
+		s.floor_char_boundary(max_bytes)
+	};
+	s[..end].to_owned()
+}
+
 fn into_gifs(gifs: Vec<GifDto>) -> Vec<Gif> {
 	let mut out: Vec<Gif> = Vec::with_capacity(gifs.len());
 	for gif in gifs {
@@ -102,12 +112,15 @@ fn into_gifs(gifs: Vec<GifDto>) -> Vec<Gif> {
 			.as_ref()
 			.filter(|src| src.ends_with(".webp") && model::valid_gif_preview(src))
 			.cloned();
-		let Some(preview) = tiny.or(webp).or(gif.preview) else {
+		let Some(preview) = tiny
+			.or(webp)
+			.or_else(|| gif.preview.filter(|src| model::valid_gif_preview(src)))
+		else {
 			continue;
 		};
 		let gif = Gif {
 			id: gif.id.into(),
-			title: gif.title.trim().chars().take(256).collect(),
+			title: truncate_trimmed_bytes(&gif.title, 256),
 			// Sharing the actual GIF lets the timeline play it without a provider video player.
 			url: gif
 				.gif_src
@@ -149,7 +162,7 @@ impl TrendingReply {
 		let mut categories: Vec<GifCategory> = Vec::with_capacity(self.categories.len());
 		for category in self.categories {
 			let category = GifCategory {
-				name: category.name.trim().chars().take(64).collect(),
+				name: truncate_trimmed_bytes(&category.name, 64),
 				// Unusable artwork leaves the flat tile rather than dropping the category.
 				preview: category.src.filter(|src| model::valid_gif_preview(src)),
 			};
@@ -286,5 +299,40 @@ mod tests {
 		);
 		// A clip is not a tile image; the WebP stays the preview.
 		assert_eq!(page.gifs[1].preview, "https://static.klipy.com/s/v.webp");
+	}
+
+	#[test]
+	fn multibyte_titles_and_category_names_truncate_to_model_byte_bounds() {
+		let title = "界".repeat(90);
+		let search = format!(
+			r#"[{{"id":"u1","title":"{title}","url":"https://klipy.com/gifs/u1","width":320,"height":240,"preview":"https://static.klipy.com/s/u1.gif"}}]"#
+		);
+		let page = crate::decode::<SearchReply>(search.as_bytes())
+			.unwrap()
+			.into_page()
+			.unwrap();
+		assert_eq!(page.gifs.len(), 1);
+		assert!(page.gifs[0].title.len() <= 256);
+
+		let category = "界".repeat(25);
+		let trending = format!(
+			r#"{{"categories":[{{"name":"{category}","src":"https://static.klipy.com/c/cat.gif"}}]}}"#
+		);
+		let page = crate::decode::<TrendingReply>(trending.as_bytes())
+			.unwrap()
+			.into_page()
+			.unwrap();
+		assert_eq!(page.categories.len(), 1);
+		assert!(page.categories[0].name.len() <= 64);
+	}
+
+	#[test]
+	fn search_reply_rejects_video_preview_fallback() {
+		let reply = r#"[{"id":"v1","url":"https://klipy.com/gifs/v1","width":320,"height":240,"preview":"https://static.klipy.com/s/v.mp4"}]"#;
+		let page = crate::decode::<SearchReply>(reply.as_bytes())
+			.unwrap()
+			.into_page()
+			.unwrap();
+		assert!(page.gifs.is_empty());
 	}
 }

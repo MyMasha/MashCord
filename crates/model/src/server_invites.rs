@@ -22,7 +22,7 @@ impl Invite {
 		size_of::<Self>()
 			+ self.code.capacity()
 			+ self.inviter.as_ref().map_or(0, User::heap_bytes)
-			+ self.channel_name.as_ref().map_or(0, String::capacity)
+			+ crate::validation::opt_str_capacity(&self.channel_name)
 			+ self
 				.roles
 				.as_ref()
@@ -31,19 +31,19 @@ impl Invite {
 	pub fn valid(&self) -> bool {
 		valid_code(&self.code)
 			&& self.bytes() <= 2048
-			&& self.channel.is_none_or(|id| id.0 != 0)
+			&& self.channel.is_none_or(Id::is_valid)
 			&& self
 				.roles
 				.as_ref()
-				.is_none_or(|roles| roles.len() <= 100 && roles.iter().all(|role| role.0 != 0))
+				.is_none_or(|roles| roles.len() <= 100 && roles.iter().all(|role| role.is_valid()))
 			&& self
 				.inviter
 				.as_ref()
-				.is_none_or(|user| user.id.0 != 0 && user.heap_bytes() <= 1024)
+				.is_none_or(|user| user.id.is_valid() && user.heap_bytes() <= 1024)
 			&& self
 				.channel_name
-				.as_ref()
-				.is_none_or(|value| value.len() <= 400 && !value.chars().any(char::is_control))
+				.as_deref()
+				.is_none_or(|value| crate::validation::valid_text_bytes(value, 400))
 			&& [self.created_at, self.expires_at].into_iter().all(|value| {
 				value.is_none_or(|value| (0..=253_402_300_799_999_999_999_i128).contains(&value))
 			})
@@ -64,7 +64,7 @@ impl Snapshot {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.items.iter().map(Invite::bytes).sum::<usize>()
-			+ self.items.capacity().saturating_sub(self.items.len()) * size_of::<Invite>()
+			+ crate::validation::vec_spare_bytes(&self.items)
 			+ self.features.capacity() * size_of::<String>()
 			+ self.features.iter().map(String::capacity).sum::<usize>()
 	}
@@ -103,19 +103,8 @@ impl Action {
 	}
 }
 pub fn valid_code(code: &str) -> bool {
-	!code.is_empty()
-		&& code.len() <= 100
-		&& code
-			.bytes()
-			.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+	crate::validation::valid_ascii_slug(code, 1, 100)
 }
 pub fn valid_features(features: &[String]) -> bool {
-	features.len() <= 256
-		&& features.iter().all(|feature| {
-			!feature.is_empty()
-				&& feature.len() <= 128
-				&& feature
-					.bytes()
-					.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-		})
+	crate::validation::valid_feature_list(features)
 }

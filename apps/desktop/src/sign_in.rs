@@ -9,12 +9,8 @@ pub(super) const SIGN_IN_HEADER_HEIGHT: f32 = if cfg!(target_os = "windows") {
 };
 
 impl Desktop {
-	pub(super) fn connect(&mut self, secret: SessionSecret, save: bool, ctx: &egui::Context) {
-		if self.presence_load_pending {
-			self.deferred_connect = Some((secret, save));
-			self.credential_status = "Connecting to Discord…";
-			return;
-		}
+	/// Stops in-flight pickers, staged uploads, voice media, and any saved-login read.
+	fn cancel_session_work(&mut self) {
 		self.role_icon.cancel();
 		self.role_icon_scope = None;
 		self.group_icon.cancel();
@@ -26,18 +22,36 @@ impl Desktop {
 		if let Some(store) = &mut self.store {
 			store.cancel_load();
 		}
+		self.uploads.cancel();
+		self.uploads.forget_parked();
+		self.voice.stop();
+		self.messaging.camera_test_requested = false;
+		self.messaging.camera_test_texture = None;
+	}
+	fn cancel_restore(&mut self) {
+		if let Some(store) = &mut self.store {
+			store.cancel_load();
+		}
+		self.deferred_connect = None;
+		self.switching = None;
+		self.connection = None;
+		self.pending_save = None;
+		self.pending_account_save = None;
+	}
+	pub(super) fn connect(&mut self, secret: SessionSecret, save: bool, ctx: &egui::Context) {
+		if self.presence_load_pending {
+			self.deferred_connect = Some((secret, save));
+			self.credential_status = "Connecting to Discord…";
+			return;
+		}
+		self.cancel_session_work();
 		self.credential_status = if save {
 			"Login will be saved after Discord connects"
 		} else {
 			"Connecting with the supplied session; saved login unchanged"
 		};
-		self.voice.stop();
-		self.messaging.camera_test_requested = false;
-		self.messaging.camera_test_texture = None;
 		self.state
 			.disconnect_voice("Discord login session changed; start a new call");
-		self.uploads.cancel();
-		self.uploads.forget_parked();
 		self.login = None;
 		self.deferred_connect = None;
 		self.rpc_invite_seen = 0;
@@ -101,27 +115,12 @@ impl Desktop {
 		self.notification_runtime.clear(&self.window);
 		self.messaging.image_share_requested = None;
 		let extension_logout = self.extensions.logout(ctx);
-		self.role_icon.cancel();
-		self.role_icon_scope = None;
-		self.group_icon.cancel();
-		self.create_server_icon.cancel();
-		self.profile_avatar.cancel();
-		self.server_icon.cancel();
-		self.emoji_upload.cancel();
-		self.sticker_upload.cancel();
+		self.cancel_session_work();
 		self.notifications.clear();
-		self.uploads.cancel();
-		self.uploads.forget_parked();
-		if let Some(store) = &mut self.store {
-			store.cancel_load();
-		}
 		self.downloads.cancel();
 		self.audio.stop();
 		self.video.stop();
 		self.video.cancel_posters();
-		self.voice.stop();
-		self.messaging.camera_test_requested = false;
-		self.messaging.camera_test_texture = None;
 		let was_demo = self.state.demo;
 		if intent.forgets() {
 			self.clear_avatars(ctx);
@@ -182,24 +181,9 @@ impl Desktop {
 		self.token_input = Zeroizing::new(String::new());
 		if !was_demo && intent.forgets() {
 			if let Some(store) = &self.store {
-				self.forgetting = store
-					.send
-					.try_send((
-						self.state.generation,
-						credentials::Request::NONE,
-						credentials::Operation::Forget,
-					))
-					.is_ok();
-				let account_ok = old_account.is_none_or(|account| {
-					store
-						.send
-						.try_send((
-							self.state.generation,
-							credentials::Request::NONE,
-							credentials::Operation::ForgetAccount(account),
-						))
-						.is_ok()
-				});
+				self.forgetting = store.forget(self.state.generation);
+				let account_ok = old_account
+					.is_none_or(|account| store.forget_account(self.state.generation, account));
 				self.credential_status = if self.forgetting && account_ok {
 					"Removing saved login…"
 				} else {
@@ -279,16 +263,10 @@ impl Desktop {
 		}
 		self.messaging.accounts.retain(|saved| saved.id != account);
 		self.account_presences.remove(&account);
-		let forgot_token = self.store.as_ref().is_some_and(|store| {
-			store
-				.send
-				.try_send((
-					self.state.generation,
-					credentials::Request::NONE,
-					credentials::Operation::ForgetAccount(account),
-				))
-				.is_ok()
-		});
+		let forgot_token = self
+			.store
+			.as_ref()
+			.is_some_and(|store| store.forget_account(self.state.generation, account));
 		if self.queue_cache_for(account, cache::Operation::Forget) {
 			self.credential_status = if forgot_token {
 				"Saved account removed from this device"
@@ -393,7 +371,7 @@ impl Desktop {
 				ui::design::window_drag(ui, ui.max_rect());
 				egui::Frame::NONE
 					.inner_margin(egui::Margin {
-						left: (16.0 + self.traffic_light_inset()) as i8,
+						left: (16.0 + self.traffic_light_inset()).clamp(0.0, i8::MAX as f32) as i8,
 						right: if ui::design::WINDOW_CONTROLS_WIDTH > 0.0 {
 							0
 						} else {
@@ -419,7 +397,10 @@ impl Desktop {
 							ui.with_layout(
 								egui::Layout::right_to_left(egui::Align::Center),
 								|ui| {
-									if !self.messaging.hide_title_bar {
+									if (ui::design::WINDOW_CONTROLS_WIDTH > 0.0
+										&& !self.messaging.hide_title_bar)
+										|| self.messaging.uses_custom_title_bar()
+									{
 										ui::design::window_controls(ui);
 									}
 								},
@@ -481,14 +462,7 @@ impl Desktop {
 							)
 							.clicked()
 							{
-								if let Some(store) = &mut self.store {
-									store.cancel_load();
-								}
-								self.deferred_connect = None;
-								self.switching = None;
-								self.connection = None;
-								self.pending_save = None;
-								self.pending_account_save = None;
+								self.cancel_restore();
 								self.state.auth = AuthState::Unauthenticated;
 								self.state.status = "Disconnected";
 								self.credential_status = "Saved-login restore cancelled";
@@ -665,11 +639,7 @@ impl Desktop {
 			})
 			.inner;
 		if button.clicked() && !self.fixture_only {
-			if let Some(store) = &mut self.store {
-				store.cancel_load();
-			}
-			self.deferred_connect = None;
-			self.switching = None;
+			self.cancel_restore();
 			self.credential_status = "Sign in through Discord; saved-login lookup stopped";
 			let wake = ctx.clone();
 			match platform::LoginView::open(self.window.clone(), move || wake.request_repaint()) {
@@ -756,7 +726,7 @@ impl Desktop {
 			.collect();
 		// Four rows fit without crowding the card; the rest scroll inside the list.
 		let rows = saved.len().min(4) as f32;
-		let height = rows * 54.0 + (rows - 1.0) * 8.0;
+		let height = rows * 54.0 + (rows - 1.0).max(0.0) * 8.0;
 		let mut chosen = None;
 		let mut forget = None;
 		egui::ScrollArea::vertical()
@@ -1014,15 +984,8 @@ impl Desktop {
 			.inner
 			.clicked()
 		{
-			if let Some(store) = &mut self.store {
-				store.cancel_load();
-			}
-			self.deferred_connect = None;
-			self.switching = None;
-			self.connection = None;
-			self.pending_save = None;
-			self.pending_account_save = None;
-			let generation = self.state.generation + 1;
+			self.cancel_restore();
+			let generation = self.state.generation.wrapping_add(1);
 			self.state = test_support::demo_state();
 			test_support::seed_demo_folder_mosaic(&mut self.state);
 			test_support::seed_access_marks(&mut self.state);

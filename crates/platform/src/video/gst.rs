@@ -424,10 +424,10 @@ fn bound_playback_scale(scale: &gst::Element, sink: &gst::Element) -> Result<(),
 			return gst::PadProbeReturn::Drop;
 		};
 		let mut caps = planar_caps();
-		let structure = caps
-			.make_mut()
-			.structure_mut(0)
-			.expect("one video structure");
+		let Some(structure) = caps.make_mut().structure_mut(0) else {
+			let _ = sink.post_message(gst::message::Error::new(gst::StreamError::Format, INVALID));
+			return gst::PadProbeReturn::Drop;
+		};
 		structure.set("width", width as i32);
 		structure.set("height", height as i32);
 		if sink.property::<Option<gst::Caps>>("caps").as_ref() != Some(&caps) {

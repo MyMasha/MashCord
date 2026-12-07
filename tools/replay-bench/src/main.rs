@@ -1,36 +1,73 @@
 use client_core::{Envelope, Event};
 use model::Id;
-use std::time::Instant;
+use std::{process::ExitCode, time::Instant};
 mod soak;
+
+pub(crate) fn dm_channel(id: Id, name: String, last_message: Option<Id>) -> model::Channel {
+	model::Channel {
+		user_limit: None,
+		slowmode: 0,
+		id,
+		guild: None,
+		parent_id: None,
+		kind: 1,
+		position: 0,
+		name,
+		recipients: vec![],
+		last_message,
+		member_list_id: None,
+		tags: None,
+		message_count: None,
+		icon: None,
+		nsfw: false,
+	}
+}
+
 /// Dispatch synthetic workloads; ACK mode isolates HTTP-result reduction from fixture preparation.
-fn main() {
-	if std::env::args().nth(1).as_deref() == Some("--soak") {
-		let seconds = std::env::args()
-			.nth(2)
-			.map_or(Ok(60), |value| value.parse::<u64>())
-			.expect("Soak seconds must be an integer from 1 to 3600");
-		assert!(
-			(1..=3600).contains(&seconds),
-			"Soak seconds must be from 1 to 3600"
-		);
-		soak::run(std::time::Duration::from_secs(seconds));
-		return;
-	}
-	if std::env::args().nth(1).as_deref() == Some("--navigation") {
-		navigation();
-		return;
-	}
-	if std::env::args().nth(1).as_deref() == Some("--wide-channels") {
-		wide_channels();
-		return;
-	}
-	if std::env::args().nth(1).as_deref() == Some("--ack-reconciliation") {
-		ack_reconciliation();
-		return;
+fn main() -> ExitCode {
+	let mut args = std::env::args().skip(1);
+	match args.next().as_deref() {
+		Some("--soak") => {
+			let seconds = match args.next() {
+				None => 60,
+				Some(value) => match value.parse::<u64>() {
+					Ok(seconds) if (1..=3600).contains(&seconds) => seconds,
+					_ => {
+						eprintln!("Soak seconds must be an integer from 1 to 3600");
+						return ExitCode::FAILURE;
+					}
+				},
+			};
+			if args.next().is_some() {
+				eprintln!("Unexpected extra arguments after --soak [1..=3600]");
+				return ExitCode::FAILURE;
+			}
+			soak::run(std::time::Duration::from_secs(seconds));
+			return ExitCode::SUCCESS;
+		}
+		Some("--navigation") if args.next().is_none() => {
+			navigation();
+			return ExitCode::SUCCESS;
+		}
+		Some("--wide-channels") if args.next().is_none() => {
+			wide_channels();
+			return ExitCode::SUCCESS;
+		}
+		Some("--ack-reconciliation") if args.next().is_none() => {
+			ack_reconciliation();
+			return ExitCode::SUCCESS;
+		}
+		None => {}
+		Some(flag) => {
+			eprintln!(
+				"Invalid arguments starting at {flag:?}\nUse replay-bench [--soak [1..=3600]|--navigation|--wide-channels|--ack-reconciliation]"
+			);
+			return ExitCode::FAILURE;
+		}
 	}
 	let start = Instant::now();
 	let mut state = test_support::demo_state();
-	let mut samples = Vec::new();
+	let mut samples = Vec::with_capacity(200);
 	for cycle in 0..200_u64 {
 		for id in 1..=500 {
 			state.apply(Envelope {
@@ -53,19 +90,21 @@ fn main() {
 	state.logout();
 	assert_eq!(state.timeline.bytes(), 0);
 	assert!(!state.has_unsent());
+	ExitCode::SUCCESS
 }
 
 fn wide_channels() {
 	let mut state = test_support::demo_state();
 	let target = state.channel(Id(20)).expect("demo conversation").clone();
-	state.channels = (0..20_000_u64)
+	let mut channels: Vec<_> = (0..20_000_u64)
 		.map(|index| {
 			let mut channel = target.clone();
 			channel.id = Id(100_000 + index);
 			channel
 		})
-		.chain(std::iter::once(target.clone()))
 		.collect();
+	channels.push(target);
+	state.channels = channels;
 	state.invalidate_navigation();
 	let start = Instant::now();
 	for id in 1..=10_000 {
@@ -90,23 +129,7 @@ fn navigation() {
 	let channels = [Id(20), Id(21), Id(22)];
 	state.channels = channels
 		.into_iter()
-		.map(|id| model::Channel {
-			user_limit: None,
-			slowmode: 0,
-			id,
-			guild: None,
-			parent_id: None,
-			kind: 1,
-			position: 0,
-			name: format!("Synthetic conversation {id}"),
-			recipients: vec![],
-			last_message: None,
-			member_list_id: None,
-			tags: None,
-			message_count: None,
-			icon: None,
-			nsfw: false,
-		})
+		.map(|id| dm_channel(id, format!("Synthetic conversation {id}"), None))
 		.collect();
 	state.selected = None;
 	state.timeline.clear();
@@ -193,22 +216,12 @@ fn hover_navigation() {
 	state.selected = None;
 	state.timeline.clear();
 	state.channels = (100..140)
-		.map(|id| model::Channel {
-			user_limit: None,
-			slowmode: 0,
-			id: Id(id),
-			guild: None,
-			parent_id: None,
-			kind: 1,
-			position: 0,
-			name: format!("Synthetic conversation {id}"),
-			recipients: vec![],
-			last_message: Some(Id(id * 1000 + 50)),
-			member_list_id: None,
-			tags: None,
-			message_count: None,
-			icon: None,
-			nsfw: false,
+		.map(|id| {
+			dm_channel(
+				Id(id),
+				format!("Synthetic conversation {id}"),
+				Some(Id(id * 1000 + 50)),
+			)
 		})
 		.collect();
 	state.invalidate_navigation();

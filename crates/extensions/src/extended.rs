@@ -286,7 +286,7 @@ impl QuerySnapshot {
 				text(&item.id, 64)?;
 				text(&item.title, 256)?;
 				for url in [&item.url, &item.preview] {
-					if url.len() > 512 || !url.starts_with("https://") || !url.is_ascii() {
+					if url.len() > 512 || !url.is_ascii() || !crate::valid_https_url(url) {
 						return Err(Error::Invalid);
 					}
 				}
@@ -314,21 +314,25 @@ impl MessagingSettingsSnapshot {
 		app::ids(
 			self.unfiltered_guild_ids.iter().map(String::as_str),
 			MAX_MESSAGING_SETTINGS_IDS,
-		)
+		)?;
+		app::bounded_bytes(self, crate::MAX_IO_BYTES).map(|_| ())
 	}
 }
 
 impl GuildFolderInput {
 	pub fn validate(&self) -> Result<(), Error> {
-		if self.id == Some(0) || self.color.is_some_and(|color| color > 0xffffff) {
+		if self.id == Some(0) {
 			return Err(Error::Invalid);
+		}
+		if let Some(color) = self.color {
+			app::rgb_color(color)?;
 		}
 		app::ids(self.guild_ids.iter().map(String::as_str), MAX_GUILD_FOLDERS)?;
 		if self.id.is_none() && self.guild_ids.len() != 1 {
 			return Err(Error::Invalid);
 		}
 		if let Some(name) = &self.name {
-			text(name, 400)?;
+			app::action_text(name, 100, false, true)?;
 		}
 		Ok(())
 	}
@@ -337,15 +341,38 @@ impl GuildFolderInput {
 /// Matches the native layout bound; stored layouts can keep servers that were left.
 pub const MAX_GUILD_FOLDERS: usize = 1000;
 
+pub(crate) fn validate_guild_folders(folders: &[GuildFolderInput]) -> Result<(), Error> {
+	if folders.len() > MAX_GUILD_FOLDERS {
+		return Err(Error::Limit);
+	}
+	let mut seen_folders = std::collections::BTreeSet::new();
+	let mut seen_guilds = std::collections::BTreeSet::new();
+	for folder in folders {
+		folder.validate()?;
+		if let Some(id) = folder.id
+			&& !seen_folders.insert(id)
+		{
+			return Err(Error::Invalid);
+		}
+		for guild_id in &folder.guild_ids {
+			if seen_guilds.len() == MAX_GUILD_FOLDERS {
+				return Err(Error::Limit);
+			}
+			if !seen_guilds.insert(guild_id.as_str()) {
+				return Err(Error::Invalid);
+			}
+		}
+	}
+	Ok(())
+}
+
 impl GuildFoldersSnapshot {
 	pub fn validate(&self) -> Result<(), Error> {
-		if self.folders.len() > MAX_GUILD_FOLDERS {
-			return Err(Error::Limit);
+		if self.version > u64::from(u32::MAX) {
+			return Err(Error::Invalid);
 		}
-		for folder in &self.folders {
-			folder.validate()?;
-		}
-		Ok(())
+		validate_guild_folders(&self.folders)?;
+		app::bounded_bytes(self, crate::MAX_IO_BYTES).map(|_| ())
 	}
 }
 
@@ -360,5 +387,95 @@ impl MessagingSettingsChange {
 			}
 			_ => Ok(()),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn folder(id: Option<u64>, guild_ids: &[&str], name: Option<String>) -> GuildFolderInput {
+		GuildFolderInput {
+			id,
+			guild_ids: guild_ids.iter().map(|id| (*id).into()).collect(),
+			name,
+			color: None,
+		}
+	}
+
+	fn assert_both_rejected(folders: Vec<GuildFolderInput>, label: &str) {
+		assert!(
+			GuildFoldersSnapshot {
+				folders: folders.clone(),
+				version: 1,
+			}
+			.validate()
+			.is_err(),
+			"snapshot should reject {label}"
+		);
+		assert!(
+			app::AppAction::SetGuildFolders {
+				base_version: 1,
+				folders,
+			}
+			.validate()
+			.is_err(),
+			"SetGuildFolders should reject {label}"
+		);
+	}
+
+	#[test]
+	fn guild_folders_reject_duplicates_invalid_names_and_u32_overflow_version() {
+		let valid = vec![
+			folder(Some(1), &["10", "11"], Some("a".repeat(100))),
+			folder(Some(2), &["12"], Some("Work".into())),
+		];
+		assert!(
+			GuildFoldersSnapshot {
+				folders: valid.clone(),
+				version: u64::from(u32::MAX),
+			}
+			.validate()
+			.is_ok()
+		);
+		assert!(
+			app::AppAction::SetGuildFolders {
+				base_version: u64::from(u32::MAX),
+				folders: valid,
+			}
+			.validate()
+			.is_ok()
+		);
+
+		assert_both_rejected(
+			vec![
+				folder(Some(7), &["10"], None),
+				folder(Some(7), &["11"], None),
+			],
+			"duplicate folder id",
+		);
+		assert_both_rejected(
+			vec![
+				folder(Some(1), &["10"], None),
+				folder(Some(2), &["10"], None),
+			],
+			"duplicate guild id across folders",
+		);
+		assert_both_rejected(
+			vec![folder(Some(1), &["10"], Some("line1\nline2".into()))],
+			"multiline folder name",
+		);
+		assert_both_rejected(
+			vec![folder(Some(1), &["10"], Some("a".repeat(101)))],
+			"folder name over 100 chars",
+		);
+		assert!(
+			GuildFoldersSnapshot {
+				folders: Vec::new(),
+				version: u64::from(u32::MAX) + 1,
+			}
+			.validate()
+			.is_err()
+		);
 	}
 }

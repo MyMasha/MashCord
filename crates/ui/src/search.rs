@@ -154,6 +154,13 @@ impl SearchUi {
 			&& !egui::Popup::is_any_open(ctx)
 			&& ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 		{
+			if self.filters_open
+				&& !self.pins
+				&& (state.search.is_some() || !self.query.trim().is_empty())
+			{
+				self.filters_open = false;
+				return true;
+			}
 			self.open = false;
 			self.clear_closed(state, commands);
 			return true;
@@ -357,9 +364,9 @@ impl SearchUi {
 						self.filters_open = true;
 						self.suggestion_index = 0;
 					}
-					// Enter picks the highlighted suggestion while a filter is being typed.
+					// Enter picks the highlighted suggestion while the filter dropdown is open.
 					submit = allowed
-						&& filters::active_token(&self.query).is_none()
+						&& !(self.filters_open && filters::active_token(&self.query).is_some())
 						&& input.lost_focus()
 						&& ui.input(|i| i.key_pressed(egui::Key::Enter))
 						&& !self.ime_frame;
@@ -393,8 +400,12 @@ impl SearchUi {
 		Ok(query)
 	}
 	fn submit(&mut self, state: &mut State, commands: &mut Vec<Command>) {
-		if let Ok(query) = self.wire(state) {
-			self.search(state, commands, query);
+		match self.wire(state) {
+			Ok(query) => self.search(state, commands, query),
+			Err(error) => {
+				state.status = error;
+				self.filters_open = true;
+			}
 		}
 	}
 	/// Searches for a wire `query`, as typed or as remembered in the history.
@@ -675,9 +686,10 @@ impl SearchUi {
 									}
 								}
 							} else {
+								let validation = self.wire(state);
 								submit = ui
 									.add_enabled_ui(
-										state.can_search() && self.wire(state).is_ok(),
+										state.can_search() && validation.is_ok(),
 										|ui| {
 											filters::suggestion_row(
 												ui,
@@ -695,6 +707,11 @@ impl SearchUi {
 									)
 									.inner
 									.clicked();
+								if !self.query.trim().is_empty()
+									&& let Err(error) = validation
+								{
+									design::notice(ui, design::Level::Warning, error);
+								}
 								ui.separator();
 								ui.add_space(6.0);
 								ui.horizontal(|ui| {
@@ -829,10 +846,10 @@ impl SearchUi {
 		} else if submit {
 			if self.query.trim().is_empty() {
 				commands.push(state.clear_search());
+				self.filters_open = false;
 			} else {
 				self.submit(state, commands);
 			}
-			self.filters_open = false;
 		}
 	}
 	/// Anchored pinned-messages popout under the header pin button, like Discord's.
@@ -1218,6 +1235,17 @@ impl SearchUi {
 				ui.label(design::semibold(ui, title, 14.0).color(colors.text_strong));
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 					ui.spacing_mut().item_spacing.x = 8.0;
+					if icons::button(
+						ui,
+						icons::Icon::Close,
+						28.0,
+						&crate::i18n::translate("search-pane-close"),
+					)
+					.clicked()
+					{
+						self.open = false;
+						self.clear_closed(state, commands);
+					}
 					let settings_label = crate::i18n::translate("search-pane-settings");
 					let settings = chip(ui, Chip::icon(icons::Icon::Gear, &settings_label));
 					egui::Popup::menu(&settings).show(|ui| {
@@ -3063,5 +3091,73 @@ mod tests {
 			assert!(design::contrast(label_color, accent) >= 4.5);
 			output.drop_without_applying_deltas();
 		}
+	}
+
+	#[test]
+	fn search_enter_submits_complete_filter_token_when_dropdown_closed() {
+		let mut state = State {
+			auth: client_core::auth::AuthState::Authenticated,
+			gateway_connected: true,
+			selected: Some(Id(1)),
+			..State::default()
+		};
+		state.channels.push(model::Channel {
+			user_limit: None,
+			slowmode: 0,
+			nsfw: false,
+			id: Id(1),
+			guild: None,
+			parent_id: None,
+			position: 0,
+			name: "Synthetic".into(),
+			kind: 1,
+			recipients: vec![],
+			member_list_id: None,
+			tags: None,
+			message_count: None,
+			icon: None,
+			last_message: None,
+		});
+		let ctx = egui::Context::default();
+		let mut view = SearchUi {
+			channel: Some(Id(1)),
+			open: true,
+			focus: true,
+			filters_open: false,
+			query: "pinned:true".into(),
+			..SearchUi::default()
+		};
+		let mut commands = Vec::new();
+		for frame in 0..3 {
+			let events = if frame == 2 {
+				vec![egui::Event::Key {
+					key: egui::Key::Enter,
+					physical_key: None,
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::NONE,
+				}]
+			} else {
+				vec![]
+			};
+			let output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(640.0, 480.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| run(ui, &mut view, &mut state, &mut commands),
+			);
+			output.drop_without_applying_deltas();
+		}
+		assert!(
+			commands
+				.iter()
+				.any(|c| matches!(c, Command::Search { query, .. } if query == "pinned:true")),
+			"pressing Enter on a complete filter token while filters_open is false must emit Command::Search"
+		);
 	}
 }

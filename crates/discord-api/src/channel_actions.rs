@@ -219,10 +219,7 @@ fn overwrites_from_value(value: &Value) -> Result<Option<Vec<permissions::Overwr
 fn optional_id(value: &Value) -> Result<Option<Id>, Failure> {
 	match value {
 		Value::Null => Ok(None),
-		Value::String(id) => id
-			.parse()
-			.map(|id| Some(Id(id)))
-			.map_err(|_| Failure::Protocol),
+		Value::String(id) => id.parse::<Id>().map(Some).map_err(|_| Failure::Protocol),
 		_ => Err(Failure::Protocol),
 	}
 }
@@ -535,7 +532,7 @@ impl DiscordApi {
 					Method::PATCH,
 					&format!("/guilds/{guild}/channels"),
 					Some(Value::Array(entries)),
-					64,
+					4096,
 				)
 				.await
 				.map_err(crate::write_failure)?;
@@ -609,7 +606,10 @@ impl DiscordApi {
 								return Ok(outcome);
 							}
 						}
-						Err(failure @ (Failure::Expired | Failure::RateLimited)) => {
+						Err(failure)
+							if crate::ends_optional_session(failure)
+								|| failure == Failure::RateLimited =>
+						{
 							return Err(failure);
 						}
 						Err(_) => {}
@@ -895,7 +895,8 @@ impl DiscordApi {
 								let until = SystemTime::now()
 									.duration_since(UNIX_EPOCH)
 									.unwrap_or_default()
-									.as_secs() + u64::from(seconds);
+									.as_secs()
+									.saturating_add(u64::from(seconds));
 								discord_protocol::pins::format_cursor(
 									i128::from(until) * 1_000_000_000,
 								)
@@ -977,10 +978,12 @@ impl DiscordApi {
 					None
 				};
 				requested_until = seconds.map(|seconds| {
-					SystemTime::now()
+					(SystemTime::now()
 						.duration_since(UNIX_EPOCH)
 						.unwrap_or_default()
-						.as_secs() as i64 + i64::from(seconds)
+						.as_secs()
+						.min(i64::MAX as u64) as i64)
+						.saturating_add(i64::from(seconds))
 				});
 				let end = requested_until
 					.map(|until| {
@@ -1646,5 +1649,138 @@ mod tests {
 		let mut bad_region = voice_source;
 		bad_region["rtc_region"] = "BAD REGION!".into();
 		assert!(edit_from_value(&bad_region).is_err());
+	}
+
+	async fn reply_raw(
+		listener: &TcpListener,
+		path: &str,
+		status: u16,
+		content_type: &str,
+		body: &str,
+	) {
+		let (mut socket, _) = listener.accept().await.unwrap();
+		let mut bytes = Vec::new();
+		loop {
+			let mut chunk = [0; 2048];
+			let n = socket.read(&mut chunk).await.unwrap();
+			assert!(n > 0);
+			bytes.extend_from_slice(&chunk[..n]);
+			assert!(bytes.len() < 64 * 1024);
+			if let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
+				let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+				let length: usize = headers
+					.lines()
+					.find_map(|line| {
+						line.to_ascii_lowercase()
+							.strip_prefix("content-length: ")
+							.map(str::to_owned)
+					})
+					.map_or(0, |s| s.parse().unwrap());
+				if bytes.len() < end + 4 + length {
+					continue;
+				}
+				assert!(headers.starts_with(path), "{headers}");
+				break;
+			}
+		}
+		socket
+			.write_all(
+				format!(
+					"HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+					body.len()
+				)
+				.as_bytes(),
+			)
+			.await
+			.unwrap();
+	}
+
+	#[tokio::test]
+	async fn move_action_preserves_account_restriction_and_429_rate_limit() {
+		let action = Action::Move {
+			parent: Some(Id(4)),
+			position: 2,
+			lock_permissions: true,
+			shifts: vec![(Id(5), 1)],
+		};
+		for (status, body, expected, should_stop) in [
+			(
+				403,
+				r#"{"message":"You need to verify your account in order to perform this action.","code":40002}"#,
+				Failure::AccountRestricted,
+				true,
+			),
+			(
+				429,
+				r#"{"message":"You are being rate limited.","retry_after":1.5,"global":false}"#,
+				Failure::RateLimited,
+				false,
+			),
+		] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_CHANNEL_TOKEN".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+			let server = reply_raw(
+				&listener,
+				"PATCH /guilds/2/channels HTTP/1.1",
+				status,
+				"application/json",
+				body,
+			);
+			let (result, ()) = tokio::join!(api.channel_action(Id(2), Id(3), &action), server);
+			assert_eq!(result.err(), Some(expected));
+			assert_eq!(api.stopped(), should_stop);
+		}
+	}
+
+	#[tokio::test]
+	async fn create_thread_160004_recovery_propagates_account_restricted_and_service_blocked() {
+		let action = Action::CreateThread {
+			name: "My Thread".into(),
+			message: Some(Id(42)),
+		};
+		for (content_type, body, expected) in [
+			(
+				"application/json",
+				r#"{"code":40002}"#,
+				Failure::AccountRestricted,
+			),
+			("text/html", "<html>blocked</html>", Failure::ServiceBlocked),
+		] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_CHANNEL_TOKEN".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+			let server = async {
+				reply(&listener, "GET /channels/3 HTTP/1.1", 200, source()).await;
+				let error_body = json!({
+					"code": 160004,
+					"message": "A thread has already been opened on this message"
+				});
+				reply(
+					&listener,
+					"POST /channels/3/messages/42/threads HTTP/1.1",
+					400,
+					error_body,
+				)
+				.await;
+				reply_raw(
+					&listener,
+					"GET /channels/42 HTTP/1.1",
+					403,
+					content_type,
+					body,
+				)
+				.await;
+			};
+			let (result, ()) = tokio::join!(api.channel_action(Id(2), Id(3), &action), server);
+			assert_eq!(result.err(), Some(expected));
+			assert!(api.stopped());
+		}
 	}
 }

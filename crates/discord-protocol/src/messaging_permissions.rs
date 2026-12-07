@@ -95,20 +95,26 @@ pub fn decode_response(bytes: &[u8]) -> Result<Settings, DecodeError> {
 					&mut snapshot.unfiltered_guilds
 				};
 				// Accept both packed and unpacked repeated fixed64 fields.
-				let value = if field.raw[0] & 7 == 1 {
-					&field.raw[field.raw.len() - 8..]
-				} else {
-					field.message()?
-				};
-				if value.len() % 8 != 0 || ids.len() + value.len() / 8 > MAX_GUILDS {
-					return Err(DecodeError);
-				}
-				for bytes in value.as_chunks::<8>().0 {
-					let id = Id(u64::from_le_bytes(*bytes));
-					if id.0 == 0 {
+				if let Ok(raw_id) = field.fixed64() {
+					let id = Id(raw_id);
+					if id.0 == 0 || ids.len() >= MAX_GUILDS {
 						return Err(DecodeError);
 					}
 					ids.push(id);
+				} else {
+					let value = field.message()?;
+					if value.len() % 8 != 0
+						|| ids.len().saturating_add(value.len() / 8) > MAX_GUILDS
+					{
+						return Err(DecodeError);
+					}
+					for bytes in value.as_chunks::<8>().0 {
+						let id = Id(u64::from_le_bytes(*bytes));
+						if id.0 == 0 {
+							return Err(DecodeError);
+						}
+						ids.push(id);
+					}
 				}
 			}
 			4 => snapshot.default_allow_dms = !boolean(field.integer()?)?,
@@ -145,7 +151,8 @@ pub fn decode_response(bytes: &[u8]) -> Result<Settings, DecodeError> {
 	})
 }
 fn unique(seen: &mut u64, number: u64) -> Result<(), DecodeError> {
-	let bit = 1 << number;
+	let shift = u32::try_from(number).map_err(|_| DecodeError)?;
+	let bit = 1u64.checked_shl(shift).ok_or(DecodeError)?;
 	if *seen & bit != 0 {
 		return Err(DecodeError);
 	}

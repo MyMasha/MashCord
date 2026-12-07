@@ -130,10 +130,12 @@ impl DiscordApi {
 				if let Some(muted) = options.muted {
 					let seconds = if muted { options.mute_duration } else { None };
 					requested_until = seconds.map(|seconds| {
-						std::time::SystemTime::now()
+						(std::time::SystemTime::now()
 							.duration_since(std::time::UNIX_EPOCH)
 							.unwrap_or_default()
-							.as_secs() as i64 + i64::from(seconds)
+							.as_secs()
+							.min(i64::MAX as u64) as i64)
+							.saturating_add(i64::from(seconds))
 					});
 					let end = requested_until
 						.map(|until| {

@@ -35,6 +35,7 @@ struct Prompt {
 	progress: Option<(u64, u64)>,
 	result: Option<Result<String, Error>>,
 	draft_full: bool,
+	copied_until: Option<f64>,
 }
 impl ExternalUpload {
 	pub fn has_unsent(&self) -> bool {
@@ -74,6 +75,7 @@ impl ExternalUpload {
 			progress: None,
 			result: None,
 			draft_full: false,
+			copied_until: None,
 		});
 	}
 	pub fn progress(&mut self, progress: Option<(u64, u64)>) {
@@ -107,6 +109,7 @@ impl ExternalUpload {
 		let host = &mut self.host;
 		let accepted = eligible(*host, &prompt.filename, prompt.bytes);
 		let mut close = false;
+		let unreviewed_link = matches!(prompt.result, Some(Ok(_)));
 		let modal = dialog::Dialog::new(
 			"public-attachment-upload",
 			crate::i18n::translate("public-upload-heading"),
@@ -114,6 +117,7 @@ impl ExternalUpload {
 		.subtitle(crate::i18n::translate("public-upload-subtitle"))
 		.icon(icons::Icon::Link)
 		.width(480.0)
+		.dismissable(!unreviewed_link)
 		.show(ctx, |body| {
 			body.scroll(200.0, |ui| {
 				let colors = design::palette(ui);
@@ -148,7 +152,8 @@ impl ExternalUpload {
 										RichText::new(link).color(colors.link).monospace(),
 									)
 									.truncate(),
-								);
+								)
+								.on_hover_text(link);
 							});
 						});
 						ui.label(
@@ -216,8 +221,23 @@ impl ExternalUpload {
 							prompt.draft_full = true;
 						}
 					}
-					if dialog::action(ui, "public-upload-copy", dialog::Action::Neutral).clicked() {
+					let copied = prompt
+						.copied_until
+						.is_some_and(|until| ui.input(|i| i.time) < until);
+					if dialog::action(
+						ui,
+						if copied {
+							"updates-update-settings-copied"
+						} else {
+							"public-upload-copy"
+						},
+						dialog::Action::Neutral,
+					)
+					.clicked()
+					{
 						ctx.copy_text(link.clone());
+						prompt.copied_until = Some(ui.input(|i| i.time) + 2.5);
+						ctx.request_repaint_after(std::time::Duration::from_secs(3));
 					}
 					close |= dialog::action(ui, "public-upload-close", dialog::Action::Neutral)
 						.clicked();
@@ -293,7 +313,8 @@ fn file_card(ui: &mut egui::Ui, filename: &str, bytes: u64, limit: u64) {
 				ui.add(
 					egui::Label::new(design::medium(ui, filename, 15.0).color(colors.text_strong))
 						.truncate(),
-				);
+				)
+				.on_hover_text(filename);
 				let size = attachments::format_size(bytes);
 				let (text, color) = if bytes > limit {
 					(

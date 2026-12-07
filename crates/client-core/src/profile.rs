@@ -53,7 +53,7 @@ impl ProfileCache {
 	}
 	fn insert(&mut self, user: Id, guild: Option<Id>, data: UserProfile, now: Instant) {
 		self.entries
-			.retain(|entry| !(entry.user == user && entry.guild == guild));
+			.retain(|entry| entry.fresh(now) && !(entry.user == user && entry.guild == guild));
 		self.entries.push_back(CachedProfile {
 			user,
 			guild,
@@ -398,9 +398,7 @@ impl State {
 					self.own_profile.reload_required = true;
 					return;
 				}
-				self.profile_cache
-					.entries
-					.retain(|entry| entry.user != user);
+				self.profile_cache.forget(user);
 				self.preload.profiles.touch(None);
 				if self.profile.as_ref().is_some_and(|view| view.user == user) {
 					self.clear_profile();
@@ -679,10 +677,11 @@ impl State {
 		view.loading = false;
 		match result {
 			Ok(data) if accepts(user, guild, &data) => {
+				let cached = (*data).clone();
 				view.error = None;
 				view.data = Some(*data);
-				let data = view.data.clone().expect("stored profile");
-				self.profile_cache.insert(user, guild, data, Instant::now());
+				self.profile_cache
+					.insert(user, guild, cached, Instant::now());
 			}
 			Ok(_) => {
 				view.error = Some("Profile response was invalid or too large");

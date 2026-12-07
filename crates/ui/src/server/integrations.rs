@@ -179,9 +179,14 @@ impl IntegrationsUi {
 					design::text_action(ui, "server-integrations-show-integrations")
 				})
 				.inner
+				.on_disabled_hover_text("Save or discard your webhook changes first.")
 				.clicked()
 			{
-				self.page = Page::Overview;
+				self.page = if self.page == Page::Editor {
+					Page::Webhooks
+				} else {
+					Page::Overview
+				};
 				self.draft = None;
 				self.baseline = None;
 			}
@@ -822,13 +827,14 @@ impl IntegrationsUi {
 			ui,
 			&crate::i18n::translate("server-integrations-editor-name"),
 		);
-		design::input(
+		let name_input = design::input(
 			ui,
 			egui::TextEdit::singleline(&mut draft.name)
 				.align(egui::Align2::LEFT_CENTER)
 				.char_limit(80),
 		)
 		.labelled_by(label.id);
+		let submit_enter = name_input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 		if draft.name.capacity() > 320 {
 			draft.name.shrink_to_fit();
 		}
@@ -891,6 +897,7 @@ impl IntegrationsUi {
 			},
 		});
 		let valid = save.as_ref().is_some_and(|a| allowed(state, guild, a));
+		let can_save = valid && writable(state) && self.draft != self.baseline;
 		ui.horizontal(|ui| {
 			if primary(
 				ui,
@@ -899,9 +906,9 @@ impl IntegrationsUi {
 				} else {
 					"profile-edit-show-save-changes"
 				},
-				valid && writable(state) && self.draft != self.baseline,
+				can_save,
 			)
-			.clicked()
+			.clicked() || (can_save && submit_enter)
 			{
 				*action = save;
 			}

@@ -1,8 +1,5 @@
 //! Deliberate server writes: one pending request and one bounded, session-only result.
-use crate::{
-	Command, State,
-	auth::{AuthState, Failure},
-};
+use crate::{ActionLane, Command, State, auth::Failure};
 use model::{Id, permissions::VIEW_CHANNEL};
 use std::time::{Duration, Instant};
 
@@ -95,19 +92,47 @@ pub enum Event {
 		result: Result<Option<String>, Failure>,
 	},
 }
+impl Event {
+	pub(crate) fn bytes(&self) -> usize {
+		match self {
+			Self::InviteSent {
+				result: Ok(sent), ..
+			} => sent.0.bytes() + sent.1.bytes(),
+			Self::Written {
+				result: Ok(Some(code)),
+				..
+			} => code.capacity(),
+			Self::InviteSent { result: Err(_), .. } | Self::Written { .. } => 0,
+		}
+	}
+}
+struct CreatedInvite {
+	guild: Id,
+	channel: Id,
+	url: String,
+	created_at: Instant,
+	options: InviteOptions,
+}
+struct SendingInvite {
+	guild: Id,
+	user: Id,
+	request: u64,
+	nonce: String,
+}
 #[derive(Default)]
 pub struct Actions {
-	sequence: u64,
-	pending: Option<(Action, u64, bool)>,
+	lane: ActionLane<Action>,
 	status: Option<(Id, &'static str)>,
-	invite: Option<(Id, Id, String, Instant, InviteOptions)>,
-	sending: Option<(Id, Id, u64, String)>,
+	invite: Option<CreatedInvite>,
+	sending: Option<SendingInvite>,
 	sent: std::collections::BTreeMap<Id, InviteStatus>,
 }
 impl Actions {
 	pub(crate) fn reset(&mut self) {
+		let mut lane = std::mem::take(&mut self.lane);
+		lane.reset();
 		*self = Self {
-			sequence: self.sequence,
+			lane,
 			..Self::default()
 		};
 	}
@@ -116,7 +141,7 @@ impl State {
 	pub fn can_update_server_notifications(&self, guild: Id) -> bool {
 		guild.0 != 0
 			&& self.guild(guild).is_some()
-			&& (self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected))
+			&& self.is_online()
 			&& !self.server_action_pending()
 			&& !self.server_invite_pending()
 	}
@@ -134,10 +159,11 @@ impl State {
 		&mut self,
 		entries: &[crate::notifications::Setting],
 	) {
-		if let Some((Action::Notifications { guild, options }, _, observed)) =
-			&mut self.server_actions.pending
-		{
-			*observed |= entries
+		self.server_actions.lane.observe_if(|action| {
+			let Action::Notifications { guild, options } = action else {
+				return false;
+			};
+			entries
 				.iter()
 				.filter(|setting| setting.guild == Some(*guild))
 				.any(|setting| {
@@ -157,8 +183,13 @@ impl State {
 						&& options
 							.suppress_roles
 							.is_none_or(|value| setting.suppress_roles == Some(value))
-				});
-		}
+				})
+		});
+	}
+	pub(crate) fn observe_server_notification_invalidate(&mut self) {
+		self.server_actions
+			.lane
+			.observe_if(|action| matches!(action, Action::Notifications { .. }));
 	}
 	pub fn server_invite_pending(&self) -> bool {
 		self.server_actions.sending.is_some()
@@ -168,20 +199,20 @@ impl State {
 			.server_actions
 			.sending
 			.as_ref()
-			.is_some_and(|(g, u, _, _)| *g == guild && *u == user)
+			.is_some_and(|sending| sending.guild == guild && sending.user == user)
 		{
 			return Some(InviteStatus::Sending);
 		}
 		self.server_actions
 			.invite
 			.as_ref()
-			.filter(|i| i.0 == guild)?;
+			.filter(|invite| invite.guild == guild)?;
 		self.server_actions.sent.get(&user).copied()
 	}
 	pub fn send_server_invite(&mut self, guild: Id, user: Id) -> Option<Command> {
 		if self.server_invite_pending()
 			|| self.server_action_pending()
-			|| (!self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected))
+			|| !self.is_online()
 			|| !self.friends().any(|friend| friend.id == user)
 			|| self.user_blocked(user) != Some(false)
 			|| matches!(
@@ -193,15 +224,14 @@ impl State {
 		}
 		let url = self.created_invite(guild)?.to_owned();
 		let code = url.strip_prefix("https://discord.gg/")?.to_owned();
-		self.server_actions.sequence = self.server_actions.sequence.wrapping_add(1);
-		let request = self.server_actions.sequence;
-		self.send_sequence = self.send_sequence.wrapping_add(1);
-		let epoch = std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.unwrap_or_default()
-			.as_millis();
-		let nonce = crate::fingerprint::nonce(epoch, self.send_sequence);
-		self.server_actions.sending = Some((guild, user, request, nonce.clone()));
+		let request = self.server_actions.lane.next_sequence();
+		let nonce = self.next_nonce();
+		self.server_actions.sending = Some(SendingInvite {
+			guild,
+			user,
+			request,
+			nonce: nonce.clone(),
+		});
 		self.server_actions.status = None;
 		Some(Command::SendServerInvite {
 			guild,
@@ -218,21 +248,23 @@ impl State {
 		request: u64,
 		result: Result<(model::Channel, model::Message), Failure>,
 	) -> Result<(), &'static str> {
-		let Some((g, u, r, nonce)) = self.server_actions.sending.as_ref() else {
+		let Some(sending) = self
+			.server_actions
+			.sending
+			.take_if(|s| (s.guild, s.user, s.request) == (guild, user, request))
+		else {
 			return Ok(());
 		};
-		if (*g, *u, *r) != (guild, user, request) {
-			return Ok(());
-		}
 		let result = result.and_then(|(channel, message)| {
+			let recipient_ok =
+				matches!(channel.recipients.as_slice(), [recipient] if recipient.id == user);
 			if channel.guild.is_some()
 				|| channel.kind != 1
-				|| channel.recipients.len() != 1
-				|| channel.recipients[0].id != user
+				|| !recipient_ok
 				|| channel.id.0 == 0
 				|| message.id.0 == 0
 				|| message.channel != channel.id
-				|| message.nonce.as_deref() != Some(nonce.as_str())
+				|| message.nonce.as_deref() != Some(sending.nonce.as_str())
 				|| self
 					.user
 					.as_ref()
@@ -241,14 +273,13 @@ impl State {
 					.server_actions
 					.invite
 					.as_ref()
-					.is_none_or(|i| i.0 != guild || i.2 != message.content)
+					.is_none_or(|i| i.guild != guild || i.url != message.content)
 			{
 				Err(Failure::Ambiguous)
 			} else {
 				Ok((channel, message))
 			}
 		});
-		self.server_actions.sending = None;
 		match result {
 			Ok((channel, message)) => {
 				self.server_actions.sent.insert(user, InviteStatus::Sent);
@@ -278,7 +309,7 @@ impl State {
 		Ok(())
 	}
 	pub fn server_action_pending(&self) -> bool {
-		self.server_actions.pending.is_some()
+		self.server_actions.lane.is_pending()
 	}
 	pub fn server_action_status(&self, guild: Id) -> Option<&'static str> {
 		self.server_actions
@@ -290,24 +321,28 @@ impl State {
 		self.server_actions
 			.invite
 			.as_ref()
-			.filter(|(id, channel, _, at, options)| {
-				*id == guild
-					&& self.can_create_server_invite(guild, *channel)
-					&& (options.max_age == 0
-						|| at.elapsed() < Duration::from_secs(u64::from(options.max_age)))
+			.filter(|invite| {
+				invite.guild == guild
+					&& self.can_create_server_invite(guild, invite.channel)
+					&& (invite.options.max_age == 0
+						|| invite.created_at.elapsed()
+							< Duration::from_secs(u64::from(invite.options.max_age)))
 			})
-			.map(|(_, _, url, _, _)| url.as_str())
+			.map(|invite| invite.url.as_str())
 	}
 	pub fn created_invite_options(&self, guild: Id) -> Option<InviteOptions> {
 		self.created_invite(guild)?;
-		self.server_actions.invite.as_ref().map(|i| i.4)
+		self.server_actions
+			.invite
+			.as_ref()
+			.map(|invite| invite.options)
 	}
 	pub fn clear_server_action_result(&mut self, guild: Id) {
 		if self
 			.server_actions
 			.sending
 			.as_ref()
-			.is_some_and(|s| s.0 == guild)
+			.is_some_and(|sending| sending.guild == guild)
 		{
 			return;
 		}
@@ -322,7 +357,7 @@ impl State {
 			.server_actions
 			.invite
 			.as_ref()
-			.is_some_and(|(id, _, _, _, _)| *id == guild)
+			.is_some_and(|invite| invite.guild == guild)
 		{
 			self.server_actions.invite = None;
 			self.server_actions.sent.clear();
@@ -356,15 +391,7 @@ impl State {
 		if owner == user.id {
 			return Some("Transfer ownership in Discord before leaving this server");
 		}
-		if self.pending.iter().any(|p| {
-			self.channel(p.channel)
-				.is_some_and(|c| c.guild == Some(guild))
-		}) || self
-			.voice
-			.active
-			.as_ref()
-			.is_some_and(|call| call.guild == Some(guild))
-		{
+		if self.guild_has_active_work(guild) {
 			return Some("Finish pending messages and leave the call before leaving this server");
 		}
 		None
@@ -402,14 +429,7 @@ impl State {
 		self.request_server_action(Action::Leave(guild))
 	}
 	pub fn can_delete_server(&self, guild: Id) -> bool {
-		self.guild(guild).is_some()
-			&& self.user.as_ref().is_some_and(|user| {
-				self.permissions
-					.guilds
-					.get(&guild)
-					.and_then(|permissions| permissions.owner)
-					== Some(user.id)
-			})
+		self.guild(guild).is_some() && self.owns_guild(guild)
 	}
 	pub fn delete_server_reason(&self, guild: Id) -> Option<&'static str> {
 		if !self.can_delete_server(guild) {
@@ -417,14 +437,7 @@ impl State {
 		}
 		if self.server_settings.pending
 			|| self.server_admin.pending
-			|| self.pending.iter().any(|pending| {
-				self.channel(pending.channel)
-					.is_some_and(|channel| channel.guild == Some(guild))
-			}) || self
-			.voice
-			.active
-			.as_ref()
-			.is_some_and(|call| call.guild == Some(guild))
+			|| self.guild_has_active_work(guild)
 		{
 			return Some("Finish pending changes, messages and calls before deleting this server");
 		}
@@ -441,78 +454,72 @@ impl State {
 		if self.server_action_pending() || self.server_invite_pending() {
 			return None;
 		}
-		if !self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected) {
+		if !self.is_online() {
 			self.server_actions.status = Some((
 				action.guild(),
 				"Server actions unavailable while disconnected",
 			));
 			return None;
 		}
-		self.server_actions.sequence = self.server_actions.sequence.wrapping_add(1);
-		let request = self.server_actions.sequence;
-		self.server_actions.pending = Some((action, request, false));
+		let request = self.server_actions.lane.start(action);
 		self.clear_server_action_result(action.guild());
 		Some(Command::ServerAction { action, request })
 	}
 	pub(crate) fn cancel_server_action(&mut self) {
-		if let Some((guild, user, _, _)) = self.server_actions.sending.take() {
+		if let Some(sending) = self.server_actions.sending.take() {
 			self.server_actions
 				.sent
-				.insert(user, InviteStatus::Failed(Failure::Ambiguous));
-			self.server_actions.status = Some((guild, Failure::Ambiguous.label()));
+				.insert(sending.user, InviteStatus::Failed(Failure::Ambiguous));
+			self.server_actions.status = Some((sending.guild, Failure::Ambiguous.label()));
 		}
-		if let Some((action, _, _)) = self.server_actions.pending.take() {
+		if let Some(flight) = self.server_actions.lane.cancel() {
 			self.server_actions.status = Some((
-				action.guild(),
+				flight.data.guild(),
 				"Outcome unknown; check Discord before retrying",
 			));
 		}
 	}
 	pub(crate) fn observe_server_joined(&mut self, guild: Id) {
-		if let Some((Action::Leave(id), _, observed)) = &mut self.server_actions.pending
-			&& *id == guild
-		{
-			*observed = true;
-		}
+		self.server_actions
+			.lane
+			.observe_if(|action| matches!(action, Action::Leave(id) if *id == guild));
 	}
 	pub(crate) fn apply_server_action(&mut self, event: Event) -> Result<(), &'static str> {
-		if let Event::InviteSent {
-			guild,
-			user,
-			request,
-			result,
-		} = event
-		{
-			return self.apply_server_invite_sent(guild, user, request, result.map(|sent| *sent));
-		}
-		let Event::Written {
-			action,
-			request,
-			result,
-		} = event
+		let (action, request, result) = match event {
+			Event::InviteSent {
+				guild,
+				user,
+				request,
+				result,
+			} => {
+				return self.apply_server_invite_sent(
+					guild,
+					user,
+					request,
+					result.map(|sent| *sent),
+				);
+			}
+			Event::Written {
+				action,
+				request,
+				result,
+			} => (action, request, result),
+		};
+		let Some(flight) = self
+			.server_actions
+			.lane
+			.take_matching(request, |pending| *pending == action)
 		else {
-			unreachable!()
-		};
-		let Some((pending, sequence, observed)) = self.server_actions.pending else {
 			return Ok(());
 		};
-		if pending != action || sequence != request {
-			return Ok(());
-		}
-		self.server_actions.pending = None;
-		let result = result.and_then(|code| match action {
-			Action::CreateInvite { .. }
-				if code.as_ref().is_some_and(|code| {
-					crate::invites::valid_code(code) && code.capacity() <= 1024
-				}) =>
+		let observed = flight.observed;
+		let result = result.and_then(|code| match (action, code) {
+			(Action::CreateInvite { .. }, Some(code))
+				if crate::invites::valid_code(&code) && code.capacity() <= 1024 =>
 			{
-				Ok(code)
+				Ok(Some(code))
 			}
-			Action::Leave(_) | Action::Delete(_) | Action::Notifications { .. }
-				if code.is_none() =>
-			{
-				Ok(None)
-			}
+			(Action::Leave(_) | Action::Delete(_) | Action::Notifications { .. }, None) => Ok(None),
 			_ => Err(Failure::Ambiguous),
 		});
 		let status = match result {
@@ -522,8 +529,8 @@ impl State {
 				}
 				failure.label()
 			}
-			Ok(code) => match action {
-				Action::Notifications { guild, options } => {
+			Ok(code) => match (action, code) {
+				(Action::Notifications { guild, options }, None) => {
 					if observed || self.guild(guild).is_none() {
 						"Request completed; latest notification settings shown"
 					} else {
@@ -531,26 +538,29 @@ impl State {
 						"Notification settings saved"
 					}
 				}
-				Action::CreateInvite {
-					guild,
-					channel,
-					options,
-				} => {
+				(
+					Action::CreateInvite {
+						guild,
+						channel,
+						options,
+					},
+					Some(code),
+				) => {
 					if self.can_create_server_invite(guild, channel) {
 						self.server_actions.sent.clear();
-						self.server_actions.invite = Some((
+						self.server_actions.invite = Some(CreatedInvite {
 							guild,
 							channel,
-							format!("https://discord.gg/{}", code.unwrap()),
-							Instant::now(),
+							url: format!("https://discord.gg/{code}"),
+							created_at: Instant::now(),
 							options,
-						));
+						});
 						"Invite created"
 					} else {
 						"Invite created, but channel access changed; check Discord"
 					}
 				}
-				Action::Leave(guild) | Action::Delete(guild) => {
+				(Action::Leave(guild) | Action::Delete(guild), None) => {
 					if observed {
 						"Request completed; latest server membership shown"
 					} else {
@@ -562,6 +572,7 @@ impl State {
 						}
 					}
 				}
+				_ => Failure::Ambiguous.label(),
 			},
 		};
 		self.server_actions.status = Some((action.guild(), status));
@@ -590,7 +601,7 @@ impl State {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::{Envelope, Event as CoreEvent};
+	use crate::{Envelope, Event as CoreEvent, auth::AuthState};
 	fn state() -> State {
 		let mut state = State {
 			user: Some(model::User {

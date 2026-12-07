@@ -5,9 +5,12 @@ use std::sync::Arc;
 
 #[cfg(target_os = "windows")]
 use std::borrow::Cow;
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(not(target_os = "linux"), test))]
 use std::{
-	sync::mpsc::{self, Receiver},
+	sync::{
+		Mutex, PoisonError,
+		atomic::{AtomicBool, Ordering},
+	},
 	time::{Duration, Instant},
 };
 #[cfg(target_os = "windows")]
@@ -32,11 +35,89 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::CaptchaView;
 
+#[cfg(any(not(target_os = "linux"), test))]
+const CAPTCHA_LIFETIME: Duration = Duration::from_secs(300);
+
+#[cfg(any(not(target_os = "linux"), test))]
+struct CaptchaHandoff {
+	opened: Instant,
+	capability: zeroize::Zeroizing<String>,
+	closed: AtomicBool,
+	delivered: AtomicBool,
+	result: Mutex<Option<Result<Solution, &'static str>>>,
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl CaptchaHandoff {
+	fn new(opened: Instant, capability: String) -> Self {
+		Self {
+			opened,
+			capability: zeroize::Zeroizing::new(capability),
+			closed: AtomicBool::new(false),
+			delivered: AtomicBool::new(false),
+			result: Mutex::new(None),
+		}
+	}
+
+	fn active_at(&self, now: Instant) -> bool {
+		!self.closed.load(Ordering::Acquire)
+			&& now.saturating_duration_since(self.opened) <= CAPTCHA_LIFETIME
+	}
+
+	fn active(&self) -> bool {
+		self.active_at(Instant::now())
+	}
+
+	fn accept_at(&self, now: Instant, uri: &str, body: &str) -> bool {
+		if !self.active_at(now)
+			|| self.delivered.load(Ordering::Acquire)
+			|| !own_origin(uri)
+			|| body.len() > 8270
+		{
+			return false;
+		}
+		let Some(result) = parse_result(body, self.capability.as_str()) else {
+			return false;
+		};
+		let mut slot = self.result.lock().unwrap_or_else(PoisonError::into_inner);
+		if !self.active_at(now) || self.delivered.swap(true, Ordering::AcqRel) {
+			return false;
+		}
+		*slot = Some(result);
+		true
+	}
+
+	fn accept(&self, uri: &str, body: &str) -> bool {
+		self.accept_at(Instant::now(), uri, body)
+	}
+
+	fn take_at(&self, now: Instant) -> Option<Result<Solution, &'static str>> {
+		let mut slot = self.result.lock().unwrap_or_else(PoisonError::into_inner);
+		if !self.active_at(now) {
+			self.closed.store(true, Ordering::Release);
+			slot.take();
+			return None;
+		}
+		slot.take()
+	}
+
+	fn take(&self) -> Option<Result<Solution, &'static str>> {
+		self.take_at(Instant::now())
+	}
+
+	fn close(&self) {
+		self.closed.store(true, Ordering::Release);
+		self.result
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.take();
+	}
+}
+
 #[cfg(not(target_os = "linux"))]
 pub struct CaptchaView {
 	view: WebView,
-	results: Receiver<Result<Solution, &'static str>>,
-	opened: Instant,
+	handoff: Arc<CaptchaHandoff>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -70,7 +151,8 @@ impl CaptchaView {
 			"__MASHCORD_CAPTCHA_CONFIG__",
 			&config(challenge, dark, &capability).to_string(),
 		);
-		let (send, results) = mpsc::sync_channel(1);
+		let handoff = Arc::new(CaptchaHandoff::new(Instant::now(), capability));
+		let ipc_handoff = handoff.clone();
 		let builder = WebViewBuilder::new()
 			.with_visible(false)
 			.with_incognito(true)
@@ -82,14 +164,12 @@ impl CaptchaView {
 			.with_ipc_handler(move |request| {
 				// Wry binds WebView2's top-level WebMessageReceived, not its frame events.
 				// The main-only bootstrap also checks window.top and keeps the capability private.
-				if !own_origin(&request.uri().to_string()) || request.body().len() > 8270 {
+				let uri = request.uri().to_string();
+				if !own_origin(&uri) || request.body().len() > 8270 {
 					return;
 				}
 				let body = zeroize::Zeroizing::new(request.into_body());
-				let Some(result) = parse_result(&body, &capability) else {
-					return;
-				};
-				if send.try_send(result).is_ok() {
+				if ipc_handoff.accept(&uri, &body) {
 					wake();
 				}
 			});
@@ -103,7 +183,8 @@ impl CaptchaView {
 					.header("Content-Type", "text/html; charset=utf-8")
 					.header("Cache-Control", "no-store")
 					.header("Content-Security-Policy", "default-src 'none'; script-src https://hcaptcha.com https://*.hcaptcha.com; frame-src https://hcaptcha.com https://*.hcaptcha.com; connect-src https://hcaptcha.com https://*.hcaptcha.com; style-src 'unsafe-inline' https://hcaptcha.com https://*.hcaptcha.com; img-src data: https://hcaptcha.com https://*.hcaptcha.com; base-uri 'none'; form-action 'none'")
-					.body(Cow::Owned(if valid {html.as_bytes().to_vec()} else {Vec::new()})).expect("static response headers")
+					.body(Cow::Owned(if valid {html.as_bytes().to_vec()} else {Vec::new()}))
+					.unwrap_or_else(|_| wry::http::Response::new(Cow::Borrowed(&[])))
 			})
 			.with_url("discord://com/channels/@me");
 		// wry's macOS proxy needs a macOS 14 symbol, so macOS keeps the OS route.
@@ -111,10 +192,13 @@ impl CaptchaView {
 		let _ = proxy;
 		#[cfg(target_os = "windows")]
 		let builder = match proxy {
-			Some(proxy) => builder.with_proxy_config(wry::ProxyConfig::Http(wry::ProxyEndpoint {
-				host: proxy.host.clone(),
-				port: proxy.port.to_string(),
-			})),
+			Some(proxy) => {
+				proxy_uri(proxy)?;
+				builder.with_proxy_config(wry::ProxyConfig::Http(wry::ProxyEndpoint {
+					host: proxy.host.clone(),
+					port: proxy.port.to_string(),
+				}))
+			}
 			None => builder,
 		};
 		let view = builder
@@ -122,11 +206,7 @@ impl CaptchaView {
 			.map_err(|_| "The native verification window could not open.")?;
 		#[cfg(target_os = "macos")]
 		load_page(&view, &html)?;
-		Ok(Self {
-			view,
-			results,
-			opened: Instant::now(),
-		})
+		Ok(Self { view, handoff })
 	}
 	pub fn set_bounds(&self, x: i32, y: i32, width: u32, height: u32) {
 		if self
@@ -141,10 +221,17 @@ impl CaptchaView {
 		}
 	}
 	pub fn poll(&self) -> Option<Result<Solution, &'static str>> {
-		self.results.try_recv().ok()
+		self.handoff.take()
 	}
 	pub fn expired(&self) -> bool {
-		self.opened.elapsed() >= Duration::from_secs(300)
+		!self.handoff.active()
+	}
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for CaptchaView {
+	fn drop(&mut self) {
+		self.handoff.close();
 	}
 }
 
@@ -234,6 +321,38 @@ pub(crate) fn verification_storage_domains(
 			.is_some_and(|domain| domain == "hcaptcha.com" || domain.ends_with(".hcaptcha.com"))
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(super) fn proxy_uri(proxy: &Proxy) -> Result<String, &'static str> {
+	if proxy.host.is_empty()
+		|| proxy.host.len() > 255
+		|| proxy.port == 0
+		|| proxy
+			.host
+			.chars()
+			.any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '@' | '/' | '?' | '#'))
+	{
+		return Err("The proxy address is invalid.");
+	}
+	let uri = if proxy.host.contains(':') && !proxy.host.starts_with('[') {
+		format!("http://[{}]:{}", proxy.host, proxy.port)
+	} else {
+		format!("http://{}:{}", proxy.host, proxy.port)
+	};
+	let parsed = url::Url::parse(&uri).map_err(|_| "The proxy address is invalid.")?;
+	if parsed.scheme() != "http"
+		|| parsed.host_str().is_none()
+		|| parsed.port_or_known_default() != Some(proxy.port)
+		|| !parsed.username().is_empty()
+		|| parsed.password().is_some()
+		|| parsed.path() != "/"
+		|| parsed.query().is_some()
+		|| parsed.fragment().is_some()
+	{
+		return Err("The proxy address is invalid.");
+	}
+	Ok(uri)
+}
+
 #[cfg(test)]
 mod tests {
 	#[test]
@@ -286,6 +405,81 @@ mod tests {
 		] {
 			assert!(!super::own_origin(url));
 		}
+	}
+
+	#[test]
+	fn proxy_uri_validates_host_and_port_and_brackets_ipv6() {
+		assert_eq!(
+			super::proxy_uri(&super::Proxy {
+				host: "127.0.0.1".into(),
+				port: 8080,
+			}),
+			Ok("http://127.0.0.1:8080".into())
+		);
+		assert_eq!(
+			super::proxy_uri(&super::Proxy {
+				host: "::1".into(),
+				port: 8080,
+			}),
+			Ok("http://[::1]:8080".into())
+		);
+		for (host, port) in [
+			("", 8080),
+			("127.0.0.1", 0),
+			("user@127.0.0.1", 8080),
+			("127.0.0.1/path", 8080),
+			("127.0.0.1\r\n", 8080),
+			("127.0.0.1?q=1", 8080),
+		] {
+			assert!(
+				super::proxy_uri(&super::Proxy {
+					host: host.into(),
+					port,
+				})
+				.is_err(),
+				"{host}:{port}"
+			);
+		}
+	}
+
+	#[test]
+	fn captcha_handoff_is_one_shot_and_enforces_expiry_and_close() {
+		use super::{CAPTCHA_LIFETIME, CaptchaHandoff, Duration, Instant, PAGE};
+		let capability = "a".repeat(64) + ":";
+		let valid = capability.clone() + "verified:synthetic-passcode";
+		let opened = Instant::now();
+		let expired = opened + CAPTCHA_LIFETIME + Duration::from_secs(1);
+
+		let handoff = CaptchaHandoff::new(opened, capability.clone());
+		assert!(handoff.active());
+		assert!(!handoff.accept("https://hcaptcha.com/", &valid));
+		assert!(!handoff.accept(PAGE, "wrong:verified:synthetic-passcode"));
+		assert!(handoff.accept(PAGE, &valid));
+		assert!(!handoff.accept(PAGE, &valid));
+		assert!(handoff.take().is_some_and(|result| result.is_ok()));
+		assert!(handoff.take().is_none());
+		// A second payload after draining must still be rejected.
+		assert!(!handoff.accept(PAGE, &valid));
+		assert!(handoff.take().is_none());
+
+		// A buffered payload must be cleared and refused once the lifetime expires.
+		let buffered = CaptchaHandoff::new(opened, capability.clone());
+		assert!(buffered.accept_at(opened, PAGE, &valid));
+		assert!(!buffered.active_at(expired));
+		assert!(buffered.take_at(expired).is_none());
+		assert!(buffered.take_at(opened).is_none());
+
+		// An expired handoff must reject new payloads outright.
+		let late = CaptchaHandoff::new(opened, capability.clone());
+		assert!(!late.accept_at(expired, PAGE, &valid));
+		assert!(late.take_at(opened).is_none());
+
+		// Closing clears any buffered result and rejects subsequent payloads.
+		let closing = CaptchaHandoff::new(opened, capability);
+		assert!(closing.accept(PAGE, &valid));
+		closing.close();
+		assert!(!closing.active());
+		assert!(closing.take().is_none());
 	}
 	#[cfg(target_os = "windows")]
 	#[test]

@@ -90,6 +90,7 @@ impl Starter {
 		size_of::<Self>()
 			+ self.image.as_ref().map_or(0, EmbedMedia::bytes)
 			+ crate::reactions::reaction_bytes(&self.reactions)
+			+ crate::validation::vec_spare_bytes(&self.reactions)
 	}
 	pub fn valid(&self) -> bool {
 		self.image.as_ref().is_none_or(EmbedMedia::valid)
@@ -109,30 +110,31 @@ pub struct Page {
 }
 impl Page {
 	pub fn bytes(&self) -> usize {
-		self.threads.capacity().saturating_sub(self.threads.len()) * size_of::<Channel>()
+		crate::validation::vec_spare_bytes(&self.threads)
 			+ self.threads.iter().map(Channel::bytes).sum::<usize>()
-			+ self.previews.capacity() * size_of::<Id>()
+			+ self.previews.capacity() * size_of::<(Id, Starter)>()
 			+ self
 				.previews
 				.iter()
-				.map(|(_, starter)| starter.bytes())
+				.map(|(_, starter)| starter.bytes() - size_of::<Starter>())
 				.sum::<usize>()
 	}
 	pub fn valid(&self, parent: Id, guild: Id) -> bool {
-		parent.0 > 0
-			&& guild.0 > 0
+		parent.is_valid()
+			&& guild.is_valid()
 			&& self.threads.len() <= PAGE_SIZE
 			&& self.bytes() <= MAX_BYTES
 			&& (!self.more || !self.threads.is_empty())
-			&& self.threads.iter().enumerate().all(|(i, thread)| {
-				thread.id.0 > 0
+			&& self.threads.iter().all(|thread| {
+				thread.id.is_valid()
 					&& thread.id != parent
 					&& thread.guild == Some(guild)
 					&& thread.parent_id == Some(parent)
 					&& thread.name.len() <= 512
 					&& matches!(thread.kind, 10 | 11)
-					&& self.threads[..i].iter().all(|other| other.id != thread.id)
-			}) && self.previews.len() <= self.threads.len()
+			}) && crate::validation::all_unique_by(&self.threads, |thread| thread.id)
+			&& self.previews.len() <= self.threads.len()
+			&& crate::validation::all_unique_by(&self.previews, |(id, _)| *id)
 			&& self.previews.iter().all(|(id, starter)| {
 				starter.valid() && self.threads.iter().any(|thread| thread.id == *id)
 			})
@@ -181,5 +183,59 @@ impl Summary {
 				}
 				None => self.messages.is_empty(),
 			}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn thread(id: u64) -> Channel {
+		Channel {
+			icon: None,
+			last_message: None,
+			id: Id(id),
+			guild: Some(Id(1)),
+			parent_id: Some(Id(2)),
+			position: 0,
+			name: format!("Post {id}"),
+			kind: 11,
+			recipients: Vec::new(),
+			member_list_id: None,
+			message_count: None,
+			user_limit: None,
+			slowmode: 0,
+			nsfw: false,
+			tags: None,
+		}
+	}
+
+	#[test]
+	fn forum_page_rejects_duplicate_previews_and_counts_preview_spare_capacity() {
+		let mut page = Page {
+			threads: vec![thread(10), thread(11)],
+			more: false,
+			previews: vec![(Id(10), Starter::default())],
+		};
+		assert!(page.valid(Id(2), Id(1)));
+		let before = page.bytes();
+		page.previews.reserve(64);
+		assert!(page.bytes() >= before + 64 * size_of::<(Id, Starter)>());
+		page.previews.push((Id(10), Starter::default()));
+		assert!(!page.valid(Id(2), Id(1)));
+	}
+
+	#[test]
+	fn starter_counts_reactions_spare_capacity_against_page_budget() {
+		let mut page = Page {
+			threads: vec![thread(10)],
+			more: false,
+			previews: vec![(Id(10), Starter::default())],
+		};
+		assert!(page.valid(Id(2), Id(1)));
+		let before = page.bytes();
+		page.previews[0].1.reactions.reserve(10_000);
+		assert!(page.bytes() >= before + 10_000 * size_of::<Reaction>());
+		assert!(!page.valid(Id(2), Id(1)));
 	}
 }

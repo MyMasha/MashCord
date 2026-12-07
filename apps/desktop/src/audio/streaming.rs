@@ -47,12 +47,9 @@ impl Playback {
 			self.rebuffering = false;
 		}
 		let volume = f32::from_bits(gate.volume.load(Ordering::Acquire));
-		let raw_speed = f32::from_bits(gate.playback_rate.load(Ordering::Acquire));
-		let speed = if raw_speed.is_finite() {
-			raw_speed.clamp(0.25, 3.0)
-		} else {
-			1.0
-		};
+		let speed = clamp_playback_rate(f32::from_bits(gate.playback_rate.load(Ordering::Acquire)));
+		let step = (f64::from(self.rate) / f64::from(output_rate)) * f64::from(speed);
+		let mut played = false;
 		for output in data.chunks_exact_mut(output_channels) {
 			// Observe EOF before reading the queue, so its final frames are visible before ending.
 			let eof = self.eof.load(Ordering::Acquire);
@@ -69,6 +66,10 @@ impl Playback {
 						self.current = None;
 					}
 					Err(_) => {
+						if played {
+							gate.position_frames
+								.store(self.position as u64, Ordering::Release);
+						}
 						gate.buffering.store(true, Ordering::Release);
 						self.rebuffering = true;
 						return;
@@ -76,6 +77,10 @@ impl Playback {
 				}
 			}
 			let Some(left) = self.current else {
+				if played {
+					gate.position_frames
+						.store(self.position as u64, Ordering::Release);
+				}
 				self.finished.store(eof, Ordering::Release);
 				gate.buffering.store(!eof, Ordering::Release);
 				return;
@@ -84,6 +89,10 @@ impl Playback {
 				Ok(frame) => *frame,
 				Err(_) if eof => left,
 				Err(_) => {
+					if played {
+						gate.position_frames
+							.store(self.position as u64, Ordering::Release);
+					}
 					gate.buffering.store(true, Ordering::Release);
 					self.rebuffering = true;
 					return;
@@ -98,9 +107,11 @@ impl Playback {
 				output[0] = T::from_sample(stereo[0]);
 				output[1] = T::from_sample(stereo[1]);
 			}
-			let step = (f64::from(self.rate) / f64::from(output_rate)) * f64::from(speed);
 			self.phase += step;
 			self.position += step;
+			played = true;
+		}
+		if played {
 			gate.position_frames
 				.store(self.position as u64, Ordering::Release);
 			gate.buffering.store(false, Ordering::Release);
@@ -227,7 +238,7 @@ pub(super) fn play(
 						if skip == packet_frames as usize {
 							return Ok(());
 						}
-						if producer.is_none() {
+						let producer = producer.get_or_insert_with(|| {
 							let (sender, frames) = RingBuffer::new(rate as usize);
 							gate.position_frames.store(target_frame, Ordering::Release);
 							pending = Some(Playback {
@@ -240,9 +251,8 @@ pub(super) fn play(
 								finished: finished.clone(),
 								rebuffering: false,
 							});
-							producer = Some(sender);
-						}
-						let producer = producer.as_mut().expect("initialized above");
+							sender
+						});
 						for frame in samples[skip * channels..].chunks_exact(channels) {
 							// A full ring is past the pre-roll; open output before waiting on it.
 							if producer.slots() == 0 && stream.is_none() {
@@ -260,15 +270,8 @@ pub(super) fn play(
 							if !current() {
 								return Err("Cancelled");
 							}
-							let clean = |sample: f32| {
-								if sample.is_finite() {
-									sample.clamp(-1.0, 1.0)
-								} else {
-									0.0
-								}
-							};
 							producer
-								.push([clean(frame[0]), clean(frame[channels - 1])])
+								.push([clean_sample(frame[0]), clean_sample(frame[channels - 1])])
 								.map_err(|_| INVALID)?;
 						}
 						let queued = rate as usize - producer.slots();

@@ -169,7 +169,11 @@ impl Desktop {
 			progress,
 			cancel,
 		};
-		if let Err(error) = self.connection.as_ref().unwrap().uploads.try_send(request) {
+		let Some(connection) = self.connection.as_ref() else {
+			self.state.command_rejected(request.command);
+			return;
+		};
+		if let Err(error) = connection.uploads.try_send(request) {
 			self.state.command_rejected(error.into_inner().command);
 		}
 	}

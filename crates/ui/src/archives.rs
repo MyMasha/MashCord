@@ -191,7 +191,7 @@ impl ArchivesUi {
 							.id_salt(("archive-page", view.request))
 							.max_height(300.0)
 							.show_rows(ui, CARD_HEIGHT + CARD_GAP, older.len(), |ui, range| {
-								for thread in &older[range] {
+								for thread in older.get(range).into_iter().flatten() {
 									ui.push_id(thread.id, |ui| {
 										ui.add_enabled_ui(allowed && !view.loading, |ui| {
 											if thread_card(ui, state, thread, avatars, &colors)
@@ -218,7 +218,9 @@ impl ArchivesUi {
 			},
 			|ui| {
 				let create_width = 88.0;
-				let field_width = (ui.available_width() - create_width - 12.0).max(80.0);
+				let clear_width = if self.filter.is_empty() { 0.0 } else { 28.0 };
+				let field_width =
+					(ui.available_width() - create_width - clear_width - 12.0).max(80.0);
 				let field = ui
 					.allocate_ui_with_layout(
 						egui::vec2(field_width, 38.0),
@@ -236,6 +238,18 @@ impl ArchivesUi {
 						},
 					)
 					.inner;
+				if !self.filter.is_empty()
+					&& crate::icons::button(
+						ui,
+						crate::icons::Icon::Close,
+						24.0,
+						&crate::i18n::translate("toasts-show-dismiss"),
+					)
+					.clicked()
+				{
+					self.filter.clear();
+					field.request_focus();
+				}
 				ui.add_space(12.0);
 				ui.add_enabled_ui(can_create && !action_pending, |ui| {
 					create = crate::dialog::action(
@@ -271,8 +285,10 @@ impl ArchivesUi {
 		} else if let Some(target) = target
 			&& let Some(command) = state.open_archived_thread(target)
 		{
+			self.filter.clear();
 			commands.push(command);
 		} else if let Some(target) = active_target {
+			self.filter.clear();
 			commands.push(state.clear_archives());
 			if let Some(command) = state.select(target) {
 				commands.push(command);
@@ -303,6 +319,9 @@ fn thread_card(
 		egui::Sense::click(),
 	);
 	let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+	response.widget_info(|| {
+		egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &thread.name)
+	});
 	if ui.is_rect_visible(rect) {
 		let frame = crate::design::interactive_card_frame(ui, &response);
 		ui.painter().add(frame.paint(rect));

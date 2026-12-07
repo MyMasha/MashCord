@@ -90,8 +90,11 @@ impl Pending {
 			}
 			incoming
 		};
-		let bytes = self.bytes - old_bytes + merged.heap_bytes();
-		let projected = bytes + 100 * size_of::<Update>() + size_of::<Event>();
+		let bytes = self
+			.bytes
+			.saturating_sub(old_bytes)
+			.saturating_add(merged.heap_bytes());
+		let projected = bytes.saturating_add(100 * size_of::<Update>() + size_of::<Event>());
 		if projected > MAX_MEMBER_PRESENCE_BYTES {
 			return;
 		}

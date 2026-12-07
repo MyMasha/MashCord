@@ -19,7 +19,7 @@ pub(crate) struct Thread(());
 impl Thread {
 	pub(crate) fn start() -> Self {
 		if let Ok(mut running) = RUNNING.lock() {
-			*running += 1;
+			*running = running.saturating_add(1);
 		}
 		Self(())
 	}
@@ -28,7 +28,7 @@ impl Thread {
 impl Drop for Thread {
 	fn drop(&mut self) {
 		if let Ok(mut running) = RUNNING.lock() {
-			*running -= 1;
+			*running = running.saturating_sub(1);
 		}
 		ENDED.notify_all();
 	}
@@ -37,18 +37,26 @@ impl Drop for Thread {
 /// Waits up to `timeout` for stopped screen and camera threads to release their encoders.
 /// Call after their owners are dropped and before the process exits. `false` on timeout.
 pub fn wait_for_media_threads(timeout: Duration) -> bool {
-	let deadline = Instant::now() + timeout;
+	let deadline = Instant::now().checked_add(timeout);
 	let Ok(mut running) = RUNNING.lock() else {
 		return false;
 	};
 	while *running > 0 {
-		let left = deadline.saturating_duration_since(Instant::now());
-		if left.is_zero() {
-			return false;
-		}
-		running = match ENDED.wait_timeout(running, left) {
-			Ok((running, _)) => running,
-			Err(_) => return false,
+		running = match deadline {
+			Some(deadline) => {
+				let left = deadline.saturating_duration_since(Instant::now());
+				if left.is_zero() {
+					return false;
+				}
+				match ENDED.wait_timeout(running, left) {
+					Ok((running, _)) => running,
+					Err(_) => return false,
+				}
+			}
+			None => match ENDED.wait(running) {
+				Ok(running) => running,
+				Err(_) => return false,
+			},
 		};
 	}
 	true

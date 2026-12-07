@@ -27,9 +27,17 @@ impl Reply {
 		{
 			return Err("Pinned-message page did not advance in pin order");
 		}
-		let pin_cursor = self
-			.has_more
-			.then(|| self.items.last().expect("nonempty pin page").pinned_at.0);
+		let pin_cursor = if self.has_more {
+			Some(
+				self.items
+					.last()
+					.ok_or("Pinned-message page did not advance in pin order")?
+					.pinned_at
+					.0,
+			)
+		} else {
+			None
+		};
 		let page = SearchPage {
 			hits: self
 				.items

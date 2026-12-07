@@ -62,7 +62,7 @@ impl Gifs {
 			+ self
 				.favorites
 				.iter()
-				.map(|gif| gif.bytes() - size_of::<Gif>())
+				.map(|gif| gif.bytes().saturating_sub(size_of::<Gif>()))
 				.sum::<usize>()
 			+ self
 				.view
@@ -126,11 +126,9 @@ impl State {
 		{
 			self.gifs.hover_sent.pop_front();
 		}
-		let cached = self
-			.gifs
-			.cache
-			.iter()
-			.any(|entry| entry.query.is_none() && entry.loaded.elapsed() < GIF_CACHE_TTL);
+		let cached = self.gifs.cache.iter().any(|entry| {
+			entry.query.is_none() && now.saturating_duration_since(entry.loaded) < GIF_CACHE_TTL
+		});
 		if !cached && self.gifs.hover_sent.len() >= crate::preload::PER_MINUTE {
 			return None;
 		}
@@ -284,7 +282,7 @@ impl State {
 					&& favorites.capacity() * size_of::<Gif>()
 						+ favorites
 							.iter()
-							.map(|gif| gif.bytes() - size_of::<Gif>())
+							.map(|gif| gif.bytes().saturating_sub(size_of::<Gif>()))
 							.sum::<usize>() <= 192 * 1024
 					&& favorites.iter().all(Gif::valid)
 					&& favorites.iter().enumerate().all(|(i, gif)| {
@@ -364,11 +362,9 @@ impl State {
 			.position(|known| known.url == gif.url)
 		{
 			self.gifs.favorites.remove(index);
-		} else if gif.valid() {
+		} else {
 			self.gifs.favorites.insert(0, gif.clone());
 			self.gifs.favorites.truncate(MAX_GIF_FAVORITES);
-		} else {
-			return false;
 		}
 		self.gifs.favorites_changed = true;
 		self.gifs.favorites_edited = true;

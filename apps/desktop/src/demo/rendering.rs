@@ -10,7 +10,7 @@ pub struct RenderingDemo(Arc<Mutex<Option<SurfaceSample>>>);
 
 impl RenderingDemo {
 	pub fn show(&self, ctx: &egui::Context, window: &winit::window::Window) {
-		let sample = *self.0.lock().unwrap();
+		let sample = self.0.lock().ok().and_then(|sample| *sample);
 		egui::Window::new("Native rendering diagnostic").show(ctx, |ui| {
 			let physical = window.inner_size();
 			let native = ctx.input(|input| input.viewport().native_pixels_per_point);
@@ -53,7 +53,9 @@ impl egui_wgpu::CallbackTrait for RenderingDemo {
 		_: &mut egui_wgpu::CallbackResources,
 	) -> Vec<wgpu::CommandBuffer> {
 		// The pinned painter builds this from the configured surface, not logical UI size.
-		*self.0.lock().unwrap() = Some((screen.size_in_pixels, screen.pixels_per_point));
+		if let Ok(mut slot) = self.0.lock() {
+			*slot = Some((screen.size_in_pixels, screen.pixels_per_point));
+		}
 		Vec::new()
 	}
 

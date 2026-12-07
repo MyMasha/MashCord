@@ -190,11 +190,11 @@ in
             ''
             + lib.optionalString isLinux ''
                 install -Dm444 packaging/linux/mashcord.desktop \
-                  $out/share/applications/cz.viceverse.mashcord.desktop
-                substituteInPlace $out/share/applications/cz.viceverse.mashcord.desktop \
+                  "$out/share/applications/cz.viceverse.mashcord.desktop"
+                substituteInPlace "$out/share/applications/cz.viceverse.mashcord.desktop" \
                   --replace-fail "Exec=mashcord" "Exec=$out/bin/mashcord"
-                mkdir -p $out/share/icons
-                cp -R packaging/linux/hicolor $out/share/icons/
+                mkdir -p "$out/share/icons"
+                cp -R packaging/linux/hicolor "$out/share/icons/"
             ''
             # The executable lives inside the bundle so macOS resolves its Info.plist
             # (privacy usage descriptions, identifier and icon) from the launched binary.

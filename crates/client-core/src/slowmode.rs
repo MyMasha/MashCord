@@ -41,7 +41,7 @@ impl State {
 		}
 		let now = Instant::now();
 		let sends = &mut self.slowmode_cooldowns.0;
-		sends.retain(|(id, sent)| *id != channel && now.duration_since(*sent) < LONGEST);
+		sends.retain(|(id, sent)| *id != channel && now.saturating_duration_since(*sent) < LONGEST);
 		if sends.len() >= MAX_COOLDOWNS
 			&& let Some(oldest) = (0..sends.len()).min_by_key(|index| sends[*index].1)
 		{

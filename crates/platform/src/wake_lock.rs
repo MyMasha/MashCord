@@ -118,7 +118,11 @@ fn linux_inhibit_worker(reason: String, stop_rx: std::sync::mpsc::Receiver<()>) 
 		),
 	];
 
-	let Ok(bus) = zbus::blocking::Connection::session() else {
+	let Ok(bus) = zbus::blocking::connection::Builder::session().and_then(|builder| {
+		builder
+			.method_timeout(std::time::Duration::from_secs(2))
+			.build()
+	}) else {
 		return;
 	};
 

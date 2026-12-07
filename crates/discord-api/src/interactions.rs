@@ -43,8 +43,12 @@ pub(crate) fn valid_uploads(request: &Request, count: usize) -> bool {
 	fn walk(
 		c: &model::Component,
 		count: usize,
+		depth: usize,
 		seen: &mut std::collections::BTreeSet<usize>,
 	) -> bool {
+		if depth > 8 {
+			return false;
+		}
 		if c.kind == 19
 			&& !c.values.iter().all(|v| {
 				v.parse::<usize>()
@@ -56,12 +60,12 @@ pub(crate) fn valid_uploads(request: &Request, count: usize) -> bool {
 		c.components
 			.iter()
 			.chain(c.component.as_deref())
-			.all(|c| walk(c, count, seen))
+			.all(|c| walk(c, count, depth + 1, seen))
 	}
 	let mut seen = std::collections::BTreeSet::new();
 	match &request.data {
 		Data::Modal { components, .. } => {
-			components.iter().all(|c| walk(c, count, &mut seen)) && seen.len() == count
+			components.iter().all(|c| walk(c, count, 0, &mut seen)) && seen.len() == count
 		}
 		_ => count == 0,
 	}
@@ -171,13 +175,32 @@ impl DiscordApi {
 			body["message_id"] = json!(request.message_id.ok_or(Failure::Protocol)?);
 			body["message_flags"] = json!(request.message_flags);
 		}
-		if serde_json::to_vec(&body)
-			.map_err(|_| Failure::Protocol)?
-			.len() > 256 * 1024
-		{
-			return Err(Failure::ProtocolAt(
-				"Interaction is too large; nothing was sent",
-			));
+		struct BoundedLen {
+			len: usize,
+			limit: usize,
+		}
+		impl std::io::Write for BoundedLen {
+			fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+				self.len = self.len.saturating_add(buf.len());
+				if self.len > self.limit {
+					return Err(std::io::Error::other("limit exceeded"));
+				}
+				Ok(buf.len())
+			}
+			fn flush(&mut self) -> std::io::Result<()> {
+				Ok(())
+			}
+		}
+		let mut counter = BoundedLen {
+			len: 0,
+			limit: 256 * 1024,
+		};
+		if serde_json::to_writer(&mut counter, &body).is_err() {
+			return Err(if counter.len > counter.limit {
+				Failure::ProtocolAt("Interaction is too large; nothing was sent")
+			} else {
+				Failure::Protocol
+			});
 		}
 		self.request_limited(wreq::Method::POST, "/interactions", Some(body), 64 * 1024)
 			.await
@@ -186,7 +209,14 @@ impl DiscordApi {
 }
 
 pub(crate) fn valid_file_types(request: &Request, sources: &[crate::upload::Source]) -> bool {
-	fn valid(component: &model::Component, sources: &[crate::upload::Source]) -> bool {
+	fn valid(
+		component: &model::Component,
+		sources: &[crate::upload::Source],
+		depth: usize,
+	) -> bool {
+		if depth > 8 {
+			return false;
+		}
 		(component.kind != 19
 			|| component.values.iter().all(|value| {
 				value
@@ -198,10 +228,10 @@ pub(crate) fn valid_file_types(request: &Request, sources: &[crate::upload::Sour
 			.components
 			.iter()
 			.chain(component.component.as_deref())
-			.all(|c| valid(c, sources))
+			.all(|c| valid(c, sources, depth + 1))
 	}
 	match &request.data {
-		Data::Modal { components, .. } => components.iter().all(|c| valid(c, sources)),
+		Data::Modal { components, .. } => components.iter().all(|c| valid(c, sources, 0)),
 		_ => sources.is_empty(),
 	}
 }

@@ -259,9 +259,8 @@ pub(super) fn create_stage() -> Result<Staged, String> {
 		{
 			return Err("An unexpected file is occupying update storage.".into());
 		}
-		let helper_alive = fs::read_to_string(entry.path().join("helper-ready"))
-			.ok()
-			.filter(|s| s.len() <= 16)
+		let helper_alive = read_small_file(&entry.path().join("helper-ready"), 16)
+			.and_then(|bytes| String::from_utf8(bytes).ok())
 			.and_then(|s| s.trim().parse::<u32>().ok())
 			.is_some_and(process_alive);
 		if helper_alive || (pid != std::process::id() && process_alive(pid)) {
@@ -269,7 +268,9 @@ pub(super) fn create_stage() -> Result<Staged, String> {
 				"Another MashCord instance is preparing an update. Close it and try again.".into(),
 			);
 		}
-		if fs::read(entry.path().join("owner")).ok().as_deref() != Some(b"mashcord-updater-v1") {
+		if read_small_file(&entry.path().join("owner"), 64).as_deref()
+			!= Some(b"mashcord-updater-v1")
+		{
 			return Err(
 				"An unrecognized directory occupies update storage; move it before trying again."
 					.into(),
@@ -311,6 +312,16 @@ pub(super) fn create_stage() -> Result<Staged, String> {
 		installation,
 		digest: [0; 32],
 	})
+}
+fn read_small_file(path: &Path, limit: usize) -> Option<Vec<u8>> {
+	let metadata = fs::symlink_metadata(path).ok()?;
+	if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > limit as u64 {
+		return None;
+	}
+	let file = fs::File::open(path).ok()?;
+	let mut bytes = Vec::new();
+	file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+	(bytes.len() <= limit).then_some(bytes)
 }
 fn file_digest(path: &Path) -> Result<[u8; 32], String> {
 	use sha2::{Digest, Sha256};
@@ -440,7 +451,12 @@ fn safe_path(name: &str) -> Result<PathBuf, String> {
 		let part = part
 			.to_str()
 			.ok_or("The update archive contains a non-Unicode path.")?;
-		let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+		let stem = part
+			.split('.')
+			.next()
+			.unwrap_or("")
+			.trim_end()
+			.to_ascii_uppercase();
 		if part.ends_with([' ', '.'])
 			|| part.chars().any(|c| ":<>\"|?*".contains(c))
 			|| matches!(
@@ -1190,5 +1206,11 @@ mod tests {
 	#[test]
 	fn guarded_zip_reader_and_archive_limits() {
 		super::debug_check().unwrap();
+		for path in ["a/CON .txt", "a/NUL  .md", "a/COM1 .exe"] {
+			assert!(
+				super::safe_path(path).is_err(),
+				"safe_path accepted Windows reserved device name with trailing spaces: {path}"
+			);
+		}
 	}
 }

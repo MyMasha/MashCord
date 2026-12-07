@@ -1215,9 +1215,7 @@ fn log_session_event(event: &Event) {
 fn access_candidates(state: &State, event: &Event) -> Vec<model::Id> {
 	use client_core::permissions::Event as Permission;
 	let (guilds, channel): (Option<Vec<model::Id>>, Option<model::Id>) = match event {
-		Event::Startup(_) | Event::Ready { .. } | Event::Permissions(Permission::Snapshot(_)) => {
-			(None, None)
-		}
+		Event::Startup(_) | Event::Ready { .. } => (None, None),
 		Event::Permissions(permission) => match permission {
 			Permission::Guild(guild) => (Some(vec![guild.id]), None),
 			Permission::Role { guild, .. }
@@ -1227,7 +1225,7 @@ fn access_candidates(state: &State, event: &Event) -> Vec<model::Id> {
 			| Permission::UnavailableGuild(guild) => (Some(vec![*guild]), None),
 			Permission::Members(members) => (Some(members.iter().map(|m| m.0).collect()), None),
 			Permission::Channel { channel, .. } => (None, Some(*channel)),
-			Permission::Snapshot(_) => unreachable!(),
+			Permission::Snapshot(_) => (None, None),
 		},
 		Event::ChannelCreated(channel) | Event::ChannelRestored(channel) => {
 			// A new channel cannot revoke existing access. Duplicate IDs can replace metadata.
@@ -1498,7 +1496,7 @@ fn demo_fetch(command: &Command) -> bool {
 		Command::ServerAdmin { action, .. } => !action.write(),
 		Command::ServerSettings { edit, .. } => edit.is_none(),
 		Command::Onboarding { action, .. } => matches!(action, onboarding::Action::Load { .. }),
-		Command::GuildFolders(change) => change.is_none(),
+		Command::GuildFolders { settings, .. } => settings.is_none(),
 		Command::MessagingPermissions { change, .. } => change.is_none(),
 		Command::EditProfile { changes, .. } => changes.is_none(),
 		Command::GifFavorites { change, .. } => change.is_none(),
@@ -3791,10 +3789,10 @@ impl Desktop {
 			self.messaging.discord_activity_sharing_busy,
 			self.messaging.discord_activity_sharing_retry,
 		);
-		let previous_game = self.messaging.own_game.clone();
 		let previous_status = self.messaging.game_activity_status;
 		#[cfg(feature = "demo")]
 		if self.state.demo {
+			let previous_game = self.messaging.own_game.clone();
 			let activity = self
 				.messaging
 				.share_game_activity
@@ -3861,12 +3859,13 @@ impl Desktop {
 			self.game_activity.failed = !accepted;
 			self.cache_pending += usize::from(accepted);
 		}
-		self.messaging.own_game = None;
 		self.messaging.discord_activity_sharing = None;
 		self.messaging.discord_activity_sharing_busy = false;
 		self.messaging.discord_activity_sharing_retry = false;
 		let sharing_request = self.messaging.discord_activity_sharing_request.take();
-		let mut own_activity = None;
+		let mut has_game_activity = false;
+		let mut game_changed = false;
+		let mut changed = false;
 		self.messaging.game_activity_status = self.game_activity.status();
 		if let Some(connection) = &self.connection {
 			let custom_changed = self.extensions.take_rich_presence_change();
@@ -3911,10 +3910,21 @@ impl Desktop {
 			}
 			if self.game_activity.enabled && self.state.gateway_connected {
 				match &*connection.game_activity.borrow() {
-					Ok(game) => {
-						self.messaging.own_game = game.as_ref().map(model::RichActivity::summary);
-						own_activity = game.clone();
-						if game.is_some() && !self.game_activity.needs_attention() {
+					Ok(Some(game)) => {
+						has_game_activity = true;
+						if self.state.local_game_activity.as_ref() != Some(game)
+							|| self.messaging.own_game.is_none()
+						{
+							let summary = game.summary();
+							if self.messaging.own_game.as_deref() != Some(summary.as_str()) {
+								self.messaging.own_game = Some(summary);
+								game_changed = true;
+							}
+							if self.state.local_game_activity.as_ref() != Some(game) {
+								changed = self.state.set_local_game_activity(Some(game.clone()));
+							}
+						}
+						if !self.game_activity.needs_attention() {
 							use discord_gateway::ActivityObservation as Observation;
 							self.messaging.game_activity_status = match *connection
 								.activity_observation
@@ -3931,6 +3941,7 @@ impl Desktop {
 							};
 						}
 					}
+					Ok(None) => {}
 					Err(error) => self.messaging.game_activity_status = error,
 				}
 				match *connection.activity_sharing.borrow() {
@@ -3981,14 +3992,24 @@ impl Desktop {
 			.min(u128::from(u64::MAX)) as u64;
 		self.registered_games.record(&mut self.messaging, now_ms);
 		// Keep the existing game preview; Spotify fills the activity card while no game is active.
-		if own_activity.is_none() && self.state.gateway_connected {
-			own_activity = self.connection.as_ref().and_then(|connection| {
-				connection
-					.spotify_activity
-					.borrow()
-					.as_ref()
-					.map(|activity| activity.display())
-			});
+		if !has_game_activity {
+			if self.messaging.own_game.is_some() {
+				self.messaging.own_game = None;
+				game_changed = true;
+			}
+			let own_activity = self
+				.state
+				.gateway_connected
+				.then_some(self.connection.as_ref())
+				.flatten()
+				.and_then(|connection| {
+					connection
+						.spotify_activity
+						.borrow()
+						.as_ref()
+						.map(|activity| activity.display())
+				});
+			changed = self.state.set_local_game_activity(own_activity);
 		}
 		let previous_auto_dnd = self.messaging.auto_dnd_active;
 		let game_active =
@@ -3998,16 +4019,15 @@ impl Desktop {
 			.power_modules()
 			.is_enabled(model::PowerModuleId::AutoDndWhilePlaying)
 			&& game_active;
-		let changed = self.state.set_local_game_activity(own_activity);
 		if changed
+			|| game_changed
 			|| previous_auto_dnd != self.messaging.auto_dnd_active
 			|| previous_sharing
 				!= (
 					self.messaging.discord_activity_sharing,
 					self.messaging.discord_activity_sharing_busy,
 					self.messaging.discord_activity_sharing_retry,
-				) || previous_game != self.messaging.own_game
-			|| previous_status != self.messaging.game_activity_status
+				) || previous_status != self.messaging.game_activity_status
 		{
 			ctx.request_repaint();
 		}
@@ -4088,6 +4108,58 @@ impl Desktop {
 			self.request_history_clear(account);
 		}
 	}
+	fn dispatch_staged_upload(
+		&mut self,
+		command: Command,
+		mut source: Vec<discord_api::upload::Source>,
+		nonce: Option<&str>,
+	) -> Option<Command> {
+		if self.connection.is_none() {
+			return Some(command);
+		}
+		if self
+			.messaging
+			.power_modules()
+			.is_enabled(model::PowerModuleId::AnonymiseFileNames)
+		{
+			uploads::anonymise_sources(&mut source);
+		}
+		let (progress, receive) =
+			tokio::sync::watch::channel(discord_api::upload::Status::Preparing);
+		let (cancel, _) = tokio::sync::watch::channel(false);
+		if self.uploads.begin_upload(receive, cancel.clone()).is_err() {
+			return Some(command);
+		}
+		if let Some(nonce) = nonce {
+			self.uploads.sends(nonce);
+		}
+		let request = uploads::UploadRequest {
+			command,
+			source,
+			progress,
+			cancel,
+		};
+		self.messaging.attachment = None;
+		let Some(connection) = self.connection.as_ref() else {
+			request
+				.progress
+				.send_replace(discord_api::upload::Status::Failed(
+					"Upload queue full; reselect the file",
+				));
+			self.state.command_rejected(request.command);
+			return None;
+		};
+		if let Err(error) = connection.uploads.try_send(request) {
+			let request = error.into_inner();
+			request
+				.progress
+				.send_replace(discord_api::upload::Status::Failed(
+					"Upload queue full; reselect the file",
+				));
+			self.state.command_rejected(request.command);
+		}
+		None
+	}
 	/// Dispatches one queued command to the demo or live transport.
 	fn command(&mut self, command: Command) {
 		// The offline preview has no one to tell; SilentTyping also suppresses typing broadcasts.
@@ -4154,41 +4226,16 @@ impl Desktop {
 			let available = attachment_send_allowed(&self.state, channel)
 				&& !self.fixture_only
 				&& self.connection.is_some();
-			if available
-				&& let Some(mut source) = self.uploads.take_source(self.state.generation, channel)
+			let command = if available
+				&& let Some(source) = self.uploads.take_source(self.state.generation, channel)
 			{
-				if self
-					.messaging
-					.power_modules()
-					.is_enabled(model::PowerModuleId::AnonymiseFileNames)
-				{
-					uploads::anonymise_sources(&mut source);
+				match self.dispatch_staged_upload(command, source, Some(&nonce)) {
+					None => return,
+					Some(command) => command,
 				}
-				let (progress, receive) =
-					tokio::sync::watch::channel(discord_api::upload::Status::Preparing);
-				let (cancel, _) = tokio::sync::watch::channel(false);
-				if self.uploads.begin_upload(receive, cancel.clone()).is_ok() {
-					self.uploads.sends(&nonce);
-					let request = uploads::UploadRequest {
-						command,
-						source,
-						progress,
-						cancel,
-					};
-					self.messaging.attachment = None;
-					if let Err(error) = self.connection.as_ref().unwrap().uploads.try_send(request)
-					{
-						let request = error.into_inner();
-						request
-							.progress
-							.send_replace(discord_api::upload::Status::Failed(
-								"Upload queue full; reselect the file",
-							));
-						self.state.command_rejected(request.command);
-					}
-					return;
-				}
-			}
+			} else {
+				command
+			};
 			// Nothing left the client: keep the caption, reply and staged files for a retry.
 			let failure = "File not sent; check the connection and attachment, then send again";
 			if self.state.return_unsent(command, failure) {
@@ -4217,38 +4264,10 @@ impl Desktop {
 				&& self.state.selected == Some(parent)
 				&& self.connection.is_some();
 			if available
-				&& let Some(mut source) = self.uploads.take_source(self.state.generation, parent)
+				&& let Some(source) = self.uploads.take_source(self.state.generation, parent)
+				&& self.dispatch_staged_upload(command, source, None).is_none()
 			{
-				if self
-					.messaging
-					.power_modules()
-					.is_enabled(model::PowerModuleId::AnonymiseFileNames)
-				{
-					uploads::anonymise_sources(&mut source);
-				}
-				let (progress, receive) =
-					tokio::sync::watch::channel(discord_api::upload::Status::Preparing);
-				let (cancel, _) = tokio::sync::watch::channel(false);
-				if self.uploads.begin_upload(receive, cancel.clone()).is_ok() {
-					let request = uploads::UploadRequest {
-						command,
-						source,
-						progress,
-						cancel,
-					};
-					self.messaging.attachment = None;
-					if let Err(error) = self.connection.as_ref().unwrap().uploads.try_send(request)
-					{
-						let request = error.into_inner();
-						request
-							.progress
-							.send_replace(discord_api::upload::Status::Failed(
-								"Upload queue full; reselect the file",
-							));
-						self.state.command_rejected(request.command);
-					}
-					return;
-				}
+				return;
 			}
 			self.state.apply_post(
 				parent,
@@ -4427,9 +4446,10 @@ impl Desktop {
 					request,
 					action,
 				} => demo::onboarding::execute(guild, request, action),
-				Command::GuildFolders(settings) => Event::GuildFolders(Ok(settings
-					.map(|(_, settings)| settings)
-					.unwrap_or_default())),
+				Command::GuildFolders { request, settings } => Event::GuildFolders {
+					request,
+					result: Ok(settings.map(|(_, settings)| settings).unwrap_or_default()),
+				},
 				Command::SendServerInvite {
 					guild,
 					user,
@@ -5104,11 +5124,12 @@ impl Desktop {
 						.timeline
 						.get(message)
 						.cloned()
+						.zip(self.state.user.clone())
 						.ok_or(Failure::Protocol)
-						.map(|mut m| {
+						.map(|(mut m, author)| {
 							m.id = model::Id(self.synthetic_id);
 							m.channel = channel;
-							m.author = self.state.user.clone().unwrap();
+							m.author = author;
 							m.author_nick = None;
 							m.author_roles.clear();
 							m.nonce = Some(nonce.clone());
@@ -5129,24 +5150,28 @@ impl Desktop {
 					reply,
 				} => {
 					self.synthetic_id += 1;
-					let mut message = test_support::message(self.synthetic_id, channel);
-					message.author = self.state.user.clone().unwrap();
-					message.content = content;
-					message.sticker_items = sticker
-						.and_then(|id| {
-							self.state
-								.pending
-								.iter()
-								.find_map(|p| p.sticker.as_ref().filter(|s| s.id == id).cloned())
-						})
-						.into_iter()
-						.collect();
-					message.nonce = Some(nonce.clone());
-					message.reply_to = reply.map(client_core::Reply::target);
-					Event::SendResult {
-						nonce,
-						result: Ok(message),
-					}
+					let result = self
+						.state
+						.user
+						.clone()
+						.ok_or(Failure::Protocol)
+						.map(|author| {
+							let mut message = test_support::message(self.synthetic_id, channel);
+							message.author = author;
+							message.content = content;
+							message.sticker_items = sticker
+								.and_then(|id| {
+									self.state.pending.iter().find_map(|p| {
+										p.sticker.as_ref().filter(|s| s.id == id).cloned()
+									})
+								})
+								.into_iter()
+								.collect();
+							message.nonce = Some(nonce.clone());
+							message.reply_to = reply.map(client_core::Reply::target);
+							message
+						});
+					Event::SendResult { nonce, result }
 				}
 				Command::Edit {
 					request,
@@ -6554,9 +6579,7 @@ impl eframe::App for Desktop {
 			self.fixture_only || self.state.demo,
 		);
 		self.messaging.sync_reading_zoom(ctx);
-		gpu_video::begin_batch();
 		self.poll(ctx);
-		gpu_video::flush();
 		#[cfg(feature = "demo")]
 		if self.demo_loading {
 			self.hold_demo_loading();
@@ -6796,6 +6819,7 @@ impl eframe::App for Desktop {
 			self.audio.stop();
 			self.messaging.audio().stop();
 		}
+		gpu_video::begin_batch();
 		self.video.poll(self.messaging.video(), ctx);
 		let audio = self.audio.poll();
 		let player = self.messaging.audio();
@@ -6870,6 +6894,7 @@ impl eframe::App for Desktop {
 		} else {
 			self.voice.stop();
 		}
+		gpu_video::flush();
 		let hold_wake_lock = self.state.auth == AuthState::Authenticated
 			&& !self.fixture_only
 			&& self.state.voice.active.as_ref().is_some_and(|call| {
@@ -7077,12 +7102,23 @@ impl eframe::App for Desktop {
 		}
 		// Offline fixtures may stage a synthetic attachment without any upload selection.
 		if !self.state.demo || self.uploads.selection().is_some() {
-			self.messaging.attachment = self
-				.uploads
-				.selection()
-				.map(|(name, size)| (name.to_owned(), size));
-			self.messaging.attachment_previews = self.uploads.previews();
-			self.messaging.attachment_files = self.uploads.staged_files();
+			if let Some((name, size)) = self.uploads.selection() {
+				if self
+					.messaging
+					.attachment
+					.as_ref()
+					.is_none_or(|(current_name, current_size)| {
+						current_name != name || *current_size != size
+					}) {
+					self.messaging.attachment = Some((name.to_owned(), size));
+				}
+				self.messaging.attachment_previews = self.uploads.previews();
+				self.messaging.attachment_files = self.uploads.staged_files();
+			} else {
+				self.messaging.attachment = None;
+				self.messaging.attachment_previews.clear();
+				self.messaging.attachment_files.clear();
+			}
 		}
 		self.messaging
 			.external_upload
@@ -7104,19 +7140,37 @@ impl eframe::App for Desktop {
 			self.downloads.cancel();
 		}
 
-		let download_status = match self.downloads.poll() {
-			downloads::Status::Idle | downloads::Status::Choosing => String::new(),
-			downloads::Status::Downloading { total: 0, .. } => "Loading image…".into(),
+		let downloads = self.messaging.downloads();
+		match self.downloads.poll() {
+			downloads::Status::Idle
+			| downloads::Status::Choosing
+			| downloads::Status::Saved
+			| downloads::Status::Cancelled
+			| downloads::Status::Copied => downloads.status.clear(),
+			downloads::Status::Downloading { total: 0, .. } => {
+				if downloads.status != "Loading image…" {
+					downloads.status.clear();
+					downloads.status.push_str("Loading image…");
+				}
+			}
 			downloads::Status::Downloading { received, total } => {
-				format!("Downloading: {} / {} KiB", received / 1024, total / 1024)
+				use std::fmt::Write as _;
+				downloads.status.clear();
+				let _ = write!(
+					downloads.status,
+					"Downloading: {} / {} KiB",
+					received / 1024,
+					total / 1024
+				);
 			}
-			downloads::Status::Saved | downloads::Status::Cancelled | downloads::Status::Copied => {
-				String::new()
+			downloads::Status::Failed(error) => {
+				if downloads.status != *error {
+					downloads.status.clear();
+					downloads.status.push_str(error);
+				}
 			}
-			downloads::Status::Failed(error) => (*error).into(),
-		};
-		self.messaging.downloads().active = self.downloads.is_active();
-		self.messaging.downloads().status = download_status;
+		}
+		downloads.active = self.downloads.is_active();
 		if close_requested && self.extensions.cleanup_pending() {
 			self.extension_close_pending = true;
 			ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -7268,7 +7322,10 @@ impl eframe::App for Desktop {
 							);
 						});
 						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-							if !self.messaging.hide_title_bar {
+							if (ui::design::WINDOW_CONTROLS_WIDTH > 0.0
+								&& !self.messaging.hide_title_bar)
+								|| self.messaging.uses_custom_title_bar()
+							{
 								ui::design::window_controls(ui);
 							}
 							if ui
@@ -7740,11 +7797,11 @@ impl eframe::App for Desktop {
 				}
 			}
 			for key in self.messaging.take_avatar_requests() {
-				if !self
-					.avatars
-					.as_ref()
-					.is_some_and(|worker| worker.request(key.clone()))
-				{
+				let rejected = match &self.avatars {
+					Some(worker) => worker.try_request(key).err(),
+					None => Some(key),
+				};
+				if let Some(key) = rejected {
 					self.messaging.accept_avatar(&ctx, key, None);
 				}
 			}

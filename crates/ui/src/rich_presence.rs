@@ -170,6 +170,9 @@ fn form(
 					.width(ui.available_width())
 					.selected_text(selected.as_str())
 					.show_ui(ui, |ui| {
+						if options.is_empty() {
+							design::hint(ui, "No options available");
+						}
 						for option in options {
 							ui.selectable_value(selected, option.clone(), option);
 						}

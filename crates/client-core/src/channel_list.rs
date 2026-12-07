@@ -7,10 +7,7 @@
 //! sidebar changes. Discord takes complete flag values, so the transport rebases the planned
 //! opt-in bits onto the newest settings row right before sending; other bits, such as
 //! favorites changed by another session meanwhile, are kept.
-use crate::{
-	Command, State,
-	auth::{AuthState, Failure},
-};
+use crate::{ActionLane, Command, State, auth::Failure};
 use model::{Channel, Id};
 use std::{
 	collections::BTreeMap,
@@ -102,30 +99,38 @@ pub enum Event {
 	},
 }
 
+impl Event {
+	pub(crate) fn bytes(&self) -> usize {
+		match self {
+			Self::Written { result, .. } => result.as_ref().map_or(0, |write| write.bytes()),
+		}
+	}
+}
+
+struct PendingWrite {
+	write: Write,
+	latest: Latest,
+}
+
 #[derive(Default)]
 pub struct ChannelList {
-	sequence: u64,
-	/// The write, its request number, whether a settings row already carried it, and the
-	/// newest values shared with the transport.
-	pending: Option<(Write, u64, bool, Latest)>,
+	lane: ActionLane<PendingWrite>,
 	status: Option<(Id, &'static str)>,
 }
 impl ChannelList {
 	/// Drops the pending write. A request still waiting for admission finds an empty base and
 	/// sends nothing.
 	fn take(&mut self) -> Option<Write> {
-		let (write, _, _, latest) = self.pending.take()?;
-		if let Ok(mut latest) = latest.lock() {
+		let flight = self.lane.cancel()?;
+		if let Ok(mut latest) = flight.data.latest.lock() {
 			*latest = None;
 		}
-		Some(write)
+		Some(flight.data.write)
 	}
 	pub(crate) fn reset(&mut self) {
 		self.take();
-		*self = Self {
-			sequence: self.sequence,
-			..Self::default()
-		};
+		self.lane.reset();
+		self.status = None;
 	}
 }
 
@@ -142,6 +147,13 @@ impl State {
 			.setting(Some(guild))
 			.and_then(|setting| setting.channel_flags(channel))
 			.is_some_and(|flags| flags & OPT_IN_ENABLED != 0)
+	}
+	fn opted_in_or_parent(&self, guild: Id, channel: &Channel) -> bool {
+		self.opted_in(guild, channel.id)
+			|| (channel.kind != 4
+				&& channel
+					.parent_id
+					.is_some_and(|parent| self.opted_in(guild, parent)))
 	}
 	/// Whether the sidebar lists this channel. Outside opt-in mode, or while the settings are
 	/// unknown, every channel is listed. Threads follow their parent; the open conversation and
@@ -170,11 +182,7 @@ impl State {
 				c.id
 			}
 		});
-		self.opted_in(guild, channel.id)
-			|| (channel.kind != 4
-				&& channel
-					.parent_id
-					.is_some_and(|parent| self.opted_in(guild, parent)))
+		self.opted_in_or_parent(guild, channel)
 			|| focused == Some(channel.id)
 			|| self
 				.voice
@@ -188,15 +196,10 @@ impl State {
 		let Some(guild) = channel.guild else {
 			return true;
 		};
-		self.channel_list_opt_in(guild) != Some(true)
-			|| self.opted_in(guild, channel.id)
-			|| (channel.kind != 4
-				&& channel
-					.parent_id
-					.is_some_and(|parent| self.opted_in(guild, parent)))
+		self.channel_list_opt_in(guild) != Some(true) || self.opted_in_or_parent(guild, channel)
 	}
 	pub fn channel_list_pending(&self) -> bool {
-		self.channel_list.pending.is_some()
+		self.channel_list.lane.is_pending()
 	}
 	pub fn channel_list_status(&self, guild: Id) -> Option<&'static str> {
 		self.channel_list
@@ -207,7 +210,7 @@ impl State {
 	pub fn can_change_channel_list(&self, guild: Id) -> bool {
 		guild.0 != 0
 			&& self.guild(guild).is_some()
-			&& (self.demo || (self.auth == AuthState::Authenticated && self.gateway_connected))
+			&& self.is_online()
 			&& !self.channel_list_pending()
 			&& self
 				.notification_preferences
@@ -349,10 +352,11 @@ impl State {
 				.collect(),
 		};
 		let latest = Arc::new(Mutex::new(Some(base)));
-		self.channel_list.sequence = self.channel_list.sequence.wrapping_add(1);
-		let request = self.channel_list.sequence;
 		self.channel_list.status = None;
-		self.channel_list.pending = Some((write.clone(), request, false, latest.clone()));
+		let request = self.channel_list.lane.start(PendingWrite {
+			write: write.clone(),
+			latest: latest.clone(),
+		});
 		Some(Command::ChannelList {
 			request,
 			write: Box::new(write),
@@ -365,11 +369,15 @@ impl State {
 	pub(crate) fn observe_channel_list_settings(
 		&mut self,
 		entries: &[crate::notifications::Setting],
+		replace: bool,
 	) {
-		let Some((write, _, observed, latest)) = &mut self.channel_list.pending else {
+		let Some(flight) = self.channel_list.lane.pending_mut() else {
 			return;
 		};
+		let write = &flight.data.write;
+		let mut found = false;
 		for s in entries.iter().filter(|s| s.guild == Some(write.guild)) {
+			found = true;
 			// Unknown flags (an override with null flags) never stand in for the write.
 			let base = s.flags.map(|flags| Base {
 				flags,
@@ -383,7 +391,7 @@ impl State {
 					.collect(),
 			});
 			// The newest row decides; an earlier match no longer holds once a row differs.
-			*observed = base.as_ref().is_some_and(|base| {
+			flight.observed = base.as_ref().is_some_and(|base| {
 				write
 					.flags
 					.is_none_or(|flags| base.flags & MODE_BITS == flags & MODE_BITS)
@@ -391,9 +399,29 @@ impl State {
 						base.channel(*id) & OPT_IN_ENABLED == flags & OPT_IN_ENABLED
 					})
 			});
-			if let Ok(mut latest) = latest.lock() {
+			if let Ok(mut latest) = flight.data.latest.lock() {
 				*latest = base;
 			}
+		}
+		if replace && !found {
+			// A full replacement snapshot omitting this guild resets it to DEFAULT_GUILD
+			// (flags: Some(0), empty overrides).
+			flight.observed = true;
+			if let Ok(mut latest) = flight.data.latest.lock() {
+				*latest = Some(Base {
+					flags: 0,
+					channels: Vec::new(),
+				});
+			}
+		}
+	}
+	pub(crate) fn invalidate_channel_list_settings(&mut self) {
+		let Some(flight) = self.channel_list.lane.pending_mut() else {
+			return;
+		};
+		flight.observed = true;
+		if let Ok(mut latest) = flight.data.latest.lock() {
+			*latest = None;
 		}
 	}
 	pub(crate) fn cancel_channel_list(&mut self) {
@@ -410,15 +438,14 @@ impl State {
 			request,
 			result,
 		} = event;
-		let Some((write, sequence, ..)) = &self.channel_list.pending else {
+		let Some(flight) = self
+			.channel_list
+			.lane
+			.take_matching(request, |pending| pending.write.guild == guild)
+		else {
 			return Ok(());
 		};
-		if write.guild != guild || *sequence != request {
-			return Ok(());
-		}
-		let Some((_, _, observed, _)) = self.channel_list.pending.take() else {
-			return Ok(());
-		};
+		let observed = flight.observed;
 		let status = match result {
 			Err(failure) => {
 				if failure.ends_session() {
@@ -427,10 +454,14 @@ impl State {
 				failure.label()
 			}
 			Ok(sent) => {
-				if !observed {
-					self.confirm_channel_list(&sent)?;
+				if sent.guild != guild || !sent.valid() {
+					Failure::Ambiguous.label()
+				} else {
+					if !observed {
+						self.confirm_channel_list(&sent)?;
+					}
+					"Channel list updated"
 				}
-				"Channel list updated"
 			}
 		};
 		self.channel_list.status = Some((guild, status));
@@ -935,5 +966,146 @@ mod tests {
 			.unwrap();
 		let cyclic = state.channel(Id(30)).unwrap().clone();
 		assert!(state.channel_listed(&cyclic));
+	}
+
+	#[test]
+	fn apply_channel_list_rejects_mismatched_sent_guild() {
+		let mut state = state(0, vec![]);
+		assert_eq!(state.channel_list_opt_in(Id(999)), Some(false));
+		let Some(Command::ChannelList { request, .. }) =
+			state.change_channel_list(Id(100), Change::ShowAll(false))
+		else {
+			panic!("expected channel list write");
+		};
+		let write_for_999 = Write {
+			guild: Id(999),
+			flags: Some(OPT_IN_CHANNELS_ON),
+			channels: vec![(Id(5), OPT_IN_ENABLED)],
+		};
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::ChannelList(Event::Written {
+				guild: Id(100),
+				request,
+				result: Ok(Box::new(write_for_999)),
+			}),
+		});
+		assert_eq!(state.channel_list_opt_in(Id(999)), Some(false));
+		assert_eq!(
+			state
+				.notification_preferences
+				.setting(Some(Id(999)))
+				.and_then(|setting| setting.channel_flags(Id(5))),
+			Some(0)
+		);
+	}
+
+	#[test]
+	fn notification_preferences_invalidate_clears_pending_channel_list_base_and_confirmation() {
+		let mut state = state(
+			OPT_IN_CHANNELS_ON,
+			vec![(Id(2), OPT_IN_ENABLED), (Id(5), OPT_IN_ENABLED)],
+		);
+		let Some(Command::ChannelList {
+			request,
+			write,
+			latest,
+		}) = state.change_channel_list(
+			Id(100),
+			Change::List {
+				channel: Id(2),
+				listed: false,
+			},
+		)
+		else {
+			panic!("expected channel list write");
+		};
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::NotificationPreferences(notifications::Event::Invalidate),
+		});
+		assert!(
+			latest.lock().unwrap().is_none(),
+			"Invalidate must clear the shared rebase base for a pending channel list write"
+		);
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::ChannelList(Event::Written {
+				guild: Id(100),
+				request,
+				result: Ok(write),
+			}),
+		});
+		assert!(
+			state
+				.notification_preferences
+				.setting(Some(Id(100)))
+				.is_none(),
+			"late confirmation after Invalidate must not synthesize a guild setting row"
+		);
+	}
+
+	#[test]
+	fn replace_true_settings_snapshot_omitting_guild_updates_pending_channel_list_base() {
+		let mut state = state(
+			OPT_IN_CHANNELS_ON | (1 << 11),
+			vec![(Id(2), OPT_IN_ENABLED | (1 << 11)), (Id(5), OPT_IN_ENABLED)],
+		);
+		let Some(Command::ChannelList {
+			request,
+			write,
+			latest,
+		}) = state.change_channel_list(
+			Id(100),
+			Change::List {
+				channel: Id(2),
+				listed: false,
+			},
+		)
+		else {
+			panic!("expected channel list write");
+		};
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::NotificationPreferences(notifications::Event::Settings {
+				entries: vec![],
+				replace: true,
+			}),
+		});
+		let base = latest
+			.lock()
+			.unwrap()
+			.clone()
+			.expect("replace=true snapshot omitting guild must reset base to default guild");
+		assert_eq!(
+			base,
+			Base {
+				flags: 0,
+				channels: Vec::new(),
+			}
+		);
+		let rebased = write.rebase(&base);
+		assert_eq!(rebased.flags, Some(OPT_IN_CHANNELS_ON));
+		assert_eq!(rebased.channels, vec![(Id(2), 0)]);
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::ChannelList(Event::Written {
+				guild: Id(100),
+				request,
+				result: Ok(write),
+			}),
+		});
+		assert_eq!(
+			state.channel_list_opt_in(Id(100)),
+			Some(false),
+			"stale channel list confirmation must not overwrite a replace=true snapshot omitting the guild"
+		);
+		assert_eq!(
+			state
+				.notification_preferences
+				.setting(Some(Id(100)))
+				.and_then(|s| s.flags),
+			Some(0)
+		);
 	}
 }

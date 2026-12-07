@@ -203,7 +203,13 @@ impl VideoScaleMode {
 		if mirror {
 			std::mem::swap(&mut default_uv.min.x, &mut default_uv.max.x);
 		}
-		if image.x <= 0.0 || image.y <= 0.0 || container.width() <= 0.0 || container.height() <= 0.0
+		if !image.is_finite()
+			|| !container.min.is_finite()
+			|| !container.max.is_finite()
+			|| image.x <= 0.0
+			|| image.y <= 0.0
+			|| container.width() <= 0.0
+			|| container.height() <= 0.0
 		{
 			return (container, default_uv);
 		}
@@ -248,6 +254,9 @@ impl VideoScaleMode {
 		pan: egui::Vec2,
 	) -> egui::Vec2 {
 		if !self.is_zoomed()
+			|| !image.is_finite()
+			|| !container.min.is_finite()
+			|| !container.max.is_finite()
 			|| image.x <= 0.0
 			|| image.y <= 0.0
 			|| container.width() <= 0.0
@@ -271,7 +280,9 @@ impl VideoScaleMode {
 	fn clamp_pan_for_vis(self, vis: egui::Vec2, pan: egui::Vec2) -> egui::Vec2 {
 		let max_x = ((1.0 - vis.x) * 0.5).max(0.0);
 		let max_y = ((1.0 - vis.y) * 0.5).max(0.0);
-		egui::vec2(pan.x.clamp(-max_x, max_x), pan.y.clamp(-max_y, max_y))
+		let px = if pan.x.is_finite() { pan.x } else { 0.0 };
+		let py = if pan.y.is_finite() { pan.y } else { 0.0 };
+		egui::vec2(px.clamp(-max_x, max_x), py.clamp(-max_y, max_y))
 	}
 }
 
@@ -441,8 +452,8 @@ impl MessagingUi {
 		};
 		let screen = ctx.content_rect();
 		let id = egui::Id::unique("voice-fullscreen");
-		let mut exit =
-			ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+		let mut exit = !egui::Popup::is_any_open(ctx)
+			&& ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 		let overlay = egui::Modal::new(id)
 			.area(
 				egui::Modal::default_area(id)
@@ -455,6 +466,48 @@ impl MessagingUi {
 				ui.set_min_size(screen.size());
 				let rect = egui::Rect::from_min_size(screen.min, screen.size());
 				ui.painter().rect_filled(rect, 0, STAGE_FILL);
+				if self.voice_stage.video_scale_mode.is_zoomed() {
+					let pan_image = match focus {
+						StageFocus::LocalScreen => self
+							.screen
+							.preview
+							.as_ref()
+							.map(|texture| texture.resolution_vec2()),
+						StageFocus::Stream(user) => {
+							self.stream_view(user).map(|texture| texture.size)
+						}
+						StageFocus::Participant(_) => None,
+					};
+					if let Some(image_size) = pan_image
+						&& image_size.is_finite()
+						&& image_size.x > 0.0
+						&& image_size.y > 0.0
+					{
+						let pan_resp =
+							ui.interact(rect, id.with("pan"), egui::Sense::click_and_drag());
+						if pan_resp.dragged() {
+							let delta = pan_resp.drag_delta();
+							let fit_scale =
+								(rect.width() / image_size.x).min(rect.height() / image_size.y);
+							let scaled = image_size
+								* (fit_scale * self.voice_stage.video_scale_mode.zoom_factor());
+							if scaled.x > 0.0 && scaled.y > 0.0 {
+								let next = self.voice_stage.video_pan
+									+ egui::vec2(-delta.x / scaled.x, -delta.y / scaled.y);
+								self.voice_stage.video_pan = self
+									.voice_stage
+									.video_scale_mode
+									.clamp_pan(rect, image_size, next);
+							}
+							ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+						} else if pan_resp.hovered() {
+							ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+						}
+						if pan_resp.double_clicked() {
+							self.voice_stage.video_pan = egui::Vec2::ZERO;
+						}
+					}
+				}
 				match focus {
 					StageFocus::LocalScreen => self.screen_tile(ui, rect, false, true),
 					StageFocus::Stream(user) => {
@@ -462,7 +515,7 @@ impl MessagingUi {
 					}
 					StageFocus::Participant(_) => unreachable!("validated screen share"),
 				}
-				self.video_scale_selector(ui, rect, true);
+				self.video_scale_selector(ui, rect, 64.0);
 				let button = ui.put(
 					egui::Rect::from_min_size(
 						rect.right_top() + egui::vec2(-52.0, 12.0),
@@ -693,7 +746,7 @@ impl MessagingUi {
 				});
 			});
 		if exit_voice_mode {
-			self.voice_mode = false;
+			self.set_voice_mode(false);
 			ui.ctx().request_repaint();
 		}
 		if open_stage {
@@ -992,7 +1045,25 @@ impl MessagingUi {
 						colors.text_strong,
 					);
 					let entries = stage_participants(state, channel);
-					if !entries.is_empty() {
+					if entries.is_empty() {
+						body_ui.add_space((body_ui.available_height() * 0.4).max(0.0));
+						body_ui.vertical_centered(|ui| {
+							ui.label(
+								design::semibold(
+									ui,
+									crate::i18n::translate_if_key(
+										if !state.demo && !state.gateway_connected {
+											"voice-voice-channel-participant-list-unavailable-while-disconnected"
+										} else {
+											"voice-voice-channel-no-one-s-here-yet"
+										},
+									),
+									16.0,
+								)
+								.color(STAGE_TEXT),
+							);
+						});
+					} else {
 						self.voice_chrome_hidden = 0.0;
 						self.participant_tiles(&mut body_ui, state, channel, &entries, dm);
 					}
@@ -1544,7 +1615,7 @@ impl MessagingUi {
 					.clicked()
 				{
 					self.voice_stage.toggle_pin(focus_key);
-					if pinned && self.voice_focus == Some(focus_key) {
+					if pinned {
 						self.voice_focus = None;
 					}
 					ui.close();
@@ -2524,7 +2595,10 @@ impl MessagingUi {
 		} else {
 			egui::Rect::from_min_max(
 				rect.left_top() + egui::vec2(STAGE_MARGIN, STAGE_MARGIN),
-				egui::pos2(rect.right() - STAGE_MARGIN, rect.bottom() - bottom),
+				egui::pos2(
+					(rect.right() - STAGE_MARGIN).max(rect.left() + STAGE_MARGIN),
+					(rect.bottom() - bottom).max(rect.top() + STAGE_MARGIN),
+				),
 			)
 		};
 		let mut body_ui = ui.new_child(
@@ -2855,8 +2929,58 @@ impl MessagingUi {
 				.iter()
 				.any(|tile| tile.focus() == *focus && self.tile_has_video(state, channel, tile))
 		});
+		let composer_visible = ui.ctx().viewport_id() == egui::ViewportId::ROOT
+			&& state.selected == Some(channel)
+			&& if dm {
+				!self.dm_call_expanded
+			} else {
+				self.voice_chat_open
+			};
+		let editing_here = self
+			.editing
+			.as_ref()
+			.is_some_and(|(edit_channel, _, _)| *edit_channel == channel);
+		let composer_focused = if composer_visible {
+			let central_scope = ui.stack().iter().find_map(|node| {
+				(node.kind() == Some(egui::UiKind::Frame)
+					&& node
+						.parent
+						.as_ref()
+						.is_some_and(|parent| parent.kind() == Some(egui::UiKind::CentralPanel)))
+				.then_some(node.scope_id)
+			});
+			let derived_id = central_scope.map(|scope| {
+				let panel_id = scope.with("composer");
+				scope
+					.with(egui::IdSalt::new(panel_id))
+					.with(egui::IdSalt::new("child"))
+					.with(if editing_here {
+						"message-edit"
+					} else {
+						"message-input"
+					})
+			});
+			let composer_id = if editing_here {
+				derived_id.or(self.edit_widget_id)
+			} else {
+				derived_id
+			};
+			composer_id.is_some_and(|id| {
+				ui.ctx()
+					.memory(|memory| memory.has_focus(id) || memory.had_focus_last_frame(id))
+			})
+		} else {
+			false
+		};
+		let composer_owns_escape = composer_visible
+			&& (self.mention_menu.claims_tab()
+				|| self.mention_menu.needs_games()
+				|| self.slash_commands.visible()
+				|| self.slash_commands.active.is_some()
+				|| (composer_focused && (editing_here || state.reply.is_some())));
 		if (pinned.is_some() || focus.is_some())
 			&& ui.is_enabled()
+			&& !composer_owns_escape
 			&& !self.overlay_blocks_escape()
 			&& ui.ctx().memory(|memory| memory.top_modal_layer().is_none())
 			&& !egui::Popup::is_any_open(ui.ctx())
@@ -3040,6 +3164,9 @@ impl MessagingUi {
 			if self.voice_stage.pinned_tile == Some(focus) {
 				self.voice_stage.pinned_tile = None;
 				self.voice_focus = None;
+			} else if self.voice_stage.pinned_tile.is_some() {
+				self.voice_stage.pinned_tile = None;
+				self.voice_focus = Some(focus);
 			} else {
 				self.voice_focus = (self.voice_focus != Some(focus)).then_some(focus);
 			}
@@ -3143,25 +3270,51 @@ impl MessagingUi {
 		}
 	}
 
+	/// Horizontal offset reserved from the tile's top-right edge for [`Self::tile_corner_actions`].
+	fn tile_corner_right_offset(
+		&self,
+		state: &State,
+		channel: Id,
+		tile: &Tile<'_>,
+		compact: bool,
+	) -> f32 {
+		let is_own_camera = matches!(tile, Tile::Participant(entry) if state
+			.user
+			.as_ref()
+			.is_some_and(|u| u.id == entry.participant.user)
+			&& self.own_camera_active(state, channel));
+		let watched_stream =
+			matches!(tile, Tile::Stream(streamer) if self.watching(state, channel, *streamer));
+		let corner_count: usize = if watched_stream {
+			3 // Stop watching + Pin + Mute stream
+		} else if is_own_camera {
+			2 // Pin + Hide My Camera Preview
+		} else {
+			1 // Pin
+		};
+		let btn_size = if compact { 24.0 } else { 28.0 };
+		let margin = if compact { 5.0 } else { 8.0 };
+		margin + corner_count as f32 * (btn_size + 4.0) + 4.0
+	}
+
 	/// Floating `Fit` / `Cover` / `1.5×` / `2.0×` selector for focused or fullscreen video tiles.
 	/// Returns `true` if the user clicked any mode button (so the parent tile ignores that click).
 	fn video_scale_selector(
 		&mut self,
 		ui: &mut egui::Ui,
 		rect: egui::Rect,
-		fullscreen: bool,
+		right_offset: f32,
 	) -> bool {
-		if rect.width() < 240.0 || rect.height() < 96.0 {
-			return false;
-		}
-		let colors = design::palette(ui);
 		let btn_h = 26.0;
 		let btn_w = 46.0;
 		let gap = 4.0;
 		let total_w = btn_w * VideoScaleMode::ALL.len() as f32
 			+ gap * (VideoScaleMode::ALL.len() - 1) as f32
 			+ 8.0;
-		let right_offset = if fullscreen { 64.0 } else { 44.0 };
+		if rect.width() < (total_w + right_offset + 12.0).max(240.0) || rect.height() < 96.0 {
+			return false;
+		}
+		let colors = design::palette(ui);
 		let bar_rect = egui::Rect::from_min_size(
 			egui::pos2(
 				(rect.right() - right_offset - total_w).max(rect.left() + 8.0),
@@ -3378,7 +3531,7 @@ impl MessagingUi {
 				.clicked()
 			{
 				self.voice_stage.toggle_pin(focus_key);
-				if pinned && self.voice_focus == Some(focus_key) {
+				if pinned {
 					self.voice_focus = None;
 				}
 				consumed = true;
@@ -3630,7 +3783,8 @@ impl MessagingUi {
 		};
 		let mut overlay_consumed = false;
 		if focused && has_video {
-			overlay_consumed |= self.video_scale_selector(ui, rect, false);
+			let right_offset = self.tile_corner_right_offset(state, channel, tile, compact);
+			overlay_consumed |= self.video_scale_selector(ui, rect, right_offset);
 		}
 		overlay_consumed |= self.tile_corner_actions(ui, state, channel, tile, rect, compact);
 		if has_video {
@@ -4853,15 +5007,29 @@ impl MessagingUi {
 			.show(|ui| {
 				ui.set_width(308.0);
 				ui.spacing_mut().item_spacing.y = 10.0;
-				ui.label(design::semibold(
-					ui,
-					crate::i18n::translate_if_key(if input {
-						"voice-voice-settings-popup-input"
-					} else {
-						"voice-voice-settings-popup-output"
-					}),
-					18.0,
-				));
+				ui.horizontal(|ui| {
+					ui.label(design::semibold(
+						ui,
+						crate::i18n::translate_if_key(if input {
+							"voice-voice-settings-popup-input"
+						} else {
+							"voice-voice-settings-popup-output"
+						}),
+						18.0,
+					));
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						if crate::icons::button(
+							ui,
+							crate::icons::Icon::Close,
+							24.0,
+							&crate::i18n::translate("dialog-header-close-dialog-esc"),
+						)
+						.clicked()
+						{
+							ui.close();
+						}
+					});
+				});
 				egui::ScrollArea::vertical()
 					.max_height((ui.ctx().content_rect().height() - 180.0).clamp(180.0, 460.0))
 					.show(ui, |ui| self.voice_popup_content(ui, demo, active, input));
@@ -5104,6 +5272,7 @@ impl MessagingUi {
 		});
 
 		let paint_meter = |ui: &mut egui::Ui, label: &str, db: f32, accent_color: egui::Color32| {
+			let db = if db.is_finite() { db } else { -100.0 };
 			ui.horizontal(|ui| {
 				ui.label(RichText::new(label).size(12.0).color(colors.muted));
 				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5420,7 +5589,29 @@ impl MessagingUi {
 			.style(|_: &mut egui::Style| {})
 			.width(300.0)
 			.close_behavior(close_behavior)
-			.show(|ui| self.camera_settings_content(ui, demo));
+			.show(|ui| {
+				ui.horizontal(|ui| {
+					ui.label(design::semibold(
+						ui,
+						crate::i18n::translate("voice-voice-settings-content-camera"),
+						16.0,
+					));
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						if crate::icons::button(
+							ui,
+							crate::icons::Icon::Close,
+							24.0,
+							&crate::i18n::translate("dialog-header-close-dialog-esc"),
+						)
+						.clicked()
+						{
+							ui.close();
+						}
+					});
+				});
+				ui.separator();
+				self.camera_settings_content(ui, demo);
+			});
 		trigger.ctx.data_mut(|data| data.insert_temp(id, open));
 	}
 
@@ -5664,7 +5855,7 @@ impl MessagingUi {
 				ui.add_space(4.0);
 				design::slider(ui, db, -80..=0, " dBFS");
 			}
-			if let Some(level) = self.voice_preview_level {
+			if let Some(level) = self.voice_preview_level.filter(|level| level.is_finite()) {
 				ui.add(
 					egui::ProgressBar::new(((level + 80.0) / 80.0).clamp(0.0, 1.0))
 						.text(format!("Input level: {level:.0} dBFS"))
@@ -6371,7 +6562,7 @@ impl MessagingUi {
 			ui.ctx().request_repaint();
 		}
 		if voice_mode_toggled {
-			self.voice_mode = !self.voice_mode;
+			self.set_voice_mode(!self.voice_mode);
 			ui.ctx().request_repaint();
 		}
 		if stop_watching {
@@ -7092,7 +7283,7 @@ impl MessagingUi {
 								},
 							);
 							if voice_mode_btn.clicked() {
-								self.voice_mode = !voice_mode;
+								self.set_voice_mode(!voice_mode);
 								ui.ctx().request_repaint();
 							}
 							if voice_log_enabled {
@@ -7687,6 +7878,9 @@ fn tile_avatar(size: egui::Vec2, frameless: bool) -> f32 {
 /// Frameless DM avatars: Discord-tight columns (avatar plus a small name margin), wrapping
 /// and shrinking so every row stays inside `area`.
 fn frameless_fit(count: usize, area: egui::Vec2) -> (usize, egui::Vec2) {
+	if !area.is_finite() || area.x <= 0.0 || area.y <= 0.0 {
+		return (1, egui::Vec2::ZERO);
+	}
 	let count = count.max(1);
 	let mut height = area.y.min(FRAMELESS_HEIGHT);
 	loop {
@@ -7695,7 +7889,8 @@ fn frameless_fit(count: usize, area: egui::Vec2) -> (usize, egui::Vec2) {
 		let rows = count.div_ceil(columns);
 		let needed = height * rows as f32 + TILE_GAP * (rows as f32 - 1.0);
 		if needed <= area.y || height <= 24.0 {
-			let fitted = ((area.y - TILE_GAP * (rows as f32 - 1.0)) / rows as f32).min(height);
+			let fitted =
+				((area.y - TILE_GAP * (rows as f32 - 1.0)) / rows as f32).clamp(0.0, height);
 			return (columns, egui::vec2(width.min(area.x), fitted));
 		}
 		height = (height - 8.0).max(24.0);
@@ -8851,7 +9046,7 @@ mod tests {
 			.find(|role| role.id == guild)
 			.unwrap()
 			.bits = p::VIEW_CHANNEL | p::CONNECT | p::MUTE_MEMBERS | p::DEAFEN_MEMBERS | p::MOVE_MEMBERS;
-		for id in [Id(25), Id(26)] {
+		for id in [Id(25), Id(30)] {
 			state.permissions.channels.insert(
 				id,
 				p::Channel {
@@ -8862,14 +9057,14 @@ mod tests {
 			);
 		}
 		state.permissions.clear_cache();
-		assert!(state.can_moderate_voice(guild, Id(25), Id(2), VoiceChange::Move(Some(Id(26)))));
+		assert!(state.can_moderate_voice(guild, Id(25), Id(2), VoiceChange::Move(Some(Id(30)))));
 		assert!(!state.can_moderate_voice(guild, Id(25), Id(1), VoiceChange::Mute(true)));
 		assert!(!state.can_moderate_voice(guild, Id(25), Id(2), VoiceChange::Move(Some(Id(25)))));
 		assert!(!state.can_moderate_voice(guild, Id(25), Id(2), VoiceChange::Move(Some(Id(20)))));
 		state
 			.permissions
 			.channels
-			.get_mut(&Id(26))
+			.get_mut(&Id(30))
 			.unwrap()
 			.overwrites = Some(vec![p::Overwrite {
 			id: guild,
@@ -8878,11 +9073,11 @@ mod tests {
 			deny: p::CONNECT,
 		}]);
 		state.permissions.clear_cache();
-		assert!(!state.can_moderate_voice(guild, Id(25), Id(2), VoiceChange::Move(Some(Id(26)))));
+		assert!(!state.can_moderate_voice(guild, Id(25), Id(2), VoiceChange::Move(Some(Id(30)))));
 		state
 			.permissions
 			.channels
-			.get_mut(&Id(26))
+			.get_mut(&Id(30))
 			.unwrap()
 			.overwrites = Some(vec![]);
 		state.permissions.clear_cache();
@@ -8891,7 +9086,7 @@ mod tests {
 			VoiceChange::Mute(false),
 			VoiceChange::Deafen(true),
 			VoiceChange::Deafen(false),
-			VoiceChange::Move(Some(Id(26))),
+			VoiceChange::Move(Some(Id(30))),
 			VoiceChange::Move(None),
 		] {
 			let channel = state
@@ -8960,7 +9155,7 @@ mod tests {
 			}
 		}
 		assert!(
-			!state.can_moderate_voice(guild, Id(26), Id(2), VoiceChange::Mute(true)),
+			!state.can_moderate_voice(guild, Id(30), Id(2), VoiceChange::Mute(true)),
 			"departed source cannot be moderated"
 		);
 	}
@@ -9058,7 +9253,7 @@ mod tests {
 					.find(|role| role.id == guild)
 					.unwrap()
 					.bits = p::VIEW_CHANNEL | p::CONNECT | p::MOVE_MEMBERS;
-				for id in [Id(25), Id(26)] {
+				for id in [Id(25), Id(30)] {
 					state.permissions.channels.insert(
 						id,
 						p::Channel {
@@ -9072,7 +9267,7 @@ mod tests {
 					state
 						.permissions
 						.channels
-						.get_mut(&Id(26))
+						.get_mut(&Id(30))
 						.unwrap()
 						.overwrites = Some(vec![p::Overwrite {
 						id: guild,
@@ -9218,7 +9413,7 @@ mod tests {
 					}
 				}
 				let expected =
-					(!denied).then_some((guild, Id(25), Id(2), VoiceChange::Move(Some(Id(26)))));
+					(!denied).then_some((guild, Id(25), Id(2), VoiceChange::Move(Some(Id(30)))));
 				assert_eq!(
 					view.voice_moderation, expected,
 					"dragging={dragging}, denied={denied}"
@@ -9254,7 +9449,7 @@ mod tests {
 					if denied {
 						vec![]
 					} else {
-						vec![(Id(2), Id(25), VoiceChange::Move(Some(Id(26))))]
+						vec![(Id(2), Id(25), VoiceChange::Move(Some(Id(30))))]
 					}
 				);
 			}
@@ -11199,6 +11394,247 @@ mod tests {
 				.iter()
 				.any(|tile| tile.focus() == StageFocus::Participant(own_id)),
 			"self-view tile must reappear when Hide My Camera Preview is turned off"
+		);
+	}
+
+	#[test]
+	fn zoom_preserves_aspect_ratio_and_scale_selector_does_not_overlap_corner_actions() {
+		// 1. Portrait 1080x1920 inside a 1920x1080 container must preserve uniform pixel scale.
+		let container = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+		let portrait = egui::vec2(1080.0, 1920.0);
+		for mode in [VideoScaleMode::Zoom150, VideoScaleMode::Zoom200] {
+			let (dest, uv) = mode.uv_and_rect(container, portrait, egui::Vec2::ZERO, false);
+			let scale_x = dest.width() / (uv.width() * portrait.x);
+			let scale_y = dest.height() / (uv.height() * portrait.y);
+			assert!(
+				(scale_x - scale_y).abs() < 1e-3,
+				"{mode:?} distorted portrait aspect ratio: scale_x={scale_x}, scale_y={scale_y}, dest={dest:?}, uv={uv:?}"
+			);
+		}
+
+		// 2. On a focused watched stream tile, the scale selector bar must not overlap
+		//    the top-right tile corner action buttons (Stop / Pin / Mute).
+		let ctx = egui::Context::default();
+		ctx.enable_accesskit();
+		crate::design::apply(&ctx);
+		let mut state = test_support::voice_demo_state();
+		let channel = state.voice.active.as_ref().unwrap().channel;
+		state.voice.active.as_mut().unwrap().phase = Phase::Connected;
+		assert!(state.watch_stream(Id(3)).is_some());
+
+		let mut view = MessagingUi::default();
+		let tile_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 540.0));
+		let frame = |view: &mut MessagingUi| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(tile_rect),
+					focused: true,
+					events: vec![egui::Event::PointerMoved(tile_rect.center())],
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.tile(
+						ui,
+						&state,
+						channel,
+						&Tile::Stream(Id(3)),
+						tile_rect,
+						false,
+						true,
+					);
+				},
+			)
+		};
+		frame(&mut view).drop_without_applying_deltas();
+		let output = frame(&mut view);
+		let update = output
+			.platform_output
+			.accesskit_update
+			.as_ref()
+			.expect("accesskit update");
+		let mut scale_rects = Vec::new();
+		let mut corner_rects = Vec::new();
+		for (_, node) in &update.nodes {
+			if let (Some(label), Some(bounds)) = (node.label(), node.bounds()) {
+				let rect = egui::Rect::from_min_max(
+					egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+					egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+				);
+				if label.starts_with("Video scale:") {
+					scale_rects.push((label.to_owned(), rect));
+				} else if matches!(
+					label,
+					"Stop watching stream"
+						| "Pin participant"
+						| "Unpin participant"
+						| "Mute stream" | "Unmute stream"
+				) {
+					corner_rects.push((label.to_owned(), rect));
+				}
+			}
+		}
+		output.drop_without_applying_deltas();
+
+		assert!(
+			!scale_rects.is_empty(),
+			"expected Video scale selector buttons on focused stream tile"
+		);
+		assert!(
+			corner_rects.len() >= 2,
+			"expected Stop/Pin/Mute corner actions on hovered watched stream tile, got {corner_rects:?}"
+		);
+		for (scale_label, scale_rect) in &scale_rects {
+			for (corner_label, corner_rect) in &corner_rects {
+				assert!(
+					!scale_rect.intersects(*corner_rect),
+					"scale button {scale_label:?} ({scale_rect:?}) overlaps corner action {corner_label:?} ({corner_rect:?})"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn pinned_voice_tile_does_not_steal_escape_from_composer_reply_or_edit() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::call_demo_state();
+		let reply_target = state.timeline.iter().next().expect("demo DM message").id;
+		state.reply = Some(client_core::Reply::to(reply_target));
+
+		let mut view = MessagingUi {
+			voice_available: true,
+			..Default::default()
+		};
+		view.voice_stage.pinned_tile = Some(StageFocus::Participant(Id(2)));
+
+		let run = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1120.0, 760.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			)
+			.drop_without_applying_deltas();
+		};
+
+		// Two warm-up frames let channel selection focus the composer so Escape reaches it.
+		for _ in 0..2 {
+			run(&mut view, &mut state, vec![]);
+		}
+		assert!(state.reply.is_some());
+		assert_eq!(
+			view.voice_stage.pinned_tile,
+			Some(StageFocus::Participant(Id(2)))
+		);
+
+		run(
+			&mut view,
+			&mut state,
+			vec![egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		);
+		assert!(
+			state.reply.is_none(),
+			"Escape while replying in composer must cancel the active reply"
+		);
+		assert_eq!(
+			view.voice_stage.pinned_tile,
+			Some(StageFocus::Participant(Id(2))),
+			"pinned DM voice tile must not steal Escape from an active composer reply"
+		);
+	}
+
+	#[test]
+	fn voice_stage_escape_works_with_other_channel_edit_or_expanded_dm_call() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::call_demo_state();
+		let dm_channel = state.selected.expect("demo DM channel");
+		let other_channel = Id(dm_channel.0 + 1);
+		let reply_target = state.timeline.iter().next().expect("demo DM message").id;
+
+		let mut view = MessagingUi {
+			voice_available: true,
+			..Default::default()
+		};
+		let escape = || {
+			vec![egui::Event::Key {
+				key: egui::Key::Escape,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}]
+		};
+		let run = |view: &mut MessagingUi, state: &mut State, events: Vec<egui::Event>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1120.0, 760.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let _ = view.show(ui, state);
+				},
+			)
+			.drop_without_applying_deltas();
+		};
+
+		// 1. An active edit in a different channel must not block Escape on this voice stage,
+		//    even while this DM channel's composer is visible and focused.
+		view.editing = Some((other_channel, Id(999), "other channel draft".to_owned()));
+		view.voice_stage.pinned_tile = Some(StageFocus::Participant(Id(2)));
+		for _ in 0..2 {
+			run(&mut view, &mut state, vec![]);
+		}
+		assert_eq!(
+			view.voice_stage.pinned_tile,
+			Some(StageFocus::Participant(Id(2)))
+		);
+		run(&mut view, &mut state, escape());
+		assert_eq!(
+			view.voice_stage.pinned_tile, None,
+			"Escape must unpin the voice tile when the active edit belongs to another channel"
+		);
+		assert!(
+			view.editing.is_some(),
+			"other-channel edit state must remain untouched"
+		);
+
+		// 2. Expanding the DM call hides the composer, so Escape must unpin the stage even
+		//    if an active reply exists and the composer had focus on the previous frame.
+		view.editing = None;
+		state.reply = Some(client_core::Reply::to(reply_target));
+		view.voice_stage.pinned_tile = Some(StageFocus::Participant(Id(2)));
+		for _ in 0..2 {
+			run(&mut view, &mut state, vec![]);
+		}
+		view.dm_call_expanded = true;
+		run(&mut view, &mut state, escape());
+		assert_eq!(
+			view.voice_stage.pinned_tile, None,
+			"Escape must unpin the voice tile when the DM call is expanded and the composer is hidden"
+		);
+		assert!(
+			state.reply.is_some(),
+			"hidden composer reply must remain intact when expanded stage handles Escape"
 		);
 	}
 }

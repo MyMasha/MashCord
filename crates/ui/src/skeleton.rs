@@ -96,8 +96,7 @@ pub(crate) fn fitting_count(room: f32, pitch: f32, gap: f32) -> usize {
 fn region(ui: &mut Ui, size: Vec2, label: &str) -> (Rect, Response, Painter) {
 	let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
 	if !label.is_empty() {
-		let label = label.to_owned();
-		response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, false, label.clone()));
+		response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, false, label));
 	}
 	let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
 	(rect, response, painter)

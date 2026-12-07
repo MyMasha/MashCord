@@ -96,7 +96,8 @@ pub(super) fn ready_calls(ready: &Ready, calls: &mut Calls) -> Result<BTreeSet<I
 		.map(|g| g.id)
 		.collect();
 	for channel in &ready.private_channels {
-		if !channel.is_obfuscated()
+		if channel.id.0 != 0
+			&& !channel.is_obfuscated()
 			&& channel.guild_id.is_none()
 			&& private_call(channel.kind, channel.recipients.len())
 		{
@@ -108,7 +109,7 @@ pub(super) fn ready_calls(ready: &Ready, calls: &mut Calls) -> Result<BTreeSet<I
 			continue;
 		}
 		for channel in &guild.channels {
-			if !channel.is_obfuscated() && channel.kind == 2 {
+			if channel.id.0 != 0 && !channel.is_obfuscated() && channel.kind == 2 {
 				calls.allowed.insert(channel.id, Some(guild.id));
 			}
 		}

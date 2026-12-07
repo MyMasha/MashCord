@@ -4,6 +4,17 @@ use model::{
 	server_roles::{Action, Edit, Role},
 };
 
+pub(crate) fn highest_role<'a>(guild: Id, roles: &'a [p::Role], ids: &[Id]) -> Option<&'a p::Role> {
+	let mut highest = roles.iter().find(|role| role.id == guild)?;
+	for id in ids {
+		let role = roles.iter().find(|role| role.id == *id)?;
+		if role.cmp_hierarchy(highest).is_gt() {
+			highest = role;
+		}
+	}
+	Some(highest)
+}
+
 impl State {
 	pub fn can_open_role_settings(&self, guild: Id) -> bool {
 		self.guild_permission(guild, p::MANAGE_ROLES)
@@ -31,14 +42,7 @@ impl State {
 		let metadata = self.permissions.guilds.get(&guild)?;
 		let member = metadata.member.as_ref()?;
 		let roles = metadata.roles.as_ref()?;
-		let mut highest = roles.iter().find(|role| role.id == guild)?;
-		for id in &member.roles {
-			let role = roles.iter().find(|role| role.id == *id)?;
-			if role.cmp_hierarchy(highest).is_gt() {
-				highest = role;
-			}
-		}
-		Some(highest)
+		highest_role(guild, roles, &member.roles)
 	}
 	fn current_role(&self, guild: Id, role: Id) -> Option<&p::Role> {
 		self.permissions
@@ -49,7 +53,7 @@ impl State {
 			.iter()
 			.find(|value| value.id == role)
 	}
-	fn owns_guild(&self, guild: Id) -> bool {
+	pub(crate) fn owns_guild(&self, guild: Id) -> bool {
 		self.user.as_ref().is_some_and(|user| {
 			self.permissions
 				.guilds

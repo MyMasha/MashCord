@@ -5,7 +5,7 @@ use std::{
 	io::Write,
 	path::{Path, PathBuf},
 	sync::{
-		Arc,
+		Arc, OnceLock,
 		atomic::{AtomicBool, Ordering},
 	},
 	time::{Duration, Instant},
@@ -15,6 +15,32 @@ use tokio::sync::{Notify, watch};
 const MAX_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_EMBED_BYTES: u64 = 16 * 1024 * 1024;
 const DOWNLOAD_EDGE: u32 = 2048;
+
+fn download_client_builder(https_only: bool) -> wreq::ClientBuilder {
+	wreq::Client::builder()
+		.https_only(https_only)
+		.no_proxy()
+		.no_gzip()
+		.no_brotli()
+		.no_deflate()
+		.no_zstd()
+		.redirect(wreq::redirect::Policy::none())
+		.connect_timeout(Duration::from_secs(15))
+		.read_timeout(Duration::from_secs(30))
+}
+
+fn download_client() -> Result<wreq::Client, &'static str> {
+	static CLIENT: OnceLock<Option<wreq::Client>> = OnceLock::new();
+	CLIENT
+		.get_or_init(|| {
+			download_client_builder(true)
+				.timeout(Duration::from_secs(300))
+				.build()
+				.ok()
+		})
+		.clone()
+		.ok_or("Download unavailable")
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Status {
 	#[default]
@@ -188,14 +214,7 @@ impl Downloads {
 					let Some(path) = path else {
 						return Err("Cancelled");
 					};
-					let client = wreq::Client::builder()
-						.no_proxy()
-						.redirect(wreq::redirect::Policy::none())
-						.connect_timeout(Duration::from_secs(15))
-						.read_timeout(Duration::from_secs(30))
-						.timeout(Duration::from_secs(300))
-						.build()
-						.map_err(|_| "Download unavailable")?;
+					let client = download_client()?;
 					download(
 						&client,
 						url,
@@ -246,6 +265,10 @@ impl Downloads {
 			});
 		if spawn.is_err() {
 			self.job = None;
+			if copying {
+				self.clipboard_owner = None;
+				self.clipboard_done.store(true, Ordering::Release);
+			}
 			self.status = Status::Failed("Download worker unavailable");
 			return Err("Download worker unavailable");
 		}
@@ -435,8 +458,9 @@ pub(crate) fn original_url(attachment: &Attachment) -> Option<url::Url> {
 		&& channel.parse::<model::Id>().is_ok()
 		&& *id == attachment.id.to_string()
 		&& !filename.is_empty()
+		&& !matches!(*filename, "." | "..")
 		&& !filename.contains('\\')
-		&& !["%2f", "%5c"]
+		&& !["%2f", "%5c", "%00"]
 			.iter()
 			.any(|escape| filename.to_ascii_lowercase().contains(escape))
 		&& url.query_pairs().all(|(name, value)| match name.as_ref() {
@@ -477,6 +501,13 @@ impl<'a> Partial<'a> {
 			cleanup_failed,
 		})
 	}
+	fn write_all(&mut self, block: &[u8]) -> Result<(), &'static str> {
+		self.file
+			.as_mut()
+			.ok_or("Could not write attachment; check available disk space")?
+			.write_all(block)
+			.map_err(|_| "Could not write attachment; check available disk space")
+	}
 	fn commit(
 		mut self,
 		destination: &Path,
@@ -485,7 +516,7 @@ impl<'a> Partial<'a> {
 	) -> Result<(), &'static str> {
 		self.file
 			.take()
-			.expect("partial file")
+			.ok_or("Could not finish download")?
 			.sync_all()
 			.map_err(|_| "Could not finish download")?;
 		if cancelled.load(Ordering::Acquire) {
@@ -632,12 +663,7 @@ async fn download(
 				if cancelled.load(Ordering::Acquire) {
 					return Err("Cancelled");
 				}
-				partial
-					.file
-					.as_mut()
-					.expect("partial file")
-					.write_all(block)
-					.map_err(|_| "Could not write attachment; check available disk space")?;
+				partial.write_all(block)?;
 			}
 			if repaint.elapsed() >= Duration::from_millis(100) {
 				publish(Status::Downloading {
@@ -1455,6 +1481,84 @@ mod tests {
 		server.await.unwrap();
 		assert!(!destination.exists());
 		assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+		let _ = fs::remove_dir_all(&root);
+	}
+
+	#[tokio::test]
+	async fn download_client_rejects_gzip_and_deflate_encoded_responses() {
+		// 1024 bytes of 'A' compressed with RFC 1952 gzip and RFC 1950 zlib deflate.
+		const UNCOMPRESSED_LEN: u64 = 1024;
+		const GZIP_BODY: &[u8] = &[
+			31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 115, 116, 28, 5, 163, 96, 20, 140, 84, 0, 0, 26, 251,
+			55, 183, 0, 4, 0, 0,
+		];
+		const DEFLATE_BODY: &[u8] = &[
+			120, 156, 115, 116, 28, 5, 163, 96, 20, 140, 84, 0, 0, 164, 120, 4, 16,
+		];
+
+		let mut random = [0u8; 8];
+		getrandom::fill(&mut random).unwrap();
+		let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+		let root = std::env::temp_dir().join(format!("mashcord-download-test-encoding-{suffix}"));
+		fs::create_dir_all(&root).unwrap();
+		// Configured identically to download_client() minus https_only(true).
+		let client = download_client_builder(false)
+			.timeout(Duration::from_secs(5))
+			.build()
+			.unwrap();
+		let cancelled = AtomicBool::new(false);
+		let wake = Notify::new();
+
+		for (encoding, body) in [("gzip", GZIP_BODY), ("deflate", DEFLATE_BODY)] {
+			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let url = url::Url::parse(&format!(
+				"http://{}/{encoding}",
+				listener.local_addr().unwrap()
+			))
+			.unwrap();
+			let server = tokio::spawn(async move {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut request = Vec::new();
+				let mut byte = [0u8; 1];
+				while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+					if socket.read_exact(&mut byte).await.is_err() {
+						return;
+					}
+					request.push(byte[0]);
+				}
+				let header = format!(
+					"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+					body.len()
+				);
+				if socket.write_all(header.as_bytes()).await.is_err() {
+					return;
+				}
+				let _ = socket.write_all(body).await;
+			});
+
+			let destination = root.join(format!("{encoding}.bin"));
+			let result = download(
+				&client,
+				url,
+				&destination,
+				UNCOMPRESSED_LEN,
+				false,
+				&cancelled,
+				&wake,
+				&|_| {},
+			)
+			.await;
+			server.await.unwrap();
+			assert!(
+				result.is_err(),
+				"download must reject Content-Encoding: {encoding} rather than transparently decompressing it"
+			);
+			assert!(
+				!destination.exists(),
+				"rejected {encoding}-encoded response must not commit a destination file"
+			);
+		}
 
 		let _ = fs::remove_dir_all(&root);
 	}

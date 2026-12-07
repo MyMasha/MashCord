@@ -159,7 +159,11 @@ impl ForumUi {
 				.ctx()
 				.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 		{
-			self.discard_draft(staged);
+			if let Some(draft) = self.draft.as_mut().filter(|draft| draft.media_open) {
+				draft.media_open = false;
+			} else {
+				self.discard_draft(staged);
+			}
 		}
 		if let Some(command) = state.request_forum_posts(forum, false) {
 			commands.push(command);
@@ -435,6 +439,7 @@ impl ForumUi {
 						}
 						ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
 							icons::inline(ui, icons::Icon::Search, 20.0, colors.muted);
+							let clear_pad = if self.query.is_empty() { 0.0 } else { 28.0 };
 							let input = ui.add(
 								egui::TextEdit::singleline(&mut self.query)
 									.align(egui::Align2::LEFT_CENTER)
@@ -444,15 +449,26 @@ impl ForumUi {
 										"forum-toolbar-search-or-create-a-post",
 									))
 									.font(egui::TextStyle::Body)
-									.desired_width(ui.available_width().max(60.0)),
+									.desired_width((ui.available_width() - clear_pad).max(60.0)),
 							);
 							let input = input.accessible_name(crate::i18n::translate(
 								"forum-toolbar-search-or-create-a-post",
 							));
+							if !self.query.is_empty()
+								&& icons::button(
+									ui,
+									icons::Icon::Close,
+									20.0,
+									&crate::i18n::translate("friends-search-clear-search"),
+								)
+								.clicked()
+							{
+								self.query.clear();
+							}
 							if input.lost_focus()
 								&& ui.input(|i| i.key_pressed(egui::Key::Enter))
 								&& !self.query.trim().is_empty()
-								&& allowed
+								&& self.draft.is_none() && allowed
 							{
 								let title = std::mem::take(&mut self.query);
 								self.start_draft(title);
@@ -3005,6 +3021,168 @@ mod tests {
 		assert!(
 			!draft.submitted,
 			"failed post must clear submitted flag so Post button re-enables"
+		);
+	}
+
+	#[test]
+	fn forum_search_enter_does_not_wipe_active_post_draft() {
+		fn find_text_center(
+			shapes: &[egui::epaint::ClippedShape],
+			needle: &str,
+		) -> Option<egui::Pos2> {
+			fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+				match shape {
+					egui::Shape::Text(text) if text.galley.text() == needle => {
+						Some(text.visual_bounding_rect().center())
+					}
+					egui::Shape::Vec(items) => items.iter().find_map(|item| walk(item, needle)),
+					_ => None,
+				}
+			}
+			shapes
+				.iter()
+				.find_map(|clipped| walk(&clipped.shape, needle))
+		}
+
+		let ctx = egui::Context::default();
+		crate::design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		state.gateway_connected = true;
+		state.auth = client_core::auth::AuthState::Authenticated;
+		assert!(state.can_create_post(Id(26)));
+
+		let mut forum = ForumUi {
+			forum: Some(Id(26)),
+			..Default::default()
+		};
+		forum.start_draft("Existing Post Title".into());
+		let draft = forum.draft.as_mut().expect("draft opened");
+		draft.body = "Unsaved post body".into();
+		draft.focus = false;
+		forum.query = "searchneedle".into();
+
+		let mut commands = Vec::new();
+		let mut scratch = Scratch::default();
+		let mut session = crate::scroll::Session::default();
+		let mut images = crate::avatars::Avatars::default();
+		let mut menu = crate::channel::menu::ChannelMenu::default();
+		let run = |forum: &mut ForumUi,
+		           state: &mut State,
+		           commands: &mut Vec<Command>,
+		           scratch: &mut Scratch,
+		           session: &mut crate::scroll::Session,
+		           images: &mut crate::avatars::Avatars,
+		           menu: &mut crate::channel::menu::ChannelMenu,
+		           events: Vec<egui::Event>| {
+			ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(900.0, 700.0),
+					)),
+					focused: true,
+					events,
+					..Default::default()
+				},
+				|ui| {
+					let mut staged = Staged {
+						files: &[],
+						textures: &[],
+						choose: &mut scratch.choose,
+						remove: &mut scratch.remove,
+						toggle_spoiler: &mut scratch.toggle_spoiler,
+						edit: &mut scratch.edit,
+						clear: &mut scratch.clear,
+						busy: false,
+					};
+					forum.show(
+						ui,
+						state,
+						Id(26),
+						commands,
+						(session, &mut staged, images),
+						(
+							menu,
+							crate::shortcuts::ShortcutView::new(&Default::default(), true),
+							true,
+						),
+					);
+				},
+			)
+		};
+
+		let mut search_pos = None;
+		for _ in 0..2 {
+			let output = run(
+				&mut forum,
+				&mut state,
+				&mut commands,
+				&mut scratch,
+				&mut session,
+				&mut images,
+				&mut menu,
+				Vec::new(),
+			);
+			search_pos = find_text_center(&output.shapes, "searchneedle");
+			output.drop_without_applying_deltas();
+		}
+		let search_pos = search_pos.expect("forum search query text must render");
+
+		for pressed in [true, false] {
+			run(
+				&mut forum,
+				&mut state,
+				&mut commands,
+				&mut scratch,
+				&mut session,
+				&mut images,
+				&mut menu,
+				vec![
+					egui::Event::PointerMoved(search_pos),
+					egui::Event::PointerButton {
+						pos: search_pos,
+						button: egui::PointerButton::Primary,
+						pressed,
+						modifiers: egui::Modifiers::NONE,
+					},
+				],
+			)
+			.drop_without_applying_deltas();
+		}
+		assert!(
+			ctx.memory(|m| m.focused().is_some()),
+			"forum search input should be focused before pressing Enter"
+		);
+
+		run(
+			&mut forum,
+			&mut state,
+			&mut commands,
+			&mut scratch,
+			&mut session,
+			&mut images,
+			&mut menu,
+			vec![egui::Event::Key {
+				key: egui::Key::Enter,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		)
+		.drop_without_applying_deltas();
+
+		let draft = forum
+			.draft
+			.as_ref()
+			.expect("active post draft must remain open");
+		assert_eq!(
+			draft.title, "Existing Post Title",
+			"pressing Enter in forum search must not overwrite an active draft title"
+		);
+		assert_eq!(
+			draft.body, "Unsaved post body",
+			"pressing Enter in forum search must not wipe an active draft body"
 		);
 	}
 }

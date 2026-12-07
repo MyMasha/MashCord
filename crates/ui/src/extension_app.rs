@@ -539,27 +539,24 @@ pub(crate) fn effect_description(effect: &HostEffect) -> String {
 
 pub(crate) fn effect_button(effect: &HostEffect) -> &'static str {
 	match effect {
-		HostEffect::AppAction {
-			action: AppAction::DeleteMessage { .. },
-		} => "Apply: Delete message",
-		HostEffect::AppAction {
-			action: AppAction::SendMessage { .. },
-		} => "Apply: Send message",
-		HostEffect::AppAction {
-			action: AppAction::JoinVoice { .. },
-		} => "Apply: Join call",
-		HostEffect::AppAction {
-			action: AppAction::SetCamera { enabled: true },
-		} => "Apply: Enable camera",
-		HostEffect::AppAction {
-			action: AppAction::OpenExternalLink { .. },
-		}
-		| HostEffect::TrackedAppAction {
-			action: AppAction::OpenExternalLink { .. },
-			..
-		} => "Apply: Open external link",
-		HostEffect::AppAction { .. } | HostEffect::TrackedAppAction { .. } => {
-			"Apply: Confirm action"
+		HostEffect::AppAction { action } | HostEffect::TrackedAppAction { action, .. } => {
+			match action {
+				AppAction::DeleteMessage { .. } => "Apply: Delete message",
+				AppAction::DeleteChannel { .. } => "Apply: Delete channel",
+				AppAction::DeleteRole { .. } => "Apply: Delete role",
+				AppAction::DeleteServerEmoji { .. } => "Apply: Delete emoji",
+				AppAction::KickMember { .. } => "Apply: Kick member",
+				AppAction::PruneMembers { execute: true, .. } => "Apply: Prune members",
+				AppAction::LeaveServer { .. } => "Apply: Leave server",
+				AppAction::LeaveGroup { .. } => "Apply: Leave group",
+				AppAction::RemoveFriend { .. } => "Apply: Remove friend",
+				AppAction::SetUserBlocked { blocked: true, .. } => "Apply: Block user",
+				AppAction::SendMessage { .. } => "Apply: Send message",
+				AppAction::JoinVoice { .. } => "Apply: Join call",
+				AppAction::SetCamera { enabled: true } => "Apply: Enable camera",
+				AppAction::OpenExternalLink { .. } => "Apply: Open external link",
+				_ => "Apply: Confirm action",
+			}
 		}
 		HostEffect::CopyText { .. } => "Apply: Copy text",
 		HostEffect::Notice { .. } => "Apply: Show notice",
@@ -569,6 +566,26 @@ pub(crate) fn effect_button(effect: &HostEffect) -> &'static str {
 		HostEffect::SetNotificationSettings { .. } => "Apply: Change notifications",
 		HostEffect::Search { .. } => "Apply: Search",
 		_ => "Apply: Open view",
+	}
+}
+
+pub(crate) fn effect_is_danger(effect: &HostEffect) -> bool {
+	match effect {
+		HostEffect::AppAction { action } | HostEffect::TrackedAppAction { action, .. } => matches!(
+			action,
+			AppAction::DeleteMessage { .. }
+				| AppAction::DeleteChannel { .. }
+				| AppAction::DeleteRole { .. }
+				| AppAction::DeleteServerEmoji { .. }
+				| AppAction::KickMember { .. }
+				| AppAction::PruneMembers { execute: true, .. }
+				| AppAction::LeaveServer { .. }
+				| AppAction::LeaveGroup { .. }
+				| AppAction::RemoveFriend { .. }
+				| AppAction::SetUserBlocked { blocked: true, .. }
+		),
+		HostEffect::LeaveVoice => true,
+		_ => false,
 	}
 }
 

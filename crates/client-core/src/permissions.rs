@@ -70,7 +70,7 @@ impl Event {
 			+ match self {
 				Self::Snapshot(snapshot) => snapshot.bytes(),
 				Self::Guild(guild) => guild.bytes(),
-				Self::Role { role, .. } => role.bytes() - size_of::<p::Role>(),
+				Self::Role { role, .. } => role.bytes().saturating_sub(size_of::<p::Role>()),
 				Self::Members(members) => {
 					members.capacity() * size_of::<(Id, Patch<Vec<Id>>, Patch<i64>)>()
 						+ members
@@ -429,10 +429,6 @@ impl Permissions {
 impl State {
 	pub(crate) fn update_permissions(&mut self, event: Event) -> Result<(), &'static str> {
 		let update = self.permissions.update_changed(event);
-		if update.is_err() {
-			self.clear_profile();
-			self.profile_cache.clear();
-		}
 		let result = update.and_then(|_| {
 			if self.navigation_bytes() + self.permissions.bytes() > model::account::MAX_BYTES {
 				Err("Account navigation exceeds safe capacity")
@@ -441,6 +437,8 @@ impl State {
 			}
 		});
 		if result.is_err() {
+			self.clear_profile();
+			self.profile_cache.clear();
 			self.permissions = Permissions::default();
 		}
 		result
@@ -1148,7 +1146,7 @@ impl State {
 			} else {
 				"Channel permissions are unavailable or access was revoked"
 			};
-			self.revision += 1;
+			self.revision = self.revision.wrapping_add(1);
 		}
 		// The roster keeps participants of hidden channels; views decide whether to show them.
 		if self
@@ -1204,5 +1202,78 @@ mod tests {
 		assert!(decide(101));
 		assert!(!decide(95));
 		assert!(decide(100));
+	}
+
+	#[test]
+	fn update_permissions_budget_overflow_clears_profile_and_cache() {
+		let mut state = State {
+			auth: AuthState::Authenticated,
+			gateway_connected: true,
+			guilds: vec![model::Guild {
+				banner: None,
+				default_message_notifications: None,
+				stickers: None,
+				emojis: None,
+				id: Id(1),
+				name: String::with_capacity(model::account::MAX_BYTES),
+				icon: None,
+			}],
+			..State::default()
+		};
+		let Some(Command::Profile { request, .. }) = state.request_profile(Id(5), None) else {
+			panic!("expected profile request");
+		};
+		state.apply_profile(
+			Id(5),
+			None,
+			request,
+			Ok(Box::new(model::UserProfile {
+				user: model::User {
+					kind: Default::default(),
+					webhook: false,
+					id: Id(5),
+					name: "Synthetic".into(),
+					avatar: None,
+					discriminator: 0,
+					primary_guild: None,
+					cosmetics: None,
+				},
+				username: "synthetic".into(),
+				global_name: None,
+				banner: None,
+				accent_color: None,
+				bio: String::new(),
+				pronouns: String::new(),
+				badges: vec![],
+				connections: vec![],
+				mutual_guilds: vec![],
+				mutual_friends: vec![],
+				guild: None,
+				theme_colors: None,
+				clan: None,
+				board: None,
+				effect_sku: None,
+				frame_sku: None,
+				effect: None,
+				frame: None,
+				badge_catalog: None,
+				limited: false,
+				private: false,
+			})),
+		);
+		assert!(state.profile.is_some());
+		assert!(!state.profile_cache.is_empty());
+		assert!(
+			state
+				.update_permissions(Event::Guild(p::Guild {
+					id: Id(1),
+					owner: Some(Id(2)),
+					roles: None,
+					member: None,
+				}))
+				.is_err()
+		);
+		assert!(state.profile.is_none());
+		assert!(state.profile_cache.is_empty());
 	}
 }

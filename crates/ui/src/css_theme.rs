@@ -43,6 +43,8 @@ const MAX_METADATA_VALUE_CHARS: usize = 200;
 const MAX_BLOCK_DEPTH: usize = 8;
 /// Maximum number of theme files returned by [`CssThemeWatcher::discover_themes`].
 const MAX_DISCOVERED_THEMES: usize = 64;
+/// Maximum total directory entries inspected by [`CssThemeWatcher::discover_themes`].
+const MAX_DISCOVERED_SCAN_ENTRIES: usize = MAX_DISCOVERED_THEMES * 8;
 /// Default interval between filesystem metadata checks during hot-reload polling.
 pub const DEFAULT_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -184,83 +186,45 @@ pub struct PaletteOverrides {
 	pub mention_text: Option<Color32>,
 }
 
+macro_rules! for_palette_fields {
+	($macro:ident) => {
+		$macro!(
+			base,
+			sidebar,
+			chat,
+			raised,
+			hover,
+			selected,
+			border,
+			text_strong,
+			text,
+			muted,
+			link,
+			accent,
+			accent_text,
+			positive,
+			warning,
+			danger,
+			mention_bg,
+			mention_text
+		)
+	};
+}
+
 impl PaletteOverrides {
 	pub fn is_empty(&self) -> bool {
-		self.base.is_none()
-			&& self.sidebar.is_none()
-			&& self.chat.is_none()
-			&& self.raised.is_none()
-			&& self.hover.is_none()
-			&& self.selected.is_none()
-			&& self.border.is_none()
-			&& self.text_strong.is_none()
-			&& self.text.is_none()
-			&& self.muted.is_none()
-			&& self.link.is_none()
-			&& self.accent.is_none()
-			&& self.accent_text.is_none()
-			&& self.positive.is_none()
-			&& self.warning.is_none()
-			&& self.danger.is_none()
-			&& self.mention_bg.is_none()
-			&& self.mention_text.is_none()
+		*self == Self::default()
 	}
 
 	fn merge(&mut self, other: PaletteOverrides) {
-		if other.base.is_some() {
-			self.base = other.base;
+		macro_rules! merge_fields {
+			($($field:ident),+ $(,)?) => {
+				$(if other.$field.is_some() {
+					self.$field = other.$field;
+				})+
+			};
 		}
-		if other.sidebar.is_some() {
-			self.sidebar = other.sidebar;
-		}
-		if other.chat.is_some() {
-			self.chat = other.chat;
-		}
-		if other.raised.is_some() {
-			self.raised = other.raised;
-		}
-		if other.hover.is_some() {
-			self.hover = other.hover;
-		}
-		if other.selected.is_some() {
-			self.selected = other.selected;
-		}
-		if other.border.is_some() {
-			self.border = other.border;
-		}
-		if other.text_strong.is_some() {
-			self.text_strong = other.text_strong;
-		}
-		if other.text.is_some() {
-			self.text = other.text;
-		}
-		if other.muted.is_some() {
-			self.muted = other.muted;
-		}
-		if other.link.is_some() {
-			self.link = other.link;
-		}
-		if other.accent.is_some() {
-			self.accent = other.accent;
-		}
-		if other.accent_text.is_some() {
-			self.accent_text = other.accent_text;
-		}
-		if other.positive.is_some() {
-			self.positive = other.positive;
-		}
-		if other.warning.is_some() {
-			self.warning = other.warning;
-		}
-		if other.danger.is_some() {
-			self.danger = other.danger;
-		}
-		if other.mention_bg.is_some() {
-			self.mention_bg = other.mention_bg;
-		}
-		if other.mention_text.is_some() {
-			self.mention_text = other.mention_text;
-		}
+		for_palette_fields!(merge_fields);
 	}
 }
 
@@ -308,81 +272,25 @@ impl CssThemeOverlay {
 		if overrides.is_empty() {
 			return;
 		}
-		if let Some(c) = overrides.base {
-			palette.base = c;
+		macro_rules! apply_fields {
+			($($field:ident),+ $(,)?) => {
+				$(if let Some(c) = overrides.$field {
+					palette.$field = c;
+				})+
+			};
 		}
-		if let Some(c) = overrides.sidebar {
-			palette.sidebar = c;
-		}
-		if let Some(c) = overrides.chat {
-			palette.chat = c;
-		}
-		if let Some(c) = overrides.raised {
-			palette.raised = c;
-		}
-		if let Some(c) = overrides.hover {
-			palette.hover = c;
-		}
-		if let Some(c) = overrides.selected {
-			palette.selected = c;
-		}
-		if let Some(c) = overrides.border {
-			palette.border = c;
-		}
-		if let Some(c) = overrides.text_strong {
-			palette.text_strong = c;
-		}
-		if let Some(c) = overrides.text {
-			palette.text = c;
-		}
-		if let Some(c) = overrides.muted {
-			palette.muted = c;
-		}
-		if let Some(c) = overrides.link {
-			palette.link = c;
-		}
-		if let Some(c) = overrides.accent {
-			palette.accent = c;
-		}
-		if let Some(c) = overrides.accent_text {
-			palette.accent_text = c;
-		}
-		if let Some(c) = overrides.positive {
-			palette.positive = c;
-		}
-		if let Some(c) = overrides.warning {
-			palette.warning = c;
-		}
-		if let Some(c) = overrides.danger {
-			palette.danger = c;
-		}
-		if let Some(c) = overrides.mention_bg {
-			palette.mention_bg = c;
-		}
-		if let Some(c) = overrides.mention_text {
-			palette.mention_text = c;
-		}
+		for_palette_fields!(apply_fields);
 
 		palette.canvas = palette.chat;
 		palette.surface = palette.sidebar;
 
 		if overrides.accent.is_some() {
-			let surface = palette
-				.backdrop
-				.map_or(palette.chat.to_opaque(), |[top, bottom]| {
-					design::mix(top, bottom, 0.5).to_opaque()
-				})
-				.blend(palette.chat);
-			let accent = surface.blend(palette.accent);
-			if overrides.accent_text.is_none() {
-				palette.accent_text = design::contrast_text(accent);
-			}
-			if overrides.mention_bg.is_none() {
-				palette.mention_bg = palette.accent.gamma_multiply(76.0 / 255.0);
-			}
-			if overrides.mention_text.is_none() {
-				palette.mention_text = design::readable_tint(accent, surface);
-			}
+			design::derive_accent_tokens(
+				palette,
+				overrides.accent_text.is_some(),
+				overrides.mention_bg.is_some(),
+				overrides.mention_text.is_some(),
+			);
 		}
 	}
 
@@ -714,24 +622,7 @@ impl CssThemeWatcher {
 			self.themes_root.join(path)
 		};
 		self.active_file = Some(resolved.clone());
-		match load_css_theme_file(&resolved, &self.themes_root) {
-			Ok(bundle) => {
-				self.record_stamps(&resolved, &bundle.imported_files);
-				Some(bundle)
-			}
-			Err(err) => {
-				self.record_stamps(&resolved, &[]);
-				Some(CssThemeBundle {
-					source_path: Some(resolved),
-					diagnostics: vec![CssDiagnostic {
-						line: 1,
-						message: format!("Failed to load theme file: {err}"),
-						severity: DiagnosticSeverity::Error,
-					}],
-					..CssThemeBundle::default()
-				})
-			}
-		}
+		Some(self.load_and_record(resolved, "load"))
 	}
 
 	/// Poll filesystem metadata (mtime + size) when `poll_interval` has elapsed and reload
@@ -754,22 +645,26 @@ impl CssThemeWatcher {
 			return None;
 		}
 
-		match load_css_theme_file(&active, &self.themes_root) {
+		Some(self.load_and_record(active, "reload"))
+	}
+
+	fn load_and_record(&mut self, path: PathBuf, verb: &str) -> CssThemeBundle {
+		match load_css_theme_file(&path, &self.themes_root) {
 			Ok(bundle) => {
-				self.record_stamps(&active, &bundle.imported_files);
-				Some(bundle)
+				self.record_stamps(&path, &bundle.imported_files);
+				bundle
 			}
 			Err(err) => {
-				self.record_stamps(&active, &[]);
-				Some(CssThemeBundle {
-					source_path: Some(active),
+				self.record_stamps(&path, &[]);
+				CssThemeBundle {
+					source_path: Some(path),
 					diagnostics: vec![CssDiagnostic {
 						line: 1,
-						message: format!("Failed to reload theme file: {err}"),
+						message: format!("Failed to {verb} theme file: {err}"),
 						severity: DiagnosticSeverity::Error,
 					}],
 					..CssThemeBundle::default()
-				})
+				}
 			}
 		}
 	}
@@ -780,12 +675,16 @@ impl CssThemeWatcher {
 			return Vec::new();
 		};
 		let mut found = Vec::new();
-		for entry in entries.flatten() {
+		for entry in entries.take(MAX_DISCOVERED_SCAN_ENTRIES).flatten() {
 			if found.len() >= MAX_DISCOVERED_THEMES {
 				break;
 			}
 			let path = entry.path();
-			if !path.is_file() {
+			let Ok(meta) = fs::symlink_metadata(&path) else {
+				continue;
+			};
+			let file_type = meta.file_type();
+			if file_type.is_symlink() || !file_type.is_file() {
 				continue;
 			}
 			let is_css = path
@@ -922,9 +821,12 @@ fn read_bounded_css(
 	file.take((remaining + 1) as u64).read_to_end(&mut buf)?;
 	if buf.len() > remaining {
 		buf.truncate(remaining);
-		// Ensure truncation lands on a valid UTF-8 boundary.
-		while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
-			buf.pop();
+		// Only trim an incomplete trailing multi-byte sequence split by truncation;
+		// interior invalid UTF-8 must still fail validation below.
+		if let Err(err) = std::str::from_utf8(&buf)
+			&& err.error_len().is_none()
+		{
+			buf.truncate(err.valid_up_to());
 		}
 		push_diag(
 			diagnostics,
@@ -1776,41 +1678,32 @@ fn detect_surface_selector(selector: &str) -> Option<SurfaceKind> {
 	None
 }
 
-fn contains_class_token(lower_selector: &str, class_name: &str) -> bool {
-	let needle = format!(".{class_name}");
+fn contains_class(lower_selector: &str, name: &str, allow_hash_suffix: bool) -> bool {
 	let mut search_from = 0usize;
-	while let Some(rel) = lower_selector[search_from..].find(&needle) {
-		let start = search_from + rel;
-		let after = start + needle.len();
-		let next_ok = lower_selector
-			.as_bytes()
-			.get(after)
-			.is_none_or(|b| !is_ident_char(*b));
-		if next_ok {
-			return true;
+	while let Some(dot) = lower_selector[search_from..].find('.') {
+		let name_start = search_from + dot + 1;
+		if lower_selector[name_start..].starts_with(name) {
+			let after = name_start + name.len();
+			let next_ok = lower_selector.as_bytes().get(after).is_none_or(|&b| {
+				(allow_hash_suffix && (b == b'_' || b == b'-')) || !is_ident_char(b)
+			});
+			if next_ok {
+				return true;
+			}
+			search_from = after;
+		} else {
+			search_from = name_start;
 		}
-		search_from = after;
 	}
 	false
 }
 
+fn contains_class_token(lower_selector: &str, class_name: &str) -> bool {
+	contains_class(lower_selector, class_name, false)
+}
+
 fn contains_discord_class(lower_selector: &str, prefix: &str) -> bool {
-	let needle = format!(".{prefix}");
-	let mut search_from = 0usize;
-	while let Some(rel) = lower_selector[search_from..].find(&needle) {
-		let start = search_from + rel;
-		let after = start + needle.len();
-		// Match `.foo`, `.foo_abc123`, `.foo-abc123`, or `.foo:hover` / `.foo `.
-		let next_ok = lower_selector
-			.as_bytes()
-			.get(after)
-			.is_none_or(|&b| b == b'_' || b == b'-' || !is_ident_char(b));
-		if next_ok {
-			return true;
-		}
-		search_from = after;
-	}
-	false
+	contains_class(lower_selector, prefix, true)
 }
 
 fn parse_declarations(
@@ -2073,36 +1966,25 @@ fn compile_overlay(state: &mut ParseState) -> CssThemeOverlay {
 
 fn diff_palette_overrides(base: PaletteOverrides, target: PaletteOverrides) -> PaletteOverrides {
 	let pick = |b: Option<Color32>, t: Option<Color32>| if t != b { t } else { None };
-	PaletteOverrides {
-		base: pick(base.base, target.base),
-		sidebar: pick(base.sidebar, target.sidebar),
-		chat: pick(base.chat, target.chat),
-		raised: pick(base.raised, target.raised),
-		hover: pick(base.hover, target.hover),
-		selected: pick(base.selected, target.selected),
-		border: pick(base.border, target.border),
-		text_strong: pick(base.text_strong, target.text_strong),
-		text: pick(base.text, target.text),
-		muted: pick(base.muted, target.muted),
-		link: pick(base.link, target.link),
-		accent: pick(base.accent, target.accent),
-		accent_text: pick(base.accent_text, target.accent_text),
-		positive: pick(base.positive, target.positive),
-		warning: pick(base.warning, target.warning),
-		danger: pick(base.danger, target.danger),
-		mention_bg: pick(base.mention_bg, target.mention_bg),
-		mention_text: pick(base.mention_text, target.mention_text),
+	macro_rules! diff_fields {
+		($($field:ident),+ $(,)?) => {
+			PaletteOverrides {
+				$($field: pick(base.$field, target.$field),)+
+			}
+		};
 	}
+	for_palette_fields!(diff_fields)
 }
 
-fn resolve_var_table(
+fn resolve_var_map(
+	source: &BTreeMap<String, (String, usize)>,
 	primary: &BTreeMap<String, (String, usize)>,
 	fallback: &BTreeMap<String, (String, usize)>,
 	diagnostics: &mut Vec<CssDiagnostic>,
 ) -> BTreeMap<String, String> {
 	let empty = BTreeMap::new();
 	let mut out = BTreeMap::new();
-	for (name, (raw, line)) in primary {
+	for (name, (raw, line)) in source {
 		let mut visiting = BTreeSet::new();
 		visiting.insert(name.clone());
 		let mut remaining_expansions = MAX_VAR_EXPANSIONS;
@@ -2123,32 +2005,20 @@ fn resolve_var_table(
 	out
 }
 
+fn resolve_var_table(
+	primary: &BTreeMap<String, (String, usize)>,
+	fallback: &BTreeMap<String, (String, usize)>,
+	diagnostics: &mut Vec<CssDiagnostic>,
+) -> BTreeMap<String, String> {
+	resolve_var_map(primary, primary, fallback, diagnostics)
+}
+
 fn resolve_shared_with_mode(
 	shared: &BTreeMap<String, (String, usize)>,
 	mode: &BTreeMap<String, (String, usize)>,
 	diagnostics: &mut Vec<CssDiagnostic>,
 ) -> BTreeMap<String, String> {
-	let empty = BTreeMap::new();
-	let mut out = BTreeMap::new();
-	for (name, (raw, line)) in shared {
-		let mut visiting = BTreeSet::new();
-		visiting.insert(name.clone());
-		let mut remaining_expansions = MAX_VAR_EXPANSIONS;
-		if let Some(resolved) = resolve_var_recursive(
-			raw,
-			&empty,
-			mode,
-			shared,
-			0,
-			&mut visiting,
-			&mut remaining_expansions,
-			*line,
-			diagnostics,
-		) {
-			out.insert(name.clone(), resolved);
-		}
-	}
-	out
+	resolve_var_map(shared, mode, shared, diagnostics)
 }
 
 fn contains_var_fn(input: &str) -> bool {
@@ -3641,6 +3511,65 @@ mod tests {
 				.any(|d| d.message.contains("surface declaration limit")),
 			"expected surface declaration cap diagnostic, got: {:?}",
 			fanout_bundle.diagnostics
+		);
+	}
+
+	#[test]
+	fn oversized_invalid_utf8_theme_emits_utf8_error_and_applies_nothing() {
+		let dir = TestTempDir::new("oversized-invalid-utf8");
+		let themes_root = dir.path();
+		let path = themes_root.join("broken.theme.css");
+		let prefix = b":root { --background-primary: #112233; }\n";
+		let mut raw = Vec::with_capacity(MAX_CSS_BYTES + 16);
+		raw.extend_from_slice(prefix);
+		raw.push(0xFF);
+		raw.resize(MAX_CSS_BYTES + 16, b' ');
+		assert_eq!(raw.len(), MAX_CSS_BYTES + 16);
+		fs::write(&path, &raw).expect("write oversized invalid utf8 theme");
+
+		let bundle = load_css_theme_file(&path, themes_root).expect("load theme file");
+		assert!(
+			bundle.diagnostics.iter().any(|d| {
+				d.severity == DiagnosticSeverity::Error
+					&& d.message.to_ascii_lowercase().contains("utf-8")
+			}),
+			"expected UTF-8 error diagnostic for oversized invalid UTF-8 file, got: {:?}",
+			bundle.diagnostics
+		);
+		assert_eq!(
+			bundle.overlay.effective_palette_overrides(true).chat,
+			None,
+			"invalid UTF-8 file must not apply prefix palette overrides"
+		);
+		assert!(
+			bundle.overlay.is_empty(),
+			"invalid UTF-8 file must produce an empty overlay"
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn discover_themes_skips_symlinks_escaping_themes_root() {
+		let dir = TestTempDir::new("discover-symlink");
+		let themes_root = dir.path().join("themes");
+		fs::create_dir_all(&themes_root).expect("create themes dir");
+
+		let outside = dir.path().join("outside.theme.css");
+		fs::write(&outside, ":root { --background-primary: #ff0000; }\n").expect("write outside");
+		let inside = themes_root.join("local.theme.css");
+		fs::write(&inside, ":root { --background-primary: #00ff00; }\n").expect("write inside");
+
+		std::os::unix::fs::symlink(&outside, themes_root.join("escaped.theme.css"))
+			.expect("create escaping symlink");
+		std::os::unix::fs::symlink(&inside, themes_root.join("alias.theme.css"))
+			.expect("create internal symlink");
+
+		let watcher = CssThemeWatcher::new(themes_root);
+		let discovered = watcher.discover_themes();
+		assert_eq!(
+			discovered,
+			vec![inside],
+			"discover_themes must ignore symlinks and return only regular theme files inside themes_root"
 		);
 	}
 }
