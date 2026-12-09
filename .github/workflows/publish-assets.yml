@@ -153,11 +153,11 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — Correctifs Connexion Vocale & Partage d'Écran
+          NOTES="## MashCord ${TAG} — Correctif Endpoints Vocaux & Streams
 
-          ### Correctifs audio vocal & partage d'écran
-          - **Correctif \`Default audio format is unavailable\` (WASAPI / Windows)** : repli automatique vers l'\`IMMDevice\` concret si \`ActivateAudioInterfaceAsync\` échoue, fallback vers les formats PCM partagés standard (\`48 kHz\` / \`44.1 kHz\`, stéréo/mono, \`F32\`/\`I16\`), filtrage directionnel des périphériques et bascule sur les autres sorties audio actives sans boucle de reconnexion.
-          - **Partage d'écran préservé lors des reconnexions Gateway** : ajout de \`has_stream_access\` (indépendant de \`gateway_connected\`) afin qu'une coupure transitoire du Gateway Discord ne stoppe plus le partage d'écran actif avec les erreurs \`Screen-share permission was removed; stopping sharing\` et \`Voice signaling is disconnected; screen-share action was not sent\`.
+          ### Correctifs voix & partage d'écran (Go Live)
+          - **Préservation du chemin de routage des endpoints Discord** : le transport vocal/stream accepte désormais les endpoints \`*.discord.media\` avec chemin de routage (ex. \`<region>.discord.media:443/<chemin>\`), schéma \`wss://\` ou préfixe \`//\` tout en conservant les garde-fous de sécurité (limite 256 octets, hôte strictement sous \`.discord.media\`, rejet des credentials/queries/fragments/caractères de contrôle). Corrige les erreurs \`Invalid Discord voice endpoint\` bloquant le partage d'écran, le visionnage de streams et la connexion aux salons vocaux (\`Connecting…\`).
+          - **Allocation serveur & diagnostics stream** : les endpoints vides/espaces sont traités comme en cours d'allocation dans \`screen.rs\` et \`watch.rs\`, avec journalisation \`watch_failed\` en cas d'échec de visionnage.
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
@@ -168,10 +168,10 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --title "MashCord ${TAG} — Correctifs Connexion Vocale & Partage d'Écran" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --title "MashCord ${TAG} — Correctif Endpoints Vocaux & Streams" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" release-assets/* \
-              --title "MashCord ${TAG} — Correctifs Connexion Vocale & Partage d'Écran" \
+              --title "MashCord ${TAG} — Correctif Endpoints Vocaux & Streams" \
               --notes "${NOTES}" \
               --latest
           fi
