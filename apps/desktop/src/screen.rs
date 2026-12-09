@@ -209,9 +209,12 @@ impl Screen {
 				let Some(pending) = &mut self.pending else {
 					return;
 				};
-				let Some(endpoint) = endpoint.take() else {
+				let Some(endpoint) = endpoint
+					.take()
+					.filter(|endpoint| !endpoint.trim().is_empty())
+				else {
 					let _ = token.take();
-					// A null endpoint means Discord is still allocating the stream server.
+					// A null or empty endpoint means Discord is still allocating the stream server.
 					pending.server = None;
 					return;
 				};
@@ -850,20 +853,22 @@ mod tests {
 			..Screen::default()
 		};
 		let state = State::default();
-		let mut server_event = Event::Voice(voice::Event::Stream {
-			channel: Id(20),
-			request: 7,
-			stream_request: 8,
-			event: screen::Event::Server {
-				token: Some(voice::Secret::new("synthetic-token".into()).unwrap()),
-				endpoint: None,
-			},
-		});
-		screen.observe(&state, &mut server_event);
-		assert!(
-			screen.pending.is_some() && screen.closing.is_none(),
-			"null endpoint while allocating must keep pending instead of failing"
-		);
+		for allocating_endpoint in [None, Some("  ".to_owned())] {
+			let mut server_event = Event::Voice(voice::Event::Stream {
+				channel: Id(20),
+				request: 7,
+				stream_request: 8,
+				event: screen::Event::Server {
+					token: Some(voice::Secret::new("synthetic-token".into()).unwrap()),
+					endpoint: allocating_endpoint,
+				},
+			});
+			screen.observe(&state, &mut server_event);
+			assert!(
+				screen.pending.is_some() && screen.closing.is_none(),
+				"null or empty endpoint while allocating must keep pending instead of failing"
+			);
+		}
 
 		screen.pending = None;
 		screen.closing = Some(Closing {
