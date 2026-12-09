@@ -471,9 +471,14 @@ impl Watch {
 			}
 			screen::Event::Server { token, endpoint } => {
 				if let Some(pending) = &mut slot.pending {
-					match (token.take(), endpoint.take()) {
+					match (
+						token.take(),
+						endpoint
+							.take()
+							.filter(|endpoint| !endpoint.trim().is_empty()),
+					) {
 						(Some(token), Some(endpoint)) => pending.server = Some((token, endpoint)),
-						// A null endpoint means Discord is still allocating the stream server.
+						// A null or empty endpoint means Discord is still allocating the stream server.
 						(_, None) => pending.server = None,
 						(None, Some(_)) => {
 							slot.ended = Some((
@@ -574,6 +579,14 @@ impl Watch {
 				ui.voice_stream_muted_ids.remove(&streamer);
 				wanted_streamers.retain(|id| *id != streamer);
 				if let Some((level, message)) = ended {
+					if level != ui::design::Level::Info {
+						diagnostics::record_fields(
+							diagnostics::Category::Voice,
+							diagnostics::Level::Error,
+							"watch_failed",
+							&[("reason", diagnostics::Value::Text(message))],
+						);
+					}
 					ui.toasts.push(level, message);
 					state.stop_watching_stream(streamer);
 					if let Some(context) =

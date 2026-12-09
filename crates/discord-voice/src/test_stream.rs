@@ -34,8 +34,18 @@ async fn connect(
 	delivery: &crate::test_mls::Delivery,
 	user: u64,
 ) -> (TestSocket, UdpSocket, SocketAddr, Vec<u8>, bool) {
+	#[allow(clippy::result_large_err)] // Tungstenite fixes this callback's error response type.
+	let check_route =
+		|request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+		 response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+			assert_eq!(request.uri().path(), "/synthetic-stream-path");
+			assert_eq!(request.uri().query(), Some("v=8"));
+			Ok(response)
+		};
 	let (tcp, _) = listener.accept().await.unwrap();
-	let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+	let mut ws = tokio_tungstenite::accept_hdr_async(tcp, check_route)
+		.await
+		.unwrap();
 	let identify = message(&mut ws).await;
 	let identify: Value = serde_json::from_str(identify.to_text().unwrap()).unwrap();
 	assert_eq!(identify["op"], 0);
@@ -111,7 +121,13 @@ async fn established_streams_bound_missing_rekey_execution_and_welcome() {
 
 async fn exchange(rekey_timeout: bool) {
 	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-	let url = format!("ws://{}", listener.local_addr().unwrap());
+	let address = listener.local_addr().unwrap();
+	let mut routed =
+		url::Url::parse(&endpoint("rtc.discord.media:443/synthetic-stream-path").unwrap()).unwrap();
+	routed.set_scheme("ws").unwrap();
+	routed.set_host(Some("127.0.0.1")).unwrap();
+	routed.set_port(Some(address.port())).unwrap();
+	let url: String = routed.into();
 	let (frames_tx, frames) = tokio::sync::mpsc::channel(3);
 	let (audio_tx, audio) = tokio::sync::mpsc::channel(4);
 	let ready = Arc::new(AtomicBool::new(false));
