@@ -146,6 +146,7 @@ pub struct NoiseSuppressor {
 	rnnoise_in: [f32; FRAME_SAMPLES],
 	rnnoise_out: [f32; FRAME_SAMPLES],
 	deep_filter: Option<Box<DfTract>>,
+	deep_filter_template: Option<Box<DfTract>>,
 	df_in: Array2<f32>,
 	df_out: Array2<f32>,
 	/// Stack-allocated 3-frame delay rings aligning DeepFilterNet3 LSNR/confidence/input level
@@ -188,6 +189,7 @@ impl NoiseSuppressor {
 			rnnoise_in: [0.0; FRAME_SAMPLES],
 			rnnoise_out: [0.0; FRAME_SAMPLES],
 			deep_filter: None,
+			deep_filter_template: None,
 			df_in: Array2::zeros((1, FRAME_SAMPLES)),
 			df_out: Array2::zeros((1, FRAME_SAMPLES)),
 			conf_delay: [0.0; DELAY_RING_LEN],
@@ -305,7 +307,17 @@ impl NoiseSuppressor {
 			self.rnnoise = Some(init_rnnoise());
 		}
 		if self.deep_filter.is_some() {
-			self.deep_filter = Some(init_deep_filter(self.config)?);
+			let mut df = match &self.deep_filter_template {
+				Some(template) => template.clone(),
+				None => {
+					let fresh = init_deep_filter(self.config)?;
+					self.deep_filter_template = Some(fresh.clone());
+					fresh
+				}
+			};
+			df.set_atten_lim(self.config.attenuation_limit_db);
+			df.set_pf_beta(self.config.post_filter_beta);
+			self.deep_filter = Some(df);
 		}
 		Ok(())
 	}
@@ -589,9 +601,11 @@ impl NoiseSuppressor {
 			SuppressorMode::Off => {
 				self.rnnoise = None;
 				self.deep_filter = None;
+				self.deep_filter_template = None;
 			}
 			SuppressorMode::Balanced => {
 				self.deep_filter = None;
+				self.deep_filter_template = None;
 				if self.rnnoise.is_none() {
 					self.rnnoise = Some(init_rnnoise());
 				}
@@ -601,7 +615,9 @@ impl NoiseSuppressor {
 					self.rnnoise = Some(init_rnnoise());
 				}
 				if self.deep_filter.is_none() {
-					self.deep_filter = Some(init_deep_filter(config)?);
+					let df = init_deep_filter(config)?;
+					self.deep_filter_template = Some(df.clone());
+					self.deep_filter = Some(df);
 				}
 			}
 		}

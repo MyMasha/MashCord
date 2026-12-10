@@ -92,7 +92,7 @@ pub enum ExtensionRequest {
 	},
 	PreviewTheme {
 		theme: Option<Box<extensions::Theme>>,
-		image: Option<Arc<egui::ColorImage>>,
+		image: Option<design::ThemeBackground>,
 	},
 	SelectTheme {
 		id: Option<String>,
@@ -346,7 +346,7 @@ impl ExtensionUi {
 	pub fn receive_theme_edit(
 		&mut self,
 		package: Box<extensions::Package>,
-		image: Option<Arc<egui::ColorImage>>,
+		image: Option<design::ThemeBackground>,
 		cover: Option<Arc<egui::ColorImage>>,
 		local_theme: bool,
 		preview: bool,
@@ -378,12 +378,15 @@ impl ExtensionUi {
 		self.theme_editor = Some(crate::theme_editor::ThemeEditor::new());
 		self.preview_theme_editor_tab(label);
 	}
-	pub fn receive_theme_image(&mut self, bytes: Vec<u8>, image: Arc<egui::ColorImage>) {
+	pub fn receive_theme_image(&mut self, bytes: Vec<u8>, image: design::ThemeBackground) {
+		let Some(first) = image.first_frame() else {
+			return;
+		};
 		if bytes.len() > extensions::MAX_BACKGROUND_BYTES
-			|| image.resolution().contains(&0)
-			|| image.resolution().into_iter().any(|side| side > 4096)
-			|| image.pixels().len() > 4_000_000
-			|| image.pixels().len() != image.resolution()[0] * image.resolution()[1]
+			|| first.resolution().contains(&0)
+			|| first.resolution().into_iter().any(|side| side > 4096)
+			|| first.pixels().len() > 4_000_000
+			|| first.pixels().len() != first.resolution()[0] * first.resolution()[1]
 		{
 			return;
 		}
@@ -2877,7 +2880,9 @@ fn request_bytes(request: &ExtensionRequest) -> usize {
 			}
 			ExtensionRequest::PreviewTheme { theme, image } => {
 				usize::from(theme.is_some()) * 16384
-					+ image.as_ref().map_or(0, |image| image.pixels().len() * 4)
+					+ image
+						.as_ref()
+						.map_or(0, design::ThemeBackground::first_frame_bytes)
 			}
 			ExtensionRequest::RefreshCatalog | ExtensionRequest::Import => 0,
 			ExtensionRequest::SelectTheme { id } => id.as_ref().map_or(0, String::len),

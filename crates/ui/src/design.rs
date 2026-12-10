@@ -719,12 +719,115 @@ struct PaletteCacheEntry {
 	resolved: Palette,
 	control: Palette,
 }
+/// Static or frame-animated theme background decoded off the UI thread.
+#[derive(Clone)]
+pub enum ThemeBackground {
+	Static(std::sync::Arc<egui::ColorImage>),
+	Animated(std::sync::Arc<crate::avatars::GifFrames>),
+}
+
+impl ThemeBackground {
+	pub fn first_frame(&self) -> Option<&std::sync::Arc<egui::ColorImage>> {
+		match self {
+			Self::Static(image) => Some(image),
+			Self::Animated(frames) => frames.first().map(|(_, image)| image),
+		}
+	}
+
+	pub fn is_animated(&self) -> bool {
+		matches!(self, Self::Animated(frames) if frames.len() > 1)
+	}
+
+	pub fn resolution(&self) -> [usize; 2] {
+		self.first_frame()
+			.map_or([0, 0], |image| image.resolution())
+	}
+
+	pub fn first_frame_bytes(&self) -> usize {
+		self.first_frame()
+			.map_or(0, |image| image.pixels().len().saturating_mul(4))
+	}
+
+	pub fn ptr_eq(&self, other: &Self) -> bool {
+		match (self, other) {
+			(Self::Static(a), Self::Static(b)) => std::sync::Arc::ptr_eq(a, b),
+			(Self::Animated(a), Self::Animated(b)) => std::sync::Arc::ptr_eq(a, b),
+			_ => false,
+		}
+	}
+}
+
+impl From<std::sync::Arc<egui::ColorImage>> for ThemeBackground {
+	fn from(image: std::sync::Arc<egui::ColorImage>) -> Self {
+		Self::Static(image)
+	}
+}
+
+struct BackgroundTexture {
+	media: ThemeBackground,
+	texture: egui::TextureHandle,
+	total: std::time::Duration,
+	started: std::time::Instant,
+	next_upload: std::time::Instant,
+	frame: usize,
+}
+
+impl BackgroundTexture {
+	fn advance(&mut self, ctx: &egui::Context) {
+		let ThemeBackground::Animated(frames) = &self.media else {
+			return;
+		};
+		if frames.len() <= 1 || self.total.is_zero() {
+			return;
+		}
+		let reduced = crate::power_modules::reduced_motion(ctx);
+		let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+		if reduced || minimized {
+			if self.frame != 0 {
+				self.texture
+					.set(frames[0].1.clone(), egui::TextureOptions::LINEAR);
+				self.frame = 0;
+			}
+			return;
+		}
+		let now = std::time::Instant::now();
+		let total_ns = self.total.as_nanos().max(1);
+		let mut elapsed = std::time::Duration::from_nanos(
+			(now.saturating_duration_since(self.started).as_nanos() % total_ns) as u64,
+		);
+		let mut target = 0usize;
+		let mut remaining = frames[0].0;
+		for (index, (delay, _)) in frames.iter().enumerate() {
+			if elapsed < *delay {
+				target = index;
+				remaining = delay.saturating_sub(elapsed);
+				break;
+			}
+			elapsed = elapsed.saturating_sub(*delay);
+		}
+		if target != self.frame && now >= self.next_upload {
+			self.texture
+				.set(frames[target].1.clone(), egui::TextureOptions::LINEAR);
+			self.frame = target;
+			self.next_upload = now + std::time::Duration::from_millis(16);
+		}
+		let wait = if target != self.frame {
+			self.next_upload
+				.saturating_duration_since(now)
+				.max(std::time::Duration::from_millis(1))
+		} else {
+			remaining.max(std::time::Duration::from_millis(16))
+		};
+		ctx.request_repaint_after(wait);
+	}
+}
+
 thread_local! {
 	static EXTENSION_THEME: std::cell::Cell<Option<[ExtensionPalette; 2]>> = const { std::cell::Cell::new(None) };
 	static EXTENSION_THEME_REV: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 	static EXTENSION_STYLE: std::cell::Cell<extensions::ThemeStyle> = std::cell::Cell::new(extensions::ThemeStyle::default());
 	static WINDOW_EFFECTS: std::cell::Cell<(bool, u8, u8)> = const { std::cell::Cell::new((false, 15, 50)) };
-	static BACKGROUND_IMAGE: std::cell::RefCell<Option<(std::sync::Arc<egui::ColorImage>, egui::TextureHandle)>> = const { std::cell::RefCell::new(None) };
+	static BACKGROUND_IMAGE: std::cell::RefCell<Option<BackgroundTexture>> = const { std::cell::RefCell::new(None) };
 	static PALETTE_CACHE: std::cell::RefCell<[Option<PaletteCacheEntry>; 2]> = const { std::cell::RefCell::new([None, None]) };
 }
 
@@ -816,31 +919,49 @@ pub fn set_extension_theme(theme: Option<&extensions::Theme>) {
 	}
 }
 
-/// Upload only a changed worker-decoded image; slider changes reuse the texture.
-pub fn set_background_image(ctx: &egui::Context, image: Option<std::sync::Arc<egui::ColorImage>>) {
+/// Upload only a changed worker-decoded image or animation; slider changes reuse the texture.
+pub fn set_background_image(ctx: &egui::Context, image: Option<ThemeBackground>) {
 	BACKGROUND_IMAGE.with(|current| {
 		let mut current = current.borrow_mut();
-		if let Some(image) = image {
-			if image
+		if let Some(media) = image {
+			let Some(first) = media.first_frame() else {
+				*current = None;
+				return;
+			};
+			let max_side = ctx.input(|input| input.max_texture_side);
+			if first
 				.resolution()
 				.iter()
-				.any(|side| *side > ctx.input(|input| input.max_texture_side))
+				.any(|side| *side == 0 || *side > max_side)
 			{
 				*current = None;
 				return;
 			}
-			if current
-				.as_ref()
-				.is_some_and(|(old, _)| std::sync::Arc::ptr_eq(old, &image))
-			{
+			if current.as_ref().is_some_and(|old| old.media.ptr_eq(&media)) {
 				return;
 			}
+			let total = match &media {
+				ThemeBackground::Static(_) => std::time::Duration::ZERO,
+				ThemeBackground::Animated(frames) => frames
+					.iter()
+					.fold(std::time::Duration::ZERO, |acc, (delay, _)| {
+						acc.saturating_add(*delay)
+					}),
+			};
+			let now = std::time::Instant::now();
 			let texture = ctx.load_texture(
 				"theme-background",
-				image.clone(),
+				first.clone(),
 				egui::TextureOptions::LINEAR,
 			);
-			*current = Some((image, texture));
+			*current = Some(BackgroundTexture {
+				media,
+				texture,
+				total,
+				started: now,
+				next_upload: now,
+				frame: 0,
+			});
 		} else {
 			*current = None;
 		}
@@ -1151,11 +1272,12 @@ pub fn paint_chat_background(ui: &egui::Ui, rect: egui::Rect) {
 		return;
 	}
 	BACKGROUND_IMAGE.with(|image| {
-		if let Some((_, texture)) = image.borrow().as_ref() {
+		if let Some(slot) = image.borrow_mut().as_mut() {
+			slot.advance(ui.ctx());
 			paint_background_image(
 				ui.painter(),
 				rect,
-				texture,
+				&slot.texture,
 				translucent_background(background),
 			);
 		}
@@ -1553,7 +1675,7 @@ pub fn paint_backdrop(ctx: &egui::Context) {
 		painter.add(egui::Shape::mesh(mesh));
 	}
 	BACKGROUND_IMAGE.with(|image| {
-		if let Some((_, texture)) = image.borrow().as_ref() {
+		if let Some(slot) = image.borrow_mut().as_mut() {
 			let background = EXTENSION_THEME
 				.get()
 				.and_then(|palettes| palettes[usize::from(dark)].background)
@@ -1561,10 +1683,11 @@ pub fn paint_backdrop(ctx: &egui::Context) {
 			if background.target != extensions::BackgroundTarget::Window {
 				return;
 			}
+			slot.advance(ctx);
 			paint_background_image(
 				&ctx.layer_painter(egui::LayerId::background()),
 				rect,
-				texture,
+				&slot.texture,
 				translucent_background(background),
 			);
 		}

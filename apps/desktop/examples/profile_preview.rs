@@ -1476,7 +1476,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 							Arc::new(egui::ColorImage::from_rgba_unmultiplied(
 								[pixels.width() as usize, pixels.height() as usize],
 								pixels.as_raw(),
-							)),
+							))
+							.into(),
 						);
 						messaging.extensions.preview_theme_editor_tab(tab);
 					}

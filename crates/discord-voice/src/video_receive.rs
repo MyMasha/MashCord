@@ -527,6 +527,9 @@ impl Receivers {
 	pub fn has_source(&self, ssrc: u32) -> bool {
 		self.sources.iter().any(|(known, _, _)| *known == ssrc)
 	}
+	pub fn sources(&self) -> impl Iterator<Item = u32> + '_ {
+		self.sources.iter().map(|(known, _, _)| *known)
+	}
 	pub fn owner(&self, ssrc: u32) -> Option<u64> {
 		self.sources
 			.iter()

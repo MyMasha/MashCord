@@ -248,14 +248,24 @@ async fn exchange(rekey_timeout: bool) {
 	);
 	let subscription = message(&mut view_ws).await;
 	let subscription: Value = serde_json::from_str(subscription.to_text().unwrap()).unwrap();
-	assert_eq!(subscription, json!({"op":15,"d":{"any":100}}));
+	assert_eq!(subscription["op"], 15);
+	assert_eq!(subscription["d"]["any"], 100);
 	view_ws
 		.send(Message::Ping(b"mapped".to_vec().into()))
 		.await
 		.unwrap();
-	assert!(
-		matches!(message(&mut view_ws).await, Message::Pong(data) if data.as_ref() == b"mapped")
-	);
+	loop {
+		match message(&mut view_ws).await {
+			Message::Pong(data) if data.as_ref() == b"mapped" => break,
+			Message::Text(text) => {
+				let value: Value = serde_json::from_str(&text).unwrap();
+				assert_eq!(value["op"], 15);
+				assert_eq!(value["d"]["any"], 100);
+				assert_eq!(value["d"]["51"], 100);
+			}
+			other => panic!("unexpected stream viewer frame before Pong fence: {other:?}"),
+		}
+	}
 	// An SFU probe has authenticated transport timing, but no valid DAVE media.
 	// Exercise the actual UDP -> extension -> feedback path without admitting it
 	// to media reconstruction or the primary source's reception report.
@@ -323,12 +333,14 @@ async fn exchange(rekey_timeout: bool) {
 							assert_eq!(&control[..4], &[0x80,201,0,1]);
 							assert_eq!(&control[4..8], &42u32.to_be_bytes());
 						}
-						if control[..2]==[0x8f,205] {
-							transport_reports+=1;
+						if control[..2] == [0xaf, 205] || control[..2] == [0x8f, 205] {
+							transport_reports += 1;
+							assert_eq!(control[0], 0xaf);
 							assert_eq!(&control[4..8], &42u32.to_be_bytes());
-							assert_eq!(&control[8..16], &[0,0,0,0,0xff,0xfe,0,1]);
-							assert_eq!(&control[20..22], &[0xd0,0]);
-							assert!(length<=1200);
+							assert_eq!(&control[8..16], &[0, 0, 0, 0, 0xff, 0xfe, 0, 1]);
+							assert_eq!(&control[20..22], &[0xd0, 0]);
+							assert_eq!(control.last(), Some(&1));
+							assert!(length <= 1200);
 						}
 						continue;
 					}

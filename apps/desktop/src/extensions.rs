@@ -303,6 +303,26 @@ fn cached_starters() -> &'static [Starter] {
 				"[Equicord] All-in-one Equicord pack: MessageLogger, ShowAllRoles, BiggerStreamPreview, QuickReply & OnePingPerDM.",
 			),
 			(
+				include_bytes!("../../../extensions/themes/masha-animated.mashcord-extension"),
+				"Animated Maria Mikhailovna Kujou (Masha · Roshidere) theme with swaying hair & ahoge, natural eye blinking, gentle hand motion, and drifting sakura petals.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/alya-animated.mashcord-extension"),
+				"Animated Alisa Mikhailovna Kujou (Alya · Roshidere) theme with flowing silver hair, blinking icy-blue eyes, moving hand, snowflakes, and sapphire-frost glass surfaces.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/frieren-animated.mashcord-extension"),
+				"Animated Frieren theme in a moonlit blue moon weed meadow with swaying silver twintails, blinking emerald eyes, mana-casting hand, and celestial indigo surfaces.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/zero-two-animated.mashcord-extension"),
+				"Animated Zero Two sakura-sunset theme with windswept rose-pink hair, blinking teal eyes, raised hand, swirling cherry blossoms, and crimson-obsidian glass panels.",
+			),
+			(
+				include_bytes!("../../../extensions/themes/rem-animated.mashcord-extension"),
+				"Animated Rem starlight-balcony theme with gentle sky-blue hair sway, blinking sapphire eyes, moving hands, twinkling stars, and midnight-blue glass surfaces.",
+			),
+			(
 				include_bytes!("../../../extensions/themes/masha.mashcord-extension"),
 				"Maria Mikhailovna Kujou (Masha · Roshidere) signature theme with honey-cream & sakura-rose palette, translucent glass panels, and custom anime wallpaper.",
 			),
@@ -538,7 +558,7 @@ pub fn demo_check_examples() -> Result<bool, String> {
 
 #[derive(Clone)]
 pub struct InstalledExtension {
-	pub background_image: Option<Arc<eframe::egui::ColorImage>>,
+	pub background_image: Option<ui::design::ThemeBackground>,
 	pub cover_image: Option<Arc<eframe::egui::ColorImage>>,
 	pub local_theme: bool,
 	pub active_theme: bool,
@@ -559,11 +579,11 @@ pub struct InstalledExtension {
 pub enum Event {
 	ThemeSelected {
 		id: Option<String>,
-		background_image: Option<Arc<eframe::egui::ColorImage>>,
+		background_image: Option<ui::design::ThemeBackground>,
 	},
 	EditTheme {
 		package: Box<Package>,
-		image: Option<Arc<eframe::egui::ColorImage>>,
+		image: Option<ui::design::ThemeBackground>,
 		cover: Option<Arc<eframe::egui::ColorImage>>,
 		local_theme: bool,
 		preview: bool,
@@ -1846,7 +1866,7 @@ fn remember_preview(sha256: &str, bytes: Vec<u8>) {
 	}
 }
 
-pub fn read_background(path: &Path) -> Result<(Vec<u8>, eframe::egui::ColorImage), String> {
+pub fn read_background(path: &Path) -> Result<(Vec<u8>, ui::design::ThemeBackground), String> {
 	let bytes = read_bounded(path, extensions::MAX_BACKGROUND_BYTES)?;
 	let image = decode_background(&bytes)?;
 	Ok((bytes, image))
@@ -1859,7 +1879,10 @@ pub fn read_cover(path: &Path) -> Result<(Vec<u8>, eframe::egui::ColorImage), St
 }
 
 fn into_color_image(image: image::DynamicImage) -> eframe::egui::ColorImage {
-	let image = image.into_rgba8();
+	rgba_to_color_image(&image.into_rgba8())
+}
+
+fn rgba_to_color_image(image: &image::RgbaImage) -> eframe::egui::ColorImage {
 	eframe::egui::ColorImage::from_rgba_unmultiplied(
 		[image.width() as usize, image.height() as usize],
 		image.as_raw(),
@@ -1884,27 +1907,203 @@ fn package_cover(package: &Package) -> Result<Option<Arc<eframe::egui::ColorImag
 	}
 }
 
-pub fn decode_background(bytes: &[u8]) -> Result<eframe::egui::ColorImage, String> {
+const MAX_ANIMATED_BG_EDGE: u32 = 1280;
+const MAX_ANIMATED_BG_FRAMES: usize = 60;
+const MAX_ANIMATED_BG_SOURCE_FRAMES: usize = 600;
+const MAX_ANIMATED_BG_BYTES: usize = 56 * 1024 * 1024;
+const ANIMATED_BG_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Detects whether a PNG contains an `acTL` animation control chunk before `IDAT`.
+fn png_has_actl(bytes: &[u8]) -> bool {
+	let Some(mut chunks) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else {
+		return false;
+	};
+	while let [a, b, c, d, kind @ ..] = chunks
+		&& kind.len() >= 8
+	{
+		let length = u32::from_be_bytes([*a, *b, *c, *d]) as usize;
+		let (name, data) = kind.split_at(4);
+		match name {
+			b"acTL" => return true,
+			b"IDAT" => return false,
+			_ => match length.checked_add(4).and_then(|skip| data.get(skip..)) {
+				Some(rest) => chunks = rest,
+				None => return false,
+			},
+		}
+	}
+	false
+}
+
+fn resize_bg_frame(image: image::RgbaImage, fit: u32) -> image::RgbaImage {
+	if image.width() <= fit && image.height() <= fit {
+		return image;
+	}
+	image::DynamicImage::ImageRgba8(image)
+		.resize(fit, fit, image::imageops::FilterType::Triangle)
+		.into_rgba8()
+}
+
+fn decode_animated_background(
+	bytes: &[u8],
+	format: image::ImageFormat,
+) -> Option<ui::design::ThemeBackground> {
+	use image::{AnimationDecoder, ImageDecoder};
+	let mut limits = image::Limits::default();
+	limits.max_image_width = Some(4096);
+	limits.max_image_height = Some(4096);
+	limits.max_alloc = Some(32 * 1024 * 1024);
+
+	let mut fit = MAX_ANIMATED_BG_EDGE;
+	let mut shrinks = 3u8;
+	let started = std::time::Instant::now();
+	'decode: loop {
+		let frames_iter: image::Frames<'_> = match format {
+			image::ImageFormat::WebP => {
+				let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+				if !decoder.has_animation() {
+					return None;
+				}
+				let (w, h) = decoder.dimensions();
+				if w == 0
+					|| h == 0 || w > 4096
+					|| h > 4096 || u64::from(w) * u64::from(h) > 4_000_000
+				{
+					return None;
+				}
+				decoder.set_limits(limits.clone()).ok()?;
+				decoder.into_frames()
+			}
+			image::ImageFormat::Gif => {
+				let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+				let (w, h) = decoder.dimensions();
+				if w == 0
+					|| h == 0 || w > 4096
+					|| h > 4096 || u64::from(w) * u64::from(h) > 4_000_000
+				{
+					return None;
+				}
+				decoder.set_limits(limits.clone()).ok()?;
+				decoder.into_frames()
+			}
+			image::ImageFormat::Png if png_has_actl(bytes) => {
+				let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?;
+				let (w, h) = decoder.dimensions();
+				if w == 0
+					|| h == 0 || w > 4096
+					|| h > 4096 || u64::from(w) * u64::from(h) > 4_000_000
+				{
+					return None;
+				}
+				decoder.set_limits(limits.clone()).ok()?;
+				decoder.apng().ok()?.into_frames()
+			}
+			_ => return None,
+		};
+
+		let mut frames: ui::GifFrames = Vec::new();
+		let mut total = 0usize;
+		let mut stride = 1usize;
+		for (index, frame) in frames_iter.enumerate() {
+			if index == MAX_ANIMATED_BG_SOURCE_FRAMES
+				|| (frames.len() >= 2 && started.elapsed() > ANIMATED_BG_DEADLINE)
+			{
+				break;
+			}
+			let frame = frame.ok()?;
+			let (numerator, denominator) = frame.delay().numer_denom_ms();
+			let delay = Duration::from_millis(
+				(u64::from(numerator) / u64::from(denominator.max(1))).clamp(20, 10_000),
+			);
+			if !index.is_multiple_of(stride) {
+				if let Some(last) = frames.last_mut() {
+					last.0 = last.0.saturating_add(delay);
+				}
+				continue;
+			}
+			let image = resize_bg_frame(frame.into_buffer(), fit);
+			let frame_bytes = image.width() as usize * image.height() as usize * 4;
+			if total.saturating_add(frame_bytes) > MAX_ANIMATED_BG_BYTES && shrinks > 0 {
+				shrinks -= 1;
+				fit = ((fit as f32 * 0.707) as u32).max(320);
+				continue 'decode;
+			}
+			if frames.len() >= MAX_ANIMATED_BG_FRAMES
+				|| total.saturating_add(frame_bytes) > MAX_ANIMATED_BG_BYTES
+			{
+				frames = frames
+					.chunks(2)
+					.map(|pair| {
+						(
+							pair.iter().map(|(delay, _)| *delay).sum(),
+							pair[0].1.clone(),
+						)
+					})
+					.collect();
+				total = frames
+					.iter()
+					.map(|(_, image)| image.pixels().len() * 4)
+					.sum();
+				stride *= 2;
+				if total.saturating_add(frame_bytes) > MAX_ANIMATED_BG_BYTES {
+					continue;
+				}
+			}
+			total = total.saturating_add(frame_bytes);
+			frames.push((delay, Arc::new(rgba_to_color_image(&image))));
+		}
+		return match frames.len() {
+			0 => None,
+			1 => Some(ui::design::ThemeBackground::Static(frames.remove(0).1)),
+			_ => Some(ui::design::ThemeBackground::Animated(Arc::new(frames))),
+		};
+	}
+}
+
+pub fn decode_background(bytes: &[u8]) -> Result<ui::design::ThemeBackground, String> {
 	if bytes.len() > extensions::MAX_BACKGROUND_BYTES {
 		return Err("Background image exceeds 2 MiB".into());
 	}
-	let image = decode_static_image(bytes, 4_000_000)
-		.ok_or("Choose a static PNG or JPEG within 4096 pixels per edge and 4 million pixels")?;
-	Ok(into_color_image(image))
+	let format = image::guess_format(bytes).map_err(
+		|_| "Choose a PNG, JPEG, WebP, or GIF within 4096 pixels per edge and 4 million pixels",
+	)?;
+	if matches!(
+		format,
+		image::ImageFormat::WebP | image::ImageFormat::Gif | image::ImageFormat::Png
+	) && let Some(animated) = decode_animated_background(bytes, format)
+	{
+		return Ok(animated);
+	}
+	let image = decode_bounded_image(bytes, 4_000_000, true).ok_or(
+		"Choose a PNG, JPEG, WebP, or GIF within 4096 pixels per edge and 4 million pixels",
+	)?;
+	Ok(ui::design::ThemeBackground::Static(Arc::new(
+		into_color_image(image),
+	)))
 }
 
-fn package_background(package: &Package) -> Result<Option<Arc<eframe::egui::ColorImage>>, String> {
+fn package_background(package: &Package) -> Result<Option<ui::design::ThemeBackground>, String> {
 	if package.background_image.is_empty() {
 		Ok(None)
 	} else {
-		decode_background(&package.background_image).map(|image| Some(Arc::new(image)))
+		decode_background(&package.background_image).map(Some)
 	}
 }
 
 fn decode_static_image(bytes: &[u8], max_pixels: u64) -> Option<image::DynamicImage> {
+	decode_bounded_image(bytes, max_pixels, false)
+}
+
+fn decode_bounded_image(
+	bytes: &[u8],
+	max_pixels: u64,
+	allow_webp_gif: bool,
+) -> Option<image::DynamicImage> {
 	use image::ImageDecoder;
 	let format = image::guess_format(bytes).ok()?;
-	if !matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg) {
+	let allowed = matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg)
+		|| (allow_webp_gif && matches!(format, image::ImageFormat::WebP | image::ImageFormat::Gif));
+	if !allowed {
 		return None;
 	}
 	let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
@@ -2814,6 +3013,46 @@ mod tests {
 					entry.manifest.id
 				);
 			}
+		}
+	}
+
+	#[test]
+	fn animated_anime_starter_themes_decode_within_bounds() {
+		let starters = starters().expect("bundled starters must load");
+		for id in [
+			"mashcord-masha-animated",
+			"mashcord-alya-animated",
+			"mashcord-frieren-animated",
+			"mashcord-zero-two-animated",
+			"mashcord-rem-animated",
+		] {
+			let starter = starters
+				.iter()
+				.find(
+					|entry| matches!(&entry.source, InstallSource::Bundled { manifest, .. } if manifest.id == id),
+				)
+				.unwrap_or_else(|| panic!("missing animated anime starter {id}"));
+			assert!(starter.cover_image.is_some(), "{id} missing cover image");
+			let InstallSource::Bundled { bytes, .. } = &starter.source else {
+				panic!("expected bundled starter for {id}");
+			};
+			let package = extensions::parse_package(bytes).expect("animated theme must parse");
+			let decoded = package_background(&package)
+				.expect("animated theme background must decode")
+				.expect("animated theme must have a background");
+			let ui::design::ThemeBackground::Animated(frames) = decoded else {
+				panic!("{id} background did not decode as Animated");
+			};
+			assert!(
+				frames.len() >= 12 && frames.len() <= MAX_ANIMATED_BG_FRAMES,
+				"{id} unexpected frame count {}",
+				frames.len()
+			);
+			let total_bytes: usize = frames.iter().map(|(_, f)| f.pixels().len() * 4).sum();
+			assert!(
+				total_bytes <= MAX_ANIMATED_BG_BYTES,
+				"{id} decoded RGBA bytes {total_bytes} exceed budget"
+			);
 		}
 	}
 }
