@@ -5,6 +5,7 @@ use std::{collections::VecDeque, time::Instant};
 const HISTORY: usize = 2048;
 const REPORT: usize = 256;
 const AGE_TICKS: i64 = 4000; // One second, in 250 us units.
+const REORDER_GRACE_TICKS: i64 = 160; // 40 ms grace window so in-flight reordered packets are not reported lost.
 
 pub(crate) struct TransportFeedback {
 	started: Instant,
@@ -71,7 +72,8 @@ impl TransportFeedback {
 		std::mem::take(&mut self.discarded)
 	}
 	pub fn report(&mut self, sender: u32, now: Instant) -> Option<Report> {
-		let oldest = self.ticks(now).saturating_sub(AGE_TICKS);
+		let now_ticks = self.ticks(now);
+		let oldest = now_ticks.saturating_sub(AGE_TICKS);
 		while let Some(index) = self.arrivals.iter().position(Option::is_some) {
 			if self.arrivals[index]? >= oldest {
 				break;
@@ -83,11 +85,21 @@ impl TransportFeedback {
 		let reference = anchor / 256; // Reference time is in 64 ms units, modulo 24 bits.
 		let mut previous = reference * 256;
 		let limit = self.arrivals.len().min(REPORT);
+		let force_flush = self.arrivals.len() >= REPORT;
 		let mut symbols = Vec::<u8>::with_capacity(limit);
 		let mut deltas = Vec::with_capacity(limit * 2);
 		let mut received = 0;
-		for arrival in self.arrivals.iter().take(limit) {
+		for (index, arrival) in self.arrivals.iter().take(limit).enumerate() {
 			let Some(at) = arrival else {
+				// Hold unsettled trailing gaps until the reorder grace expires so out-of-order
+				// packets crossing a 100 ms report boundary are not falsely reported as lost.
+				if !force_flush
+					&& let Some(&next_arrival) =
+						self.arrivals.iter().skip(index + 1).flatten().next()
+					&& now_ticks.saturating_sub(next_arrival) < REORDER_GRACE_TICKS
+				{
+					break;
+				}
 				symbols.push(0);
 				continue;
 			};
@@ -105,6 +117,9 @@ impl TransportFeedback {
 			previous = *at;
 			received += 1;
 		}
+		if symbols.is_empty() || received == 0 {
+			return None;
+		}
 		let count = symbols.len();
 		let mut body = Vec::with_capacity(608);
 		body.extend_from_slice(&[0; 4]); // Transport-wide feedback has no single media SSRC.
@@ -121,10 +136,13 @@ impl TransportFeedback {
 			body.extend_from_slice(&word.to_be_bytes());
 		}
 		body.extend_from_slice(&deltas);
-		while body.len() % 4 != 0 {
-			body.push(0);
+		let pad = (4 - (body.len() % 4)) % 4;
+		if pad > 0 {
+			body.resize(body.len() + pad - 1, 0);
+			body.push(pad as u8);
 		}
-		let mut header = [0x8f, 205, 0, 0, 0, 0, 0, 0];
+		// RFC 3550: set the P bit (0x20) whenever trailing padding octets are appended.
+		let mut header = [if pad > 0 { 0xaf } else { 0x8f }, 205, 0, 0, 0, 0, 0, 0];
 		header[2..4].copy_from_slice(&((body.len() / 4 + 1) as u16).to_be_bytes());
 		header[4..].copy_from_slice(&sender.to_be_bytes());
 		self.advance(count);
@@ -166,13 +184,22 @@ mod tests {
 				.report(9, start + Duration::from_millis(102))
 				.is_none()
 		);
+		// Sequence 3 arrives before 2: within the 40 ms reorder grace window, 2 is NOT falsely reported lost.
 		feedback.receive(3, start + Duration::from_millis(110));
+		assert!(
+			feedback
+				.report(9, start + Duration::from_millis(120))
+				.is_none()
+		);
+		// Once the 40 ms grace elapses without sequence 2 arriving, it is accurately reported lost
+		// with RFC 3550 padding bit (0xaf) and padding length byte (1).
 		let report = feedback
-			.report(9, start + Duration::from_millis(120))
+			.report(9, start + Duration::from_millis(160))
 			.unwrap();
+		assert_eq!(report.header, [0xaf, 205, 0, 5, 0, 0, 0, 9]);
 		assert_eq!(
 			report.body,
-			[0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 1, 1, 0xc4, 0, 184, 0]
+			[0, 0, 0, 0, 0, 2, 0, 2, 0, 0, 1, 1, 0xc4, 0, 184, 1]
 		);
 		assert_eq!((report.received, report.missing), (1, 1));
 		let mut cipher = crate::crypto::Encryption::new(&[7; 32]);
@@ -181,6 +208,20 @@ mod tests {
 			cipher.open_rtcp(&packet).unwrap(),
 			[&report.header[..], &report.body].concat()
 		);
+
+		// Regression: an out-of-order packet arriving 5 ms after a report boundary must be reported
+		// received rather than falsely counted as packet loss.
+		feedback.receive(4, start + Duration::from_millis(200));
+		feedback.receive(6, start + Duration::from_millis(205));
+		let partial = feedback
+			.report(9, start + Duration::from_millis(210))
+			.unwrap();
+		assert_eq!((partial.received, partial.missing), (1, 0));
+		feedback.receive(5, start + Duration::from_millis(215));
+		let settled = feedback
+			.report(9, start + Duration::from_millis(310))
+			.unwrap();
+		assert_eq!((settled.received, settled.missing), (2, 0));
 	}
 	#[test]
 	fn history_feedback_datagrams_and_expired_arrivals_are_bounded() {

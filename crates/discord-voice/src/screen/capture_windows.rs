@@ -103,14 +103,39 @@ struct Flags {
 	interval: Duration,
 }
 
-struct Handler(Flags);
+struct Handler {
+	flags: Flags,
+	consecutive_errors: u32,
+}
+
+const MAX_CONSECUTIVE_CAPTURE_ERRORS: u32 = 60;
+
+impl Handler {
+	fn transient_error(
+		&mut self,
+		control: InternalCaptureControl,
+		message: &'static str,
+	) -> Result<(), &'static str> {
+		self.flags.pending.store(false, Ordering::Release);
+		self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+		if self.consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+			self.flags.stop.store(true, Ordering::Release);
+			control.stop();
+			return Err(message);
+		}
+		Ok(())
+	}
+}
 
 impl GraphicsCaptureApiHandler for Handler {
 	type Flags = Flags;
 	type Error = &'static str;
 
 	fn new(context: Context<Self::Flags>) -> Result<Self, Self::Error> {
-		Ok(Self(context.flags))
+		Ok(Self {
+			flags: context.flags,
+			consecutive_errors: 0,
+		})
 	}
 
 	fn on_frame_arrived(
@@ -118,28 +143,25 @@ impl GraphicsCaptureApiHandler for Handler {
 		frame: &mut Frame,
 		control: InternalCaptureControl,
 	) -> Result<(), Self::Error> {
-		if self.0.stop.load(Ordering::Acquire) {
+		if self.flags.stop.load(Ordering::Acquire) {
 			control.stop();
 			return Ok(());
 		}
 		let now = Instant::now();
-		let tolerance = (self.0.interval / 3).min(Duration::from_millis(5));
-		if now + tolerance < self.0.next_frame || self.0.pending.swap(true, Ordering::AcqRel) {
+		let tolerance = (self.flags.interval / 3).min(Duration::from_millis(5));
+		if now + tolerance < self.flags.next_frame
+			|| self.flags.pending.swap(true, Ordering::AcqRel)
+		{
 			return Ok(());
 		}
-		self.0.next_frame = (self.0.next_frame + self.0.interval).max(now + self.0.interval / 2);
+		self.flags.next_frame =
+			(self.flags.next_frame + self.flags.interval).max(now + self.flags.interval / 2);
 		let (width, height) = (frame.width(), frame.height());
 		let Some(row_bytes) = (width as usize).checked_mul(4) else {
-			self.0.pending.store(false, Ordering::Release);
-			self.0.stop.store(true, Ordering::Release);
-			control.stop();
-			return Err("Captured frame dimensions are invalid");
+			return self.transient_error(control, "Captured frame dimensions are invalid");
 		};
 		let Some(data_len) = row_bytes.checked_mul(height as usize) else {
-			self.0.pending.store(false, Ordering::Release);
-			self.0.stop.store(true, Ordering::Release);
-			control.stop();
-			return Err("Captured frame dimensions are invalid");
+			return self.transient_error(control, "Captured frame dimensions are invalid");
 		};
 		if width == 0
 			|| height == 0
@@ -147,13 +169,10 @@ impl GraphicsCaptureApiHandler for Handler {
 			|| height > MAX_FRAME_HEIGHT
 			|| data_len > MAX_RAW_BYTES
 		{
-			self.0.pending.store(false, Ordering::Release);
-			self.0.stop.store(true, Ordering::Release);
-			control.stop();
-			return Err("Captured frame exceeds the 4K limit");
+			return self.transient_error(control, "Captured frame exceeds the 4K limit");
 		}
 		let mut data = self
-			.0
+			.flags
 			.recycle
 			.try_lock()
 			.ok()
@@ -164,27 +183,19 @@ impl GraphicsCaptureApiHandler for Handler {
 			data.reserve_exact(data_len);
 		}
 		{
-			let mut buffer = frame.buffer().map_err(|_| {
-				self.0.pending.store(false, Ordering::Release);
-				self.0.stop.store(true, Ordering::Release);
-				"Captured frame could not be read"
-			})?;
+			let Ok(mut buffer) = frame.buffer() else {
+				return self.transient_error(control, "Captured frame could not be read");
+			};
 			let stride = buffer.row_pitch() as usize;
 			let Some(source_len) = stride.checked_mul(height as usize) else {
-				self.0.pending.store(false, Ordering::Release);
-				self.0.stop.store(true, Ordering::Release);
-				return Err("Captured frame stride is invalid");
+				return self.transient_error(control, "Captured frame stride is invalid");
 			};
 			if stride < row_bytes || source_len > MAX_RAW_BYTES {
-				self.0.pending.store(false, Ordering::Release);
-				self.0.stop.store(true, Ordering::Release);
-				return Err("Captured frame stride exceeds the 4K limit");
+				return self.transient_error(control, "Captured frame stride exceeds the 4K limit");
 			}
 			let source = buffer.as_raw_buffer();
 			if source.len() < source_len {
-				self.0.pending.store(false, Ordering::Release);
-				self.0.stop.store(true, Ordering::Release);
-				return Err("Captured frame buffer is incomplete");
+				return self.transient_error(control, "Captured frame buffer is incomplete");
 			}
 			if stride == row_bytes {
 				data.extend_from_slice(&source[..data_len]);
@@ -194,18 +205,19 @@ impl GraphicsCaptureApiHandler for Handler {
 				}
 			}
 		}
-		if let Err(err) = self.0.frames.try_send(RawFrame {
+		self.consecutive_errors = 0;
+		if let Err(err) = self.flags.frames.try_send(RawFrame {
 			width,
 			height,
 			stride: row_bytes,
 			data,
 		}) {
-			self.0.pending.store(false, Ordering::Release);
+			self.flags.pending.store(false, Ordering::Release);
 			let returned = match err {
 				std::sync::mpsc::TrySendError::Full(frame)
 				| std::sync::mpsc::TrySendError::Disconnected(frame) => frame.data,
 			};
-			if let Ok(mut pool) = self.0.recycle.try_lock()
+			if let Ok(mut pool) = self.flags.recycle.try_lock()
 				&& pool.len() < 2
 			{
 				pool.push(returned);
@@ -215,7 +227,7 @@ impl GraphicsCaptureApiHandler for Handler {
 	}
 
 	fn on_closed(&mut self) -> Result<(), Self::Error> {
-		self.0.stop.store(true, Ordering::Release);
+		self.flags.stop.store(true, Ordering::Release);
 		Ok(())
 	}
 }
@@ -303,6 +315,13 @@ impl Capture {
 	/// Whether system audio capture has failed or its worker has ended.
 	pub(crate) fn failed(&self) -> bool {
 		self.audio.as_ref().is_some_and(audio::Audio::failed)
+	}
+
+	/// Releases failed system audio capture and returns its diagnostic reason so video sharing continues.
+	pub(crate) fn drop_audio(&mut self) -> Cow<'static, str> {
+		let reason = self.failure();
+		self.audio = None;
+		reason
 	}
 
 	/// The status text for a stopped audio capture, with the Windows error code when known.
