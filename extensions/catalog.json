@@ -4,6 +4,22 @@
     {
       "manifest": {
         "api_version": 1,
+        "id": "mashcord-alya-animated",
+        "name": "Alya Kujou · Animated",
+        "version": "1.0.0",
+        "author": "MashCord Pro",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/MyMasha/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/alya-animated.mashcord-extension",
+      "sha256": "c200c3fff194a0c4f3632bd81b15ce95cced51eabce8f1afe72c9b365eca506f",
+      "download_bytes": 2715571,
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
+    },
+    {
+      "manifest": {
+        "api_version": 1,
         "id": "mashcord-catppuccin-mocha",
         "name": "Catppuccin Mocha",
         "version": "1.0.0",
@@ -12,10 +28,10 @@
         "source": "https://github.com/MyMasha/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/catppuccin-mocha.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/catppuccin-mocha.mashcord-extension",
       "sha256": "cbdc6406d3248bc62816e642ced5bb6132556851be25de8b32bbf283dff162a4",
       "download_bytes": 1024,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52"
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
     },
     {
       "manifest": {
@@ -28,10 +44,10 @@
         "source": "https://github.com/MyMasha/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/cyberpunk-neon.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/cyberpunk-neon.mashcord-extension",
       "sha256": "50d5da5c6ef738f4a9b17cf10fcf5ee0fc52a33ec53bd7c88de88496d40f3e43",
       "download_bytes": 1020,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52"
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
     },
     {
       "manifest": {
@@ -44,10 +60,10 @@
         "source": "https://github.com/MyMasha/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/dracula-pro.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/dracula-pro.mashcord-extension",
       "sha256": "e764884174e72a397cc97dc7113301d171946535c2fd448760d280c52eeaa0a9",
       "download_bytes": 1014,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52"
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
     },
     {
       "manifest": {
@@ -62,12 +78,12 @@
         "capabilities": [],
         "actions": []
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/forest-piano.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/forest-piano.mashcord-extension",
       "sha256": "95b0300c0d7704ba15b0dfb903dc5a3afbff37ff5acf39831c472be591fe4c4f",
       "download_bytes": 6452656,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/forest-piano.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/forest-piano.png",
         "sha256": "f3e8df1046c03eeed4a477530c5dec114ee582caa0ec4bb28e24b4131b8ce29f",
         "download_bytes": 147517
       }
@@ -83,15 +99,31 @@
         "source": "https://github.com/ViceVerse-cz/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/forest.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/forest.mashcord-extension",
       "sha256": "8170563e1245da19afdaa4cf6c18e036118c45835b34fc22ed930a50d97d2c95",
       "download_bytes": 984,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/forest.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/forest.png",
         "sha256": "a55d6c1dedee9e9696bd7a634aca41977f20eb428580d32da12a0dc477b543a9",
         "download_bytes": 66398
       }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "mashcord-frieren-animated",
+        "name": "Frieren · Animated",
+        "version": "1.0.0",
+        "author": "MashCord Pro",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/MyMasha/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/frieren-animated.mashcord-extension",
+      "sha256": "1f1bde9d5592e2694fed545c945299f586dcb9a25574af588744df401314c931",
+      "download_bytes": 3671998,
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
     },
     {
       "manifest": {
@@ -104,12 +136,12 @@
         "source": "https://github.com/ViceVerse-cz/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/golden.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/golden.mashcord-extension",
       "sha256": "80bfe2c317cdbdfaa3c2f911b60583615b2b840350bed90d4e6ad86dd88b6bef",
       "download_bytes": 1210,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/golden.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/golden.png",
         "sha256": "1e9df1eaf7fe9906d9088924403f8cf4f4cd71527ce0af97681c600704536a1b",
         "download_bytes": 66164
       }
@@ -125,12 +157,12 @@
         "source": "https://github.com/ViceVerse-cz/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/katana.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/katana.mashcord-extension",
       "sha256": "d3e4bb7f76d5f1ca2f694e8d03dcda5a8844c2b5c4692d051b9e55c50584c0c3",
       "download_bytes": 678,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/katana.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/katana.png",
         "sha256": "693726039bd2edac1d44bdaa624c7b2bb3cf3e5245b87316a925418902097b06",
         "download_bytes": 66257
       }
@@ -146,15 +178,31 @@
         "source": "https://github.com/ViceVerse-cz/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/latte.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/latte.mashcord-extension",
       "sha256": "02efcc73fc5ea6f01dce8d87f44c08ef90a3c25d0e24da7aa9a25c1a63c34c4f",
       "download_bytes": 982,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/latte.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/latte.png",
         "sha256": "3c0a7016eb6994d1be6fb27368a06cd717657f4a042db7647255d7cbd6387275",
         "download_bytes": 65904
       }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "mashcord-masha-animated",
+        "name": "Masha Kujou · Animated",
+        "version": "1.0.0",
+        "author": "MashCord Pro",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/MyMasha/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/masha-animated.mashcord-extension",
+      "sha256": "d9d9edb4d87a164205ba239b61cb1ab1edeb6ce20ee9e5fee5174e733d05b601",
+      "download_bytes": 2198761,
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
     },
     {
       "manifest": {
@@ -167,10 +215,10 @@
         "source": "https://github.com/MyMasha/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/masha.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/masha.mashcord-extension",
       "sha256": "08a7b5df2fab557cb83322f952b929abd319820cb03d5f42430fc54fc236c7b9",
       "download_bytes": 949229,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52"
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
     },
     {
       "manifest": {
@@ -183,12 +231,12 @@
         "source": "https://github.com/ViceVerse-cz/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/midnight.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/midnight.mashcord-extension",
       "sha256": "11c1e5efbbb0844bc6d1f33d6fc156c969c5ad467e7167ddd6b420ecdfa769a2",
       "download_bytes": 988,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/midnight.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/midnight.png",
         "sha256": "81eb4c6bd634cc7e624a7d9714ae2503e8e05260470b7ff0af63daa3e0a98c16",
         "download_bytes": 65740
       }
@@ -204,12 +252,12 @@
         "source": "https://github.com/ViceVerse-cz/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/obsidian.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/obsidian.mashcord-extension",
       "sha256": "986a6536b8453556721356aa09daf76d5f0870d48f74446cfd98793315b5b9bf",
       "download_bytes": 1245,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/obsidian.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/obsidian.png",
         "sha256": "8860202e554147302139d5664714d65bdf6b94e8729228d4937a25c55f405588",
         "download_bytes": 66162
       }
@@ -225,15 +273,31 @@
         "source": "https://github.com/ViceVerse-cz/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/ocean.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/ocean.mashcord-extension",
       "sha256": "b7f830f072aa5667641ecf057309ce7479eb1e4eb485ef535202895db4169a61",
       "download_bytes": 648,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/ocean.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/ocean.png",
         "sha256": "7fd9532d983c52ec9f86a345d23e2c6822597ca29a34833958be816e0bcc1913",
         "download_bytes": 85376
       }
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "mashcord-rem-animated",
+        "name": "Rem · Animated",
+        "version": "1.0.0",
+        "author": "MashCord Pro",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/MyMasha/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/rem-animated.mashcord-extension",
+      "sha256": "c4ed8387cd83502bbb837f99735baf567be2248d855fc0182999fdbf19fd8778",
+      "download_bytes": 3148686,
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
     },
     {
       "manifest": {
@@ -246,12 +310,12 @@
         "source": "https://github.com/ViceVerse-cz/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/rose.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/rose.mashcord-extension",
       "sha256": "34b914b73cb26c60e6810b5bf3429d2d12d2a30e8200097e17ef1d5e48b0ef73",
       "download_bytes": 980,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/rose.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/rose.png",
         "sha256": "c5b3380a76863535afb52314db03240cf86f481e7805f73ac3cd6789a404980b",
         "download_bytes": 65114
       }
@@ -269,12 +333,12 @@
         "capabilities": [],
         "actions": []
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/soft-white.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/soft-white.mashcord-extension",
       "sha256": "4d0b6553150103a0c0abf213b7ad0e77b00f28f8a6816bfa45b5fefe18520a62",
       "download_bytes": 5860518,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/soft-white.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/soft-white.png",
         "sha256": "dbe0d64360c5eba021b03122cae6776a9f05585f5335c47580684e7d3ac73e60",
         "download_bytes": 110890
       }
@@ -290,12 +354,12 @@
         "source": "https://github.com/ViceVerse-cz/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/teal.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/teal.mashcord-extension",
       "sha256": "64e7443af650548f3a81facf86783dbb28792b9a076e05514a04e1d4a761cc76",
       "download_bytes": 1234,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/teal.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/teal.png",
         "sha256": "07f686309198ce01ddf28bbc9e1d07b91fac27949e4e4c769c3c88e084b6c36c",
         "download_bytes": 65843
       }
@@ -311,10 +375,26 @@
         "source": "https://github.com/MyMasha/MashCord",
         "kind": "theme"
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/themes/tokyo-night.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/tokyo-night.mashcord-extension",
       "sha256": "1a35aea0dc0c9289f344c40743c4593b8baf7999f97ba24be87c2ae110a87c02",
       "download_bytes": 1014,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52"
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
+    },
+    {
+      "manifest": {
+        "api_version": 1,
+        "id": "mashcord-zero-two-animated",
+        "name": "Zero Two · Animated",
+        "version": "1.0.0",
+        "author": "MashCord Pro",
+        "license": "MIT OR Apache-2.0",
+        "source": "https://github.com/MyMasha/MashCord",
+        "kind": "theme"
+      },
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/themes/zero-two-animated.mashcord-extension",
+      "sha256": "0295c06df137c5c34414bba89701f4891ad3b4d7da9077b480fc208123cac020",
+      "download_bytes": 3790154,
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
     },
     {
       "manifest": {
@@ -348,12 +428,12 @@
           }
         ]
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/plugins/packages/api-proxy.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/plugins/packages/api-proxy.mashcord-extension",
       "sha256": "042c4778ce46e489196ef0705d2cbfc3ccc6567dce8c6e281b39dac21994d07e",
       "download_bytes": 916806,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/api-proxy.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/api-proxy.png",
         "sha256": "3764a08ea4cfda49a365bdf79480b61753130c6cf623083ef64410a88ddb64a1",
         "download_bytes": 69881
       }
@@ -405,12 +485,12 @@
           }
         ]
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/plugins/packages/custom-rpc.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/plugins/packages/custom-rpc.mashcord-extension",
       "sha256": "f90a6507d71c4b2cd0767563454c91f10da684afc149c0e19675828095383028",
       "download_bytes": 406502,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/custom-rpc.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/custom-rpc.png",
         "sha256": "32a89d15bce3c35b0d2d176f4a0fc2c30dc1be01bdd0db6a634910fdacb1bac9",
         "download_bytes": 43030
       }
@@ -453,10 +533,10 @@
           }
         ]
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/plugins/packages/external-search-tools.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/plugins/packages/external-search-tools.mashcord-extension",
       "sha256": "61ede7a18aed3526ded79d8bb1207346d7019480420c7eb6154e44999faeefb9",
       "download_bytes": 1856773,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52"
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
     },
     {
       "manifest": {
@@ -479,12 +559,12 @@
           }
         ]
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/plugins/packages/message-delete-protector.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/plugins/packages/message-delete-protector.mashcord-extension",
       "sha256": "13d1b03042338ee8e7b24be91f946e8354ad88224248edcf1b21bd0486dc41a5",
       "download_bytes": 256659,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52",
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26",
       "preview": {
-        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/previews/message-delete-protector.png",
+        "url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/previews/message-delete-protector.png",
         "sha256": "729063ad60d977fef21d630e07e09677ce07836b1a6bd18d447c3541af5a938c",
         "download_bytes": 65905
       }
@@ -530,10 +610,10 @@
           }
         ]
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/plugins/packages/offline-composer-tools.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/plugins/packages/offline-composer-tools.mashcord-extension",
       "sha256": "2c455a1da86ed1775b07bdcc93da444b6aa5fc2e5484efea2b85d4fd6a101a22",
       "download_bytes": 1160511,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52"
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
     },
     {
       "manifest": {
@@ -597,10 +677,10 @@
           }
         ]
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/plugins/packages/text-commands.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/plugins/packages/text-commands.mashcord-extension",
       "sha256": "c642983d4726fabe8a81847491e0898f114f9bbd9c5d6d669806b3386687ec34",
       "download_bytes": 601866,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52"
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
     },
     {
       "manifest": {
@@ -623,10 +703,10 @@
           }
         ]
       },
-      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/11e5d5e67e2dce1465a71aef90ad54383be8dc52/extensions/plugins/packages/view-raw-message.mashcord-extension",
+      "release_url": "https://raw.githubusercontent.com/MyMasha/MashCord/c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26/extensions/plugins/packages/view-raw-message.mashcord-extension",
       "sha256": "56fcef13c8c3768ca6fc5d3a3524a6b5a8b05c540b1c055ce8e5268dff0b13fe",
       "download_bytes": 1363707,
-      "source_commit": "11e5d5e67e2dce1465a71aef90ad54383be8dc52"
+      "source_commit": "c70ceb9acc5e4515a293ddda3b70a4e2c26f8e26"
     }
   ]
 }
