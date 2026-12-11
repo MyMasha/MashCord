@@ -719,23 +719,56 @@ struct PaletteCacheEntry {
 	resolved: Palette,
 	control: Palette,
 }
+/// Full-resolution frame 0 plus per-frame patches cropped to the union dirty rectangle.
+/// Keeping static background regions in `base` and uploading only the changed region via
+/// `TextureHandle::set_partial` lets 1080p animated themes stay razor-sharp within tight RAM
+/// and GPU bandwidth budgets.
+pub struct AnimatedBackground {
+	pub base: std::sync::Arc<egui::ColorImage>,
+	pub patch_origin: [usize; 2],
+	pub frames: crate::avatars::GifFrames,
+}
+
+impl AnimatedBackground {
+	/// Total decoded RGBA bytes across the full base frame and all cropped frame patches.
+	pub fn total_bytes(&self) -> usize {
+		let base_bytes = self.base.pixels().len().saturating_mul(4);
+		let patches_bytes: usize = self
+			.frames
+			.iter()
+			.map(|(_, patch)| {
+				if std::sync::Arc::ptr_eq(patch, &self.base) {
+					0
+				} else {
+					patch.pixels().len().saturating_mul(4)
+				}
+			})
+			.sum();
+		base_bytes.saturating_add(patches_bytes)
+	}
+
+	fn is_full_frame_patch(&self, patch: &egui::ColorImage) -> bool {
+		self.patch_origin == [0, 0] && patch.resolution() == self.base.resolution()
+	}
+}
+
 /// Static or frame-animated theme background decoded off the UI thread.
 #[derive(Clone)]
 pub enum ThemeBackground {
 	Static(std::sync::Arc<egui::ColorImage>),
-	Animated(std::sync::Arc<crate::avatars::GifFrames>),
+	Animated(std::sync::Arc<AnimatedBackground>),
 }
 
 impl ThemeBackground {
 	pub fn first_frame(&self) -> Option<&std::sync::Arc<egui::ColorImage>> {
 		match self {
 			Self::Static(image) => Some(image),
-			Self::Animated(frames) => frames.first().map(|(_, image)| image),
+			Self::Animated(anim) => Some(&anim.base),
 		}
 	}
 
 	pub fn is_animated(&self) -> bool {
-		matches!(self, Self::Animated(frames) if frames.len() > 1)
+		matches!(self, Self::Animated(anim) if anim.frames.len() > 1)
 	}
 
 	pub fn resolution(&self) -> [usize; 2] {
@@ -773,19 +806,37 @@ struct BackgroundTexture {
 }
 
 impl BackgroundTexture {
-	fn advance(&mut self, ctx: &egui::Context) {
-		let ThemeBackground::Animated(frames) = &self.media else {
+	fn upload_frame(texture: &mut egui::TextureHandle, anim: &AnimatedBackground, index: usize) {
+		let Some((_, patch)) = anim.frames.get(index) else {
 			return;
 		};
-		if frames.len() <= 1 || self.total.is_zero() {
+		if anim.is_full_frame_patch(patch) {
+			texture.set(patch.clone(), egui::TextureOptions::LINEAR);
+		} else if anim.patch_origin[0].saturating_add(patch.resolution()[0])
+			<= anim.base.resolution()[0]
+			&& anim.patch_origin[1].saturating_add(patch.resolution()[1])
+				<= anim.base.resolution()[1]
+		{
+			texture.set_partial(
+				anim.patch_origin,
+				patch.clone(),
+				egui::TextureOptions::LINEAR,
+			);
+		}
+	}
+
+	fn advance(&mut self, ctx: &egui::Context) {
+		let ThemeBackground::Animated(anim) = &self.media else {
+			return;
+		};
+		if anim.frames.len() <= 1 || self.total.is_zero() {
 			return;
 		}
 		let reduced = crate::power_modules::reduced_motion(ctx);
 		let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
 		if reduced || minimized {
 			if self.frame != 0 {
-				self.texture
-					.set(frames[0].1.clone(), egui::TextureOptions::LINEAR);
+				Self::upload_frame(&mut self.texture, anim, 0);
 				self.frame = 0;
 			}
 			return;
@@ -796,8 +847,8 @@ impl BackgroundTexture {
 			(now.saturating_duration_since(self.started).as_nanos() % total_ns) as u64,
 		);
 		let mut target = 0usize;
-		let mut remaining = frames[0].0;
-		for (index, (delay, _)) in frames.iter().enumerate() {
+		let mut remaining = anim.frames[0].0;
+		for (index, (delay, _)) in anim.frames.iter().enumerate() {
 			if elapsed < *delay {
 				target = index;
 				remaining = delay.saturating_sub(elapsed);
@@ -806,8 +857,7 @@ impl BackgroundTexture {
 			elapsed = elapsed.saturating_sub(*delay);
 		}
 		if target != self.frame && now >= self.next_upload {
-			self.texture
-				.set(frames[target].1.clone(), egui::TextureOptions::LINEAR);
+			Self::upload_frame(&mut self.texture, anim, target);
 			self.frame = target;
 			self.next_upload = now + std::time::Duration::from_millis(16);
 		}
@@ -942,7 +992,8 @@ pub fn set_background_image(ctx: &egui::Context, image: Option<ThemeBackground>)
 			}
 			let total = match &media {
 				ThemeBackground::Static(_) => std::time::Duration::ZERO,
-				ThemeBackground::Animated(frames) => frames
+				ThemeBackground::Animated(anim) => anim
+					.frames
 					.iter()
 					.fold(std::time::Duration::ZERO, |acc, (delay, _)| {
 						acc.saturating_add(*delay)

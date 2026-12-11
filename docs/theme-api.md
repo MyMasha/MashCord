@@ -203,10 +203,12 @@ style metrics and keys present on only one side change immediately.
 
 Images are decoded on the extension worker, with at most 4,096 pixels per edge,
 4,000,000 pixels per frame, and 32 MiB decoder allocation. Animated backgrounds
-(animated WebP, GIF, or APNG) are bounded to at most 600 source frames, a 3-second
-decode deadline, 60 retained frames, and 56 MiB of decoded RGBA frames (downscaling
-or striding oversized animations automatically), reuse one GPU texture, pause while
-the window is minimized, and hold frame 0 when Reduced Motion is enabled.
+(animated WebP, GIF, or APNG) are bounded to at most 600 source frames, a 6-second
+decode deadline, 60 retained frames, 1,920 pixels per edge, and 112 MiB of decoded
+RGBA bytes (storing one full base frame plus per-frame patches cropped to the union
+dirty rectangle and downscaling or striding oversized animations automatically),
+reuse one GPU texture via partial updates, pause while the window is minimized, and
+hold frame 0 when Reduced Motion is enabled.
 Invalid images fail before installation or export. The 16 MiB serialized package
 limit includes both embedded byte arrays. Older packages remain valid and keep their
 appearance; older clients may reject packages with the new background fields.

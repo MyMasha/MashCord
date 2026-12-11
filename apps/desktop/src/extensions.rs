@@ -1907,11 +1907,14 @@ fn package_cover(package: &Package) -> Result<Option<Arc<eframe::egui::ColorImag
 	}
 }
 
-const MAX_ANIMATED_BG_EDGE: u32 = 1280;
+const MAX_ANIMATED_BG_EDGE: u32 = 1920;
 const MAX_ANIMATED_BG_FRAMES: usize = 60;
 const MAX_ANIMATED_BG_SOURCE_FRAMES: usize = 600;
-const MAX_ANIMATED_BG_BYTES: usize = 56 * 1024 * 1024;
-const ANIMATED_BG_DEADLINE: Duration = Duration::from_secs(3);
+const MAX_ANIMATED_BG_BYTES: usize = 112 * 1024 * 1024;
+const ANIMATED_BG_DEADLINE: Duration = Duration::from_secs(6);
+/// Per-channel delta threshold when detecting static vs changing regions between frames
+/// (filters out tiny lossy WebP rounding jitter on frozen background plates).
+const DIRTY_RECT_THRESHOLD: u8 = 4;
 
 /// Detects whether a PNG contains an `acTL` animation control chunk before `IDAT`.
 fn png_has_actl(bytes: &[u8]) -> bool {
@@ -1944,11 +1947,125 @@ fn resize_bg_frame(image: image::RgbaImage, fit: u32) -> image::RgbaImage {
 		.into_rgba8()
 }
 
+fn open_animated_frames<'a>(
+	bytes: &'a [u8],
+	format: image::ImageFormat,
+	limits: &image::Limits,
+) -> Option<image::Frames<'a>> {
+	use image::{AnimationDecoder, ImageDecoder};
+	match format {
+		image::ImageFormat::WebP => {
+			let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+			if !decoder.has_animation() {
+				return None;
+			}
+			let (w, h) = decoder.dimensions();
+			if w == 0 || h == 0 || w > 4096 || h > 4096 || u64::from(w) * u64::from(h) > 4_000_000 {
+				return None;
+			}
+			decoder.set_limits(limits.clone()).ok()?;
+			Some(decoder.into_frames())
+		}
+		image::ImageFormat::Gif => {
+			let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+			let (w, h) = decoder.dimensions();
+			if w == 0 || h == 0 || w > 4096 || h > 4096 || u64::from(w) * u64::from(h) > 4_000_000 {
+				return None;
+			}
+			decoder.set_limits(limits.clone()).ok()?;
+			Some(decoder.into_frames())
+		}
+		image::ImageFormat::Png if png_has_actl(bytes) => {
+			let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?;
+			let (w, h) = decoder.dimensions();
+			if w == 0 || h == 0 || w > 4096 || h > 4096 || u64::from(w) * u64::from(h) > 4_000_000 {
+				return None;
+			}
+			decoder.set_limits(limits.clone()).ok()?;
+			Some(decoder.apng().ok()?.into_frames())
+		}
+		_ => None,
+	}
+}
+
+/// Expands `dirty` `(min_x, min_y, max_x, max_y)` with any pixel where `frame` differs from `base`.
+fn expand_dirty_bounds(
+	base: &image::RgbaImage,
+	frame: &image::RgbaImage,
+	dirty: &mut Option<(u32, u32, u32, u32)>,
+) {
+	let (w, h) = base.dimensions();
+	if frame.dimensions() != (w, h) {
+		*dirty = Some((0, 0, w.saturating_sub(1), h.saturating_sub(1)));
+		return;
+	}
+	let base_raw = base.as_raw();
+	let frame_raw = frame.as_raw();
+	let row_bytes = w as usize * 4;
+	let mut min_x = dirty.map_or(w, |d| d.0);
+	let mut min_y = dirty.map_or(h, |d| d.1);
+	let mut max_x = dirty.map_or(0, |d| d.2);
+	let mut max_y = dirty.map_or(0, |d| d.3);
+	let mut found = dirty.is_some();
+
+	for y in 0..h {
+		let row_start = y as usize * row_bytes;
+		let b_row = &base_raw[row_start..row_start + row_bytes];
+		let f_row = &frame_raw[row_start..row_start + row_bytes];
+		if b_row == f_row {
+			continue;
+		}
+		let mut row_min = None;
+		let mut row_max = 0u32;
+		for x in 0..w {
+			let o = x as usize * 4;
+			if b_row[o].abs_diff(f_row[o]) > DIRTY_RECT_THRESHOLD
+				|| b_row[o + 1].abs_diff(f_row[o + 1]) > DIRTY_RECT_THRESHOLD
+				|| b_row[o + 2].abs_diff(f_row[o + 2]) > DIRTY_RECT_THRESHOLD
+				|| b_row[o + 3].abs_diff(f_row[o + 3]) > DIRTY_RECT_THRESHOLD
+			{
+				if row_min.is_none() {
+					row_min = Some(x);
+				}
+				row_max = x;
+			}
+		}
+		if let Some(rx0) = row_min {
+			found = true;
+			min_x = min_x.min(rx0);
+			max_x = max_x.max(row_max);
+			min_y = min_y.min(y);
+			max_y = max_y.max(y);
+		}
+	}
+	if found {
+		*dirty = Some((min_x, min_y, max_x, max_y));
+	}
+}
+
+fn crop_color_image(
+	image: &image::RgbaImage,
+	x0: u32,
+	y0: u32,
+	cw: u32,
+	ch: u32,
+) -> eframe::egui::ColorImage {
+	let (w, _) = image.dimensions();
+	let raw = image.as_raw();
+	let mut rgba = Vec::with_capacity(cw as usize * ch as usize * 4);
+	let src_stride = w as usize * 4;
+	let dst_row = cw as usize * 4;
+	for row in 0..ch as usize {
+		let start = (y0 as usize + row) * src_stride + x0 as usize * 4;
+		rgba.extend_from_slice(&raw[start..start + dst_row]);
+	}
+	eframe::egui::ColorImage::from_rgba_unmultiplied([cw as usize, ch as usize], &rgba)
+}
+
 fn decode_animated_background(
 	bytes: &[u8],
 	format: image::ImageFormat,
 ) -> Option<ui::design::ThemeBackground> {
-	use image::{AnimationDecoder, ImageDecoder};
 	let mut limits = image::Limits::default();
 	limits.max_image_width = Some(4096);
 	limits.max_image_height = Some(4096);
@@ -1958,51 +2075,50 @@ fn decode_animated_background(
 	let mut shrinks = 3u8;
 	let started = std::time::Instant::now();
 	'decode: loop {
-		let frames_iter: image::Frames<'_> = match format {
-			image::ImageFormat::WebP => {
-				let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
-				if !decoder.has_animation() {
-					return None;
-				}
-				let (w, h) = decoder.dimensions();
-				if w == 0
-					|| h == 0 || w > 4096
-					|| h > 4096 || u64::from(w) * u64::from(h) > 4_000_000
-				{
-					return None;
-				}
-				decoder.set_limits(limits.clone()).ok()?;
-				decoder.into_frames()
+		// Pass 1: streaming scan to discover the exact union dirty rectangle with O(1) RAM.
+		let scan_iter = open_animated_frames(bytes, format, &limits)?;
+		let mut base_rgba: Option<image::RgbaImage> = None;
+		let mut dirty: Option<(u32, u32, u32, u32)> = None;
+		let mut scanned = 0usize;
+		for (index, frame) in scan_iter.enumerate() {
+			if index == MAX_ANIMATED_BG_SOURCE_FRAMES
+				|| (scanned >= 2 && started.elapsed() > ANIMATED_BG_DEADLINE)
+			{
+				break;
 			}
-			image::ImageFormat::Gif => {
-				let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
-				let (w, h) = decoder.dimensions();
-				if w == 0
-					|| h == 0 || w > 4096
-					|| h > 4096 || u64::from(w) * u64::from(h) > 4_000_000
-				{
-					return None;
-				}
-				decoder.set_limits(limits.clone()).ok()?;
-				decoder.into_frames()
+			let frame = frame.ok()?;
+			let image = resize_bg_frame(frame.into_buffer(), fit);
+			scanned += 1;
+			if let Some(base) = &base_rgba {
+				expand_dirty_bounds(base, &image, &mut dirty);
+			} else {
+				base_rgba = Some(image);
 			}
-			image::ImageFormat::Png if png_has_actl(bytes) => {
-				let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).ok()?;
-				let (w, h) = decoder.dimensions();
-				if w == 0
-					|| h == 0 || w > 4096
-					|| h > 4096 || u64::from(w) * u64::from(h) > 4_000_000
-				{
-					return None;
-				}
-				decoder.set_limits(limits.clone()).ok()?;
-				decoder.apng().ok()?.into_frames()
-			}
-			_ => return None,
+		}
+		let base_rgba = base_rgba?;
+		let (w, h) = base_rgba.dimensions();
+		let base_color = Arc::new(rgba_to_color_image(&base_rgba));
+		if scanned <= 1 {
+			return Some(ui::design::ThemeBackground::Static(base_color));
+		}
+		let Some((dx0, dy0, dx1, dy1)) = dirty else {
+			return Some(ui::design::ThemeBackground::Static(base_color));
 		};
+		// Pad dirty rect by 2 px so bilinear filtering along the patch boundary stays seamless.
+		let x0 = dx0.saturating_sub(2);
+		let y0 = dy0.saturating_sub(2);
+		let x1 = dx1.saturating_add(2).min(w.saturating_sub(1));
+		let y1 = dy1.saturating_add(2).min(h.saturating_sub(1));
+		let cw = x1 - x0 + 1;
+		let ch = y1 - y0 + 1;
+		let full_frame_patch = x0 == 0 && y0 == 0 && cw == w && ch == h;
+		drop(base_rgba);
 
+		// Pass 2: decode and store only the cropped union patch per frame inside the byte budget.
+		let frames_iter = open_animated_frames(bytes, format, &limits)?;
+		let base_bytes = base_color.pixels().len().saturating_mul(4);
 		let mut frames: ui::GifFrames = Vec::new();
-		let mut total = 0usize;
+		let mut total = base_bytes;
 		let mut stride = 1usize;
 		for (index, frame) in frames_iter.enumerate() {
 			if index == MAX_ANIMATED_BG_SOURCE_FRAMES
@@ -2021,15 +2137,25 @@ fn decode_animated_background(
 				}
 				continue;
 			}
-			let image = resize_bg_frame(frame.into_buffer(), fit);
-			let frame_bytes = image.width() as usize * image.height() as usize * 4;
-			if total.saturating_add(frame_bytes) > MAX_ANIMATED_BG_BYTES && shrinks > 0 {
+			let (patch, patch_bytes) = if index == 0 && full_frame_patch {
+				(Arc::clone(&base_color), 0usize)
+			} else {
+				let image = resize_bg_frame(frame.into_buffer(), fit);
+				let cropped = if full_frame_patch {
+					rgba_to_color_image(&image)
+				} else {
+					crop_color_image(&image, x0, y0, cw, ch)
+				};
+				let bytes = cropped.pixels().len().saturating_mul(4);
+				(Arc::new(cropped), bytes)
+			};
+			if total.saturating_add(patch_bytes) > MAX_ANIMATED_BG_BYTES && shrinks > 0 {
 				shrinks -= 1;
 				fit = ((fit as f32 * 0.707) as u32).max(320);
 				continue 'decode;
 			}
 			if frames.len() >= MAX_ANIMATED_BG_FRAMES
-				|| total.saturating_add(frame_bytes) > MAX_ANIMATED_BG_BYTES
+				|| total.saturating_add(patch_bytes) > MAX_ANIMATED_BG_BYTES
 			{
 				frames = frames
 					.chunks(2)
@@ -2040,22 +2166,35 @@ fn decode_animated_background(
 						)
 					})
 					.collect();
-				total = frames
-					.iter()
-					.map(|(_, image)| image.pixels().len() * 4)
-					.sum();
+				total = base_bytes.saturating_add(
+					frames
+						.iter()
+						.map(|(_, image)| {
+							if Arc::ptr_eq(image, &base_color) {
+								0
+							} else {
+								image.pixels().len().saturating_mul(4)
+							}
+						})
+						.sum::<usize>(),
+				);
 				stride *= 2;
-				if total.saturating_add(frame_bytes) > MAX_ANIMATED_BG_BYTES {
+				if total.saturating_add(patch_bytes) > MAX_ANIMATED_BG_BYTES {
 					continue;
 				}
 			}
-			total = total.saturating_add(frame_bytes);
-			frames.push((delay, Arc::new(rgba_to_color_image(&image))));
+			total = total.saturating_add(patch_bytes);
+			frames.push((delay, patch));
 		}
 		return match frames.len() {
-			0 => None,
-			1 => Some(ui::design::ThemeBackground::Static(frames.remove(0).1)),
-			_ => Some(ui::design::ThemeBackground::Animated(Arc::new(frames))),
+			0 | 1 => Some(ui::design::ThemeBackground::Static(base_color)),
+			_ => Some(ui::design::ThemeBackground::Animated(Arc::new(
+				ui::design::AnimatedBackground {
+					base: base_color,
+					patch_origin: [x0 as usize, y0 as usize],
+					frames,
+				},
+			))),
 		};
 	}
 }
@@ -3040,15 +3179,30 @@ mod tests {
 			let decoded = package_background(&package)
 				.expect("animated theme background must decode")
 				.expect("animated theme must have a background");
-			let ui::design::ThemeBackground::Animated(frames) = decoded else {
+			let ui::design::ThemeBackground::Animated(anim) = decoded else {
 				panic!("{id} background did not decode as Animated");
 			};
-			assert!(
-				frames.len() >= 12 && frames.len() <= MAX_ANIMATED_BG_FRAMES,
-				"{id} unexpected frame count {}",
-				frames.len()
+			assert_eq!(
+				anim.base.resolution(),
+				[1920, 1080],
+				"{id} must decode at full 1080p HD without shrinking"
 			);
-			let total_bytes: usize = frames.iter().map(|(_, f)| f.pixels().len() * 4).sum();
+			assert!(
+				anim.frames.len() >= 12 && anim.frames.len() <= MAX_ANIMATED_BG_FRAMES,
+				"{id} unexpected frame count {}",
+				anim.frames.len()
+			);
+			let patch_size = anim.frames[0].1.resolution();
+			assert!(
+				patch_size[0] < anim.base.resolution()[0],
+				"{id} expected dirty-rect patch narrower than full 1080p base, got {patch_size:?}"
+			);
+			assert!(
+				anim.patch_origin[0] + patch_size[0] <= anim.base.resolution()[0]
+					&& anim.patch_origin[1] + patch_size[1] <= anim.base.resolution()[1],
+				"{id} dirty-rect patch exceeds base bounds"
+			);
+			let total_bytes = anim.total_bytes();
 			assert!(
 				total_bytes <= MAX_ANIMATED_BG_BYTES,
 				"{id} decoded RGBA bytes {total_bytes} exceed budget"

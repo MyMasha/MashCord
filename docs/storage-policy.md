@@ -468,12 +468,14 @@ after a complete write. Failed saves/exports leave the editor draft available.
 The worker decodes the selected theme background, an explicit editor draft, and
 installed card covers, bounded to 4,096 pixels per edge, 4,000,000 pixels per frame and
 32 MiB decoder allocation per source. Animated backgrounds are further bounded to
-600 source frames, a 3-second decode deadline, 60 retained frames, 1,280 pixels per
-edge and 56 MiB of decoded RGBA frames (downscaling or striding oversized animations
-automatically), and upload frames into one reused GPU texture. Covers shrink to at
-most 640 x 360 before entering UI state. Installed metadata and catalog cards contain
-no compressed image copies. The active background and one draft background can each
-retain at most 16,000,000 RGBA bytes (static) or 56 MiB (animated); at most eight cover
+600 source frames, a 6-second decode deadline, 60 retained frames, 1,920 pixels per
+edge and 112 MiB of decoded RGBA bytes (storing one full base frame plus per-frame
+patches cropped to the union dirty rectangle, downscaling or striding oversized
+animations automatically), and upload changed patches into one reused GPU texture.
+Covers shrink to at most 640 x 360 before entering UI state. Installed metadata and
+catalog cards contain no compressed image copies. The active background and one
+draft background can each retain at most 16,000,000 RGBA bytes (static) or 112 MiB
+(animated); at most eight cover
 thumbnails and eight visible-card textures can each retain 7,372,800 RGBA bytes before
 GPU allocations. Image resources are released when replaced, removed or reset.
 The existing four-job extension queue bounds pending editor packages to at most
