@@ -100,8 +100,15 @@ impl Playout {
 		}
 		if self.queue.len() >= MAX_FRAMES || timed.frame.data.capacity() > MAX_BYTES - self.bytes {
 			self.stats.pressure += 1;
-			self.clear();
-			return Err(user);
+			while self.queue.len() >= MAX_FRAMES
+				|| timed.frame.data.capacity() > MAX_BYTES - self.bytes
+			{
+				let Some(dropped) = self.queue.pop_front() else {
+					self.clear();
+					return Err(user);
+				};
+				self.bytes = self.bytes.saturating_sub(dropped.frame.data.capacity());
+			}
 		}
 		self.stats.late += u64::from(deadline < now);
 		self.bytes += timed.frame.data.capacity();
