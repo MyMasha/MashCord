@@ -2110,13 +2110,11 @@ impl LocalStore {
 			}
 		}
 		transaction.commit()?;
-		self.0
-			.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum(64);")?;
 		Ok(())
 	}
 	/// Saved GIF favorites for one account, newest first. Rejected rows are skipped.
 	pub fn gif_favorites(&self, account: Id) -> Result<Vec<model::Gif>> {
-		let mut statement = self.0.prepare(
+		let mut statement = self.0.prepare_cached(
 			"SELECT id,title,url,preview,width,height
              FROM gif_favorites
              WHERE account=?1

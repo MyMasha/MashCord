@@ -1416,15 +1416,26 @@ fn display_rows<'a>(
 	hide_blocked: bool,
 	hide_ignored: bool,
 ) -> impl Iterator<Item = &'a Message> + 'a {
-	let mut private: Vec<&Message> = state
+	let mut shared = state.timeline.display_iter().peekable();
+	let has_ephemeral = state
 		.interactions
 		.ephemeral
 		.iter()
-		.filter(|message| Some(message.channel) == state.selected)
-		.collect();
-	private.sort_by_key(|message| message.id);
-	let mut shared = state.timeline.display_iter().peekable();
-	let mut private = private.into_iter().peekable();
+		.any(|message| Some(message.channel) == state.selected);
+	let mut private = if has_ephemeral {
+		let mut rows: Vec<&Message> = state
+			.interactions
+			.ephemeral
+			.iter()
+			.filter(|message| Some(message.channel) == state.selected)
+			.collect();
+		rows.sort_by_key(|message| message.id);
+		rows
+	} else {
+		Vec::new()
+	}
+	.into_iter()
+	.peekable();
 	std::iter::from_fn(move || match (shared.peek(), private.peek()) {
 		(Some(shared_next), Some(private_next)) if private_next.id < shared_next.id => {
 			private.next()
