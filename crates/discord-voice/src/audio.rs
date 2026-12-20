@@ -279,6 +279,12 @@ impl Audio {
 								break;
 							}
 						}
+						if let Some((_, active)) = &mut streams {
+							for _ in 0..RING_FRAMES {
+								let _ = active.input.pop();
+								let _ = active.reference.pop();
+							}
+						}
 						metrics.poll(false, 0, false, 0);
 						std::thread::park_timeout(Duration::from_millis(10));
 						continue;
@@ -414,6 +420,9 @@ impl Audio {
 							let _ = active.input.pop();
 							let _ = active.reference.pop();
 						}
+						// Clear any overrun flagged during the reset/drain so the very next
+						// speech frame is not immediately discarded or trapped in a reset loop.
+						worker_gate.echo_reset.store(false, Ordering::Release);
 					}
 					let processing = *selected_processing.borrow_and_update();
 					if active.processing != processing {
@@ -436,6 +445,13 @@ impl Audio {
 					}
 					drop(latest_processing);
 					let noise = processing.suppression != NoiseSuppression::Off;
+					// If speaker crystal drift lets the reference ring build up far ahead of
+					// mic capture, drop stale oldest reference frames so AEC3 stays phase-aligned.
+					while active.reference.slots() > active.input.slots().saturating_add(4) {
+						if active.reference.pop().is_err() {
+							break;
+						}
+					}
 					for _ in 0..RING_FRAMES {
 						let Ok(frame) = active.reference.pop() else {
 							break;
@@ -1307,17 +1323,25 @@ impl Playback {
 		}
 		if !gate.playback() {
 			self.reset();
+			self.reference.reset();
 			data.fill(T::from_sample(0.0));
-			for _ in data.chunks_exact(channels) {
-				self.reference.sample(0.0);
-			}
 		} else {
 			let gain = f32::from(gate.output_gain.load(Ordering::Relaxed)) / 100.0;
+			let capture_active = gate.capture();
+			if !capture_active {
+				self.reference.reset();
+			}
 			for (n, frame) in data.chunks_mut(channels).enumerate() {
 				let sample = amplify(self.sample_at(Some((at, n))), gain);
 				frame.fill(T::from_sample(sample));
-				// Reference actual output, including gain, underrun silence and resampling.
-				self.reference.sample(sample);
+				// Reference actual output, including gain, underrun silence and resampling,
+				// only while capture is active so muted/deafened states never overrun the ring.
+				if capture_active {
+					self.reference.sample(sample);
+				}
+			}
+			if capture_active {
+				self.reference.note_overrun(gate);
 			}
 		}
 		if gate.diagnostics {
@@ -1327,7 +1351,6 @@ impl Playback {
 				}
 			}
 		}
-		self.reference.note_overrun(gate);
 	}
 	fn new(
 		rate: u32,

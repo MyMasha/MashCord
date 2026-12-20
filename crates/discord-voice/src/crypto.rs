@@ -299,6 +299,8 @@ impl Encryption {
 			}
 			if packet[csrc_end..csrc_end + 2] == [0xbe, 0xde] {
 				transport_sequence = Self::transport_sequence(&frame[..extension_len]);
+			} else if packet[csrc_end..csrc_end + 2] == [0x10, 0x00] {
+				transport_sequence = Self::transport_sequence_two_byte(&frame[..extension_len]);
 			}
 			frame.drain(..extension_len);
 		}
@@ -333,6 +335,26 @@ impl Encryption {
 			let length = usize::from(header & 15) + 1;
 			let value = extensions.get(..length)?;
 			extensions = &extensions[length..];
+			if id == 5 {
+				if length != 2 || sequence.is_some() {
+					return None;
+				}
+				sequence = Some(u16::from_be_bytes(value.try_into().ok()?));
+			}
+		}
+		sequence
+	}
+	fn transport_sequence_two_byte(mut extensions: &[u8]) -> Option<u16> {
+		let mut sequence = None;
+		while let Some((&id, rest)) = extensions.split_first() {
+			extensions = rest;
+			if id == 0 {
+				continue;
+			}
+			let (&length, rest) = extensions.split_first()?;
+			let length = usize::from(length);
+			let value = rest.get(..length)?;
+			extensions = &rest[length..];
 			if id == 5 {
 				if length != 2 || sequence.is_some() {
 					return None;
@@ -1013,6 +1035,13 @@ mod tests {
 		assert_eq!(
 			Encryption::transport_sequence(&[0, 0x51, 0, 7, 0xf0]),
 			Some(7)
+		);
+		for malformed in [&[5, 1, 7][..], &[5, 2, 0], &[5, 2, 0, 1, 5, 2, 0, 2]] {
+			assert_eq!(Encryption::transport_sequence_two_byte(malformed), None);
+		}
+		assert_eq!(
+			Encryption::transport_sequence_two_byte(&[0, 1, 1, 9, 5, 2, 0x12, 0x34, 0]),
+			Some(0x1234)
 		);
 		crypto.counter = u32::MAX;
 		assert!(crypto.seal(&header, b"x").is_err());

@@ -87,6 +87,7 @@ pub async fn websocket(
 	let socket = wreq::Client::builder()
 		.emulation(emulation())
 		.no_proxy()
+		.tcp_keepalive(std::time::Duration::from_secs(30))
 		.redirect(wreq::redirect::Policy::none())
 		.retry(wreq::retry::Policy::never())
 		.build()

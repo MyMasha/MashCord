@@ -161,11 +161,12 @@ impl QueuedEvent {
 			}
 	}
 }
-type PickedBackground = (Vec<u8>, Arc<egui::ColorImage>);
+type PickedBackground = (Vec<u8>, ui::design::ThemeBackground);
+type PickedCover = (Vec<u8>, Arc<egui::ColorImage>);
 
 enum ThemePickerResult {
 	Image(Result<Option<PickedBackground>, String>),
-	Cover(Result<Option<PickedBackground>, String>),
+	Cover(Result<Option<PickedCover>, String>),
 	Export(Option<PathBuf>, Box<extensions::Package>),
 }
 #[derive(Default)]
@@ -185,7 +186,7 @@ pub struct Bridge {
 	imported: Option<InstallSource>,
 	picker: Option<mpsc::Receiver<Option<PathBuf>>>,
 	theme_picker: Option<mpsc::Receiver<ThemePickerResult>>,
-	theme_preview: Option<(Box<extensions::Theme>, Option<Arc<egui::ColorImage>>)>,
+	theme_preview: Option<(Box<extensions::Theme>, Option<ui::design::ThemeBackground>)>,
 	message_events: VecDeque<QueuedEvent>,
 	message_event_at: Option<Instant>,
 	message_events_dropped: bool,
@@ -1046,8 +1047,7 @@ impl Bridge {
 					runtime.spawn(async move {
 						let result = if let Some(path) = future.await {
 							tokio::task::spawn_blocking(move || {
-								crate::extensions::read_background(&path)
-									.map(|(bytes, image)| Some((bytes, Arc::new(image))))
+								crate::extensions::read_background(&path).map(Some)
 							})
 							.await
 							.unwrap_or_else(|_| Err("Background image worker failed.".into()))

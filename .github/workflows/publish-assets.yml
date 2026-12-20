@@ -153,11 +153,16 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — Correctifs Connexion Vocale & Partage d'Écran
+          NOTES="## MashCord ${TAG} — Thèmes Animés Anime & Stabilité Voix/Streams
 
-          ### Correctifs audio vocal & partage d'écran
-          - **Correctif \`Default audio format is unavailable\` (WASAPI / Windows)** : repli automatique vers l'\`IMMDevice\` concret si \`ActivateAudioInterfaceAsync\` échoue, fallback vers les formats PCM partagés standard (\`48 kHz\` / \`44.1 kHz\`, stéréo/mono, \`F32\`/\`I16\`), filtrage directionnel des périphériques et bascule sur les autres sorties audio actives sans boucle de reconnexion.
-          - **Partage d'écran préservé lors des reconnexions Gateway** : ajout de \`has_stream_access\` (indépendant de \`gateway_connected\`) afin qu'une coupure transitoire du Gateway Discord ne stoppe plus le partage d'écran actif avec les erreurs \`Screen-share permission was removed; stopping sharing\` et \`Voice signaling is disconnected; screen-share action was not sent\`.
+          ### Nouveaux thèmes animés anime
+          - **Moteur d'arrière-plan animé borné** : prise en charge des fonds animés WebP, GIF et APNG (≤ 2 MiB compressé, décodage hors thread UI, une texture GPU réutilisée, pause fenêtre minimisée et respect de *Reduced Motion*).
+          - **5 nouveaux thèmes animés intégrés** : **Masha Kujou · Animated**, **Alya Kujou · Animated**, **Frieren · Animated**, **Zero Two · Animated** et **Rem · Animated** (mouvement des cheveux, clignement naturel des yeux, mouvement des mains et particules d'ambiance).
+
+          ### Correctifs réseau, micro & streams (Go Live)
+          - **Fin des bugs micro dans le temps** : suppression du rechargement ONNX DeepFilterNet3 synchrone sur le thread audio lors d'un reset (clonage instantané d'un modèle compilé), vidage des anneaux pendant les transitions DAVE et bornage de la dérive d'horloge haut-parleur/micro.
+          - **Stabilité réseau & vocal** : TCP keepalive 30 s sur Gateway/Voice, Opus vocal passé en 96 kbps VBR VoIP avec FEC in-band, 5 tentatives de reprise WebSocket (\`op 7\`) avec backoff, tolérance de 3 ACK heartbeat manqués et délai de reconnexion relevé.
+          - **Fin des crashs stream & chutes en 420p** : grâce de réordonnancement TWCC de 40 ms + padding RFC 3550 + extensions RTP 2 octets RFC 8285, fenêtre de réordonnancement vidéo étendue (1 024 paquets / 2 MiB par source), reprise WebSocket \`op 7\`/\`op 9\` et migration \`STREAM_SERVER_UPDATE\`, \`op 15\` sink wants par SSRC, lissage/reprise du débit sortant, et tolérance Windows WGC + bascule gracieuse vidéo seule en cas de coupure audio loopback.
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
@@ -168,10 +173,10 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --title "MashCord ${TAG} — Correctifs Connexion Vocale & Partage d'Écran" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --title "MashCord ${TAG} — Thèmes Animés Anime & Stabilité Voix/Streams" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" release-assets/* \
-              --title "MashCord ${TAG} — Correctifs Connexion Vocale & Partage d'Écran" \
+              --title "MashCord ${TAG} — Thèmes Animés Anime & Stabilité Voix/Streams" \
               --notes "${NOTES}" \
               --latest
           fi

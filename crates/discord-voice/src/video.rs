@@ -118,7 +118,7 @@ impl Pacer {
 	}
 }
 
-/// Conservative loss-based control, with REMB as a ceiling and no growth without feedback.
+/// Conservative loss-based control with REMB ceiling, smooth initial ramp, and quiet recovery.
 pub(crate) struct Rate {
 	pub target: u32,
 	maximum: u32,
@@ -130,8 +130,11 @@ pub(crate) struct Rate {
 }
 impl Rate {
 	pub fn new(maximum: u32, now: Instant) -> Self {
+		// Avoid blasting 16 Mb/s on frame 1 before path capacity is proven; start at up to
+		// 6 Mb/s and ramp smoothly to the configured ceiling within seconds when healthy.
+		let initial = maximum.min(6_000_000);
 		Self {
-			target: maximum,
+			target: initial,
 			maximum,
 			at: now,
 			last_congestion: now,
@@ -160,13 +163,15 @@ impl Rate {
 		if let Some(estimate) = estimate {
 			self.limit = Some((estimate, now));
 		}
+		let floor = 500_000.min(self.maximum);
 		let ceiling = self
 			.limit
 			.filter(|(_, at)| now.duration_since(*at) < Duration::from_secs(5))
 			.map_or(self.maximum, |(limit, _)| limit.min(self.maximum))
-			.max(250_000.min(self.maximum));
+			.max(floor);
 		let mut target = self.target.min(ceiling);
-		// Fraction lost is /256. Reduce at >=5%, recover smoothly below 2% for two seconds.
+		// Fraction lost is /256. Reduce at >=5%, recover smoothly below 2% for two seconds,
+		// or gently after 4 congestion-free seconds when the SFU uses TWCC instead of RR/REMB.
 		if loss.is_some_and(|loss| loss >= 13) {
 			target = target.saturating_mul(4) / 5;
 			self.last_congestion = now;
@@ -176,10 +181,17 @@ impl Rate {
 			&& now.duration_since(self.last_congestion) >= Duration::from_secs(2)
 		{
 			target = target
-				.saturating_add((target / 10).max(100_000))
+				.saturating_add((target / 8).max(150_000))
+				.min(ceiling);
+		} else if loss.is_none()
+			&& estimate.is_none()
+			&& now.duration_since(self.last_congestion) >= Duration::from_secs(4)
+		{
+			target = target
+				.saturating_add((target / 10).max(150_000))
 				.min(ceiling);
 		}
-		target = target.clamp(250_000.min(self.maximum), self.maximum);
+		target = target.clamp(floor, self.maximum);
 		if target == self.target {
 			return None;
 		}

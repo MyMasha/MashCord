@@ -158,8 +158,9 @@ credential-free HTTPS source repository. Complete source, author and licensing
 metadata before sharing a package, and include attribution required by image licenses.
 
 A theme package may contain one `background_image` field: a JSON byte array holding
-a PNG or JPEG, at most 2 MiB compressed. There are no paths or remote image URLs in
-the package. Both palettes share this image and can set different image settings:
+a static PNG, JPEG, WebP or GIF, or an animated WebP, GIF or APNG, at most 2 MiB
+compressed. There are no paths or remote image URLs in the package. Both palettes
+share this image and can set different image settings:
 
 An optional, separate `cover_image` byte array holds a PNG or JPEG for the theme
 card in Settings > Themes. It is also capped at 2 MiB, uses the same static-image
@@ -201,7 +202,11 @@ eases shared hex color keys from the currently displayed value; background setti
 style metrics and keys present on only one side change immediately.
 
 Images are decoded on the extension worker, with at most 4,096 pixels per edge,
-4,000,000 pixels, and 32 MiB decoder allocation. Only a static decoded image is used.
+4,000,000 pixels per frame, and 32 MiB decoder allocation. Animated backgrounds
+(animated WebP, GIF, or APNG) are bounded to at most 600 source frames, a 3-second
+decode deadline, 60 retained frames, and 56 MiB of decoded RGBA frames (downscaling
+or striding oversized animations automatically), reuse one GPU texture, pause while
+the window is minimized, and hold frame 0 when Reduced Motion is enabled.
 Invalid images fail before installation or export. The 16 MiB serialized package
 limit includes both embedded byte arrays. Older packages remain valid and keep their
 appearance; older clients may reject packages with the new background fields.

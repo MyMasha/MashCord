@@ -333,7 +333,7 @@ const REJOIN_DELAYS: [Duration; voice::MAX_REJOIN_ATTEMPTS as usize] = [
 /// A rejoined call must stay connected this long before a new drop starts from attempt one.
 const REJOIN_STABLE: Duration = Duration::from_secs(30);
 /// How long a rejoin waits for Discord to confirm that this account left the channel.
-const REJOIN_DEPARTURE_TIMEOUT: Duration = Duration::from_secs(5);
+const REJOIN_DEPARTURE_TIMEOUT: Duration = Duration::from_secs(12);
 /// How long after a move Discord may still close the old voice socket or name a new server
 /// (unverified; both arrive within moments).
 const MOVE_WINDOW: Duration = Duration::from_secs(10);

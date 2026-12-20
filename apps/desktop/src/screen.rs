@@ -63,6 +63,12 @@ enum Notice {
 }
 struct Live {
 	context: Context,
+	settings: Settings,
+	user: Id,
+	peer: Option<Id>,
+	session: Zeroizing<String>,
+	identity: Arc<Identity>,
+	rtc: (Id, Id),
 	worker: Worker,
 	task: JoinHandle<()>,
 	events: watch::Receiver<Option<Notice>>,
@@ -200,18 +206,56 @@ impl Screen {
 				}
 			}
 			screen::Event::Server { token, endpoint } => {
-				if self.live.is_some() {
-					let _ = token.take();
-					let _ = endpoint.take();
-					self.fail("Discord changed the active screen-share server");
+				if let Some(live) = self.live.take() {
+					let next_endpoint = endpoint
+						.take()
+						.filter(|endpoint| !endpoint.trim().is_empty());
+					let next_token = token.take();
+					live.task.abort();
+					self.retiring = Some(live.worker.shutdown());
+					let Some(next_endpoint) = next_endpoint else {
+						// Discord is reallocating the stream server; wait for the replacement endpoint.
+						self.pending = Some(Pending {
+							context: live.context,
+							settings: live.settings,
+							user: live.user,
+							peer: live.peer,
+							session: live.session,
+							identity: live.identity,
+							rtc: Some(live.rtc),
+							server: None,
+							started: Instant::now(),
+						});
+						self.status = "Reconnecting screen share…".into();
+						return;
+					};
+					let Some(next_token) = next_token else {
+						self.fail("Discord omitted the screen-share token");
+						return;
+					};
+					self.pending = Some(Pending {
+						context: live.context,
+						settings: live.settings,
+						user: live.user,
+						peer: live.peer,
+						session: live.session,
+						identity: live.identity,
+						rtc: Some(live.rtc),
+						server: Some((next_token, next_endpoint)),
+						started: Instant::now(),
+					});
+					self.status = "Reconnecting screen share…".into();
 					return;
 				}
 				let Some(pending) = &mut self.pending else {
 					return;
 				};
-				let Some(endpoint) = endpoint.take() else {
+				let Some(endpoint) = endpoint
+					.take()
+					.filter(|endpoint| !endpoint.trim().is_empty())
+				else {
 					let _ = token.take();
-					// A null endpoint means Discord is still allocating the stream server.
+					// A null or empty endpoint means Discord is still allocating the stream server.
 					pending.server = None;
 					return;
 				};
@@ -462,10 +506,14 @@ impl Screen {
 			ctx.request_repaint_after(SIGNAL_TIMEOUT.saturating_sub(pending.started.elapsed()));
 		}
 
-		if self
-			.pending
-			.as_ref()
-			.is_some_and(|pending| pending.rtc.is_some() && pending.server.is_some())
+		if self.retiring.is_some() && self.pending.is_some() {
+			ctx.request_repaint_after(Duration::from_millis(50));
+		}
+		if self.retiring.is_none()
+			&& self
+				.pending
+				.as_ref()
+				.is_some_and(|pending| pending.rtc.is_some() && pending.server.is_some())
 		{
 			self.finish_start(runtime, ctx);
 		}
@@ -609,7 +657,7 @@ impl Screen {
 		let (worker, video) = Worker::start(pending.settings, move || wake.request_repaint())?;
 		let (send, events) = watch::channel(None);
 		let wake = ctx.clone();
-		let identity = pending.identity;
+		let identity = pending.identity.clone();
 		let task = runtime.spawn(async move {
 			let (status_send, status_wake) = (send.clone(), wake.clone());
 			let result = discord_voice::run_stream(credentials, identity, video, move |event| {
@@ -643,6 +691,12 @@ impl Screen {
 		self.status = "Connecting screen-share transport…".into();
 		self.live = Some(Live {
 			context: pending.context,
+			settings: pending.settings,
+			user: pending.user,
+			peer: pending.peer,
+			session: pending.session,
+			identity: pending.identity,
+			rtc: (rtc_server, rtc_channel),
 			worker,
 			task,
 			events,
@@ -850,20 +904,22 @@ mod tests {
 			..Screen::default()
 		};
 		let state = State::default();
-		let mut server_event = Event::Voice(voice::Event::Stream {
-			channel: Id(20),
-			request: 7,
-			stream_request: 8,
-			event: screen::Event::Server {
-				token: Some(voice::Secret::new("synthetic-token".into()).unwrap()),
-				endpoint: None,
-			},
-		});
-		screen.observe(&state, &mut server_event);
-		assert!(
-			screen.pending.is_some() && screen.closing.is_none(),
-			"null endpoint while allocating must keep pending instead of failing"
-		);
+		for allocating_endpoint in [None, Some("  ".to_owned())] {
+			let mut server_event = Event::Voice(voice::Event::Stream {
+				channel: Id(20),
+				request: 7,
+				stream_request: 8,
+				event: screen::Event::Server {
+					token: Some(voice::Secret::new("synthetic-token".into()).unwrap()),
+					endpoint: allocating_endpoint,
+				},
+			});
+			screen.observe(&state, &mut server_event);
+			assert!(
+				screen.pending.is_some() && screen.closing.is_none(),
+				"null or empty endpoint while allocating must keep pending instead of failing"
+			);
+		}
 
 		screen.pending = None;
 		screen.closing = Some(Closing {

@@ -85,7 +85,7 @@ impl ImageRegion {
 
 pub(crate) struct ThemeEditor {
 	pub package: Box<Package>,
-	pub image: Option<Arc<egui::ColorImage>>,
+	pub image: Option<design::ThemeBackground>,
 	pub cover: Option<Arc<egui::ColorImage>>,
 	pub dirty: bool,
 	pub preview: bool,
@@ -174,7 +174,7 @@ impl ThemeEditor {
 	}
 	pub fn edit(
 		package: Box<Package>,
-		image: Option<Arc<egui::ColorImage>>,
+		image: Option<design::ThemeBackground>,
 		cover: Option<Arc<egui::ColorImage>>,
 	) -> Self {
 		Self {
@@ -186,7 +186,7 @@ impl ThemeEditor {
 	}
 	pub fn duplicate(
 		mut package: Box<Package>,
-		image: Option<Arc<egui::ColorImage>>,
+		image: Option<design::ThemeBackground>,
 		cover: Option<Arc<egui::ColorImage>>,
 	) -> Self {
 		package.manifest.id = identity();
@@ -204,7 +204,7 @@ impl ThemeEditor {
 		self.cover_thumbnail = None;
 		self.dirty = true;
 	}
-	pub fn receive_image(&mut self, bytes: Vec<u8>, image: Arc<egui::ColorImage>) {
+	pub fn receive_image(&mut self, bytes: Vec<u8>, image: design::ThemeBackground) {
 		self.package.background_image = bytes;
 		self.image = Some(image);
 		self.thumbnail = None;
@@ -1121,7 +1121,10 @@ impl ThemeEditor {
 		changed: &mut bool,
 	) {
 		if self.thumbnail.is_none()
-			&& let Some(image) = &self.image
+			&& let Some(image) = self
+				.image
+				.as_ref()
+				.and_then(design::ThemeBackground::first_frame)
 			&& image
 				.resolution()
 				.iter()

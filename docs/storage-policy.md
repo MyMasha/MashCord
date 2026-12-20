@@ -458,20 +458,24 @@ Editor saves reuse the device-wide themes directory and active selection record;
 no SQLite schema change is needed. Stored records add a default-false `local_theme`
 marker so a save can replace an editor-created theme without overwriting an imported
 or reviewed package. The eight-installed-theme and 16 MiB package limits remain.
-Each theme embeds at most one 2 MiB background PNG/JPEG and one separate 2 MiB
+Each theme embeds at most one 2 MiB background image or animation (static PNG, JPEG,
+WebP or GIF, or animated WebP, GIF or APNG) and one separate 2 MiB static
 card cover PNG/JPEG; no source image path is persisted.
 Removing a theme deletes only MashCord's copy, preserving originals and exports.
 Exports use a unique temporary sibling and replace the selected destination only
 after a complete write. Failed saves/exports leave the editor draft available.
 
 The worker decodes the selected theme background, an explicit editor draft, and
-installed card covers, bounded to 4,096 pixels per edge, 4,000,000 pixels and
-32 MiB decoder allocation per source. Covers shrink to at most 640 x 360 before
-entering UI state. Installed metadata and catalog cards contain no compressed
-image copies. The active background and one draft background can each retain
-16,000,000 RGBA bytes; at most eight cover thumbnails and eight visible-card
-textures can each retain 7,372,800 RGBA bytes before GPU allocations. Image
-resources are released when replaced, removed or reset.
+installed card covers, bounded to 4,096 pixels per edge, 4,000,000 pixels per frame and
+32 MiB decoder allocation per source. Animated backgrounds are further bounded to
+600 source frames, a 3-second decode deadline, 60 retained frames, 1,280 pixels per
+edge and 56 MiB of decoded RGBA frames (downscaling or striding oversized animations
+automatically), and upload frames into one reused GPU texture. Covers shrink to at
+most 640 x 360 before entering UI state. Installed metadata and catalog cards contain
+no compressed image copies. The active background and one draft background can each
+retain at most 16,000,000 RGBA bytes (static) or 56 MiB (animated); at most eight cover
+thumbnails and eight visible-card textures can each retain 7,372,800 RGBA bytes before
+GPU allocations. Image resources are released when replaced, removed or reset.
 The existing four-job extension queue bounds pending editor packages to at most
 16 MiB of image bytes in addition to their bounded metadata; one worker and one
 result slot remain. These are allocation ceilings, not measured process RSS.
@@ -1138,8 +1142,8 @@ names, payloads, audio, keys or telemetry are produced. Explicit shell redirecti
 is owner-managed; unrelated output and appended runs are outside these limits.
 See [voice CPU diagnostics](voice.md#investigating-high-cpu-during-a-call) for usage.
 
-Incoming-video repair retains at most 512 sequence positions and 512 KiB of encrypted RTP
-payload per announced source (16 sources, at most 8 MiB plus bounded tree metadata).
+Incoming-video repair retains at most 1,024 sequence positions and 2 MiB of encrypted RTP
+payload per announced source (16 sources, at most 32 MiB plus bounded tree metadata).
 Holes initially expire after 120 ms during receive processing or 20 ms transport ticks.
 Observed requested repairs can increase that deadline to 400 ms. At most 512 expired-hole
 metadata entries per source survive for one second to inform later deadlines; no discarded

@@ -4,8 +4,8 @@ use std::{
 	time::{Duration, Instant},
 };
 
-const MAX_PACKETS: u64 = 512;
-const MAX_BYTES: usize = 512 * 1024;
+const MAX_PACKETS: u64 = 1024;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PAYLOAD: usize = 4096;
 const REPAIR_AGE: Duration = Duration::from_millis(120);
 const MAX_REPAIR_AGE: Duration = Duration::from_millis(400);
@@ -369,20 +369,30 @@ mod tests {
 		window.push(0, 1, false, &[1], now);
 		window.pop(now);
 		let payload = vec![1; MAX_PAYLOAD];
-		for sequence in 2..=129 {
+		let fill = (MAX_BYTES / MAX_PAYLOAD) as u16;
+		for sequence in 2..=(1 + fill) {
 			assert!(!window.push(sequence, 1, false, &payload, now));
 		}
 		assert_eq!(window.bytes, MAX_BYTES);
-		assert!(window.push(130, 1, true, &payload, now));
+		let overflow_seq = 2 + fill;
+		assert!(window.push(overflow_seq, 1, true, &payload, now));
 		assert_eq!(window.bytes, MAX_PAYLOAD);
-		assert_eq!(window.pop(now).0.unwrap().sequence, 130);
-		assert!(window.push(900, 2, true, &[1], now));
+		assert_eq!(window.pop(now).0.unwrap().sequence, overflow_seq);
+		let discontinuity = overflow_seq.wrapping_add(MAX_PACKETS as u16 + 100);
+		assert!(window.push(discontinuity, 2, true, &[1], now));
 		window.pop(now);
-		window.push(1412, 3, true, &[1], now);
+		let gap_seq = discontinuity.wrapping_add(512);
+		window.push(gap_seq, 3, true, &[1], now);
 		let (_, body) = window.nack(7, 9, now + REORDER_GRACE).unwrap();
 		assert!(body.len() <= 4 + MAX_REQUESTS * 4);
 		assert!(window.missing.len() < MAX_PACKETS as usize);
-		assert!(window.push(1413, 3, true, &vec![1; MAX_PAYLOAD + 1], now));
+		assert!(window.push(
+			gap_seq.wrapping_add(1),
+			3,
+			true,
+			&vec![1; MAX_PAYLOAD + 1],
+			now
+		));
 		assert_eq!(window.bytes, 0);
 		assert!(window.missing.is_empty());
 	}

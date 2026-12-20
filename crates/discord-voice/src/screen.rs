@@ -349,10 +349,14 @@ fn encode_loop(
 	let mut latest_frame: Option<RawFrame> = None;
 	let mut preview_shown = preview_visible.load(Ordering::Acquire);
 
+	#[cfg(target_os = "windows")]
+	let mut _native = _native;
 	while !stop.load(Ordering::Acquire) && !send.is_closed() {
 		#[cfg(target_os = "windows")]
 		if _native.failed() {
-			return Err(_native.failure());
+			// Degrade to video-only (matching Linux) instead of crashing the stream when
+			// Windows loopback audio is interrupted by a headset/device change.
+			let _ = _native.drop_audio();
 		}
 		if capture_stop.load(Ordering::Acquire) {
 			return Err("The selected screen or window stopped sharing".into());

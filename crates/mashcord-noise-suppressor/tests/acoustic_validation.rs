@@ -358,4 +358,29 @@ fn deep_filter_preserves_clean_speech_without_over_attenuation_or_chopping() {
 		"lookahead should pre-open gate to unity before onset sample 0 arrives, got {}",
 		onset_frame[0]
 	);
+
+	// Reset must clone the pristine DeepFilterNet3 state cleanly without dropping speech.
+	engine.reset().expect("template-backed reset");
+	let mut post_reset_rms = 0.0_f64;
+	for frame_idx in 0..20usize {
+		let mut frame = [0.0_f32; FRAME_SAMPLES];
+		for (s, sample) in frame.iter_mut().enumerate() {
+			let idx = frame_idx * FRAME_SAMPLES + s;
+			*sample = synth_speech_sample(idx as f32 / SAMPLE_RATE as f32);
+		}
+		engine
+			.process_frame(&mut frame)
+			.expect("post-reset speech frame");
+		assert!(frame.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+		if frame_idx >= 10 {
+			post_reset_rms += frame
+				.iter()
+				.map(|&s| f64::from(s) * f64::from(s))
+				.sum::<f64>();
+		}
+	}
+	assert!(
+		post_reset_rms > 1.0,
+		"post-reset DeepFilterNet3 output should retain speech energy, got {post_reset_rms}"
+	);
 }
