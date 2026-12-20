@@ -12,13 +12,46 @@ use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
 use zeroize::Zeroizing;
 
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(30);
-// Four UHD YUV pictures plus the displayed picture fit cleanly while halving multi-stream RAM.
+// Bounded decoded queue: up to 8 1080p YUV frames fit well inside 64 MiB while 4K stays byte-capped.
 const DECODED_BUDGET: usize = 64 * 1024 * 1024;
-const MAX_PENDING_PICTURES: usize = 4;
-const MAX_RECYCLED_BUFFERS: usize = 2;
+const MAX_PENDING_PICTURES: usize = 8;
+const MAX_RECYCLED_BUFFERS: usize = MAX_PENDING_PICTURES;
+const MAX_RECYCLED_BYTES: usize = DECODED_BUDGET / 2;
 // Half-VSync lead so frames due within a few ms present on the current VSync instead of
 // missing by <1 ms and getting skipped 16 ms later.
 const PRESENT_LEAD: Duration = Duration::from_millis(4);
+
+/// Viewport id used by `crates/ui/src/voice.rs::show_voice_popout`.
+pub(crate) fn voice_popout_viewport_id() -> egui::ViewportId {
+	egui::ViewportId::from_hash_of("mashcord-voice-popout")
+}
+
+/// Computes `(hidden, wake_viewport)` for live voice video (watched streams and remote cameras).
+///
+/// When the voice stage is detached into the OS pop-out window, visibility follows the pop-out
+/// viewport so minimizing the main window never freezes pop-out video, and frame wakes target
+/// the pop-out viewport instead of forcing root repaints.
+pub(crate) fn voice_video_visibility(
+	ctx: &egui::Context,
+	popout_open: bool,
+) -> (bool, egui::ViewportId) {
+	let popout_id = voice_popout_viewport_id();
+	ctx.input(|input| {
+		let root_hidden =
+			input.viewport().minimized == Some(true) || input.viewport().occluded == Some(true);
+		if !popout_open {
+			return (root_hidden, egui::ViewportId::ROOT);
+		}
+		match input.raw.viewports.get(&popout_id) {
+			Some(popout) => {
+				let popout_hidden = popout.minimized == Some(true) || popout.occluded == Some(true);
+				(popout_hidden, popout_id)
+			}
+			// First frame after opening pop-out (or embedded test viewport): root still drives UI.
+			None => (root_hidden, egui::ViewportId::ROOT),
+		}
+	})
+}
 
 /// Latest stream picture and whether the UI still has to upload it.
 type Slot = Option<(platform::video::Picture, bool)>;
@@ -65,6 +98,7 @@ fn store_frame(slot: &mut Slot, frame: discord_voice::RemoteFrame<'_>) -> bool {
 struct Scheduled {
 	latest: Slot,
 	recycle: Vec<Vec<u8>>,
+	recycle_bytes: usize,
 	pending: std::collections::VecDeque<(platform::video::Picture, discord_voice::Presentation)>,
 	bytes: usize,
 }
@@ -72,16 +106,18 @@ impl Scheduled {
 	/// Takes a recycled buffer under a brief lock so the multi-megabyte frame copy runs
 	/// outside `Mutex<Scheduled>` without contending with the UI thread.
 	fn take_recycle(&mut self) -> Vec<u8> {
-		self.recycle
-			.pop()
-			.or_else(|| {
-				if self.latest.as_ref().is_some_and(|(_, fresh)| !*fresh) {
-					self.latest.take().map(|(picture, _)| picture.data)
-				} else {
-					None
-				}
-			})
-			.unwrap_or_default()
+		if let Some(buf) = self.recycle.pop() {
+			self.recycle_bytes = self.recycle_bytes.saturating_sub(buf.capacity());
+			return buf;
+		}
+		if self.latest.as_ref().is_some_and(|(_, fresh)| !*fresh) {
+			self.latest
+				.take()
+				.map(|(picture, _)| picture.data)
+				.unwrap_or_default()
+		} else {
+			Vec::new()
+		}
 	}
 
 	fn push_prepared(
@@ -189,8 +225,17 @@ impl Scheduled {
 		}
 	}
 	fn recycle_buffer(&mut self, mut data: Vec<u8>) {
-		if self.recycle.len() < MAX_RECYCLED_BUFFERS && data.capacity() <= DECODED_BUDGET / 2 {
+		let cap = data.capacity();
+		if cap > 0
+			&& self.recycle.len() < MAX_RECYCLED_BUFFERS
+			&& cap <= MAX_RECYCLED_BYTES
+			&& self
+				.recycle_bytes
+				.checked_add(cap)
+				.is_some_and(|next| next <= MAX_RECYCLED_BYTES)
+		{
 			data.clear();
+			self.recycle_bytes += cap;
 			self.recycle.push(data);
 		}
 	}
@@ -227,6 +272,7 @@ struct Live {
 	frames: Arc<Mutex<Scheduled>>,
 	muted: Arc<std::sync::atomic::AtomicBool>,
 	visible: Arc<std::sync::atomic::AtomicBool>,
+	popout_target: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Default)]
@@ -380,13 +426,13 @@ impl StreamAudioMixer {
 									}
 								}
 							}
-							if let Some(frame) = lane.queue.pop_front()
-								&& !lane.muted.load(std::sync::atomic::Ordering::Acquire)
-							{
-								if let Some(dst) = mixed.as_mut() {
-									for (out, sample) in dst.samples.iter_mut().zip(frame.samples) {
-										*out = (*out + sample).clamp(-1.0, 1.0);
+							if let Some(frame) = lane.queue.pop_front() {
+								if lane.muted.load(std::sync::atomic::Ordering::Acquire) {
+									if let Some(presentation) = &frame.presentation {
+										presentation.clear_audio_wait();
 									}
+								} else if let Some(dst) = mixed.as_mut() {
+									dst.mix_stream(frame);
 								} else {
 									mixed = Some(frame);
 								}
@@ -676,9 +722,9 @@ impl Watch {
 		}
 
 		// 4. Advance pending negotiations, start transports, and upload fresh frames per stream.
-		let hidden = ctx.input(|input| {
-			input.viewport().minimized == Some(true) || input.viewport().occluded == Some(true)
-		});
+		let (hidden, wake_viewport) = voice_video_visibility(ctx, ui.voice_popout_open);
+		let use_popout_target = wake_viewport == voice_popout_viewport_id();
+		let generate_mips = !ui.is_voice_fullscreen();
 		for (&streamer, slot) in &mut self.slots {
 			if let Some(pending) = &slot.pending {
 				let elapsed = pending.started.elapsed();
@@ -711,7 +757,16 @@ impl Watch {
 					.audio
 					.clone()
 					.map(|out| self.mixer.add_lane(runtime, streamer, muted.clone(), out));
-				if let Err(error) = start_slot(slot, runtime, pending, lane_audio, muted, ctx) {
+				if let Err(error) = start_slot(
+					slot,
+					runtime,
+					pending,
+					lane_audio,
+					muted,
+					!hidden,
+					use_popout_target,
+					ctx,
+				) {
 					slot.ended_context = Some(context);
 					slot.ended = Some((ui::design::Level::Warning, error));
 					ctx.request_repaint();
@@ -723,6 +778,8 @@ impl Watch {
 					.store(is_muted, std::sync::atomic::Ordering::Release);
 				live.visible
 					.store(!hidden, std::sync::atomic::Ordering::Release);
+				live.popout_target
+					.store(use_popout_target, std::sync::atomic::Ordering::Release);
 				match *live.events.borrow_and_update() {
 					Some(Notice::Status(status)) => slot.status = status,
 					Some(Notice::Failed(error)) => {
@@ -742,17 +799,18 @@ impl Watch {
 						if let Some(deadline) = queue.advance(lead_now)
 							&& !hidden
 						{
-							ctx.request_repaint_after(
+							ctx.request_repaint_after_for(
 								deadline
 									.saturating_duration_since(lead_now)
 									.max(Duration::from_millis(1)),
+								wake_viewport,
 							);
 						}
 						queue.take_fresh()
 					}
 					Err(_) => {
 						if !hidden {
-							ctx.request_repaint();
+							ctx.request_repaint_of(wake_viewport);
 						}
 						None
 					}
@@ -764,13 +822,13 @@ impl Watch {
 						}
 						if slot
 							.texture
-							.upload(ctx, &slot.label, picture.borrow())
+							.upload_with_mips(ctx, &slot.label, picture.borrow(), generate_mips)
 							.is_some()
 						{
 							slot.status = "Watching the stream";
 						}
 					}
-					if let Ok(mut queue) = live.frames.lock() {
+					if let Ok(mut queue) = live.frames.try_lock() {
 						queue.recycle_buffer(picture.data);
 					}
 				}
@@ -818,12 +876,15 @@ impl Watch {
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_slot(
 	slot: &mut StreamSlot,
 	runtime: &Runtime,
 	mut pending: Pending,
 	audio: Option<std::sync::mpsc::SyncSender<discord_voice::PlaybackFrame>>,
 	muted: Arc<std::sync::atomic::AtomicBool>,
+	initially_visible: bool,
+	initially_popout: bool,
 	ctx: &egui::Context,
 ) -> Result<(), &'static str> {
 	let (rtc_server, rtc_channel) = pending.rtc.take().ok_or("Missing stream RTC identity")?;
@@ -841,16 +902,29 @@ fn start_slot(
 		request: pending.context.stream_request,
 	};
 	let frames = Arc::new(Mutex::new(Scheduled::default()));
-	let visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
+	let visible = Arc::new(std::sync::atomic::AtomicBool::new(initially_visible));
+	let popout_target = Arc::new(std::sync::atomic::AtomicBool::new(initially_popout));
 	let queue = frames.clone();
 	let sink_visible = visible.clone();
+	let sink_muted = muted.clone();
+	let sink_popout = popout_target.clone();
 	let wake = ctx.clone();
 	let streamer = pending.context.streamer.0;
 	let sink: discord_voice::VideoSink = Arc::new(move |frame: discord_voice::RemoteFrame| {
-		if frame.user != streamer
-			|| !frame.picture.is_valid()
-			|| frame.picture.data.len() > DECODED_BUDGET
+		if frame.user != streamer {
+			return;
+		}
+		if sink_muted.load(std::sync::atomic::Ordering::Acquire)
+			&& let Some(presentation) = &frame.presentation
 		{
+			presentation.clear_audio_wait();
+		}
+		// Check visibility FIRST so hidden/minimized windows do zero multi-MB memcpy while
+		// the H.264 decoder keeps its reference state intact.
+		if !sink_visible.load(std::sync::atomic::Ordering::Acquire) {
+			return;
+		}
+		if !frame.picture.is_valid() || frame.picture.data.len() > DECODED_BUDGET {
 			return;
 		}
 		if frame
@@ -861,7 +935,7 @@ fn start_slot(
 			return;
 		}
 		// Copy the multi-megabyte YUV plane outside `Mutex<Scheduled>` so the UI thread's
-		// `try_lock()` never contends with decoder copies.
+		// `try_lock()` never contends with decoder copies. Preserves `Layout::Nv12Strided` verbatim.
 		let recycled = match queue.lock() {
 			Ok(mut guard) => guard.take_recycle(),
 			Err(_) => return,
@@ -879,10 +953,15 @@ fn start_slot(
 		if !sink_visible.load(std::sync::atomic::Ordering::Acquire) {
 			return;
 		}
+		let target = if sink_popout.load(std::sync::atomic::Ordering::Acquire) {
+			voice_popout_viewport_id()
+		} else {
+			egui::ViewportId::ROOT
+		};
 		match wake_plan {
 			WakePlan::None => {}
-			WakePlan::Now => wake.request_repaint(),
-			WakePlan::After(wait) => wake.request_repaint_after(wait),
+			WakePlan::Now => wake.request_repaint_of(target),
+			WakePlan::After(wait) => wake.request_repaint_after_for(wait, target),
 		}
 	});
 	let (send, events) = watch::channel(None);
@@ -923,6 +1002,7 @@ fn start_slot(
 		frames,
 		muted,
 		visible,
+		popout_target,
 	});
 	Ok(())
 }
@@ -971,6 +1051,7 @@ mod tests {
 						frames: Arc::new(Mutex::new(Scheduled::default())),
 						muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 						visible: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+						popout_target: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 					}),
 					ended: None,
 					ended_context: None,
@@ -1101,10 +1182,11 @@ mod tests {
 	fn decoded_stream_pictures_wait_for_presentation_and_pressure_skips_only_decoded_frames() {
 		let now = Instant::now();
 		let mut queue = Scheduled::default();
-		let pixels = i420(3840, 2160, 4);
+		// 1080p YUV reaches `MAX_PENDING_PICTURES` (8) well inside `DECODED_BUDGET` (64 MiB).
+		let pixels = i420(1920, 1080, 4);
 		// First future frame schedules a delayed wakeup; subsequent later frames do not force
 		// redundant immediate repaints while the earlier head is pending.
-		let mut first = frame(3840, 2160, &pixels);
+		let mut first = frame(1920, 1080, &pixels);
 		first.presentation = Some(discord_voice::Presentation::new(
 			now + Duration::from_millis(100),
 		));
@@ -1112,7 +1194,7 @@ mod tests {
 		assert!(stored);
 		assert_eq!(wake, WakePlan::After(Duration::from_millis(96)));
 		for n in 1..16 {
-			let mut picture = frame(3840, 2160, &pixels);
+			let mut picture = frame(1920, 1080, &pixels);
 			picture.presentation = Some(discord_voice::Presentation::new(
 				now + Duration::from_millis(100 + n * 16),
 			));
@@ -1123,13 +1205,15 @@ mod tests {
 		assert_eq!(queue.pending.len(), MAX_PENDING_PICTURES);
 		assert!(queue.bytes <= DECODED_BUDGET);
 		assert!(queue.latest.is_none());
-		assert_eq!(queue.advance(now), Some(now + Duration::from_millis(292)));
+		// Frames 8..=15 remain pending; head is n=8 -> 100 + 8*16 = 228 ms.
+		assert_eq!(queue.advance(now), Some(now + Duration::from_millis(228)));
+		// Advancing to n=14 (324 ms) leaves n=15 (340 ms) pending.
 		queue.advance(now + Duration::from_millis(324));
 		assert_eq!(queue.pending.len(), 1);
 		assert!(queue.latest.as_ref().unwrap().1);
 		assert!(queue.bytes + queue.latest.as_ref().unwrap().0.data.capacity() <= DECODED_BUDGET);
 		drop(queue);
-		// A backend's RGBA fallback reaches the byte bound before the four-picture bound.
+		// A backend's 4K RGBA fallback reaches the byte bound before the eight-picture bound.
 		let mut queue = Scheduled::default();
 		let pixels = vec![4; 3840 * 2160 * 4];
 		for n in 0..16 {
@@ -1146,6 +1230,98 @@ mod tests {
 		assert!(queue.pending.is_empty());
 		assert_eq!(queue.bytes, 0);
 		assert!(queue.latest.as_ref().unwrap().1);
+	}
+
+	#[test]
+	fn watch_preserves_strided_nv12_layout_and_reuses_recycled_buffer() {
+		let stride = platform::video::GPU_ROW_ALIGNMENT;
+		let raw = vec![0x55_u8; stride * 3];
+		let picture = platform::video::Picture::from_nv12_strided(
+			6,
+			2,
+			stride,
+			stride,
+			platform::video::Color::WEBRTC,
+			0,
+			raw.as_slice(),
+		)
+		.expect("valid strided nv12");
+		let mut queue = Scheduled::default();
+		assert!(queue.store(discord_voice::RemoteFrame {
+			presentation: None,
+			user: 7,
+			picture: picture.clone(),
+		}));
+		let first = queue.take_fresh().expect("fresh strided picture");
+		assert_eq!(
+			first.layout,
+			platform::video::Layout::Nv12Strided {
+				y_stride: stride as u32,
+				uv_stride: stride as u32,
+			}
+		);
+		let ptr = first.data.as_ptr();
+		queue.recycle_buffer(first.data);
+		assert_eq!(queue.recycle.len(), 1);
+		assert!(queue.store(discord_voice::RemoteFrame {
+			presentation: None,
+			user: 7,
+			picture: picture.clone(),
+		}));
+		let second = queue.take_fresh().expect("second strided picture");
+		assert_eq!(second.data.as_ptr(), ptr);
+		assert_eq!(second.layout, first.layout);
+	}
+
+	#[test]
+	fn popout_visibility_keeps_stream_live_when_root_is_minimized() {
+		let ctx = egui::Context::default();
+		let popout_id = voice_popout_viewport_id();
+
+		let mut root_minimized = egui::RawInput::default();
+		root_minimized
+			.viewports
+			.entry(egui::ViewportId::ROOT)
+			.or_default()
+			.minimized = Some(true);
+		root_minimized.viewports.insert(
+			popout_id,
+			egui::ViewportInfo {
+				minimized: Some(false),
+				occluded: Some(false),
+				..Default::default()
+			},
+		);
+		ctx.run_ui(root_minimized, |_| {
+			// Without pop-out open, minimizing root hides streams and wakes root.
+			assert_eq!(
+				voice_video_visibility(&ctx, false),
+				(true, egui::ViewportId::ROOT)
+			);
+			// With pop-out open and visible, minimizing root keeps streams live and wakes pop-out.
+			assert_eq!(voice_video_visibility(&ctx, true), (false, popout_id));
+		})
+		.drop_without_applying_deltas();
+
+		let mut popout_minimized = egui::RawInput::default();
+		popout_minimized
+			.viewports
+			.entry(egui::ViewportId::ROOT)
+			.or_default()
+			.minimized = Some(false);
+		popout_minimized.viewports.insert(
+			popout_id,
+			egui::ViewportInfo {
+				minimized: Some(true),
+				occluded: Some(false),
+				..Default::default()
+			},
+		);
+		ctx.run_ui(popout_minimized, |_| {
+			// When the pop-out window itself is minimized, detached streams pause uploads.
+			assert_eq!(voice_video_visibility(&ctx, true), (true, popout_id));
+		})
+		.drop_without_applying_deltas();
 	}
 
 	#[test]

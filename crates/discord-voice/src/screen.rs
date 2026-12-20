@@ -155,8 +155,10 @@ impl Worker {
 		// A few frames of slack absorbs send jitter without forcing keyframes on every hiccup.
 		let (send, frames) = tokio::sync::mpsc::channel(4);
 		let (complete, done) = mpsc::sync_channel(1);
+		// VA-09: 16 chunks (~160 ms, bounded < 600 KiB) absorbs transient `mashcord-stream` hiccups
+		// without silently dropping system audio.
 		let (audio_send, audio) = if settings.audio && audio_supported() {
-			let (send, receive) = tokio::sync::mpsc::channel(4);
+			let (send, receive) = tokio::sync::mpsc::channel(16);
 			(Some(send), Some(receive))
 		} else {
 			(None, None)
@@ -169,7 +171,7 @@ impl Worker {
 			.spawn(move || {
 				// Declared first so it is released last, after the pipeline and encoder.
 				let _teardown = teardown;
-				// The MFT event poll and capture pacing sleep 1 ms at a time.
+				// Keeps Windows timer resolution sharp for capture pacing and thread wakeups.
 				let _resolution = crate::timer::Resolution::acquire();
 				let finished_ready = worker_ready.clone();
 				#[cfg(target_os = "linux")]
@@ -207,8 +209,7 @@ impl Worker {
 				finished_ready.store(false, Ordering::Release);
 				// The desktop only shows the latest status, which a later stop overwrites.
 				// Name the cause once so a share that ends by itself is never a mystery.
-				if std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|value| value == "1")
-				{
+				if crate::diagnostics::enabled() {
 					match &result {
 						Ok(()) => eprintln!("[MashCord voice Screen] capture_stopped=ok"),
 						Err(reason) => {
@@ -283,9 +284,293 @@ impl Drop for Worker {
 	}
 }
 
-/// Captures, encodes and sends frames until the share stops or capture fails. A failure's
-/// reason is owned so it can carry the Windows error code of a failed audio capture.
-#[cfg(not(target_os = "linux"))]
+/// Windows zero-copy GPU screen-share pipeline: WGC VRAM capture -> `ID3D11VideoProcessor`
+/// BGRA->NV12 -> D3D11-aware hardware MFT, with automatic Tier-2 (reusable staging + CPU HW MFT)
+/// and Tier-3 (OpenH264) fallback.
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)] // Media outputs of one explicitly started capture.
+fn encode_loop(
+	settings: Settings,
+	stop: Arc<AtomicBool>,
+	ready: Arc<AtomicBool>,
+	keyframe: Arc<AtomicBool>,
+	bitrate: Arc<AtomicU32>,
+	send: tokio::sync::mpsc::Sender<EncodedFrame>,
+	audio: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
+	audio_epoch: Arc<AtomicU64>,
+	preview: Arc<Mutex<Option<image::RgbaImage>>>,
+	preview_visible: Arc<AtomicBool>,
+	captured: Arc<AtomicBool>,
+	wake: &impl Fn(),
+) -> Result<(), Cow<'static, str>> {
+	if stop.load(Ordering::Acquire) || send.is_closed() {
+		return Ok(());
+	}
+	let origin = Instant::now();
+	let (frame_send, frames) = mpsc::sync_channel::<capture::CapturedFrame>(1);
+	let capture_stop = Arc::new(AtomicBool::new(false));
+	let mut native = capture::Capture::start(
+		settings,
+		frame_send,
+		audio,
+		capture_stop.clone(),
+		ready.clone(),
+		audio_epoch,
+		stop.clone(),
+	)?;
+	let gpu_ctx = native.gpu_context();
+
+	let mut metrics = crate::diagnostics::Metrics::new(crate::diagnostics::Scope::ScreenVideo);
+	let mut encoding: Option<ScreenEncoder> = None;
+	let mut standalone_previewer: Option<crate::video_encode::windows::GpuPreviewer> = None;
+	let mut staging = capture::StagingReadback::default();
+	let mut first_frame_deadline = Some(Instant::now() + Duration::from_secs(15));
+	let mut next_preview = Instant::now();
+	let mut next_idle_keyframe = Instant::now();
+	let mut latest_gpu: Option<capture::GpuFrame> = None;
+	let mut latest_cpu: Option<Arc<RawFrame>> = None;
+	let mut preview_shown = preview_visible.load(Ordering::Acquire);
+	let interval = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
+
+	while !stop.load(Ordering::Acquire) && !send.is_closed() {
+		if native.failed() {
+			// VA-01: Degrade cleanly to video-only when Windows loopback audio fails; `drop_audio`
+			// uses a dedicated audio stop flag and never sets `capture_stop`.
+			let _ = native.drop_audio();
+		}
+		if capture_stop.load(Ordering::Acquire) {
+			return Err("The selected screen or window stopped sharing".into());
+		}
+
+		let recv_start = metrics.start();
+		let incoming = match frames.recv_timeout(Duration::from_millis(100)) {
+			Ok(frame) => {
+				metrics.finish(crate::diagnostics::Stage::Receive, recv_start);
+				Some(frame)
+			}
+			Err(_) if stop.load(Ordering::Acquire) || send.is_closed() => break,
+			Err(mpsc::RecvTimeoutError::Timeout)
+				if first_frame_deadline.is_none_or(|deadline| Instant::now() < deadline) =>
+			{
+				None
+			}
+			Err(_) => {
+				return Err(
+					"No screen frames received; check screen recording permission and the selected source"
+						.into(),
+				);
+			}
+		};
+		if stop.load(Ordering::Acquire) || send.is_closed() {
+			break;
+		}
+
+		let now = Instant::now();
+		let fresh = incoming.is_some();
+		let visible = preview_visible.load(Ordering::Acquire);
+		let resumed = visible && !preview_shown;
+		preview_shown = visible;
+
+		if let Some(captured_frame) = incoming {
+			if first_frame_deadline.take().is_some() {
+				captured.store(true, Ordering::Release);
+			}
+			match captured_frame {
+				capture::CapturedFrame::Gpu(gpu_frame) => {
+					// Dropping the previous `GpuFrame` returns its VRAM slot immediately so WGC
+					// can capture the next frame into the 2-slot ring while we encode this one.
+					latest_gpu = Some(gpu_frame);
+				}
+				capture::CapturedFrame::Cpu(raw_frame) => {
+					validate_frame(&raw_frame)?;
+					latest_gpu = None;
+					latest_cpu = Some(Arc::new(raw_frame));
+				}
+			}
+			if !visible {
+				if let Ok(mut slot) = preview.try_lock() {
+					slot.take();
+				}
+			} else if resumed || now >= next_preview {
+				// F3: GPU-downscaled `<= 640x360` preview ONLY when visible and due (~6 FPS).
+				// Zero staging readback occurs when `preview_visible == false`.
+				next_preview = now + Duration::from_millis(166);
+				if let Some(image) = build_windows_preview(
+					latest_gpu.as_ref(),
+					latest_cpu.as_ref(),
+					encoding.as_mut(),
+					&mut standalone_previewer,
+					&gpu_ctx,
+					&mut staging,
+				) {
+					if let Ok(mut slot) = preview.try_lock() {
+						*slot = Some(image);
+					}
+					wake();
+				}
+			}
+		} else if resumed {
+			// Desktop is static while preview re-opened: generate thumbnail from retained frame.
+			next_preview = now + Duration::from_millis(166);
+			if let Some(image) = build_windows_preview(
+				latest_gpu.as_ref(),
+				latest_cpu.as_ref(),
+				encoding.as_mut(),
+				&mut standalone_previewer,
+				&gpu_ctx,
+				&mut staging,
+			) {
+				if let Ok(mut slot) = preview.try_lock() {
+					*slot = Some(image);
+				}
+				wake();
+			}
+		}
+
+		// Local capture remains available while alone; only secure media is encoded or queued.
+		if !ready.load(Ordering::Acquire) {
+			encoding = None;
+			keyframe.store(true, Ordering::Release);
+			metrics.poll(false, 0, !fresh, 0);
+			continue;
+		}
+		let want_keyframe = keyframe.load(Ordering::Acquire);
+		let has_picture = latest_gpu.is_some()
+			|| latest_cpu.is_some()
+			|| encoding
+				.as_ref()
+				.is_some_and(ScreenEncoder::has_retained_gpu_surface);
+		if !has_picture || (!fresh && !want_keyframe) {
+			metrics.poll(false, 0, !fresh, 0);
+			continue;
+		}
+
+		// F5: Capture already paces fresh frames to `settings.fps` (no duplicate second pacer
+		// that causes beat-frequency skips). Pace only idle-desktop keyframe re-encodes.
+		if fresh {
+			next_idle_keyframe = now + interval;
+		} else {
+			let tolerance = (interval / 3).min(Duration::from_millis(6));
+			if now + tolerance < next_idle_keyframe {
+				metrics.poll(false, 0, false, 0);
+				continue;
+			}
+			next_idle_keyframe = (next_idle_keyframe + interval).max(now + interval / 2);
+		}
+
+		// Drop before encoding while the transport is behind, so the encoder never references
+		// a picture the receiver did not get.
+		if send.capacity() == 0 {
+			metrics.poll(false, 1, false, 0);
+			continue;
+		}
+
+		let target = bitrate
+			.load(Ordering::Acquire)
+			.clamp(250_000, settings.bit_rate());
+		if encoding.is_none() {
+			encoding = Some(ScreenEncoder::new_windows(
+				settings,
+				target,
+				Some(gpu_ctx.clone()),
+			)?);
+		}
+		if encoding
+			.as_mut()
+			.expect("secure screen encoder")
+			.set_bitrate(target)?
+		{
+			keyframe.store(true, Ordering::Release);
+		}
+
+		let force_keyframe = keyframe.swap(false, Ordering::AcqRel);
+		let encode_start = metrics.start();
+		let enc = encoding.as_mut().expect("secure screen encoder");
+		let encoded = if !fresh && force_keyframe && enc.has_retained_gpu_surface() {
+			enc.encode_last_gpu_keyframe(latest_gpu.as_ref(), &mut staging, &mut latest_cpu)
+		} else if let Some(gpu_frame) = &latest_gpu {
+			enc.encode_gpu(gpu_frame, &mut staging, &mut latest_cpu, force_keyframe)
+		} else if let Some(cpu_frame) = &latest_cpu {
+			enc.encode(cpu_frame, force_keyframe)
+		} else {
+			metrics.poll(false, 0, true, 0);
+			continue;
+		};
+		metrics.finish(crate::diagnostics::Stage::Encode, encode_start);
+		let (data, is_keyframe) = encoded?;
+		if force_keyframe && (data.is_empty() || !is_keyframe) {
+			keyframe.store(true, Ordering::Release);
+		}
+		if data.is_empty() {
+			metrics.poll(false, 0, false, 0);
+			continue;
+		}
+		if !ready.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+			metrics.poll(false, 0, false, 0);
+			continue;
+		}
+		let frame = EncodedFrame {
+			data,
+			timestamp: (origin.elapsed().as_micros() * 90 / 1000) as u32,
+			keyframe: is_keyframe,
+		};
+		let dropped = u64::from(send.try_send(frame).is_err());
+		if dropped != 0 {
+			keyframe.store(true, Ordering::Release);
+		}
+		metrics.poll(false, dropped, false, 0);
+	}
+	capture_stop.store(true, Ordering::Release);
+	Ok(())
+}
+
+/// Generates a bounded `<= 640x360` RGBA preview image using `ID3D11VideoProcessor` when a GPU
+/// frame is available (only reading back ~900 KiB instead of 8–33 MiB), falling back to persistent
+/// staging + `preview_frame_scaled` only if the driver lacks `ID3D11VideoProcessor`.
+#[cfg(target_os = "windows")]
+fn build_windows_preview(
+	gpu_frame: Option<&capture::GpuFrame>,
+	cpu_frame: Option<&Arc<RawFrame>>,
+	encoding: Option<&mut ScreenEncoder>,
+	standalone: &mut Option<crate::video_encode::windows::GpuPreviewer>,
+	gpu_ctx: &capture::GpuCaptureContext,
+	staging: &mut capture::StagingReadback,
+) -> Option<image::RgbaImage> {
+	if let Some(gpu_frame) = gpu_frame {
+		let mut rgba = Vec::new();
+		if let Some(enc) = encoding
+			&& let Some((w, h)) = enc.preview_gpu_frame(gpu_frame, &mut rgba)
+			&& let Some(image) = image::RgbaImage::from_raw(w, h, rgba)
+		{
+			return Some(image);
+		}
+		let mut rgba = Vec::new();
+		if gpu_ctx.video_support {
+			if standalone.is_none() {
+				*standalone = crate::video_encode::windows::GpuPreviewer::new(&gpu_ctx.device).ok();
+			}
+			if let Some(previewer) = standalone.as_mut()
+				&& let Ok((w, h)) = previewer.preview_bgra(gpu_frame.texture(), 640, 360, &mut rgba)
+				&& let Some(image) = image::RgbaImage::from_raw(w, h, rgba)
+			{
+				return Some(image);
+			}
+		}
+		// Fallback if the GPU driver has no `ID3D11VideoProcessor`.
+		let mut tmp = RawFrame {
+			width: 0,
+			height: 0,
+			stride: 0,
+			data: Vec::new(),
+		};
+		gpu_frame.readback_into(staging, &mut tmp).ok()?;
+		return preview_frame_scaled(&tmp).ok();
+	}
+	cpu_frame.and_then(|raw| preview_frame_scaled(raw).ok())
+}
+
+/// Captures, encodes and sends frames until the share stops or capture fails (macOS / non-Windows).
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 #[allow(clippy::too_many_arguments)] // Media outputs of one explicitly started capture.
 fn encode_loop(
 	settings: Settings,
@@ -307,32 +592,7 @@ fn encode_loop(
 	let origin = Instant::now();
 	let (raw_send, raw) = mpsc::sync_channel(1);
 	let capture_stop = Arc::new(AtomicBool::new(false));
-	#[cfg(target_os = "windows")]
-	let raw_pending = Arc::new(AtomicBool::new(false));
-	#[cfg(target_os = "windows")]
-	let raw_recycle: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::with_capacity(2)));
-	#[cfg(target_os = "windows")]
-	struct PendingRelease<'a>(&'a AtomicBool);
-	#[cfg(target_os = "windows")]
-	impl Drop for PendingRelease<'_> {
-		fn drop(&mut self) {
-			self.0.store(false, Ordering::Release);
-		}
-	}
-	#[cfg(target_os = "windows")]
-	let _native = capture::Capture::start(
-		settings,
-		raw_send,
-		raw_recycle.clone(),
-		audio,
-		capture_stop.clone(),
-		ready.clone(),
-		audio_epoch,
-		raw_pending.clone(),
-		stop.clone(),
-	)?;
 	// The worker's stop also reaches a pending macOS picker, so call teardown closes it now.
-	#[cfg(not(target_os = "windows"))]
 	let _native = capture::Capture::start(
 		settings,
 		raw_send,
@@ -349,15 +609,7 @@ fn encode_loop(
 	let mut latest_frame: Option<RawFrame> = None;
 	let mut preview_shown = preview_visible.load(Ordering::Acquire);
 
-	#[cfg(target_os = "windows")]
-	let mut _native = _native;
 	while !stop.load(Ordering::Acquire) && !send.is_closed() {
-		#[cfg(target_os = "windows")]
-		if _native.failed() {
-			// Degrade to video-only (matching Linux) instead of crashing the stream when
-			// Windows loopback audio is interrupted by a headset/device change.
-			let _ = _native.drop_audio();
-		}
 		if capture_stop.load(Ordering::Acquire) {
 			return Err("The selected screen or window stopped sharing".into());
 		}
@@ -376,10 +628,6 @@ fn encode_loop(
 				);
 			}
 		};
-		// Keep raw_pending set until this iteration finishes encoding/dropping so WGC
-		// skips wasteful GPU-to-CPU staging readbacks while the encoder is busy.
-		#[cfg(target_os = "windows")]
-		let _pending_release = frame.is_some().then_some(PendingRelease(&raw_pending));
 		if stop.load(Ordering::Acquire) || send.is_closed() {
 			break;
 		}
@@ -414,14 +662,6 @@ fn encode_loop(
 				*slot = Some(image);
 			}
 			wake();
-		}
-		#[cfg(target_os = "windows")]
-		if frame.is_some()
-			&& let Some(old) = latest_frame.take()
-			&& let Ok(mut pool) = raw_recycle.try_lock()
-			&& pool.len() < 2
-		{
-			pool.push(old.data);
 		}
 		let encode = retain_screen_frame(
 			&mut latest_frame,
@@ -511,7 +751,7 @@ fn encode_loop(
 	Ok(())
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(any(test, not(any(target_os = "linux", target_os = "windows"))))]
 fn retain_screen_frame(
 	latest: &mut Option<RawFrame>,
 	frame: Option<RawFrame>,
@@ -537,12 +777,15 @@ struct ScreenEncoder {
 	i420: Vec<u8>,
 	converter: convert::Converter,
 	hardware: Option<crate::video_encode::hardware::Encoder>,
+	#[cfg(target_os = "windows")]
+	gpu_ctx: Option<capture::GpuCaptureContext>,
 	settings: Settings,
 	bitrate: u32,
 }
 
 #[cfg(not(target_os = "linux"))]
 impl ScreenEncoder {
+	#[cfg(not(target_os = "windows"))]
 	fn new(settings: Settings, bitrate: u32) -> Result<Self, &'static str> {
 		let config = crate::video_encode::Config {
 			width: settings.width,
@@ -558,8 +801,6 @@ impl ScreenEncoder {
 			crate::video_encode::SourceFormat::Bgra,
 		)
 		.ok();
-		#[cfg(target_os = "windows")]
-		let hardware = crate::video_encode::hardware::Encoder::new(config).ok();
 		let software = if hardware.is_none() {
 			Some(encoder(settings, bitrate)?)
 		} else {
@@ -574,6 +815,66 @@ impl ScreenEncoder {
 			settings,
 			bitrate,
 		})
+	}
+
+	#[cfg(target_os = "windows")]
+	fn new_windows(
+		settings: Settings,
+		bitrate: u32,
+		gpu_ctx: Option<capture::GpuCaptureContext>,
+	) -> Result<Self, &'static str> {
+		let config = crate::video_encode::Config {
+			width: settings.width,
+			height: settings.height,
+			fps: settings.fps,
+			bit_rate: bitrate,
+			max_bytes: MAX_ENCODED_BYTES,
+			profile: crate::video_encode::Profile::Main,
+		};
+		let hardware = match &gpu_ctx {
+			Some(ctx) => crate::video_encode::hardware::Encoder::new_with_d3d11(
+				config,
+				ctx.device.clone(),
+				ctx.manager.clone(),
+			)
+			.or_else(|_| crate::video_encode::hardware::Encoder::new(config))
+			.ok(),
+			None => crate::video_encode::hardware::Encoder::new(config).ok(),
+		};
+		let software = if hardware.is_none() {
+			Some(encoder(settings, bitrate)?)
+		} else {
+			None
+		};
+		Ok(Self {
+			diagnostics: crate::diagnostics::EncoderRegistration::new(true, hardware.is_some()),
+			software,
+			i420: Vec::new(),
+			converter: convert::Converter::default(),
+			hardware,
+			gpu_ctx,
+			settings,
+			bitrate,
+		})
+	}
+
+	#[cfg(target_os = "windows")]
+	fn has_retained_gpu_surface(&self) -> bool {
+		self.hardware
+			.as_ref()
+			.is_some_and(|hw| hw.is_d3d11() && hw.has_retained_surface())
+	}
+
+	#[cfg(target_os = "windows")]
+	fn preview_gpu_frame(
+		&mut self,
+		gpu_frame: &capture::GpuFrame,
+		out: &mut Vec<u8>,
+	) -> Option<(u32, u32)> {
+		self.hardware
+			.as_mut()?
+			.preview_bgra(gpu_frame.texture(), 640, 360, out)
+			.ok()
 	}
 
 	fn set_bitrate(&mut self, bitrate: u32) -> Result<bool, &'static str> {
@@ -600,9 +901,84 @@ impl ScreenEncoder {
 			// Reopen native encoders that refuse a live rate change at the target rate.
 			// Release scarce hardware sessions before requesting their replacement.
 			self.hardware = None;
-			*self = Self::new(self.settings, bitrate)?;
+			#[cfg(target_os = "windows")]
+			{
+				let gpu_ctx = self.gpu_ctx.clone();
+				*self = Self::new_windows(self.settings, bitrate, gpu_ctx)?;
+			}
+			#[cfg(not(target_os = "windows"))]
+			{
+				*self = Self::new(self.settings, bitrate)?;
+			}
 		}
 		Ok(true)
+	}
+
+	/// Tier-1 zero-copy GPU encode (`ID3D11VideoProcessor` BGRA->NV12 -> HW MFT), falling back
+	/// cleanly to Tier 2 (persistent staging readback + CPU HW MFT) or Tier 3 (OpenH264) on error.
+	#[cfg(target_os = "windows")]
+	fn encode_gpu(
+		&mut self,
+		gpu_frame: &capture::GpuFrame,
+		staging: &mut capture::StagingReadback,
+		cpu_scratch: &mut Option<Arc<RawFrame>>,
+		force_keyframe: bool,
+	) -> Result<(Vec<u8>, bool), &'static str> {
+		let mut fallback_force = force_keyframe;
+		if let Some(hardware) = self.hardware.as_mut()
+			&& hardware.is_d3d11()
+		{
+			if let Ok(encoded) = hardware.encode_texture(
+				gpu_frame.texture(),
+				gpu_frame.width(),
+				gpu_frame.height(),
+				force_keyframe,
+			) {
+				return Ok(encoded);
+			}
+			// Mid-stream zero-copy GPU failure: drop D3D11 MFT and try CPU HW MFT or OpenH264
+			// starting from an IDR so viewers resynchronize immediately.
+			self.hardware = None;
+			self.diagnostics.set(None);
+			let config = crate::video_encode::Config {
+				width: self.settings.width,
+				height: self.settings.height,
+				fps: self.settings.fps,
+				bit_rate: self.bitrate,
+				max_bytes: MAX_ENCODED_BYTES,
+				profile: crate::video_encode::Profile::Main,
+			};
+			if let Ok(cpu_hw) = crate::video_encode::hardware::Encoder::new(config) {
+				self.hardware = Some(cpu_hw);
+				self.diagnostics.set(Some(true));
+			} else {
+				self.software = Some(encoder(self.settings, self.bitrate)?);
+				self.diagnostics.set(Some(false));
+			}
+			fallback_force = true;
+		}
+		let raw = readback_reused(gpu_frame, staging, cpu_scratch)?;
+		self.encode(raw, fallback_force)
+	}
+
+	/// Idle-desktop keyframe re-encode directly from the retained VRAM NV12 surface.
+	#[cfg(target_os = "windows")]
+	fn encode_last_gpu_keyframe(
+		&mut self,
+		latest_gpu: Option<&capture::GpuFrame>,
+		staging: &mut capture::StagingReadback,
+		cpu_scratch: &mut Option<Arc<RawFrame>>,
+	) -> Result<(Vec<u8>, bool), &'static str> {
+		if let Some(hardware) = self.hardware.as_mut()
+			&& hardware.is_d3d11()
+			&& let Ok(encoded) = hardware.encode_last_keyframe()
+		{
+			return Ok(encoded);
+		}
+		if let Some(gpu_frame) = latest_gpu {
+			return self.encode_gpu(gpu_frame, staging, cpu_scratch, true);
+		}
+		Err("Screen video encoding failed")
 	}
 
 	fn encode(
@@ -652,6 +1028,35 @@ impl ScreenEncoder {
 			software_force,
 		)
 	}
+}
+
+/// Reads back a `GpuFrame` into a reused `Arc<RawFrame>` slot via one persistent staging texture
+/// (zero per-frame `Vec` or `Arc` allocation when falling back to Tier 2/3).
+#[cfg(target_os = "windows")]
+fn readback_reused<'a>(
+	gpu_frame: &capture::GpuFrame,
+	staging: &mut capture::StagingReadback,
+	slot: &'a mut Option<Arc<RawFrame>>,
+) -> Result<&'a Arc<RawFrame>, &'static str> {
+	let reused = if let Some(arc) = slot.as_mut()
+		&& let Some(raw) = Arc::get_mut(arc)
+	{
+		gpu_frame.readback_into(staging, raw)?;
+		true
+	} else {
+		false
+	};
+	if !reused {
+		let mut raw = RawFrame {
+			width: 0,
+			height: 0,
+			stride: 0,
+			data: Vec::new(),
+		};
+		gpu_frame.readback_into(staging, &mut raw)?;
+		*slot = Some(Arc::new(raw));
+	}
+	Ok(slot.as_ref().expect("populated CPU frame"))
 }
 
 /// Whether a software encoder should restart for a new transport target.

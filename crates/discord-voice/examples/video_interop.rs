@@ -129,15 +129,16 @@ fn main() {
 			assert!(batch.len() < total);
 			for packet in batch {
 				sent += 1;
-				let wire = transport.seal(&packet.header, &packet.payload).unwrap();
+				let mut wire = transport.seal(&packet.header, &packet.payload).unwrap();
 				assert!(wire.len() <= 1200);
-				let rtp = transport.open(&wire).unwrap();
-				if let Some((_, frame)) = receiver.push(
+				let rtp = transport.open_in_place(&mut wire).unwrap();
+				if let Some((_, frame)) = receiver.push_at(
 					rtp.ssrc,
 					rtp.sequence,
 					rtp.timestamp,
 					rtp.marker,
-					&rtp.payload,
+					rtp.payload,
+					std::time::Instant::now(),
 				) {
 					restored = Some(frame);
 				}
@@ -165,14 +166,15 @@ fn main() {
 	let mut sequence = 0;
 	let mut received = None;
 	for packet in video::packetize(&encrypted, &mut sequence, 90_000, 42).unwrap() {
-		let wire = transport.seal(&packet.header, &packet.payload).unwrap();
-		let rtp = transport.open(&wire).unwrap();
-		if let Some((user, frame)) = receiver.push(
+		let mut wire = transport.seal(&packet.header, &packet.payload).unwrap();
+		let rtp = transport.open_in_place(&mut wire).unwrap();
+		if let Some((user, frame)) = receiver.push_at(
 			rtp.ssrc,
 			rtp.sequence,
 			rtp.timestamp,
 			rtp.marker,
-			&rtp.payload,
+			rtp.payload,
+			std::time::Instant::now(),
 		) {
 			received = Some(
 				bob.session

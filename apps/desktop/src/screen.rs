@@ -20,10 +20,17 @@ const SIGNAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// StopStream unblocks sharing instead of locking the call permanently.
 const STOP_TIMEOUT: Duration = Duration::from_secs(12);
 
+fn voice_diagnostics_enabled() -> bool {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ENABLED.get_or_init(|| {
+		std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|value| value == "1")
+	})
+}
+
 /// Names why a share ended, under the same opt-in variable as the voice reports. A share
 /// that stops by itself otherwise leaves only the latest status, which the stop overwrites.
 fn note(event: &str, reason: &str) {
-	if std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|value| value == "1") {
+	if voice_diagnostics_enabled() {
 		eprintln!("[MashCord voice Screen] {event}={reason}");
 	}
 }

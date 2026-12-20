@@ -56,6 +56,7 @@ fn real_time_audio_callback_and_balanced_dsp_perform_zero_heap_allocations() {
 	.expect("off");
 
 	let src_48k: [f32; FRAME_SAMPLES] = std::array::from_fn(|i| (i as f32 * 0.05).sin() * 0.25);
+	let src_48k_odd: [f32; 160] = std::array::from_fn(|i| (i as f32 * 0.05).sin() * 0.25);
 	let src_44k: [f32; 512] = std::array::from_fn(|i| (i as f32 * 0.05).sin() * 0.25);
 	let mut frame = [0.0_f32; FRAME_SAMPLES];
 
@@ -68,10 +69,13 @@ fn real_time_audio_callback_and_balanced_dsp_perform_zero_heap_allocations() {
 		assert_eq!(tx.push_samples(&src_48k), FRAME_SAMPLES);
 		assert!(rx.pop_frame(&mut frame));
 
-		// 2. 48 kHz passthrough & 44.1 kHz FFT resampler.
+		// 2. 48 kHz passthrough (aligned & odd-sized chunks) & 44.1 kHz FFT resampler.
 		resampler_48k
 			.push_and_drain(&src_48k, |f| frame.copy_from_slice(f))
 			.expect("48k resample");
+		resampler_48k
+			.push_and_drain(&src_48k_odd, |f| frame.copy_from_slice(f))
+			.expect("48k odd resample");
 		resampler_44k
 			.push_and_drain(&src_44k, |f| frame.copy_from_slice(f))
 			.expect("44.1k resample");

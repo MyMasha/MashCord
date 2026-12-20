@@ -38,7 +38,11 @@ mod imp;
 #[path = "capture_windows.rs"]
 mod imp;
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "windows")]
+pub(crate) use imp::{
+	Capture, CapturedFrame, GpuCaptureContext, GpuFrame, StagingReadback, sources,
+};
+#[cfg(target_os = "macos")]
 pub(crate) use imp::{Capture, sources};
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]

@@ -1,7 +1,7 @@
 //! Automated acoustic calibration & latency benchmark for `mashcord-noise-suppressor`.
 //!
 //! Run with:
-//! `cargo run --release -p mashcord-noise-suppressor --example benchmark`
+//! `cargo run --release -p mashcord-noise-suppressor --example noise_bench`
 
 use std::time::Instant;
 

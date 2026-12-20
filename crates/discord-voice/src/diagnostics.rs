@@ -17,10 +17,10 @@ pub(crate) enum Scope {
 	StreamReceive,
 	#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 	ScreenAudio,
-	/// Linux screen capture: `receive` counts pictures taken from the pipeline, `encode`
-	/// times the software encoder, `drops` counts pictures left in the pipeline while the
+	/// Screen capture: `receive` counts pictures taken from the pipeline, `encode`
+	/// times the encoder, `drops` counts pictures left in the pipeline while the
 	/// transport was behind, and `stalls` counts passes where the pipeline had none.
-	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+	#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
 	ScreenVideo,
 }
 
@@ -150,8 +150,26 @@ pub(crate) enum Video {
 	TwccDiscarded,
 	/// Outgoing camera datagrams the socket refused; each restarts the camera from a keyframe.
 	CameraSendDrops,
+	/// Maximum observed smoothed decode duration in microseconds.
+	DecodeUs,
+	/// Sender target bitrate in bits per second (`Scope::StreamSend`).
+	TargetBps,
+	/// Retransmission packets sent (`Scope::StreamSend`).
+	RtxSent,
+	/// NACK sequence requests received (`Scope::StreamSend`).
+	NacksRecv,
+	/// PLI keyframe requests received (`Scope::StreamSend`).
+	PlisRecv,
+	/// Most recent REMB estimate received in bits per second (`Scope::StreamSend`).
+	RembBps,
+	/// Peak RTCP receiver-report fraction lost (/256) (`Scope::StreamSend`).
+	RrLoss,
+	/// Outgoing pacer stale resets (`Scope::StreamSend`).
+	PacerStale,
+	/// Outgoing stream UDP datagrams dropped by `try_send` (`Scope::StreamSend`).
+	StreamSendDrops,
 }
-const VIDEO_SLOTS: usize = Video::CameraSendDrops as usize + 1;
+const VIDEO_SLOTS: usize = Video::StreamSendDrops as usize + 1;
 
 /// Opt-in only; media callbacks do no additional atomic work when diagnostics are off.
 pub(crate) fn enabled() -> bool {
@@ -515,6 +533,14 @@ impl Metrics {
 		*slot = (*slot).max(value);
 	}
 
+	/// Records the latest value for a gauge-style video metric.
+	pub fn video_set(&mut self, event: Video, value: u64) {
+		if self.send.is_none() {
+			return;
+		}
+		self.report.video[event as usize] = value;
+	}
+
 	/// Adds to one application-audio capture counter; ignored while diagnostics are off.
 	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 	pub fn capture(&mut self, event: Capture, count: u64) {
@@ -719,6 +745,15 @@ fn write_report(report: Report, bytes: &mut usize, writer: &mut impl Write) -> b
 			twcc_missing,
 			twcc_discarded,
 			camera_send_drops,
+			decode_us,
+			target_bps,
+			rtx_sent,
+			nacks_recv,
+			plis_recv,
+			remb_bps,
+			rr_loss,
+			pacer_stale,
+			stream_send_drops,
 		] = report.video;
 		let encoded_bps = encoded_bytes
 			.saturating_mul(8000)
@@ -733,8 +768,21 @@ fn write_report(report: Report, bytes: &mut usize, writer: &mut impl Write) -> b
 			" av1_frames={av1_frames} av1_packets={av1_packets} session_av1={session_av1} repair: repair_expired={repair_expired} repair_late={repair_late} repair_response_ms={repair_response_ms} repair_budget_ms={repair_budget_ms}"
 		));
 		line.push_str(&format!(
-			" video: packets={packets} rtx={rtx} open_failed={open_failed} not_ready={not_ready} unknown_ssrc={unknown_ssrc} incomplete={incomplete} complete={complete} decrypt_failed={decrypt_failed} gated={gated} queue_full={queue_full} keyframes={keyframes} keyframes_without_params={keyframes_without_params} pli_sent={pli_sent} awaiting_ticks={awaiting_ticks} decoder_errors={decoder_errors} pictures={pictures} picture_gap_ms={picture_gap_ms} stall_ticks={stall_ticks} decode_queue_ms={decode_queue_ms} stale_frames={stale_frames} encoded_bytes={encoded_bytes} encoded_bps={encoded_bps} receiver_reports_sent={receiver_reports_sent} nacks_sent={nacks_sent} repaired_packets={repaired_packets} playout_late={playout_late} playout_resets={playout_resets} playout_drops={playout_drops} playout_depth={playout_depth} padding_packets={padding_packets} av_audio_reports={av_audio_reports} av_video_reports={av_video_reports} av_video_synced={av_video_synced} av_offset_ms={av_offset_ms} av_device_offset_ms={av_device_offset_ms} playout_rewinds={playout_rewinds} playout_source_changes={playout_source_changes} playout_expired={playout_expired} playout_pressure={playout_pressure} playout_ahead={playout_ahead} av_timeline_rebases={av_timeline_rebases} h264_frames={h264_frames} h265_frames={h265_frames} h264_packets={h264_packets} h265_packets={h265_packets} payload_rejected={payload_rejected} codec_switches={codec_switches} session_h264={session_h264} session_h265={session_h265}"
+			" video: packets={packets} rtx={rtx} open_failed={open_failed} not_ready={not_ready} unknown_ssrc={unknown_ssrc} incomplete={incomplete} complete={complete} decrypt_failed={decrypt_failed} gated={gated} queue_full={queue_full} keyframes={keyframes} keyframes_without_params={keyframes_without_params} pli_sent={pli_sent} awaiting_ticks={awaiting_ticks} decoder_errors={decoder_errors} pictures={pictures} picture_gap_ms={picture_gap_ms} stall_ticks={stall_ticks} decode_queue_ms={decode_queue_ms} decode_us={decode_us} stale_frames={stale_frames} encoded_bytes={encoded_bytes} encoded_bps={encoded_bps} receiver_reports_sent={receiver_reports_sent} nacks_sent={nacks_sent} repaired_packets={repaired_packets} playout_late={playout_late} playout_resets={playout_resets} playout_drops={playout_drops} playout_depth={playout_depth} padding_packets={padding_packets} av_audio_reports={av_audio_reports} av_video_reports={av_video_reports} av_video_synced={av_video_synced} av_offset_ms={av_offset_ms} av_device_offset_ms={av_device_offset_ms} playout_rewinds={playout_rewinds} playout_source_changes={playout_source_changes} playout_expired={playout_expired} playout_pressure={playout_pressure} playout_ahead={playout_ahead} av_timeline_rebases={av_timeline_rebases} h264_frames={h264_frames} h265_frames={h265_frames} h264_packets={h264_packets} h265_packets={h265_packets} payload_rejected={payload_rejected} codec_switches={codec_switches} session_h264={session_h264} session_h265={session_h265}"
 		));
+		if target_bps != 0
+			|| rtx_sent != 0
+			|| nacks_recv != 0
+			|| plis_recv != 0
+			|| remb_bps != 0
+			|| rr_loss != 0
+			|| pacer_stale != 0
+			|| stream_send_drops != 0
+		{
+			line.push_str(&format!(
+				" stream_send: target_bps={target_bps} rtx_sent={rtx_sent} nacks_recv={nacks_recv} plis_recv={plis_recv} remb_bps={remb_bps} rr_loss={rr_loss} pacer_stale={pacer_stale} stream_send_drops={stream_send_drops}"
+			));
+		}
 	}
 	if report.device_playback.iter().any(|value| *value != 0) {
 		let [empty_frames, stale_frames] = report.device_playback;
@@ -788,6 +836,9 @@ fn write_report(report: Report, bytes: &mut usize, writer: &mut impl Write) -> b
 		line.push_str(&format!(
 			" signal: text={text} binary={binary} other={other} ready={ready} session={session} clients={clients} sender={sender} prepare_transition={prepare_transition} execute_transition={execute_transition} prepare_epoch={prepare_epoch} external_sender={external_sender} proposals={proposals} commit={commit} key_package_sent={key_package_sent} transition_ready_sent={transition_ready_sent} subscribe_sent={subscribe_sent} sink_wants_sent={sink_wants_sent}"
 		));
+	}
+	if matches!(report.scope, Scope::ScreenVideo) && report.stages[8][0] != 0 {
+		line.push_str(&format!(" capture_read={:?}", report.stages[8]));
 	}
 	if matches!(report.scope, Scope::ScreenAudio) {
 		let [inputs, started, excluded, chunks, ready, dropped] = report.capture;

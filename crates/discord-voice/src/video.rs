@@ -77,14 +77,14 @@ impl Pacer {
 		self.credit = (self.credit + added).min(limit);
 		self.repair_credit = (self.repair_credit + elapsed * target * 0.20).min((2 * MTU) as f64);
 	}
-	pub fn allow_repair(&mut self, now: Instant, bitrate: u32) -> bool {
+	pub fn can_repair(&mut self, now: Instant, bitrate: u32) -> bool {
 		self.refill(now, bitrate);
-		if self.credit < MTU as f64 || self.repair_credit < MTU as f64 {
-			return false;
-		}
-		self.credit -= MTU as f64;
-		self.repair_credit -= MTU as f64;
-		true
+		self.credit >= MTU as f64 && self.repair_credit >= MTU as f64
+	}
+	pub fn charge_repair(&mut self, payload_len: usize) {
+		let bytes = (RTP_HEADER + payload_len + TRANSPORT_OVERHEAD) as f64;
+		self.credit = (self.credit - bytes).max(0.0);
+		self.repair_credit = (self.repair_credit - bytes).max(0.0);
 	}
 	pub fn next_batch(&mut self, now: Instant, bitrate: u32) -> impl Iterator<Item = Packet> + '_ {
 		self.refill(now, bitrate);
@@ -118,12 +118,13 @@ impl Pacer {
 	}
 }
 
-/// Conservative loss-based control with REMB ceiling, smooth initial ramp, and quiet recovery.
+/// Conservative loss-based control with REMB ceiling, hysteresis cooldown, and smooth recovery.
 pub(crate) struct Rate {
 	pub target: u32,
 	maximum: u32,
 	at: Instant,
 	last_congestion: Instant,
+	last_loss_cut: Option<Instant>,
 	loss: Option<u8>,
 	limit: Option<(u32, Instant)>,
 	estimate: Option<u32>,
@@ -138,6 +139,7 @@ impl Rate {
 			maximum,
 			at: now,
 			last_congestion: now,
+			last_loss_cut: None,
 			loss: None,
 			limit: None,
 			estimate: None,
@@ -164,31 +166,60 @@ impl Rate {
 			self.limit = Some((estimate, now));
 		}
 		let floor = 500_000.min(self.maximum);
-		let ceiling = self
-			.limit
-			.filter(|(_, at)| now.duration_since(*at) < Duration::from_secs(5))
-			.map_or(self.maximum, |(limit, _)| limit.min(self.maximum))
-			.max(floor);
-		let mut target = self.target.min(ceiling);
-		// Fraction lost is /256. Reduce at >=5%, recover smoothly below 2% for two seconds,
-		// or gently after 4 congestion-free seconds when the SFU uses TWCC instead of RR/REMB.
-		if loss.is_some_and(|loss| loss >= 13) {
-			target = target.saturating_mul(4) / 5;
+		// Smoothly relax a stale REMB ceiling (>5 s without fresh REMB) by +25%/s toward
+		// `maximum` instead of jumping abruptly from a low ceiling straight to 16 Mb/s.
+		let ceiling = match self.limit {
+			Some((limit, at)) if now.duration_since(at) < Duration::from_secs(5) => {
+				limit.clamp(floor, self.maximum)
+			}
+			Some((limit, at)) => {
+				let relaxed = limit
+					.saturating_add((limit / 4).max(250_000))
+					.clamp(floor, self.maximum);
+				if relaxed >= self.maximum {
+					self.limit = None;
+					self.maximum
+				} else {
+					self.limit = Some((relaxed, at));
+					relaxed
+				}
+			}
+			None => self.maximum,
+		};
+		let remb_target = self.target.min(ceiling);
+		// Fraction lost is /256. Take `min(remb_ceiling, loss_reduced)` instead of stacking
+		// REMB and loss multiplicatively, and apply a 2 s cooldown between moderate loss cuts
+		// so a single transient packet burst does not double-cut or oscillate bitrate.
+		let mut target = remb_target;
+		if let Some(loss_val) = loss.filter(|loss| *loss >= 13) {
+			let severe = loss_val >= 51;
+			let cooldown_elapsed = self
+				.last_loss_cut
+				.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(2));
+			if severe || cooldown_elapsed {
+				let loss_reduced = self.target.saturating_mul(4) / 5;
+				target = remb_target.min(loss_reduced);
+				self.last_loss_cut = Some(now);
+			}
 			self.last_congestion = now;
-		} else if target < self.target {
+		} else if remb_target < self.target.saturating_mul(19) / 20 {
+			// Only treat a material (>5%) REMB drop as congestion; ignore minor jitter.
 			self.last_congestion = now;
 		} else if (loss.is_some_and(|loss| loss <= 5) || (loss.is_none() && estimate.is_some()))
 			&& now.duration_since(self.last_congestion) >= Duration::from_secs(2)
 		{
-			target = target
-				.saturating_add((target / 8).max(150_000))
-				.min(ceiling);
+			let step = if self.last_loss_cut.is_none() && self.limit.is_none() {
+				(target / 5).max(200_000)
+			} else {
+				(target / 8).max(150_000)
+			};
+			target = target.saturating_add(step).min(ceiling);
 		} else if loss.is_none()
 			&& estimate.is_none()
-			&& now.duration_since(self.last_congestion) >= Duration::from_secs(4)
+			&& now.duration_since(self.last_congestion) >= Duration::from_secs(3)
 		{
 			target = target
-				.saturating_add((target / 10).max(150_000))
+				.saturating_add((target / 8).max(150_000))
 				.min(ceiling);
 		}
 		target = target.clamp(floor, self.maximum);
@@ -258,19 +289,29 @@ impl History {
 		self.bytes += bytes;
 		self.packets.push_back(sent);
 	}
+	fn find_index(&self, seq: u16) -> Option<usize> {
+		let front = self.packets.front()?;
+		let first = u16::from_be_bytes([front.packet.header[2], front.packet.header[3]]);
+		let offset = usize::from(seq.wrapping_sub(first));
+		if let Some(sent) = self.packets.get(offset)
+			&& sent.packet.header[2..4] == seq.to_be_bytes()
+		{
+			return Some(offset);
+		}
+		self.packets
+			.iter()
+			.position(|sent| sent.packet.header[2..4] == seq.to_be_bytes())
+	}
 	/// A cache miss needs an IDR instead of resending media outside the repair window.
 	pub fn request(&mut self, sequences: &[u16], now: Instant) -> bool {
 		self.expire(now);
 		let mut missing = false;
 		for &seq in sequences.iter().take(128) {
-			let Some(sent) = self
-				.packets
-				.iter()
-				.find(|sent| sent.packet.header[2..4] == seq.to_be_bytes())
-			else {
+			let Some(index) = self.find_index(seq) else {
 				missing = true;
 				continue;
 			};
+			let sent = &self.packets[index];
 			if sent.retries >= 2 {
 				missing = true;
 				continue;
@@ -297,13 +338,10 @@ impl History {
 		// Drain stale requests in this bounded pass, rather than charging an MTU
 		// of repair budget for each one and blocking newer useful retransmissions.
 		while let Some(seq) = self.pending.pop_front() {
-			let Some(sent) = self
-				.packets
-				.iter_mut()
-				.find(|sent| sent.packet.header[2..4] == seq.to_be_bytes())
-			else {
+			let Some(index) = self.find_index(seq) else {
 				continue;
 			};
+			let sent = &mut self.packets[index];
 			if sent.retries >= 2 {
 				continue;
 			}
@@ -526,5 +564,61 @@ mod tests {
 				.unwrap(),
 			original
 		);
+	}
+	#[test]
+	fn rate_control_avoids_double_penalty_applies_hysteresis_and_recovers_smoothly() {
+		let start = Instant::now();
+		let mut rate = Rate::new(16_000_000, start);
+		assert_eq!(rate.target, 6_000_000);
+
+		// Simultaneous REMB (4_000_000 -> 3_600_000 ceiling) and >=5% loss (6_000_000 * 4/5 = 4_800_000)
+		// must take min(3_600_000, 4_800_000) = 3_600_000 instead of 0.8 * 3_600_000 = 2_880_000.
+		rate.observe(Some(20), Some(4_000_000));
+		assert_eq!(rate.tick(start + Duration::from_secs(1)), Some(3_600_000));
+
+		// Lingering moderate loss on the immediately following 1 s tick is absorbed by the 2 s
+		// cooldown so a single packet burst does not double-cut bitrate.
+		rate.observe(Some(15), None);
+		assert_eq!(rate.tick(start + Duration::from_secs(2)), None);
+		assert_eq!(rate.target, 3_600_000);
+
+		// Healthy feedback recovers smoothly after 2 s without congestion, staying within REMB ceiling.
+		for sec in 3..=6u64 {
+			rate.observe(Some(0), Some(6_000_000));
+			let _ = rate.tick(start + Duration::from_secs(sec));
+		}
+		assert!(rate.target > 3_600_000 && rate.target <= 5_400_000);
+
+		// After REMB goes silent for >5 s, the stale ceiling relaxes smoothly (+25%/s) toward max
+		// rather than snapping straight to 16_000_000.
+		let before_relax = rate.target;
+		for sec in 7..=14u64 {
+			let _ = rate.tick(start + Duration::from_secs(sec));
+		}
+		assert!(rate.target > before_relax && rate.target < 16_000_000);
+		for sec in 15..=30u64 {
+			let _ = rate.tick(start + Duration::from_secs(sec));
+		}
+		assert_eq!(rate.target, 16_000_000);
+
+		// History O(1) lookup handles u16 sequence wraparound cleanly.
+		let mut history = History::default();
+		for seq in [65_534u16, 65_535, 0, 1] {
+			let mut header = [0u8; RTP_HEADER];
+			header[2..4].copy_from_slice(&seq.to_be_bytes());
+			history.remember(
+				Packet {
+					header,
+					payload: vec![seq as u8],
+				},
+				start,
+			);
+		}
+		assert!(!history.request(&[65_535, 0], start));
+		let mut rtx_seq = 10u16;
+		let first = history.repair(99, &mut rtx_seq, start).unwrap();
+		assert_eq!(&first.payload[..2], &65_535u16.to_be_bytes());
+		let second = history.repair(99, &mut rtx_seq, start).unwrap();
+		assert_eq!(&second.payload[..2], &0u16.to_be_bytes());
 	}
 }

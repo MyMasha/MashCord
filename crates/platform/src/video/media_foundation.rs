@@ -7,7 +7,7 @@ use std::{
 	io::{Read, Seek, SeekFrom},
 	marker::PhantomData,
 	rc::Rc,
-	sync::{Arc, Mutex},
+	sync::{Arc, Mutex, Weak},
 };
 use windows::{
 	Win32::{
@@ -15,8 +15,14 @@ use windows::{
 		Graphics::{
 			Direct3D::D3D_DRIVER_TYPE_HARDWARE,
 			Direct3D11::{
-				D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
-				ID3D11Device, ID3D11Multithread,
+				D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+				D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+				D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+				ID3D11Multithread, ID3D11Texture2D,
+			},
+			Dxgi::{
+				Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+				DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
 			},
 		},
 		Media::MediaFoundation::*,
@@ -36,27 +42,140 @@ const ALL: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
 const UNSUPPORTED: &str = "This video format or codec is not supported by Windows.";
 const INVALID: &str = "The video could not be decoded safely.";
 
-use super::{Color, Info, Layout, MAX_FRAME_BYTES, Picture, ReadSeek, Sample};
+use super::{
+	BufferPool, Color, Info, Layout, MAX_FRAME_BYTES, Matrix, Picture, ReadSeek, Sample, pack_plane,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+	Nv12,
+	Rgb32,
+}
+
+struct StagingSurface {
+	texture: ID3D11Texture2D,
+	width: u32,
+	height: u32,
+}
+
+/// Process-wide multithread-protected D3D11 video device and DXGI device manager shared across
+/// active Media Foundation decoders. Cached weakly so the COM objects release as soon as the
+/// last active decoder drops (before `MFShutdown` / `CoUninitialize`).
+pub(super) struct SharedD3d11 {
+	pub(super) device: ID3D11Device,
+	pub(super) manager: IMFDXGIDeviceManager,
+}
+
+// SAFETY: `ID3D11Device` is created with `ID3D11Multithread::SetMultithreadProtected(true)` and
+// `IMFDXGIDeviceManager` is documented by Media Foundation as free-threaded across MTA threads.
+unsafe impl Send for SharedD3d11 {}
+// SAFETY: Same synchronization contract as `Send`: concurrent method calls across MTA decoder
+// threads are serialized internally by D3D11 multithread protection and `IMFDXGIDeviceManager`.
+unsafe impl Sync for SharedD3d11 {}
+
+static SHARED_D3D11: Mutex<Weak<SharedD3d11>> = Mutex::new(Weak::new());
+
+/// Returns whether `code` indicates D3D11 device loss requiring device recreation.
+pub(super) fn is_device_lost(code: HRESULT) -> bool {
+	code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET
+}
+
+/// Removes `failed` from the process-wide cache if it is still the cached instance, so the next
+/// decoder recreates a clean D3D11 device after `DXGI_ERROR_DEVICE_REMOVED` / `RESET`.
+pub(super) fn invalidate_shared_d3d11(failed: &Arc<SharedD3d11>) {
+	let mut slot = SHARED_D3D11
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner());
+	if slot
+		.upgrade()
+		.is_some_and(|current| Arc::ptr_eq(&current, failed))
+	{
+		*slot = Weak::new();
+	}
+}
+
+/// Returns the shared process-wide D3D11 video device and DXGI device manager, creating one if
+/// none is alive or if the cached device was removed/reset.
+///
+/// # Safety
+/// Must be called on a thread that has initialized COM (`COINIT_MULTITHREADED`) and Media
+/// Foundation (`Runtime::open`), and the returned `Arc` must be dropped before `Runtime` drops.
+pub(super) unsafe fn shared_dxgi_manager() -> Option<Arc<SharedD3d11>> {
+	let mut slot = SHARED_D3D11
+		.lock()
+		.unwrap_or_else(|poison| poison.into_inner());
+	if let Some(existing) = slot.upgrade() {
+		// SAFETY: `existing.device` is live for the duration of the strong Arc.
+		if unsafe { existing.device.GetDeviceRemovedReason() }.is_ok() {
+			return Some(existing);
+		}
+		*slot = Weak::new();
+	}
+	// SAFETY: Caller upholds COM/MF initialization on this thread.
+	let (device, manager) = unsafe { dxgi_manager() }?;
+	let shared = Arc::new(SharedD3d11 { device, manager });
+	*slot = Arc::downgrade(&shared);
+	Some(shared)
+}
+
+/// Extracts YCbCr colorimetry attributes from a Media Foundation video media type.
+///
+/// # Safety
+/// `media` must be a valid Media Foundation media type on a thread with MF initialized.
+pub(super) unsafe fn color_from_media_type(
+	media: &IMFMediaType,
+	fallback: Option<Color>,
+	height: u32,
+) -> Color {
+	// SAFETY: Reading optional integer attributes from a live IMFMediaType.
+	unsafe {
+		let full_range = match media.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok() {
+			Some(range) => range == MFNominalRange_0_255.0 as u32,
+			None => fallback.is_some_and(|color| color.full_range),
+		};
+		let matrix = match media.GetUINT32(&MF_MT_YUV_MATRIX).ok() {
+			Some(v) if v == MFVideoTransferMatrix_BT709.0 as u32 => Some(Matrix::Bt709),
+			Some(v) if v == MFVideoTransferMatrix_BT601.0 as u32 => Some(Matrix::Bt601),
+			Some(v)
+				if v == MFVideoTransferMatrix_BT2020_10.0 as u32
+					|| v == MFVideoTransferMatrix_BT2020_12.0 as u32 =>
+			{
+				Some(Matrix::Bt2020)
+			}
+			Some(v) if v == MFVideoTransferMatrix_SMPTE240M.0 as u32 => Some(Matrix::Smpte240m),
+			_ => fallback.map(|color| color.matrix),
+		};
+		match matrix {
+			Some(matrix) => Color { matrix, full_range },
+			None => Color::untagged(height, full_range),
+		}
+	}
+}
 
 // Keep the reader and byte stream ahead of Runtime: COM objects must be released
 // before MFShutdown/CoUninitialize. Rc also makes this actor thread-affine.
 pub struct Decoder {
 	reader: IMFSourceReader,
 	_stream: IMFByteStream,
-	_manager: Option<IMFDXGIDeviceManager>,
-	_device: Option<ID3D11Device>,
+	staging: Option<StagingSurface>,
+	context: Option<ID3D11DeviceContext>,
+	shared_d3d: Option<Arc<SharedD3d11>>,
 	_runtime: Runtime,
+	pool: BufferPool,
 	info: Info,
 	video_index: u32,
 	audio_index: Option<u32>,
 	video_done: bool,
 	audio_done: bool,
+	format: OutputFormat,
+	color: Color,
 	width: u32,
 	height: u32,
 	stride: i32,
 	buffer_height: u32,
 	crop: (u32, u32),
 	rotation: u32,
+	staging_failed: bool,
 }
 
 /// A negotiated reader before the decoder takes ownership.
@@ -66,8 +185,12 @@ struct Parts {
 	info: Info,
 	video_index: u32,
 	audio_index: Option<u32>,
+	format: OutputFormat,
+	color: Color,
 	width: u32,
 	height: u32,
+	buffer_height: u32,
+	crop: (u32, u32),
 	stride: i32,
 	rotation: u32,
 }
@@ -129,7 +252,15 @@ impl Drop for Runtime {
 }
 
 impl Decoder {
-	pub fn open(mut source: Box<dyn ReadSeek>) -> Result<Self, &'static str> {
+	pub fn open(source: Box<dyn ReadSeek>) -> Result<Self, &'static str> {
+		Self::with_pool(source, BufferPool::default())
+	}
+
+	/// Opens an attachment decoder whose decoded video frames reuse allocations from `pool`.
+	pub fn with_pool(
+		mut source: Box<dyn ReadSeek>,
+		pool: BufferPool,
+	) -> Result<Self, &'static str> {
 		let length = source.seek(SeekFrom::End(0)).map_err(|_| INVALID)?;
 		source.seek(SeekFrom::Start(0)).map_err(|_| INVALID)?;
 		let mut header = [0_u8; 8];
@@ -154,8 +285,9 @@ impl Decoder {
 		.into();
 		// DXVA first when a video-capable GPU device exists; the software reader is the
 		// fallback for anything the accelerated reader rejects.
-		// SAFETY: COM calls on the thread that initialized the runtime.
-		let mut hardware = unsafe { dxgi_manager() };
+		// SAFETY: COM/MF calls on the thread that initialized `runtime`; `hardware` drops before
+		// `runtime` on every exit path.
+		let mut hardware = unsafe { shared_dxgi_manager() };
 		let mut error = UNSUPPORTED;
 		for accelerated in [true, false] {
 			if accelerated && hardware.is_none() {
@@ -166,36 +298,48 @@ impl Decoder {
 			let manager = hardware
 				.as_ref()
 				.filter(|_| accelerated)
-				.map(|(_, manager)| manager);
+				.map(|shared| &shared.manager);
 			match Self::configure(&stream, manager) {
 				Ok(parts) => {
-					let (device, manager) = match (accelerated, hardware.take()) {
-						(true, Some((device, manager))) => (Some(device), Some(manager)),
-						_ => (None, None),
-					};
+					let shared_d3d = if accelerated { hardware.take() } else { None };
+					// SAFETY: `device` is alive and multithread-protected for this runtime.
+					let context = shared_d3d
+						.as_ref()
+						.and_then(|shared| unsafe { shared.device.GetImmediateContext().ok() });
 					return Ok(Self {
 						reader: parts.reader,
 						_stream: parts.stream,
-						_manager: manager,
-						_device: device,
+						staging: None,
+						context,
+						shared_d3d,
 						_runtime: runtime,
+						pool,
 						info: parts.info,
 						video_index: parts.video_index,
 						audio_index: parts.audio_index,
 						video_done: false,
 						audio_done: parts.audio_index.is_none(),
+						format: parts.format,
+						color: parts.color,
 						width: parts.width,
 						height: parts.height,
 						stride: parts.stride,
-						buffer_height: parts.height,
-						crop: (0, 0),
+						buffer_height: parts.buffer_height,
+						crop: parts.crop,
 						rotation: parts.rotation,
+						staging_failed: false,
 					});
 				}
 				Err(failure) => error = failure,
 			}
 		}
+		drop(hardware);
 		Err(error)
+	}
+
+	/// Returns the bounded buffer pool used for decoded video frames.
+	pub fn pool(&self) -> &BufferPool {
+		&self.pool
 	}
 
 	fn configure(
@@ -231,12 +375,13 @@ impl Decoder {
 				.GetNativeMediaType(VIDEO, 0)
 				.map_err(|_| UNSUPPORTED)?;
 			let source_size = native.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|_| INVALID)?;
-			let (width, height) =
-				super::playback_dimensions((source_size >> 32) as u32, source_size as u32)?;
+			let (source_width, source_height) = ((source_size >> 32) as u32, source_size as u32);
+			let (width, height) = super::playback_dimensions(source_width, source_height)?;
 			let rotation = native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0);
 			if !matches!(rotation, 0 | 90 | 180 | 270) {
 				return Err(UNSUPPORTED);
 			}
+			let native_color = color_from_media_type(&native, None, height);
 			let mut video_index = None;
 			let mut audio_index = None;
 			for index in 0..32 {
@@ -256,48 +401,77 @@ impl Decoder {
 				}
 			}
 			let video_index = video_index.ok_or(UNSUPPORTED)?;
-			let video = MFCreateMediaType().map_err(|_| INVALID)?;
-			video
-				.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-				.map_err(|_| INVALID)?;
-			video
-				.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-				.map_err(|_| INVALID)?;
-			video
-				.SetUINT64(
-					&MF_MT_FRAME_SIZE,
-					(u64::from(width) << 32) | u64::from(height),
-				)
-				.map_err(|_| INVALID)?;
-			reader
-				.SetCurrentMediaType(VIDEO, None, &video)
-				.map_err(|_| UNSUPPORTED)?;
+			// Prefer planar NV12 so colour conversion and rotation run on the GPU with 2.67x
+			// less readback bandwidth; fall back to RGB32 only when NV12 is rejected.
+			let scaling = (width, height) != (source_width, source_height);
+			let format = {
+				let nv12 = MFCreateMediaType().map_err(|_| INVALID)?;
+				nv12.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+					.map_err(|_| INVALID)?;
+				nv12.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+					.map_err(|_| INVALID)?;
+				if scaling {
+					nv12.SetUINT64(
+						&MF_MT_FRAME_SIZE,
+						(u64::from(width) << 32) | u64::from(height),
+					)
+					.map_err(|_| INVALID)?;
+				}
+				if reader.SetCurrentMediaType(VIDEO, None, &nv12).is_ok() {
+					OutputFormat::Nv12
+				} else {
+					let rgb32 = MFCreateMediaType().map_err(|_| INVALID)?;
+					rgb32
+						.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+						.map_err(|_| INVALID)?;
+					rgb32
+						.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+						.map_err(|_| INVALID)?;
+					rgb32
+						.SetUINT64(
+							&MF_MT_FRAME_SIZE,
+							(u64::from(width) << 32) | u64::from(height),
+						)
+						.map_err(|_| INVALID)?;
+					reader
+						.SetCurrentMediaType(VIDEO, None, &rgb32)
+						.map_err(|_| UNSUPPORTED)?;
+					OutputFormat::Rgb32
+				}
+			};
 			if rotation != 0 {
-				// Apply track rotation once in rgba_frame, without the GPU processor also
-				// correcting it. If its control is unavailable, use the software reader.
+				// Keep planes in coded orientation so GPU/fallback rotation applies track rotation
+				// exactly once without the MF video processor also rotating the pixels.
 				let extended = reader
 					.cast::<IMFSourceReaderEx>()
 					.map_err(|_| UNSUPPORTED)?;
-				let mut configured = false;
+				let mut disabled_processor_rotation = false;
+				let mut saw_non_decoder = false;
 				for index in 0..8 {
+					let mut category = GUID::zeroed();
 					let mut transform = None;
 					if extended
-						.GetTransformForStream(VIDEO, index, None, &mut transform)
+						.GetTransformForStream(VIDEO, index, Some(&mut category), &mut transform)
 						.is_err()
 					{
 						break;
 					}
-					if let Some(transform) = transform
-						&& let Ok(control) = transform.cast::<IMFVideoProcessorControl>()
-					{
-						control
-							.SetRotation(ROTATION_NONE)
-							.map_err(|_| UNSUPPORTED)?;
-						configured = true;
-						break;
+					if let Some(transform) = transform {
+						if let Ok(control) = transform.cast::<IMFVideoProcessorControl>() {
+							control
+								.SetRotation(ROTATION_NONE)
+								.map_err(|_| UNSUPPORTED)?;
+							disabled_processor_rotation = true;
+							break;
+						}
+						if category != MFT_CATEGORY_VIDEO_DECODER {
+							saw_non_decoder = true;
+						}
 					}
 				}
-				if !configured {
+				if !disabled_processor_rotation
+					&& (format == OutputFormat::Rgb32 || saw_non_decoder)
+				{
 					return Err(UNSUPPORTED);
 				}
 			}
@@ -305,15 +479,21 @@ impl Decoder {
 				.SetStreamSelection(video_index, true)
 				.map_err(|_| INVALID)?;
 			let video = reader.GetCurrentMediaType(VIDEO).map_err(|_| INVALID)?;
-			if dimensions(&video)? != (width, height) {
+			let expected_subtype = match format {
+				OutputFormat::Nv12 => MFVideoFormat_NV12,
+				OutputFormat::Rgb32 => MFVideoFormat_RGB32,
+			};
+			if video.GetGUID(&MF_MT_SUBTYPE).map_err(|_| INVALID)? != expected_subtype {
 				return Err(INVALID);
 			}
+			let (buffer_width, buffer_height, crop) = output_aperture(&video, width, height)?;
 			let stride = video
 				.GetUINT32(&MF_MT_DEFAULT_STRIDE)
 				.map(|x| x as i32)
-				.or_else(|_| MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, width))
+				.or_else(|_| MFGetStrideForBitmapInfoHeader(expected_subtype.data1, buffer_width))
 				.map_err(|_| INVALID)?;
-			validate_stride(width, height, stride)?;
+			validate_stride(format, buffer_width, buffer_height, stride)?;
+			let color = color_from_media_type(&video, Some(native_color), height);
 			let mut sample_rate = 0;
 			let mut channels = 0;
 			if let Some(index) = audio_index {
@@ -385,8 +565,12 @@ impl Decoder {
 				},
 				video_index,
 				audio_index,
+				format,
+				color,
 				width,
 				height,
+				buffer_height,
+				crop,
 				stride,
 				rotation,
 			})
@@ -462,32 +646,34 @@ impl Decoder {
 			if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
 				// Decoders commonly finish negotiating their output on the first
 				// sample. Accept that notification only when our bounded layout holds.
+				// SAFETY: Reading negotiated media type attributes on the decoder actor thread.
 				unsafe {
 					let media = self
 						.reader
 						.GetCurrentMediaType(index)
 						.map_err(|_| INVALID)?;
 					if index == self.video_index {
-						if media.GetGUID(&MF_MT_SUBTYPE).map_err(|_| INVALID)?
-							!= MFVideoFormat_RGB32
-						{
+						let expected_subtype = match self.format {
+							OutputFormat::Nv12 => MFVideoFormat_NV12,
+							OutputFormat::Rgb32 => MFVideoFormat_RGB32,
+						};
+						if media.GetGUID(&MF_MT_SUBTYPE).map_err(|_| INVALID)? != expected_subtype {
 							return Err(INVALID);
 						}
 						let (buffer_width, buffer_height, crop) =
 							output_aperture(&media, self.width, self.height)?;
 						self.buffer_height = buffer_height;
 						self.crop = crop;
+						self.staging_failed = false;
 						self.stride = media
 							.GetUINT32(&MF_MT_DEFAULT_STRIDE)
 							.map(|x| x as i32)
 							.or_else(|_| {
-								MFGetStrideForBitmapInfoHeader(
-									MFVideoFormat_RGB32.data1,
-									buffer_width,
-								)
+								MFGetStrideForBitmapInfoHeader(expected_subtype.data1, buffer_width)
 							})
 							.map_err(|_| INVALID)?;
-						validate_stride(buffer_width, buffer_height, self.stride)?;
+						validate_stride(self.format, buffer_width, buffer_height, self.stride)?;
+						self.color = color_from_media_type(&media, Some(self.color), self.height);
 					} else if Some(index) == self.audio_index
 						&& (media.GetGUID(&MF_MT_SUBTYPE).map_err(|_| INVALID)?
 							!= MFAudioFormat_Float
@@ -518,19 +704,8 @@ impl Decoder {
 				return Err(INVALID);
 			}
 			if index == self.video_index {
-				// The RGB32 reader already converted colour and applied rotation.
-				let rgba = self.video_frame(&sample)?;
-				return Ok(Some(Sample::Video {
-					pts,
-					picture: Picture {
-						width: self.info.width,
-						height: self.info.height,
-						layout: Layout::Rgba,
-						color: Color::WEBRTC,
-						rotation: 0,
-						data: rgba,
-					},
-				}));
+				let picture = self.video_picture(&sample)?;
+				return Ok(Some(Sample::Video { pts, picture }));
 			}
 			if Some(index) == self.audio_index {
 				let bytes = sample_bytes(&sample, MAX_BYTES)?;
@@ -565,9 +740,271 @@ impl Decoder {
 		Err(INVALID)
 	}
 
-	fn video_frame(&self, sample: &IMFSample) -> Result<Vec<u8>, &'static str> {
+	fn video_picture(&mut self, sample: &IMFSample) -> Result<Picture, &'static str> {
+		match self.format {
+			OutputFormat::Nv12 => {
+				if let Some(Ok(picture)) = self.nv12_from_dxgi(sample) {
+					return Ok(picture);
+				}
+				self.nv12_from_sample(sample)
+			}
+			OutputFormat::Rgb32 => {
+				let rgba = self.rgb32_from_sample(sample)?;
+				let picture = Picture {
+					width: self.info.width,
+					height: self.info.height,
+					layout: Layout::Rgba,
+					color: Color::WEBRTC,
+					rotation: 0,
+					data: rgba,
+				};
+				picture.is_valid().then_some(picture).ok_or(INVALID)
+			}
+		}
+	}
+
+	/// Reads a DXVA `IMFDXGIBuffer` NV12 surface through one persistent D3D11 staging texture,
+	/// avoiding per-frame staging allocation inside MF's `Lock2DSize` / `ConvertToContiguousBuffer`.
+	fn nv12_from_dxgi(&mut self, sample: &IMFSample) -> Option<Result<Picture, &'static str>> {
+		if self.staging_failed {
+			return None;
+		}
+		let (shared, context) = (self.shared_d3d.as_ref()?, self.context.as_ref()?);
+		// SAFETY: All COM/D3D11 operations run on this single decoder actor thread; `Map` is
+		// paired with `Unmap` before returning and mapped slice bounds are checked against
+		// `MAX_FRAME_BYTES` and `desc` dimensions.
+		unsafe {
+			let buffer = sample.GetBufferByIndex(0).ok()?;
+			let dxgi = buffer.cast::<IMFDXGIBuffer>().ok()?;
+			let mut raw = std::ptr::null_mut();
+			dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
+			if raw.is_null() {
+				return None;
+			}
+			let source = ID3D11Texture2D::from_raw(raw);
+			let subresource = dxgi.GetSubresourceIndex().ok()?;
+			let mut desc = D3D11_TEXTURE2D_DESC::default();
+			source.GetDesc(&mut desc);
+			if desc.Format != DXGI_FORMAT_NV12
+				|| desc.Width < self.width.saturating_add(self.crop.0)
+				|| desc.Height < self.height.saturating_add(self.crop.1)
+			{
+				return None;
+			}
+			let need_new = self
+				.staging
+				.as_ref()
+				.is_none_or(|s| s.width != desc.Width || s.height != desc.Height);
+			if need_new {
+				let staging_desc = D3D11_TEXTURE2D_DESC {
+					Width: desc.Width,
+					Height: desc.Height,
+					MipLevels: 1,
+					ArraySize: 1,
+					Format: DXGI_FORMAT_NV12,
+					SampleDesc: DXGI_SAMPLE_DESC {
+						Count: 1,
+						Quality: 0,
+					},
+					Usage: D3D11_USAGE_STAGING,
+					BindFlags: 0,
+					CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+					MiscFlags: 0,
+				};
+				let mut texture = None;
+				if let Err(err) =
+					shared
+						.device
+						.CreateTexture2D(&staging_desc, None, Some(&mut texture))
+				{
+					if is_device_lost(err.code()) || shared.device.GetDeviceRemovedReason().is_err()
+					{
+						invalidate_shared_d3d11(shared);
+					}
+					self.staging_failed = true;
+					return None;
+				}
+				self.staging = Some(StagingSurface {
+					texture: texture?,
+					width: desc.Width,
+					height: desc.Height,
+				});
+			}
+			let staging = self.staging.as_ref()?;
+			context.CopySubresourceRegion(&staging.texture, 0, 0, 0, 0, &source, subresource, None);
+			let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+			if let Err(err) = context.Map(&staging.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+			{
+				if is_device_lost(err.code()) || shared.device.GetDeviceRemovedReason().is_err() {
+					invalidate_shared_d3d11(shared);
+				}
+				return None;
+			}
+			let stride = mapped.RowPitch as usize;
+			let total = stride.checked_mul(desc.Height as usize).and_then(|luma| {
+				luma.checked_add(stride.checked_mul(desc.Height.div_ceil(2) as usize)?)
+			});
+			let result = if mapped.pData.is_null()
+				|| total.is_none_or(|bytes| bytes > MAX_FRAME_BYTES)
+			{
+				Err(INVALID)
+			} else {
+				let slice = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total.unwrap());
+				pack_nv12_picture(
+					slice,
+					desc.Height,
+					stride,
+					self.width,
+					self.height,
+					self.crop,
+					self.color,
+					self.rotation as u16,
+					&self.pool,
+				)
+			};
+			context.Unmap(&staging.texture, 0);
+			Some(result)
+		}
+	}
+
+	fn nv12_from_sample(&self, sample: &IMFSample) -> Result<Picture, &'static str> {
+		// SAFETY: Sample total length is bounded before locking; every Lock/Lock2D/Lock2DSize
+		// is balanced by Unlock/Unlock2D before returning, and all slice offsets/lengths are
+		// validated against reported buffer sizes.
+		unsafe {
+			if sample.GetTotalLength().map_err(|_| INVALID)? as usize > MAX_FRAME_BYTES {
+				return Err(INVALID);
+			}
+			let buffer = sample.ConvertToContiguousBuffer().map_err(|_| INVALID)?;
+			let dxgi_height = dxgi_texture_height(&buffer);
+			if let Ok(surface) = buffer.cast::<IMF2DBuffer2>() {
+				let mut top = std::ptr::null_mut();
+				let mut start = std::ptr::null_mut();
+				let mut stride = 0;
+				let mut length = 0;
+				surface
+					.Lock2DSize(
+						MF2DBuffer_LockFlags_Read,
+						&mut top,
+						&mut stride,
+						&mut start,
+						&mut length,
+					)
+					.map_err(|_| INVALID)?;
+				let result = (|| {
+					if start.is_null()
+						|| top.is_null() || stride <= 0
+						|| length as usize > MAX_FRAME_BYTES
+					{
+						return Err(INVALID);
+					}
+					let pitch = stride as usize;
+					let top_offset = (top as usize).checked_sub(start as usize).ok_or(INVALID)?;
+					let avail = (length as usize).checked_sub(top_offset).ok_or(INVALID)?;
+					let plane_height =
+						choose_nv12_plane_height(self.buffer_height, dxgi_height, pitch, avail)?;
+					validate_stride(
+						OutputFormat::Nv12,
+						self.width.saturating_add(self.crop.0),
+						plane_height,
+						stride,
+					)?;
+					let needed = nv12_surface_bytes(pitch, plane_height).ok_or(INVALID)?;
+					if needed > avail {
+						return Err(INVALID);
+					}
+					pack_nv12_picture(
+						std::slice::from_raw_parts(top, needed),
+						plane_height,
+						pitch,
+						self.width,
+						self.height,
+						self.crop,
+						self.color,
+						self.rotation as u16,
+						&self.pool,
+					)
+				})();
+				surface.Unlock2D().map_err(|_| INVALID)?;
+				return result;
+			}
+			if let Ok(surface) = buffer.cast::<IMF2DBuffer>() {
+				let mut top = std::ptr::null_mut();
+				let mut stride = 0;
+				surface.Lock2D(&mut top, &mut stride).map_err(|_| INVALID)?;
+				let result = (|| {
+					if top.is_null() || stride <= 0 {
+						return Err(INVALID);
+					}
+					let plane_height = dxgi_height
+						.filter(|h| *h >= self.buffer_height)
+						.unwrap_or(self.buffer_height);
+					let pitch = validate_stride(
+						OutputFormat::Nv12,
+						self.width.saturating_add(self.crop.0),
+						plane_height,
+						stride,
+					)?;
+					let needed = nv12_surface_bytes(pitch, plane_height).ok_or(INVALID)?;
+					if needed > MAX_FRAME_BYTES {
+						return Err(INVALID);
+					}
+					pack_nv12_picture(
+						std::slice::from_raw_parts(top, needed),
+						plane_height,
+						pitch,
+						self.width,
+						self.height,
+						self.crop,
+						self.color,
+						self.rotation as u16,
+						&self.pool,
+					)
+				})();
+				surface.Unlock2D().map_err(|_| INVALID)?;
+				return result;
+			}
+			let mut data = std::ptr::null_mut();
+			let mut capacity = 0;
+			let mut length = 0;
+			buffer
+				.Lock(&mut data, Some(&mut capacity), Some(&mut length))
+				.map_err(|_| INVALID)?;
+			let result = (|| {
+				if length > capacity
+					|| length as usize > MAX_FRAME_BYTES
+					|| (length != 0 && data.is_null())
+					|| self.stride <= 0
+				{
+					return Err(INVALID);
+				}
+				let pitch = self.stride as usize;
+				let plane_height = choose_nv12_plane_height(
+					self.buffer_height,
+					dxgi_height,
+					pitch,
+					length as usize,
+				)?;
+				pack_nv12_picture(
+					std::slice::from_raw_parts(data, length as usize),
+					plane_height,
+					pitch,
+					self.width,
+					self.height,
+					self.crop,
+					self.color,
+					self.rotation as u16,
+					&self.pool,
+				)
+			})();
+			buffer.Unlock().map_err(|_| INVALID)?;
+			result
+		}
+	}
+
+	fn rgb32_from_sample(&self, sample: &IMFSample) -> Result<Vec<u8>, &'static str> {
 		let convert = |bytes: &[u8], stride| {
-			rgba_frame(
+			rgba_frame_into(
 				bytes,
 				self.width,
 				self.height,
@@ -575,11 +1012,12 @@ impl Decoder {
 				self.rotation,
 				self.buffer_height,
 				self.crop,
+				&self.pool,
 			)
 		};
 		// The media type's default stride describes a linear buffer, not necessarily the
 		// GPU surface. Read the actual top scanline/pitch so DXVA cannot flip the picture.
-		// SAFETY: Lock2DSize supplies the accessible allocation; validate every offset and
+		// SAFETY: Lock2DSize / Lock supplies the accessible allocation; validate every offset and
 		// length before borrowing it, then release the read-only lock after conversion.
 		unsafe {
 			if sample.GetTotalLength().map_err(|_| INVALID)? as usize > MAX_FRAME_BYTES {
@@ -604,8 +1042,12 @@ impl Decoder {
 					if start.is_null() || top.is_null() || length as usize > MAX_FRAME_BYTES {
 						return Err(INVALID);
 					}
-					let pitch =
-						validate_stride(self.width + self.crop.0, self.buffer_height, stride)?;
+					let pitch = validate_stride(
+						OutputFormat::Rgb32,
+						self.width.saturating_add(self.crop.0),
+						self.buffer_height,
+						stride,
+					)?;
 					let top_offset = (top as usize).checked_sub(start as usize).ok_or(INVALID)?;
 					let bottom_up_offset = if stride < 0 {
 						pitch * (self.buffer_height as usize - 1)
@@ -625,25 +1067,182 @@ impl Decoder {
 				surface.Unlock2D().map_err(|_| INVALID)?;
 				return result;
 			}
+			let mut data = std::ptr::null_mut();
+			let mut capacity = 0;
+			let mut length = 0;
+			buffer
+				.Lock(&mut data, Some(&mut capacity), Some(&mut length))
+				.map_err(|_| INVALID)?;
+			let result = if length > capacity
+				|| length as usize > MAX_FRAME_BYTES
+				|| (length != 0 && data.is_null())
+			{
+				Err(INVALID)
+			} else {
+				convert(
+					std::slice::from_raw_parts(data, length as usize),
+					self.stride,
+				)
+			};
+			buffer.Unlock().map_err(|_| INVALID)?;
+			result
 		}
-		convert(&sample_bytes(sample, MAX_FRAME_BYTES)?, self.stride)
 	}
 }
 
-fn dimensions(media: &IMFMediaType) -> Result<(u32, u32), &'static str> {
-	// SAFETY: Reading an integer attribute from a live media type.
-	let size = unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE) }.map_err(|_| INVALID)?;
-	let (width, height) = ((size >> 32) as u32, size as u32);
-	super::check_dimensions(width, height)?;
-	Ok((width, height))
+/// Queries the backing `ID3D11Texture2D` height when `buffer` wraps a DXGI surface.
+///
+/// # Safety
+/// `buffer` must be a live Media Foundation buffer on a thread with COM/MF initialized.
+unsafe fn dxgi_texture_height(buffer: &IMFMediaBuffer) -> Option<u32> {
+	// SAFETY: Plain COM query on a live MF buffer.
+	unsafe {
+		let dxgi = buffer.cast::<IMFDXGIBuffer>().ok()?;
+		let mut raw = std::ptr::null_mut();
+		dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
+		if raw.is_null() {
+			return None;
+		}
+		let texture = ID3D11Texture2D::from_raw(raw);
+		let mut desc = D3D11_TEXTURE2D_DESC::default();
+		texture.GetDesc(&mut desc);
+		Some(desc.Height)
+	}
 }
 
-fn validate_stride(width: u32, height: u32, stride: i32) -> Result<usize, &'static str> {
-	let pitch = stride.unsigned_abs() as usize;
-	if pitch < width as usize * 4 || pitch > MAX_FRAME_BYTES / height as usize {
+fn nv12_surface_bytes(pitch: usize, height: u32) -> Option<usize> {
+	let luma = pitch.checked_mul(height as usize)?;
+	let chroma = pitch.checked_mul(height.div_ceil(2) as usize)?;
+	luma.checked_add(chroma)
+}
+
+fn choose_nv12_plane_height(
+	buffer_height: u32,
+	dxgi_height: Option<u32>,
+	pitch: usize,
+	avail: usize,
+) -> Result<u32, &'static str> {
+	if let Some(h) = dxgi_height
+		&& h >= buffer_height
+		&& nv12_surface_bytes(pitch, h).is_some_and(|bytes| bytes <= avail)
+	{
+		return Ok(h);
+	}
+	Ok(buffer_height)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_nv12_picture(
+	bytes: &[u8],
+	plane_height: u32,
+	stride: usize,
+	width: u32,
+	height: u32,
+	crop: (u32, u32),
+	color: Color,
+	rotation: u16,
+	pool: &BufferPool,
+) -> Result<Picture, &'static str> {
+	let (x0, y0) = (crop.0 as usize, crop.1 as usize);
+	let (w, h) = (width as usize, height as usize);
+	let bh = plane_height as usize;
+	let luma_len = stride.checked_mul(bh).ok_or(INVALID)?;
+	let chroma_len = stride.checked_mul(bh.div_ceil(2)).ok_or(INVALID)?;
+	let total = luma_len.checked_add(chroma_len).ok_or(INVALID)?;
+	if x0.checked_add(w).is_none_or(|end| end > stride)
+		|| y0.checked_add(h).is_none_or(|end| end > bh)
+		|| bytes.len() < total
+	{
 		return Err(INVALID);
 	}
-	Ok(pitch)
+	let (odd_x, odd_y) = (x0 % 2, y0 % 2);
+	if odd_x + odd_y > 0 {
+		let aligned = pack_nv12_picture(
+			bytes,
+			plane_height,
+			stride,
+			width + odd_x as u32,
+			height + odd_y as u32,
+			(crop.0 - odd_x as u32, crop.1 - odd_y as u32),
+			color,
+			0,
+			pool,
+		)?;
+		let (aligned_w, _, rgba) = aligned.to_rgba().ok_or(INVALID)?;
+		pool.recycle(aligned.data);
+		let mut trimmed = pool.take(w * h * 4);
+		for row in rgba
+			.chunks_exact(aligned_w as usize * 4)
+			.skip(odd_y)
+			.take(h)
+		{
+			trimmed.extend_from_slice(&row[odd_x * 4..][..w * 4]);
+		}
+		let picture = Picture {
+			width,
+			height,
+			layout: Layout::Rgba,
+			color,
+			rotation,
+			data: trimmed,
+		};
+		return picture.is_valid().then_some(picture).ok_or(INVALID);
+	}
+	let (luma, chroma) = bytes.split_at(luma_len);
+	let len = Layout::Nv12.len(width, height).ok_or(INVALID)?;
+	let mut data = pool.take(len);
+	pack_plane(&mut data, &luma[y0 * stride + x0..], stride, w, h)
+		.and_then(|()| {
+			pack_plane(
+				&mut data,
+				&chroma[(y0 / 2) * stride + x0..],
+				stride,
+				w.div_ceil(2) * 2,
+				h.div_ceil(2),
+			)
+		})
+		.ok_or(INVALID)?;
+	let picture = Picture {
+		width,
+		height,
+		layout: Layout::Nv12,
+		color,
+		rotation,
+		data,
+	};
+	picture.is_valid().then_some(picture).ok_or(INVALID)
+}
+
+fn validate_stride(
+	format: OutputFormat,
+	width: u32,
+	height: u32,
+	stride: i32,
+) -> Result<usize, &'static str> {
+	if height == 0 {
+		return Err(INVALID);
+	}
+	match format {
+		OutputFormat::Nv12 => {
+			if stride <= 0 {
+				return Err(INVALID);
+			}
+			let pitch = stride as usize;
+			let min_row = (width as usize).max(width.div_ceil(2) as usize * 2);
+			let total = nv12_surface_bytes(pitch, height).ok_or(INVALID)?;
+			if pitch < min_row || total > MAX_FRAME_BYTES {
+				return Err(INVALID);
+			}
+			Ok(pitch)
+		}
+		OutputFormat::Rgb32 => {
+			let pitch = stride.unsigned_abs() as usize;
+			if pitch < width as usize * 4 || pitch > MAX_FRAME_BYTES / height as usize {
+				return Err(INVALID);
+			}
+			Ok(pitch)
+		}
+	}
 }
 
 fn output_aperture(
@@ -651,13 +1250,14 @@ fn output_aperture(
 	width: u32,
 	height: u32,
 ) -> Result<(u32, u32, (u32, u32)), &'static str> {
+	// SAFETY: Reading frame size and optional aperture blobs from a live media type.
 	unsafe {
 		let size = media.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|_| INVALID)?;
 		let (bw, bh) = ((size >> 32) as u32, size as u32);
 		if bw < width
 			|| bh < height
-			|| bw > width.div_ceil(32) * 32
-			|| bh > height.div_ceil(32) * 32
+			|| bw > width.div_ceil(64) * 64
+			|| bh > height.div_ceil(64) * 64
 		{
 			return Err(INVALID);
 		}
@@ -691,7 +1291,8 @@ fn output_aperture(
 	}
 }
 
-fn rgba_frame(
+#[allow(clippy::too_many_arguments)]
+fn rgba_frame_into(
 	bytes: &[u8],
 	width: u32,
 	height: u32,
@@ -699,8 +1300,9 @@ fn rgba_frame(
 	rotation: u32,
 	buffer_height: u32,
 	crop: (u32, u32),
+	pool: &BufferPool,
 ) -> Result<Vec<u8>, &'static str> {
-	let pitch = validate_stride(width + crop.0, buffer_height, stride)?;
+	let pitch = validate_stride(OutputFormat::Rgb32, width + crop.0, buffer_height, stride)?;
 	if bytes.len() < pitch * buffer_height as usize || crop.1 + height > buffer_height {
 		return Err(INVALID);
 	}
@@ -710,7 +1312,8 @@ fn rgba_frame(
 	} else {
 		w
 	};
-	let mut rgba = vec![0; w * h * 4];
+	let mut rgba = pool.take(w * h * 4);
+	rgba.resize(w * h * 4, 0);
 	for y in 0..h {
 		let row = if stride < 0 {
 			buffer_height as usize - 1 - y - crop.1 as usize
@@ -735,6 +1338,28 @@ fn rgba_frame(
 		}
 	}
 	Ok(rgba)
+}
+
+#[cfg(test)]
+fn rgba_frame(
+	bytes: &[u8],
+	width: u32,
+	height: u32,
+	stride: i32,
+	rotation: u32,
+	buffer_height: u32,
+	crop: (u32, u32),
+) -> Result<Vec<u8>, &'static str> {
+	rgba_frame_into(
+		bytes,
+		width,
+		height,
+		stride,
+		rotation,
+		buffer_height,
+		crop,
+		&BufferPool::default(),
+	)
 }
 
 fn sample_bytes(sample: &IMFSample, max: usize) -> Result<Vec<u8>, &'static str> {
@@ -800,6 +1425,7 @@ impl ISequentialStream_Impl for ReadStream_Impl {
 			return E_FAIL;
 		}
 		let count = (self.length.saturating_sub(*position)).min(u64::from(cb)) as usize;
+		// SAFETY: `pv` is non-null and writable for at least `cb >= count` bytes per IStream::Read.
 		let bytes = unsafe { std::slice::from_raw_parts_mut(pv.cast::<u8>(), count) };
 		let mut read = 0;
 		while read < count {
@@ -814,6 +1440,7 @@ impl ISequentialStream_Impl for ReadStream_Impl {
 			}
 		}
 		*position += read as u64;
+		// SAFETY: Optional COM out-pointer `pcbread` is checked for null before writing.
 		unsafe {
 			if !pcbread.is_null() {
 				*pcbread = read as u32;
@@ -822,6 +1449,7 @@ impl ISequentialStream_Impl for ReadStream_Impl {
 		if read == cb as usize { S_OK } else { S_FALSE }
 	}
 	fn Write(&self, _: *const c_void, _: u32, written: *mut u32) -> HRESULT {
+		// SAFETY: Optional COM out-pointer `written` is checked for null before writing.
 		unsafe {
 			if !written.is_null() {
 				*written = 0;
@@ -852,6 +1480,7 @@ impl IStream_Impl for ReadStream_Impl {
 			return Err(E_INVALIDARG.into());
 		}
 		*position = next as u64;
+		// SAFETY: Optional COM out-pointer `new_position` is checked for null before writing.
 		unsafe {
 			if !new_position.is_null() {
 				*new_position = *position;
@@ -863,6 +1492,7 @@ impl IStream_Impl for ReadStream_Impl {
 		if stat.is_null() {
 			return Err(E_POINTER.into());
 		}
+		// SAFETY: `stat` is a non-null writable COM out-pointer per IStream::Stat.
 		unsafe {
 			stat.write(STATSTG {
 				r#type: STGTY_STREAM.0 as u32,
@@ -937,8 +1567,10 @@ mod tests {
 			for sample in [video, audio].into_iter().flatten() {
 				match sample {
 					Sample::Video { pts, picture } => {
+						assert_eq!(picture.layout, Layout::Nv12);
 						assert!(picture.is_valid());
-						assert!(picture.data.windows(4).any(|pixel| pixel[0] != pixel[1]));
+						let (_, _, rgba) = picture.to_rgba().unwrap();
+						assert!(rgba.windows(4).any(|pixel| pixel[0] != pixel[1]));
 						assert!(pts >= last_pts);
 						last_pts = pts;
 						videos += 1;
@@ -999,10 +1631,26 @@ mod tests {
 		let Some(Sample::Video { picture, .. }) = decoder.read_video().unwrap() else {
 			panic!("Missing portrait frame");
 		};
+		// Planes stay in coded orientation as NV12; the renderer or `to_rgba` turns them upright.
+		assert_eq!(picture.layout, Layout::Nv12);
 		assert_eq!(
-			(picture.width, picture.height, picture.data.len()),
-			(180, 320, 180 * 320 * 4)
+			(picture.width, picture.height, picture.rotation),
+			(320, 180, 90)
 		);
+		assert_eq!(picture.display_size(), (180, 320));
+		let (width, height, rgba) = picture.to_rgba().unwrap();
+		assert_eq!((width, height, rgba.len()), (180, 320, 180 * 320 * 4));
+		drop(decoder);
+
+		// Oversized wide fixture scales into bounded inline dimensions while keeping valid output.
+		let wide = include_bytes!("../../../../apps/desktop/tests/fixtures/video-wide.mov");
+		let mut decoder = Decoder::open(Box::new(std::io::Cursor::new(wide.as_slice()))).unwrap();
+		assert_eq!((decoder.info().width, decoder.info().height), (3840, 60));
+		let Some(Sample::Video { picture, .. }) = decoder.read_video().unwrap() else {
+			panic!("Missing wide frame");
+		};
+		assert_eq!((picture.width, picture.height), (3840, 60));
+		assert!(picture.is_valid());
 
 		{
 			let stream: IStream = ReadStream {

@@ -8,11 +8,13 @@ const MAX_PACKETS: u64 = 1024;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PAYLOAD: usize = 4096;
 const REPAIR_AGE: Duration = Duration::from_millis(120);
-const MAX_REPAIR_AGE: Duration = Duration::from_millis(400);
+const MAX_REPAIR_AGE: Duration = Duration::from_millis(240);
 const REPAIR_HEADROOM: Duration = Duration::from_millis(40);
 const HISTORY_AGE: Duration = Duration::from_secs(1);
 const REORDER_GRACE: Duration = Duration::from_millis(10);
 const RETRY: Duration = Duration::from_millis(40);
+const MIN_RETRY: Duration = Duration::from_millis(25);
+const MAX_RETRY: Duration = Duration::from_millis(120);
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_REQUESTS: usize = 64;
 
@@ -39,6 +41,7 @@ pub(super) struct Window {
 	// resurrecting discarded pictures. Both item count and lifetime are bounded.
 	expired: VecDeque<(u64, Missing)>,
 	repair_age: Option<Duration>,
+	response_ewma: Option<Duration>,
 	bytes: usize,
 	next_feedback: Option<Instant>,
 	pub repaired: u64,
@@ -51,6 +54,10 @@ impl Window {
 	pub fn budget_ms(&self) -> u64 {
 		self.repair_age.unwrap_or(REPAIR_AGE).as_millis() as u64
 	}
+	fn retry_interval(&self) -> Duration {
+		self.response_ewma
+			.map_or(RETRY, |rtt| rtt.clamp(MIN_RETRY, MAX_RETRY))
+	}
 	fn prune_history(&mut self, now: Instant) {
 		self.expired
 			.retain(|(_, missing)| now.saturating_duration_since(missing.since) < HISTORY_AGE);
@@ -61,12 +68,42 @@ impl Window {
 		};
 		// This is an observed response to a requested hole, not a proven network RTT:
 		// natural reordering and retransmission retries can also fill that hole.
-		self.response_ms = self
-			.response_ms
-			.max(now.saturating_duration_since(requested).as_millis() as u64);
+		let response = now.saturating_duration_since(requested);
+		self.response_ms = self.response_ms.max(response.as_millis() as u64);
+		let next_response = match self.response_ewma {
+			None => response,
+			Some(prev) if response >= prev => response,
+			Some(prev) => Duration::from_micros(
+				((prev.as_micros() * 3 + response.as_micros()) / 4).min(u128::from(u64::MAX))
+					as u64,
+			),
+		};
+		self.response_ewma = Some(next_response.min(MAX_REPAIR_AGE));
 		let budget = (now.saturating_duration_since(missing.since) + REPAIR_HEADROOM)
 			.clamp(REPAIR_AGE, MAX_REPAIR_AGE);
-		self.repair_age = Some(self.repair_age.unwrap_or(REPAIR_AGE).max(budget));
+		let next_budget = match self.repair_age {
+			None => budget,
+			Some(prev) if budget >= prev => budget,
+			Some(prev) => Duration::from_micros(
+				((prev.as_micros() * 3 + budget.as_micros()) / 4).min(u128::from(u64::MAX)) as u64,
+			)
+			.clamp(REPAIR_AGE, MAX_REPAIR_AGE),
+		};
+		self.repair_age = Some(next_budget);
+	}
+	/// Zero-allocation fast path when no packets or holes are pending and `sequence` is the
+	/// exact next expected packet. Advances `next` in place without touching `BTreeMap`.
+	pub fn try_take_in_order(&mut self, sequence: u16, payload_len: usize, now: Instant) -> bool {
+		if payload_len > MAX_PAYLOAD || !self.packets.is_empty() || !self.missing.is_empty() {
+			return false;
+		}
+		self.prune_history(now);
+		let next = *self.next.get_or_insert(u64::from(sequence));
+		if sequence != next as u16 {
+			return false;
+		}
+		self.next = Some(next + 1);
+		true
 	}
 	/// Returns true when a resource/discontinuity bound forces reference-chain recovery.
 	pub fn push(
@@ -93,11 +130,6 @@ impl Window {
 		} // Old or duplicate, including expired RTX.
 		let extended = next + u64::from(distance);
 		if self.packets.contains_key(&extended) {
-			return false;
-		}
-		if self.missing.get(&extended).is_some_and(|missing| {
-			now.saturating_duration_since(missing.since) >= self.repair_age.unwrap_or(REPAIR_AGE)
-		}) {
 			return false;
 		}
 		let reset = u64::from(distance) >= MAX_PACKETS
@@ -142,8 +174,8 @@ impl Window {
 		reset
 	}
 
-	/// Ordered packets have no added delay. Holes start with 120 ms and learn from
-	/// requested repairs up to 400 ms. Expiry advances even without new RTP.
+	/// Ordered packets have no added delay. Holes start with 120 ms and adapt to
+	/// observed repairs up to 240 ms (decaying back down on fast repairs).
 	pub fn pop(&mut self, now: Instant) -> (Option<Packet>, bool) {
 		self.prune_history(now);
 		let Some(mut next) = self.next else {
@@ -188,15 +220,17 @@ impl Window {
 		if self.next_feedback.is_some_and(|at| now < at) {
 			return None;
 		}
+		let retry = self.retry_interval();
+		let repair_age = self.repair_age.unwrap_or(REPAIR_AGE);
 		let mut requests = Vec::new();
 		for (&sequence, missing) in &mut self.missing {
 			let age = now.saturating_duration_since(missing.since);
 			if age < REORDER_GRACE
-				|| age >= self.repair_age.unwrap_or(REPAIR_AGE)
+				|| age >= repair_age
 				|| missing.attempts >= 3
 				|| missing
 					.last_sent
-					.is_some_and(|at| now.saturating_duration_since(at) < RETRY)
+					.is_some_and(|at| now.saturating_duration_since(at) < retry)
 			{
 				continue;
 			}
@@ -286,7 +320,10 @@ mod tests {
 		window.nack(7, 9, at(520)).unwrap();
 		window.pop(at(620));
 		window.push(4, 4, true, &[4], at(1100));
-		assert_eq!((window.response_ms, window.budget_ms()), (580, 400));
+		assert_eq!(
+			(window.response_ms, window.budget_ms()),
+			(580, MAX_REPAIR_AGE.as_millis() as u64)
+		);
 		// Even an observed longer response cannot make unrecoverable holes wait forever.
 		for n in 0..3u16 {
 			let now = at(1200 + u64::from(n) * 401);
@@ -306,7 +343,50 @@ mod tests {
 		window.pop(at(4000));
 		assert!(window.expired.is_empty());
 		window.push(10, 1, true, &[1], at(4000));
-		assert_eq!(window.budget_ms(), 400);
+		assert_eq!(window.budget_ms(), MAX_REPAIR_AGE.as_millis() as u64);
+	}
+	#[test]
+	fn repair_window_decays_after_spike_and_paces_nack_retries() {
+		let start = Instant::now();
+		let at = |ms| start + Duration::from_millis(ms);
+		let mut window = Window::default();
+		window.push(0, 1, true, &[1], at(0));
+		window.pop(at(0));
+		// Single high-latency repair spike pushes budget up to MAX_REPAIR_AGE (240 ms) and
+		// paces retry interval up to MAX_RETRY (120 ms).
+		window.push(2, 2, true, &[2], at(10));
+		assert!(window.nack(7, 9, at(20)).is_some());
+		assert!(window.pop(at(130)).1);
+		window.push(1, 1, true, &[1], at(260));
+		assert_eq!(window.budget_ms(), MAX_REPAIR_AGE.as_millis() as u64);
+		assert_eq!(window.retry_interval(), MAX_RETRY);
+
+		// Subsequent fast repairs (20 ms RTT) decay both the repair budget and NACK retry interval.
+		let mut t = 300u64;
+		let mut seq = 3u16;
+		for _ in 0..16 {
+			window.push(seq.wrapping_add(1), u32::from(seq), true, &[9], at(t));
+			assert!(window.nack(7, 9, at(t + 10)).is_some());
+			window.push(seq, u32::from(seq), true, &[8], at(t + 30));
+			assert_eq!(window.pop(at(t + 30)).0.unwrap().sequence, seq);
+			assert_eq!(
+				window.pop(at(t + 30)).0.unwrap().sequence,
+				seq.wrapping_add(1)
+			);
+			seq = seq.wrapping_add(2);
+			t += 50;
+		}
+		assert!(
+			window.budget_ms() <= 125,
+			"repair budget did not decay after spike: {} ms",
+			window.budget_ms()
+		);
+		assert_eq!(window.retry_interval(), MIN_RETRY);
+		// Retry pacing now honors the faster MIN_RETRY (25 ms) instead of stale 120 ms.
+		window.push(seq.wrapping_add(1), u32::from(seq), true, &[9], at(t));
+		assert!(window.nack(7, 9, at(t + 10)).is_some());
+		assert!(window.nack(7, 9, at(t + 30)).is_none());
+		assert!(window.nack(7, 9, at(t + 35)).is_some());
 	}
 	#[test]
 	fn ordering_crosses_timestamps_and_sequence_wrap_without_delaying_intact_packets() {

@@ -1,29 +1,20 @@
 //! One bounded decoder and reorder window per authenticated remote speaker.
-use crate::{Frame, crypto::MAX_PARTICIPANTS, jitter::Jitter};
+use crate::{
+	Frame,
+	crypto::MAX_PARTICIPANTS,
+	jitter::{Jitter, PopResult},
+};
 use opus2::{Channels, Decoder};
 
 /// Hard ceiling for per-user playback volume boost (500% = 5.0x linear gain).
 pub const MAX_USER_VOLUME_PERCENT: u16 = model::power_modules::MAX_VOLUME_BOOSTER_PERCENT;
-/// Amplitude knee where the soft-clipping limiter begins smoothly saturating boosted audio.
-const SOFT_LIMIT_KNEE: f32 = 0.9;
 
-/// Smooth C1-continuous soft-knee limiter above [`SOFT_LIMIT_KNEE`] amplitude (`tanh` saturation).
+/// Smooth C1-continuous soft-knee limiter above `0.9` amplitude (`tanh` saturation).
 /// Preserves samples within `[-0.9, 0.9]` untouched and smoothly bounds boosted peaks to `[-1.0, 1.0]`
 /// without harsh digital clipping.
 #[inline]
 pub fn soft_limit_sample(sample: f32) -> f32 {
-	if !sample.is_finite() {
-		return 0.0;
-	}
-	let abs = sample.abs();
-	if abs <= SOFT_LIMIT_KNEE {
-		sample
-	} else {
-		let headroom = 1.0 - SOFT_LIMIT_KNEE;
-		let excess = (abs - SOFT_LIMIT_KNEE) / headroom;
-		let limited = SOFT_LIMIT_KNEE + headroom * excess.tanh();
-		limited.clamp(0.0, 1.0).copysign(sample)
-	}
+	crate::presentation::soft_limit_sample(sample)
 }
 
 struct Speaker {
@@ -109,7 +100,7 @@ impl Mixer {
 	}
 	pub fn pop_with_volumes(&mut self, volumes: &[(u64, u16)]) -> (Option<Frame>, bool) {
 		let mut output = [0.0; 960];
-		let mut active = false;
+		let mut active_speakers = 0usize;
 		let mut heard = false;
 		let mut boosted = false;
 		for speaker in &mut self.speakers {
@@ -132,30 +123,64 @@ impl Mixer {
 					if decoded == 8 {
 						break;
 					}
-					let Some(opus) = speaker.jitter.pop() else {
-						break;
-					};
-					decoded += 1;
-					let limit = if opus.is_empty() {
-						// Preserve the lost packet duration; long concealment drains over 20ms ticks.
-						speaker
-							.decoder
-							.get_last_packet_duration()
-							.unwrap_or(960)
-							.clamp(120, 5760) as usize
-					} else {
-						speaker.pcm.len()
-					};
-					let Ok(length) =
-						speaker
-							.decoder
-							.decode_float(&opus, &mut speaker.pcm[..limit], false)
-					else {
-						continue;
+					let length = match speaker.jitter.pop_next() {
+						PopResult::Empty => break,
+						PopResult::Packet(opus) => {
+							decoded += 1;
+							let limit = speaker.pcm.len();
+							let Ok(length) = speaker.decoder.decode_float(
+								&opus,
+								&mut speaker.pcm[..limit],
+								false,
+							) else {
+								continue;
+							};
+							heard |= !opus.is_empty() && opus != davey::OPUS_SILENCE_PACKET;
+							length
+						}
+						PopResult::Fec(next_opus) => {
+							decoded += 1;
+							// Preserve lost packet duration; recover lost frame N using Opus
+							// in-band FEC embedded in queued packet N+1, falling back to PLC.
+							let limit = speaker
+								.decoder
+								.get_last_packet_duration()
+								.unwrap_or(960)
+								.clamp(120, 5760) as usize;
+							let Ok(length) = speaker
+								.decoder
+								.decode_float(next_opus, &mut speaker.pcm[..limit], true)
+								.or_else(|_| {
+									speaker.decoder.decode_float(
+										&[],
+										&mut speaker.pcm[..limit],
+										false,
+									)
+								})
+							else {
+								continue;
+							};
+							length
+						}
+						PopResult::Missing => {
+							decoded += 1;
+							let limit = speaker
+								.decoder
+								.get_last_packet_duration()
+								.unwrap_or(960)
+								.clamp(120, 5760) as usize;
+							let Ok(length) =
+								speaker
+									.decoder
+									.decode_float(&[], &mut speaker.pcm[..limit], false)
+							else {
+								continue;
+							};
+							length
+						}
 					};
 					speaker.offset = 0;
 					speaker.length = length;
-					heard |= !opus.is_empty() && opus != davey::OPUS_SILENCE_PACKET;
 				}
 				let count = (output.len() - filled).min(speaker.length - speaker.offset);
 				for (mixed, sample) in output[filled..filled + count]
@@ -169,11 +194,19 @@ impl Mixer {
 				}
 				speaker.offset += count;
 				filled += count;
-				active |= count != 0;
+			}
+			if filled > 0 {
+				active_speakers += 1;
+				let packet_samples = speaker
+					.decoder
+					.get_last_packet_duration()
+					.unwrap_or(960)
+					.clamp(120, 5760) as usize;
+				speaker.jitter.trim_drift(packet_samples);
 			}
 			speaker.activity = crate::activity::hold(energy, speaker.activity);
 		}
-		if boosted {
+		if boosted || active_speakers > 1 {
 			output
 				.iter_mut()
 				.for_each(|sample| *sample = soft_limit_sample(*sample));
@@ -182,7 +215,7 @@ impl Mixer {
 				.iter_mut()
 				.for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
 		}
-		(active.then_some(output), heard)
+		((active_speakers > 0).then_some(output), heard)
 	}
 }
 
@@ -416,6 +449,63 @@ mod tests {
 						"packet duration={samples}"
 					);
 				}
+			}
+		}
+	}
+
+	#[test]
+	fn single_packet_loss_uses_opus_inband_fec_when_next_packet_is_queued() {
+		let mut mixer = Mixer::default();
+		mixer.announce(1, 11).unwrap();
+		let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Voip).unwrap();
+		encoder.set_bitrate(opus2::Bitrate::Bits(32_000)).unwrap();
+		encoder.set_inband_fec(true).unwrap();
+		encoder.set_packet_loss_perc(20).unwrap();
+
+		let mut packets = Vec::new();
+		for seq in 0..8usize {
+			let pcm: Frame = std::array::from_fn(|i| {
+				let t = (seq * 960 + i) as f32;
+				(t * 0.045).sin() * 0.25 + (t * 0.091).sin() * 0.1
+			});
+			let mut encoded = [0u8; 1275];
+			let len = encoder.encode_float(&pcm, &mut encoded).unwrap();
+			packets.push(encoded[..len].to_vec());
+		}
+
+		// Reference decoder applies FEC using packet 6 when packet 5 is lost.
+		let mut ref_fec = Decoder::new(48_000, Channels::Mono).unwrap();
+		let mut expected_frames = Vec::new();
+		for seq in 0..8usize {
+			let mut decoded = [0.0f32; 960];
+			let len = if seq == 5 {
+				ref_fec
+					.decode_float(&packets[6], &mut decoded, true)
+					.unwrap()
+			} else {
+				ref_fec
+					.decode_float(&packets[seq], &mut decoded, false)
+					.unwrap()
+			};
+			assert_eq!(len, 960);
+			expected_frames.push(decoded);
+		}
+
+		// Push all packets except sequence 5 so packet 6 is already queued when 5 is popped.
+		for (seq, packet) in packets.into_iter().enumerate() {
+			if seq != 5 {
+				mixer.push(11, seq as u16, packet);
+			}
+		}
+		assert!(mixer.pop().0.is_none());
+		assert!(mixer.pop().0.is_none());
+		for (seq, expected) in expected_frames.iter().enumerate() {
+			let actual = mixer.pop().0.expect("frame must play smoothly across FEC");
+			for (a, e) in actual.iter().zip(expected) {
+				assert!(
+					(a - e).abs() < 0.0001,
+					"FEC mismatch at seq={seq}: actual={a}, expected={e}"
+				);
 			}
 		}
 	}

@@ -32,8 +32,149 @@ use tokio_tungstenite::{
 };
 use zeroize::Zeroizing;
 type Socket = WebSocketStream<wreq::Upgraded>;
+type WsRead = futures_util::stream::SplitStream<Socket>;
 /// Time a sole member gives the roster announcement before waiting for a peer.
 const PEER_GRACE: Duration = Duration::from_millis(500);
+/// Maximum incoming UDP datagrams drained per `tokio::select!` wakeup.
+const MAX_UDP_BATCH: usize = 32;
+/// Bounded outgoing signaling queue per WebSocket connection.
+const WS_SEND_CAPACITY: usize = 32;
+
+/// Non-blocking split WebSocket channel: a sibling task drains outgoing frames with a 5 s
+/// timeout so a stalled TCP/TLS write never blocks RTP voice/video send or receive.
+struct WsChannel {
+	read: WsRead,
+	write_tx: tokio::sync::mpsc::Sender<Message>,
+	write_err: Option<tokio::sync::oneshot::Receiver<&'static str>>,
+	writer: tokio::task::JoinHandle<()>,
+	disconnected: &'static str,
+}
+
+impl WsChannel {
+	fn new(ws: Socket, disconnected: &'static str, timed_out: &'static str) -> Self {
+		let (mut write, read) = ws.split();
+		let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Message>(WS_SEND_CAPACITY);
+		let (err_tx, write_err) = tokio::sync::oneshot::channel();
+		let writer = tokio::spawn(async move {
+			while let Some(message) = write_rx.recv().await {
+				match timeout(Duration::from_secs(5), write.send(message)).await {
+					Ok(Ok(())) => {}
+					Ok(Err(_)) => {
+						let _ = err_tx.send(disconnected);
+						return;
+					}
+					Err(_) => {
+						let _ = err_tx.send(timed_out);
+						return;
+					}
+				}
+			}
+			let _ = timeout(Duration::from_secs(1), write.close()).await;
+		});
+		Self {
+			read,
+			write_tx,
+			write_err: Some(write_err),
+			writer,
+			disconnected,
+		}
+	}
+
+	fn try_send(&self, message: Message) -> Result<(), &'static str> {
+		self.write_tx
+			.try_send(message)
+			.map_err(|_| self.disconnected)
+	}
+
+	fn try_send_json(&self, value: Value) -> Result<(), &'static str> {
+		self.try_send(Message::Text(value.to_string().into()))
+	}
+}
+
+/// Awaits a background WebSocket writer failure on a disjoint field borrow so
+/// `tokio::select!` can concurrently poll `ws.read.next()`.
+async fn recv_write_err(
+	slot: &mut Option<tokio::sync::oneshot::Receiver<&'static str>>,
+	disconnected: &'static str,
+) -> &'static str {
+	match slot.as_mut() {
+		Some(rx) => {
+			let reason = rx.await.unwrap_or(disconnected);
+			*slot = None;
+			reason
+		}
+		None => std::future::pending().await,
+	}
+}
+
+impl Drop for WsChannel {
+	fn drop(&mut self) {
+		self.writer.abort();
+	}
+}
+
+/// Configures best-effort 2 MiB kernel UDP send/receive buffers so 16 Mb/s video bursts
+/// and IDR keyframes do not overflow default 64 KiB OS socket buffers.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn configure_udp_socket(socket: &UdpSocket) {
+	use std::os::windows::io::AsRawSocket;
+	use windows::Win32::Networking::WinSock::{
+		SO_RCVBUF, SO_SNDBUF, SOCKET, SOL_SOCKET, setsockopt,
+	};
+	const UDP_BUFFER_BYTES: i32 = 2 * 1024 * 1024;
+	let raw = SOCKET(socket.as_raw_socket() as usize);
+	let bytes = UDP_BUFFER_BYTES.to_ne_bytes();
+	// SAFETY: `raw` is a live Winsock handle borrowed from `socket` for this call, and
+	// `bytes` is a valid 4-byte `i32` option value.
+	unsafe {
+		let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, Some(&bytes));
+		let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, Some(&bytes));
+	}
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn configure_udp_socket(socket: &UdpSocket) {
+	use std::os::unix::io::AsRawFd;
+	const UDP_BUFFER_BYTES: libc::c_int = 2 * 1024 * 1024;
+	let fd = socket.as_raw_fd();
+	let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+	// SAFETY: `fd` is a live socket descriptor owned by `socket`, and `UDP_BUFFER_BYTES`
+	// is a valid `c_int` of length `len`.
+	unsafe {
+		let _ = libc::setsockopt(
+			fd,
+			libc::SOL_SOCKET,
+			libc::SO_RCVBUF,
+			(&UDP_BUFFER_BYTES as *const libc::c_int).cast::<libc::c_void>(),
+			len,
+		);
+		let _ = libc::setsockopt(
+			fd,
+			libc::SOL_SOCKET,
+			libc::SO_SNDBUF,
+			(&UDP_BUFFER_BYTES as *const libc::c_int).cast::<libc::c_void>(),
+			len,
+		);
+	}
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn configure_udp_socket(_socket: &UdpSocket) {}
+
+/// Jittered exponential backoff for voice/stream WebSocket resume attempts, bounded to <=3.25 s.
+fn resume_backoff(attempt: u8) -> Duration {
+	let shift = u32::from(attempt.saturating_sub(2).min(4));
+	let base_ms = 300u64.saturating_mul(1u64 << shift).min(3_000);
+	let mut jitter_byte = [0u8; 1];
+	let jitter_ms = if getrandom::fill(&mut jitter_byte).is_ok() {
+		u64::from(jitter_byte[0]) % 250
+	} else {
+		0
+	};
+	Duration::from_millis(base_ms + jitter_ms)
+}
 
 fn negotiation_timeout(
 	hello: bool,
@@ -118,15 +259,6 @@ fn public_ip(ip: IpAddr) -> bool {
 				&& !(ip.segments()[0] == 0x2001 && ip.segments()[1] == 0xdb8)
 		}
 	}
-}
-async fn send(ws: &mut Socket, message: Message) -> Result<(), &'static str> {
-	timeout(Duration::from_secs(5), ws.send(message))
-		.await
-		.map_err(|_| "Voice signaling write timed out")?
-		.map_err(|_| "Voice signaling disconnected")
-}
-async fn json_send(ws: &mut Socket, value: Value) -> Result<(), &'static str> {
-	send(ws, Message::Text(value.to_string().into())).await
 }
 const MAX_RESUME_ATTEMPTS: u8 = 5;
 fn resumable_close(frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame>) -> bool {
@@ -259,7 +391,57 @@ fn stream_codec(data: &Value, hevc: bool, av1: bool) -> Option<Codec> {
 	}
 }
 /// Route authenticated video using our advertised receive payload assignments, not
-/// the session's outgoing codec. Return a user only when that source changed format.
+/// the session's outgoing codec. Returns `(rtp, codec_changed_user, is_rtx)`.
+fn stream_video_packet_ref<'a>(
+	receivers: &mut Receivers,
+	metrics: &mut crate::diagnostics::Metrics,
+	hevc: bool,
+	av1: bool,
+	mut rtp: crate::crypto::RtpRef<'a>,
+) -> Option<(crate::crypto::RtpRef<'a>, Option<u64>, bool)> {
+	let (codec, rtx) = match rtp.payload_type {
+		101 => (Codec::H264, false),
+		102 => (Codec::H264, true),
+		103 if hevc => (Codec::H265, false),
+		104 if hevc => (Codec::H265, true),
+		105 if av1 => (Codec::Av1, false),
+		106 if av1 => (Codec::Av1, true),
+		_ => {
+			metrics.video(Video::PayloadRejected, 1);
+			return None;
+		}
+	};
+	if rtx {
+		metrics.video(Video::Rtx, 1);
+		let (media, sequence, rest) = receivers.restore_rtx_slice(rtp.ssrc, rtp.payload)?;
+		rtp.ssrc = media;
+		rtp.sequence = sequence;
+		rtp.payload_type = codec.payload();
+		rtp.payload = rest;
+	}
+	metrics.video(Video::Packets, 1);
+	metrics.video(
+		match codec {
+			Codec::H265 => Video::H265Packets,
+			Codec::Av1 => Video::Av1Packets,
+			Codec::H264 => Video::H264Packets,
+		},
+		1,
+	);
+	// Padding advances sequence ordering without selecting a format or retiring video.
+	let changed = if rtp.payload.is_empty() {
+		None
+	} else {
+		receivers
+			.select_codec(rtp.ssrc, rtp.sequence, codec, rtx)
+			.ok()?
+	};
+	if changed.is_some() {
+		metrics.video(Video::CodecSwitches, 1);
+	}
+	Some((rtp, changed, rtx))
+}
+#[cfg(test)]
 pub(super) fn stream_video_packet(
 	receivers: &mut Receivers,
 	metrics: &mut crate::diagnostics::Metrics,
@@ -455,15 +637,19 @@ async fn run_inner(
 		.max_frame_size(Some(MAX_SIGNAL))
 		.write_buffer_size(0)
 		.max_write_buffer_size(MAX_SIGNAL * 2);
-	let mut ws = timeout(
-		Duration::from_secs(15),
-		client_core::fingerprint::websocket(&url, config),
-	)
-	.await
-	.map_err(|_| "Voice connection timed out")?
-	.map_err(|_| "Voice TLS connection failed")?;
+	let mut ws = WsChannel::new(
+		timeout(
+			Duration::from_secs(15),
+			client_core::fingerprint::websocket(&url, config),
+		)
+		.await
+		.map_err(|_| "Voice connection timed out")?
+		.map_err(|_| "Voice TLS connection failed")?,
+		"Voice signaling disconnected",
+		"Voice signaling write timed out",
+	);
 	// Only voice-scoped credentials go to this validated endpoint; no account Authorization header.
-	json_send(&mut ws,json!({"op":0,"d":{"server_id":credentials.guild.unwrap_or(credentials.channel).to_string(),"user_id":credentials.user.to_string(),"session_id":credentials.session.expose(),"token":credentials.token.expose(),"video":video_capable,"streams":if camera.is_some(){vec![json!({"type":"video","rid":"100","quality":100})]}else{vec![]},"max_dave_protocol_version":1}})).await?;
+	ws.try_send_json(json!({"op":0,"d":{"server_id":credentials.guild.unwrap_or(credentials.channel).to_string(),"user_id":credentials.user.to_string(),"session_id":credentials.session.expose(),"token":credentials.token.expose(),"video":video_capable,"streams":if camera.is_some(){vec![json!({"type":"video","rid":"100","quality":100})]}else{vec![]},"max_dave_protocol_version":1}}))?;
 	let mut dave = Dave::with_identity(
 		credentials.user.0,
 		credentials.peer.map(|peer| peer.0),
@@ -557,6 +743,8 @@ async fn run_inner(
 	let mut sequence = u16::from_be_bytes([random[0], random[1]]);
 	let mut timestamp = u32::from_be_bytes(random[2..].try_into().unwrap());
 	let mut packet = [0u8; MAX_PACKET + 1];
+	let mut wire_buf = Vec::with_capacity(MAX_PACKET);
+	let mut rtcp_buf = Vec::with_capacity(MAX_PACKET);
 	let mut encoded = [0u8; 1275];
 	let mut stereo = [0.0f32; 1_920];
 	let mut soft_clip = SoftClip::new(Channels::Stereo);
@@ -590,11 +778,18 @@ async fn run_inner(
 			emit(Status::Latency(None)).map_err(|_| "Call interface closed")?;
 			emit(Status::Securing).map_err(|_| "Call interface closed")?;
 			if resume_attempts > 1 {
-				let backoff = Duration::from_millis(u64::from(resume_attempts - 1) * 400)
-					.min(Duration::from_secs(2));
-				tokio::select! {
-					changed = controls.changed() => { if changed.is_err() { return Ok(()); } },
-					_ = tokio::time::sleep(backoff) => {},
+				let wake =
+					tokio::time::sleep_until(Instant::now() + resume_backoff(resume_attempts));
+				tokio::pin!(wake);
+				loop {
+					tokio::select! {
+						changed = controls.changed() => {
+							if changed.is_err() {
+								return Ok(());
+							}
+						}
+						_ = &mut wake => break,
+					}
 				}
 			}
 			deadline = Some(Instant::now() + Duration::from_secs(30));
@@ -606,538 +801,590 @@ async fn run_inner(
 				.max_frame_size(Some(MAX_SIGNAL))
 				.write_buffer_size(0)
 				.max_write_buffer_size(MAX_SIGNAL * 2);
-			let replacement = match timeout(
+			let connect = timeout(
 				Duration::from_secs(15),
 				client_core::fingerprint::websocket(&url, config),
-			)
-			.await
-			{
-				Ok(Ok(socket)) => socket,
-				Ok(Err(_)) => {
-					reconnect = Some("Voice resume failed; rejoin the call");
-					continue;
+			);
+			tokio::pin!(connect);
+			let replacement = loop {
+				tokio::select! {
+					changed = controls.changed() => {
+						if changed.is_err() {
+							return Ok(());
+						}
+					}
+					res = &mut connect => break match res {
+						Ok(Ok(socket)) => Ok(socket),
+						Ok(Err(_)) => Err("Voice resume failed; rejoin the call"),
+						Err(_) => Err("Voice resume timed out; rejoin the call"),
+					},
 				}
-				Err(_) => {
-					reconnect = Some("Voice resume timed out; rejoin the call");
+			};
+			let replacement = match replacement {
+				Ok(socket) => socket,
+				Err(reason) => {
+					reconnect = Some(reason);
 					continue;
 				}
 			};
-			ws = replacement;
-			if json_send(&mut ws,json!({"op":7,"d":{"server_id":credentials.guild.unwrap_or(credentials.channel).to_string(),"session_id":credentials.session.expose(),"token":credentials.token.expose(),"seq_ack":seq_ack}})).await.is_err() {
+			ws = WsChannel::new(
+				replacement,
+				"Voice signaling disconnected",
+				"Voice signaling write timed out",
+			);
+			if ws.try_send_json(json!({"op":7,"d":{"server_id":credentials.guild.unwrap_or(credentials.channel).to_string(),"session_id":credentials.session.expose(),"token":credentials.token.expose(),"seq_ack":seq_ack}})).is_err() {
 				reconnect = Some("Voice resume signaling failed; rejoin the call");
 				continue;
 			}
 		}
 		tokio::select! {
-				   changed=controls.changed()=>{ if changed.is_err(){return Ok(());} },
-				   _=video_tick.tick(), if !video.is_empty()=>{
-					   let generation=controls.borrow().camera;
-					   if !dave.ready || resuming || generation==0 || generation!=video.generation {video.clear();}
-					   else if let Some(socket)=&udp {
-						   // Three packets per tick keep a 720p keyframe to a fraction of a second.
-						   for _ in 0..3 {
-							   let Some(packet)=video.next() else {break;};
-							   // A dropped datagram leaves later predicted pictures without their
-							   // reference: discard the rest and restart from a keyframe.
-							   if !udp_failures.try_send(socket,&packet,"Camera UDP send failed")? {
-								   metrics.video(Video::CameraSendDrops,1);
-								   video.restart();
-								   let now=Instant::now();
-								   if now>=camera_keyframe_at {
-									   crate::camera::request_keyframe();
-									   camera_keyframe_at=now+Duration::from_millis(300);
-								   }
-								   break;
-							   }
-						   }
-					   }
-				   },
-				   _=tick.tick()=>{
-					   let now=Instant::now();
-					   if deadline.is_some_and(|d|now>=d) {return Err(negotiation_timeout(heartbeat_ms.is_some(),udp.is_some(),encryption.is_some(),&dave,resuming));}
-					   if discovering && now>=discovery_deadline {return Err("Discord voice UDP discovery timed out; check the network firewall");}
-					   if !discovering && now>=next_udp_ping && let Some(socket)=&udp {
-						   udp_keepalive(socket,&mut udp_failures,&mut udp_ping_sequence)?;
-						   next_udp_ping=now+Duration::from_secs(5);
-					   }
-					   if let Some(interval)=heartbeat_ms && now>=heartbeat_at {
-						   // A delayed wake can find the acknowledgement still unread; require three
-						   // silent intervals before resuming so transient Wi-Fi jitter survives.
-						   if awaiting_ack.is_some() {
-							   missed_acks+=1;
-							   if missed_acks>=3 {reconnect=Some("Discord voice heartbeat was not acknowledged; rejoin the call");continue;}
-						   }
-						   heartbeat_nonce=heartbeat_nonce.wrapping_add(1);
-						   let sent_at=Instant::now();
-						   if json_send(&mut ws,json!({"op":3,"d":{"t":heartbeat_nonce,"seq_ack":seq_ack}})).await.is_err() {
-							   reconnect=Some("Voice signaling write timed out; rejoin the call");
-							   continue;
-						   }
-						   awaiting_ack=Some((heartbeat_nonce,sent_at));heartbeat_at=now+Duration::from_millis(interval);
-					   }
-					   if secured_at.is_some_and(|at| now>=at+PEER_GRACE) && !discovering && !resuming && dave.should_wait_for_peer() {dave.enter_sole_member_waiting()?;}
-					   let enabled=dave.ready && encryption.is_some() && !discovering && !resuming;
-					   let waiting=dave.waiting && encryption.is_some() && !discovering && !resuming;
-					   if (!enabled && ready_announced) || (!waiting && waiting_announced) {ready_announced=false;waiting_announced=false;emit(Status::Securing).map_err(|_|"Call interface closed")?;}
-					   if waiting && !waiting_announced {deadline=None;waiting_announced=true;emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;}
-					   if !waiting {waiting_announced=false;}
-					   if enabled && !ready_announced {
-						   deadline=None;ready_announced=true;
-						   emit(Status::Ready{privacy_code:dave.session.voice_privacy_code().unwrap_or_default().into()}).map_err(|_|"Call interface closed")?;
-					   }
-					   if enabled && let Some(decoder)=&decoder {
-						   receive_video(&mut receivers,decoder,&mut dave,&mut metrics,None)?;
-					   }
-					   if enabled && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
-						   for (header,body) in receivers.nacks(ssrc,now.into_std()) {
-							   udp_failures.send(socket,&crypto.seal_rtcp(&header,&body)?,"Voice NACK send failed")?;
-							   metrics.video(Video::NacksSent,1);
-						   }
-						   if decoder.is_some() && now>=next_receive_report {
-							   receive_reports.retain(|source| receivers.has_source(source));
-							   let (header,body)=receive_reports.report(ssrc,now.into_std());
-							   udp_failures.send(socket,&crypto.seal_rtcp(&header,&body)?,"Voice reception report failed")?;
-							   metrics.video(Video::ReceiverReportsSent,1);
-							   next_receive_report=now+Duration::from_secs(1);
-						   }
-						   if decoder.is_some() && now>=next_transport_feedback {
-							   // Bound feedback rate, datagram size and work per tick.
-							   for _ in 0..2 {
-								   let Some(report)=transport_feedback.report(ssrc,now.into_std()) else {break;};
-								   udp_failures.send(socket,&crypto.seal_rtcp(&report.header,&report.body)?,"Voice transport feedback failed")?;
-								   metrics.video(Video::TwccSent,1);
-								   metrics.video(Video::TwccReported,report.received);
-								   metrics.video(Video::TwccMissing,report.missing);
-							   }
-							   metrics.video(Video::TwccDiscarded,transport_feedback.take_discarded());
-							   next_transport_feedback=now+Duration::from_millis(100);
-						   }
-					   }
-					   watch.tick(&mut metrics,&mut receivers,decoder.as_ref(),now);
-					   // Lost or stalled pictures stay frozen until the sender refreshes; ask twice a second at most.
-					   if enabled && let Some(lost)=&lost && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
-						   receivers.absorb(lost);
-						   let requests=receivers.take_keyframe_requests(now.into_std());
-						   metrics.video(Video::PliSent,requests.len() as u64);
-						   for media in requests {let (header,body)=pli(ssrc,media);udp_failures.send(socket,&crypto.seal_rtcp(&header,&body)?,"Voice RTCP send failed")?;}
-					   }
-					   let control=*controls.borrow();
-					   let camera_enabled=enabled && video.available() && control.camera!=0;
-					   let camera_changed=video.generation!=control.camera;
-					   if !camera_enabled || camera_changed {video.restart();}
-					   // A new camera generation may run at another frame rate: withdraw the old
-					   // announcement so the next picture announces the current one.
-					   if video.announced && (!camera_enabled || camera_changed) {
-						   if json_send(&mut ws,video.announcement(ssrc,false,control.camera_rate)).await.is_err() {
-							   reconnect=Some("Voice signaling write timed out; rejoin the call");
-							   continue;
-						   }
-						   video.announced=false;
-					   }
-					   video.generation=control.camera;
-					   // Pictures predict from their predecessor: any frame dropped here breaks
-					   // the chain, and the camera is asked for a keyframe to restart it.
-					   // Bounded per tick, so a producer that keeps refilling the channel cannot
-					   // starve audio, reception or signaling.
-					   let mut camera_send_failed = false;
-					   for _ in 0..crate::camera_video::MAX_QUEUED_FRAMES {
-						   let Some(camera)=&camera else {break;};
-						   let Ok(frame)=camera.try_recv() else {break;};
-						   if !camera_enabled || frame.generation!=control.camera
-							   || frame.data.len()>crate::camera_video::MAX_FRAME_BYTES {continue;}
-						   if !video.accepts(&frame) {
-							   if now>=camera_keyframe_at {
-								   crate::camera::request_keyframe();
-								   camera_keyframe_at=now+Duration::from_millis(300);
-							   }
-							   continue;
-						   }
-						   if !video.announced {
-							   if json_send(&mut ws,video.announcement(ssrc,true,control.camera_rate)).await.is_err() {
-								   camera_send_failed = true;
-								   break;
-							   }
-							   video.announced=true;
-						   }
-						   let normalized=crate::video_codec::sps::normalize(&frame.data)?;
-						   let encrypted=dave.session.encrypt(davey::MediaType::VIDEO,davey::Codec::H264,&normalized).map_err(|_|"DAVE camera encryption failed")?;
-						   video.packetize(&encrypted,frame.timestamp,encryption.as_mut().ok_or("Missing camera transport key")?)?;
-					   }
-					   if camera_send_failed {
-						   reconnect=Some("Voice signaling write timed out; rejoin the call");
-						   continue;
-					   }
-					   // Preserve ordinary callback batches. Only a real stall (four packet
-					   // intervals) discards queued speech; mute/security gates always flush.
-					   // Ready can synchronously enqueue the first frame after a delayed tick.
-					   let resumed_capture = enabled && (!capture_enabled || capture_reset);
-					   let stalled = !resumed_capture && now.duration_since(capture_at) >= Duration::from_millis(80);
-					   capture_at = now;
-					   capture_enabled = enabled;
-					   capture_reset = false;
-					   let latest=if waiting {
-						   capture_pacer.preview(&capture)
-					   } else {
-						   capture_pacer.next(&capture,enabled && !control.muted && !control.deafened,stalled)
-					   };
-					   local_activity=if (enabled || waiting) && !control.muted && !control.deafened && !stalled {
-						   crate::activity::hold_at(latest.as_ref().map_or(0.0, |frame| frame.iter().filter(|s| s.is_finite()).map(|s| s*s).sum()),local_activity,control.activity_threshold_db)
-					   } else {0};
-					   let active=enabled && !control.muted && !control.deafened && latest.is_some();
-					   if active {
-						   mic_starve_ticks = 0;
-						   if !speaking {
-							   if json_send(&mut ws,json!({"op":5,"d":{"speaking":1,"delay":0,"ssrc":ssrc}})).await.is_err() {
-								   reconnect=Some("Voice signaling write timed out; rejoin the call");
-								   continue;
-							   }
-							   speaking=true;
-						   }
-					   } else if speaking && silence==0 {
-						   // Absorb 1-2 ticks of hardware-mic vs Tokio-timer skew without injecting
-						   // mid-utterance Opus silence packets or flapping op 5 speaking state.
-						   let muted_or_off = !enabled || control.muted || control.deafened || stalled;
-						   if !muted_or_off && mic_starve_ticks < 2 {
-							   mic_starve_ticks += 1;
-						   } else {
-							   mic_starve_ticks = 0;
-							   silence = 5;
-						   }
-					   }
-					   if enabled && (active || silence>0) {
-						   let start = metrics.start();
-						   let data=if active {
-							   let frame=latest.unwrap();
-							   for (sample, pair) in frame.iter().zip(stereo.as_chunks_mut::<2>().0) {
-								   let sample = if sample.is_finite() {sample.clamp(-1.0,1.0)} else {0.0};
-								   pair[0] = sample;
-								   pair[1] = sample;
-							   }
-							   soft_clip.apply(&mut stereo);
-							   let length=encoder.encode_float(&stereo,&mut encoded).map_err(|_|"Opus encoding failed")?;
-							   dave.session.encrypt_opus(&encoded[..length]).map_err(|_|"DAVE audio encryption failed")?.into_owned()
-						   } else {silence-=1;davey::OPUS_SILENCE_PACKET.to_vec()};
-						   let mut header=[0;12];header[0]=0x80;header[1]=120;header[2..4].copy_from_slice(&sequence.to_be_bytes());header[4..8].copy_from_slice(&timestamp.to_be_bytes());header[8..12].copy_from_slice(&ssrc.to_be_bytes());
-						   let wire=encryption.as_mut().ok_or("Missing voice transport key")?.seal(&header,&data)?;
-						   metrics.finish(crate::diagnostics::Stage::Encode, start);
-						   if let Some(socket)=&udp {udp_failures.send(socket,&wire,"Voice UDP send failed")?;}
-						   sequence=sequence.wrapping_add(1);
-						   if !active && silence==0 {
-							   speaking=false;
-							   if json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await.is_err() {
-								   reconnect=Some("Voice signaling write timed out; rejoin the call");
-								   continue;
-							   }
-						   }
-						   if active {silence=0;}
-					   }
-					   timestamp=timestamp.wrapping_add(960);
-					   let mut drops = 0;
-					   if enabled && !control.deafened {
-						   if stalled {mixer.clear();}
-						   let start = metrics.start();
-						   let (frame,remote_audio)=mixer.pop_with_volumes(&control.user_volumes);
-		let extra=stream_audio.as_ref().and_then(|aux|stream_playout.next(aux,control.stream_volume,true,stalled));
-		let frame=crate::PlaybackFrame::mix(frame,extra);
-						   metrics.finish(crate::diagnostics::Stage::Mix, start);
-						   if let Some(frame)=frame {drops = u64::from(playback.try_send(frame).is_err());}
-						   if !heard && remote_audio {heard=true;emit(Status::RemoteAudio).map_err(|_|"Call interface closed")?;}
-					   } else {mixer.clear();if let Some(aux)=&stream_audio {let _=stream_playout.next(aux,0,false,false);}}
-					   let [bridge_drops,bridge_underruns]=stream_playout.take_stats();
-					   metrics.stream_audio([0,0,0,0,0,0,0,0,bridge_drops,bridge_underruns]);
-					   metrics.poll(false, drops, stalled, 0);
-					   if now >= speakers_at {
-						   let mut users=[0;64];
-						   users[0]=if local_activity>0 {credentials.user.0} else {0};
-						   for (slot,user) in users[1..].iter_mut().zip(mixer.speaking()) {*slot=user;}
-						   if users != last_speakers {
-							   emit(Status::Speaking(Box::new(users))).map_err(|_|"Call interface closed")?;
-							   last_speakers=users;
-						   }
-						   speakers_at=now+Duration::from_millis(100);
-					   }
-				   },
-				   result=async {match &udp {Some(socket)=>socket.recv(&mut packet).await,None=>std::future::pending().await}}=>{
-					   let length=match result {Ok(length)=>length,Err(error) if transient_receive(&error)=>continue,Err(_)=>return Err("Voice UDP receive failed")};
-					   if length>MAX_PACKET {continue;}
-					   if discovering {
-						   let (address,port)=discovery(&packet[..length],ssrc)?;
-						   json_send(&mut ws,json!({"op":1,"d":{"protocol":"udp","data":{"address":address.to_string(),"port":port,"mode":MODE},"codecs":if video_capable{vec![json!({"name":"opus","type":"audio","priority":1000,"payload_type":120}),json!({"name":"H264","type":"video","priority":1000,"payload_type":101,"rtx_payload_type":102,"encode":camera.is_some(),"decode":decoder.is_some()})]}else{vec![json!({"name":"opus","type":"audio","priority":1000,"payload_type":120})]}}})).await?;
-						   discovering=false;continue;
-					   }
-					   let Some(crypto)=&encryption else{continue;};
-					   // RTCP updates reception-report timing. A receiver that lost camera pictures
-					   // (PLI) or packets (NACK, no RTX here) stays frozen until the next keyframe,
-					   // so request one at most twice a second.
-					   if let Some(control)=crypto.open_rtcp(&packet[..length]) {
-						   let now=Instant::now();
-						   let _=receive_reports.sender_reports(&control,now.into_std());
-						   if video.announced && let Some(feedback)=crate::crypto::Encryption::parse_feedback(&control,video.ssrc()) && (feedback.keyframe || !feedback.nacks.is_empty()) && now>=camera_keyframe_at {
-							   crate::camera::request_keyframe();
-							   camera_keyframe_at=now+Duration::from_millis(500);
-						   }
-						   continue;
-					   }
-					   let start = metrics.start();
-					   let Some(mut rtp)=crypto.open(&packet[..length]) else{metrics.video(Video::OpenFailed,1);continue;};
-					   if dave.ready && decoder.is_some() && let Some(sequence)=rtp.transport_sequence {
-						   transport_feedback.receive(sequence,Instant::now().into_std());
-						   metrics.video(Video::TwccReceived,1);
-					   }
-					   // Count video and RTX datagrams before restoration, which drops unknown RTX.
-					   if rtp.payload_type==101 || rtp.payload_type==102 {metrics.video(Video::RtpBytes,length as u64);}
-					   if rtp.payload_type==102 {metrics.video(Video::Rtx,1);let Some((media,sequence))=receivers.restore_rtx(rtp.ssrc,&mut rtp.payload) else{continue;};rtp.ssrc=media;rtp.sequence=sequence;rtp.payload_type=101;}
-					   if rtp.payload_type==101 {
-						   metrics.video(Video::Packets,1);
-						   let Some(decoder)=&decoder else{continue;};
-						   if !dave.ready {metrics.video(Video::NotReady,1);continue;}
-						   if receivers.has_source(rtp.ssrc) {receive_reports.receive(rtp.ssrc,rtp.sequence,rtp.timestamp,Instant::now().into_std());}
-						   let first=receivers.push(rtp.ssrc,rtp.sequence,rtp.timestamp,rtp.marker,&rtp.payload);
-						   receive_video(&mut receivers,decoder,&mut dave,&mut metrics,first)?;
-						   continue;
-					   }
-					   if rtp.payload_type!=120 {continue;}
-					   let (source,seq,frame)=(rtp.ssrc,rtp.sequence,rtp.payload);
-					   let Some(user)=mixer.user(source) else{continue;};
-					   if !dave.ready || !dave.contains(user) || controls.borrow().deafened {continue;}
-					   let Ok(opus)=dave.session.decrypt(user,davey::MediaType::AUDIO,&frame) else{continue;};
-					   mixer.push(source,seq,opus);
-					   metrics.finish(crate::diagnostics::Stage::Receive, start);
-				   },
-				   event=ws.next()=>{
-					   let event=match event {
-						   // Transient closes and server crashes preserve the voice session for op 7 Resume.
-						   Some(Ok(Message::Close(frame))) if resumable_close(frame.as_ref()) => {
-							   reconnect=Some("Voice socket closed; rejoin the call");
-							   continue;
-						   }
-						   Some(Ok(message)) => message,
-						   _=>{reconnect=Some("Voice socket failed; rejoin the call");continue;}
-					   };
-					   if signal_window.elapsed()>Duration::from_secs(1){signal_window=Instant::now();signal_count=0;}
-					   signal_count+=1;if signal_count>256{return Err("Voice signaling exceeded the bounded processing rate");}
-					   match event {
-						   Message::Text(text)=>{
-							   let mut event:Value=serde_json::from_str(&text).map_err(|_|"Invalid voice JSON")?;
-							   if let Some(seq)=event["seq"].as_i64(){seq_ack=seq;}
-							   let op=number(&event,"op")?;let data=&mut event["d"];
-							   metrics.signal(Signal::Text,1);
-							   metrics.signal(signal_of(op),1);
-							   match op {
-								   8=>{
-									   let interval=data["heartbeat_interval"].as_f64().filter(|v|v.is_finite() && *v>=100.0 && *v<=120_000.0).ok_or("Invalid voice heartbeat interval")? as u64;
-									   if !(100..=120000).contains(&interval) || heartbeat_ms.is_some(){return Err("Invalid voice heartbeat negotiation");}
-									   heartbeat_ms=Some(interval.clamp(5000,15000));heartbeat_at=Instant::now();
-								   },
-								   6=>if let Some((sent_nonce,sent_at))=awaiting_ack
-									   && acknowledges(Some(sent_nonce),missed_acks,data["t"].as_u64()) {
-									   // A late ACK can restore liveness, but its send timestamp was replaced.
-									   if data["t"].as_u64()==Some(sent_nonce) {
-										   emit(Status::Latency(Some(sent_at.elapsed()))).map_err(|_|"Call interface closed")?;
-									   }
-									   awaiting_ack=None;missed_acks=0;
-									   // A healthy resumed socket renews the consecutive resume budget.
-									   if !resuming {resume_attempts=0;}
-								   },
-								   2=>{
-									   if udp.is_some(){return Err("Unexpected voice transport replacement; rejoin the call");}
-									   ssrc=u32::try_from(number(data,"ssrc")?).map_err(|_|"Invalid voice SSRC")?;
-									   video.configure(data,ssrc);
-									   // Video-capable clients announce their audio SSRC even with the camera off.
-										if camera.is_some() {json_send(&mut ws,video.announcement(ssrc,false,Default::default())).await?;}
-									   let address:IpAddr=data["ip"].as_str().ok_or("Missing voice server address")?.parse().map_err(|_|"Invalid voice server address")?;
-									   if !public_ip(address) && !(cfg!(test) && local_test && address.is_loopback()){return Err("Voice server advertised a nonpublic address");}
-									   let port=u16::try_from(number(data,"port")?).ok().filter(|p|*p>0).ok_or("Invalid voice server port")?;
-									   if !data["modes"].as_array().is_some_and(|m|m.iter().any(|m|m.as_str()==Some(MODE))){return Err("Required voice transport encryption is unavailable");}
-									   let socket=UdpSocket::bind(if address.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"}).await.map_err(|_|"Could not bind voice UDP socket")?;
-									   socket.connect(SocketAddr::new(address,port)).await.map_err(|_|"Could not connect voice UDP socket")?;
-									   let mut probe=[0;74];probe[..4].copy_from_slice(&[0,1,0,70]);probe[4..8].copy_from_slice(&ssrc.to_be_bytes());socket.send(&probe).await.map_err(|_|"Voice UDP discovery failed")?;
-									   udp=Some(socket);discovering=true;discovery_deadline=Instant::now()+Duration::from_secs(8);
-									   emit(Status::Discovering).map_err(|_|"Call interface closed")?;
-								   },
-								   4=>{
-									   if encryption.is_some() || udp.is_none() || discovering {return Err("Unexpected voice session description");}
-									   if data["mode"].as_str()!=Some(MODE) || data["dave_protocol_version"].as_u64()!=Some(1){return Err("Required DAVE version 1 encryption was not negotiated");}
-									   let values=data["secret_key"].take();let values=values.as_array().ok_or("Missing voice transport key")?;
-									   if values.len()!=32{return Err("Invalid voice transport key");}
-									   let mut key=Zeroizing::new([0;32]);for (out,v) in key.iter_mut().zip(values){*out=v.as_u64().and_then(|v|u8::try_from(v).ok()).ok_or("Invalid voice transport key")?;}
-									   encryption=Some(Encryption::new(&key));secured_at=Some(Instant::now());
-									   // Register the audio SSRC without opening a microphone or sending media.
-									   json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await?;
-									   video.negotiated=h264_negotiated(data);
-									   if camera.is_some(){emit(Status::CameraAvailable(video.available())).map_err(|_|"Call interface closed")?;}
-									   send(&mut ws,Message::Binary(dave.key_package()?.into())).await?;
-									   emit(Status::TransportReady).map_err(|_|"Call interface closed")?;
-									   emit(Status::Securing).map_err(|_|"Call interface closed")?;
-								   },
-								   5=>{
-									   let user=id(data,"user_id")?;
-									   if user!=credentials.user.0 && dave.contains(user) {let value=u32::try_from(number(data,"ssrc")?).map_err(|_|"Invalid voice SSRC")?;mixer.announce(user,value)?;}
-								   },
-								   11=>{
-									   let ids=data["user_ids"].as_array().ok_or("Missing voice participants")?;
-									   if ids.len()>crate::crypto::MAX_PARTICIPANTS {return Err("Voice channel exceeds the 64 participant limit");}
-									   let ids=ids.iter().map(|v|v.as_str().and_then(|v|v.parse::<u64>().ok()).filter(|v|*v!=0).ok_or("Malformed voice participant")).collect::<Result<Vec<_>,_>>()?;
-									   let was_ready=dave.ready;
-									   if dave.connect(&ids)? {
-										   if was_ready {
-											   dave.ready=true;
-										   } else {
-											   restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);
-											   deadline=Some(Instant::now()+Duration::from_secs(90));
-											   capture_reset=true;
-											   mixer.clear();
-										   }
-									   }
-								   },
-								   13=>{
-									   let user=id(data,"user_id")?;mixer.remove(user);receivers.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}
-									   let was_group_member=dave.is_group_member(user);
-									   let was_ready=dave.ready;
-									   if dave.disconnect(user)? {
-										   if dave.alone() {
-											   restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);
-											   capture_reset=true;
-											   mixer.clear();
-											   dave.enter_sole_member_waiting()?;
-											   deadline=None;
-											   waiting_announced=true;
-											   ready_announced=false;
-											   emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
-										   } else if was_ready {
-											   // The remaining members still share the current epoch until the removal commit.
-											   dave.ready=true;
-											   deadline=None;
-										   } else if was_group_member {
-											   restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);
-											   deadline=Some(Instant::now()+Duration::from_secs(30));
-											   capture_reset=true;
-											   mixer.clear();
-										   }
-									   }
-								   },
-								   21=>{
-									   restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);
-									   if number(data,"protocol_version")?!=1 {return Err("Discord requested a voice encryption downgrade; call stopped");}
-									   capture_reset=true;
-									   let id = transition(data)?;
-									   dave.prepare_protocol(id);
-									   if id == 0 {
-										   if dave.session.is_ready(){
-											   dave.execute(0)?;
-										   } else if dave.alone(){
-											   dave.enter_sole_member_waiting()?;
-											   deadline=None;
-											   waiting_announced=true;
-											   ready_announced=false;
-											   emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
-										   } else {
-											   dave.pending_protocol=None;dave.ready=false;
-										   }
-									   } else if json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await.is_err() {
-										   reconnect=Some("Voice signaling write timed out; rejoin the call");
-										   continue;
-									   }
-								   },
-								   22=>{restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);dave.execute(transition(data)?)?;},
-								   24=>{
-									   restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);
-									   if number(data,"protocol_version")?!=1 {return Err("Unsupported DAVE protocol version; call stopped");}
-									   if number(data,"epoch")?==1 {
-										   capture_reset=true;dave.reinitialize()?;deadline=Some(Instant::now()+Duration::from_secs(30));
-										   if send(&mut ws,Message::Binary(dave.key_package()?.into())).await.is_err() {
-											   reconnect=Some("Voice signaling write timed out; rejoin the call");
-											   continue;
-										   }
-									   }
-								   },
-								   9=>{
-									   if !resuming{return Err("Unexpected voice resumption");}
-									   if camera.is_some() && json_send(&mut ws,video.announcement(ssrc,false,Default::default())).await.is_err() {
-										   reconnect=Some("Voice signaling write timed out; rejoin the call");
-										   continue;
-									   }
-									   if json_send(&mut ws,json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).await.is_err() {
-										   reconnect=Some("Voice signaling write timed out; rejoin the call");
-										   continue;
-									   }
-									   speaking=false;silence=0;mic_starve_ticks=0;
-									   resuming=false;
-								   },
-								   12=>{
-									   let user=id(data,"user_id")?;
-									   if user!=credentials.user.0 && dave.contains(user) {
-										   if let Some(value)=data["audio_ssrc"].as_u64().and_then(|v|u32::try_from(v).ok()) {mixer.announce(user,value)?;}
-										   if let Some(decoder) = decoder.as_ref() {announce_video(&mut receivers,decoder,user,data)?;}
-									   }
-								   },
-								   14..=20=>{},
-								   _=>return Err("Unsupported voice signaling opcode; call stopped"),
-							   }
-						   },
-						   Message::Binary(bytes)=>{
-							   if bytes.len()<3 {return Err("Truncated DAVE signaling");}
-							   seq_ack=i64::from(u16::from_be_bytes([bytes[0],bytes[1]]));
-							   let opcode=bytes[2];let data=&bytes[3..];
+			reason=recv_write_err(&mut ws.write_err, ws.disconnected), if ws.write_err.is_some()=>{
+				reconnect=Some(reason);
+				continue;
+			},
+			changed=controls.changed()=>{ if changed.is_err(){return Ok(());} },
+			_=video_tick.tick(), if !video.is_empty()=>{
+				let generation=controls.borrow().camera;
+				if !dave.ready || resuming || generation==0 || generation!=video.generation {video.clear();}
+				else if let Some(socket)=&udp {
+					// Three packets per tick keep a 720p keyframe to a fraction of a second.
+					for _ in 0..3 {
+						let Some(packet)=video.next() else {break;};
+						// A dropped datagram leaves later predicted pictures without their
+						// reference: discard the rest and restart from a keyframe.
+						if !udp_failures.try_send(socket,&packet,"Camera UDP send failed")? {
+							metrics.video(Video::CameraSendDrops,1);
+							video.restart();
+							let now=Instant::now();
+							if now>=camera_keyframe_at {
+								crate::camera::request_keyframe();
+								camera_keyframe_at=now+Duration::from_millis(300);
+							}
+							break;
+						}
+					}
+				}
+			},
+			_=tick.tick()=>{
+				let now=Instant::now();
+				let now_std=now.into_std();
+				if deadline.is_some_and(|d|now>=d) {return Err(negotiation_timeout(heartbeat_ms.is_some(),udp.is_some(),encryption.is_some(),&dave,resuming));}
+				if discovering && now>=discovery_deadline {return Err("Discord voice UDP discovery timed out; check the network firewall");}
+				if !discovering && now>=next_udp_ping && let Some(socket)=&udp {
+					udp_keepalive(socket,&mut udp_failures,&mut udp_ping_sequence)?;
+					next_udp_ping=now+Duration::from_secs(5);
+				}
+				if let Some(interval)=heartbeat_ms && now>=heartbeat_at {
+					// A delayed wake can find the acknowledgement still unread; require three
+					// silent intervals before resuming so transient Wi-Fi jitter survives.
+					if awaiting_ack.is_some() {
+						missed_acks+=1;
+						if missed_acks>=3 {reconnect=Some("Discord voice heartbeat was not acknowledged; rejoin the call");continue;}
+					}
+					heartbeat_nonce=heartbeat_nonce.wrapping_add(1);
+					let sent_at=Instant::now();
+					if ws.try_send_json(json!({"op":3,"d":{"t":heartbeat_nonce,"seq_ack":seq_ack}})).is_err() {
+						reconnect=Some("Voice signaling write timed out; rejoin the call");
+						continue;
+					}
+					awaiting_ack=Some((heartbeat_nonce,sent_at));heartbeat_at=now+Duration::from_millis(interval);
+				}
+				if secured_at.is_some_and(|at| now>=at+PEER_GRACE) && !discovering && !resuming && dave.should_wait_for_peer() {dave.enter_sole_member_waiting()?;}
+				let enabled=dave.ready && encryption.is_some() && !discovering && !resuming;
+				let waiting=dave.waiting && encryption.is_some() && !discovering && !resuming;
+				if (!enabled && ready_announced) || (!waiting && waiting_announced) {ready_announced=false;waiting_announced=false;emit(Status::Securing).map_err(|_|"Call interface closed")?;}
+				if waiting && !waiting_announced {deadline=None;waiting_announced=true;emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;}
+				if !waiting {waiting_announced=false;}
+				if enabled && !ready_announced {
+					deadline=None;ready_announced=true;
+					emit(Status::Ready{privacy_code:dave.session.voice_privacy_code().unwrap_or_default().into()}).map_err(|_|"Call interface closed")?;
+				}
+				let control=*controls.borrow();
+				// Process 20 ms voice audio capture and remote speaker playback BEFORE camera
+				// video ingestion so video work never stalls voice ticks, and separate capture
+				// stall flushing (80 ms) from remote speaker playback clearing (320 ms).
+				let resumed_capture = enabled && (!capture_enabled || capture_reset);
+				let tick_gap = now.duration_since(capture_at);
+				let capture_stalled = !resumed_capture && tick_gap >= Duration::from_millis(80);
+				let playback_stalled = !resumed_capture && tick_gap >= Duration::from_millis(320);
+				capture_at = now;
+				capture_enabled = enabled;
+				capture_reset = false;
+				let latest=if waiting {
+					capture_pacer.preview(&capture)
+				} else {
+					capture_pacer.next(&capture,enabled && !control.muted && !control.deafened,capture_stalled)
+				};
+				local_activity=if (enabled || waiting) && !control.muted && !control.deafened && !capture_stalled {
+					crate::activity::hold_at(latest.as_ref().map_or(0.0, |frame| frame.iter().filter(|s| s.is_finite()).map(|s| s*s).sum()),local_activity,control.activity_threshold_db)
+				} else {0};
+				let active=enabled && !control.muted && !control.deafened && latest.is_some();
+				if active {
+					mic_starve_ticks = 0;
+					if !speaking {
+						if ws.try_send_json(json!({"op":5,"d":{"speaking":1,"delay":0,"ssrc":ssrc}})).is_err() {
+							reconnect=Some("Voice signaling write timed out; rejoin the call");
+							continue;
+						}
+						speaking=true;
+					}
+				} else if speaking && silence==0 {
+					// Absorb 1-2 ticks of hardware-mic vs Tokio-timer skew without injecting
+					// mid-utterance Opus silence packets or flapping op 5 speaking state.
+					let muted_or_off = !enabled || control.muted || control.deafened || capture_stalled;
+					if !muted_or_off && mic_starve_ticks < 2 {
+						mic_starve_ticks += 1;
+					} else {
+						mic_starve_ticks = 0;
+						silence = 5;
+					}
+				}
+				if enabled && (active || silence>0) {
+					let start = metrics.start();
+					let mut header=[0;12];header[0]=0x80;header[1]=120;header[2..4].copy_from_slice(&sequence.to_be_bytes());header[4..8].copy_from_slice(&timestamp.to_be_bytes());header[8..12].copy_from_slice(&ssrc.to_be_bytes());
+					let crypto = encryption.as_mut().ok_or("Missing voice transport key")?;
+					if active {
+						let frame=latest.unwrap();
+						for (sample, pair) in frame.iter().zip(stereo.as_chunks_mut::<2>().0) {
+							let sample = if sample.is_finite() {sample.clamp(-1.0,1.0)} else {0.0};
+							pair[0] = sample;
+							pair[1] = sample;
+						}
+						soft_clip.apply(&mut stereo);
+						let length=encoder.encode_float(&stereo,&mut encoded).map_err(|_|"Opus encoding failed")?;
+						let data=dave.session.encrypt_opus(&encoded[..length]).map_err(|_|"DAVE audio encryption failed")?;
+						crypto.seal_into(&header, &data, &mut wire_buf)?;
+					} else {
+						silence-=1;
+						crypto.seal_into(&header, &davey::OPUS_SILENCE_PACKET, &mut wire_buf)?;
+					}
+					metrics.finish(crate::diagnostics::Stage::Encode, start);
+					if let Some(socket)=&udp {udp_failures.send(socket,&wire_buf,"Voice UDP send failed")?;}
+					sequence=sequence.wrapping_add(1);
+					if !active && silence==0 {
+						speaking=false;
+						if ws.try_send_json(json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).is_err() {
+							reconnect=Some("Voice signaling write timed out; rejoin the call");
+							continue;
+						}
+					}
+					if active {silence=0;}
+				}
+				timestamp=timestamp.wrapping_add(960);
+				let mut drops = 0;
+				if enabled && !control.deafened {
+					if playback_stalled {mixer.clear();}
+					let start = metrics.start();
+					let (frame,remote_audio)=mixer.pop_with_volumes(&control.user_volumes);
+					let extra=stream_audio.as_ref().and_then(|aux|stream_playout.next(aux,control.stream_volume,true,playback_stalled));
+					let frame=crate::PlaybackFrame::mix(frame,extra);
+					metrics.finish(crate::diagnostics::Stage::Mix, start);
+					if let Some(frame)=frame {drops = u64::from(playback.try_send(frame).is_err());}
+					if !heard && remote_audio {heard=true;emit(Status::RemoteAudio).map_err(|_|"Call interface closed")?;}
+				} else {mixer.clear();if let Some(aux)=&stream_audio {let _=stream_playout.next(aux,0,false,false);}}
+				if enabled && let Some(decoder)=&decoder {
+					receive_video(&mut receivers,decoder,&mut dave,&mut metrics,None,now_std)?;
+				}
+				if enabled && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
+					for (header,body) in receivers.nacks(ssrc,now_std) {
+						crypto.seal_rtcp_into(&header,&body,&mut wire_buf)?;
+						udp_failures.send(socket,&wire_buf,"Voice NACK send failed")?;
+						metrics.video(Video::NacksSent,1);
+					}
+					if decoder.is_some() && now>=next_receive_report {
+						receive_reports.retain(|source| receivers.has_source(source));
+						let (header,body)=receive_reports.report(ssrc,now_std);
+						crypto.seal_rtcp_into(&header,&body,&mut wire_buf)?;
+						udp_failures.send(socket,&wire_buf,"Voice reception report failed")?;
+						metrics.video(Video::ReceiverReportsSent,1);
+						next_receive_report=now+Duration::from_secs(1);
+					}
+					if decoder.is_some() && now>=next_transport_feedback {
+						// Bound feedback rate, datagram size and work per tick.
+						for _ in 0..2 {
+							let Some(report)=transport_feedback.report(ssrc,now_std) else {break;};
+							crypto.seal_rtcp_into(&report.header,&report.body,&mut wire_buf)?;
+							udp_failures.send(socket,&wire_buf,"Voice transport feedback failed")?;
+							metrics.video(Video::TwccSent,1);
+							metrics.video(Video::TwccReported,report.received);
+							metrics.video(Video::TwccMissing,report.missing);
+						}
+						metrics.video(Video::TwccDiscarded,transport_feedback.take_discarded());
+						next_transport_feedback=now+crate::transport_feedback::FEEDBACK_INTERVAL;
+					}
+				}
+				watch.tick(&mut metrics,&mut receivers,decoder.as_ref(),now);
+				// Lost or stalled pictures stay frozen until the sender refreshes; ask twice a second at most.
+				if enabled && let Some(lost)=&lost && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
+					receivers.absorb(lost);
+					let requests=receivers.take_keyframe_requests(now_std);
+					metrics.video(Video::PliSent,requests.len() as u64);
+					for media in requests {
+						let (header,body)=pli(ssrc,media);
+						crypto.seal_rtcp_into(&header,&body,&mut wire_buf)?;
+						udp_failures.send(socket,&wire_buf,"Voice RTCP send failed")?;
+					}
+				}
+				let camera_enabled=enabled && video.available() && control.camera!=0;
+				let camera_changed=video.generation!=control.camera;
+				if !camera_enabled || camera_changed {video.restart();}
+				// A new camera generation may run at another frame rate: withdraw the old
+				// announcement so the next picture announces the current one.
+				if video.announced && (!camera_enabled || camera_changed) {
+					if ws.try_send_json(video.announcement(ssrc,false,control.camera_rate)).is_err() {
+						reconnect=Some("Voice signaling write timed out; rejoin the call");
+						continue;
+					}
+					video.announced=false;
+				}
+				video.generation=control.camera;
+				// Pictures predict from their predecessor: any frame dropped here breaks
+				// the chain, and the camera is asked for a keyframe to restart it.
+				// Bounded per tick, so a producer that keeps refilling the channel cannot
+				// starve audio, reception or signaling.
+				let mut camera_send_failed = false;
+				for _ in 0..crate::camera_video::MAX_QUEUED_FRAMES {
+					let Some(camera)=&camera else {break;};
+					let Ok(frame)=camera.try_recv() else {break;};
+					if !camera_enabled || frame.generation!=control.camera
+						|| frame.data.len()>crate::camera_video::MAX_FRAME_BYTES {continue;}
+					if !video.accepts(&frame) {
+						if now>=camera_keyframe_at {
+							crate::camera::request_keyframe();
+							camera_keyframe_at=now+Duration::from_millis(300);
+						}
+						continue;
+					}
+					if !video.announced {
+						if ws.try_send_json(video.announcement(ssrc,true,control.camera_rate)).is_err() {
+							camera_send_failed = true;
+							break;
+						}
+						video.announced=true;
+					}
+					let normalized=crate::video_codec::sps::normalize(&frame.data)?;
+					let encrypted=dave.session.encrypt(davey::MediaType::VIDEO,davey::Codec::H264,&normalized).map_err(|_|"DAVE camera encryption failed")?;
+					video.packetize(&encrypted,frame.timestamp,encryption.as_mut().ok_or("Missing camera transport key")?)?;
+				}
+				if camera_send_failed {
+					reconnect=Some("Voice signaling write timed out; rejoin the call");
+					continue;
+				}
+				let [bridge_drops,bridge_underruns]=stream_playout.take_stats();
+				metrics.stream_audio([0,0,0,0,0,0,0,0,bridge_drops,bridge_underruns]);
+				metrics.poll(false, drops, capture_stalled, 0);
+				if now >= speakers_at {
+					let mut users=[0;64];
+					users[0]=if local_activity>0 {credentials.user.0} else {0};
+					for (slot,user) in users[1..].iter_mut().zip(mixer.speaking()) {*slot=user;}
+					if users != last_speakers {
+						emit(Status::Speaking(Box::new(users))).map_err(|_|"Call interface closed")?;
+						last_speakers=users;
+					}
+					speakers_at=now+Duration::from_millis(100);
+				}
+			},
+			result=async {match &udp {Some(socket)=>socket.recv(&mut packet).await,None=>std::future::pending().await}}=>{
+				let first_length=match result {Ok(length)=>length,Err(error) if transient_receive(&error)=>continue,Err(_)=>return Err("Voice UDP receive failed")};
+				let mut length = first_length;
+				for batch_index in 0..MAX_UDP_BATCH {
+					if batch_index > 0 {
+						if discovering {break;}
+						let Some(socket) = &udp else {break;};
+						match socket.try_recv(&mut packet) {
+							Ok(n) => length = n,
+							Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+							Err(error) if transient_receive(&error) => continue,
+							Err(_) => return Err("Voice UDP receive failed"),
+						}
+					}
+					if length>MAX_PACKET {continue;}
+					if discovering {
+						let (address,port)=discovery(&packet[..length],ssrc)?;
+						ws.try_send_json(json!({"op":1,"d":{"protocol":"udp","data":{"address":address.to_string(),"port":port,"mode":MODE},"codecs":if video_capable{vec![json!({"name":"opus","type":"audio","priority":1000,"payload_type":120}),json!({"name":"H264","type":"video","priority":1000,"payload_type":101,"rtx_payload_type":102,"encode":camera.is_some(),"decode":decoder.is_some()})]}else{vec![json!({"name":"opus","type":"audio","priority":1000,"payload_type":120})]}}}))?;
+						discovering=false;break;
+					}
+					let Some(crypto)=&encryption else{continue;};
+					let now=Instant::now();
+					let received_at=now.into_std();
+					// RTCP updates reception-report timing. A receiver that lost camera pictures
+					// (PLI) or packets (NACK, no RTX here) stays frozen until the next keyframe,
+					// so request one at most twice a second.
+					if crypto.open_rtcp_into(&packet[..length], &mut rtcp_buf) {
+						let _=receive_reports.sender_reports(&rtcp_buf,received_at);
+						if video.announced && let Some(feedback)=crate::crypto::Encryption::parse_feedback(&rtcp_buf,video.ssrc()) && (feedback.keyframe || !feedback.nacks.is_empty()) && now>=camera_keyframe_at {
+							crate::camera::request_keyframe();
+							camera_keyframe_at=now+Duration::from_millis(500);
+						}
+						continue;
+					}
+					let start = metrics.start();
+					let Some(mut rtp)=crypto.open_in_place(&mut packet[..length]) else{metrics.video(Video::OpenFailed,1);continue;};
+					if dave.ready && decoder.is_some() && let Some(sequence)=rtp.transport_sequence {
+						transport_feedback.receive(sequence,received_at);
+						metrics.video(Video::TwccReceived,1);
+					}
+					// Count video and RTX datagrams before restoration, which drops unknown RTX.
+					let is_rtx = rtp.payload_type == 102;
+					if rtp.payload_type==101 || is_rtx {metrics.video(Video::RtpBytes,length as u64);}
+					if is_rtx {
+						metrics.video(Video::Rtx,1);
+						let Some((media,sequence,rest))=receivers.restore_rtx_slice(rtp.ssrc,rtp.payload) else{continue;};
+						rtp.ssrc=media;rtp.sequence=sequence;rtp.payload_type=101;rtp.payload=rest;
+					}
+					if rtp.payload_type==101 {
+						metrics.video(Video::Packets,1);
+						let Some(decoder)=&decoder else{continue;};
+						if !dave.ready {metrics.video(Video::NotReady,1);continue;}
+						if !is_rtx && receivers.has_source(rtp.ssrc) {receive_reports.receive(rtp.ssrc,rtp.sequence,rtp.timestamp,received_at);}
+						let first=receivers.push_at(rtp.ssrc,rtp.sequence,rtp.timestamp,rtp.marker,rtp.payload,received_at);
+						receive_video(&mut receivers,decoder,&mut dave,&mut metrics,first,received_at)?;
+						continue;
+					}
+					if rtp.payload_type!=120 {continue;}
+					let (source,seq)=(rtp.ssrc,rtp.sequence);
+					let Some(user)=mixer.user(source) else{continue;};
+					if !dave.ready || !dave.contains(user) || controls.borrow().deafened {continue;}
+					let Ok(opus)=dave.session.decrypt(user,davey::MediaType::AUDIO,rtp.payload) else{continue;};
+					mixer.push(source,seq,opus);
+					metrics.finish(crate::diagnostics::Stage::Receive, start);
+				}
+			},
+			event=ws.read.next()=>{
+				let event=match event {
+					// Transient closes and server crashes preserve the voice session for op 7 Resume.
+					Some(Ok(Message::Close(frame))) if resumable_close(frame.as_ref()) => {
+						reconnect=Some("Voice socket closed; rejoin the call");
+						continue;
+					}
+					Some(Ok(message)) => message,
+					_=>{reconnect=Some("Voice socket failed; rejoin the call");continue;}
+				};
+				if signal_window.elapsed()>Duration::from_secs(1){signal_window=Instant::now();signal_count=0;}
+				signal_count+=1;if signal_count>256{return Err("Voice signaling exceeded the bounded processing rate");}
+				match event {
+					Message::Text(text)=>{
+						let mut event:Value=serde_json::from_str(&text).map_err(|_|"Invalid voice JSON")?;
+						if let Some(seq)=event["seq"].as_i64(){seq_ack=seq;}
+						let op=number(&event,"op")?;let data=&mut event["d"];
+						metrics.signal(Signal::Text,1);
+						metrics.signal(signal_of(op),1);
+						match op {
+							8=>{
+								let interval=data["heartbeat_interval"].as_f64().filter(|v|v.is_finite() && *v>=100.0 && *v<=120_000.0).ok_or("Invalid voice heartbeat interval")? as u64;
+								if !(100..=120000).contains(&interval) || heartbeat_ms.is_some(){return Err("Invalid voice heartbeat negotiation");}
+								heartbeat_ms=Some(interval.clamp(5000,15000));heartbeat_at=Instant::now();
+							},
+							6=>if let Some((sent_nonce,sent_at))=awaiting_ack
+								&& acknowledges(Some(sent_nonce),missed_acks,data["t"].as_u64()) {
+								// A late ACK can restore liveness, but its send timestamp was replaced.
+								if data["t"].as_u64()==Some(sent_nonce) {
+									emit(Status::Latency(Some(sent_at.elapsed()))).map_err(|_|"Call interface closed")?;
+								}
+								awaiting_ack=None;missed_acks=0;
+								// A healthy resumed socket renews the consecutive resume budget.
+								if !resuming {resume_attempts=0;}
+							},
+							2=>{
+								if udp.is_some(){return Err("Unexpected voice transport replacement; rejoin the call");}
+								ssrc=u32::try_from(number(data,"ssrc")?).map_err(|_|"Invalid voice SSRC")?;
+								video.configure(data,ssrc);
+								// Video-capable clients announce their audio SSRC even with the camera off.
+								 if camera.is_some() {ws.try_send_json(video.announcement(ssrc,false,Default::default()))?;}
+								let address:IpAddr=data["ip"].as_str().ok_or("Missing voice server address")?.parse().map_err(|_|"Invalid voice server address")?;
+								if !public_ip(address) && !(cfg!(test) && local_test && address.is_loopback()){return Err("Voice server advertised a nonpublic address");}
+								let port=u16::try_from(number(data,"port")?).ok().filter(|p|*p>0).ok_or("Invalid voice server port")?;
+								if !data["modes"].as_array().is_some_and(|m|m.iter().any(|m|m.as_str()==Some(MODE))){return Err("Required voice transport encryption is unavailable");}
+								let socket=UdpSocket::bind(if address.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"}).await.map_err(|_|"Could not bind voice UDP socket")?;
+								configure_udp_socket(&socket);
+								socket.connect(SocketAddr::new(address,port)).await.map_err(|_|"Could not connect voice UDP socket")?;
+								let mut probe=[0;74];probe[..4].copy_from_slice(&[0,1,0,70]);probe[4..8].copy_from_slice(&ssrc.to_be_bytes());socket.send(&probe).await.map_err(|_|"Voice UDP discovery failed")?;
+								udp=Some(socket);discovering=true;discovery_deadline=Instant::now()+Duration::from_secs(8);
+								emit(Status::Discovering).map_err(|_|"Call interface closed")?;
+							},
+							4=>{
+								if encryption.is_some() || udp.is_none() || discovering {return Err("Unexpected voice session description");}
+								if data["mode"].as_str()!=Some(MODE) || data["dave_protocol_version"].as_u64()!=Some(1){return Err("Required DAVE version 1 encryption was not negotiated");}
+								let values=data["secret_key"].take();let values=values.as_array().ok_or("Missing voice transport key")?;
+								if values.len()!=32{return Err("Invalid voice transport key");}
+								let mut key=Zeroizing::new([0;32]);for (out,v) in key.iter_mut().zip(values){*out=v.as_u64().and_then(|v|u8::try_from(v).ok()).ok_or("Invalid voice transport key")?;}
+								encryption=Some(Encryption::new(&key));secured_at=Some(Instant::now());
+								// Register the audio SSRC without opening a microphone or sending media.
+								ws.try_send_json(json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}}))?;
+								video.negotiated=h264_negotiated(data);
+								if camera.is_some(){emit(Status::CameraAvailable(video.available())).map_err(|_|"Call interface closed")?;}
+								ws.try_send(Message::Binary(dave.key_package()?.into()))?;
+								emit(Status::TransportReady).map_err(|_|"Call interface closed")?;
+								emit(Status::Securing).map_err(|_|"Call interface closed")?;
+							},
+							5=>{
+								let user=id(data,"user_id")?;
+								if user!=credentials.user.0 && dave.contains(user) {let value=u32::try_from(number(data,"ssrc")?).map_err(|_|"Invalid voice SSRC")?;mixer.announce(user,value)?;}
+							},
+							11=>{
+								let ids=data["user_ids"].as_array().ok_or("Missing voice participants")?;
+								if ids.len()>crate::crypto::MAX_PARTICIPANTS {return Err("Voice channel exceeds the 64 participant limit");}
+								let ids=ids.iter().map(|v|v.as_str().and_then(|v|v.parse::<u64>().ok()).filter(|v|*v!=0).ok_or("Malformed voice participant")).collect::<Result<Vec<_>,_>>()?;
+								let was_ready=dave.ready;
+								if dave.connect(&ids)? {
+									if was_ready {
+										dave.ready=true;
+									} else {
+										restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);
+										deadline=Some(Instant::now()+Duration::from_secs(90));
+										capture_reset=true;
+										mixer.clear();
+									}
+								}
+							},
+							13=>{
+								let user=id(data,"user_id")?;mixer.remove(user);receivers.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}
+								let was_group_member=dave.is_group_member(user);
+								let was_ready=dave.ready;
+								if dave.disconnect(user)? {
+									if dave.alone() {
+										restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);
+										capture_reset=true;
+										mixer.clear();
+										dave.enter_sole_member_waiting()?;
+										deadline=None;
+										waiting_announced=true;
+										ready_announced=false;
+										emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
+									} else if was_ready {
+										// The remaining members still share the current epoch until the removal commit.
+										dave.ready=true;
+										deadline=None;
+									} else if was_group_member {
+										restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);
+										deadline=Some(Instant::now()+Duration::from_secs(30));
+										capture_reset=true;
+										mixer.clear();
+									}
+								}
+							},
+							21=>{
+								restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);
+								if number(data,"protocol_version")?!=1 {return Err("Discord requested a voice encryption downgrade; call stopped");}
+								capture_reset=true;
+								let id = transition(data)?;
+								dave.prepare_protocol(id);
+								if id == 0 {
+									if dave.session.is_ready(){
+										dave.execute(0)?;
+									} else if dave.alone(){
+										dave.enter_sole_member_waiting()?;
+										deadline=None;
+										waiting_announced=true;
+										ready_announced=false;
+										emit(Status::WaitingForPeer).map_err(|_|"Call interface closed")?;
+									} else {
+										dave.pending_protocol=None;dave.ready=false;
+									}
+								} else if ws.try_send_json(json!({"op":23,"d":{"transition_id":id}})).is_err() {
+									reconnect=Some("Voice signaling write timed out; rejoin the call");
+									continue;
+								}
+							},
+							22=>{restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);dave.execute(transition(data)?)?;},
+							24=>{
+								restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);
+								if number(data,"protocol_version")?!=1 {return Err("Unsupported DAVE protocol version; call stopped");}
+								if number(data,"epoch")?==1 {
+									capture_reset=true;dave.reinitialize()?;deadline=Some(Instant::now()+Duration::from_secs(30));
+									if ws.try_send(Message::Binary(dave.key_package()?.into())).is_err() {
+										reconnect=Some("Voice signaling write timed out; rejoin the call");
+										continue;
+									}
+								}
+							},
+							9=>{
+								if !resuming{return Err("Unexpected voice resumption");}
+								if camera.is_some() && ws.try_send_json(video.announcement(ssrc,false,Default::default())).is_err() {
+									reconnect=Some("Voice signaling write timed out; rejoin the call");
+									continue;
+								}
+								if ws.try_send_json(json!({"op":5,"d":{"speaking":0,"delay":0,"ssrc":ssrc}})).is_err() {
+									reconnect=Some("Voice signaling write timed out; rejoin the call");
+									continue;
+								}
+								speaking=false;silence=0;mic_starve_ticks=0;
+								resuming=false;
+							},
+							12=>{
+								let user=id(data,"user_id")?;
+								if user!=credentials.user.0 && dave.contains(user) {
+									if let Some(value)=data["audio_ssrc"].as_u64().and_then(|v|u32::try_from(v).ok()) {mixer.announce(user,value)?;}
+									if let Some(decoder) = decoder.as_ref() {announce_video(&mut receivers,decoder,user,data)?;}
+								}
+							},
+							14..=20=>{},
+							_=>return Err("Unsupported voice signaling opcode; call stopped"),
+						}
+					},
+					Message::Binary(bytes)=>{
+						if bytes.len()<3 {return Err("Truncated DAVE signaling");}
+						seq_ack=i64::from(u16::from_be_bytes([bytes[0],bytes[1]]));
+						let opcode=bytes[2];let data=&bytes[3..];
 
-							   match opcode {
-								   25=>dave.session.set_external_sender(data).map_err(|_|"DAVE external sender validation failed")?,
-								   27=>{
-									   if let Some(response)=dave.proposals(data)? && send(&mut ws,Message::Binary(response.into())).await.is_err() {
-										   reconnect=Some("Voice signaling write timed out; rejoin the call");
-										   continue;
-									   }
-								   },
-								   29|30=>{
-									   restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);
-									   ready_announced=false;waiting_announced=false;
-									   match dave.group_changed(opcode,data){
-										   Ok(id)=>{
-											   if id!=0 && json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await.is_err() {
-												   reconnect=Some("Voice signaling write timed out; rejoin the call");
-												   continue;
-											   }
-										   },
-										   Err(_)=>{
-											   if data.len()<2 {return Err("Truncated DAVE transition");}
-											   let id=u16::from_be_bytes([data[0],data[1]]);
-											   if json_send(&mut ws,json!({"op":31,"d":{"transition_id":id}})).await.is_err() {
-												   reconnect=Some("Voice signaling write timed out; rejoin the call");
-												   continue;
-											   }
-											   dave.reset()?;
-											   if send(&mut ws,Message::Binary(dave.key_package()?.into())).await.is_err() {
-												   reconnect=Some("Voice signaling write timed out; rejoin the call");
-												   continue;
-											   }
-										   }
-									   }
-									   // A live call only re-announces Ready with the new privacy code.
-									   if dave.ready {
-										   deadline=None;
-									   } else {
-										   capture_reset=true;mixer.clear();
-										   deadline=Some(Instant::now()+Duration::from_secs(30));
-										   emit(Status::Securing).map_err(|_|"Call interface closed")?;
-									   }
-								   },
-								   _=>return Err("Unsupported DAVE opcode; call stopped"),
-							   }
-						   },
-						   Message::Ping(data)=>{
-							   if send(&mut ws,Message::Pong(data)).await.is_err() {
-								   reconnect=Some("Voice signaling write timed out; rejoin the call");
-								   continue;
-							   }
-						   },
-						   // Kicked, rate limited, or call terminated: Discord says not to reconnect.
-						   Message::Close(Some(frame)) if matches!(u16::from(frame.code),4014|4021|4022)=>return Err(DISCONNECTED_BY_DISCORD),
-						   Message::Close(_)=>return Err("Discord voice connection closed; rejoin the call"),
-						   Message::Pong(_)=>{},
-						   _=>return Err("Unsupported voice websocket frame"),
-					   }
-				   }
-			   }
+						match opcode {
+							25=>dave.session.set_external_sender(data).map_err(|_|"DAVE external sender validation failed")?,
+							27=>{
+								if let Some(response)=dave.proposals(data)? && ws.try_send(Message::Binary(response.into())).is_err() {
+									reconnect=Some("Voice signaling write timed out; rejoin the call");
+									continue;
+								}
+							},
+							29|30=>{
+								restart_camera(&mut video,&mut camera_keyframe_at,crate::camera::request_keyframe);
+								ready_announced=false;waiting_announced=false;
+								match dave.group_changed(opcode,data){
+									Ok(id)=>{
+										if id!=0 && ws.try_send_json(json!({"op":23,"d":{"transition_id":id}})).is_err() {
+											reconnect=Some("Voice signaling write timed out; rejoin the call");
+											continue;
+										}
+									},
+									Err(_)=>{
+										if data.len()<2 {return Err("Truncated DAVE transition");}
+										let id=u16::from_be_bytes([data[0],data[1]]);
+										if ws.try_send_json(json!({"op":31,"d":{"transition_id":id}})).is_err() {
+											reconnect=Some("Voice signaling write timed out; rejoin the call");
+											continue;
+										}
+										dave.reset()?;
+										if ws.try_send(Message::Binary(dave.key_package()?.into())).is_err() {
+											reconnect=Some("Voice signaling write timed out; rejoin the call");
+											continue;
+										}
+									}
+								}
+								// A live call only re-announces Ready with the new privacy code.
+								if dave.ready {
+									deadline=None;
+								} else {
+									capture_reset=true;mixer.clear();
+									deadline=Some(Instant::now()+Duration::from_secs(30));
+									emit(Status::Securing).map_err(|_|"Call interface closed")?;
+								}
+							},
+							_=>return Err("Unsupported DAVE opcode; call stopped"),
+						}
+					},
+					Message::Ping(data)=>{
+						if ws.try_send(Message::Pong(data)).is_err() {
+							reconnect=Some("Voice signaling write timed out; rejoin the call");
+							continue;
+						}
+					},
+					// Kicked, rate limited, or call terminated: Discord says not to reconnect.
+					Message::Close(Some(frame)) if matches!(u16::from(frame.code),4014|4021|4022)=>return Err(DISCONNECTED_BY_DISCORD),
+					Message::Close(_)=>return Err("Discord voice connection closed; rejoin the call"),
+					Message::Pong(_)=>{},
+					_=>return Err("Unsupported voice websocket frame"),
+				}
+			}
+		}
 	}
 }
 
@@ -1265,11 +1512,14 @@ fn decrypt_video(
 	frame: Vec<u8>,
 ) -> Option<Encoded> {
 	if !dave.contains(user) {
+		receivers.recycle_buffer(frame);
 		metrics.video(Video::NotReady, 1);
 		return None;
 	}
 	let start = metrics.start();
-	let Ok(data) = dave.session.decrypt(user, davey::MediaType::VIDEO, &frame) else {
+	let decrypted = dave.session.decrypt(user, davey::MediaType::VIDEO, &frame);
+	receivers.recycle_buffer(frame);
+	let Ok(data) = decrypted else {
 		receivers.require_keyframe(user);
 		metrics.video(Video::DecryptFailed, 1);
 		return None;
@@ -1311,8 +1561,9 @@ fn receive_video(
 	dave: &mut Dave,
 	metrics: &mut crate::diagnostics::Metrics,
 	mut first: Option<(u64, Vec<u8>)>,
+	now: std::time::Instant,
 ) -> Result<(), &'static str> {
-	while let Some((user, frame)) = first.take().or_else(|| receivers.pop()) {
+	while let Some((user, frame)) = first.take().or_else(|| receivers.pop_at(now)) {
 		let Some(frame) = decrypt_video(receivers, dave, metrics, user, Codec::H264, frame) else {
 			continue;
 		};
@@ -1331,8 +1582,9 @@ fn receive_stream_video(
 	dave: &mut Dave,
 	metrics: &mut crate::diagnostics::Metrics,
 	mut first: Option<crate::video_receive::Received>,
+	now: std::time::Instant,
 ) {
-	while let Some(received) = first.take().or_else(|| receivers.pop_timed()) {
+	while let Some(received) = first.take().or_else(|| receivers.pop_timed_at(now)) {
 		let Some(frame) = decrypt_video(
 			receivers,
 			dave,
@@ -1347,7 +1599,6 @@ fn receive_stream_video(
 			frame,
 			source: received.source,
 		};
-		let now = std::time::Instant::now();
 		let deadline = sync.deadline(
 			received.user,
 			received.source,
@@ -1366,12 +1617,23 @@ fn receive_stream_video(
 	}
 }
 
-/// Folds remote video state into the diagnostics report once per tick.
+struct UserWatch {
+	user: u64,
+	pictures: u64,
+	last_picture_at: Option<Instant>,
+	last_rtp_media_at: Option<std::time::Instant>,
+	unrendered_since: Option<Instant>,
+}
+
+/// Folds remote video state into the diagnostics report once per tick and tracks stalls
+/// per user so static screen shares (no RTP media) never trigger false PLI storms and one
+/// active camera never masks another participant's freeze.
 struct VideoWatch {
 	last_picture_at: Instant,
 	pictures: u64,
 	errors: u64,
 	stale: u64,
+	users: Vec<UserWatch>,
 }
 
 impl VideoWatch {
@@ -1381,11 +1643,12 @@ impl VideoWatch {
 			pictures: 0,
 			errors: 0,
 			stale: 0,
+			users: Vec::new(),
 		}
 	}
 
-	/// Returns true while video is stalled: a source is announced but no picture arrived
-	/// recently. Every announced sender is asked for a keyframe for as long as that holds.
+	/// Returns true while any source is receiving RTP video media without producing decoded
+	/// pictures for at least `VIDEO_STALL`. Static/idle sources with no new RTP stay un-gated.
 	fn tick(
 		&mut self,
 		metrics: &mut crate::diagnostics::Metrics,
@@ -1414,6 +1677,10 @@ impl VideoWatch {
 			Video::DecodeQueueMs,
 			decoder.counters.queue_ms.swap(0, Ordering::Relaxed),
 		);
+		metrics.video_max(
+			Video::DecodeUs,
+			decoder.counters.decode_us.load(Ordering::Relaxed),
+		);
 		let stale = decoder.counters.stale.load(Ordering::Relaxed);
 		metrics.video(Video::StaleFrames, stale.wrapping_sub(self.stale));
 		self.stale = stale;
@@ -1439,10 +1706,61 @@ impl VideoWatch {
 				gap.as_millis().min(u128::from(u64::MAX)) as u64,
 			);
 		}
-		// A clean stop leaves nothing marked lost, so only elapsed time can reveal it.
-		let stalled = receivers.has_sources() && gap >= VIDEO_STALL;
+		let mut media_activity = [(0u64, None); crate::video_receive::MAX_SOURCES];
+		let media_count = receivers.user_media_activity(&mut media_activity);
+		let mut user_pics = [(0u64, 0u64); crate::video_receive::MAX_SOURCES];
+		let pics_count = decoder.counters.snapshot_user_pictures(&mut user_pics);
+		self.users.retain(|entry| {
+			media_activity[..media_count]
+				.iter()
+				.any(|(user, _)| *user == entry.user)
+		});
+		let mut stalled = false;
+		for &(user, rtp_at) in &media_activity[..media_count] {
+			let pic_count = user_pics[..pics_count]
+				.iter()
+				.find(|(known, _)| *known == user)
+				.map_or(0, |(_, count)| *count);
+			let index = match self.users.iter().position(|entry| entry.user == user) {
+				Some(index) => index,
+				None if self.users.len() < crate::video_receive::MAX_SOURCES => {
+					self.users.push(UserWatch {
+						user,
+						pictures: 0,
+						last_picture_at: None,
+						last_rtp_media_at: None,
+						unrendered_since: None,
+					});
+					self.users.len() - 1
+				}
+				None => continue,
+			};
+			let entry = &mut self.users[index];
+			if pic_count != entry.pictures {
+				entry.pictures = pic_count;
+				entry.last_picture_at = Some(now);
+				entry.last_rtp_media_at = rtp_at;
+				entry.unrendered_since = None;
+			} else if let Some(media_at) = rtp_at {
+				if entry.last_picture_at.is_none() {
+					entry
+						.unrendered_since
+						.get_or_insert_with(|| Instant::from_std(media_at));
+					entry.last_rtp_media_at = Some(media_at);
+				} else if entry.last_rtp_media_at.is_none_or(|prev| media_at > prev) {
+					entry.last_rtp_media_at = Some(media_at);
+					entry.unrendered_since.get_or_insert(now);
+				}
+			}
+			if entry
+				.unrendered_since
+				.is_some_and(|since| now.saturating_duration_since(since) >= VIDEO_STALL)
+			{
+				receivers.require_keyframe(user);
+				stalled = true;
+			}
+		}
 		if stalled {
-			receivers.require_all_keyframes();
 			metrics.video(Video::StallTicks, 1);
 		}
 		stalled
@@ -1596,23 +1914,23 @@ async fn run_stream_inner(
 		.max_frame_size(Some(MAX_SIGNAL))
 		.write_buffer_size(0)
 		.max_write_buffer_size(MAX_SIGNAL * 2);
-	let mut ws = timeout(
-		Duration::from_secs(15),
-		client_core::fingerprint::websocket(&url, config),
-	)
-	.await
-	.map_err(|_| "Stream connection timed out")?
-	.map_err(|_| "Stream TLS connection failed")?;
-	json_send(
-		&mut ws,
-		json!({"op":0,"d":{
-			"server_id":stream_server.to_string(),"user_id":credentials.user.to_string(),
-			"session_id":credentials.session.expose(),"token":credentials.token.expose(),
-			"video":true,"streams":if video.is_some(){vec![json!({"type":"video","rid":"100","quality":100})]}else{vec![]},
-			"max_dave_protocol_version":1
-		}}),
-	)
-	.await?;
+	let mut ws = WsChannel::new(
+		timeout(
+			Duration::from_secs(15),
+			client_core::fingerprint::websocket(&url, config),
+		)
+		.await
+		.map_err(|_| "Stream connection timed out")?
+		.map_err(|_| "Stream TLS connection failed")?,
+		"Stream signaling disconnected",
+		"Stream signaling write timed out",
+	);
+	ws.try_send_json(json!({"op":0,"d":{
+		"server_id":stream_server.to_string(),"user_id":credentials.user.to_string(),
+		"session_id":credentials.session.expose(),"token":credentials.token.expose(),
+		"video":true,"streams":if video.is_some(){vec![json!({"type":"video","rid":"100","quality":100})]}else{vec![]},
+		"max_dave_protocol_version":1
+	}}))?;
 	let mut dave = Dave::with_identity(
 		credentials.user.0,
 		credentials.peer.map(|id| id.0),
@@ -1641,6 +1959,10 @@ async fn run_stream_inner(
 			.map_or(250_000, |video| video.settings.bit_rate()),
 		Instant::now(),
 	);
+	if let Some(video) = &video {
+		video.bitrate.store(rate.target, Ordering::Release);
+		metrics.video_set(Video::TargetBps, u64::from(rate.target));
+	}
 	let mut heartbeat_ms = None;
 	let mut heartbeat_at = Instant::now();
 	let mut heartbeat_nonce = 0u64;
@@ -1660,6 +1982,8 @@ async fn run_stream_inner(
 	let mut signal_window = Instant::now();
 	let mut signal_count = 0u16;
 	let mut packet = [0u8; MAX_PACKET + 1];
+	let mut wire_buf = Vec::with_capacity(MAX_PACKET);
+	let mut rtcp_buf = Vec::with_capacity(MAX_PACKET);
 	let mut tick = tokio::time::interval(Duration::from_millis(20));
 	tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 	loop {
@@ -1678,9 +2002,7 @@ async fn run_stream_inner(
 			outgoing_keyframe = false;
 			emit(Status::Securing).map_err(|_| "Stream interface closed")?;
 			if resume_attempts > 1 {
-				let backoff = Duration::from_millis(u64::from(resume_attempts - 1) * 400)
-					.min(Duration::from_secs(2));
-				tokio::time::sleep(backoff).await;
+				tokio::time::sleep(resume_backoff(resume_attempts)).await;
 			}
 			deadline = Some(Instant::now() + Duration::from_secs(30));
 			heartbeat_ms = None;
@@ -1707,18 +2029,19 @@ async fn run_stream_inner(
 					continue;
 				}
 			};
-			ws = replacement;
-			if json_send(
-				&mut ws,
-				json!({"op":7,"d":{
+			ws = WsChannel::new(
+				replacement,
+				"Stream signaling disconnected",
+				"Stream signaling write timed out",
+			);
+			if ws
+				.try_send_json(json!({"op":7,"d":{
 					"server_id":stream_server.to_string(),
 					"session_id":credentials.session.expose(),
 					"token":credentials.token.expose(),
 					"seq_ack":seq_ack
-				}}),
-			)
-			.await
-			.is_err()
+				}}))
+				.is_err()
 			{
 				reconnect = Some("Stream resume signaling failed");
 				continue;
@@ -1739,7 +2062,13 @@ async fn run_stream_inner(
 			history.clear();
 			outgoing_keyframe = false;
 		}
-		if !announced || resuming || !dave.ready || dave.transitioning() || !dave.session.is_ready()
+		// Receive-only viewers retain previous-epoch DAVE decryption keys for 10 s across
+		// non-zero member transitions, so keep playout/sync/mixer live while `dave.ready` holds.
+		if !announced
+			|| resuming
+			|| !dave.ready
+			|| (video.is_some() && dave.transitioning())
+			|| !dave.session.is_ready()
 		{
 			mixer.clear();
 			sync.clear();
@@ -1748,6 +2077,7 @@ async fn run_stream_inner(
 			}
 		}
 		if outgoing.stale(Instant::now()) {
+			metrics.video(Video::PacerStale, 1);
 			outgoing.clear();
 			history.clear();
 			outgoing_keyframe = false;
@@ -1765,18 +2095,31 @@ async fn run_stream_inner(
 			));
 		}
 		tokio::select! {
+			reason=recv_write_err(&mut ws.write_err, ws.disconnected), if ws.write_err.is_some()=>{
+				reconnect=Some(reason);
+				continue;
+			},
 			_=tokio::time::sleep_until(outgoing.deadline), if !outgoing.is_empty() || history.has_pending()=>{
 				let crypto=encryption.as_mut().ok_or("Missing stream transport key")?;
 				let socket=udp.as_ref().ok_or("Missing stream UDP socket")?;
 				let start=metrics.start();
 				let now=Instant::now();
-				if history.has_pending() && outgoing.allow_repair(now,rate.target)
-					&& let Some(packet)=history.repair(rtx_ssrc,&mut rtx_sequence,now) {
+				while history.has_pending() && outgoing.can_repair(now,rate.target) {
+					let Some(packet)=history.repair(rtx_ssrc,&mut rtx_sequence,now) else {break;};
+					outgoing.charge_repair(packet.payload.len());
 					// The original DAVE ciphertext is reused; the transport nonce is always fresh.
-					udp_failures.send(socket,&crypto.seal(&packet.header,&packet.payload)?,"Stream retransmission failed")?;
+					crypto.seal_into(&packet.header,&packet.payload,&mut wire_buf)?;
+					if udp_failures.try_send(socket,&wire_buf,"Stream retransmission failed")? {
+						metrics.video(Video::RtxSent,1);
+					} else {
+						metrics.video(Video::StreamSendDrops,1);
+					}
 				}
 				for packet in outgoing.next_batch(now,rate.target) {
-					udp_failures.send(socket,&crypto.seal(&packet.header,&packet.payload)?,"Stream UDP send failed")?;
+					crypto.seal_into(&packet.header,&packet.payload,&mut wire_buf)?;
+					if !udp_failures.try_send(socket,&wire_buf,"Stream UDP send failed")? {
+						metrics.video(Video::StreamSendDrops,1);
+					}
 					if rtx_ssrc!=0 {history.remember(packet,now);}
 				}
 				metrics.finish(crate::diagnostics::Stage::VideoSend,start);
@@ -1789,7 +2132,7 @@ async fn run_stream_inner(
 				Some(deadline)=>tokio::time::sleep_until(Instant::from_std(deadline)).await,
 				None=>std::future::pending().await,
 			}}=>{
-				if !announced || resuming || !dave.ready || dave.transitioning() || encryption.is_none() {
+				if !announced || resuming || !dave.ready || !dave.session.is_ready() || encryption.is_none() {
 					if playout.clear() {receivers.require_all_keyframes();}
 					continue;
 				}
@@ -1807,6 +2150,7 @@ async fn run_stream_inner(
 			},
 			_=tick.tick()=>{
 				let now=Instant::now();
+				let now_std=now.into_std();
 				history.expire(now);
 				if deadline.is_some_and(|at| now>=at) {return Err(negotiation_timeout(heartbeat_ms.is_some(),udp.is_some(),encryption.is_some(),&dave,resuming));}
 				if discovering && now>=discovery_deadline {return Err("Discord stream UDP discovery timed out");}
@@ -1823,7 +2167,7 @@ async fn run_stream_inner(
 						}
 					}
 					heartbeat_nonce=heartbeat_nonce.wrapping_add(1);
-					if json_send(&mut ws,json!({"op":3,"d":{"t":heartbeat_nonce,"seq_ack":seq_ack}})).await.is_err() {
+					if ws.try_send_json(json!({"op":3,"d":{"t":heartbeat_nonce,"seq_ack":seq_ack}})).is_err() {
 						reconnect=Some("Stream signaling write timed out");
 						continue;
 					}
@@ -1836,32 +2180,34 @@ async fn run_stream_inner(
 					emit(if waiting {Status::WaitingForPeer} else {Status::Securing}).map_err(|_|"Stream interface closed")?;
 					waiting_announced=waiting;
 				}
-				let secure=dave.ready&&dave.session.is_ready()&&!dave.transitioning()&&encryption.is_some()&&!discovering&&!resuming;
+				let secure=dave.ready&&dave.session.is_ready()&&(video.is_none()||!dave.transitioning())&&encryption.is_some()&&!discovering&&!resuming;
 				// A rekey can begin after initial readiness cleared the allocation deadline.
-				if !secure && !waiting {deadline.get_or_insert(now+Duration::from_secs(30));}
+				if (!secure || dave.transitioning()) && !waiting {deadline.get_or_insert(now+Duration::from_secs(30));}
+				if secure && !dave.transitioning() && announced {deadline=None;}
 				if secure && let Some(video)=&video && let Some(target)=rate.tick(now) {
 					video.bitrate.store(target,Ordering::Release);
+					metrics.video_set(Video::TargetBps,u64::from(target));
 				}
 				if secure && !announced {
 					invalidate_stream(&mut video, &mut share_audio);
 					if let Some(video)=&video {
-						if let Some(event)=soundshare_announcement(&mut share_audio,audio_ssrc) && json_send(&mut ws,event).await.is_err() {
+						if let Some(event)=soundshare_announcement(&mut share_audio,audio_ssrc) && ws.try_send_json(event).is_err() {
 							reconnect=Some("Stream signaling write timed out");
 							continue;
 						}
 						let streams=json!([{"type":"video","rid":"100","ssrc":video_ssrc,"active":true,"quality":100,"rtx_ssrc":rtx_ssrc,"max_bitrate":video.settings.bit_rate(),"max_framerate":video.settings.fps,"max_resolution":{"type":"fixed","width":video.settings.width,"height":video.settings.height}}]);
-						if json_send(&mut ws,json!({"op":12,"d":{"audio_ssrc":audio_ssrc,"video_ssrc":video_ssrc,"rtx_ssrc":rtx_ssrc,"streams":streams}})).await.is_err() {
+						if ws.try_send_json(json!({"op":12,"d":{"audio_ssrc":audio_ssrc,"video_ssrc":video_ssrc,"rtx_ssrc":rtx_ssrc,"streams":streams}})).is_err() {
 							reconnect=Some("Stream signaling write timed out");
 							continue;
 						}
 						awaiting_keyframe=true;video.keyframe.store(true, Ordering::Release); video.ready.store(true, Ordering::Release);
 					} else {
-						if json_send(&mut ws,json!({"op":12,"d":{"audio_ssrc":audio_ssrc,"video_ssrc":0,"rtx_ssrc":0,"streams":[]}})).await.is_err() {
+						if ws.try_send_json(json!({"op":12,"d":{"audio_ssrc":audio_ssrc,"video_ssrc":0,"rtx_ssrc":0,"streams":[]}})).is_err() {
 							reconnect=Some("Stream signaling write timed out");
 							continue;
 						}
 						metrics.signal(Signal::SubscribeSent,1);
-						if json_send(&mut ws,sink_wants_payload(&receivers)).await.is_err() {
+						if ws.try_send_json(sink_wants_payload(&receivers)).is_err() {
 							reconnect=Some("Stream signaling write timed out");
 							continue;
 						}
@@ -1869,7 +2215,8 @@ async fn run_stream_inner(
 						next_sink_wants=now+SINK_WANTS_INTERVAL;
 						emit(Status::Ready{privacy_code:dave.session.voice_privacy_code().unwrap_or_default().into()}).map_err(|_|"Stream interface closed")?;
 					}
-					announced=true; deadline=None;
+					announced=true;
+					if !dave.transitioning() {deadline=None;}
 				}
 				if !secure && announced {announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);emit(Status::Securing).map_err(|_|"Stream interface closed")?;}
 				metrics.stream_state([
@@ -1878,30 +2225,36 @@ async fn run_stream_inner(
 					video.as_ref().is_some_and(|video|video.ready.load(Ordering::Acquire)),
 					share_audio.is_some() || audio.is_some(),
 				], video.as_ref().and_then(|video|video.audio.as_ref()).map_or(0,|source|source.len()));
+				let tick_elapsed = now.saturating_duration_since(receive_tick);
+				let stream_stalled = tick_elapsed >= Duration::from_millis(80);
 				if let Some(audio)=&audio {
-					if now.saturating_duration_since(receive_tick)>=Duration::from_millis(80) {
+					// Only wipe A/V sync and playout on a prolonged stall (>=500 ms) so brief
+					// scheduler jitter does not force a multi-second keyframe freeze.
+					if tick_elapsed >= Duration::from_millis(500) {
 						mixer.clear();sync.clear();
 						if playout.clear() {receivers.require_all_keyframes();}
 					}
 					receive_tick=now;
 					if secure {
 						let start=metrics.start();
-						if let Some(frame)=mixer.pop_timed(&mut sync,now.into_std()) {
+						if let Some(frame)=mixer.pop_timed(&mut sync,now_std) {
 							if let Some(stamp)=&frame.presentation {
-								metrics.video_max(Video::AvDeviceOffsetMs,stamp.deadline(now.into_std()).saturating_duration_since(stamp.at).as_millis() as u64);
+								metrics.video_max(Video::AvDeviceOffsetMs,stamp.deadline(now_std).saturating_duration_since(stamp.at).as_millis() as u64);
 							}
 							let dropped=audio.try_send(frame).is_err();
 							metrics.finish(crate::diagnostics::Stage::Mix,start);
 							metrics.poll(false,u64::from(dropped),false,0);
 						}
 					} else {mixer.clear();sync.clear();}
+				} else {
+					receive_tick=now;
 				}
 				if !secure { sync.clear(); }
 				sync.retain(|user,source,rate| dave.contains(user) && if rate==48_000 {
 					mixer.user(source)==Some(user)
 				} else { receivers.owner(source)==Some(user) });
 				if secure && decoder.is_some() {
-					receive_stream_video(&mut receivers,&mut playout,&mut sync,&mut dave,&mut metrics,None);
+					receive_stream_video(&mut receivers,&mut playout,&mut sync,&mut dave,&mut metrics,None,now_std);
 				} else if playout.clear() { receivers.require_all_keyframes(); }
 				let [decoded,concealed,errors,rebufferings,up,down,buffer,target]=mixer.take_stats();
 				metrics.stream_audio([decoded,concealed,errors,rebufferings,up,down,buffer,target,0,0]);
@@ -1922,8 +2275,9 @@ async fn run_stream_inner(
 				metrics.video(Video::PlayoutDrops,timing.dropped);
 				metrics.video_max(Video::PlayoutDepth,timing.depth);
 				if secure && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
-					for (header,body) in receivers.nacks(audio_ssrc,now.into_std()) {
-						udp_failures.send(socket,&crypto.seal_rtcp(&header,&body)?,"Stream NACK send failed")?;
+					for (header,body) in receivers.nacks(audio_ssrc,now_std) {
+						crypto.seal_rtcp_into(&header,&body,&mut wire_buf)?;
+						udp_failures.send(socket,&wire_buf,"Stream NACK send failed")?;
 						metrics.video(Video::NacksSent,1);
 					}
 				}
@@ -1931,7 +2285,7 @@ async fn run_stream_inner(
 				// A viewer's subscription lapses silently and video stops with no loss to
 				// observe; refresh the sink wants while watching, and sooner while stalled.
 				if secure && announced && video.is_none() && now>=next_sink_wants {
-					if json_send(&mut ws,sink_wants_payload(&receivers)).await.is_err() {
+					if ws.try_send_json(sink_wants_payload(&receivers)).is_err() {
 						reconnect=Some("Stream signaling write timed out");
 						continue;
 					}
@@ -1940,10 +2294,11 @@ async fn run_stream_inner(
 				}
 				if secure && announced && video.is_none() && now>=next_receive_report {
 					receive_reports.retain(|source| receivers.has_source(source));
-					let (header, body)=receive_reports.report(audio_ssrc,now.into_std());
+					let (header, body)=receive_reports.report(audio_ssrc,now_std);
 					let crypto=encryption.as_mut().ok_or("Missing stream transport key")?;
 					let socket=udp.as_ref().ok_or("Missing stream UDP socket")?;
-					udp_failures.send(socket,&crypto.seal_rtcp(&header,&body)?,"Stream reception report failed")?;
+					crypto.seal_rtcp_into(&header,&body,&mut wire_buf)?;
+					udp_failures.send(socket,&wire_buf,"Stream reception report failed")?;
 					metrics.video(Video::ReceiverReportsSent,1);
 					next_receive_report=now+Duration::from_secs(1);
 				}
@@ -1952,20 +2307,25 @@ async fn run_stream_inner(
 					let socket=udp.as_ref().ok_or("Missing stream UDP socket")?;
 					// Bound feedback rate, datagram size and work per media-loop tick.
 					for _ in 0..2 {
-						let Some(report)=transport_feedback.report(audio_ssrc,now.into_std()) else {break;};
-						udp_failures.send(socket,&crypto.seal_rtcp(&report.header,&report.body)?,"Stream transport feedback failed")?;
+						let Some(report)=transport_feedback.report(audio_ssrc,now_std) else {break;};
+						crypto.seal_rtcp_into(&report.header,&report.body,&mut wire_buf)?;
+						udp_failures.send(socket,&wire_buf,"Stream transport feedback failed")?;
 						metrics.video(Video::TwccSent,1);
 						metrics.video(Video::TwccReported,report.received);
 						metrics.video(Video::TwccMissing,report.missing);
 					}
 					metrics.video(Video::TwccDiscarded,transport_feedback.take_discarded());
-					next_transport_feedback=now+Duration::from_millis(100);
+					next_transport_feedback=now+crate::transport_feedback::FEEDBACK_INTERVAL;
 				}
 				if secure && let Some(lost)=&lost && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
 					receivers.absorb(lost);
-					let requests=receivers.take_keyframe_requests(now.into_std());
+					let requests=receivers.take_keyframe_requests(now_std);
 					metrics.video(Video::PliSent,requests.len() as u64);
-					for media in requests {let (header,body)=pli(audio_ssrc,media);udp_failures.send(socket,&crypto.seal_rtcp(&header,&body)?,"Stream RTCP send failed")?;}
+					for media in requests {
+						let (header,body)=pli(audio_ssrc,media);
+						crypto.seal_rtcp_into(&header,&body,&mut wire_buf)?;
+						udp_failures.send(socket,&wire_buf,"Stream RTCP send failed")?;
+					}
 				}
 				if let Some(shared)=&mut share_audio
 					&& let Some(video)=video.as_mut()
@@ -1973,7 +2333,7 @@ async fn run_stream_inner(
 					&& let Some(frame)=shared.next(source,video.audio_epoch.load(Ordering::Acquire),secure && video.ready.load(Ordering::Acquire),Instant::now()) {
 					if !shared.speaking {
 						shared.encoder.reset_state().map_err(|_|"Stream audio encoder reset failed")?;
-						if json_send(&mut ws,json!({"op":5,"d":{"speaking":2,"delay":0,"ssrc":audio_ssrc}})).await.is_err() {
+						if ws.try_send_json(json!({"op":5,"d":{"speaking":2,"delay":0,"ssrc":audio_ssrc}})).is_err() {
 							reconnect=Some("Stream signaling write timed out");
 							continue;
 						}
@@ -1981,16 +2341,17 @@ async fn run_stream_inner(
 					}
 					let start=metrics.start();
 					let length=shared.encoder.encode_float(&frame,&mut audio_encoded).map_err(|_|"Stream audio encoding failed")?;
-					let data=dave.session.encrypt_opus(&audio_encoded[..length]).map_err(|_|"DAVE stream audio encryption failed")?.into_owned();
+					let data=dave.session.encrypt_opus(&audio_encoded[..length]).map_err(|_|"DAVE stream audio encryption failed")?;
 					let mut header=[0;12];header[0]=0x80;header[1]=120;header[2..4].copy_from_slice(&audio_sequence.to_be_bytes());header[4..8].copy_from_slice(&audio_timestamp.to_be_bytes());header[8..12].copy_from_slice(&audio_ssrc.to_be_bytes());
 					let crypto=encryption.as_mut().ok_or("Missing stream transport key")?;
 					let socket=udp.as_ref().ok_or("Missing stream UDP socket")?;
-					udp_failures.send(socket,&crypto.seal_soundshare(&header,&data)?,"Stream audio UDP send failed")?;
+					crypto.seal_soundshare_into(&header,&data,&mut wire_buf)?;
+					udp_failures.send(socket,&wire_buf,"Stream audio UDP send failed")?;
 					metrics.finish(crate::diagnostics::Stage::Encode,start);
 					audio_sequence=audio_sequence.wrapping_add(1);
 				}
 				audio_timestamp=audio_timestamp.wrapping_add(960);
-				metrics.poll(false,0,false,0);
+				metrics.poll(false,0,stream_stalled,0);
 			},
 			frame=async {match video.as_mut() {Some(video)=>video.frames.recv().await,None=>std::future::pending().await}}, if outgoing.is_empty()=>{
 				let Some(frame)=frame else {return Ok(());};
@@ -2025,75 +2386,96 @@ async fn run_stream_inner(
 				metrics.finish(crate::diagnostics::Stage::VideoSend,start);
 			},
 			result=async {match &udp {Some(socket)=>socket.recv(&mut packet).await,_=>std::future::pending().await}}=>{
-				let length=match result {Ok(length)=>length,Err(error) if transient_receive(&error)=>continue,Err(_)=>return Err("Stream UDP receive failed")};
-				let received_at=Instant::now().into_std();
-				if discovering {
-					let (address,port)=discovery(&packet[..length],audio_ssrc)?;
-					json_send(&mut ws,json!({"op":1,"d":{"protocol":"udp","data":{"address":address.to_string(),"port":port,"mode":MODE},"codecs":stream_codecs(video.is_some(),decoder.is_some(),hevc,av1)}})).await?;
-					discovering=false;
-					continue;
-				}
-				if length>MAX_PACKET {continue;}
-				let Some(crypto)=&encryption else {continue;};
-				if let Some(video)=&video && let Some(feedback)=crypto.feedback(&packet[..length],video_ssrc) {
-					if announced && !resuming && dave.ready && !dave.transitioning() && video.ready.load(Ordering::Acquire) {
-						let now=Instant::now();
-						rate.observe(feedback.loss,feedback.bitrate);
-						let missing=if rtx_ssrc!=0 {history.request(&feedback.nacks,now)} else {!feedback.nacks.is_empty()};
-						if (feedback.keyframe || missing) && now>=next_keyframe {
-							video.keyframe.store(true,Ordering::Release);
-							next_keyframe=now+Duration::from_millis(500);
+				let first_length=match result {Ok(length)=>length,Err(error) if transient_receive(&error)=>continue,Err(_)=>return Err("Stream UDP receive failed")};
+				let mut length = first_length;
+				let mut saw_video = false;
+				let mut last_received_at = Instant::now().into_std();
+				for batch_index in 0..MAX_UDP_BATCH {
+					if batch_index > 0 {
+						if discovering {break;}
+						let Some(socket)=&udp else {break;};
+						match socket.try_recv(&mut packet) {
+							Ok(n) => length = n,
+							Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+							Err(error) if transient_receive(&error) => continue,
+							Err(_) => return Err("Stream UDP receive failed"),
 						}
 					}
-					continue;
-				}
-				if video.is_none() && let Some(control)=crypto.open_rtcp(&packet[..length]) {
-					let now=Instant::now().into_std();
-					for report in receive_reports.sender_reports(&control,now) {sync.sender_report(report,now);}
-					continue;
-				}
-				let Some(rtp)=crypto.open(&packet[..length]) else {metrics.video(Video::OpenFailed,1);continue;};
-				// Always record authenticated TWCC arrivals even during DAVE transitions or before
-				// DAVE readiness so Discord's SFU never sees synthetic packet-loss gaps that collapse
-				// BWE down to a low-resolution simulcast layer.
-				if video.is_none() {
-					if let Some(sequence)=rtp.transport_sequence {
-						transport_feedback.receive(sequence,received_at);
-						metrics.video(Video::TwccReceived,1);
+					let now = Instant::now();
+					let received_at = now.into_std();
+					last_received_at = received_at;
+					if discovering {
+						let (address,port)=discovery(&packet[..length],audio_ssrc)?;
+						ws.try_send_json(json!({"op":1,"d":{"protocol":"udp","data":{"address":address.to_string(),"port":port,"mode":MODE},"codecs":stream_codecs(video.is_some(),decoder.is_some(),hevc,av1)}}))?;
+						discovering=false;
+						break;
 					}
-					if rtp.payload_type==96 {
-						metrics.video(Video::ProbePackets,1);
-						metrics.video(Video::ProbeBytes,length as u64);
-					} else if rtp.payload_type!=120 {
-						metrics.video(Video::RtpBytes,length as u64);
+					if length>MAX_PACKET {continue;}
+					let Some(crypto)=&encryption else {continue;};
+					if let Some(video)=&video && let Some(feedback)=crypto.feedback_into(&packet[..length],video_ssrc,&mut rtcp_buf) {
+						if feedback.keyframe {metrics.video(Video::PlisRecv,1);}
+						if !feedback.nacks.is_empty() {metrics.video(Video::NacksRecv,feedback.nacks.len() as u64);}
+						if let Some(loss)=feedback.loss {metrics.video_max(Video::RrLoss,u64::from(loss));}
+						if let Some(bps)=feedback.bitrate {metrics.video_set(Video::RembBps,u64::from(bps));}
+						if announced && !resuming && dave.ready && !dave.transitioning() && video.ready.load(Ordering::Acquire) {
+							rate.observe(feedback.loss,feedback.bitrate);
+							let missing=if rtx_ssrc!=0 {history.request(&feedback.nacks,now)} else {!feedback.nacks.is_empty()};
+							if (feedback.keyframe || missing) && now>=next_keyframe {
+								video.keyframe.store(true,Ordering::Release);
+								next_keyframe=now+Duration::from_millis(500);
+							}
+						}
+						continue;
 					}
+					if video.is_none() && crypto.open_rtcp_into(&packet[..length],&mut rtcp_buf) {
+						for report in receive_reports.sender_reports(&rtcp_buf,received_at) {sync.sender_report(report,received_at);}
+						continue;
+					}
+					let Some(rtp)=crypto.open_in_place(&mut packet[..length]) else {metrics.video(Video::OpenFailed,1);continue;};
+					// Always record authenticated TWCC arrivals even during DAVE transitions or before
+					// DAVE readiness so Discord's SFU never sees synthetic packet-loss gaps that collapse
+					// BWE down to a low-resolution simulcast layer.
+					if video.is_none() {
+						if let Some(sequence)=rtp.transport_sequence {
+							transport_feedback.receive(sequence,received_at);
+							metrics.video(Video::TwccReceived,1);
+						}
+						if rtp.payload_type==96 {
+							metrics.video(Video::ProbePackets,1);
+							metrics.video(Video::ProbeBytes,length as u64);
+						} else if rtp.payload_type!=120 {
+							metrics.video(Video::RtpBytes,length as u64);
+						}
+					}
+					if rtp.payload_type==96 {continue;} // Authenticated network probes never reach media decoding.
+					if !dave.ready {if rtp.payload_type!=120 {metrics.video(Video::NotReady,1);}continue;}
+					if rtp.payload_type==120 {
+						if audio.is_none() {continue;}
+						let Some(user)=mixer.user(rtp.ssrc) else {continue;};
+						if !dave.contains(user) {continue;}
+						let start=metrics.start();
+						let Ok(opus)=dave.session.decrypt(user,davey::MediaType::AUDIO,rtp.payload) else {metrics.poll(false,1,false,0);continue;};
+						metrics.finish(crate::diagnostics::Stage::Receive,start);
+						mixer.push(rtp.ssrc,rtp.sequence,rtp.timestamp,opus,&mut sync,received_at);
+						continue;
+					}
+					if decoder.is_none() {continue;}
+					let Some((rtp,changed,is_rtx))=stream_video_packet_ref(&mut receivers,&mut metrics,hevc,av1,rtp) else{continue;};
+					saw_video = true;
+					if let Some(user)=changed {playout.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}}
+					if video.is_none() && !is_rtx && receivers.has_source(rtp.ssrc) {receive_reports.receive(rtp.ssrc,rtp.sequence,rtp.timestamp,received_at);}
+					let first=receivers.push_timed_at(rtp.ssrc,rtp.sequence,rtp.timestamp,rtp.marker,rtp.payload,received_at);
+					receive_stream_video(&mut receivers,&mut playout,&mut sync,&mut dave,&mut metrics,first,received_at);
 				}
-				if rtp.payload_type==96 {continue;} // Authenticated network probes never reach media decoding.
-				if !dave.ready {if rtp.payload_type!=120 {metrics.video(Video::NotReady,1);}continue;}
-				if rtp.payload_type==120 {
-					if audio.is_none() {continue;}
-					let Some(user)=mixer.user(rtp.ssrc) else {continue;};
-					if !dave.contains(user) {continue;}
-					let start=metrics.start();
-					let Ok(opus)=dave.session.decrypt(user,davey::MediaType::AUDIO,&rtp.payload) else {metrics.poll(false,1,false,0);continue;};
-					metrics.finish(crate::diagnostics::Stage::Receive,start);
-					mixer.push(rtp.ssrc,rtp.sequence,rtp.timestamp,opus,&mut sync,Instant::now().into_std());
-					continue;
-				}
-				if decoder.is_none() {continue;}
-				let Some((rtp,changed))=stream_video_packet(&mut receivers,&mut metrics,hevc,av1,rtp) else{continue;};
-				if let Some(user)=changed {playout.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}}
-				if video.is_none() && receivers.has_source(rtp.ssrc) {receive_reports.receive(rtp.ssrc,rtp.sequence,rtp.timestamp,Instant::now().into_std());}
-				let first=receivers.push_timed(rtp.ssrc,rtp.sequence,rtp.timestamp,rtp.marker,&rtp.payload);
-				receive_stream_video(&mut receivers,&mut playout,&mut sync,&mut dave,&mut metrics,first);
-				if announced && !resuming && !dave.transitioning() && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
-					for (header,body) in receivers.nacks(audio_ssrc,Instant::now().into_std()) {
-						udp_failures.send(socket,&crypto.seal_rtcp(&header,&body)?,"Stream NACK send failed")?;
+				if saw_video && announced && !resuming && dave.ready && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
+					for (header,body) in receivers.nacks(audio_ssrc,last_received_at) {
+						crypto.seal_rtcp_into(&header,&body,&mut wire_buf)?;
+						udp_failures.send(socket,&wire_buf,"Stream NACK send failed")?;
 						metrics.video(Video::NacksSent,1);
 					}
 				}
 			},
-			event=ws.next()=>{
+			event=ws.read.next()=>{
 				let event=match event {
 					Some(Ok(Message::Close(frame))) if resumable_close(frame.as_ref()) => {
 						reconnect=Some("Discord stream connection closed");
@@ -2141,6 +2523,7 @@ async fn run_stream_inner(
 								let port=u16::try_from(number(data,"port")?).ok().filter(|port|*port>0).ok_or("Invalid stream server port")?;
 								if !data["modes"].as_array().is_some_and(|m|m.iter().any(|mode|mode.as_str()==Some(MODE))){return Err("Required stream transport encryption is unavailable");}
 								let socket=UdpSocket::bind(if address.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"}).await.map_err(|_|"Could not bind stream UDP socket")?;
+								configure_udp_socket(&socket);
 								socket.connect(SocketAddr::new(address,port)).await.map_err(|_|"Could not connect stream UDP socket")?;
 								let mut probe=[0;74];probe[..4].copy_from_slice(&[0,1,0,70]);probe[4..8].copy_from_slice(&audio_ssrc.to_be_bytes());socket.send(&probe).await.map_err(|_|"Stream UDP discovery failed")?;
 								udp=Some(socket);discovering=true;discovery_deadline=Instant::now()+Duration::from_secs(8);emit(Status::Discovering).map_err(|_|"Stream interface closed")?;
@@ -2152,7 +2535,7 @@ async fn run_stream_inner(
 								metrics.video(match codec {Codec::H265=>Video::SessionH265,Codec::Av1=>Video::SessionAv1,Codec::H264=>Video::SessionH264},1);
 								let values=data["secret_key"].take();let values=values.as_array().ok_or("Missing stream transport key")?;if values.len()!=32{return Err("Invalid stream transport key");}
 								let mut key=Zeroizing::new([0;32]);for(out,value)in key.iter_mut().zip(values){*out=value.as_u64().and_then(|value|u8::try_from(value).ok()).ok_or("Invalid stream transport key")?;}
-								encryption=Some(Encryption::new(&key));secured_at=Some(Instant::now());send(&mut ws,Message::Binary(dave.key_package()?.into())).await?;metrics.signal(Signal::KeyPackageSent,1);emit(Status::TransportReady).map_err(|_|"Stream interface closed")?;emit(Status::Securing).map_err(|_|"Stream interface closed")?;
+								encryption=Some(Encryption::new(&key));secured_at=Some(Instant::now());ws.try_send(Message::Binary(dave.key_package()?.into()))?;metrics.signal(Signal::KeyPackageSent,1);emit(Status::TransportReady).map_err(|_|"Stream interface closed")?;emit(Status::Securing).map_err(|_|"Stream interface closed")?;
 							},
 							14=>{
 								if encryption.is_none() {return Err("Stream codec update preceded session description");}
@@ -2173,18 +2556,89 @@ async fn run_stream_inner(
 									if audio.is_some() && let Some(value)=data["audio_ssrc"].as_u64().and_then(|v|u32::try_from(v).ok()).filter(|v|*v!=0) {mixer.announce(user,value)?;}
 								}
 							},
-							13=>{let user=id(data,"user_id")?;receivers.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}mixer.remove(user);let was_group_member=dave.is_group_member(user);let was_ready=dave.ready;if dave.disconnect(user)?{if dave.alone(){announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);dave.enter_sole_member_waiting()?;deadline=None;}else if was_group_member{deadline=Some(Instant::now()+Duration::from_secs(30));announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);}else if was_ready{dave.ready=true;deadline=None;}}},
-							21=>{if number(data,"protocol_version")?!=1{return Err("Discord requested a stream encryption downgrade");}announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);let id=transition(data)?;dave.prepare_protocol(id);if id==0{if dave.session.is_ready(){dave.execute(0)?;}else if dave.alone(){dave.enter_sole_member_waiting()?;deadline=None;}else{dave.pending_protocol=None;dave.ready=false;}}else if json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await.is_err(){reconnect=Some("Stream signaling write timed out");continue;}},
+							13=>{
+								let user=id(data,"user_id")?;
+								receivers.remove(user);
+								if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}
+								mixer.remove(user);
+								let was_group_member=dave.is_group_member(user);
+								let was_ready=dave.ready;
+								if dave.disconnect(user)? {
+									if dave.alone() {
+										announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);
+										dave.enter_sole_member_waiting()?;deadline=None;
+									} else if video.is_none() && was_ready {
+										// Unrelated viewer left: keep watching with the current epoch until removal commit executes.
+										dave.ready=true;
+									} else if was_group_member {
+										deadline=Some(Instant::now()+Duration::from_secs(30));
+										announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);
+									} else if was_ready {
+										dave.ready=true;deadline=None;
+									}
+								}
+							},
+							21=>{
+								if number(data,"protocol_version")?!=1{return Err("Discord requested a stream encryption downgrade");}
+								let id=transition(data)?;
+								let keep_viewer = video.is_none() && id != 0 && dave.ready && dave.session.is_ready();
+								if !keep_viewer {
+									announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);
+								}
+								dave.prepare_protocol(id);
+								if id==0 {
+									if dave.session.is_ready(){dave.execute(0)?;}
+									else if dave.alone(){dave.enter_sole_member_waiting()?;deadline=None;}
+									else{dave.pending_protocol=None;dave.ready=false;}
+								} else if ws.try_send_json(json!({"op":23,"d":{"transition_id":id}})).is_err() {
+									reconnect=Some("Stream signaling write timed out");continue;
+								}
+							},
 							22=>{dave.execute(transition(data)?)?;},
 							24=>{if number(data,"protocol_version")?!=1{return Err("Unsupported stream DAVE version");}
-							if number(data,"epoch")?==1{announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);dave.reinitialize()?;if send(&mut ws,Message::Binary(dave.key_package()?.into())).await.is_err(){reconnect=Some("Stream signaling write timed out");continue;}}},
+							if number(data,"epoch")?==1{announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);dave.reinitialize()?;if ws.try_send(Message::Binary(dave.key_package()?.into())).is_err(){reconnect=Some("Stream signaling write timed out");continue;}}},
 							// Watching a stream receives signaling the sender never does; unknown
 							// opcodes are ignored under the bounded rate above, never fatal.
 							_=>{},
 						}
 					},
-					Message::Binary(bytes)=>{if bytes.len()<3{return Err("Truncated stream DAVE signaling");}seq_ack=i64::from(u16::from_be_bytes([bytes[0],bytes[1]]));metrics.signal(Signal::Binary,1);metrics.signal(match bytes[2]{25=>Signal::ExternalSender,27=>Signal::Proposals,29|30=>Signal::Commit,_=>Signal::Other},1);match bytes[2]{25=>dave.session.set_external_sender(&bytes[3..]).map_err(|_|"Stream DAVE external sender validation failed")?,27=>if let Some(response)=dave.proposals(&bytes[3..])? && send(&mut ws,Message::Binary(response.into())).await.is_err(){reconnect=Some("Stream signaling write timed out");continue;},29|30=>{announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);match dave.group_changed(bytes[2],&bytes[3..]){Ok(id)=>if id!=0{if json_send(&mut ws,json!({"op":23,"d":{"transition_id":id}})).await.is_err(){reconnect=Some("Stream signaling write timed out");continue;}metrics.signal(Signal::TransitionReadySent,1);},Err(_)=>{if bytes.len()<5{return Err("Truncated stream DAVE transition");}let id=u16::from_be_bytes([bytes[3],bytes[4]]);if json_send(&mut ws,json!({"op":31,"d":{"transition_id":id}})).await.is_err(){reconnect=Some("Stream signaling write timed out");continue;}dave.reset()?;if send(&mut ws,Message::Binary(dave.key_package()?.into())).await.is_err(){reconnect=Some("Stream signaling write timed out");continue;}metrics.signal(Signal::KeyPackageSent,1);}}},_=>return Err("Unsupported stream DAVE opcode")}},
-					Message::Ping(data)=>{if send(&mut ws,Message::Pong(data)).await.is_err(){reconnect=Some("Stream signaling write timed out");continue;}},
+					Message::Binary(bytes)=>{
+						if bytes.len()<3{return Err("Truncated stream DAVE signaling");}
+						seq_ack=i64::from(u16::from_be_bytes([bytes[0],bytes[1]]));
+						metrics.signal(Signal::Binary,1);
+						metrics.signal(match bytes[2]{25=>Signal::ExternalSender,27=>Signal::Proposals,29|30=>Signal::Commit,_=>Signal::Other},1);
+						match bytes[2]{
+							25=>dave.session.set_external_sender(&bytes[3..]).map_err(|_|"Stream DAVE external sender validation failed")?,
+							27=>if let Some(response)=dave.proposals(&bytes[3..])? && ws.try_send(Message::Binary(response.into())).is_err(){reconnect=Some("Stream signaling write timed out");continue;},
+							29|30=>{
+								if video.is_some() {
+									announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);
+								}
+								match dave.group_changed(bytes[2],&bytes[3..]){
+									Ok(id)=>{
+										if video.is_none() && !dave.ready {
+											announced=false;awaiting_keyframe=true;
+										}
+										if id!=0 {
+											if ws.try_send_json(json!({"op":23,"d":{"transition_id":id}})).is_err(){reconnect=Some("Stream signaling write timed out");continue;}
+											metrics.signal(Signal::TransitionReadySent,1);
+										}
+									},
+									Err(_)=>{
+										announced=false;awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);
+										if bytes.len()<5{return Err("Truncated stream DAVE transition");}
+										let id=u16::from_be_bytes([bytes[3],bytes[4]]);
+										if ws.try_send_json(json!({"op":31,"d":{"transition_id":id}})).is_err(){reconnect=Some("Stream signaling write timed out");continue;}
+										dave.reset()?;
+										if ws.try_send(Message::Binary(dave.key_package()?.into())).is_err(){reconnect=Some("Stream signaling write timed out");continue;}
+										metrics.signal(Signal::KeyPackageSent,1);
+									}
+								}
+							},
+							_=>return Err("Unsupported stream DAVE opcode"),
+						}
+					},
+					Message::Ping(data)=>{if ws.try_send(Message::Pong(data)).is_err(){reconnect=Some("Stream signaling write timed out");continue;}},
 					Message::Close(Some(frame)) if matches!(u16::from(frame.code),4014|4021|4022)=>return Err(DISCONNECTED_BY_DISCORD),
 					Message::Close(_)=>return Err("Discord stream connection closed"),
 					_=>{}
@@ -2573,6 +3027,7 @@ mod tests {
 			&mut bob,
 			&mut metrics,
 			Some(received),
+			std::time::Instant::now(),
 		);
 		let due = playout
 			.deadline()
@@ -2668,6 +3123,7 @@ mod tests {
 			&mut bob,
 			&mut metrics,
 			Some(received),
+			std::time::Instant::now(),
 		);
 		let due = playout.deadline().unwrap();
 		let (frame, tag) = playout
@@ -2928,6 +3384,87 @@ mod tests {
 			receivers.keyframe_requests().collect::<Vec<_>>(),
 			vec![700, 800]
 		);
+	}
+
+	#[test]
+	fn static_screen_share_does_not_trigger_false_pli_and_multi_source_stalls_stay_isolated() {
+		use openh264::{
+			OpenH264API,
+			encoder::{Encoder, EncoderConfig},
+			formats::YUVBuffer,
+		};
+		let mut encoder =
+			Encoder::with_api_config(OpenH264API::from_source(), EncoderConfig::new()).unwrap();
+		let mut raw_idr = Vec::new();
+		encoder
+			.encode(&YUVBuffer::new(320, 240))
+			.unwrap()
+			.write_vec(&mut raw_idr);
+		let idr = crate::video_codec::sps::normalize(&raw_idr)
+			.unwrap()
+			.into_owned();
+
+		let mut metrics =
+			crate::diagnostics::Metrics::new(crate::diagnostics::Scope::StreamReceive);
+		let mut watch = VideoWatch::new();
+		let mut receivers = Receivers::default();
+		let (done_tx, done_rx) = std::sync::mpsc::sync_channel(4);
+		let (decoder, _lost) = spawn_decoder(Arc::new(move |frame| {
+			let _ = done_tx.try_send(frame.user);
+		}))
+		.expect("decoder");
+		receivers.announce(7, 700).unwrap();
+		receivers.announce(8, 800).unwrap();
+		let start = Instant::now();
+		assert!(
+			receivers
+				.push_at(700, 1, 900, true, &[0x65, 1], start.into_std())
+				.is_some()
+		);
+		assert!(
+			receivers
+				.push_at(800, 1, 900, true, &[0x65, 1], start.into_std())
+				.is_some()
+		);
+		assert!(receivers.accept(7, true) && receivers.accept(8, true));
+		// User 7 produces a real decoded picture; user 8 receives RTP without decoding.
+		assert!(
+			offer(
+				&decoder,
+				Encoded {
+					codec: Codec::H264,
+					user: 7,
+					data: idr,
+					keyframe: true,
+				}
+			)
+			.unwrap()
+		);
+		assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 7);
+		// Tick right after user 7's picture settles.
+		assert!(!watch.tick(
+			&mut metrics,
+			&mut receivers,
+			Some(&decoder),
+			start + Duration::from_millis(20),
+		));
+		// Five seconds later with NO new RTP for user 7 (static screen share), user 7 must NOT
+		// be flagged stalled or gated, while user 8 (unrendered RTP) IS flagged for PLI.
+		assert!(watch.tick(
+			&mut metrics,
+			&mut receivers,
+			Some(&decoder),
+			start + Duration::from_secs(5),
+		));
+		assert_eq!(receivers.keyframe_requests().collect::<Vec<_>>(), vec![800]);
+		assert!(receivers.accept(7, false));
+
+		// Exponential resume backoff stays bounded and grows across attempts.
+		let b2 = resume_backoff(2);
+		let b5 = resume_backoff(5);
+		assert!((Duration::from_millis(300)..Duration::from_millis(550)).contains(&b2));
+		assert!((Duration::from_millis(2_400)..Duration::from_millis(2_650)).contains(&b5));
+		assert!(resume_backoff(20) <= Duration::from_millis(3_250));
 	}
 
 	async fn receive_media(socket: &UdpSocket, packet: &mut [u8]) -> (usize, SocketAddr) {

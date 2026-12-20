@@ -34,39 +34,45 @@ pub(super) fn run() {
 			0, 0, 0, 9, 0, 0, 0, 0, b'R', b'E', b'M', b'B', 1, 17, 232, 72, 0, 0, 0, 42,
 		],
 	));
-	let wire = crypto
-		.seal_rtcp(clear[..8].try_into().unwrap(), &clear[8..])
+	let mut wire = Vec::new();
+	crypto
+		.seal_rtcp_into(clear[..8].try_into().unwrap(), &clear[8..], &mut wire)
 		.unwrap();
-	let feedback = crypto.feedback(&wire, 42).unwrap();
+	let mut scratch = Vec::new();
+	let feedback = crypto.feedback_into(&wire, 42, &mut scratch).unwrap();
 	assert_eq!(feedback.nacks, [u16::MAX, 0, 1]);
 	assert_eq!(
 		(feedback.loss, feedback.bitrate),
 		(Some(32), Some(2_000_000))
 	);
-	let unrelated = crypto.feedback(&wire, 43).unwrap();
+	let unrelated = crypto.feedback_into(&wire, 43, &mut scratch).unwrap();
 	assert!(unrelated.nacks.is_empty() && unrelated.loss.is_none() && unrelated.bitrate.is_none());
 	let mut corrupt = wire.clone();
 	corrupt[8] ^= 1;
-	assert!(crypto.feedback(&corrupt, 42).is_none());
-	assert!(Encryption::new(&[8; 32]).feedback(&wire, 42).is_none());
+	assert!(crypto.feedback_into(&corrupt, 42, &mut scratch).is_none());
+	assert!(
+		Encryption::new(&[8; 32])
+			.feedback_into(&wire, 42, &mut scratch)
+			.is_none()
+	);
 	clear.extend(rtcp(201, 1, &[0; 4]));
-	let malformed = crypto
-		.seal_rtcp(clear[..8].try_into().unwrap(), &clear[8..])
+	let mut malformed = Vec::new();
+	crypto
+		.seal_rtcp_into(clear[..8].try_into().unwrap(), &clear[8..], &mut malformed)
 		.unwrap();
-	assert!(crypto.feedback(&malformed, 42).is_none());
+	assert!(crypto.feedback_into(&malformed, 42, &mut scratch).is_none());
 
 	let mut rate = video::Rate::new(4_000_000, now);
 	rate.observe(feedback.loss, feedback.bitrate);
-	assert_eq!(rate.tick(now + Duration::from_secs(1)), Some(1_280_000));
-	assert_eq!(rate.tick(now + Duration::from_secs(2)), None); // No feedback, no growth.
-	rate.observe(Some(0), None);
-	assert_eq!(rate.tick(now + Duration::from_secs(3)), Some(1_344_000));
+	// Avoid stacking REMB (1.8 Mb/s) and loss (3.2 Mb/s) multiplicatively.
+	assert_eq!(rate.tick(now + Duration::from_secs(1)), Some(1_800_000));
+	assert_eq!(rate.tick(now + Duration::from_secs(2)), None); // Cooldown before growth.
 	for second in 4..40 {
 		rate.observe(Some(0), Some(2_000_000));
 		rate.tick(now + Duration::from_secs(second));
 		assert!(rate.target <= 2_000_000);
 	}
-	assert_eq!(rate.target, 1_600_000); // REMB reserves 25% wire headroom above encoder target.
+	assert_eq!(rate.target, 1_800_000); // REMB reserves 10% wire headroom above encoder target.
 	for second in 40..80 {
 		rate.observe(Some(0), None);
 		rate.tick(now + Duration::from_secs(second));
@@ -76,10 +82,10 @@ pub(super) fn run() {
 		rate.observe(Some(255), None);
 		rate.tick(now + Duration::from_secs(second));
 	}
-	assert_eq!(rate.target, 250_000);
+	assert_eq!(rate.target, 500_000);
 	rate.observe(None, Some(1));
 	rate.tick(now + Duration::from_secs(110));
-	assert_eq!(rate.target, 250_000);
+	assert_eq!(rate.target, 500_000);
 	let mut low_preset = video::Rate::new(100_000, now);
 	low_preset.observe(Some(255), Some(0));
 	low_preset.tick(now + Duration::from_secs(1));
@@ -94,14 +100,22 @@ pub(super) fn run() {
 	receiver.announce(1, 42).unwrap();
 	receiver.announce_rtx(42, 43).unwrap();
 	let mut history = video::History::default();
+	let rx_now = std::time::Instant::now();
 	for packet in packets {
-		let original = crypto.seal(&packet.header, &packet.payload).unwrap();
-		let rtp = crypto.open(&original).unwrap();
+		let mut original = crypto.seal(&packet.header, &packet.payload).unwrap();
+		let rtp = crypto.open_in_place(&mut original).unwrap();
 		if rtp.sequence != 0 {
 			// Lose the middle fragment, retaining the later marker.
 			assert!(
 				receiver
-					.push(42, rtp.sequence, rtp.timestamp, rtp.marker, &rtp.payload)
+					.push_at(
+						42,
+						rtp.sequence,
+						rtp.timestamp,
+						rtp.marker,
+						rtp.payload,
+						rx_now,
+					)
 					.is_none()
 			);
 		}
@@ -113,19 +127,19 @@ pub(super) fn run() {
 	let mut repaired = None;
 	for (index, original) in feedback.nacks.iter().enumerate() {
 		let packet = history.repair(43, &mut rtx_sequence, now).unwrap();
-		let wire = crypto.seal(&packet.header, &packet.payload).unwrap();
+		let mut wire = crypto.seal(&packet.header, &packet.payload).unwrap();
 		assert!(wire.len() <= 1200);
-		let mut rtp = crypto.open(&wire).unwrap();
+		let rtp = crypto.open_in_place(&mut wire).unwrap();
 		assert_eq!(
 			(rtp.payload_type, rtp.ssrc, rtp.timestamp),
 			(102, 43, 90_000)
 		);
 		assert_eq!(rtp.sequence, u16::MAX.wrapping_add(index as u16));
 		assert_eq!(rtp.marker, *original == 1);
-		let (ssrc, sequence) = receiver.restore_rtx(rtp.ssrc, &mut rtp.payload).unwrap();
+		let (ssrc, sequence, payload) = receiver.restore_rtx_slice(rtp.ssrc, rtp.payload).unwrap();
 		assert_eq!((ssrc, sequence), (42, *original));
 		if let Some((_, frame)) =
-			receiver.push(ssrc, sequence, rtp.timestamp, rtp.marker, &rtp.payload)
+			receiver.push_at(ssrc, sequence, rtp.timestamp, rtp.marker, payload, rx_now)
 		{
 			repaired = Some(frame);
 		}
@@ -190,7 +204,8 @@ pub(super) fn run() {
 	let (mut sent, mut repairs) = (0, 0);
 	for tick in 0..=500 {
 		let due = now + Duration::from_millis(tick * 2);
-		if pacer.allow_repair(due, 250_000) {
+		if pacer.can_repair(due, 250_000) {
+			pacer.charge_repair(1200 - 32);
 			repairs += 1;
 		}
 		for packet in pacer.next_batch(due, 250_000) {

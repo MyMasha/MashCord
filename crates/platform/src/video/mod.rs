@@ -9,7 +9,11 @@
 use std::io::{Read, Seek};
 
 mod picture;
-pub use picture::{Color, Layout, Matrix, Picture, pack_plane};
+pub use picture::{
+	BufferPool, Color, DEFAULT_POOL_MAX_BUFFER_BYTES, DEFAULT_POOL_MAX_BUFFERS,
+	DEFAULT_POOL_MAX_BYTES, GPU_ROW_ALIGNMENT, Layout, Matrix, Picture, align_gpu_stride,
+	pack_plane, pack_plane_strided,
+};
 
 #[cfg(target_os = "windows")]
 mod media_foundation;

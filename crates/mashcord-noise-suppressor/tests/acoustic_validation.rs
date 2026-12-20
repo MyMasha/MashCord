@@ -90,29 +90,74 @@ fn lock_free_ring_and_rubato_resampler_produce_exact_480_sample_frames() {
 	let (mut tx, mut rx) = capture_ring(DEFAULT_RING_FRAMES);
 	let mut resampler = MonoResampler::new(44_100).expect("44.1 kHz resampler");
 
-	// Generate 0.25 s of 1 kHz tone at 44.1 kHz, feed in odd-sized hardware callback chunks (128).
-	let total_44k = 11_025;
+	// Generate 1.0 s of continuous 1 kHz tone at 44.1 kHz, fed in irregular callback chunk sizes.
+	let total_44k = 44_100usize;
 	let input: Vec<f32> = (0..total_44k)
 		.map(|i| 0.4 * (std::f32::consts::TAU * 1000.0 * i as f32 / 44_100.0).sin())
 		.collect();
 
+	let chunk_sizes = [128usize, 257, 511, 64, 333];
+	let mut cursor = 0usize;
+	let mut step = 0usize;
 	let mut produced_frames = 0usize;
-	for chunk in input.chunks(128) {
+	let mut all_out = Vec::with_capacity(48_000);
+	while cursor < input.len() {
+		let len = chunk_sizes[step % chunk_sizes.len()].min(input.len() - cursor);
+		step += 1;
 		resampler
-			.push_and_drain(chunk, |frame| {
+			.push_and_drain(&input[cursor..cursor + len], |frame| {
 				assert_eq!(tx.push_samples(frame), FRAME_SAMPLES);
 			})
 			.expect("resample succeeds");
+		cursor += len;
 		let mut out = [0.0; FRAME_SAMPLES];
 		while rx.pop_frame(&mut out) {
 			produced_frames += 1;
 			assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+			all_out.extend_from_slice(&out);
 		}
 	}
 	assert_eq!(tx.dropped_samples(), 0);
+	// 1.0 s @ 44.1 kHz -> 100 ideal 10 ms frames at 48 kHz minus bounded resampler startup delay.
 	assert!(
-		produced_frames >= 20,
-		"expected >= 20 resampled 10 ms frames from 250 ms input, got {produced_frames}"
+		(96..=100).contains(&produced_frames),
+		"expected 96..=100 resampled 10 ms frames from 1.0 s input without sample loss, got {produced_frames}"
+	);
+	// Steady-state 1 kHz tone @ 48 kHz (amp 0.4) has max theoretical derivative 0.4 * 2*pi*1000/48000 ≈ 0.0524.
+	// Any dropped/duplicated sample across frame boundaries would cause a much larger step jump.
+	let steady = &all_out[FRAME_SAMPLES * 5..all_out.len() - FRAME_SAMPLES * 2];
+	let max_step = steady
+		.windows(2)
+		.map(|w| (w[1] - w[0]).abs())
+		.fold(0.0_f32, f32::max);
+	assert!(
+		max_step < 0.065,
+		"44.1->48 kHz resampled 1 kHz tone must remain continuous across frame boundaries, max step = {max_step:.4}"
+	);
+
+	// Also exercise the windowed-sinc fallback backend (22.05 kHz -> 48 kHz) for continuity.
+	let mut sinc = MonoResampler::new(22_050).expect("22.05 kHz sinc resampler");
+	let sinc_in: Vec<f32> = (0..11_025)
+		.map(|i| 0.4 * (std::f32::consts::TAU * 1000.0 * i as f32 / 22_050.0).sin())
+		.collect();
+	let mut sinc_out = Vec::with_capacity(24_000);
+	for chunk in sinc_in.chunks(191) {
+		sinc.push_and_drain(chunk, |frame| sinc_out.extend_from_slice(frame))
+			.expect("sinc resample");
+	}
+	assert!(
+		sinc_out.len() / FRAME_SAMPLES >= 45,
+		"22.05->48 kHz sinc resampler lost samples: only {} frames",
+		sinc_out.len() / FRAME_SAMPLES
+	);
+	let sinc_steady = &sinc_out[FRAME_SAMPLES * 4..sinc_out.len() - FRAME_SAMPLES * 2];
+	let sinc_max_step = sinc_steady
+		.windows(2)
+		.map(|w| (w[1] - w[0]).abs())
+		.fold(0.0_f32, f32::max);
+	assert!(
+		sinc_max_step < 0.065,
+		"22.05->48 kHz sinc resampled tone had discontinuity step {sinc_max_step:.4}"
 	);
 }
 
@@ -206,6 +251,7 @@ fn deep_filter_and_balanced_suppress_stationary_and_keyboard_noise_with_positive
 fn hot_swap_between_modes_is_finite_click_free_and_deterministic_after_reset() {
 	let mut engine = NoiseSuppressor::new(SuppressorConfig {
 		mode: SuppressorMode::Off,
+		soft_agc: false,
 		..SuppressorConfig::default()
 	})
 	.expect("off init");
@@ -219,36 +265,98 @@ fn hot_swap_between_modes_is_finite_click_free_and_deterministic_after_reset() {
 	assert_eq!(frame, original);
 	assert_eq!(t.reduction_db, 0.0);
 
-	// Hot-swap Off -> Balanced -> Maximum -> Balanced -> Off mid-stream without panic or spikes.
+	// Calibrate ambient floor in Balanced mode so we verify calibration survives mode hot-swaps
+	// and `reset_stream_state()` (unlike full `reset()`).
+	engine
+		.configure(SuppressorConfig {
+			mode: SuppressorMode::Balanced,
+			soft_agc: false,
+			..SuppressorConfig::default()
+		})
+		.expect("switch to balanced for calibration");
+	let mut rng = Lcg(0x1122_3344_5566_7788);
+	for _ in 0..CALIBRATION_FRAMES + 5 {
+		let mut noise: [f32; FRAME_SAMPLES] = std::array::from_fn(|_| rng.next_f32() * 0.007);
+		engine.process_frame(&mut noise).expect("calibrate noise");
+	}
+	let calibrated_floor = engine.telemetry().noise_floor_db;
+	assert!(engine.telemetry().calibrated);
+
+	// Hot-swap mid-stream on continuous non-frame-periodic audio (`f = 337 Hz` + speech harmonics),
+	// verifying zero boundary step click (unlike reversed/stale tail replay) and calibration retention.
 	let sequence = [
+		SuppressorMode::Off,
 		SuppressorMode::Balanced,
 		SuppressorMode::Maximum,
 		SuppressorMode::Balanced,
 		SuppressorMode::Off,
 	];
+	let mut sample_cursor = 0usize;
+	let mut prev_end = engine
+		.process_frame(&mut [0.0; FRAME_SAMPLES])
+		.map(|_| 0.0_f32)
+		.unwrap();
 	for mode in sequence {
 		engine
 			.configure(SuppressorConfig {
 				mode,
 				attenuation_limit_db: 35.0,
+				soft_agc: false,
 				..SuppressorConfig::default()
 			})
 			.expect("live hot-swap");
-		for _ in 0..8 {
-			let mut f = original;
-			engine.process_frame(&mut f).expect("frame after swap");
+		for frame_i in 0..8 {
+			let mut f: [f32; FRAME_SAMPLES] = std::array::from_fn(|s| {
+				let t_sec = (sample_cursor + s) as f32 / SAMPLE_RATE as f32;
+				(0.35 * (std::f32::consts::TAU * 337.0 * t_sec).sin() + synth_speech_sample(t_sec))
+					.clamp(-0.9, 0.9)
+			});
+			sample_cursor += FRAME_SAMPLES;
+			let stats = engine.process_frame(&mut f).expect("frame after swap");
 			assert!(f.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+			assert!(
+				stats.calibrated,
+				"mode hot-swap to {mode:?} must preserve noise-floor calibration"
+			);
+			if frame_i == 0 {
+				let boundary_jump = (f[0] - prev_end).abs();
+				assert!(
+					boundary_jump < 0.02,
+					"hot-swap to {mode:?} injected boundary click: jump = {boundary_jump:.4} (prev={prev_end:.4}, next={:.4})",
+					f[0]
+				);
+			}
+			prev_end = f[FRAME_SAMPLES - 1];
 		}
 	}
+	assert!(
+		(engine.telemetry().noise_floor_db - calibrated_floor).abs() < 6.0,
+		"mode hot-swap should not wipe or collapse calibrated noise floor ({calibrated_floor:.1} -> {:.1} dBFS)",
+		engine.telemetry().noise_floor_db
+	);
 
-	// Reset must discard all history deterministically even in Maximum (DeepFilterNet3) mode.
+	// `reset_stream_state()` clears transient filter/neural history while keeping calibration.
 	engine
 		.configure(SuppressorConfig {
 			mode: SuppressorMode::Maximum,
+			soft_agc: false,
 			..SuppressorConfig::default()
 		})
 		.expect("switch to maximum");
+	let floor_before_stream_reset = engine.telemetry().noise_floor_db;
+	engine.reset_stream_state().expect("stream reset");
+	assert!(
+		engine.telemetry().calibrated,
+		"reset_stream_state must preserve calibrated flag"
+	);
+	assert!(
+		(engine.telemetry().noise_floor_db - floor_before_stream_reset).abs() < 1e-4,
+		"reset_stream_state must preserve learned noise floor"
+	);
+
+	// Full `reset()` must discard calibration and all DeepFilterNet3 history deterministically.
 	engine.reset().expect("reset 1");
+	assert!(!engine.telemetry().calibrated);
 	let mut first = original;
 	engine.process_frame(&mut first).expect("pass 1");
 
@@ -256,6 +364,138 @@ fn hot_swap_between_modes_is_finite_click_free_and_deterministic_after_reset() {
 	let mut second = original;
 	engine.process_frame(&mut second).expect("pass 2");
 	assert_eq!(first, second, "Reset must discard DeepFilterNet3 history");
+}
+
+#[test]
+fn soft_dynamics_agc_converges_to_target_without_runaway() {
+	// Steady quiet speech at -26 dBFS (requires +4.5 dB to reach -21.5 dBFS deadband edge,
+	// well below max_gain_db = +10 dB). Buggy positive-feedback AGC previously railed to +10 dB.
+	let quiet_amp = 10.0_f32.powf(-26.0 / 20.0) * std::f32::consts::SQRT_2;
+	let quiet_frame: [f32; FRAME_SAMPLES] = std::array::from_fn(|i| {
+		quiet_amp * (std::f32::consts::TAU * 400.0 * i as f32 / SAMPLE_RATE as f32).sin()
+	});
+	let quiet_in_db = rms_db(&quiet_frame);
+	let mut agc = SoftDynamics::new(true);
+	let mut last_out_db = quiet_in_db;
+	for _ in 0..1_500 {
+		let mut frame = quiet_frame;
+		agc.process_frame(&mut frame, quiet_in_db, true);
+		last_out_db = rms_db(&frame);
+	}
+	let settled_gain = agc.current_gain_db();
+	assert!(
+		(3.5..=5.5).contains(&settled_gain),
+		"quiet speech AGC should converge near +4.5 dB without railing to +10 dB, got {settled_gain:+.2} dB"
+	);
+	assert!(
+		(-22.0..=-14.0).contains(&last_out_db),
+		"quiet speech AGC output should settle near target -18 ± 3.5 dBFS, got {last_out_db:.2} dBFS"
+	);
+	// Running another 1,500 frames must stay in equilibrium (zero positive-feedback drift).
+	for _ in 0..1_500 {
+		let mut frame = quiet_frame;
+		agc.process_frame(&mut frame, quiet_in_db, true);
+	}
+	assert!(
+		(agc.current_gain_db() - settled_gain).abs() < 0.1,
+		"settled AGC gain must not drift (was {settled_gain:+.2} dB, now {:+.2} dB)",
+		agc.current_gain_db()
+	);
+
+	// Steady loud speech at -11 dBFS (requires -3.5 dB to reach -14.5 dBFS deadband edge,
+	// well above min_gain_db = -6 dB).
+	let loud_amp = 10.0_f32.powf(-11.0 / 20.0) * std::f32::consts::SQRT_2;
+	let loud_frame: [f32; FRAME_SAMPLES] = std::array::from_fn(|i| {
+		loud_amp * (std::f32::consts::TAU * 400.0 * i as f32 / SAMPLE_RATE as f32).sin()
+	});
+	let loud_in_db = rms_db(&loud_frame);
+	agc.reset();
+	for _ in 0..1_000 {
+		let mut frame = loud_frame;
+		agc.process_frame(&mut frame, loud_in_db, true);
+		last_out_db = rms_db(&frame);
+	}
+	let loud_gain = agc.current_gain_db();
+	assert!(
+		(-4.2..=-2.8).contains(&loud_gain),
+		"loud speech AGC should converge near -3.5 dB without railing to -6 dB, got {loud_gain:+.2} dB"
+	);
+	assert!(
+		(-15.5..=-13.8).contains(&last_out_db),
+		"loud speech AGC output should settle near -14.5 dBFS, got {last_out_db:.2} dBFS"
+	);
+}
+
+#[test]
+fn maximum_mode_aligns_noise_floor_on_speech_onsets_and_honors_short_hangover() {
+	let mut engine = NoiseSuppressor::new(SuppressorConfig {
+		mode: SuppressorMode::Maximum,
+		vad_hangover_frames: 6,
+		soft_agc: false,
+		..SuppressorConfig::default()
+	})
+	.expect("maximum init");
+
+	let mut rng = Lcg(0x9988_7766_5544_3322);
+	// Calibrate on steady -52 dBFS room noise (60 frames > 3-frame prime + 50-frame window).
+	for _ in 0..60 {
+		let mut frame: [f32; FRAME_SAMPLES] = std::array::from_fn(|_| rng.next_f32() * 0.0045);
+		engine.process_frame(&mut frame).expect("calibrate noise");
+	}
+	assert!(engine.telemetry().calibrated);
+	let floor_before = engine.telemetry().noise_floor_db;
+
+	// Feed repeated speech bursts (~+10 dB above ambient floor, within the +12 dB noise-tracking
+	// window). With 30 ms delay alignment, speech onsets align with neural_conf and must not pull
+	// the calibrated noise floor up significantly.
+	let mut sample_cursor = 0usize;
+	for burst in 0..10 {
+		let speaking = burst % 2 == 0;
+		for _ in 0..12 {
+			let mut frame: [f32; FRAME_SAMPLES] = std::array::from_fn(|s| {
+				let t = (sample_cursor + s) as f32 / SAMPLE_RATE as f32;
+				let noise = rng.next_f32() * 0.0045;
+				let speech = if speaking {
+					synth_speech_sample(t) * 0.06
+				} else {
+					0.0
+				};
+				(speech + noise).clamp(-1.0, 1.0)
+			});
+			sample_cursor += FRAME_SAMPLES;
+			engine.process_frame(&mut frame).expect("burst frame");
+		}
+	}
+	let floor_after = engine.telemetry().noise_floor_db;
+	assert!(
+		(floor_after - floor_before).abs() < 2.5,
+		"aligned noise floor should not drift up during repeated speech onsets (before={floor_before:.2}, after={floor_after:.2})"
+	);
+
+	// Verify configured `vad_hangover_frames = 6` (60 ms) releases well before 30 frames (300 ms).
+	for _ in 0..15 {
+		let mut frame: [f32; FRAME_SAMPLES] = std::array::from_fn(|s| {
+			let t = (sample_cursor + s) as f32 / SAMPLE_RATE as f32;
+			synth_speech_sample(t)
+		});
+		sample_cursor += FRAME_SAMPLES;
+		engine.process_frame(&mut frame).expect("speech frame");
+	}
+	assert!(engine.telemetry().speech_active);
+
+	let mut frames_until_inactive = None;
+	for silence_idx in 1..=25 {
+		let mut frame = [0.0_f32; FRAME_SAMPLES];
+		let stats = engine.process_frame(&mut frame).expect("silence frame");
+		if !stats.speech_active {
+			frames_until_inactive = Some(silence_idx);
+			break;
+		}
+	}
+	assert!(
+		frames_until_inactive.is_some_and(|f| f <= 16),
+		"short vad_hangover_frames=6 should release within <= 16 frames (accounting for 30 ms DFN3 delay), got {frames_until_inactive:?}"
+	);
 }
 
 #[test]

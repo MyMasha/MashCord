@@ -41,11 +41,14 @@ impl Audio {
 			epoch: audio_epoch,
 			failed: failed.clone(),
 			code: code.clone(),
+			pool: Arc::new(SamplePool::new()),
 		};
 		let (started, result) = std::sync::mpsc::sync_channel(1);
 		let thread = std::thread::Builder::new()
 			.name("screen-audio".into())
 			.spawn(move || {
+				let _priority = crate::timer::AudioThreadPriority::acquire();
+				let _resolution = crate::timer::Resolution::acquire();
 				if let Err(error) = native::run(&input, started, window_process) {
 					native::abort(&input, error.code().0);
 				}
@@ -178,6 +181,14 @@ mod native {
 	/// maximum, so a recovering application returns quickly and a failing one cannot spin.
 	const LANE_RETRY_MIN: Duration = Duration::from_millis(250);
 	const LANE_RETRY_MAX: Duration = Duration::from_secs(2);
+	/// Exponential backoff bounds for recovering whole-share / window WASAPI loopback after
+	/// device invalidation (`AUDCLNT_E_DEVICE_INVALIDATED`) or transient audio service errors.
+	const LOOPBACK_RETRY_MIN: Duration = Duration::from_millis(50);
+	const LOOPBACK_RETRY_MAX: Duration = Duration::from_millis(500);
+	/// Consecutive non-recoverable loopback errors after startup before giving up on audio.
+	const MAX_NON_RECOVERABLE_RETRIES: u32 = 8;
+	/// Shared read-only zero buffer for silent WASAPI packets (avoids 38 KiB stack zeroing).
+	static SILENCE: [f32; MAX_AUDIO_SAMPLES] = [0.0; MAX_AUDIO_SAMPLES];
 	/// How long one process loopback activation may take. Windows 10 before build 20348 can take
 	/// many seconds, and a request given up early stays queued in the audio service, so waiting it
 	/// out is faster than asking again.
@@ -319,10 +330,11 @@ mod native {
 	/// A share's audio that is captured by one client for as long as it lives: it is not
 	/// recreated when the encryption generation changes, because each packet is labeled with the
 	/// generation current when it arrives. Creating a process loopback again fails or stalls on
-	/// Windows 10 before build 20348.
+	/// Windows 10 before build 20348, and needlessly interrupts audio on Windows 11 DAVE rekeys.
 	struct Steady<'a> {
 		inner: &'a Samples,
 		timeout: Duration,
+		delivered: AtomicBool,
 	}
 
 	impl Sink for Steady<'_> {
@@ -335,6 +347,9 @@ mod native {
 		fn push(&self, data: &[f32], epoch: u64) -> bool {
 			self.inner.push_at(data, epoch)
 		}
+		fn running(&self) {
+			self.delivered.store(true, Ordering::Release);
+		}
 		fn restarts_on_epoch(&self) -> bool {
 			false
 		}
@@ -343,9 +358,35 @@ mod native {
 		}
 	}
 
-	/// Opt-in diagnostics line saying which capture strategy a share ended up with.
+	/// Whether a WASAPI loopback error is transient/recoverable (e.g. headset hot-swap,
+	/// audio service restart, or temporary device busy/invalidation).
+	fn is_recoverable_loopback_error(code: HRESULT) -> bool {
+		matches!(
+			code,
+			AUDCLNT_E_DEVICE_INVALIDATED
+				| AUDCLNT_E_SERVICE_NOT_RUNNING
+				| AUDCLNT_E_RESOURCES_INVALIDATED
+				| AUDCLNT_E_ENDPOINT_CREATE_FAILED
+				| AUDCLNT_E_DEVICE_IN_USE
+				| E_FAIL
+		)
+	}
+
+	/// Sleeps up to `duration` in short slices, returning promptly if capture is stopped.
+	fn sleep_interruptible(input: &Samples, duration: Duration) {
+		let deadline = Instant::now() + duration;
+		while !input.stopped() {
+			let remaining = deadline.saturating_duration_since(Instant::now());
+			if remaining.is_zero() {
+				break;
+			}
+			std::thread::sleep(remaining.min(Duration::from_millis(25)));
+		}
+	}
+
+	/// Opt-in startup mode marker routed through the shared diagnostics toggle.
 	fn note_mode(mode: &str) {
-		if std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|value| value == "1") {
+		if crate::diagnostics::enabled() {
 			eprintln!("[MashCord voice Screen] audio_mode={mode}");
 		}
 	}
@@ -379,7 +420,7 @@ mod native {
 		fn new() -> Self {
 			Self {
 				epoch: 0,
-				samples: VecDeque::new(),
+				samples: VecDeque::with_capacity(LANE_CAP_SAMPLES),
 				primed: false,
 			}
 		}
@@ -498,13 +539,6 @@ mod native {
 	/// One application's include-mode capture, drained by the mixer.
 	struct Lane {
 		input: Samples,
-		/// The application this lane captures, and its executable name for diagnostics.
-		pid: u32,
-		name: String,
-		/// Loudest sample since the last diagnostics report, as `f32` bits (non-negative).
-		peak: std::sync::atomic::AtomicU32,
-		/// Capture packets received since the last diagnostics report.
-		packets: AtomicU64,
 		retired: AtomicBool,
 		running: AtomicBool,
 		/// The error that ended this lane, 0 when it ended normally.
@@ -539,13 +573,6 @@ mod native {
 			{
 				return false;
 			}
-			self.packets.fetch_add(1, Ordering::Relaxed);
-			let loudest = data
-				.iter()
-				.fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-			if loudest.is_finite() {
-				self.peak.fetch_max(loudest.to_bits(), Ordering::Relaxed);
-			}
 			self.buffer
 				.lock()
 				.unwrap_or_else(PoisonError::into_inner)
@@ -568,6 +595,16 @@ mod native {
 		fn serial_activation(&self) -> bool {
 			false
 		}
+	}
+
+	/// Bounded numeric counters shared between the Windows 10 session supervisor and the
+	/// 10 ms mixer so diagnostics stay non-blocking, bounded, and free of PID/exe strings.
+	#[derive(Default)]
+	struct SuperviseCounters {
+		inputs: AtomicU64,
+		started: AtomicU64,
+		excluded: AtomicU64,
+		dropped: AtomicU64,
 	}
 
 	/// A lane and the thread that captures into it.
@@ -649,51 +686,101 @@ mod native {
 		pid != 0 && !lineage(ours, &parents).contains(&pid) && !within_tree(pid, ours, &parents)
 	}
 
-	/// Captures one application's process tree for a window share, restarting across encryption
-	/// generations. Once capture has worked, a failure is retried: the application may restart.
+	/// Captures one application's process tree for a window share without tearing down across
+	/// encryption generations. Recovers from device invalidation and application restarts with
+	/// bounded exponential backoff (50 ms -> 500 ms).
 	fn application_tree(input: &Samples, started: SyncSender<()>, pid: u32) -> Result<()> {
 		let mut started = Some(started);
 		let begun = Instant::now();
 		let steady = Steady {
 			inner: input,
 			timeout: ACTIVATION_TIMEOUT,
+			delivered: AtomicBool::new(false),
 		};
 		note_mode("application");
+		let mut backoff = LOOPBACK_RETRY_MIN;
 		while !input.stopped() {
+			steady.delivered.store(false, Ordering::Release);
 			match capture(
 				&steady,
 				pid,
 				PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
 				&mut started,
 			) {
-				Ok(()) => {}
-				// A specific refusal is final, but only while capture has never started: `started`
+				Ok(()) => {
+					backoff = LOOPBACK_RETRY_MIN;
+				}
+				// A specific refusal is final only while capture has never started: `started`
 				// is read after the call, so a failure after a successful start is retried.
-				// A slow or busy audio service is waited out, up to the patience, because
-				// activation succeeds on a later try.
 				Err(error)
 					if started.is_some()
-						&& (error.code() != E_FAIL || begun.elapsed() >= STARTUP_PATIENCE) =>
+						&& (!is_recoverable_loopback_error(error.code())
+							|| begun.elapsed() >= STARTUP_PATIENCE) =>
 				{
 					return Err(error);
 				}
-				// Later failures wait for the application to come back.
-				Err(_) => std::thread::sleep(Duration::from_millis(250)),
+				Err(_) => {
+					if steady.delivered.load(Ordering::Acquire) {
+						backoff = LOOPBACK_RETRY_MIN;
+					}
+					sleep_interruptible(input, backoff);
+					backoff = (backoff * 2).min(LOOPBACK_RETRY_MAX);
+				}
 			}
 		}
 		Ok(())
 	}
 
 	/// One loopback of everything except MashCord's process tree (Windows build 20348+).
+	/// Keeps one steady client across DAVE rekeys and recovers from WASAPI device hot-swaps
+	/// (`AUDCLNT_E_DEVICE_INVALIDATED`) or transient errors via bounded exponential backoff
+	/// (50 ms -> 500 ms) so audio device changes never kill screen-share audio or video.
 	fn exclude_tree(input: &Samples, started: SyncSender<()>) -> Result<()> {
 		let mut started = Some(started);
+		let begun = Instant::now();
+		let steady = Steady {
+			inner: input,
+			timeout: ACTIVATION_TIMEOUT,
+			delivered: AtomicBool::new(false),
+		};
+		let mut backoff = LOOPBACK_RETRY_MIN;
+		let mut non_recoverable_streak = 0u32;
 		while !input.stopped() {
-			capture(
-				input,
+			steady.delivered.store(false, Ordering::Release);
+			match capture(
+				&steady,
 				std::process::id(),
 				PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
 				&mut started,
-			)?;
+			) {
+				Ok(()) => {
+					backoff = LOOPBACK_RETRY_MIN;
+					non_recoverable_streak = 0;
+				}
+				Err(error) => {
+					if input.stopped() {
+						break;
+					}
+					let recoverable = is_recoverable_loopback_error(error.code());
+					if started.is_some() {
+						if !recoverable || begun.elapsed() >= STARTUP_PATIENCE {
+							return Err(error);
+						}
+					} else if steady.delivered.load(Ordering::Acquire) {
+						// Capture was delivering and lost its device (e.g. headset switch):
+						// restart rapidly from the minimum backoff.
+						backoff = LOOPBACK_RETRY_MIN;
+						non_recoverable_streak = 0;
+					} else if !recoverable {
+						non_recoverable_streak += 1;
+						if non_recoverable_streak >= MAX_NON_RECOVERABLE_RETRIES {
+							return Err(error);
+						}
+					}
+					sleep_interruptible(input, backoff);
+					backoff = (backoff * 2).min(LOOPBACK_RETRY_MAX);
+				}
+			}
 		}
 		Ok(())
 	}
@@ -710,20 +797,22 @@ mod native {
 	/// Mixes one include-mode loopback per application (Windows 10 before build 20348).
 	fn per_application(input: &Samples, started: SyncSender<()>) -> Result<()> {
 		let lanes: Arc<Lanes> = Arc::new(Mutex::new(Vec::new()));
+		let counters = Arc::new(SuperviseCounters::default());
 		let halt = Arc::new(AtomicBool::new(false));
 		let (ready_send, ready) = sync_channel(1);
 		let supervisor = {
-			let (input, lanes, halt) = (input.clone(), lanes.clone(), halt.clone());
+			let (input, lanes, counters, halt) =
+				(input.clone(), lanes.clone(), counters.clone(), halt.clone());
 			std::thread::Builder::new()
 				.name("screen-audio-sessions".into())
-				.spawn(move || supervise_thread(&input, &lanes, &halt, ready_send))
+				.spawn(move || supervise_thread(&input, &lanes, &counters, &halt, ready_send))
 				.map_err(|error| spawn_failure(&error))?
 		};
 		// The share is usable once audio sessions can be listed, even if nothing is playing yet.
 		let listed = ready.recv_timeout(Duration::from_secs(10)).is_ok();
 		if listed {
 			let _ = started.try_send(());
-			mix(input, &lanes, &supervisor);
+			mix(input, &lanes, &counters, &supervisor);
 		}
 		halt.store(true, Ordering::Release);
 		let supervised = supervisor.join().unwrap_or_else(|_| Err(E_FAIL.into()));
@@ -740,13 +829,15 @@ mod native {
 	/// supervisor ends. Without the supervisor no lane is ever replaced, so the mixer must not
 	/// outlive it and send silence. Chunks the stream refuses are counted as mixer drops, apart
 	/// from the lane writes that capture reports.
-	fn mix(input: &Samples, lanes: &Lanes, supervisor: &std::thread::JoinHandle<Result<()>>) {
+	fn mix(
+		input: &Samples,
+		lanes: &Lanes,
+		counters: &SuperviseCounters,
+		supervisor: &std::thread::JoinHandle<Result<()>>,
+	) {
 		let mut metrics = Metrics::new(Scope::ScreenAudio);
 		let mut frame = [0.0_f32; TICK_SAMPLES];
 		let mut next = Instant::now() + MIX_TICK;
-		let diagnostics =
-			std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|value| value == "1");
-		let mut ticks = 0_u32;
 		let mut active: Vec<Arc<Lane>> = Vec::with_capacity(MAX_LANES);
 		while !input.stopped() && !supervisor.is_finished() {
 			let now = Instant::now();
@@ -773,23 +864,36 @@ mod native {
 					.unwrap_or_else(PoisonError::into_inner)
 					.mix_into(&mut frame, epoch, LANE_PRIME_SAMPLES);
 			}
-			ticks = ticks.wrapping_add(1);
-			if diagnostics && ticks.is_multiple_of(500) {
-				// Which application carried sound in the last 5 s, to find where a voice comes from.
-				for lane in &active {
-					let peak = f32::from_bits(lane.peak.swap(0, Ordering::Relaxed));
-					let packets = lane.packets.swap(0, Ordering::Relaxed);
-					eprintln!(
-						"[MashCord voice Screen] lane pid={} exe={} peak={peak:.4} packets={packets}",
-						lane.pid, lane.name
-					);
-				}
-			}
+			let ready_lanes = active
+				.iter()
+				.filter(|lane| lane.running.load(Ordering::Acquire))
+				.count() as u64;
 			active.clear();
 			// Silence is sent too, so the stream keeps its cadence between sounds.
 			let handed = input.push_at(&frame, epoch);
 			if handed {
 				metrics.capture(Capture::Chunks, 1);
+			}
+			if crate::diagnostics::enabled() {
+				let inputs = counters.inputs.swap(0, Ordering::Relaxed);
+				if inputs != 0 {
+					metrics.capture(Capture::Inputs, inputs);
+				}
+				let started = counters.started.swap(0, Ordering::Relaxed);
+				if started != 0 {
+					metrics.capture(Capture::Started, started);
+				}
+				let excluded = counters.excluded.swap(0, Ordering::Relaxed);
+				if excluded != 0 {
+					metrics.capture(Capture::Excluded, excluded);
+				}
+				let dropped = counters.dropped.swap(0, Ordering::Relaxed);
+				if dropped != 0 {
+					metrics.capture(Capture::Dropped, dropped);
+				}
+				if ready_lanes != 0 {
+					metrics.capture(Capture::Ready, ready_lanes);
+				}
 			}
 			// Before the share is ready the stream takes nothing, which is not a drop.
 			metrics.poll(
@@ -806,12 +910,13 @@ mod native {
 	fn supervise_thread(
 		input: &Samples,
 		lanes: &Lanes,
+		counters: &SuperviseCounters,
 		halt: &AtomicBool,
 		ready: SyncSender<()>,
 	) -> Result<()> {
 		let result = match unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
 			Ok(()) => {
-				let result = supervise(input, lanes, halt, ready);
+				let result = supervise(input, lanes, counters, halt, ready);
 				unsafe { CoUninitialize() };
 				result
 			}
@@ -853,6 +958,7 @@ mod native {
 	fn supervise(
 		input: &Samples,
 		lanes: &Lanes,
+		counters: &SuperviseCounters,
 		halt: &AtomicBool,
 		ready: SyncSender<()>,
 	) -> Result<()> {
@@ -873,19 +979,16 @@ mod native {
 		let mut delivered = false;
 		// Since when no lane thread could be created.
 		let mut unstartable: Option<Instant> = None;
-		// Applications already named in the opt-in report, so a restarting lane names itself once.
-		let mut announced: HashSet<u32> = HashSet::new();
 		// Processes that descend from MashCord, kept across polls so orphans stay excluded.
 		let mut descendants: HashSet<u32> = HashSet::new();
-		// Playing applications that found every lane taken by another playing one.
-		let mut over_capacity: HashSet<u32> = HashSet::new();
-		let diagnostics =
-			std::env::var_os("MASHCORD_VOICE_DIAGNOSTICS").is_some_and(|value| value == "1");
 		let result = (|| -> Result<()> {
 			while !halt.load(Ordering::Acquire) && !input.stopped() {
 				let wanted = match applications(ours, &mut descendants) {
 					Ok(wanted) => {
 						errors = 0;
+						counters
+							.inputs
+							.fetch_add(wanted.len() as u64, Ordering::Relaxed);
 						wanted
 					}
 					Err(error) => {
@@ -923,6 +1026,7 @@ mod native {
 						retire(&entry, lanes);
 						let _ = entry.thread.join();
 						let code = entry.lane.error.load(Ordering::Acquire);
+						counters.dropped.fetch_add(1, Ordering::Relaxed);
 						// Elevated or protected processes refuse capture; that says nothing about support.
 						if code != 0 && code != E_ACCESSDENIED.0 {
 							blamed.entry(pid).or_insert(code);
@@ -957,6 +1061,7 @@ mod native {
 					if let Some(entry) = running.remove(&pid) {
 						retire(&entry, lanes);
 						retiring.push(entry.thread);
+						counters.dropped.fetch_add(1, Ordering::Relaxed);
 						cooldown.insert(pid, Instant::now() + LANE_RETRY_MIN);
 					}
 				}
@@ -1000,8 +1105,6 @@ mod native {
 				let now = Instant::now();
 				cooldown.retain(|_, until| *until > now);
 				failures.retain(|pid, _| wanted.contains_key(pid));
-				announced.retain(|pid| wanted.contains_key(pid));
-				over_capacity.retain(|pid| wanted.contains_key(pid));
 				// Playing applications first, so idle sessions cannot hold every lane.
 				let mut order: Vec<(u32, bool)> =
 					wanted.iter().map(|(&pid, &active)| (pid, active)).collect();
@@ -1030,14 +1133,7 @@ mod native {
 							.copied()
 							.find(|other| wanted.get(other) != Some(&true))
 						else {
-							// Every lane carries a playing application. This one is not captured, so
-							// say so in the opt-in report instead of leaving it silently out.
-							if over_capacity.insert(pid) && diagnostics {
-								eprintln!(
-									"[MashCord voice Screen] lane_limit={MAX_LANES} not_captured pid={pid} exe={}",
-									image_name(pid)
-								);
-							}
+							counters.excluded.fetch_add(1, Ordering::Relaxed);
 							continue;
 						};
 						if let Some(entry) = running.remove(&idle) {
@@ -1047,10 +1143,6 @@ mod native {
 					}
 					let lane = Arc::new(Lane {
 						input: input.clone(),
-						pid,
-						name: image_name(pid),
-						peak: std::sync::atomic::AtomicU32::new(0),
-						packets: AtomicU64::new(0),
 						retired: AtomicBool::new(false),
 						running: AtomicBool::new(false),
 						error: AtomicI32::new(0),
@@ -1074,15 +1166,8 @@ mod native {
 						.lock()
 						.unwrap_or_else(PoisonError::into_inner)
 						.push(lane.clone());
-					let name = lane.name.clone();
-					over_capacity.remove(&pid);
 					running.insert(pid, Running { lane, thread });
-					if announced.insert(pid) && diagnostics {
-						eprintln!(
-							"[MashCord voice Screen] app_capture pid={pid} exe={} playing={active}",
-							name
-						);
-					}
+					counters.started.fetch_add(1, Ordering::Relaxed);
 				}
 				match spawn_error {
 					// With no lane working, threads that can never be created are a failure.
@@ -1409,6 +1494,7 @@ mod native {
 				_ => return Err(E_FAIL.into()),
 			}
 			let mut dropped = 0;
+			let mut discontinuity = false;
 			// Bound work per wakeup as well as the bytes in each packet.
 			for _ in 0..32 {
 				if sink.stopped() || unsafe { capture.GetNextPacketSize()? } == 0 {
@@ -1418,6 +1504,7 @@ mod native {
 				let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
 				unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)? };
 				metrics.finish(Stage::CaptureRead, start);
+				discontinuity |= flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
 				let count = (frames as usize).saturating_mul(2);
 				let valid = count <= MAX_AUDIO_SAMPLES
 					&& (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0
@@ -1431,7 +1518,7 @@ mod native {
 				if valid && count != 0 {
 					let start = metrics.start();
 					let queued = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-						sink.push(&[0.0; MAX_AUDIO_SAMPLES][..count], epoch)
+						sink.push(&SILENCE[..count], epoch)
 					} else {
 						// WASAPI guarantees frames of the initialized format until ReleaseBuffer.
 						sink.push(
@@ -1450,7 +1537,7 @@ mod native {
 					return Err(E_FAIL.into());
 				}
 			}
-			metrics.poll(false, dropped, false, 0);
+			metrics.poll(discontinuity, dropped, false, 0);
 		}
 		Ok(())
 	}
@@ -1577,6 +1664,50 @@ mod native {
 	}
 }
 
+/// Bounded pool of reusable stereo PCM buffers (`<= 16` buffers, fixed capacity cap).
+const MAX_POOL_BUFFERS: usize = 16;
+
+struct SamplePool {
+	buffers: std::sync::Mutex<Vec<Vec<f32>>>,
+}
+
+impl SamplePool {
+	fn new() -> Self {
+		Self {
+			buffers: std::sync::Mutex::new(Vec::with_capacity(MAX_POOL_BUFFERS)),
+		}
+	}
+
+	fn take(&self, len: usize) -> Vec<f32> {
+		let mut pool = self
+			.buffers
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		if let Some(mut buf) = pool.pop() {
+			buf.clear();
+			if buf.capacity() < len {
+				buf.reserve(len - buf.capacity());
+			}
+			return buf;
+		}
+		Vec::with_capacity(len.min(MAX_AUDIO_SAMPLES))
+	}
+
+	fn recycle(&self, mut buf: Vec<f32>) {
+		if buf.capacity() == 0 || buf.capacity() > MAX_AUDIO_SAMPLES {
+			return;
+		}
+		buf.clear();
+		let mut pool = self
+			.buffers
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		if pool.len() < MAX_POOL_BUFFERS {
+			pool.push(buf);
+		}
+	}
+}
+
 /// The share's audio handoff: the stream sender plus the flags that gate and end capture.
 #[derive(Clone)]
 struct Samples {
@@ -1588,6 +1719,7 @@ struct Samples {
 	/// First Windows error code that ended capture, 0 when none.
 	#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 	code: Arc<AtomicI32>,
+	pool: Arc<SamplePool>,
 }
 
 impl Samples {
@@ -1618,16 +1750,14 @@ impl Samples {
 		}
 		// Reserve first: a stalled transport must not allocate for dropped packets.
 		if let Ok(permit) = self.send.try_reserve() {
-			let samples = data
-				.iter()
-				.map(|&sample| {
-					if sample.is_finite() {
-						sample.clamp(-1.0, 1.0)
-					} else {
-						0.0
-					}
-				})
-				.collect();
+			let mut samples = self.pool.take(data.len());
+			samples.extend(data.iter().map(|&sample| {
+				if sample.is_finite() {
+					sample.clamp(-1.0, 1.0)
+				} else {
+					0.0
+				}
+			}));
 			if !self.stop.load(Ordering::Acquire)
 				&& self.ready.load(Ordering::Acquire)
 				&& epoch == self.epoch.load(Ordering::Acquire)
@@ -1635,6 +1765,7 @@ impl Samples {
 				permit.send(AudioChunk { samples, epoch });
 				return true;
 			}
+			self.pool.recycle(samples);
 		}
 		false
 	}
@@ -1655,6 +1786,7 @@ mod tests {
 			epoch: Arc::new(AtomicU64::new(7)),
 			failed: Arc::new(AtomicBool::new(false)),
 			code: Arc::new(AtomicI32::new(0)),
+			pool: Arc::new(SamplePool::new()),
 		};
 		assert!(!samples.push_at(&[0.25, -0.25], 7));
 		assert!(receive.try_recv().is_err());
@@ -1680,5 +1812,23 @@ mod tests {
 		assert!(samples.failed.load(Ordering::Acquire));
 		assert!(samples.stop.load(Ordering::Acquire));
 		assert!(receive.try_recv().is_err());
+	}
+
+	/// Pooled sample buffers are reused up to `MAX_POOL_BUFFERS` and drop oversized allocations.
+	#[test]
+	fn sample_pool_recycles_within_count_and_capacity_bounds() {
+		let pool = SamplePool::new();
+		for _ in 0..MAX_POOL_BUFFERS + 8 {
+			pool.recycle(Vec::with_capacity(960));
+		}
+		assert_eq!(pool.buffers.lock().unwrap().len(), MAX_POOL_BUFFERS);
+
+		let reused = pool.take(960);
+		assert!(reused.capacity() >= 960 && reused.is_empty());
+		assert_eq!(pool.buffers.lock().unwrap().len(), MAX_POOL_BUFFERS - 1);
+
+		// Oversized buffers must never be retained by the bounded pool.
+		pool.recycle(Vec::with_capacity(MAX_AUDIO_SAMPLES + 2));
+		assert_eq!(pool.buffers.lock().unwrap().len(), MAX_POOL_BUFFERS - 1);
 	}
 }

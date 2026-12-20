@@ -272,6 +272,11 @@ struct MentionEveryoneConfirm {
 	channel_name: String,
 }
 
+struct AuthorLookupCache {
+	key: (u64, Option<Id>, u64, usize),
+	ids: Vec<Id>,
+}
+
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u32 = 10 * 60;
 
 #[derive(Default)]
@@ -582,6 +587,10 @@ pub struct MessagingUi {
 	voice_user_volumes: Option<Box<[(u64, u16); 64]>>,
 	/// Bounded voice join/leave/switch/mute/deafen log for `PowerModuleId::VoiceChannelLog`.
 	voice_channel_log: voice::VoiceChannelLogState,
+	/// Bounded cache of shaped stage name badges and static fullscreen control labels.
+	voice_label_cache: voice::VoiceLabelCache,
+	/// Cached recent timeline author IDs keyed by `(generation, selected, revision, len)`.
+	author_lookup_cache: Option<AuthorLookupCache>,
 	/// Pending confirmation dialog when `PowerModuleId::MentionEveryoneWarning` intercepts a send.
 	mention_everyone_confirm: Option<MentionEveryoneConfirm>,
 	/// Speakers silenced on this device only; never sent to Discord.
@@ -1483,6 +1492,10 @@ impl MessagingUi {
 	pub fn video(&mut self) -> &mut VideoUi {
 		&mut self.timeline.video
 	}
+	/// True while fullscreen voice or fullscreen attachment video covers the entire window.
+	pub fn is_media_fullscreen(&self) -> bool {
+		self.is_voice_fullscreen() || self.timeline.video.is_fullscreen()
+	}
 	pub fn take_voice_fullscreen_request(&mut self) -> Option<bool> {
 		self.voice_fullscreen_request.take()
 	}
@@ -1857,8 +1870,6 @@ impl MessagingUi {
 				css_theme::SurfaceKind::TitleBar,
 			))
 			.show(ui, |ui| {
-				// Caption text belongs to the window drag region, not text selection.
-				ui.style_mut().interaction.selectable_labels = false;
 				let rect = ui.max_rect();
 				design::window_drag(ui, rect);
 				let title_rect = egui::Rect::from_center_size(
@@ -1907,7 +1918,8 @@ impl MessagingUi {
 					|ui| {
 						ui.add(
 							egui::Label::new(design::semibold(ui, title, 13.0).color(colors.text))
-								.truncate(),
+								.truncate()
+								.selectable(false),
 						);
 					},
 				);
@@ -1997,13 +2009,18 @@ impl MessagingUi {
 								.corner_radius(10)
 								.inner_margin(egui::Margin::symmetric(8, 3))
 								.show(ui, |ui| {
-									ui.label(
-										design::semibold(
-											ui,
-											crate::i18n::translate("lib-title-bar-offline-preview"),
-											10.0,
+									ui.add(
+										egui::Label::new(
+											design::semibold(
+												ui,
+												crate::i18n::translate(
+													"lib-title-bar-offline-preview",
+												),
+												10.0,
+											)
+											.color(colors.muted),
 										)
-										.color(colors.muted),
+										.selectable(false),
 									);
 								})
 								.response
@@ -2958,30 +2975,9 @@ impl MessagingUi {
 					commands.push(command);
 				}
 				let select = self.channel_list(ui, state);
-				if let Some((guild, channel, user)) = self.stream_preview_request.take()
-					&& let Some(command) = state.request_stream_preview(guild, channel, user)
-				{
-					commands.push(command);
-				}
-				self.apply_stream_preview_watch(state, commands);
-				self.apply_watch_request(state);
-				if let Some((channel, action)) = self.channel_move.take()
-					&& let Some(command) = state.request_channel_action(channel, action)
-				{
-					commands.push(command);
-				}
 				if let Some(id) = select
 					&& let Some(command) = state.select(id)
 				{
-					commands.push(command);
-				}
-				self.apply_voice_join(state, commands);
-				if let Some(parent) = self.archive_parent.take()
-					&& let Some(command) =
-						state.request_archives(parent, model::archives::Kind::Public, None)
-				{
-					self.search.open = false;
-					self.archives.focus = true;
 					commands.push(command);
 				}
 			});
@@ -3471,10 +3467,11 @@ impl MessagingUi {
 	) {
 		let colors = design::palette(ui);
 		let language = self.language;
-		let channel = state.selected.and_then(|id| state.channel(id)).cloned();
-		let dm = channel
-			.as_ref()
-			.is_some_and(|c| c.kind == 1 && c.guild.is_none());
+		let selected_id = state.selected;
+		let channel_info = selected_id
+			.and_then(|id| state.channel(id))
+			.map(|c| (c.id, c.kind, c.guild.is_some(), c.supports_text()));
+		let dm = channel_info.is_some_and(|(_, kind, has_guild, _)| kind == 1 && !has_guild);
 		let shortcuts_available = self.shortcuts_available(state);
 		ui.horizontal_centered(|ui| {
 			ui.spacing_mut().item_spacing.x = 8.0;
@@ -3483,7 +3480,7 @@ impl MessagingUi {
 			} else {
 				"show-chat"
 			});
-			match channel.as_ref() {
+			match selected_id.and_then(|id| state.channel(id)) {
 				Some(c) if c.guild.is_none() && c.kind == 3 => {
 					let avatar = self.avatars.show_group(ui, c, 24.0, state.demo);
 					self.group_menu.context(
@@ -3559,8 +3556,8 @@ impl MessagingUi {
 					self.voice_chat_open = !self.voice_chat_open;
 					self.focus_switched_composer = self.voice_chat_open;
 				}
-				if let Some(c) = channel
-					.as_ref()
+				if let Some(c) = selected_id
+					.and_then(|id| state.channel(id))
 					.filter(|c| c.guild.is_none() && c.kind == 3)
 				{
 					self.group_menu.dropdown(
@@ -3622,6 +3619,7 @@ impl MessagingUi {
 							if state.archives.is_some() {
 								commands.push(state.clear_archives());
 							}
+							self.dm_call_expanded = false;
 							self.search.toggle(false);
 						}
 					}
@@ -3641,6 +3639,9 @@ impl MessagingUi {
 						(icons::Icon::Profile, language.text("show-user-profile"))
 					};
 					if icons::toggle(ui, icon, 32.0, show_members, &label).clicked() {
+						if !show_members {
+							self.dm_call_expanded = false;
+						}
 						if wide_members {
 							if self.minimal_mode {
 								self.minimal_members_override = Some(!show_members);
@@ -3740,23 +3741,22 @@ impl MessagingUi {
 					if self
 						.power_modules
 						.is_enabled(model::PowerModuleId::DualChat)
-						&& let Some(c) = channel.as_ref().filter(|c| c.supports_text())
+						&& let Some((id, _, _, true)) = channel_info
 					{
-						let split_active = self.split_view.channel_id() == Some(c.id);
+						let split_active = self.split_view.channel_id() == Some(id);
 						let label = if split_active {
 							"Close Split view"
 						} else {
 							"Split view"
 						};
 						if split_view::header_split_button(ui, split_active, label).clicked() {
-							self.split_view.toggle_header(c.id, state.generation);
+							self.split_view.toggle_header(id, state.generation);
 						}
 					}
-					if let Some(c) = channel
-						.as_ref()
-						.filter(|c| c.guild.is_some() && matches!(c.kind, 0 | 5 | 15 | 16))
+					if let Some((id, kind, true, _)) = channel_info
+						&& matches!(kind, 0 | 5 | 15 | 16)
 					{
-						let allowed = state.can_archive(c.id, model::archives::Kind::Public);
+						let allowed = state.can_archive(id, model::archives::Kind::Public);
 						let archive = ui
 							.add_enabled_ui(allowed, |ui| {
 								icons::button(
@@ -3768,7 +3768,7 @@ impl MessagingUi {
 							})
 							.inner;
 						if archive.clicked() {
-							self.archive_parent = Some(c.id);
+							self.archive_parent = Some(id);
 						}
 					}
 					let can_reload = state.selected.is_some_and(|id| {
@@ -3822,21 +3822,20 @@ impl MessagingUi {
 					}
 				}
 				if let Some(channel) = state.selected.filter(|_| {
-					channel
-						.as_ref()
-						.is_some_and(|c| c.guild.is_none() && matches!(c.kind, 1 | 3))
+					channel_info
+						.is_some_and(|(_, kind, has_guild, _)| !has_guild && matches!(kind, 1 | 3))
 				}) {
 					self.voice_settings(ui, state.demo, state.voice.active.is_some());
 					self.call_button(ui, state, channel, commands);
 				}
 				ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
 					// Centre the name block in the fixed-height header even without a subtitle.
-					let name = channel.as_ref().map_or_else(
-						|| language.text("direct-messages"),
-						|c| state.conversation_name(c).to_owned(),
+					let channel = state.selected.and_then(|id| state.channel(id));
+					let name = channel.map_or_else(
+						|| std::borrow::Cow::Owned(language.text("direct-messages")),
+						|c| std::borrow::Cow::Borrowed(state.conversation_name(c)),
 					);
 					let subtitle = channel
-						.as_ref()
 						.filter(|_| dm)
 						.and_then(|c| c.recipients.first())
 						.and_then(|user| {
@@ -3855,29 +3854,13 @@ impl MessagingUi {
 					// The "In a call" label beside the name already says it while we share the call.
 					let in_voice = !in_call
 						&& channel
-							.as_ref()
 							.filter(|_| dm)
 							.and_then(|channel| channel.recipients.first())
 							.is_some_and(|user| profiles::user_in_voice(state, user.id));
-					let name_height = ui
-						.painter()
-						.layout_no_wrap(
-							name.to_owned(),
-							egui::FontId::new(16.0, design::semibold_family(ui.ctx())),
-							colors.text_strong,
-						)
-						.size()
-						.y;
-					let subtitle_height = subtitle.as_ref().map_or(0.0, |text| {
-						1.0 + ui
-							.painter()
-							.layout_no_wrap(
-								text.clone(),
-								egui::FontId::proportional(12.0),
-								colors.muted,
-							)
-							.size()
-							.y
+					let name_font = egui::FontId::new(16.0, design::semibold_family(ui.ctx()));
+					let name_height = ui.fonts_mut(|f| f.row_height(&name_font));
+					let subtitle_height = subtitle.as_ref().map_or(0.0, |_| {
+						1.0 + ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(12.0)))
 					});
 					let subtitle_height = if in_voice {
 						subtitle_height.max(16.0)
@@ -3894,7 +3877,7 @@ impl MessagingUi {
 						ui.spacing_mut().interact_size.y = 0.0;
 						ui.add(
 							egui::Label::new(
-								design::semibold(ui, name, 16.0).color(colors.text_strong),
+								design::semibold(ui, name.as_ref(), 16.0).color(colors.text_strong),
 							)
 							.truncate(),
 						);
@@ -6089,46 +6072,47 @@ impl MessagingUi {
 				.collect();
 		}
 		crate::scroll::apply_preferences(ui.ctx(), self.reading_preferences);
-		let diagnostics_chords: Vec<model::KeyChord> = self
-			.keybinds
-			.chords(model::KeybindAction::CopyIssueDiagnostics)
-			.cloned()
-			.collect();
-		// Text entry only suppresses plain chords; an F-key or modified chord keeps working.
-		let diagnostics_typing = ui.ctx().egui_wants_keyboard_input()
-			|| ui.input(|input| {
-				input
-					.events
-					.iter()
-					.any(|event| matches!(event, egui::Event::Text(_) | egui::Event::Paste(_)))
-			});
-		let diagnostics_allowed = |chord: &model::KeyChord| {
-			let function_key = chord
-				.key
-				.strip_prefix('F')
-				.and_then(|number| number.parse::<u8>().ok())
-				.is_some_and(|number| (1..=35).contains(&number));
-			function_key
-				|| chord.modifiers
-					& (model::keybinds::PRIMARY | model::keybinds::CTRL | model::keybinds::ALT)
-					!= 0 || !diagnostics_typing
-		};
 		if self.keybind_capture.is_none()
 			&& !self.ime_active
-			&& diagnostics_chords.iter().any(&diagnostics_allowed)
 			&& ui.input(|input| {
 				input.focused
 					&& !input
 						.events
 						.iter()
 						.any(|event| matches!(event, egui::Event::Ime(_)))
-			}) && ui.input_mut(|input| {
-			diagnostics_chords
-				.iter()
-				.filter(|chord| diagnostics_allowed(chord))
-				.any(|chord| crate::keybinds::pressed_exact(input, chord))
-		}) {
-			self.copy_diagnostic_info(ui.ctx());
+			}) {
+			// Text entry only suppresses plain chords; an F-key or modified chord keeps working.
+			let diagnostics_typing = ui.ctx().egui_wants_keyboard_input()
+				|| ui.input(|input| {
+					input
+						.events
+						.iter()
+						.any(|event| matches!(event, egui::Event::Text(_) | egui::Event::Paste(_)))
+				});
+			let diagnostics_allowed = |chord: &model::KeyChord| {
+				let function_key = chord
+					.key
+					.strip_prefix('F')
+					.and_then(|number| number.parse::<u8>().ok())
+					.is_some_and(|number| (1..=35).contains(&number));
+				function_key
+					|| chord.modifiers
+						& (model::keybinds::PRIMARY | model::keybinds::CTRL | model::keybinds::ALT)
+						!= 0 || !diagnostics_typing
+			};
+			let copy_triggered = self
+				.keybinds
+				.chords(model::KeybindAction::CopyIssueDiagnostics)
+				.any(diagnostics_allowed)
+				&& ui.input_mut(|input| {
+					self.keybinds
+						.chords(model::KeybindAction::CopyIssueDiagnostics)
+						.filter(|chord| diagnostics_allowed(chord))
+						.any(|chord| crate::keybinds::pressed_exact(input, chord))
+				});
+			if copy_triggered {
+				self.copy_diagnostic_info(ui.ctx());
+			}
 		}
 		crate::i18n::set_current(self.language);
 		let language = self.language;
@@ -6175,11 +6159,6 @@ impl MessagingUi {
 		commands.extend(state.navigate_after_join());
 		// A chat link to an unloaded thread opens once its bounded channel read admits it.
 		commands.extend(state.resolve_pending_link());
-		if let Some(action) = self.poll_creator.show(ui.ctx(), state, &mut self.avatars)
-			&& let Some(command) = state.prepare_poll(None, action)
-		{
-			commands.push(command);
-		}
 		// Bound side buttons run their binding instead of history navigation.
 		let back = side.back && !self.button_claimed(egui::PointerButton::Extra1);
 		let forward = side.forward && !self.button_claimed(egui::PointerButton::Extra2);
@@ -6189,14 +6168,17 @@ impl MessagingUi {
 		self.sync_voice_popout_state(state);
 		// Fullscreen media owns the whole client surface, including during native resizing.
 		if self.show_fullscreen_voice(ui.ctx(), state) {
-			ui.painter()
-				.rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
+			self.finish_fullscreen_frame(ui, state, &mut commands, "voice-fullscreen");
 			return commands;
 		}
 		if self.timeline.show_fullscreen_video(ui.ctx(), state) {
-			ui.painter()
-				.rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
+			self.finish_fullscreen_frame(ui, state, &mut commands, "video-fullscreen");
 			return commands;
+		}
+		if let Some(action) = self.poll_creator.show(ui.ctx(), state, &mut self.avatars)
+			&& let Some(command) = state.prepare_poll(None, action)
+		{
+			commands.push(command);
 		}
 		self.profile.disarm();
 		ui.ctx().data_mut(|data| {
@@ -6642,6 +6624,7 @@ impl MessagingUi {
 				});
 			self.record_reading_sidebar(navigation.response.rect.width() - rail);
 		}
+		self.drain_navigation_requests(state, &mut commands);
 		if self.channel_preferences_changed {
 			self.channel_cache.invalidate();
 		}
@@ -6741,9 +6724,10 @@ impl MessagingUi {
 		if let Some(command) = state.continue_mark_all_read() {
 			commands.push(command);
 		}
-		if self
-			.power_modules
-			.is_enabled(model::PowerModuleId::ChannelTabs)
+		if !voice_mode_active
+			&& self
+				.power_modules
+				.is_enabled(model::PowerModuleId::ChannelTabs)
 		{
 			let mut tab_nav = None;
 			if !settings_open
@@ -6775,7 +6759,9 @@ impl MessagingUi {
 			commands.push(command);
 		}
 		let wide_members = ui.available_width() >= 720.0;
+		let dm_call_expanded = self.dm_call_expanded && self.dm_call_stage(state).is_some();
 		if !settings_open
+			&& !voice_mode_active
 			&& !self.switcher_frame
 			&& !self.ime_active
 			&& state.can_search()
@@ -6796,13 +6782,18 @@ impl MessagingUi {
 				.any(|chord| crate::keybinds::pressed_exact(input, chord))
 		}) && let Some(channel) = state.selected
 		{
+			self.dm_call_expanded = false;
 			self.search.focus_conversation(channel, state);
 		}
 		self.search.sync_state(&ctx, state, &mut commands);
 		self.search.extension_actions = self.extensions.message_actions();
-		let search_open =
-			self.search.results_visible(state) && state.selected.is_some() && !selected_voice;
+		let search_open = !voice_mode_active
+			&& !dm_call_expanded
+			&& self.search.results_visible(state)
+			&& state.selected.is_some()
+			&& !selected_voice;
 		let show_members = !voice_mode_active
+			&& !dm_call_expanded
 			&& !selected_voice
 			&& !search_open
 			&& state.selected.is_some()
@@ -6996,7 +6987,13 @@ impl MessagingUi {
 					design::section_surface(ui, background.chat, design::ImageSection::MessageList),
 					css_theme::SurfaceKind::Chat,
 				);
+				let opaque_voice_stage = selected_voice
+					&& !self.voice_chat_open
+					&& state
+						.selected
+						.is_some_and(|channel| !self.is_voice_popped_out(state, channel));
 				if design::has_section_background(ui)
+					&& !opaque_voice_stage
 					&& (state.selected.is_none() || selected_voice || selected_forum)
 				{
 					ui.painter().rect_filled(ui.max_rect(), 0, message_surface);
@@ -7008,41 +7005,43 @@ impl MessagingUi {
 				// Say once per connection what failed to load instead of keeping a banner up;
 				// a later category failing in the same session gets its own toast.
 				let (generation, toasted) = self.startup_warnings_toasted;
-				let toasted = if generation == state.generation {
-					toasted
-				} else {
-					Default::default()
-				};
-				let unavailable: Vec<_> = [
-					(warnings.read_state && !toasted.read_state, "read status"),
-					(
-						warnings.notifications && !toasted.notifications,
-						"notification settings",
-					),
-					(warnings.sessions && !toasted.sessions, "session status"),
-					(warnings.emojis && !toasted.emojis, "some server emoji"),
-					(
-						warnings.stickers && !toasted.stickers,
-						"some server stickers",
-					),
-					(
-						warnings.entries && !toasted.entries,
-						"some channels or contacts",
-					),
-				]
-				.into_iter()
-				.filter_map(|(unavailable, label)| unavailable.then_some(label))
-				.collect();
-				if !unavailable.is_empty() {
-					self.toasts.push(
-						design::Level::Warning,
-						format!(
-							"Couldn't load {}. Reconnect to retry.",
-							unavailable.join(", ")
+				if generation != state.generation || warnings != toasted {
+					let toasted = if generation == state.generation {
+						toasted
+					} else {
+						Default::default()
+					};
+					let unavailable: Vec<_> = [
+						(warnings.read_state && !toasted.read_state, "read status"),
+						(
+							warnings.notifications && !toasted.notifications,
+							"notification settings",
 						),
-					);
+						(warnings.sessions && !toasted.sessions, "session status"),
+						(warnings.emojis && !toasted.emojis, "some server emoji"),
+						(
+							warnings.stickers && !toasted.stickers,
+							"some server stickers",
+						),
+						(
+							warnings.entries && !toasted.entries,
+							"some channels or contacts",
+						),
+					]
+					.into_iter()
+					.filter_map(|(unavailable, label)| unavailable.then_some(label))
+					.collect();
+					if !unavailable.is_empty() {
+						self.toasts.push(
+							design::Level::Warning,
+							format!(
+								"Couldn't load {}. Reconnect to retry.",
+								unavailable.join(", ")
+							),
+						);
+					}
+					self.startup_warnings_toasted = (state.generation, warnings);
 				}
-				self.startup_warnings_toasted = (state.generation, warnings);
 				if state.selected.is_none() && self.guild.is_none() {
 					self.call_bar(ui, state, &mut commands, None);
 					self.timeline.download.show_status(ui);
@@ -7241,29 +7240,28 @@ impl MessagingUi {
 						),
 					);
 				}
-				let notices: Vec<String> = [
+				let notices = [
 					match state.freshness {
 						Freshness::Fresh | Freshness::Loading => None,
 						Freshness::Stale => Some("Cached history · awaiting sync"),
 						Freshness::Unavailable => Some("Conversation unavailable"),
-					}
-					.map(str::to_owned),
-					state.read_state.status(channel).map(str::to_owned),
+					},
+					state.read_state.status(channel),
 					(state.archived_thread.is_some() && state.archived_thread == state.selected)
-						.then(|| "Opened from archive".to_owned()),
-				]
-				.into_iter()
-				.flatten()
-				.collect();
-				if !notices.is_empty() {
+						.then_some("Opened from archive"),
+				];
+				if notices.iter().any(Option::is_some) {
+					let mut text = String::new();
+					for notice in notices.into_iter().flatten() {
+						if !text.is_empty() {
+							text.push_str(" · ");
+						}
+						text.push_str(notice);
+					}
 					egui::Frame::new()
 						.inner_margin(egui::Margin::symmetric(16, 4))
 						.show(ui, |ui| {
-							ui.label(
-								RichText::new(notices.join(" · "))
-									.size(11.0)
-									.color(colors.muted),
-							);
+							ui.label(RichText::new(text).size(11.0).color(colors.muted));
 						});
 				}
 				egui::Frame::new()
@@ -7292,18 +7290,42 @@ impl MessagingUi {
 						self.timeline.extension_actions = self.extensions.message_actions();
 						self.timeline.quick_reactions =
 							Some(self.reaction_picker.quick_reactions(state));
-						let mut seen = std::collections::BTreeSet::new();
-						let author_lookup: Vec<_> = state
-							.timeline
-							.iter()
-							.rev()
-							.filter(|message| !message.author.webhook)
-							.map(|message| message.author.id)
-							.filter(|id| seen.insert(*id))
-							.take(client_core::member_search::LIMIT)
-							.collect();
-						if let Some(command) = state.request_author_members(&author_lookup) {
-							commands.push(command);
+						if state
+							.channel(channel)
+							.and_then(|channel| channel.guild)
+							.is_some()
+						{
+							let lookup_key = (
+								state.generation,
+								state.selected,
+								state.revision,
+								state.timeline.len(),
+							);
+							let cache_miss = self
+								.author_lookup_cache
+								.as_ref()
+								.is_none_or(|cache| cache.key != lookup_key);
+							if cache_miss {
+								let mut seen = std::collections::BTreeSet::new();
+								let ids: Vec<_> = state
+									.timeline
+									.iter()
+									.rev()
+									.filter(|message| !message.author.webhook)
+									.map(|message| message.author.id)
+									.filter(|id| seen.insert(*id))
+									.take(client_core::member_search::LIMIT)
+									.collect();
+								self.author_lookup_cache = Some(AuthorLookupCache {
+									key: lookup_key,
+									ids,
+								});
+							}
+							if let Some(cache) = &self.author_lookup_cache
+								&& let Some(command) = state.request_author_members(&cache.ids)
+							{
+								commands.push(command);
+							}
 						}
 						self.timeline.sync_bookmarks(
 							self.inbox.bookmarked_ids(),
@@ -8336,6 +8358,68 @@ impl MessagingUi {
 		}
 		self.popup_frame = false;
 		commands
+	}
+
+	/// Drain panel-independent sidebar/navigation requests so hiding the sidebar (e.g. Voice Mode)
+	/// never drops header, timeline, or stream actions.
+	fn drain_navigation_requests(&mut self, state: &mut State, commands: &mut Vec<Command>) {
+		if let Some((guild, channel, user)) = self.stream_preview_request.take()
+			&& let Some(command) = state.request_stream_preview(guild, channel, user)
+		{
+			commands.push(command);
+		}
+		self.apply_stream_preview_watch(state, commands);
+		self.apply_watch_request(state);
+		if let Some((channel, action)) = self.channel_move.take()
+			&& let Some(command) = state.request_channel_action(channel, action)
+		{
+			commands.push(command);
+		}
+		self.apply_voice_join(state, commands);
+		if let Some(parent) = self.archive_parent.take()
+			&& let Some(command) =
+				state.request_archives(parent, model::archives::Kind::Public, None)
+		{
+			self.search.open = false;
+			self.archives.focus = true;
+			commands.push(command);
+		}
+	}
+
+	/// Lightweight essential overlays & voice bookkeeping rendered during fullscreen media
+	/// without laying out hidden workspace panels behind the fullscreen modal.
+	fn finish_fullscreen_frame(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+		fullscreen_modal_id: &str,
+	) {
+		ui.painter()
+			.rect_filled(ui.max_rect(), 0, egui::Color32::BLACK);
+		let ctx = ui.ctx();
+		self.record_voice_channel_log(state);
+		self.show_call_switch(ctx, state, commands);
+		if self.voice_switch.is_some() {
+			ctx.set_sublayer(
+				egui::LayerId::new(
+					egui::Order::Foreground,
+					egui::Id::unique(fullscreen_modal_id),
+				),
+				egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("switch-call")),
+			);
+		}
+		self.show_fullscreen_incoming_call(ctx, state, commands, fullscreen_modal_id);
+		self.toasts.drain_queued(ctx);
+		let toast_top = if state.voice.incoming.is_some() {
+			92.0
+		} else {
+			16.0
+		};
+		self.toasts.show(ctx, toast_top);
+		if !commands.is_empty() {
+			ctx.request_repaint();
+		}
 	}
 
 	/// True when a foreground overlay, picker, search pane, or autoscroll owns `Escape`

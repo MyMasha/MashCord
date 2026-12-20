@@ -27,37 +27,52 @@ pub struct BiquadHighPass {
 	z2: f32,
 }
 
+fn highpass_coefficients(sample_rate: u32, cutoff_hz: f32) -> (f32, f32, f32, f32, f32) {
+	let sr = (sample_rate.max(8_000)) as f64;
+	let cutoff = if cutoff_hz.is_finite() {
+		f64::from(cutoff_hz)
+	} else {
+		f64::from(DEFAULT_HPF_CUTOFF_HZ)
+	};
+	let fc = cutoff.clamp(20.0, sr * 0.45);
+	let w0 = 2.0 * std::f64::consts::PI * fc / sr;
+	let cos_w0 = w0.cos();
+	let sin_w0 = w0.sin();
+	let alpha = sin_w0 / std::f64::consts::SQRT_2; // Q = 1 / sqrt(2)
+
+	let a0 = 1.0 + alpha;
+	let b0 = ((1.0 + cos_w0) * 0.5) / a0;
+	let b1 = (-(1.0 + cos_w0)) / a0;
+	let b2 = ((1.0 + cos_w0) * 0.5) / a0;
+	let a1 = (-2.0 * cos_w0) / a0;
+	let a2 = (1.0 - alpha) / a0;
+	(b0 as f32, b1 as f32, b2 as f32, a1 as f32, a2 as f32)
+}
+
 impl BiquadHighPass {
 	/// Constructs a 2nd-order Butterworth (`Q = 1 / sqrt(2)`) high-pass filter.
 	pub fn new(sample_rate: u32, cutoff_hz: f32) -> Self {
-		let sr = (sample_rate.max(8_000)) as f64;
-		let cutoff = if cutoff_hz.is_finite() {
-			f64::from(cutoff_hz)
-		} else {
-			f64::from(DEFAULT_HPF_CUTOFF_HZ)
-		};
-		let fc = cutoff.clamp(20.0, sr * 0.45);
-		let w0 = 2.0 * std::f64::consts::PI * fc / sr;
-		let cos_w0 = w0.cos();
-		let sin_w0 = w0.sin();
-		let alpha = sin_w0 / std::f64::consts::SQRT_2; // Q = 1 / sqrt(2)
-
-		let a0 = 1.0 + alpha;
-		let b0 = ((1.0 + cos_w0) * 0.5) / a0;
-		let b1 = (-(1.0 + cos_w0)) / a0;
-		let b2 = ((1.0 + cos_w0) * 0.5) / a0;
-		let a1 = (-2.0 * cos_w0) / a0;
-		let a2 = (1.0 - alpha) / a0;
-
+		let (b0, b1, b2, a1, a2) = highpass_coefficients(sample_rate, cutoff_hz);
 		Self {
-			b0: b0 as f32,
-			b1: b1 as f32,
-			b2: b2 as f32,
-			a1: a1 as f32,
-			a2: a2 as f32,
+			b0,
+			b1,
+			b2,
+			a1,
+			a2,
 			z1: 0.0,
 			z2: 0.0,
 		}
+	}
+
+	/// Updates cutoff coefficients in-place while preserving delay state (`z1`, `z2`) to avoid clicks.
+	#[inline]
+	pub fn set_cutoff(&mut self, sample_rate: u32, cutoff_hz: f32) {
+		let (b0, b1, b2, a1, a2) = highpass_coefficients(sample_rate, cutoff_hz);
+		self.b0 = b0;
+		self.b1 = b1;
+		self.b2 = b2;
+		self.a1 = a1;
+		self.a2 = a2;
 	}
 
 	/// Clears filter delay state without reallocating.
@@ -92,9 +107,55 @@ impl BiquadHighPass {
 	/// Filters an audio buffer in-place without heap allocation.
 	#[inline]
 	pub fn process_in_place(&mut self, samples: &mut [f32]) {
+		let (b0, b1, b2, a1, a2) = (self.b0, self.b1, self.b2, self.a1, self.a2);
+		let (mut z1, mut z2) = (self.z1, self.z2);
 		for sample in samples {
-			*sample = self.process_sample(*sample);
+			let raw = *sample;
+			let x = if raw.is_finite() {
+				raw.clamp(-1.0, 1.0)
+			} else {
+				0.0
+			};
+			let y = b0 * x + z1;
+			z1 = b1 * x - a1 * y + z2;
+			z2 = b2 * x - a2 * y;
+			if z1.abs() < DENORMAL_FLUSH {
+				z1 = 0.0;
+			}
+			if z2.abs() < DENORMAL_FLUSH {
+				z2 = 0.0;
+			}
+			*sample = y;
 		}
+		self.z1 = z1;
+		self.z2 = z2;
+	}
+
+	/// Fast in-place biquad pass for frames already sanitized to finite `[-1.0, 1.0]`.
+	///
+	/// Flushes subnormals once per 64-sample block (poles stay well above `f32::MIN_POSITIVE`
+	/// across 64 samples) and keeps all 7 filter scalars in registers.
+	#[inline]
+	pub(crate) fn process_sanitized_in_place(&mut self, samples: &mut [f32]) {
+		let (b0, b1, b2, a1, a2) = (self.b0, self.b1, self.b2, self.a1, self.a2);
+		let (mut z1, mut z2) = (self.z1, self.z2);
+		for chunk in samples.chunks_mut(64) {
+			for sample in chunk {
+				let x = *sample;
+				let y = b0 * x + z1;
+				z1 = b1 * x - a1 * y + z2;
+				z2 = b2 * x - a2 * y;
+				*sample = y;
+			}
+			if z1.abs() < DENORMAL_FLUSH {
+				z1 = 0.0;
+			}
+			if z2.abs() < DENORMAL_FLUSH {
+				z2 = 0.0;
+			}
+		}
+		self.z1 = z1;
+		self.z2 = z2;
 	}
 }
 
@@ -105,9 +166,13 @@ impl BiquadHighPass {
 pub struct MonoResampler {
 	input_rate: u32,
 	inner: ResamplerBackend,
+	passthrough_buf: [f32; FRAME_SAMPLES],
+	passthrough_len: usize,
 	in_buf: Vec<f32>,
 	in_len: usize,
 	out_scratch: Vec<f32>,
+	out_stage: Vec<f32>,
+	out_len: usize,
 }
 
 enum ResamplerBackend {
@@ -126,9 +191,13 @@ impl MonoResampler {
 			return Ok(Self {
 				input_rate,
 				inner: ResamplerBackend::Passthrough,
-				in_buf: Vec::with_capacity(FRAME_SAMPLES),
+				passthrough_buf: [0.0; FRAME_SAMPLES],
+				passthrough_len: 0,
+				in_buf: Vec::new(),
 				in_len: 0,
 				out_scratch: Vec::new(),
+				out_stage: Vec::new(),
+				out_len: 0,
 			});
 		}
 
@@ -174,9 +243,14 @@ impl MonoResampler {
 		Ok(Self {
 			input_rate,
 			inner,
+			passthrough_buf: [0.0; FRAME_SAMPLES],
+			passthrough_len: 0,
 			in_buf: vec![0.0; max_in * 2],
 			in_len: 0,
 			out_scratch: vec![0.0; max_out],
+			// Capacity guarantees any `produced <= max_out` fits alongside `< FRAME_SAMPLES` staged tail.
+			out_stage: vec![0.0; FRAME_SAMPLES + max_out],
+			out_len: 0,
 		})
 	}
 
@@ -188,9 +262,13 @@ impl MonoResampler {
 
 	/// Resets buffered state without heap allocation.
 	pub fn reset(&mut self) {
+		self.passthrough_len = 0;
+		self.passthrough_buf.fill(0.0);
 		self.in_len = 0;
 		self.in_buf.fill(0.0);
 		self.out_scratch.fill(0.0);
+		self.out_stage.fill(0.0);
+		self.out_len = 0;
 		match &mut self.inner {
 			ResamplerBackend::Passthrough => {}
 			ResamplerBackend::Fft(r) => r.reset(),
@@ -206,31 +284,13 @@ impl MonoResampler {
 		mut on_frame: impl FnMut(&[f32; FRAME_SAMPLES]),
 	) -> Result<(), &'static str> {
 		if matches!(self.inner, ResamplerBackend::Passthrough) {
-			// Direct zero-copy fast path when already 48 kHz.
-			while !input.is_empty() {
-				if self.in_len == 0 && input.len() >= FRAME_SAMPLES {
-					let (chunk, rest) = input.split_at(FRAME_SAMPLES);
-					let frame: &[f32; FRAME_SAMPLES] =
-						chunk.try_into().expect("exact 480-sample slice");
-					on_frame(frame);
-					input = rest;
-				} else {
-					if self.in_buf.len() < FRAME_SAMPLES {
-						self.in_buf.resize(FRAME_SAMPLES, 0.0);
-					}
-					let take = (FRAME_SAMPLES - self.in_len).min(input.len());
-					self.in_buf[self.in_len..self.in_len + take].copy_from_slice(&input[..take]);
-					self.in_len += take;
-					input = &input[take..];
-					if self.in_len == FRAME_SAMPLES {
-						let frame: &[f32; FRAME_SAMPLES] = self.in_buf[..FRAME_SAMPLES]
-							.try_into()
-							.expect("exact 480-sample buffer");
-						on_frame(frame);
-						self.in_len = 0;
-					}
-				}
-			}
+			// Direct zero-copy fast path when already 48 kHz; partial remainders stage inline.
+			stage_and_drain_frames(
+				&mut self.passthrough_buf,
+				&mut self.passthrough_len,
+				input,
+				&mut on_frame,
+			);
 			return Ok(());
 		}
 
@@ -272,11 +332,13 @@ impl MonoResampler {
 					self.in_buf.copy_within(consumed..self.in_len, 0);
 					self.in_len = remaining;
 				}
-				if produced >= FRAME_SAMPLES {
-					let frame: &[f32; FRAME_SAMPLES] = self.out_scratch[..FRAME_SAMPLES]
-						.try_into()
-						.expect("exact 480-sample output");
-					on_frame(frame);
+				if produced > 0 {
+					stage_and_drain_frames(
+						&mut self.out_stage,
+						&mut self.out_len,
+						&self.out_scratch[..produced],
+						&mut on_frame,
+					);
 				}
 				if consumed == 0 {
 					break;
@@ -287,6 +349,48 @@ impl MonoResampler {
 			}
 		}
 		Ok(())
+	}
+}
+
+/// Emits exact `FRAME_SAMPLES` frames from `produced`, preserving any non-`FRAME_SAMPLES`
+/// counts or remainders in the fixed-capacity `stage` buffer without heap allocation.
+#[inline]
+fn stage_and_drain_frames(
+	stage: &mut [f32],
+	stage_len: &mut usize,
+	mut produced: &[f32],
+	on_frame: &mut impl FnMut(&[f32; FRAME_SAMPLES]),
+) {
+	while !produced.is_empty() {
+		if *stage_len == 0 && produced.len() >= FRAME_SAMPLES {
+			let (chunk, rest) = produced.split_at(FRAME_SAMPLES);
+			let frame: &[f32; FRAME_SAMPLES] = chunk.try_into().expect("exact 480-sample output");
+			on_frame(frame);
+			produced = rest;
+			continue;
+		}
+		let space = stage.len() - *stage_len;
+		let take = space.min(produced.len());
+		let end = *stage_len + take;
+		stage[*stage_len..end].copy_from_slice(&produced[..take]);
+		*stage_len = end;
+		produced = &produced[take..];
+
+		let mut read_pos = 0;
+		while *stage_len - read_pos >= FRAME_SAMPLES {
+			let frame: &[f32; FRAME_SAMPLES] = stage[read_pos..read_pos + FRAME_SAMPLES]
+				.try_into()
+				.expect("exact 480-sample staged frame");
+			on_frame(frame);
+			read_pos += FRAME_SAMPLES;
+		}
+		if read_pos > 0 {
+			let remaining = *stage_len - read_pos;
+			if remaining > 0 {
+				stage.copy_within(read_pos..*stage_len, 0);
+			}
+			*stage_len = remaining;
+		}
 	}
 }
 
@@ -302,5 +406,51 @@ mod tests {
 				assert!(filter.process_sample(sample).is_finite());
 			}
 		}
+	}
+
+	#[test]
+	fn staging_buffer_preserves_arbitrary_non_frame_produced_counts_losslessly() {
+		// Exercises counts < 480, == 480, > 480, and > 2*480 without discarding tail samples.
+		let chunks = [0usize, 1, 127, 479, 481, 480, 965, 31, 476];
+		let total: usize = chunks.iter().sum();
+		let expected: Vec<f32> = (0..total).map(|i| i as f32).collect();
+
+		let mut stage = vec![0.0_f32; FRAME_SAMPLES + 1024];
+		let mut stage_len = 0usize;
+		let mut emitted = Vec::new();
+		let mut cursor = 0usize;
+		for len in chunks {
+			stage_and_drain_frames(
+				&mut stage,
+				&mut stage_len,
+				&expected[cursor..cursor + len],
+				&mut |frame| emitted.extend_from_slice(frame),
+			);
+			cursor += len;
+		}
+
+		let expected_complete = (total / FRAME_SAMPLES) * FRAME_SAMPLES;
+		assert_eq!(emitted.len(), expected_complete);
+		assert_eq!(stage_len, total - expected_complete);
+		assert_eq!(&emitted[..], &expected[..expected_complete]);
+		assert_eq!(&stage[..stage_len], &expected[expected_complete..]);
+	}
+
+	#[test]
+	fn passthrough_resampler_avoids_heap_buffers_and_preserves_odd_chunks() {
+		let mut resampler = MonoResampler::new(SAMPLE_RATE).expect("48k passthrough");
+		assert_eq!(resampler.in_buf.capacity(), 0);
+		assert_eq!(resampler.out_scratch.capacity(), 0);
+		assert_eq!(resampler.out_stage.capacity(), 0);
+
+		let src: Vec<f32> = (0..FRAME_SAMPLES * 3).map(|i| i as f32 * 1e-4).collect();
+		let mut out = Vec::new();
+		for chunk in src.chunks(137) {
+			resampler
+				.push_and_drain(chunk, |frame| out.extend_from_slice(frame))
+				.expect("passthrough push");
+		}
+		assert_eq!(out, src);
+		assert_eq!(resampler.in_buf.capacity(), 0);
 	}
 }

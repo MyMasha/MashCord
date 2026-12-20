@@ -1,9 +1,11 @@
 //! Platform hardware H.264 encoders shared by screen sharing and the camera,
 //! plus the shared Linux GStreamer integer property helper.
 //!
-//! Media Foundation on Windows and VideoToolbox on macOS; Linux encodes inside its GStreamer
-//! pipelines instead. Every backend is optional: callers keep an openh264 encoder for the
-//! machines and formats the hardware refuses, and fall back mid-stream when one fails.
+//! Media Foundation on Windows (with zero-copy D3D11 VideoProcessor BGRA->NV12 surface input
+//! for screen sharing and pooled CPU NV12 fallback for camera/non-D3D11 drivers) and
+//! VideoToolbox on macOS; Linux encodes inside its GStreamer pipelines instead. Every backend is
+//! optional: callers keep an openh264 encoder for the machines and formats the hardware refuses,
+//! and fall back mid-stream when one fails.
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;

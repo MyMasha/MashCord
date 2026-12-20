@@ -1,7 +1,4 @@
-use chacha20poly1305::{
-	KeyInit, XChaCha20Poly1305, XNonce,
-	aead::{Aead, Payload},
-};
+use chacha20poly1305::{KeyInit, Tag, XChaCha20Poly1305, XNonce, aead::AeadInPlace};
 use davey::{DaveSession, ProposalsOperationType, SigningKeyPair};
 use openmls::prelude::{
 	ContentType, MlsMessageBodyIn, MlsMessageIn, Proposal, ProposalOrRefType, Sender,
@@ -38,6 +35,7 @@ pub(crate) struct Encryption {
 	counter: u32,
 }
 /// One authenticated, transport-decrypted RTP packet; the payload is still DAVE ciphertext.
+#[cfg(test)]
 pub struct Rtp {
 	pub ssrc: u32,
 	pub sequence: u16,
@@ -47,6 +45,16 @@ pub struct Rtp {
 	/// Discord's unofficial extension 5, only after transport authentication.
 	pub transport_sequence: Option<u16>,
 	pub payload: Vec<u8>,
+}
+/// Borrowed view into an authenticated, in-place-decrypted RTP packet.
+pub(crate) struct RtpRef<'a> {
+	pub ssrc: u32,
+	pub sequence: u16,
+	pub timestamp: u32,
+	pub marker: bool,
+	pub payload_type: u8,
+	pub transport_sequence: Option<u16>,
+	pub payload: &'a [u8],
 }
 /// Feedback for our video SSRC, returned only after the whole compound packet validates.
 #[derive(Default)]
@@ -64,15 +72,36 @@ impl Encryption {
 		}
 	}
 	pub fn seal(&mut self, header: &[u8; 12], frame: &[u8]) -> Result<Vec<u8>, &'static str> {
-		self.seal_packet(header, frame)
+		let mut out = Vec::with_capacity(header.len() + frame.len() + 20);
+		self.seal_packet_into(header, frame, &mut out)?;
+		Ok(out)
+	}
+	pub fn seal_into(
+		&mut self,
+		header: &[u8; 12],
+		frame: &[u8],
+		out: &mut Vec<u8>,
+	) -> Result<(), &'static str> {
+		self.seal_packet_into(header, frame, out)
 	}
 	/// Discord's unofficial RFC 8285 extension 9 marks context audio as soundshare.
 	/// The extension preamble is authenticated; its four-byte body is encrypted.
+	#[cfg(test)]
 	pub fn seal_soundshare(
 		&mut self,
 		header: &[u8; 12],
 		frame: &[u8],
 	) -> Result<Vec<u8>, &'static str> {
+		let mut out = Vec::with_capacity(16 + 4 + frame.len() + 20);
+		self.seal_soundshare_into(header, frame, &mut out)?;
+		Ok(out)
+	}
+	pub fn seal_soundshare_into(
+		&mut self,
+		header: &[u8; 12],
+		frame: &[u8],
+		out: &mut Vec<u8>,
+	) -> Result<(), &'static str> {
 		if frame.len() > MAX_PACKET - 40 {
 			return Err("Stream audio packet exceeds transport limit");
 		}
@@ -80,38 +109,84 @@ impl Encryption {
 		extended[..12].copy_from_slice(header);
 		extended[0] |= 0x10;
 		extended[12..].copy_from_slice(&[0xbe, 0xde, 0, 1]);
-		let mut payload = Vec::with_capacity(4 + frame.len());
-		payload.extend([0x90, 0x04, 0, 0]);
-		payload.extend_from_slice(frame);
-		self.seal_packet(&extended, &payload)
-	}
-	fn seal_packet(&mut self, header: &[u8], frame: &[u8]) -> Result<Vec<u8>, &'static str> {
+		let total = extended.len() + 4 + frame.len() + 20;
 		self.counter = self
 			.counter
 			.checked_add(1)
 			.ok_or("Voice transport nonce exhausted; rejoin the call")?;
 		let mut nonce = [0; 24];
 		nonce[..4].copy_from_slice(&self.counter.to_be_bytes());
-		let data = self
+		out.clear();
+		out.reserve(total);
+		out.extend_from_slice(&extended);
+		let payload_start = out.len();
+		out.extend_from_slice(&[0x90, 0x04, 0, 0]);
+		out.extend_from_slice(frame);
+		let tag = self
 			.cipher
-			.encrypt(
+			.encrypt_in_place_detached(
 				XNonce::from_slice(&nonce),
-				Payload {
-					msg: frame,
-					aad: header,
-				},
+				&extended,
+				&mut out[payload_start..],
 			)
 			.map_err(|_| "Voice transport encryption failed")?;
-		let mut packet = Vec::with_capacity(header.len() + data.len() + 4);
-		packet.extend_from_slice(header);
-		packet.extend_from_slice(&data);
-		packet.extend_from_slice(&nonce[..4]);
-		Ok(packet)
+		out.extend_from_slice(tag.as_slice());
+		out.extend_from_slice(&nonce[..4]);
+		Ok(())
+	}
+	#[cfg(test)]
+	fn seal_packet(&mut self, header: &[u8], frame: &[u8]) -> Result<Vec<u8>, &'static str> {
+		let mut out = Vec::with_capacity(header.len() + frame.len() + 20);
+		self.seal_packet_into(header, frame, &mut out)?;
+		Ok(out)
+	}
+	pub fn seal_packet_into(
+		&mut self,
+		header: &[u8],
+		frame: &[u8],
+		out: &mut Vec<u8>,
+	) -> Result<(), &'static str> {
+		let total = header
+			.len()
+			.checked_add(frame.len())
+			.and_then(|n| n.checked_add(20))
+			.ok_or("Voice transport encryption failed")?;
+		self.counter = self
+			.counter
+			.checked_add(1)
+			.ok_or("Voice transport nonce exhausted; rejoin the call")?;
+		let mut nonce = [0; 24];
+		nonce[..4].copy_from_slice(&self.counter.to_be_bytes());
+		out.clear();
+		out.reserve(total);
+		out.extend_from_slice(header);
+		let payload_start = out.len();
+		out.extend_from_slice(frame);
+		let tag = self
+			.cipher
+			.encrypt_in_place_detached(
+				XNonce::from_slice(&nonce),
+				header,
+				&mut out[payload_start..],
+			)
+			.map_err(|_| "Voice transport encryption failed")?;
+		out.extend_from_slice(tag.as_slice());
+		out.extend_from_slice(&nonce[..4]);
+		Ok(())
 	}
 	/// Encrypt one RTCP packet: the eight-byte header stays clear as associated data, the
 	/// rest is sealed and the four-byte nonce trails, as in the `rtpsize` RTP framing.
+	#[cfg(test)]
 	pub fn seal_rtcp(&mut self, header: &[u8; 8], body: &[u8]) -> Result<Vec<u8>, &'static str> {
 		self.seal_packet(header, body)
+	}
+	pub fn seal_rtcp_into(
+		&mut self,
+		header: &[u8; 8],
+		body: &[u8],
+		out: &mut Vec<u8>,
+	) -> Result<(), &'static str> {
+		self.seal_packet_into(header, body, out)
 	}
 	/// Authenticate RTCP feedback before honoring a PLI for our video SSRC.
 	/// As with `seal_rtcp`, only the first eight bytes remain clear on the wire.
@@ -122,38 +197,58 @@ impl Encryption {
 	}
 	/// Parse authenticated RFC 3550 reports, RFC 4585 PLI/NACK, and WebRTC REMB.
 	/// Invalid trailing packets discard all preceding feedback; NACKs are bounded to 128.
+	#[cfg(test)]
 	pub fn feedback(&self, packet: &[u8], video_ssrc: u32) -> Option<Feedback> {
+		let mut scratch = Vec::new();
+		self.feedback_into(packet, video_ssrc, &mut scratch)
+	}
+	pub fn feedback_into(
+		&self,
+		packet: &[u8],
+		video_ssrc: u32,
+		scratch: &mut Vec<u8>,
+	) -> Option<Feedback> {
 		if video_ssrc == 0 {
 			return None;
 		}
-		let compound = self.open_rtcp(packet)?;
-		Self::parse_feedback(&compound, video_ssrc)
+		if !self.open_rtcp_into(packet, scratch) {
+			return None;
+		}
+		Self::parse_feedback(scratch, video_ssrc)
 	}
 
 	/// Authenticate a control datagram with the same protected header as `seal_rtcp`.
 	/// Callers still validate the complete compound RTCP framing before using its contents.
+	#[cfg(test)]
 	pub fn open_rtcp(&self, packet: &[u8]) -> Option<Vec<u8>> {
+		let mut out = Vec::new();
+		self.open_rtcp_into(packet, &mut out).then_some(out)
+	}
+	pub fn open_rtcp_into(&self, packet: &[u8], out: &mut Vec<u8>) -> bool {
 		if !(28..=MAX_PACKET).contains(&packet.len())
 			|| packet[0] >> 6 != 2
 			|| !(192..=223).contains(&packet[1])
 		{
-			return None;
+			return false;
 		}
 		let mut nonce = [0; 24];
 		nonce[..4].copy_from_slice(&packet[packet.len() - 4..]);
-		let Ok(body) = self.cipher.decrypt(
-			XNonce::from_slice(&nonce),
-			Payload {
-				msg: &packet[8..packet.len() - 4],
-				aad: &packet[..8],
-			},
-		) else {
-			return None;
-		};
-		let mut compound = Vec::with_capacity(8 + body.len());
-		compound.extend_from_slice(&packet[..8]);
-		compound.extend_from_slice(&body);
-		Some(compound)
+		let tag_start = packet.len() - 20;
+		let tag = Tag::from_slice(&packet[tag_start..packet.len() - 4]);
+		let clear_len = tag_start;
+		out.clear();
+		out.reserve(clear_len);
+		out.extend_from_slice(&packet[..clear_len]);
+		let (aad, body) = out.split_at_mut(8);
+		if self
+			.cipher
+			.decrypt_in_place_detached(XNonce::from_slice(&nonce), aad, body, tag)
+			.is_err()
+		{
+			out.clear();
+			return false;
+		}
+		true
 	}
 
 	pub(crate) fn parse_feedback(mut remaining: &[u8], video_ssrc: u32) -> Option<Feedback> {
@@ -261,9 +356,30 @@ impl Encryption {
 		Some(feedback)
 	}
 	/// Authenticate and decrypt one advertised Opus, H.264/H.265/AV1 or matching RTX RTP packet.
+	#[cfg(test)]
 	pub fn open(&self, packet: &[u8]) -> Option<Rtp> {
-		if packet.len() < 32
-			|| packet.len() > MAX_PACKET
+		if packet.len() > MAX_PACKET {
+			return None;
+		}
+		let mut buf = [0u8; MAX_PACKET];
+		let len = packet.len();
+		buf[..len].copy_from_slice(packet);
+		let opened = self.open_in_place(&mut buf[..len])?;
+		Some(Rtp {
+			ssrc: opened.ssrc,
+			sequence: opened.sequence,
+			timestamp: opened.timestamp,
+			marker: opened.marker,
+			payload_type: opened.payload_type,
+			transport_sequence: opened.transport_sequence,
+			payload: opened.payload.to_vec(),
+		})
+	}
+	/// Zero-allocation in-place authentication and decryption of one RTP datagram, slicing
+	/// past RTP extensions and padding without heap allocations or `drain` memmoves.
+	pub fn open_in_place<'a>(&self, packet: &'a mut [u8]) -> Option<RtpRef<'a>> {
+		let len = packet.len();
+		if !(32..=MAX_PACKET).contains(&len)
 			|| packet[0] >> 6 != 2
 			|| !matches!(
 				packet[1] & 0x7f,
@@ -271,54 +387,69 @@ impl Encryption {
 			) {
 			return None;
 		}
-		let csrc_end = 12 + usize::from(packet[0] & 15) * 4;
-		let extended = packet[0] & 0x10 != 0;
+		let flags = packet[0];
+		let marker_pt = packet[1];
+		let csrc_end = 12 + usize::from(flags & 15) * 4;
+		let extended = flags & 0x10 != 0;
 		let header_len = csrc_end + if extended { 4 } else { 0 };
-		if header_len + 20 > packet.len() {
+		if header_len + 20 > len {
 			return None;
 		}
-		let mut nonce = [0; 24];
-		nonce[..4].copy_from_slice(&packet[packet.len() - 4..]);
-		let mut frame = self
-			.cipher
-			.decrypt(
+		let sequence = u16::from_be_bytes(packet[2..4].try_into().ok()?);
+		let timestamp = u32::from_be_bytes(packet[4..8].try_into().ok()?);
+		let ssrc = u32::from_be_bytes(packet[8..12].try_into().ok()?);
+		let (ext_profile, ext_words) = if extended {
+			(
+				[packet[csrc_end], packet[csrc_end + 1]],
+				u16::from_be_bytes(packet[csrc_end + 2..csrc_end + 4].try_into().ok()?),
+			)
+		} else {
+			([0, 0], 0)
+		};
+		let mut nonce = [0u8; 24];
+		nonce[..4].copy_from_slice(&packet[len - 4..]);
+		let mut tag_bytes = [0u8; 16];
+		tag_bytes.copy_from_slice(&packet[len - 20..len - 4]);
+		let (aad, rest) = packet.split_at_mut(header_len);
+		let ct_len = rest.len() - 20;
+		let payload_buf = &mut rest[..ct_len];
+		self.cipher
+			.decrypt_in_place_detached(
 				XNonce::from_slice(&nonce),
-				Payload {
-					msg: &packet[header_len..packet.len() - 4],
-					aad: &packet[..header_len],
-				},
+				aad,
+				payload_buf,
+				Tag::from_slice(&tag_bytes),
 			)
 			.ok()?;
+		let mut payload: &[u8] = payload_buf;
 		let mut transport_sequence = None;
 		if extended {
-			let extension_len = usize::from(u16::from_be_bytes(
-				packet[csrc_end + 2..csrc_end + 4].try_into().ok()?,
-			)) * 4;
-			if extension_len > frame.len() {
+			let extension_len = usize::from(ext_words) * 4;
+			if extension_len > payload.len() {
 				return None;
 			}
-			if packet[csrc_end..csrc_end + 2] == [0xbe, 0xde] {
-				transport_sequence = Self::transport_sequence(&frame[..extension_len]);
-			} else if packet[csrc_end..csrc_end + 2] == [0x10, 0x00] {
-				transport_sequence = Self::transport_sequence_two_byte(&frame[..extension_len]);
+			if ext_profile == [0xbe, 0xde] {
+				transport_sequence = Self::transport_sequence(&payload[..extension_len]);
+			} else if ext_profile == [0x10, 0x00] {
+				transport_sequence = Self::transport_sequence_two_byte(&payload[..extension_len]);
 			}
-			frame.drain(..extension_len);
+			payload = &payload[extension_len..];
 		}
-		if packet[0] & 0x20 != 0 {
-			let padding = usize::from(*frame.last()?);
-			if padding == 0 || padding > frame.len() {
+		if flags & 0x20 != 0 {
+			let padding = usize::from(*payload.last()?);
+			if padding == 0 || padding > payload.len() {
 				return None;
 			}
-			frame.truncate(frame.len() - padding);
+			payload = &payload[..payload.len() - padding];
 		}
-		Some(Rtp {
-			ssrc: u32::from_be_bytes(packet[8..12].try_into().ok()?),
-			sequence: u16::from_be_bytes(packet[2..4].try_into().ok()?),
-			timestamp: u32::from_be_bytes(packet[4..8].try_into().ok()?),
-			marker: packet[1] & 0x80 != 0,
-			payload_type: packet[1] & 0x7f,
+		Some(RtpRef {
+			ssrc,
+			sequence,
+			timestamp,
+			marker: marker_pt & 0x80 != 0,
+			payload_type: marker_pt & 0x7f,
 			transport_sequence,
-			payload: frame,
+			payload,
 		})
 	}
 	fn transport_sequence(mut extensions: &[u8]) -> Option<u16> {
@@ -738,6 +869,7 @@ impl Drop for Dave {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use chacha20poly1305::aead::{Aead, Payload};
 	use openmls::prelude::{OpenMlsProvider, ProtocolVersion};
 	#[test]
 	fn authenticated_padding_only_video_does_not_break_the_following_picture() {
@@ -1092,5 +1224,89 @@ mod tests {
 		alice.enter_sole_member_waiting().unwrap();
 		assert!(alice.waiting);
 		assert!(!alice.ready);
+	}
+	#[test]
+	fn zero_alloc_in_place_seal_and_open_match_reference_aead_byte_for_byte() {
+		let key = [0x42; 32];
+		let reference_cipher = XChaCha20Poly1305::new((&key).into());
+		let mut crypto = Encryption::new(&key);
+		let mut reusable = Vec::with_capacity(MAX_PACKET);
+		let ptr = reusable.as_ptr();
+		let cap = reusable.capacity();
+
+		// Verify RTP seal_into + open_in_place against direct Aead::encrypt output byte-for-byte.
+		let header = [0x80, 101 | 0x80, 0x12, 0x34, 0, 0, 0x03, 0x84, 0, 0, 0, 77];
+		let payload = b"in-place encrypted video NAL fragment";
+		crypto.seal_into(&header, payload, &mut reusable).unwrap();
+		assert_eq!((reusable.as_ptr(), reusable.capacity()), (ptr, cap));
+		let mut expected_nonce = [0u8; 24];
+		expected_nonce[..4].copy_from_slice(&1u32.to_be_bytes());
+		let expected_ct = reference_cipher
+			.encrypt(
+				XNonce::from_slice(&expected_nonce),
+				Payload {
+					msg: payload,
+					aad: &header,
+				},
+			)
+			.unwrap();
+		let mut expected = Vec::new();
+		expected.extend_from_slice(&header);
+		expected.extend_from_slice(&expected_ct);
+		expected.extend_from_slice(&expected_nonce[..4]);
+		assert_eq!(reusable, expected);
+		let mut wire = reusable.clone();
+		let opened = crypto.open_in_place(&mut wire).unwrap();
+		assert_eq!(
+			(
+				opened.ssrc,
+				opened.sequence,
+				opened.timestamp,
+				opened.marker,
+				opened.payload_type,
+				opened.transport_sequence,
+				opened.payload,
+			),
+			(77, 0x1234, 900, true, 101, None, payload.as_slice())
+		);
+
+		// Verify soundshare_into matches reference AEAD + extension framing without reallocating.
+		let audio_header = [0x80, 120, 0, 5, 0, 0, 3, 0xc0, 0, 0, 0, 88];
+		crypto
+			.seal_soundshare_into(&audio_header, b"opus-frame", &mut reusable)
+			.unwrap();
+		assert_eq!((reusable.as_ptr(), reusable.capacity()), (ptr, cap));
+		let mut wire = reusable.clone();
+		let opened = crypto.open_in_place(&mut wire).unwrap();
+		assert_eq!(opened.payload, b"opus-frame");
+
+		// Verify RTCP seal_rtcp_into + open_rtcp_into round-trip without reallocating.
+		let rtcp_header = [0x81, 206, 0, 2, 0, 0, 0, 9];
+		let rtcp_body = 42u32.to_be_bytes();
+		crypto
+			.seal_rtcp_into(&rtcp_header, &rtcp_body, &mut reusable)
+			.unwrap();
+		assert_eq!((reusable.as_ptr(), reusable.capacity()), (ptr, cap));
+		let mut rtcp_out = Vec::with_capacity(MAX_PACKET);
+		let rtcp_ptr = rtcp_out.as_ptr();
+		assert!(crypto.open_rtcp_into(&reusable, &mut rtcp_out));
+		assert_eq!(rtcp_out.as_ptr(), rtcp_ptr);
+		assert_eq!(rtcp_out, [&rtcp_header[..], &rtcp_body[..]].concat());
+
+		// Verify extension 5 + RTP padding slicing matches legacy open() byte-for-byte.
+		let mut ext_hdr = header.to_vec();
+		ext_hdr[0] = 0xb0; // X=1, P=1
+		ext_hdr.extend([0xbe, 0xde, 0, 1]);
+		let ext_body = [0x51, 0xab, 0xcd, 0, 0xde, 0xad, 0xbe, 0xef, 0, 2];
+		crypto
+			.seal_packet_into(&ext_hdr, &ext_body, &mut reusable)
+			.unwrap();
+		let legacy = crypto.open(&reusable).unwrap();
+		let mut in_place = reusable.clone();
+		let fast = crypto.open_in_place(&mut in_place).unwrap();
+		assert_eq!(fast.transport_sequence, Some(0xabcd));
+		assert_eq!(fast.transport_sequence, legacy.transport_sequence);
+		assert_eq!(fast.payload, legacy.payload.as_slice());
+		assert_eq!(fast.payload, &[0xde, 0xad, 0xbe, 0xef]);
 	}
 }

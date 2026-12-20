@@ -13,6 +13,66 @@ pub(crate) const MAX_AHEAD: Duration = Duration::from_millis(500);
 pub(crate) const MAX_LATE: Duration = Duration::from_millis(250);
 pub(crate) const DECODE_LEAD: Duration = Duration::from_millis(40);
 
+const OFFSET_FRESH_US: u64 = 2_000_000;
+const OFFSET_DECAY_US: u64 = 500_000;
+const MAX_LINKED_CLOCKS: usize = 7;
+/// Amplitude knee where the soft-clipping limiter begins smoothly saturating boosted audio.
+const SOFT_LIMIT_KNEE: f32 = 0.9;
+
+/// Smooth C1-continuous soft-knee limiter above [`SOFT_LIMIT_KNEE`] amplitude (`tanh` saturation).
+/// Preserves samples within `[-0.9, 0.9]` untouched and smoothly bounds boosted peaks to `[-1.0, 1.0]`
+/// without harsh digital clipping.
+#[inline]
+pub(crate) fn soft_limit_sample(sample: f32) -> f32 {
+	if !sample.is_finite() {
+		return 0.0;
+	}
+	let abs = sample.abs();
+	if abs <= SOFT_LIMIT_KNEE {
+		sample
+	} else {
+		let headroom = 1.0 - SOFT_LIMIT_KNEE;
+		let excess = (abs - SOFT_LIMIT_KNEE) / headroom;
+		let limited = SOFT_LIMIT_KNEE + headroom * excess.tanh();
+		limited.clamp(0.0, 1.0).copysign(sample)
+	}
+}
+
+#[derive(Clone, Debug)]
+struct LinkedClock {
+	at: Instant,
+	clock: Arc<Clock>,
+	generation: u64,
+}
+
+impl LinkedClock {
+	fn is_current(&self) -> bool {
+		self.generation == self.clock.generation.load(Ordering::Acquire)
+	}
+}
+
+fn record_clock_played(clock: &Clock, generation: u64, logical_at: Instant, device_at: Instant) {
+	if generation != clock.generation.load(Ordering::Acquire) {
+		return;
+	}
+	let offset = difference(device_at, logical_at) / 1000;
+	if offset.abs() > 1_000_000 {
+		return;
+	}
+	let now_us = device_at.saturating_duration_since(clock.epoch).as_micros() as u64 + 1;
+	let prev_seen = clock.seen.load(Ordering::Acquire);
+	let fresh = prev_seen != 0 && now_us.saturating_sub(prev_seen) < OFFSET_FRESH_US;
+	let filtered = if clock.played_generation.load(Ordering::Acquire) == generation && fresh {
+		let old = clock.offset.load(Ordering::Relaxed);
+		old + (offset as i64 - old) / 16
+	} else {
+		offset as i64
+	};
+	clock.offset.store(filtered, Ordering::Relaxed);
+	clock.seen.store(now_us, Ordering::Release);
+	clock.played_generation.store(generation, Ordering::Release);
+}
+
 #[derive(Debug)]
 pub(crate) struct Clock {
 	epoch: Instant,
@@ -54,6 +114,7 @@ impl Clock {
 			at,
 			clock: self.clone(),
 			generation: self.generation.load(Ordering::Acquire),
+			linked: [const { None }; MAX_LINKED_CLOCKS],
 		}
 	}
 }
@@ -65,6 +126,9 @@ pub struct Presentation {
 	pub(crate) at: Instant,
 	clock: Arc<Clock>,
 	generation: u64,
+	/// Additional watched-stream clocks mixed into the same PCM frame so all active streams
+	/// receive device `played(at)` updates without heap allocations in the RT audio callback.
+	linked: [Option<LinkedClock>; MAX_LINKED_CLOCKS],
 }
 impl Presentation {
 	/// An independent presentation target, for sources without an audio master.
@@ -73,6 +137,40 @@ impl Presentation {
 	}
 	pub fn is_current(&self) -> bool {
 		self.generation == self.clock.generation.load(Ordering::Acquire)
+			|| self.linked.iter().flatten().any(LinkedClock::is_current)
+	}
+	/// Releases the initial 200 ms audio startup hold (for example while a watched stream is muted).
+	pub fn clear_audio_wait(&self) {
+		self.clock.audio_wait_until.store(0, Ordering::Release);
+		for peer in self.linked.iter().flatten() {
+			peer.clock.audio_wait_until.store(0, Ordering::Release);
+		}
+	}
+	/// Attaches another watched stream's clock to this frame so `played(at)` updates every
+	/// mixed stream concurrently, bounded to [`MAX_LINKED_CLOCKS`] extra streams.
+	pub fn merge(&mut self, other: Self) {
+		let mut insert = |at: Instant, clock: Arc<Clock>, generation: u64| {
+			if Arc::ptr_eq(&self.clock, &clock)
+				|| self
+					.linked
+					.iter()
+					.flatten()
+					.any(|existing| Arc::ptr_eq(&existing.clock, &clock))
+			{
+				return;
+			}
+			if let Some(slot) = self.linked.iter_mut().find(|slot| slot.is_none()) {
+				*slot = Some(LinkedClock {
+					at,
+					clock,
+					generation,
+				});
+			}
+		};
+		insert(other.at, other.clock, other.generation);
+		for peer in other.linked.into_iter().flatten() {
+			insert(peer.at, peer.clock, peer.generation);
+		}
 	}
 	pub(crate) fn decode_deadline(&self, now: Instant, lead: Duration) -> Instant {
 		let target = self.deadline(now);
@@ -87,12 +185,21 @@ impl Presentation {
 	pub fn deadline(&self, now: Instant) -> Instant {
 		let seen = self.clock.seen.load(Ordering::Acquire);
 		let age = now.saturating_duration_since(self.clock.epoch).as_micros() as u64;
-		let offset = if self.is_current()
+		let elapsed = age.saturating_sub(seen);
+		let offset = if self.generation == self.clock.generation.load(Ordering::Acquire)
 			&& self.clock.played_generation.load(Ordering::Acquire) == self.generation
 			&& seen != 0
-			&& age.saturating_sub(seen) < 2_000_000
 		{
-			self.clock.offset.load(Ordering::Relaxed)
+			if elapsed < OFFSET_FRESH_US {
+				self.clock.offset.load(Ordering::Relaxed)
+			} else if elapsed < OFFSET_FRESH_US + OFFSET_DECAY_US {
+				// Smoothly slew stale offsets back to zero instead of snapping backward at 2.0 s.
+				let remaining = (OFFSET_FRESH_US + OFFSET_DECAY_US - elapsed) as i128;
+				let raw = i128::from(self.clock.offset.load(Ordering::Relaxed));
+				(raw * remaining / i128::from(OFFSET_DECAY_US)) as i64
+			} else {
+				0
+			}
 		} else {
 			0
 		};
@@ -100,30 +207,11 @@ impl Presentation {
 	}
 	/// Called only as the first sample reaches the output callback. No locks,
 	/// allocations, media retention or channels are involved.
-	pub(crate) fn played(&self, at: Instant) {
-		if !self.is_current() {
-			return;
+	pub fn played(&self, at: Instant) {
+		record_clock_played(&self.clock, self.generation, self.at, at);
+		for peer in self.linked.iter().flatten() {
+			record_clock_played(&peer.clock, peer.generation, peer.at, at);
 		}
-		let offset = difference(at, self.at) / 1000;
-		if offset.abs() > 1_000_000 {
-			return;
-		}
-		let filtered = if self.clock.played_generation.load(Ordering::Acquire) == self.generation
-			&& self.clock.seen.load(Ordering::Acquire) != 0
-		{
-			let old = self.clock.offset.load(Ordering::Relaxed);
-			old + (offset as i64 - old) / 16
-		} else {
-			offset as i64
-		};
-		self.clock.offset.store(filtered, Ordering::Relaxed);
-		self.clock.seen.store(
-			at.saturating_duration_since(self.clock.epoch).as_micros() as u64 + 1,
-			Ordering::Release,
-		);
-		self.clock
-			.played_generation
-			.store(self.generation, Ordering::Release);
 	}
 }
 
@@ -137,6 +225,20 @@ pub struct PlaybackFrame {
 	pub(crate) mixed: bool,
 }
 impl PlaybackFrame {
+	/// Mixes another watched stream's frame into `self` with soft limiting and preserves
+	/// both streams' presentation clocks so multi-watch A/V sync stays locked.
+	pub fn mix_stream(&mut self, other: Self) {
+		for (out, sample) in self.samples.iter_mut().zip(other.samples) {
+			let sum = (if out.is_finite() { *out } else { 0.0 })
+				+ (if sample.is_finite() { sample } else { 0.0 });
+			*out = soft_limit_sample(sum);
+		}
+		match (&mut self.presentation, other.presentation) {
+			(Some(primary), Some(extra)) => primary.merge(extra),
+			(None, Some(extra)) => self.presentation = Some(extra),
+			(_, None) => {}
+		}
+	}
 	pub(crate) fn mix(call: Option<crate::Frame>, stream: Option<Self>) -> Option<Self> {
 		let stream = stream.filter(|frame| {
 			frame
@@ -147,7 +249,7 @@ impl PlaybackFrame {
 		match (call, stream) {
 			(Some(mut samples), Some(stream)) => {
 				for (out, sample) in samples.iter_mut().zip(stream.samples) {
-					*out = (*out + sample).clamp(-1.0, 1.0);
+					*out = soft_limit_sample(*out + sample);
 				}
 				Some(Self {
 					samples,
@@ -273,5 +375,51 @@ mod tests {
 		}
 		assert!(delay.target() >= high - Duration::from_millis(5));
 		assert!(delay.target() <= Duration::from_millis(240));
+	}
+	#[test]
+	fn merged_presentations_propagate_played_and_decay_smoothly_without_snap() {
+		let primary_clock = Arc::new(Clock::default());
+		let secondary_clock = Arc::new(Clock::default());
+		let base = primary_clock.epoch.max(secondary_clock.epoch) + Duration::from_millis(100);
+		let mut first = PlaybackFrame {
+			samples: [0.6; 960],
+			presentation: Some(primary_clock.stamp(base)),
+			mixed: false,
+		};
+		let second = PlaybackFrame {
+			samples: [0.6; 960],
+			presentation: Some(secondary_clock.stamp(base + Duration::from_millis(10))),
+			mixed: false,
+		};
+		first.mix_stream(second);
+		assert!(first.samples[0] > 0.9 && first.samples[0] < 1.0);
+		let played_at = base + Duration::from_millis(100);
+		first.presentation.as_ref().unwrap().played(played_at);
+		let video_a = primary_clock.stamp(base + Duration::from_millis(20));
+		let video_b = secondary_clock.stamp(base + Duration::from_millis(20));
+		assert_eq!(
+			video_a.deadline(played_at + Duration::from_millis(10)),
+			base + Duration::from_millis(120)
+		);
+		assert_eq!(
+			video_b.deadline(played_at + Duration::from_millis(10)),
+			base + Duration::from_millis(110)
+		);
+		// Mid-way through the 500 ms decay window after 2 s silence, offset is halved (not snapped to 0).
+		let mid_decay = played_at + Duration::from_millis(2250);
+		let decayed = video_a.deadline(mid_decay);
+		let expected_mid = base + Duration::from_millis(70);
+		assert!(difference(decayed, expected_mid).abs() <= 2_000_000);
+		// Resuming after >2 s silence re-seeds offset fresh instead of blending from stale pre-mute state.
+		let resume_logical = played_at + Duration::from_secs(3);
+		primary_clock
+			.stamp(resume_logical)
+			.played(resume_logical + Duration::from_millis(20));
+		assert_eq!(
+			primary_clock
+				.stamp(resume_logical)
+				.deadline(resume_logical + Duration::from_millis(25)),
+			resume_logical + Duration::from_millis(20)
+		);
 	}
 }

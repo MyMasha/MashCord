@@ -81,6 +81,10 @@ struct Pending {
 	server: Option<(Secret, String)>,
 	started: Instant,
 	failed_candidate: bool,
+	/// Whether an earlier live transport for this call already opened audio devices.
+	had_audio: bool,
+	/// Preserve joined cue/rejoin eligibility across a mid-call server migration or move.
+	preserve_joined: bool,
 }
 impl Pending {
 	fn confirm_transport(&self, revision: u64) -> Option<Command> {
@@ -184,6 +188,12 @@ struct Live {
 	camera_clock: Instant,
 	/// Latest decoded camera picture per remote user, replaced (never queued) by the decoder.
 	remote_video: Arc<std::sync::Mutex<RemotePictures>>,
+	/// Whether any viewport displaying remote cameras (root or pop-out) is currently visible.
+	remote_video_visible: Arc<std::sync::atomic::AtomicBool>,
+	/// Whether remote camera frame wakes should target the detached pop-out viewport.
+	remote_video_popout: Arc<std::sync::atomic::AtomicBool>,
+	/// Whether this call already opened audio before a server migration or automatic rejoin.
+	had_audio: bool,
 	/// Decoded audio of a watched stream, mixed into this call's playback.
 	stream_audio: mpsc::SyncSender<discord_voice::PlaybackFrame>,
 }
@@ -260,33 +270,136 @@ impl CallCues {
 }
 /// Remote cameras kept as textures at once; matches the transport's source limit.
 const MAX_REMOTE_VIDEO: usize = 16;
-/// Latest native picture per remote user plus a dirty flag; the UI uploads dirty ones.
-type RemotePictures = Vec<(u64, platform::video::Picture, bool)>;
+/// Maximum recycled byte buffers retained for remote cameras.
+const MAX_REMOTE_RECYCLE: usize = 4;
+/// Cumulative byte ceiling for recycled remote camera buffers (32 MiB).
+const MAX_REMOTE_RECYCLE_BYTES: usize = 32 * 1024 * 1024;
+/// Largest single remote camera picture accepted (32 MiB, covers 4K planar YUV or RGBA).
+const MAX_REMOTE_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+fn copy_remote_bytes(mut data: Vec<u8>, source: &[u8]) -> Vec<u8> {
+	let len = source.len();
+	if data.capacity() > 1024 * 1024 && data.capacity() > len.saturating_mul(4) {
+		// Release an oversized previous allocation while keeping ordinary resize reuse.
+		data = Vec::new();
+	}
+	data.clear();
+	data.reserve_exact(len);
+	data.extend_from_slice(source);
+	data
+}
+
+/// Latest native picture per remote camera plus a bounded recycle pool so multi-MB plane
+/// copies and GPU uploads both run completely outside `Mutex<RemotePictures>`.
+#[derive(Default)]
+struct RemotePictures {
+	slots: Vec<(u64, platform::video::Picture, bool)>,
+	recycle: Vec<Vec<u8>>,
+	recycle_bytes: usize,
+}
+
+impl RemotePictures {
+	fn can_accept(&self, user: u64) -> bool {
+		self.slots.iter().any(|(id, _, _)| *id == user) || self.slots.len() < MAX_REMOTE_VIDEO
+	}
+
+	fn take_recycle(&mut self, user: u64) -> Vec<u8> {
+		if let Some(buf) = self.recycle.pop() {
+			self.recycle_bytes = self.recycle_bytes.saturating_sub(buf.capacity());
+			return buf;
+		}
+		if let Some(slot) = self
+			.slots
+			.iter_mut()
+			.find(|(id, _, dirty)| *id == user && !*dirty)
+		{
+			return std::mem::take(&mut slot.1.data);
+		}
+		Vec::new()
+	}
+
+	fn push_prepared(&mut self, user: u64, picture: platform::video::Picture) -> bool {
+		if let Some(slot) = self.slots.iter_mut().find(|(id, _, _)| *id == user) {
+			let old = std::mem::replace(&mut slot.1, picture);
+			slot.2 = true;
+			self.recycle_buffer(old.data);
+			true
+		} else if self.slots.len() < MAX_REMOTE_VIDEO {
+			self.slots.push((user, picture, true));
+			true
+		} else {
+			self.recycle_buffer(picture.data);
+			false
+		}
+	}
+
+	/// Drains dirty remote camera pictures out under a brief lock so GPU upload runs unlocked.
+	fn take_dirty_into(&mut self, out: &mut Vec<(u64, platform::video::Picture)>) {
+		out.clear();
+		let mut i = 0;
+		while i < self.slots.len() {
+			if self.slots[i].2 {
+				let (user, picture, _) = self.slots.swap_remove(i);
+				out.push((user, picture));
+			} else {
+				i += 1;
+			}
+		}
+	}
+
+	fn retain_users(&mut self, keep: impl Fn(u64) -> bool) {
+		let mut i = 0;
+		while i < self.slots.len() {
+			if keep(self.slots[i].0) {
+				i += 1;
+			} else {
+				let (_, picture, _) = self.slots.swap_remove(i);
+				self.recycle_buffer(picture.data);
+			}
+		}
+	}
+
+	fn recycle_buffer(&mut self, mut data: Vec<u8>) {
+		let cap = data.capacity();
+		if cap > 0
+			&& self.recycle.len() < MAX_REMOTE_RECYCLE
+			&& cap <= MAX_REMOTE_RECYCLE_BYTES
+			&& self
+				.recycle_bytes
+				.checked_add(cap)
+				.is_some_and(|next| next <= MAX_REMOTE_RECYCLE_BYTES)
+		{
+			data.clear();
+			self.recycle_bytes += cap;
+			self.recycle.push(data);
+		}
+	}
+}
+
+struct RemoteTexture {
+	user: Id,
+	label: String,
+	texture: crate::gpu_video::VideoTexture,
+}
+
 type CameraPicture = Option<(Arc<egui::ColorImage>, bool)>;
 
 /// Replace one user's latest picture in place: a plain copy of the decoder's planes, reusing
-/// the previous allocation. Colour conversion happens on the GPU at upload.
+/// a recycled allocation. Colour conversion happens on the GPU at upload.
+#[cfg(test)]
 fn store_remote_frame(
 	pictures: &mut RemotePictures,
 	frame: discord_voice::RemoteFrame<'_>,
 ) -> bool {
-	if !frame.picture.is_valid() {
+	if !frame.picture.is_valid() || frame.picture.data.len() > MAX_REMOTE_FRAME_BYTES {
 		return false;
 	}
-	let entry = if let Some(index) = pictures.iter().position(|(user, _, _)| *user == frame.user) {
-		&mut pictures[index]
-	} else if pictures.len() < MAX_REMOTE_VIDEO {
-		pictures.push((frame.user, frame.picture.with_data(Vec::new()), false));
-		pictures.last_mut().expect("remote frame inserted")
-	} else {
+	if !pictures.can_accept(frame.user) {
 		return false;
-	};
-	let mut data = std::mem::take(&mut entry.1.data);
-	data.clear();
-	data.extend_from_slice(frame.picture.data);
-	entry.1 = frame.picture.with_data(data);
-	entry.2 = true;
-	true
+	}
+	let recycled = pictures.take_recycle(frame.user);
+	let data = copy_remote_bytes(recycled, frame.picture.data);
+	pictures.push_prepared(frame.user, frame.picture.with_data(data))
 }
 
 #[allow(clippy::chunks_exact_to_as_chunks)] // Matches egui's allocation fallback loop.
@@ -330,6 +443,27 @@ const REJOIN_DELAYS: [Duration; voice::MAX_REJOIN_ATTEMPTS as usize] = [
 	Duration::from_secs(3),
 	Duration::from_secs(10),
 ];
+
+/// Applies ±25% jitter to automatic rejoin backoff so simultaneous server drops do not produce
+/// synchronized reconnect bursts.
+fn jittered_rejoin_delay(base: Duration) -> Duration {
+	let mut bytes = [0_u8; 2];
+	if getrandom::fill(&mut bytes).is_err() {
+		return base;
+	}
+	jitter_delay_with_sample(base, u16::from_le_bytes(bytes))
+}
+
+fn jitter_delay_with_sample(base: Duration, sample: u16) -> Duration {
+	let base_ms = base.as_millis() as u64;
+	let half_span = base_ms / 4;
+	if half_span == 0 {
+		return base;
+	}
+	let span = half_span.saturating_mul(2);
+	let offset = (u64::from(sample) * span) / u64::from(u16::MAX);
+	Duration::from_millis(base_ms - half_span + offset)
+}
 /// A rejoined call must stay connected this long before a new drop starts from attempt one.
 const REJOIN_STABLE: Duration = Duration::from_secs(30);
 /// How long a rejoin waits for Discord to confirm that this account left the channel.
@@ -360,6 +494,10 @@ struct Rejoin {
 	recovered: Option<Instant>,
 	/// The camera was on when media dropped; it comes back with the call.
 	camera: bool,
+	/// Streamers watched when media dropped; re-selected once the rejoined call connects.
+	watching: Vec<Id>,
+	/// Audio devices had already opened before media dropped; preserve across rejoins.
+	had_audio: bool,
 	/// Whether this attempt already asked to leave: a join before the departure is a no-op.
 	departed: bool,
 	/// Whether Discord confirmed that departure.
@@ -382,8 +520,12 @@ pub struct Voice {
 	retiring: Option<mpsc::Receiver<()>>,
 	device_scan: Option<mpsc::Receiver<Result<discord_voice::audio::DeviceList, &'static str>>>,
 	camera_scan: Option<mpsc::Receiver<Result<discord_voice::camera::DeviceList, &'static str>>>,
-	/// Remote camera textures behind `ui.voice_remote_video`, by user.
-	remote_textures: Vec<(Id, crate::gpu_video::VideoTexture)>,
+	/// Remote camera textures behind `ui.voice_remote_video`, by user with cached upload labels.
+	remote_textures: Vec<RemoteTexture>,
+	/// Reusable per-frame staging vec so remote camera GPU uploads run outside `Mutex<RemotePictures>`.
+	pending_remote_uploads: Vec<(u64, platform::video::Picture)>,
+	/// Reusable vec returning uploaded buffers to `RemotePictures` under a brief `try_lock`.
+	pending_remote_recycles: Vec<Vec<u8>>,
 	/// A joined call failed; the next poll plays the leave cue a hangup would.
 	leave_cue: bool,
 	rejoin: Option<Rejoin>,
@@ -392,12 +534,20 @@ pub struct Voice {
 	pub gateway_check: bool,
 }
 impl Voice {
+	/// Viewport that should receive periodic voice wakeup heartbeats (pop-out when detached,
+	/// otherwise root).
+	pub fn repaint_viewport(&self, ctx: &egui::Context, ui: &ui::MessagingUi) -> egui::ViewportId {
+		crate::watch::voice_video_visibility(ctx, ui.voice_popout_open).1
+	}
+
 	pub fn stop(&mut self) {
 		self.camera_test = None;
 		self.mic_preview = None;
 		// Logout stops polling; the next poll (or `MessagingUi::clear`) drops the borrowed
 		// ids before a frame paints, and disposal waits for the current frame.
 		self.remote_textures.clear();
+		self.pending_remote_uploads.clear();
+		self.pending_remote_recycles.clear();
 		self.screen.stop();
 		self.watch.stop();
 		self.pending = None;
@@ -472,6 +622,11 @@ impl Voice {
 		if channel.kind == 1 && peer.is_none() {
 			return Err("The DM recipient is unavailable");
 		}
+		let had_audio = self.rejoin.as_ref().is_some_and(|rejoin| {
+			rejoin.generation == state.generation
+				&& rejoin.channel == call.channel
+				&& rejoin.had_audio
+		});
 		self.pending = Some(Pending {
 			generation: state.generation,
 			channel: call.channel,
@@ -485,6 +640,8 @@ impl Voice {
 			server: None,
 			started: Instant::now(),
 			failed_candidate: false,
+			had_audio,
+			preserve_joined: false,
 		});
 		note(
 			Level::Info,
@@ -670,19 +827,24 @@ impl Voice {
 					}
 				}
 				voice::Event::Server {
-					request, channel, ..
+					request,
+					channel,
+					negotiation_revision,
+					..
 				} if live.generation == state.generation
 					&& *request == live.request
 					&& *channel == live.channel
-					&& live.negotiation.is_none() =>
+					&& live.negotiation.is_none()
+					&& *negotiation_revision != Some(live.negotiation_revision) =>
 				{
 					server_changed = true;
 				}
 				_ => {}
 			}
 		}
-		// A move's new voice server is taken below, by the negotiation that follows the move.
-		if server_changed && !self.follow_move(state) {
+		// Hot-migrate both channel moves and mid-call voice server reallocations using the
+		// retained session without leaving the channel; `observe` consumes the new server below.
+		if server_changed && !self.migrate_server(state) {
 			return Some("Voice server changed; start a new encrypted call");
 		}
 		let pending = self.pending.as_mut()?;
@@ -745,10 +907,37 @@ impl Voice {
 	/// for the new channel with the same session. A join would be ignored, and a leave would
 	/// drop the account from a channel it may not be able to enter by itself.
 	fn follow_move(&mut self, state: &State) -> bool {
-		let Some(live) = self.live.as_ref().filter(|live| {
+		let moved = self.live.as_ref().is_some_and(|live| {
 			live.generation == state.generation
 				&& live.moved.is_some_and(|at| at.elapsed() < MOVE_WINDOW)
-		}) else {
+		});
+		moved && self.restart_with_retained_session(state, "following channel move")
+	}
+
+	/// Hot-replaces the live transport when Discord migrates a voice server mid-call (either
+	/// following a channel move or during an in-channel region/server reallocation) without
+	/// leaving the channel.
+	fn migrate_server(&mut self, state: &State) -> bool {
+		let reason = match self
+			.live
+			.as_ref()
+			.filter(|live| live.generation == state.generation)
+		{
+			Some(live) if live.moved.is_some_and(|at| at.elapsed() < MOVE_WINDOW) => {
+				"following channel move"
+			}
+			Some(_) => "migrating voice server",
+			None => return false,
+		};
+		self.restart_with_retained_session(state, reason)
+	}
+
+	fn restart_with_retained_session(&mut self, state: &State, reason: &'static str) -> bool {
+		let Some(live) = self
+			.live
+			.as_ref()
+			.filter(|live| live.generation == state.generation)
+		else {
 			return false;
 		};
 		let Ok(session) = Secret::new(live.session.to_string()) else {
@@ -767,8 +956,10 @@ impl Voice {
 			server: None,
 			started: Instant::now(),
 			failed_candidate: false,
+			had_audio: live.had_audio || live.audio.opened_once(),
+			preserve_joined: live.cues.joined,
 		};
-		note(Level::Info, "following channel move", &[]);
+		note(Level::Info, reason, &[]);
 		self.stop();
 		self.pending = Some(pending);
 		true
@@ -806,8 +997,14 @@ impl Voice {
 		}
 		let call = state.voice.active.as_ref()?;
 		let (channel, request, camera) = (call.channel, call.request, call.camera);
+		let watching_now = call.watching.clone();
 		let joined = self.live.as_ref().is_some_and(|live| {
 			live.cues.joined && live.generation == state.generation && live.channel == channel
+		});
+		let had_audio_now = self.live.as_ref().is_some_and(|live| {
+			live.generation == state.generation
+				&& live.channel == channel
+				&& (live.had_audio || live.audio.opened_once())
 		});
 		note(
 			Level::Warn,
@@ -831,24 +1028,33 @@ impl Voice {
 		self.leave_cue |= joined;
 		self.stop();
 		self.gateway_check = true;
+		let delay = jittered_rejoin_delay(REJOIN_DELAYS[usize::from(attempt) - 1]);
+		let watching = if !watching_now.is_empty() {
+			watching_now
+		} else {
+			previous
+				.as_ref()
+				.map(|rejoin| rejoin.watching.clone())
+				.unwrap_or_default()
+		};
+		let had_audio = had_audio_now || previous.as_ref().is_some_and(|rejoin| rejoin.had_audio);
 		note(
 			Level::Info,
 			"rejoin scheduled",
 			&[
 				("attempt", attempt.into()),
-				(
-					"delay_ms",
-					(REJOIN_DELAYS[usize::from(attempt) - 1].as_millis() as u64).into(),
-				),
+				("delay_ms", (delay.as_millis() as u64).into()),
 			],
 		);
 		self.rejoin = Some(Rejoin {
 			generation: state.generation,
 			channel,
 			attempt,
-			at: Some(Instant::now() + REJOIN_DELAYS[usize::from(attempt) - 1]),
+			at: Some(Instant::now() + delay),
 			recovered: None,
 			camera: camera || previous.is_some_and(|rejoin| rejoin.camera),
+			watching,
+			had_audio,
 			departed: false,
 			departure_confirmed: false,
 		});
@@ -908,6 +1114,12 @@ impl Voice {
 				return None;
 			}
 			let recovered = *rejoin.recovered.get_or_insert_with(Instant::now);
+			if !rejoin.watching.is_empty() && state.gateway_connected {
+				let streamers = std::mem::take(&mut rejoin.watching);
+				for streamer in streamers {
+					let _ = state.watch_stream(streamer);
+				}
+			}
 			if rejoin.camera && ui.voice_camera_available {
 				rejoin.camera = false;
 				return state.set_call_camera(true);
@@ -918,6 +1130,13 @@ impl Voice {
 			} else {
 				ctx.request_repaint_after(REJOIN_STABLE - elapsed);
 			}
+			return None;
+		}
+		// If the gateway dropped while waiting for a Leave confirmation, that Leave was lost;
+		// re-send Leave once the gateway returns instead of timing out the attempt.
+		if !state.gateway_connected && rejoin.departed && !rejoin.departure_confirmed {
+			rejoin.departed = false;
+			rejoin.at = Some(Instant::now());
 			return None;
 		}
 		let at = rejoin.at?;
@@ -1099,10 +1318,16 @@ impl Voice {
 		// A rejoin hears back over the main gateway, so an outage there loses Discord's answer.
 		// Ask again once the gateway is back instead of spending an attempt on the outage.
 		if !state.gateway_connected
-			&& self.pending.is_some()
+			&& let Some(pending) = self.pending.as_ref()
 			&& let Some(rejoin) = self.rejoin.as_mut()
 			&& rejoin.at.is_none()
 		{
+			// If Discord already began answering the join before the gateway dropped, the account
+			// may already be in the channel and a blind second Join would be ignored — leave first.
+			if pending.session.is_some() || pending.server.is_some() {
+				rejoin.departed = false;
+				rejoin.departure_confirmed = false;
+			}
 			rejoin.at = Some(Instant::now());
 			self.pending = None;
 			return None;
@@ -1298,9 +1523,9 @@ impl Voice {
 					.ready
 					.load(std::sync::atomic::Ordering::Acquire)
 					&& !devices_ready
-					// A call that already had sound keeps its place while its devices come back:
-					// the startup deadline must not turn a sleeping headset into a dropped call.
-					&& !live.audio.opened_once();
+					// A call that already had sound (including across rejoins/migrations) keeps
+					// its place while devices come back so a sleeping headset never drops the call.
+					&& !(live.had_audio || live.audio.opened_once());
 				match device_wait(&mut live.device_deadline, pending, Instant::now()) {
 					Ok(Some(remaining)) => {
 						state.apply_voice(voice::Event::Progress {
@@ -1318,7 +1543,10 @@ impl Voice {
 					Err(error) => failure = Some(error),
 				}
 			}
-			if failure.is_none() && devices_ready && ui.voice_privacy_code.is_some() {
+			if failure.is_none()
+				&& (devices_ready || (live.had_audio && live.audio.devices_missing()))
+				&& ui.voice_privacy_code.is_some()
+			{
 				state.apply_voice(voice::Event::Progress {
 					channel: live.channel,
 					request: live.request,
@@ -1359,56 +1587,80 @@ impl Voice {
 					ctx.request_repaint();
 				}
 			}
-			// Uploading is a plane copy into GPU staging, so it runs under the slot lock
-			// instead of cloning each picture out first. Skip uploads while minimized/occluded.
-			let hidden = ctx.input(|input| {
-				input.viewport().minimized == Some(true) || input.viewport().occluded == Some(true)
-			});
-			if !hidden && let Ok(mut slot) = live.remote_video.try_lock() {
-				for (user, picture, dirty) in slot.iter_mut() {
-					if !std::mem::take(dirty) {
-						continue;
-					}
-					let user = Id(*user);
-					let index = match self.remote_textures.iter().position(|(id, _)| *id == user) {
+			// Drain dirty remote camera pictures under a brief lock, then upload on the GPU
+			// completely unlocked and return consumed buffers to the pool via `try_lock`.
+			let (hidden, wake_viewport) =
+				crate::watch::voice_video_visibility(ctx, ui.voice_popout_open);
+			live.remote_video_visible
+				.store(!hidden, std::sync::atomic::Ordering::Release);
+			live.remote_video_popout.store(
+				wake_viewport == crate::watch::voice_popout_viewport_id(),
+				std::sync::atomic::Ordering::Release,
+			);
+			if !hidden {
+				if let Ok(mut slot) = live.remote_video.try_lock() {
+					slot.take_dirty_into(&mut self.pending_remote_uploads);
+				} else {
+					ctx.request_repaint_of(wake_viewport);
+				}
+				self.pending_remote_recycles.clear();
+				for (user_id, picture) in self.pending_remote_uploads.drain(..) {
+					let user = Id(user_id);
+					let index = match self
+						.remote_textures
+						.iter()
+						.position(|entry| entry.user == user)
+					{
 						Some(index) => index,
 						None if self.remote_textures.len() < MAX_REMOTE_VIDEO => {
-							self.remote_textures.push((user, Default::default()));
+							self.remote_textures.push(RemoteTexture {
+								user,
+								label: format!("remote-camera-{}", user.0),
+								texture: Default::default(),
+							});
 							self.remote_textures.len() - 1
 						}
-						None => continue,
+						None => {
+							self.pending_remote_recycles.push(picture.data);
+							continue;
+						}
 					};
-					let name = format!("remote-camera-{}", user.0);
-					let Some(texture) =
-						self.remote_textures[index]
-							.1
-							.upload(ctx, &name, picture.borrow())
-					else {
-						continue;
-					};
-					match ui.voice_remote_video.iter_mut().find(|(id, _)| *id == user) {
-						Some((_, shown)) => *shown = texture,
-						None => ui.voice_remote_video.push((user, texture)),
+					let entry = &mut self.remote_textures[index];
+					if let Some(texture) = entry.texture.upload(ctx, &entry.label, picture.borrow())
+					{
+						match ui.voice_remote_video.iter_mut().find(|(id, _)| *id == user) {
+							Some((_, shown)) => *shown = texture,
+							None => ui.voice_remote_video.push((user, texture)),
+						}
+					}
+					self.pending_remote_recycles.push(picture.data);
+				}
+				if !self.pending_remote_recycles.is_empty() {
+					if let Ok(mut slot) = live.remote_video.try_lock() {
+						for data in self.pending_remote_recycles.drain(..) {
+							slot.recycle_buffer(data);
+						}
+					} else {
+						self.pending_remote_recycles.clear();
 					}
 				}
 			}
 			// Cameras announced off, or participants who left, release their textures.
-			let visible: Vec<Id> = state
-				.voice
-				.active
-				.as_ref()
-				.map(|call| {
+			let has_video = |user: Id| {
+				state.voice.active.as_ref().is_some_and(|call| {
 					call.participants
 						.iter()
-						.filter(|participant| participant.video)
-						.map(|participant| participant.user)
-						.collect()
+						.any(|participant| participant.video && participant.user == user)
 				})
-				.unwrap_or_default();
-			ui.voice_remote_video.retain(|(id, _)| visible.contains(id));
-			self.remote_textures.retain(|(id, _)| visible.contains(id));
+			};
+			if !ui.voice_remote_video.is_empty() {
+				ui.voice_remote_video.retain(|(id, _)| has_video(*id));
+			}
+			if !self.remote_textures.is_empty() {
+				self.remote_textures.retain(|entry| has_video(entry.user));
+			}
 			if let Ok(mut pictures) = live.remote_video.try_lock() {
-				pictures.retain(|(id, _, _)| visible.contains(&Id(*id)));
+				pictures.retain_users(|id| has_video(Id(id)));
 			}
 		}
 		if failure.is_none()
@@ -1946,15 +2198,46 @@ impl Voice {
 			stream_volume: ui.voice_stream_volume(),
 		});
 		let remote_video: Arc<std::sync::Mutex<RemotePictures>> =
-			Arc::new(std::sync::Mutex::new(Vec::new()));
+			Arc::new(std::sync::Mutex::new(RemotePictures::default()));
+		let (initially_hidden, initial_wake) =
+			crate::watch::voice_video_visibility(ctx, ui.voice_popout_open);
+		let remote_video_visible = Arc::new(std::sync::atomic::AtomicBool::new(!initially_hidden));
+		let remote_video_popout = Arc::new(std::sync::atomic::AtomicBool::new(
+			initial_wake == crate::watch::voice_popout_viewport_id(),
+		));
 		let pictures = remote_video.clone();
+		let sink_visible = remote_video_visible.clone();
+		let sink_popout = remote_video_popout.clone();
 		let picture_wake = ctx.clone();
 		let sink: discord_voice::VideoSink = Arc::new(move |frame: discord_voice::RemoteFrame| {
-			if pictures
+			if !sink_visible.load(std::sync::atomic::Ordering::Acquire) {
+				return;
+			}
+			if !frame.picture.is_valid() || frame.picture.data.len() > MAX_REMOTE_FRAME_BYTES {
+				return;
+			}
+			let recycled = {
+				let Ok(mut guard) = pictures.lock() else {
+					return;
+				};
+				if !guard.can_accept(frame.user) {
+					return;
+				}
+				guard.take_recycle(frame.user)
+			};
+			// Copy multi-MB planes outside `Mutex<RemotePictures>`, preserving `Layout::Nv12Strided`.
+			let data = copy_remote_bytes(recycled, frame.picture.data);
+			let picture = frame.picture.with_data(data);
+			let stored = pictures
 				.lock()
-				.is_ok_and(|mut pictures| store_remote_frame(&mut pictures, frame))
-			{
-				picture_wake.request_repaint();
+				.is_ok_and(|mut guard| guard.push_prepared(frame.user, picture));
+			if stored && sink_visible.load(std::sync::atomic::Ordering::Acquire) {
+				let target = if sink_popout.load(std::sync::atomic::Ordering::Acquire) {
+					crate::watch::voice_popout_viewport_id()
+				} else {
+					egui::ViewportId::ROOT
+				};
+				picture_wake.request_repaint_of(target);
 			}
 		});
 		audio.set_controls(listen_only || ui.voice_push_to_talk, false);
@@ -2074,6 +2357,11 @@ impl Voice {
 			}
 			wake.request_repaint();
 		});
+		let cues = CallCues {
+			joined: pending.preserve_joined,
+			..Default::default()
+		};
+		let had_audio = pending.had_audio;
 		self.live = Some(Live {
 			generation: pending.generation,
 			channel: pending.channel,
@@ -2087,7 +2375,7 @@ impl Voice {
 			waiting_for_peer: false,
 			identity,
 			ring_pending: pending.ring,
-			cues: CallCues::default(),
+			cues,
 			audio,
 			controls,
 			events,
@@ -2101,6 +2389,9 @@ impl Voice {
 			camera_negotiated: false,
 			camera_clock: Instant::now(),
 			remote_video,
+			remote_video_visible,
+			remote_video_popout,
+			had_audio,
 			stream_audio,
 			moved: None,
 			closed: None,
@@ -2325,7 +2616,7 @@ mod tests {
 
 	#[test]
 	fn optimization_remote_video_reuses_the_latest_frame_buffer() {
-		let mut pictures = Vec::new();
+		let mut pictures = RemotePictures::default();
 		let frame = |data: &'static [u8], width| discord_voice::RemoteFrame {
 			presentation: None,
 			user: 7,
@@ -2340,19 +2631,58 @@ mod tests {
 		};
 		const TWO: [u8; 6] = [16, 16, 16, 16, 128, 128];
 		assert!(store_remote_frame(&mut pictures, frame(&TWO, 2)));
-		let planes = pictures[0].1.data.as_ptr();
-		pictures[0].2 = false;
+		let planes = pictures.slots[0].1.data.as_ptr();
+		// Draining out for unlocked GPU upload and recycling returns the exact allocation.
+		let mut staged = Vec::new();
+		pictures.take_dirty_into(&mut staged);
+		assert_eq!(staged.len(), 1);
+		assert_eq!(staged[0].1.data.as_ptr(), planes);
+		pictures.recycle_buffer(staged.pop().unwrap().1.data);
 		assert!(store_remote_frame(&mut pictures, frame(&TWO, 2)));
-		assert_eq!(pictures[0].1.data.as_ptr(), planes);
-		assert!(pictures[0].2);
+		assert_eq!(pictures.slots[0].1.data.as_ptr(), planes);
+		assert!(pictures.slots[0].2);
 		// A smaller picture keeps the allocation; invalid planes are rejected.
+		pictures.slots[0].2 = false;
 		assert!(store_remote_frame(
 			&mut pictures,
 			frame(&[16, 16, 128, 128], 1)
 		));
-		assert_eq!(pictures[0].1.data.as_ptr(), planes);
-		assert_eq!((pictures[0].1.width, pictures[0].1.data.len()), (1, 4));
+		assert_eq!(pictures.slots[0].1.data.as_ptr(), planes);
+		assert_eq!(
+			(pictures.slots[0].1.width, pictures.slots[0].1.data.len()),
+			(1, 4)
+		);
 		assert!(!store_remote_frame(&mut pictures, frame(&[16], 1)));
+		// Strided NV12 layout is preserved verbatim across take/recycle.
+		let stride = platform::video::GPU_ROW_ALIGNMENT;
+		let strided_data = vec![0x33_u8; stride * 3];
+		let strided = platform::video::Picture::from_nv12_strided(
+			6,
+			2,
+			stride,
+			stride,
+			platform::video::Color::WEBRTC,
+			0,
+			strided_data.as_slice(),
+		)
+		.expect("valid strided nv12");
+		assert!(store_remote_frame(
+			&mut pictures,
+			discord_voice::RemoteFrame {
+				presentation: None,
+				user: 9,
+				picture: strided,
+			}
+		));
+		pictures.take_dirty_into(&mut staged);
+		let (_, taken) = staged.into_iter().find(|(id, _)| *id == 9).unwrap();
+		assert_eq!(
+			taken.layout,
+			platform::video::Layout::Nv12Strided {
+				y_stride: stride as u32,
+				uv_stride: stride as u32,
+			}
+		);
 	}
 
 	#[test]
@@ -2631,6 +2961,8 @@ mod tests {
 			at: Some(Instant::now() + REJOIN_DELAYS[1]),
 			recovered: None,
 			camera: false,
+			watching: Vec::new(),
+			had_audio: false,
 			departed: false,
 			departure_confirmed: false,
 		});
@@ -2672,6 +3004,8 @@ mod tests {
 			at: Some(Instant::now()),
 			recovered: None,
 			camera: false,
+			watching: Vec::new(),
+			had_audio: false,
 			departed: false,
 			departure_confirmed: false,
 		});
@@ -2701,6 +3035,8 @@ mod tests {
 			at: None,
 			recovered: None,
 			camera: false,
+			watching: Vec::new(),
+			had_audio: false,
 			departed: true,
 			departure_confirmed: true,
 		});
@@ -2736,6 +3072,8 @@ mod tests {
 			at: None,
 			recovered: None,
 			camera: false,
+			watching: Vec::new(),
+			had_audio: false,
 			departed: true,
 			departure_confirmed: true,
 		});
@@ -2766,6 +3104,8 @@ mod tests {
 			at: Some(Instant::now()),
 			recovered: None,
 			camera: false,
+			watching: Vec::new(),
+			had_audio: false,
 			departed: true,
 			departure_confirmed: true,
 		});
@@ -2839,6 +3179,8 @@ mod tests {
 			at: None,
 			recovered: Some(stable_since),
 			camera: false,
+			watching: Vec::new(),
+			had_audio: false,
 			departed: true,
 			departure_confirmed: true,
 		});
@@ -3154,7 +3496,10 @@ mod tests {
 			camera_frames,
 			camera_negotiated: false,
 			camera_clock: Instant::now(),
-			remote_video: Arc::new(std::sync::Mutex::new(Vec::new())),
+			remote_video: Arc::new(std::sync::Mutex::new(RemotePictures::default())),
+			remote_video_visible: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+			remote_video_popout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			had_audio: false,
 			stream_audio,
 		});
 		let failure = |revision| {
@@ -3430,5 +3775,175 @@ mod tests {
 		assert!(manager.live.is_none());
 		manager.stop();
 		assert!(manager.pending.is_none());
+	}
+
+	#[test]
+	fn mid_call_server_migration_hot_replaces_transport_without_leaving_channel() {
+		let runtime = Runtime::new().unwrap();
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		state.gateway_connected = true;
+		state.start_call(Id(25), false).unwrap();
+		state.voice.active.as_mut().unwrap().phase = Phase::Connected;
+		let request = state.voice.active.as_ref().unwrap().request;
+
+		let (capture, _captured) = mpsc::sync_channel(8);
+		let (_playback, playback) = mpsc::sync_channel(8);
+		let audio = Audio::start(Devices::default(), capture, playback, |_| {}).unwrap();
+		let task = runtime.spawn(std::future::pending::<()>());
+		let (controls, _control_events) = watch::channel(Controls::default());
+		let (_speaking, speakers) = watch::channel([0; 64]);
+		let (_latency, latency) = watch::channel(ui::VoiceLatency::default());
+		let (camera_frames, _camera_frames) = mpsc::sync_channel(1);
+		let (stream_audio, _stream_audio) = mpsc::sync_channel(8);
+		let cues = CallCues {
+			joined: true,
+			..Default::default()
+		};
+
+		let mut manager = Voice::default();
+		manager.live = Some(Live {
+			generation: state.generation,
+			channel: Id(25),
+			request,
+			user: Id(1),
+			peer: None,
+			ring_pending: false,
+			cues,
+			session: Zeroizing::new("live-session".into()),
+			endpoint: Some("old.discord.media".into()),
+			negotiation_revision: 1,
+			moved: None,
+			closed: None,
+			negotiation: None,
+			media_ready: true,
+			waiting_for_peer: false,
+			identity: discord_voice::Identity::generate(),
+			audio,
+			controls,
+			events: Arc::new(std::sync::Mutex::new(NoticeState::default())),
+			failure: Arc::new(OnceLock::new()),
+			speakers,
+			latency,
+			task,
+			devices: Devices::default(),
+			device_deadline: None,
+			camera_frames,
+			camera_negotiated: false,
+			camera_clock: Instant::now(),
+			remote_video: Arc::new(std::sync::Mutex::new(RemotePictures::default())),
+			remote_video_visible: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+			remote_video_popout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			had_audio: true,
+			stream_audio,
+		});
+
+		// Duplicate server event on the current revision is ignored without interrupting media.
+		let mut duplicate = Event::Voice(voice::Event::Server {
+			channel: Id(25),
+			request,
+			token: Some(Secret::new("old-token".into()).unwrap()),
+			endpoint: Some("old.discord.media".into()),
+			negotiation_revision: Some(1),
+		});
+		assert!(manager.observe(&state, &mut duplicate).is_none());
+		assert!(manager.live.is_some() && manager.pending.is_none());
+
+		// A new voice server mid-call hot-migrates using the retained session without failing.
+		let mut migrated = Event::Voice(voice::Event::Server {
+			channel: Id(25),
+			request,
+			token: Some(Secret::new("new-token".into()).unwrap()),
+			endpoint: Some("new.discord.media".into()),
+			negotiation_revision: Some(2),
+		});
+		assert!(manager.observe(&state, &mut migrated).is_none());
+		assert!(manager.live.is_none());
+		let pending = manager.pending.as_ref().expect("hot migration pending");
+		assert_eq!(pending.session.as_ref().unwrap().expose(), "live-session");
+		assert_eq!(pending.negotiation_revision, Some(2));
+		assert_eq!(
+			pending.server.as_ref().map(|(_, ep)| ep.as_str()),
+			Some("new.discord.media")
+		);
+		assert!(pending.had_audio);
+		assert!(pending.preserve_joined);
+		assert_eq!(state.voice.active.as_ref().unwrap().phase, Phase::Connected);
+		manager.stop();
+	}
+
+	#[test]
+	fn rejoin_jitter_partial_join_gateway_drop_and_watched_stream_restore() {
+		// Jitter bounds stay strictly within ±25% of each base backoff delay.
+		for base in REJOIN_DELAYS {
+			let lo = jitter_delay_with_sample(base, 0);
+			let hi = jitter_delay_with_sample(base, u16::MAX);
+			assert_eq!(lo, Duration::from_millis(base.as_millis() as u64 * 3 / 4));
+			assert_eq!(hi, Duration::from_millis(base.as_millis() as u64 * 5 / 4));
+		}
+
+		// Gateway drop after Discord started answering a rejoin resets departure so retry leaves first.
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let mut state = test_support::voice_demo_state();
+		state.demo = false;
+		state.gateway_connected = true;
+		let call = state.voice.active.as_mut().unwrap();
+		call.phase = Phase::Connected;
+		let channel = call.channel;
+		let request = call.request;
+		assert!(state.watch_stream(Id(3)).is_some());
+		state.reconnect_call(request, 1, "Synthetic transport drop");
+
+		let mut manager = Voice::default();
+		manager.rejoin = Some(Rejoin {
+			generation: state.generation,
+			channel,
+			attempt: 1,
+			at: Some(Instant::now()),
+			recovered: None,
+			camera: false,
+			watching: vec![Id(3)],
+			had_audio: true,
+			departed: true,
+			departure_confirmed: true,
+		});
+		let mut ui = ui::MessagingUi::default();
+		let ctx = egui::Context::default();
+		assert!(matches!(
+			manager.poll_rejoin(&mut state, &ui, &ctx),
+			Some(Command::Voice(voice::Command::Join { .. }))
+		));
+		manager.begin(&state, false).unwrap();
+		assert!(manager.pending.as_ref().unwrap().had_audio);
+		// Simulate partial Discord answer before gateway drops.
+		manager.pending.as_mut().unwrap().session =
+			Some(Secret::new("partial-session".into()).unwrap());
+		state.gateway_connected = false;
+		assert!(manager.poll(&runtime, &mut state, &mut ui, &ctx).is_none());
+		let rejoin = manager.rejoin.as_ref().unwrap();
+		assert!(!rejoin.departed && !rejoin.departure_confirmed);
+
+		// When gateway returns, retry must send Leave before issuing a new Join.
+		state.gateway_connected = true;
+		assert!(matches!(
+			manager.poll(&runtime, &mut state, &mut ui, &ctx),
+			Some(Command::Voice(voice::Command::Leave { .. }))
+		));
+		// Gateway drop while awaiting Departed resets `departed` so Leave is resent on reconnect.
+		state.gateway_connected = false;
+		assert!(manager.poll_rejoin(&mut state, &ui, &ctx).is_none());
+		assert!(!manager.rejoin.as_ref().unwrap().departed);
+
+		// Once the rejoined call connects, previously watched active streamers are restored.
+		state.gateway_connected = true;
+		let active = state.voice.active.as_mut().unwrap();
+		active.reconnecting = None;
+		active.phase = Phase::Connected;
+		active.watching.clear();
+		assert!(manager.poll_rejoin(&mut state, &ui, &ctx).is_none());
+		assert_eq!(state.voice.active.as_ref().unwrap().watching, vec![Id(3)]);
 	}
 }

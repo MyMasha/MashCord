@@ -174,6 +174,7 @@ async fn exchange(rekey_timeout: bool) {
 			frame.user,
 			picture.width,
 			picture.height,
+			picture.layout,
 			picture.data.len(),
 		));
 	});
@@ -423,7 +424,9 @@ async fn exchange(rekey_timeout: bool) {
 		}
 	}
 	assert!(audio_packets > 0 && video_packets > 0);
-	assert_eq!(picture.unwrap(), (1, 320, 240, 320 * 240 * 3 / 2));
+	let (user, width, height, layout, len) = picture.unwrap();
+	assert_eq!((user, width, height), (1, 320, 240));
+	assert_eq!(layout.len(width, height), Some(len));
 	if rekey_timeout {
 		// Both have cleared their initial negotiation deadline. Keep acknowledging
 		// heartbeats, but withhold the sender's Execute and viewer's new Welcome.

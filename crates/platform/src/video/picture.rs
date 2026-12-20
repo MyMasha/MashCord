@@ -2,14 +2,180 @@
 //! native decoder produces it, so the renderer can convert colour on the GPU; [`Picture::to_rgba`]
 //! is the CPU fallback for posters, tests and renderers without a GPU converter. Both paths
 //! use [`Color::coefficients`], so they agree on every pixel up to rounding.
+use std::sync::{Arc, Mutex};
 
-/// Plane layout of [`Picture::data`]; every plane is tightly packed, row after row.
+/// Row byte alignment matching wgpu's `COPY_BYTES_PER_ROW_ALIGNMENT` so strided NV12 surfaces
+/// upload directly without stripping and re-padding every row.
+pub const GPU_ROW_ALIGNMENT: usize = 256;
+
+/// Default maximum number of buffers retained in a [`BufferPool`].
+pub const DEFAULT_POOL_MAX_BUFFERS: usize = 6;
+/// Default maximum cumulative byte capacity retained in a [`BufferPool`] (48 MiB).
+pub const DEFAULT_POOL_MAX_BYTES: usize = 48 * 1024 * 1024;
+/// Default maximum capacity of any single buffer accepted into a [`BufferPool`] (16 MiB).
+pub const DEFAULT_POOL_MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
+/// Rounds `row_bytes` up to [`GPU_ROW_ALIGNMENT`], or returns `None` on overflow.
+pub const fn align_gpu_stride(row_bytes: usize) -> Option<usize> {
+	row_bytes.checked_next_multiple_of(GPU_ROW_ALIGNMENT)
+}
+
+#[derive(Debug)]
+struct PoolInner {
+	buffers: Vec<Vec<u8>>,
+	total_bytes: usize,
+	max_buffers: usize,
+	max_bytes: usize,
+	max_buffer_bytes: usize,
+}
+
+/// Thread-safe, strictly bounded pool of reusable frame byte buffers.
+///
+/// Bounded simultaneously by buffer count, total retained byte capacity, and per-buffer capacity
+/// so multi-megabyte video allocations are reused across frames without unbounded memory growth.
+#[derive(Clone, Debug)]
+pub struct BufferPool {
+	inner: Arc<Mutex<PoolInner>>,
+}
+
+impl Default for BufferPool {
+	fn default() -> Self {
+		Self::with_buffer_cap(
+			DEFAULT_POOL_MAX_BUFFERS,
+			DEFAULT_POOL_MAX_BYTES,
+			DEFAULT_POOL_MAX_BUFFER_BYTES,
+		)
+	}
+}
+
+impl BufferPool {
+	/// Creates a pool bounded by `max_buffers` items and `max_bytes` total retained capacity.
+	pub fn new(max_buffers: usize, max_bytes: usize) -> Self {
+		Self::with_buffer_cap(max_buffers, max_bytes, max_bytes)
+	}
+
+	/// Creates a pool with an explicit single-buffer capacity ceiling in addition to item and
+	/// total byte caps.
+	pub fn with_buffer_cap(max_buffers: usize, max_bytes: usize, max_buffer_bytes: usize) -> Self {
+		Self {
+			inner: Arc::new(Mutex::new(PoolInner {
+				buffers: Vec::new(),
+				total_bytes: 0,
+				max_buffers,
+				max_bytes,
+				max_buffer_bytes: max_buffer_bytes.min(max_bytes),
+			})),
+		}
+	}
+
+	/// Takes an empty buffer with at least `min_len` bytes of capacity, allocating outside the
+	/// pool lock when no suitably sized recycled buffer is available.
+	pub fn take(&self, min_len: usize) -> Vec<u8> {
+		let reused = {
+			let mut inner = self
+				.inner
+				.lock()
+				.unwrap_or_else(|poison| poison.into_inner());
+			let best = inner
+				.buffers
+				.iter()
+				.enumerate()
+				.filter(|(_, buf)| {
+					let cap = buf.capacity();
+					cap >= min_len && !(cap > 1024 * 1024 && cap > min_len.saturating_mul(4))
+				})
+				.min_by_key(|(_, buf)| buf.capacity())
+				.map(|(index, _)| index);
+			best.map(|index| {
+				let mut buf = inner.buffers.swap_remove(index);
+				inner.total_bytes = inner.total_bytes.saturating_sub(buf.capacity());
+				buf.clear();
+				buf
+			})
+		};
+		reused.unwrap_or_else(|| Vec::with_capacity(min_len))
+	}
+
+	/// Returns a buffer to the pool, or drops it outside the lock if it exceeds the single-buffer,
+	/// item-count, or total-byte cap.
+	pub fn recycle(&self, mut buf: Vec<u8>) {
+		let cap = buf.capacity();
+		if cap == 0 {
+			return;
+		}
+		buf.clear();
+		let rejected = {
+			let mut inner = self
+				.inner
+				.lock()
+				.unwrap_or_else(|poison| poison.into_inner());
+			let fits = cap <= inner.max_buffer_bytes
+				&& inner.buffers.len() < inner.max_buffers
+				&& inner
+					.total_bytes
+					.checked_add(cap)
+					.is_some_and(|next| next <= inner.max_bytes);
+			if fits {
+				inner.total_bytes += cap;
+				inner.buffers.push(buf);
+				None
+			} else {
+				Some(buf)
+			}
+		};
+		drop(rejected);
+	}
+
+	/// Number of buffers currently retained in the pool.
+	pub fn len(&self) -> usize {
+		self.inner
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner())
+			.buffers
+			.len()
+	}
+
+	/// Whether the pool currently retains no buffers.
+	pub fn is_empty(&self) -> bool {
+		self.len() == 0
+	}
+
+	/// Cumulative byte capacity currently retained in the pool.
+	pub fn total_bytes(&self) -> usize {
+		self.inner
+			.lock()
+			.unwrap_or_else(|poison| poison.into_inner())
+			.total_bytes
+	}
+
+	/// Releases all currently pooled buffers outside the lock.
+	pub fn clear(&self) {
+		let drained = {
+			let mut inner = self
+				.inner
+				.lock()
+				.unwrap_or_else(|poison| poison.into_inner());
+			inner.total_bytes = 0;
+			std::mem::take(&mut inner.buffers)
+		};
+		drop(drained);
+	}
+}
+
+/// Plane layout of [`Picture::data`].
+///
+/// [`Layout::Rgba`], [`Layout::Nv12`] and [`Layout::I420`] are tightly packed row after row.
+/// [`Layout::Nv12Strided`] preserves explicit row strides (for example 256-byte GPU upload
+/// alignment) so decoders and renderers avoid stripping and re-padding every row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
 	/// One plane of 4-byte RGBA pixels (alpha is always opaque).
 	Rgba,
-	/// Full-size luma, then half-size interleaved Cb/Cr pairs.
+	/// Tightly packed full-size luma, then half-size interleaved Cb/Cr pairs.
 	Nv12,
+	/// Full-size luma with `y_stride` bytes per row, then half-size interleaved Cb/Cr pairs
+	/// with `uv_stride` bytes per row.
+	Nv12Strided { y_stride: u32, uv_stride: u32 },
 	/// Full-size luma, then half-size Cb, then half-size Cr.
 	I420,
 }
@@ -105,14 +271,47 @@ pub struct Picture<D = Vec<u8>> {
 }
 
 impl Layout {
-	/// Exact byte length of a `width` x `height` picture, or `None` on overflow.
+	/// Whether this layout carries NV12 planes (either tightly packed or strided).
+	pub const fn is_nv12(self) -> bool {
+		matches!(self, Self::Nv12 | Self::Nv12Strided { .. })
+	}
+
+	/// Normalizes an NV12 stride pair to [`Self::Nv12`] when tightly packed for `width`,
+	/// or [`Self::Nv12Strided`] otherwise.
+	pub const fn nv12_with_strides(width: u32, y_stride: u32, uv_stride: u32) -> Self {
+		let uv_min = width.div_ceil(2).saturating_mul(2);
+		if y_stride == width && uv_stride == uv_min {
+			Self::Nv12
+		} else {
+			Self::Nv12Strided {
+				y_stride,
+				uv_stride,
+			}
+		}
+	}
+
+	/// Exact byte length of a `width` x `height` picture, or `None` on overflow or invalid stride.
 	pub fn len(self, width: u32, height: u32) -> Option<usize> {
-		let (width, height) = (width as usize, height as usize);
-		let luma = width.checked_mul(height)?;
-		let chroma = width.div_ceil(2).checked_mul(height.div_ceil(2))?;
+		let (w, h) = (width as usize, height as usize);
 		match self {
-			Self::Rgba => luma.checked_mul(4),
-			Self::Nv12 | Self::I420 => luma.checked_add(chroma.checked_mul(2)?),
+			Self::Rgba => w.checked_mul(h)?.checked_mul(4),
+			Self::Nv12 | Self::I420 => {
+				let luma = w.checked_mul(h)?;
+				let chroma = w.div_ceil(2).checked_mul(h.div_ceil(2))?;
+				luma.checked_add(chroma.checked_mul(2)?)
+			}
+			Self::Nv12Strided {
+				y_stride,
+				uv_stride,
+			} => {
+				let uv_min = width.div_ceil(2).checked_mul(2)?;
+				if y_stride < width || uv_stride < uv_min {
+					return None;
+				}
+				let luma = (y_stride as usize).checked_mul(h)?;
+				let chroma = (uv_stride as usize).checked_mul(h.div_ceil(2))?;
+				luma.checked_add(chroma)
+			}
 		}
 	}
 }
@@ -129,15 +328,75 @@ impl<D> Picture<D> {
 			data,
 		}
 	}
+
+	/// Row stride in bytes of the primary plane (luma for YUV, packed pixels for RGBA).
+	pub fn y_stride(&self) -> usize {
+		match self.layout {
+			Layout::Nv12Strided { y_stride, .. } => y_stride as usize,
+			Layout::Nv12 | Layout::I420 => self.width as usize,
+			Layout::Rgba => (self.width as usize).saturating_mul(4),
+		}
+	}
+
+	/// Row stride in bytes of the chroma plane(s) (`0` for [`Layout::Rgba`]).
+	pub fn uv_stride(&self) -> usize {
+		match self.layout {
+			Layout::Nv12Strided { uv_stride, .. } => uv_stride as usize,
+			Layout::Nv12 => (self.width.div_ceil(2) as usize).saturating_mul(2),
+			Layout::I420 => self.width.div_ceil(2) as usize,
+			Layout::Rgba => 0,
+		}
+	}
+
+	/// `(y_stride, uv_stride)` in bytes for planar layouts.
+	pub fn nv12_strides(&self) -> (usize, usize) {
+		(self.y_stride(), self.uv_stride())
+	}
 }
 
 impl<D: AsRef<[u8]>> Picture<D> {
+	/// Constructs a validated NV12 picture with explicit row strides, normalizing to
+	/// [`Layout::Nv12`] when tightly packed. Returns `None` if dimensions, strides, rotation,
+	/// or backing byte length are invalid.
+	pub fn from_nv12_strided(
+		width: u32,
+		height: u32,
+		y_stride: usize,
+		uv_stride: usize,
+		color: Color,
+		rotation: u16,
+		data: D,
+	) -> Option<Self> {
+		let y_stride = u32::try_from(y_stride).ok()?;
+		let uv_stride = u32::try_from(uv_stride).ok()?;
+		let picture = Self {
+			width,
+			height,
+			layout: Layout::nv12_with_strides(width, y_stride, uv_stride),
+			color,
+			rotation,
+			data,
+		};
+		picture.is_valid().then_some(picture)
+	}
+
 	/// Dimensions, rotation and plane length agree with each other.
 	pub fn is_valid(&self) -> bool {
 		self.width > 0
 			&& self.height > 0
 			&& matches!(self.rotation, 0 | 90 | 180 | 270)
 			&& self.layout.len(self.width, self.height) == Some(self.data.as_ref().len())
+	}
+
+	/// Splits planar YUV storage into `(luma, chroma)` using the picture's luma row stride.
+	/// Returns `None` for [`Layout::Rgba`] or an invalid picture.
+	pub fn yuv_planes(&self) -> Option<(&[u8], &[u8])> {
+		if !self.is_valid() || self.layout == Layout::Rgba {
+			return None;
+		}
+		let luma_len = self.y_stride().checked_mul(self.height as usize)?;
+		let data = self.data.as_ref();
+		(luma_len <= data.len()).then(|| data.split_at(luma_len))
 	}
 
 	/// Size after rotation, as shown on screen.
@@ -171,62 +430,76 @@ impl<D: AsRef<[u8]>> Picture<D> {
 			return None;
 		}
 		let data = self.data.as_ref();
-		let (width, height) = (self.width as usize, self.height as usize);
-		let rgba = match self.layout {
-			Layout::Rgba => data.to_vec(),
-			Layout::Nv12 | Layout::I420 => {
-				let rows = self.color.coefficients();
-				let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
-				let (luma, chroma) = data.split_at(width * height);
-				let (first, second) = chroma.split_at(chroma_width * chroma_height);
-				let fetch = |x: usize, y: usize| {
-					let at = y * chroma_width + x;
-					match self.layout {
-						Layout::Nv12 => [chroma[at * 2], chroma[at * 2 + 1]],
-						_ => [first[at], second[at]],
-					}
-					.map(f32::from)
-				};
-				// The GPU samples chroma bilinearly at each pixel centre with clamped edges;
-				// the same taps here keep posters and fallback frames identical up to rounding.
-				let columns = chroma_taps(width, chroma_width);
-				let lines = chroma_taps(height, chroma_height);
-				let mut rgba = vec![0; width * height * 4];
-				for (y, row) in rgba.chunks_exact_mut(width * 4).enumerate() {
-					let (top, bottom, down) = lines[y];
-					for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-						let (left, right, across) = columns[x];
-						let blend = |a: [f32; 2], b: [f32; 2], t: f32| {
-							[a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
-						};
-						let [cb, cr] = blend(
-							blend(fetch(left, top), fetch(right, top), across),
-							blend(fetch(left, bottom), fetch(right, bottom), across),
-							down,
-						);
-						let sample = [
-							f32::from(luma[y * width + x]) / 255.0,
-							cb / 255.0,
-							cr / 255.0,
-						];
-						let channel = |row: [f32; 4]| {
-							let value = row[0] * sample[0]
-								+ row[1] * sample[1] + row[2] * sample[2]
-								+ row[3];
-							(value * 255.0).round().clamp(0.0, 255.0) as u8
-						};
-						*pixel = [channel(rows[0]), channel(rows[1]), channel(rows[2]), 255];
-					}
-				}
-				rgba
+		if self.layout == Layout::Rgba {
+			if self.rotation == 0 {
+				return Some((self.width, self.height, data.to_vec()));
 			}
+			return Some(super::rotate_rgba(
+				data,
+				self.width,
+				self.height,
+				u32::from(self.rotation),
+			));
+		}
+		let (width, height) = (self.width as usize, self.height as usize);
+		let rows = self.color.coefficients();
+		let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+		let y_stride = self.y_stride();
+		let uv_stride = self.uv_stride();
+		let (luma, chroma) = data.split_at(y_stride * height);
+		let is_nv12 = self.layout.is_nv12();
+		let (first, second) = if is_nv12 {
+			(chroma, &[][..])
+		} else {
+			chroma.split_at(uv_stride * chroma_height)
 		};
-		Some(super::rotate_rgba(
-			&rgba,
-			self.width,
-			self.height,
-			u32::from(self.rotation),
-		))
+		let fetch = |x: usize, y: usize| {
+			if is_nv12 {
+				let at = y * uv_stride + x * 2;
+				[chroma[at], chroma[at + 1]]
+			} else {
+				let at = y * uv_stride + x;
+				[first[at], second[at]]
+			}
+			.map(f32::from)
+		};
+		// The GPU samples chroma bilinearly at each pixel centre with clamped edges;
+		// the same taps here keep posters and fallback frames identical up to rounding.
+		let columns = chroma_taps(width, chroma_width);
+		let lines = chroma_taps(height, chroma_height);
+		let mut rgba = vec![0; width * height * 4];
+		for (y, row) in rgba.chunks_exact_mut(width * 4).enumerate() {
+			let (top, bottom, down) = lines[y];
+			let luma_row = &luma[y * y_stride..];
+			for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+				let (left, right, across) = columns[x];
+				let blend = |a: [f32; 2], b: [f32; 2], t: f32| {
+					[a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+				};
+				let [cb, cr] = blend(
+					blend(fetch(left, top), fetch(right, top), across),
+					blend(fetch(left, bottom), fetch(right, bottom), across),
+					down,
+				);
+				let sample = [f32::from(luma_row[x]) / 255.0, cb / 255.0, cr / 255.0];
+				let channel = |row: [f32; 4]| {
+					let value =
+						row[0] * sample[0] + row[1] * sample[1] + row[2] * sample[2] + row[3];
+					(value * 255.0).round().clamp(0.0, 255.0) as u8
+				};
+				*pixel = [channel(rows[0]), channel(rows[1]), channel(rows[2]), 255];
+			}
+		}
+		if self.rotation == 0 {
+			Some((self.width, self.height, rgba))
+		} else {
+			Some(super::rotate_rgba(
+				&rgba,
+				self.width,
+				self.height,
+				u32::from(self.rotation),
+			))
+		}
 	}
 }
 
@@ -261,6 +534,56 @@ pub fn pack_plane(
 	} else {
 		for row in 0..rows {
 			out.extend_from_slice(&source[row * stride..][..row_bytes]);
+		}
+	}
+	Some(())
+}
+
+/// Copies one plane out of a `src_stride`-strided buffer into `dst_stride`-byte rows in `out`.
+///
+/// Uses a single contiguous copy when `src_stride == dst_stride`; otherwise copies each row's
+/// active `row_bytes` followed by zero padding up to `dst_stride`.
+pub fn pack_plane_strided(
+	out: &mut Vec<u8>,
+	source: &[u8],
+	src_stride: usize,
+	dst_stride: usize,
+	row_bytes: usize,
+	rows: usize,
+) -> Option<()> {
+	if src_stride < row_bytes || dst_stride < row_bytes || rows == 0 {
+		return (rows == 0).then_some(());
+	}
+	let needed = src_stride.checked_mul(rows - 1)?.checked_add(row_bytes)?;
+	if source.len() < needed {
+		return None;
+	}
+	let out_bytes = dst_stride.checked_mul(rows)?;
+	out.reserve(out_bytes);
+	if src_stride == dst_stride {
+		if let Some(full) = source.get(..out_bytes) {
+			out.extend_from_slice(full);
+		} else {
+			out.extend_from_slice(&source[..needed]);
+			out.resize(out.len() + (out_bytes - needed), 0);
+		}
+		return Some(());
+	}
+	let pad = dst_stride - row_bytes;
+	if pad == 0 {
+		for row in 0..rows {
+			out.extend_from_slice(&source[row * src_stride..][..row_bytes]);
+		}
+	} else {
+		const ZERO_PAD: [u8; 256] = [0; 256];
+		for row in 0..rows {
+			out.extend_from_slice(&source[row * src_stride..][..row_bytes]);
+			let mut remaining = pad;
+			while remaining > 0 {
+				let chunk = remaining.min(ZERO_PAD.len());
+				out.extend_from_slice(&ZERO_PAD[..chunk]);
+				remaining -= chunk;
+			}
 		}
 	}
 	Some(())
@@ -403,5 +726,112 @@ mod tests {
 		assert_eq!(out, [1, 2, 3, 4]);
 		assert!(pack_plane(&mut out, &[1, 2, 0, 3], 3, 2, 2).is_none());
 		assert!(pack_plane(&mut out, &[1, 2], 1, 2, 1).is_none());
+	}
+
+	#[test]
+	fn buffer_pool_enforces_item_and_byte_bounds() {
+		let pool = BufferPool::with_buffer_cap(2, 1024, 600);
+		// Single-buffer cap drops oversized allocations.
+		pool.recycle(Vec::with_capacity(700));
+		assert!(pool.is_empty());
+		assert_eq!(pool.total_bytes(), 0);
+
+		// First buffer fits and is reused by address on matching take.
+		let first = Vec::with_capacity(400);
+		let first_ptr = first.as_ptr();
+		pool.recycle(first);
+		assert_eq!((pool.len(), pool.total_bytes()), (1, 400));
+		let reused = pool.take(400);
+		assert_eq!(reused.as_ptr(), first_ptr);
+		assert!(pool.is_empty());
+
+		// Item cap (2) drops a third buffer even when total bytes would still fit.
+		pool.recycle(Vec::with_capacity(200));
+		pool.recycle(Vec::with_capacity(200));
+		pool.recycle(Vec::with_capacity(200));
+		assert_eq!((pool.len(), pool.total_bytes()), (2, 400));
+		pool.clear();
+
+		// Total byte cap (1024) drops a second buffer that would exceed cumulative bytes.
+		pool.recycle(Vec::with_capacity(600));
+		pool.recycle(Vec::with_capacity(500));
+		assert_eq!((pool.len(), pool.total_bytes()), (1, 600));
+		// A smaller second buffer within the remaining 424 bytes still fits.
+		pool.recycle(Vec::with_capacity(400));
+		assert_eq!((pool.len(), pool.total_bytes()), (2, 1000));
+	}
+
+	#[test]
+	fn strided_nv12_converts_identically_to_packed_and_exposes_strides() {
+		// 6x2 NV12 padded to 256-byte rows (matching wgpu COPY_BYTES_PER_ROW_ALIGNMENT),
+		// with distinctive non-zero sentinel bytes in the trailing padding to verify it is ignored.
+		let (width, height) = (6_u32, 2_u32);
+		let y_rows: [[u8; 6]; 2] = [[16, 60, 110, 160, 200, 235], [40, 81, 128, 175, 210, 235]];
+		let uv_row: [u8; 6] = [128, 128, 90, 240, 200, 80];
+
+		let mut packed_data = Vec::new();
+		for row in &y_rows {
+			packed_data.extend_from_slice(row);
+		}
+		packed_data.extend_from_slice(&uv_row);
+		let packed = Picture {
+			width,
+			height,
+			layout: Layout::Nv12,
+			color: Color::WEBRTC,
+			rotation: 0,
+			data: packed_data,
+		};
+
+		let mut strided_data = vec![0xAA; GPU_ROW_ALIGNMENT * (height as usize + 1)];
+		strided_data[..6].copy_from_slice(&y_rows[0]);
+		strided_data[GPU_ROW_ALIGNMENT..GPU_ROW_ALIGNMENT + 6].copy_from_slice(&y_rows[1]);
+		strided_data[GPU_ROW_ALIGNMENT * 2..GPU_ROW_ALIGNMENT * 2 + 6].copy_from_slice(&uv_row);
+		let strided = Picture::from_nv12_strided(
+			width,
+			height,
+			GPU_ROW_ALIGNMENT,
+			GPU_ROW_ALIGNMENT,
+			Color::WEBRTC,
+			0,
+			strided_data,
+		)
+		.expect("valid 256-byte strided NV12");
+
+		assert!(strided.is_valid());
+		assert!(strided.layout.is_nv12());
+		assert_eq!(strided.y_stride(), GPU_ROW_ALIGNMENT);
+		assert_eq!(strided.uv_stride(), GPU_ROW_ALIGNMENT);
+		assert_eq!(
+			strided.nv12_strides(),
+			(GPU_ROW_ALIGNMENT, GPU_ROW_ALIGNMENT)
+		);
+		assert_eq!(packed.nv12_strides(), (6, 6));
+		assert_eq!(strided.to_rgba(), packed.to_rgba());
+
+		// Also verify rotation preserves exact parity with packed NV12.
+		let strided_rot = Picture {
+			rotation: 90,
+			..strided.clone()
+		};
+		let packed_rot = Picture {
+			rotation: 90,
+			..packed
+		};
+		assert_eq!(strided_rot.to_rgba(), packed_rot.to_rgba());
+
+		// Strides narrower than the active row width are rejected.
+		assert!(
+			Picture::from_nv12_strided(
+				width,
+				height,
+				4,
+				GPU_ROW_ALIGNMENT,
+				Color::WEBRTC,
+				0,
+				vec![0; 512]
+			)
+			.is_none()
+		);
 	}
 }

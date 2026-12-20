@@ -89,6 +89,59 @@ impl Drop for Resolution {
 	}
 }
 
+/// Elevates a real-time audio thread to Windows MMCSS `"Pro Audio"` scheduling priority
+/// (falling back to `THREAD_PRIORITY_HIGHEST`) while held, preventing heavy game CPU/GPU
+/// workloads from starving voice capture, playback, or loopback audio. No-op on non-Windows.
+pub(crate) struct AudioThreadPriority {
+	#[cfg(target_os = "windows")]
+	mmcss_handle: Option<windows::Win32::Foundation::HANDLE>,
+	// Thread-scoped priority guard must be dropped on the same thread that acquired it.
+	_not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl AudioThreadPriority {
+	pub(crate) fn acquire() -> Self {
+		#[cfg(target_os = "windows")]
+		let mmcss_handle = {
+			use windows::Win32::System::Threading::{
+				AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority,
+				THREAD_PRIORITY_HIGHEST,
+			};
+			use windows::core::w;
+			let mut task_index = 0u32;
+			#[allow(unsafe_code)]
+			// SAFETY: `"Pro Audio"` is a valid null-terminated UTF-16 string literal and
+			// `task_index` is a valid writable `u32`. On success, the returned MMCSS handle
+			// is reverted in `Drop` on this same thread (`AudioThreadPriority` is `!Send`).
+			let handle = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) }.ok();
+			if handle.is_none() {
+				#[allow(unsafe_code)]
+				// SAFETY: `GetCurrentThread()` returns a valid pseudo-handle requiring no closing,
+				// and `THREAD_PRIORITY_HIGHEST` is a standard Win32 priority constant.
+				let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+			}
+			handle
+		};
+		Self {
+			#[cfg(target_os = "windows")]
+			mmcss_handle,
+			_not_send: std::marker::PhantomData,
+		}
+	}
+}
+
+impl Drop for AudioThreadPriority {
+	fn drop(&mut self) {
+		#[cfg(target_os = "windows")]
+		if let Some(handle) = self.mmcss_handle.take() {
+			#[allow(unsafe_code)]
+			// SAFETY: `handle` was returned by `AvSetMmThreadCharacteristicsW` on this thread
+			// and has not yet been reverted (`AudioThreadPriority` is `!Send`).
+			let _ = unsafe { windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(handle) };
+		}
+	}
+}
+
 /// Run one media loop on its own thread and single-threaded runtime, so gateway, image and
 /// UI tasks on the shared application runtime cannot delay audio ticks or paced video.
 /// Dropping the returned future (a task abort) stops the loop at its next await.
@@ -102,6 +155,7 @@ where
 		.name(name.into())
 		.spawn(move || {
 			let _resolution = Resolution::acquire();
+			let _priority = (name == "mashcord-voice").then(AudioThreadPriority::acquire);
 			let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
 				.enable_all()
 				.build()

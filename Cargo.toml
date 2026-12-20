@@ -278,5 +278,8 @@ opt-level = 3
 [profile.dev.package.ndarray]
 opt-level = 3
 
+[profile.dev.package.matrixmultiply]
+opt-level = 3
+
 [profile.dev.package.rubato]
 opt-level = 3

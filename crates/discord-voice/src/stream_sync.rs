@@ -87,13 +87,19 @@ impl Sync {
 		self.references.retain(|reference| reference.ssrc != ssrc);
 	}
 	pub fn retain(&mut self, mut keep: impl FnMut(u64, u32, u32) -> bool) {
+		let mut removed = Vec::new();
 		self.tracks.retain(|track| {
 			let retained = keep(track.user, track.ssrc, track.rate);
 			if !retained {
-				track.output.reset();
+				removed.push((track.user, track.output.clone()));
 			}
 			retained
 		});
+		for (user, output) in removed {
+			if !self.tracks.iter().any(|track| track.user == user) {
+				output.reset();
+			}
+		}
 		self.references.retain(|reference| {
 			self.tracks.iter().any(|track| {
 				track.user == reference.user && track.ssrc == reference.ssrc && track.rate == 48_000
@@ -113,8 +119,10 @@ impl Sync {
 		if let Some(index) = self.tracks.iter().position(|track| track.ssrc == ssrc)
 			&& (self.tracks[index].user != user || self.tracks[index].rate != rate)
 		{
-			self.tracks[index].output.reset();
-			self.tracks.remove(index);
+			let removed = self.tracks.remove(index);
+			if removed.user != user || !self.tracks.iter().any(|track| track.user == removed.user) {
+				removed.output.reset();
+			}
 		}
 		let index = match self.tracks.iter().position(|track| track.ssrc == ssrc) {
 			Some(index) => index,
@@ -536,6 +544,25 @@ mod tests {
 		assert!(sync.references.is_empty());
 		sync.clear();
 		assert!(sync.tracks.is_empty());
+	}
+	#[test]
+	fn retaining_sibling_tracks_preserves_shared_clock_until_final_track_retires() {
+		let now = Instant::now();
+		let mut sync = Sync::default();
+		sync.deadline(7, 70, 48_000, 0, now);
+		sync.deadline(7, 71, 90_000, 0, now);
+		sync.deadline(7, 72, 90_000, 0, now);
+		let stamp = sync.presentation(7, now).unwrap();
+		// Retiring one simulcast video SSRC while audio and another video SSRC remain
+		// must NOT invalidate queued presentations on the user's shared clock.
+		sync.retain(|_, source, _| source != 72);
+		assert!(stamp.is_current());
+		// Retiring the remaining video SSRC while audio remains still keeps the clock valid.
+		sync.retain(|_, source, _| source != 71);
+		assert!(stamp.is_current());
+		// Retiring the final track for that user resets the shared clock.
+		sync.retain(|_, source, _| source != 70);
+		assert!(!stamp.is_current());
 	}
 	#[test]
 	fn received_audio_and_video_share_playback_time_after_sender_clock_acquisition() {

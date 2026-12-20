@@ -140,10 +140,27 @@ fn fs_mip(in: Varyings) -> @location(0) vec4<f32> {
 // per-frame GPU mipmap render passes from 3 down to 1 and reducing VRAM overhead.
 const MAX_VIDEO_MIPS: u32 = 2;
 
+const _: () = assert!(
+	wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize == platform::video::GPU_ROW_ALIGNMENT,
+	"platform::video::GPU_ROW_ALIGNMENT must match wgpu::COPY_BYTES_PER_ROW_ALIGNMENT",
+);
+
 fn video_mip_count(size: (u32, u32)) -> u32 {
 	let min_edge = size.0.min(size.1).max(1);
 	let levels = u32::BITS - min_edge.leading_zeros();
 	levels.clamp(1, MAX_VIDEO_MIPS)
+}
+
+fn output_mip_count(size: (u32, u32), generate_mips: bool) -> u32 {
+	if generate_mips {
+		video_mip_count(size)
+	} else {
+		1
+	}
+}
+
+fn is_gpu_row_aligned(stride: u32) -> bool {
+	stride > 0 && stride.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
 }
 
 fn trilinear_sampler_descriptor() -> wgpu::SamplerDescriptor<'static> {
@@ -159,12 +176,77 @@ fn trilinear_sampler_descriptor() -> wgpu::SamplerDescriptor<'static> {
 	}
 }
 
+fn bilinear_sampler_descriptor() -> wgpu::SamplerDescriptor<'static> {
+	wgpu::SamplerDescriptor {
+		label: Some("video-bilinear"),
+		address_mode_u: wgpu::AddressMode::ClampToEdge,
+		address_mode_v: wgpu::AddressMode::ClampToEdge,
+		address_mode_w: wgpu::AddressMode::ClampToEdge,
+		mag_filter: wgpu::FilterMode::Linear,
+		min_filter: wgpu::FilterMode::Linear,
+		mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+		..Default::default()
+	}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaneKind {
+	Nv12,
+	I420,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PlaneUpload<'a> {
+	kind: PlaneKind,
+	luma: &'a [u8],
+	y_stride: u32,
+	chroma_a: &'a [u8],
+	chroma_b: Option<&'a [u8]>,
+	uv_stride: u32,
+}
+
+impl<'a> PlaneUpload<'a> {
+	fn from_picture(picture: &'a Picture<&[u8]>) -> Option<Self> {
+		let (luma, chroma) = picture.yuv_planes()?;
+		let y_stride = u32::try_from(picture.y_stride()).ok()?;
+		let uv_stride = u32::try_from(picture.uv_stride()).ok()?;
+		if picture.layout.is_nv12() {
+			Some(Self {
+				kind: PlaneKind::Nv12,
+				luma,
+				y_stride,
+				chroma_a: chroma,
+				chroma_b: None,
+				uv_stride,
+			})
+		} else {
+			let (_, chroma_height) = picture.chroma_size();
+			let plane_len = picture.uv_stride().checked_mul(chroma_height as usize)?;
+			let (cb, cr) = chroma.split_at_checked(plane_len)?;
+			Some(Self {
+				kind: PlaneKind::I420,
+				luma,
+				y_stride,
+				chroma_a: cb,
+				chroma_b: Some(cr),
+				uv_stride,
+			})
+		}
+	}
+
+	#[cfg(test)]
+	fn is_gpu_aligned(&self) -> bool {
+		is_gpu_row_aligned(self.y_stride) && is_gpu_row_aligned(self.uv_stride)
+	}
+}
+
 /// Shared pipelines plus the renderer handles every [`VideoTexture`] uploads through.
 pub struct Converter {
 	device: wgpu::Device,
 	queue: wgpu::Queue,
 	renderer: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
-	layout: wgpu::BindGroupLayout,
+	nv12_layout: wgpu::BindGroupLayout,
+	i420_layout: wgpu::BindGroupLayout,
 	nv12: wgpu::RenderPipeline,
 	i420: wgpu::RenderPipeline,
 	mip_layout: wgpu::BindGroupLayout,
@@ -193,36 +275,46 @@ impl Converter {
 			},
 			count: None,
 		};
-		let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-			label: Some("video-yuv"),
+		let common_entries = [
+			wgpu::BindGroupLayoutEntry {
+				binding: 0,
+				visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+				ty: wgpu::BindingType::Buffer {
+					ty: wgpu::BufferBindingType::Uniform,
+					has_dynamic_offset: false,
+					min_binding_size: None,
+				},
+				count: None,
+			},
+			wgpu::BindGroupLayoutEntry {
+				binding: 1,
+				visibility: wgpu::ShaderStages::FRAGMENT,
+				ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+				count: None,
+			},
+			texture(2),
+			texture(3),
+		];
+		let nv12_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+			label: Some("video-nv12"),
+			entries: &common_entries,
+		});
+		let i420_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+			label: Some("video-i420"),
 			entries: &[
-				wgpu::BindGroupLayoutEntry {
-					binding: 0,
-					visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-					ty: wgpu::BindingType::Buffer {
-						ty: wgpu::BufferBindingType::Uniform,
-						has_dynamic_offset: false,
-						min_binding_size: None,
-					},
-					count: None,
-				},
-				wgpu::BindGroupLayoutEntry {
-					binding: 1,
-					visibility: wgpu::ShaderStages::FRAGMENT,
-					ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-					count: None,
-				},
-				texture(2),
-				texture(3),
+				common_entries[0],
+				common_entries[1],
+				common_entries[2],
+				common_entries[3],
 				texture(4),
 			],
 		});
-		let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-			label: Some("video-yuv"),
-			bind_group_layouts: &[Some(&layout)],
-			immediate_size: 0,
-		});
-		let pipeline = |entry_point| {
+		let pipeline = |entry_point, bind_group_layout: &wgpu::BindGroupLayout| {
+			let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+				label: Some(entry_point),
+				bind_group_layouts: &[Some(bind_group_layout)],
+				immediate_size: 0,
+			});
 			device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 				label: Some(entry_point),
 				layout: Some(&pipeline_layout),
@@ -301,13 +393,16 @@ impl Converter {
 			min_filter: wgpu::FilterMode::Linear,
 			..Default::default()
 		});
+		let nv12 = pipeline("fs_nv12", &nv12_layout);
+		let i420 = pipeline("fs_i420", &i420_layout);
 		Arc::new(Self {
 			device: device.clone(),
 			queue: state.queue.clone(),
 			renderer: state.renderer.clone(),
-			nv12: pipeline("fs_nv12"),
-			i420: pipeline("fs_i420"),
-			layout,
+			nv12,
+			i420,
+			nv12_layout,
+			i420_layout,
 			mip_layout,
 			mip_pipeline,
 			sampler,
@@ -342,21 +437,16 @@ impl Converter {
 		size: (u32, u32),
 		format: wgpu::TextureFormat,
 		output: bool,
+		mip_level_count: u32,
 	) -> wgpu::Texture {
 		// Output bytes stay gamma-encoded in plain `Rgba8Unorm`, exactly like egui's own
 		// textures, which its shader samples without sRGB decoding.
-		let (usage, mip_level_count) = if output {
-			(
-				wgpu::TextureUsages::TEXTURE_BINDING
-					| wgpu::TextureUsages::RENDER_ATTACHMENT
-					| wgpu::TextureUsages::COPY_DST,
-				video_mip_count(size),
-			)
+		let usage = if output {
+			wgpu::TextureUsages::TEXTURE_BINDING
+				| wgpu::TextureUsages::RENDER_ATTACHMENT
+				| wgpu::TextureUsages::COPY_DST
 		} else {
-			(
-				wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-				1,
-			)
+			wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
 		};
 		self.device.create_texture(&wgpu::TextureDescriptor {
 			label: Some(label),
@@ -376,6 +466,10 @@ impl Converter {
 
 	fn write(&self, texture: &wgpu::Texture, data: &[u8], row_bytes: u32) {
 		let size = texture.size();
+		// When `row_bytes` already matches `wgpu::COPY_BYTES_PER_ROW_ALIGNMENT` (256 B, e.g.
+		// `Layout::Nv12Strided`), `wgpu-core`'s `queue_write_texture` takes its aligned bulk-copy
+		// path directly into the upload staging buffer with zero intermediate repadding copy.
+		let _ = is_gpu_row_aligned(row_bytes);
 		self.queue.write_texture(
 			wgpu::TexelCopyTextureInfo {
 				texture,
@@ -402,6 +496,8 @@ impl Converter {
 					depth_slice: None,
 					resolve_target: None,
 					ops: wgpu::Operations {
+						// `wgpu::LoadOp::DontCare` requires `unsafe` in wgpu 30; keep `Clear`
+						// under workspace `unsafe_code = "forbid"`.
 						load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
 						store: wgpu::StoreOp::Store,
 					},
@@ -418,12 +514,22 @@ impl Converter {
 	}
 }
 
-/// GPU planes for one picture size and layout, reused while the stream keeps them.
+enum PlaneTextures {
+	Nv12 {
+		chroma: wgpu::Texture,
+	},
+	I420 {
+		cb: wgpu::Texture,
+		cr: wgpu::Texture,
+	},
+}
+
+/// GPU planes for one picture size and layout family, reused while the stream keeps them.
 struct Planes {
-	layout: Layout,
+	kind: PlaneKind,
 	size: (u32, u32),
 	luma: wgpu::Texture,
-	chroma: [wgpu::Texture; 2],
+	chroma: PlaneTextures,
 	params: wgpu::Buffer,
 	last_params: Option<(platform::video::Color, u16)>,
 	bind_group: wgpu::BindGroup,
@@ -503,19 +609,32 @@ impl VideoTexture {
 		Some(egui::load::SizedTexture::new(id, self.size))
 	}
 
-	/// Shows `picture`; returns the texture to paint, or `None` for an invalid picture.
+	/// Shows `picture` with mipmap generation enabled for crisp downscaled tiles; returns the
+	/// texture to paint, or `None` for an invalid picture.
 	pub fn upload(
 		&mut self,
 		ctx: &egui::Context,
 		name: &str,
 		picture: Picture<&[u8]>,
 	) -> Option<egui::load::SizedTexture> {
+		self.upload_with_mips(ctx, name, picture, true)
+	}
+
+	/// Shows `picture`; set `generate_mips = false` for fullscreen / 1:1 streams to skip the
+	/// secondary `fs_mip` downsample render pass and save 25% output VRAM.
+	pub fn upload_with_mips(
+		&mut self,
+		ctx: &egui::Context,
+		name: &str,
+		picture: Picture<&[u8]>,
+		generate_mips: bool,
+	) -> Option<egui::load::SizedTexture> {
 		if !picture.is_valid() {
 			return None;
 		}
 		let (width, height) = picture.display_size();
 		match CONVERTER.get() {
-			Some(converter) => self.upload_gpu(converter, name, &picture),
+			Some(converter) => self.upload_gpu(converter, name, &picture, generate_mips),
 			None => {
 				let (width, height, rgba) = picture.to_rgba()?;
 				let image = egui::ColorImage::from_rgba_premultiplied(
@@ -534,17 +653,34 @@ impl VideoTexture {
 		self.texture()
 	}
 
-	fn upload_gpu(&mut self, converter: &Arc<Converter>, name: &str, picture: &Picture<&[u8]>) {
+	fn upload_gpu(
+		&mut self,
+		converter: &Arc<Converter>,
+		name: &str,
+		picture: &Picture<&[u8]>,
+		generate_mips: bool,
+	) {
 		let display = picture.display_size();
-		let resized = self
-			.gpu
-			.as_ref()
-			.is_none_or(|gpu| (gpu.output.width(), gpu.output.height()) != display);
-		if resized {
-			let output = converter.texture(name, display, wgpu::TextureFormat::Rgba8Unorm, true);
+		let desired_mips = output_mip_count(display, generate_mips);
+		let recreate = self.gpu.as_ref().is_none_or(|gpu| {
+			(gpu.output.width(), gpu.output.height()) != display
+				|| gpu.output.mip_level_count() != desired_mips
+		});
+		if recreate {
+			let output = converter.texture(
+				name,
+				display,
+				wgpu::TextureFormat::Rgba8Unorm,
+				true,
+				desired_mips,
+			);
 			let full_view = output.create_view(&wgpu::TextureViewDescriptor::default());
 			let (mip_views, mip_bind_groups) = mip_chain(converter, &output);
-			let sampler = trilinear_sampler_descriptor();
+			let sampler = if desired_mips > 1 {
+				trilinear_sampler_descriptor()
+			} else {
+				bilinear_sampler_descriptor()
+			};
 			let mut renderer = converter.renderer.write();
 			match &mut self.gpu {
 				Some(gpu) => {
@@ -589,24 +725,28 @@ impl VideoTexture {
 			}
 			return;
 		}
+		let Some(upload) = PlaneUpload::from_picture(picture) else {
+			return;
+		};
 		let size = (picture.width, picture.height);
 		if gpu
 			.planes
 			.as_ref()
-			.is_none_or(|planes| planes.layout != picture.layout || planes.size != size)
+			.is_none_or(|planes| planes.kind != upload.kind || planes.size != size)
 		{
-			gpu.planes = Some(planes(converter, picture.layout, size));
+			gpu.planes = Some(planes(converter, upload.kind, size));
 		}
 		let planes = gpu.planes.as_mut().expect("planes allocated");
-		let (chroma_width, chroma_height) = picture.chroma_size();
-		let (luma, chroma) = picture.data.split_at((size.0 * size.1) as usize);
-		converter.write(&planes.luma, luma, size.0);
-		match picture.layout {
-			Layout::Nv12 => converter.write(&planes.chroma[0], chroma, chroma_width * 2),
-			_ => {
-				let (cb, cr) = chroma.split_at((chroma_width * chroma_height) as usize);
-				converter.write(&planes.chroma[0], cb, chroma_width);
-				converter.write(&planes.chroma[1], cr, chroma_width);
+		converter.write(&planes.luma, upload.luma, upload.y_stride);
+		match &planes.chroma {
+			PlaneTextures::Nv12 { chroma } => {
+				converter.write(chroma, upload.chroma_a, upload.uv_stride);
+			}
+			PlaneTextures::I420 { cb, cr } => {
+				converter.write(cb, upload.chroma_a, upload.uv_stride);
+				if let Some(cr_data) = upload.chroma_b {
+					converter.write(cr, cr_data, upload.uv_stride);
+				}
 			}
 		}
 		let param_key = (picture.color, picture.rotation);
@@ -634,6 +774,8 @@ impl VideoTexture {
 						depth_slice: None,
 						resolve_target: None,
 						ops: wgpu::Operations {
+							// `wgpu::LoadOp::DontCare` requires `unsafe` in wgpu 30; keep `Clear`
+							// under workspace `unsafe_code = "forbid"`.
 							load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
 							store: wgpu::StoreOp::Store,
 						},
@@ -643,79 +785,185 @@ impl VideoTexture {
 					occlusion_query_set: None,
 					multiview_mask: None,
 				});
-				pass.set_pipeline(match picture.layout {
-					Layout::Nv12 => &converter.nv12,
-					_ => &converter.i420,
+				pass.set_pipeline(match upload.kind {
+					PlaneKind::Nv12 => &converter.nv12,
+					PlaneKind::I420 => &converter.i420,
 				});
 				pass.set_bind_group(0, &planes.bind_group, &[]);
 				pass.draw(0..3, 0..1);
 			}
-			converter.encode_mipmaps(encoder, gpu);
+			if !gpu.mip_bind_groups.is_empty() {
+				converter.encode_mipmaps(encoder, gpu);
+			}
 		});
 	}
 }
 
-fn planes(converter: &Converter, layout: Layout, size: (u32, u32)) -> Planes {
+fn planes(converter: &Converter, kind: PlaneKind, size: (u32, u32)) -> Planes {
 	let chroma_size = (size.0.div_ceil(2), size.1.div_ceil(2));
-	let luma = converter.texture("video-luma", size, wgpu::TextureFormat::R8Unorm, false);
-	let chroma = match layout {
-		Layout::Nv12 => {
-			let pairs = converter.texture(
-				"video-chroma",
-				chroma_size,
-				wgpu::TextureFormat::Rg8Unorm,
-				false,
-			);
-			[pairs.clone(), pairs]
-		}
-		_ => [
-			converter.texture("video-cb", chroma_size, wgpu::TextureFormat::R8Unorm, false),
-			converter.texture("video-cr", chroma_size, wgpu::TextureFormat::R8Unorm, false),
-		],
-	};
+	let luma = converter.texture("video-luma", size, wgpu::TextureFormat::R8Unorm, false, 1);
 	let params = converter.device.create_buffer(&wgpu::BufferDescriptor {
 		label: Some("video-yuv"),
 		size: 64,
 		usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
 		mapped_at_creation: false,
 	});
-	let views = [&luma, &chroma[0], &chroma[1]]
-		.map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
-	let bind_group = converter
-		.device
-		.create_bind_group(&wgpu::BindGroupDescriptor {
-			label: Some("video-yuv"),
-			layout: &converter.layout,
-			entries: &[
-				wgpu::BindGroupEntry {
-					binding: 0,
-					resource: params.as_entire_binding(),
-				},
-				wgpu::BindGroupEntry {
-					binding: 1,
-					resource: wgpu::BindingResource::Sampler(&converter.sampler),
-				},
-				wgpu::BindGroupEntry {
-					binding: 2,
-					resource: wgpu::BindingResource::TextureView(&views[0]),
-				},
-				wgpu::BindGroupEntry {
-					binding: 3,
-					resource: wgpu::BindingResource::TextureView(&views[1]),
-				},
-				wgpu::BindGroupEntry {
-					binding: 4,
-					resource: wgpu::BindingResource::TextureView(&views[2]),
-				},
-			],
-		});
+	let luma_view = luma.create_view(&wgpu::TextureViewDescriptor::default());
+	let (chroma, bind_group) = match kind {
+		PlaneKind::Nv12 => {
+			let chroma = converter.texture(
+				"video-chroma",
+				chroma_size,
+				wgpu::TextureFormat::Rg8Unorm,
+				false,
+				1,
+			);
+			let chroma_view = chroma.create_view(&wgpu::TextureViewDescriptor::default());
+			let bind_group = converter
+				.device
+				.create_bind_group(&wgpu::BindGroupDescriptor {
+					label: Some("video-nv12"),
+					layout: &converter.nv12_layout,
+					entries: &[
+						wgpu::BindGroupEntry {
+							binding: 0,
+							resource: params.as_entire_binding(),
+						},
+						wgpu::BindGroupEntry {
+							binding: 1,
+							resource: wgpu::BindingResource::Sampler(&converter.sampler),
+						},
+						wgpu::BindGroupEntry {
+							binding: 2,
+							resource: wgpu::BindingResource::TextureView(&luma_view),
+						},
+						wgpu::BindGroupEntry {
+							binding: 3,
+							resource: wgpu::BindingResource::TextureView(&chroma_view),
+						},
+					],
+				});
+			(PlaneTextures::Nv12 { chroma }, bind_group)
+		}
+		PlaneKind::I420 => {
+			let cb = converter.texture(
+				"video-cb",
+				chroma_size,
+				wgpu::TextureFormat::R8Unorm,
+				false,
+				1,
+			);
+			let cr = converter.texture(
+				"video-cr",
+				chroma_size,
+				wgpu::TextureFormat::R8Unorm,
+				false,
+				1,
+			);
+			let cb_view = cb.create_view(&wgpu::TextureViewDescriptor::default());
+			let cr_view = cr.create_view(&wgpu::TextureViewDescriptor::default());
+			let bind_group = converter
+				.device
+				.create_bind_group(&wgpu::BindGroupDescriptor {
+					label: Some("video-i420"),
+					layout: &converter.i420_layout,
+					entries: &[
+						wgpu::BindGroupEntry {
+							binding: 0,
+							resource: params.as_entire_binding(),
+						},
+						wgpu::BindGroupEntry {
+							binding: 1,
+							resource: wgpu::BindingResource::Sampler(&converter.sampler),
+						},
+						wgpu::BindGroupEntry {
+							binding: 2,
+							resource: wgpu::BindingResource::TextureView(&luma_view),
+						},
+						wgpu::BindGroupEntry {
+							binding: 3,
+							resource: wgpu::BindingResource::TextureView(&cb_view),
+						},
+						wgpu::BindGroupEntry {
+							binding: 4,
+							resource: wgpu::BindingResource::TextureView(&cr_view),
+						},
+					],
+				});
+			(PlaneTextures::I420 { cb, cr }, bind_group)
+		}
+	};
 	Planes {
-		layout,
+		kind,
 		size,
 		luma,
 		chroma,
 		params,
 		last_params: None,
 		bind_group,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn strided_nv12_planes_upload_zero_copy_with_256_byte_alignment() {
+		let stride = platform::video::GPU_ROW_ALIGNMENT;
+		let aligned_stride = platform::video::align_gpu_stride(1920).unwrap();
+		assert_eq!(aligned_stride, 2048);
+
+		// Compact synthetic 6x2 256-byte-strided NV12 frame.
+		let data = vec![0x42_u8; stride * 3];
+		let picture = Picture::from_nv12_strided(
+			6,
+			2,
+			stride,
+			stride,
+			platform::video::Color::WEBRTC,
+			0,
+			data.as_slice(),
+		)
+		.expect("valid 256-byte strided NV12");
+		let upload = PlaneUpload::from_picture(&picture).expect("nv12 upload");
+		assert_eq!(upload.kind, PlaneKind::Nv12);
+		assert_eq!(upload.y_stride, stride as u32);
+		assert_eq!(upload.uv_stride, stride as u32);
+		assert!(upload.is_gpu_aligned());
+		assert_eq!(upload.luma.as_ptr(), data.as_ptr());
+		assert_eq!(upload.luma.len(), stride * 2);
+		assert_eq!(upload.chroma_a.as_ptr(), data[stride * 2..].as_ptr());
+		assert_eq!(upload.chroma_a.len(), stride);
+		assert!(upload.chroma_b.is_none());
+
+		// CPU fallback handles strided NV12 seamlessly without a GPU converter installed.
+		let ctx = egui::Context::default();
+		let mut texture = VideoTexture::default();
+		let sized = texture
+			.upload_with_mips(&ctx, "strided-nv12", picture, false)
+			.expect("cpu fallback accepts strided NV12");
+		assert_eq!(sized.size, egui::vec2(6.0, 2.0));
+
+		// Packed NV12 & I420 classify distinctly and report exact packed strides.
+		let i420_data = vec![128_u8; Layout::I420.len(6, 2).unwrap()];
+		let i420 = Picture {
+			width: 6,
+			height: 2,
+			layout: Layout::I420,
+			color: platform::video::Color::WEBRTC,
+			rotation: 0,
+			data: i420_data.as_slice(),
+		};
+		let i420_upload = PlaneUpload::from_picture(&i420).expect("i420 upload");
+		assert_eq!(i420_upload.kind, PlaneKind::I420);
+		assert_eq!((i420_upload.y_stride, i420_upload.uv_stride), (6, 3));
+		assert!(!i420_upload.is_gpu_aligned());
+		assert_eq!(i420_upload.chroma_a.len(), 3);
+		assert_eq!(i420_upload.chroma_b.unwrap().len(), 3);
+
+		// Conditional mipmap count drops to 1 for fullscreen / non-mipped uploads.
+		assert_eq!(output_mip_count((1920, 1080), false), 1);
+		assert_eq!(output_mip_count((1920, 1080), true), MAX_VIDEO_MIPS);
 	}
 }

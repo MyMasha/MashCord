@@ -4,10 +4,15 @@
 //! paths deliver the same NV12 pictures, cropped here and converted to RGB by the renderer.
 #![allow(unsafe_code)]
 
+use std::sync::Arc;
+
 use super::{
-	Color, INVALID, Layout, Picture, UNSUPPORTED,
-	media_foundation::{Runtime, dxgi_manager},
-	picture::pack_plane,
+	BufferPool, Color, GPU_ROW_ALIGNMENT, INVALID, Layout, Picture, UNSUPPORTED, align_gpu_stride,
+	media_foundation::{
+		Runtime, SharedD3d11, color_from_media_type, invalidate_shared_d3d11, is_device_lost,
+		shared_dxgi_manager,
+	},
+	picture::{pack_plane, pack_plane_strided},
 };
 pub use super::{LiveFrame as Frame, LiveSink as Sink, MAX_ACCESS_UNIT};
 use windows::{
@@ -15,15 +20,14 @@ use windows::{
 		Graphics::{
 			Direct3D11::{
 				D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-				D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext,
-				ID3D11Texture2D,
+				D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11DeviceContext, ID3D11Texture2D,
 			},
 			Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
 		},
 		Media::MediaFoundation::*,
 		System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
 	},
-	core::Interface,
+	core::{IUnknown, Interface},
 };
 
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -39,17 +43,19 @@ struct StagingSurface {
 // Field order: COM objects release before the runtime shuts down.
 pub struct H264Decoder {
 	transform: IMFTransform,
+	input_sample: Option<(u32, IMFSample, IMFMediaBuffer)>,
 	own_output: Option<(u32, IMFSample)>,
 	staging: Option<StagingSurface>,
 	context: Option<ID3D11DeviceContext>,
-	_manager: Option<IMFDXGIDeviceManager>,
-	device: Option<ID3D11Device>,
+	shared_d3d: Option<Arc<SharedD3d11>>,
 	_runtime: Runtime,
+	pool: BufferPool,
 	sink: super::TimedLiveSink,
 	pictures: i64,
 	decoded_pictures: u64,
 	output: Option<OutputFormat>,
 	provides_samples: bool,
+	staging_failed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -59,31 +65,53 @@ struct OutputFormat {
 	stride: u32,
 	crop: (u32, u32, u32, u32),
 	color: Color,
+	output_buffer_size: u32,
 }
 
 impl H264Decoder {
 	pub fn new(sink: Sink) -> Result<Self, &'static str> {
-		Self::new_timed(Box::new(move |frame, _| sink(frame)))
+		Self::with_pool(sink, BufferPool::default())
 	}
+
+	/// Creates a decoder that allocates decoded pictures from `pool`.
+	pub fn with_pool(sink: Sink, pool: BufferPool) -> Result<Self, &'static str> {
+		Self::new_timed_with_pool(Box::new(move |frame, _| sink(frame)), pool)
+	}
+
 	pub fn new_timed(sink: super::TimedLiveSink) -> Result<Self, &'static str> {
+		Self::new_timed_with_pool(sink, BufferPool::default())
+	}
+
+	/// Creates a timed decoder that allocates decoded pictures from `pool`.
+	pub fn new_timed_with_pool(
+		sink: super::TimedLiveSink,
+		pool: BufferPool,
+	) -> Result<Self, &'static str> {
 		let runtime = Runtime::open()?;
 		let opened = open_transform(true)?;
 		let mut decoder = Self {
 			transform: opened.transform,
+			input_sample: None,
 			own_output: None,
 			staging: None,
 			context: opened.context,
-			_manager: opened.manager,
-			device: opened.device,
+			shared_d3d: opened.shared_d3d,
 			_runtime: runtime,
+			pool,
 			sink,
 			pictures: 0,
 			decoded_pictures: 0,
 			output: None,
 			provides_samples: false,
+			staging_failed: false,
 		};
 		decoder.start_transform()?;
 		Ok(decoder)
+	}
+
+	/// Returns the bounded buffer pool used for decoded pictures.
+	pub fn pool(&self) -> &BufferPool {
+		&self.pool
 	}
 
 	fn start_transform(&mut self) -> Result<(), &'static str> {
@@ -103,16 +131,16 @@ impl H264Decoder {
 	/// Recreates the Media Foundation transform in multi-threaded SIMD software mode without DXVA.
 	/// This stays 4-6x faster than falling all the way back to single-threaded `openh264`.
 	fn switch_to_software_mft(&mut self) -> Result<(), &'static str> {
+		self.input_sample = None;
 		self.own_output = None;
 		self.staging = None;
 		self.context = None;
-		self._manager = None;
-		self.device = None;
+		self.shared_d3d = None;
+		self.staging_failed = false;
 		let opened = open_transform(false)?;
 		self.transform = opened.transform;
-		self.device = opened.device;
+		self.shared_d3d = opened.shared_d3d;
 		self.context = opened.context;
-		self._manager = opened.manager;
 		self.output = None;
 		self.provides_samples = false;
 		self.start_transform()
@@ -126,12 +154,65 @@ impl H264Decoder {
 		let result = self.decode_timed_inner(access_unit, tag);
 		if result.is_err()
 			&& self.decoded_pictures == 0
-			&& self.device.is_some()
+			&& self.shared_d3d.is_some()
 			&& self.switch_to_software_mft().is_ok()
 		{
 			return self.decode_timed_inner(access_unit, tag);
 		}
 		result
+	}
+
+	fn check_device_loss(&self, code: windows::core::HRESULT) {
+		if let Some(shared) = &self.shared_d3d {
+			// SAFETY: `shared.device` is alive while `shared` is held.
+			if is_device_lost(code) || unsafe { shared.device.GetDeviceRemovedReason() }.is_err() {
+				invalidate_shared_d3d11(shared);
+			}
+		}
+	}
+
+	/// Reuses the cached input `IMFSample` + `IMFMediaBuffer` when exclusively owned (not retained
+	/// by the MFT), growing capacity only when `length` exceeds current capacity.
+	///
+	/// # Safety
+	/// Must run on the owning decoder thread with Media Foundation initialized.
+	unsafe fn acquire_input_sample(
+		&mut self,
+		length: u32,
+	) -> Result<(IMFSample, IMFMediaBuffer), &'static str> {
+		// SAFETY: All MF/COM calls run on the owning decoder thread with bounded lengths.
+		unsafe {
+			if let Some((cap, sample, buffer)) = self.input_sample.as_mut() {
+				let sample_unshared = has_com_refcount(&*sample, 1);
+				let buffer_unshared = has_com_refcount(&*buffer, 2);
+				if sample_unshared && buffer_unshared {
+					if *cap < length {
+						let new_cap = length
+							.max(cap.saturating_mul(2))
+							.min(MAX_ACCESS_UNIT as u32);
+						let new_buffer = MFCreateMemoryBuffer(new_cap).map_err(|_| INVALID)?;
+						if sample.RemoveAllBuffers().is_err()
+							|| sample.AddBuffer(&new_buffer).is_err()
+						{
+							self.input_sample = None;
+							return Err(INVALID);
+						}
+						*cap = new_cap;
+						*buffer = new_buffer;
+					}
+					return Ok((sample.clone(), buffer.clone()));
+				}
+			}
+			let alloc_cap = length
+				.next_multiple_of(4096)
+				.min(MAX_ACCESS_UNIT as u32)
+				.max(length);
+			let buffer = MFCreateMemoryBuffer(alloc_cap).map_err(|_| INVALID)?;
+			let sample = MFCreateSample().map_err(|_| INVALID)?;
+			sample.AddBuffer(&buffer).map_err(|_| INVALID)?;
+			self.input_sample = Some((alloc_cap, sample.clone(), buffer.clone()));
+			Ok((sample, buffer))
+		}
 	}
 
 	fn decode_timed_inner(&mut self, access_unit: &[u8], tag: u64) -> Result<(), &'static str> {
@@ -144,7 +225,7 @@ impl H264Decoder {
 		// SAFETY: Buffer length is validated before the copy; Lock is balanced by Unlock.
 		unsafe {
 			let length = u32::try_from(access_unit.len()).map_err(|_| INVALID)?;
-			let buffer = MFCreateMemoryBuffer(length).map_err(|_| INVALID)?;
+			let (sample, buffer) = self.acquire_input_sample(length)?;
 			let mut data = std::ptr::null_mut();
 			let mut capacity = 0;
 			buffer
@@ -157,8 +238,6 @@ impl H264Decoder {
 			std::ptr::copy_nonoverlapping(access_unit.as_ptr(), data, access_unit.len());
 			buffer.Unlock().map_err(|_| INVALID)?;
 			buffer.SetCurrentLength(length).map_err(|_| INVALID)?;
-			let sample = MFCreateSample().map_err(|_| INVALID)?;
-			sample.AddBuffer(&buffer).map_err(|_| INVALID)?;
 			self.pictures += 1;
 			sample
 				.SetSampleTime(tag as i64 * 10_000)
@@ -170,11 +249,15 @@ impl H264Decoder {
 				Ok(()) => {}
 				Err(error) if error.code() == MF_E_NOTACCEPTING => {
 					self.drain()?;
-					self.transform
-						.ProcessInput(0, &sample, 0)
-						.map_err(|_| INVALID)?;
+					if let Err(retry) = self.transform.ProcessInput(0, &sample, 0) {
+						self.check_device_loss(retry.code());
+						return Err(INVALID);
+					}
 				}
-				Err(_) => return Err(INVALID),
+				Err(error) => {
+					self.check_device_loss(error.code());
+					return Err(INVALID);
+				}
 			}
 		}
 		self.drain()
@@ -243,25 +326,7 @@ impl H264Decoder {
 			if output_bytes.is_none_or(|bytes| bytes > MAX_OUTPUT_BYTES) {
 				return Err(INVALID);
 			}
-			let full_range = current
-				.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
-				.ok()
-				.is_some_and(|range| range == MFNominalRange_0_255.0 as u32);
-			let color = match current.GetUINT32(&MF_MT_YUV_MATRIX).ok() {
-				Some(v) if v == MFVideoTransferMatrix_BT709.0 as u32 => Color {
-					matrix: super::Matrix::Bt709,
-					full_range,
-				},
-				Some(v) if v == MFVideoTransferMatrix_BT601.0 as u32 => Color {
-					matrix: super::Matrix::Bt601,
-					full_range,
-				},
-				Some(v) if v == MFVideoTransferMatrix_SMPTE240M.0 as u32 => Color {
-					matrix: super::Matrix::Smpte240m,
-					full_range,
-				},
-				_ => Color::untagged(crop.3, full_range),
-			};
+			let color = color_from_media_type(&current, None, crop.3);
 			let info = self
 				.transform
 				.GetOutputStreamInfo(0)
@@ -270,13 +335,18 @@ impl H264Decoder {
 				& (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
 					| MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
 				!= 0;
+			if !self.provides_samples && info.cbSize as usize > MAX_OUTPUT_BYTES {
+				return Err(INVALID);
+			}
 			self.own_output = None;
+			self.staging_failed = false;
 			self.output = Some(OutputFormat {
 				width,
 				height,
 				stride,
 				crop,
 				color,
+				output_buffer_size: info.cbSize,
 			});
 			Ok(())
 		}
@@ -292,17 +362,11 @@ impl H264Decoder {
 				let own = if self.provides_samples {
 					None
 				} else {
-					let info = self
-						.transform
-						.GetOutputStreamInfo(0)
-						.map_err(|_| UNSUPPORTED)?;
-					if info.cbSize as usize > MAX_OUTPUT_BYTES {
-						return Err(INVALID);
-					}
+					let required = format.output_buffer_size;
 					let reuse = self
 						.own_output
 						.as_ref()
-						.filter(|(cap, _)| *cap >= info.cbSize)
+						.filter(|(cap, _)| *cap >= required)
 						.map(|(_, sample)| sample.clone());
 					let sample = match reuse {
 						Some(sample) => {
@@ -312,10 +376,10 @@ impl H264Decoder {
 							sample
 						}
 						None => {
-							let buffer = MFCreateMemoryBuffer(info.cbSize).map_err(|_| INVALID)?;
+							let buffer = MFCreateMemoryBuffer(required).map_err(|_| INVALID)?;
 							let sample = MFCreateSample().map_err(|_| INVALID)?;
 							sample.AddBuffer(&buffer).map_err(|_| INVALID)?;
-							self.own_output = Some((info.cbSize, sample.clone()));
+							self.own_output = Some((required, sample.clone()));
 							sample
 						}
 					};
@@ -340,7 +404,10 @@ impl H264Decoder {
 						self.negotiate_output()?;
 						continue;
 					}
-					Err(_) => return Err(INVALID),
+					Err(error) => {
+						self.check_device_loss(error.code());
+						return Err(INVALID);
+					}
 				}
 			};
 			let Some(sample) = sample else {
@@ -348,9 +415,10 @@ impl H264Decoder {
 			};
 			let frame = match self.crop_dxgi_sample(&sample, format) {
 				Some(Ok(frame)) => frame,
-				Some(Err(_)) | None => crop_sample(&sample, format)?,
+				Some(Err(_)) | None => crop_sample(&sample, format, &self.pool)?,
 			};
 			self.decoded_pictures = self.decoded_pictures.saturating_add(1);
+			// SAFETY: Reading timestamp attribute from a valid output sample.
 			let tag = unsafe { sample.GetSampleTime() }.map_err(|_| INVALID)?;
 			(self.sink)(frame, u64::try_from(tag).map_err(|_| INVALID)? / 10_000);
 		}
@@ -365,7 +433,10 @@ impl H264Decoder {
 		sample: &IMFSample,
 		format: OutputFormat,
 	) -> Option<Result<Frame, &'static str>> {
-		let (device, context) = (self.device.as_ref()?, self.context.as_ref()?);
+		if self.staging_failed {
+			return None;
+		}
+		let (shared, context) = (self.shared_d3d.as_ref()?, self.context.as_ref()?);
 		// SAFETY: All COM/D3D11 interfaces belong to this single decoder thread; Map is always
 		// paired with Unmap before returning, and the mapped slice bounds are checked against
 		// `MAX_OUTPUT_BYTES` and `format` dimensions.
@@ -408,10 +479,16 @@ impl H264Decoder {
 					MiscFlags: 0,
 				};
 				let mut texture = None;
-				if device
-					.CreateTexture2D(&staging_desc, None, Some(&mut texture))
-					.is_err()
+				if let Err(err) =
+					shared
+						.device
+						.CreateTexture2D(&staging_desc, None, Some(&mut texture))
 				{
+					if is_device_lost(err.code()) || shared.device.GetDeviceRemovedReason().is_err()
+					{
+						invalidate_shared_d3d11(shared);
+					}
+					self.staging_failed = true;
 					return None;
 				}
 				self.staging = Some(StagingSurface {
@@ -423,10 +500,11 @@ impl H264Decoder {
 			let staging = self.staging.as_ref()?;
 			context.CopySubresourceRegion(&staging.texture, 0, 0, 0, 0, &source, subresource, None);
 			let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-			if context
-				.Map(&staging.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-				.is_err()
+			if let Err(err) = context.Map(&staging.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
 			{
+				if is_device_lost(err.code()) || shared.device.GetDeviceRemovedReason().is_err() {
+					invalidate_shared_d3d11(shared);
+				}
 				return None;
 			}
 			let stride = mapped.RowPitch;
@@ -450,8 +528,9 @@ impl H264Decoder {
 					stride,
 					crop: format.crop,
 					color: format.color,
+					output_buffer_size: format.output_buffer_size,
 				};
-				crop_nv12(slice, mapped_format)
+				crop_nv12_with_pool(slice, mapped_format, &self.pool, true)
 			};
 			context.Unmap(&staging.texture, 0);
 			Some(result)
@@ -459,11 +538,25 @@ impl H264Decoder {
 	}
 }
 
+/// Checks whether a live COM object currently has exactly `expected` references.
+///
+/// # Safety
+/// `object` must refer to a valid, live COM interface implementing `IUnknown`.
+unsafe fn has_com_refcount<T: Interface>(object: &T, expected: u32) -> bool {
+	// SAFETY: Every COM `Interface` derives from `IUnknown`. `ManuallyDrop` borrows the raw
+	// pointer without taking ownership, and pairing `AddRef` immediately with `Release` leaves
+	// the reference count unchanged while returning the post-release count.
+	unsafe {
+		let borrowed = std::mem::ManuallyDrop::new(IUnknown::from_raw(object.as_raw()));
+		let _ = (Interface::vtable(&*borrowed).AddRef)(borrowed.as_raw());
+		(Interface::vtable(&*borrowed).Release)(borrowed.as_raw()) == expected
+	}
+}
+
 struct OpenedTransform {
 	transform: IMFTransform,
-	device: Option<ID3D11Device>,
+	shared_d3d: Option<Arc<SharedD3d11>>,
 	context: Option<ID3D11DeviceContext>,
-	manager: Option<IMFDXGIDeviceManager>,
 }
 
 fn open_transform(prefer_hardware: bool) -> Result<OpenedTransform, &'static str> {
@@ -475,12 +568,14 @@ fn open_transform(prefer_hardware: bool) -> Result<OpenedTransform, &'static str
 		if let Ok(attributes) = transform.GetAttributes() {
 			let _ = attributes.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
 		}
-		let (device, manager) = if prefer_hardware {
+		let shared_d3d = if prefer_hardware {
 			hardware(&transform)
 		} else {
-			(None, None)
+			None
 		};
-		let context = device.as_ref().and_then(|d| d.GetImmediateContext().ok());
+		let context = shared_d3d
+			.as_ref()
+			.and_then(|shared| shared.device.GetImmediateContext().ok());
 		let input = MFCreateMediaType().map_err(|_| UNSUPPORTED)?;
 		input
 			.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -493,42 +588,46 @@ fn open_transform(prefer_hardware: bool) -> Result<OpenedTransform, &'static str
 			.map_err(|_| UNSUPPORTED)?;
 		Ok(OpenedTransform {
 			transform,
-			device,
+			shared_d3d,
 			context,
-			manager,
 		})
 	}
 }
 
-/// Try to enable DXVA: a D3D11 video device shared with the transform. Any failure leaves
+/// Try to enable DXVA: a shared D3D11 video device bound to the transform. Any failure leaves
 /// the decoder in software mode.
-unsafe fn hardware(
-	transform: &IMFTransform,
-) -> (Option<ID3D11Device>, Option<IMFDXGIDeviceManager>) {
+unsafe fn hardware(transform: &IMFTransform) -> Option<Arc<SharedD3d11>> {
+	// SAFETY: Called on a thread with COM/MF initialized; `MFT_MESSAGE_SET_D3D_MANAGER` receives
+	// the live `IMFDXGIDeviceManager` raw pointer retained by the returned `Arc<SharedD3d11>`.
 	unsafe {
 		let aware = transform
 			.GetAttributes()
 			.and_then(|attributes| attributes.GetUINT32(&MF_SA_D3D11_AWARE))
 			.unwrap_or(0);
 		if aware == 0 {
-			return (None, None);
+			return None;
 		}
-		let Some((device, manager)) = dxgi_manager() else {
-			return (None, None);
-		};
-		if transform
-			.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
-			.is_err()
-		{
-			return (None, None);
+		let shared = shared_dxgi_manager()?;
+		if let Err(err) = transform.ProcessMessage(
+			MFT_MESSAGE_SET_D3D_MANAGER,
+			shared.manager.as_raw() as usize,
+		) {
+			if is_device_lost(err.code()) || shared.device.GetDeviceRemovedReason().is_err() {
+				invalidate_shared_d3d11(&shared);
+			}
+			return None;
 		}
-		(Some(device), Some(manager))
+		Some(shared)
 	}
 }
 
-/// Locks the sample's contiguous buffer and crops directly into the output `Frame`, avoiding
+/// Locks the sample's contiguous buffer and crops directly into a pooled `Frame`, avoiding
 /// an intermediate multi-megabyte allocation and copy per decoded picture.
-fn crop_sample(sample: &IMFSample, format: OutputFormat) -> Result<Frame, &'static str> {
+fn crop_sample(
+	sample: &IMFSample,
+	format: OutputFormat,
+	pool: &BufferPool,
+) -> Result<Frame, &'static str> {
 	// SAFETY: Native length is checked before borrowing; Lock's pointer is borrowed only
 	// until Unlock and the slice length is validated against the reported capacity. For DXGI
 	// buffers Media Foundation performs the GPU read-back inside Lock.
@@ -550,16 +649,30 @@ fn crop_sample(sample: &IMFSample, format: OutputFormat) -> Result<Frame, &'stat
 			Err(INVALID)
 		} else {
 			let slice = std::slice::from_raw_parts(data, length as usize);
-			crop_nv12(slice, format)
+			crop_nv12_with_pool(slice, format, pool, true)
 		};
 		buffer.Unlock().map_err(|_| INVALID)?;
 		result
 	}
 }
 
-/// Crop one strided NV12 picture to its display aperture as tightly packed NV12. The
-/// colour stays limited-range BT.601, the WebRTC default.
+#[cfg(test)]
 fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> {
+	crop_nv12_with_pool(bytes, format, &BufferPool::default(), true)
+}
+
+/// Crop one strided NV12 picture to its display aperture into a buffer from `pool`.
+///
+/// When `align_for_gpu` is true and the active row width is at least [`GPU_ROW_ALIGNMENT`] (256
+/// bytes), rows are stored at a 256-byte-aligned stride so wgpu can upload directly without
+/// stripping and re-padding every row (and a single memcpy suffices when the source DXVA staging
+/// pitch already matches the aligned stride).
+fn crop_nv12_with_pool(
+	bytes: &[u8],
+	format: OutputFormat,
+	pool: &BufferPool,
+	align_for_gpu: bool,
+) -> Result<Frame, &'static str> {
 	let (stride, height) = (format.stride as usize, format.height as usize);
 	let (x0, y0, width, out_height) = (
 		format.crop.0 as usize,
@@ -567,10 +680,14 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 		format.crop.2 as usize,
 		format.crop.3 as usize,
 	);
-	let luma_len = stride * height;
-	if x0 + width > format.width as usize
-		|| y0 + out_height > height
-		|| bytes.len() < luma_len + stride * height.div_ceil(2)
+	let luma_len = stride.checked_mul(height).ok_or(INVALID)?;
+	let chroma_len = stride.checked_mul(height.div_ceil(2)).ok_or(INVALID)?;
+	let min_bytes = luma_len.checked_add(chroma_len).ok_or(INVALID)?;
+	if x0
+		.checked_add(width)
+		.is_none_or(|end| end > format.width as usize)
+		|| y0.checked_add(out_height).is_none_or(|end| end > height)
+		|| bytes.len() < min_bytes
 	{
 		return Err(INVALID);
 	}
@@ -579,7 +696,7 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 		// H.264 4:2:0 crops in two-sample units, so decoders should not report this. Packed
 		// NV12 cannot start between chroma pairs: convert the enclosing even aperture on the
 		// CPU and trim the extra leading column/row instead of misaligning chroma.
-		let aligned = crop_nv12(
+		let aligned = crop_nv12_with_pool(
 			bytes,
 			OutputFormat {
 				crop: (
@@ -590,9 +707,12 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 				),
 				..format
 			},
+			pool,
+			false,
 		)?;
 		let (aligned_width, _, rgba) = aligned.to_rgba().ok_or(INVALID)?;
-		let mut data = Vec::with_capacity(width * out_height * 4);
+		pool.recycle(aligned.data);
+		let mut data = pool.take(width * out_height * 4);
 		for row in rgba.chunks_exact(aligned_width as usize * 4).skip(odd_y) {
 			data.extend_from_slice(&row[odd_x * 4..]);
 		}
@@ -607,11 +727,64 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 		return picture.is_valid().then_some(picture).ok_or(INVALID);
 	}
 	let (luma, chroma) = bytes.split_at(luma_len);
+	let uv_row_bytes = width.div_ceil(2) * 2;
+	let out_chroma_h = out_height.div_ceil(2);
+	let (chroma_x, chroma_y) = (x0, y0 / 2);
+
+	if align_for_gpu && width.max(uv_row_bytes) >= GPU_ROW_ALIGNMENT {
+		let dst_stride = align_gpu_stride(width.max(uv_row_bytes)).ok_or(INVALID)?;
+		let total_rows = out_height.checked_add(out_chroma_h).ok_or(INVALID)?;
+		if let Some(strided_len) = dst_stride
+			.checked_mul(total_rows)
+			.filter(|len| *len <= MAX_OUTPUT_BYTES)
+		{
+			let mut data = pool.take(strided_len);
+			if x0 == 0 && y0 == 0 && out_height == height && stride == dst_stride {
+				// Full-surface DXVA pitch matches 256-byte GPU stride: one contiguous memcpy.
+				data.extend_from_slice(&bytes[..strided_len]);
+			} else if x0 == 0 && stride == dst_stride {
+				// Macroblock-height crop (e.g. 1088 -> 1080) with matching 256-byte pitch:
+				// two contiguous plane memcpys, zero row-by-row loop.
+				data.extend_from_slice(&luma[y0 * stride..][..out_height * stride]);
+				data.extend_from_slice(&chroma[chroma_y * stride..][..out_chroma_h * stride]);
+			} else {
+				pack_plane_strided(
+					&mut data,
+					&luma[y0 * stride + x0..],
+					stride,
+					dst_stride,
+					width,
+					out_height,
+				)
+				.and_then(|()| {
+					pack_plane_strided(
+						&mut data,
+						&chroma[chroma_y * stride + chroma_x..],
+						stride,
+						dst_stride,
+						uv_row_bytes,
+						out_chroma_h,
+					)
+				})
+				.ok_or(INVALID)?;
+			}
+			return Picture::from_nv12_strided(
+				format.crop.2,
+				format.crop.3,
+				dst_stride,
+				dst_stride,
+				format.color,
+				0,
+				data,
+			)
+			.ok_or(INVALID);
+		}
+	}
+
 	let len = Layout::Nv12
 		.len(format.crop.2, format.crop.3)
 		.ok_or(INVALID)?;
-	let mut data = Vec::with_capacity(len);
-	let (chroma_x, chroma_y) = (x0, y0 / 2);
+	let mut data = pool.take(len);
 	pack_plane(
 		&mut data,
 		&luma[y0 * stride + x0..],
@@ -624,8 +797,8 @@ fn crop_nv12(bytes: &[u8], format: OutputFormat) -> Result<Frame, &'static str> 
 			&mut data,
 			&chroma[chroma_y * stride + chroma_x..],
 			stride,
-			width.div_ceil(2) * 2,
-			out_height.div_ceil(2),
+			uv_row_bytes,
+			out_chroma_h,
 		)
 	})
 	.ok_or(INVALID)?;
@@ -651,6 +824,7 @@ mod tests {
 			stride: 4,
 			crop: (0, 0, 2, 2),
 			color: Color::WEBRTC,
+			output_buffer_size: 0,
 		};
 		let mut bytes = vec![235u8; 8];
 		bytes.extend([128u8, 128, 7, 7]);
@@ -692,5 +866,66 @@ mod tests {
 		.unwrap();
 		assert_eq!(&picture.data[..8], &aligned[4..12]);
 		assert_eq!(&picture.data[8..], &aligned[16..24]);
+	}
+
+	#[test]
+	fn dxva_aligned_nv12_preserves_256_byte_stride_and_reuses_pool() {
+		// Simulate a 300x4 visible frame inside a 300x6 macroblock surface with 512-byte DXVA
+		// row pitch (matches 300.next_multiple_of(256) == 512).
+		let stride = 512_usize;
+		let (surface_w, surface_h) = (300_u32, 6_u32);
+		let (crop_w, crop_h) = (300_u32, 4_u32);
+		let mut surface =
+			vec![0xCC_u8; stride * (surface_h as usize + surface_h.div_ceil(2) as usize)];
+		for y in 0..crop_h as usize {
+			for x in 0..crop_w as usize {
+				surface[y * stride + x] = 16 + ((x + y * 17) % 219) as u8;
+			}
+		}
+		let uv_base = stride * surface_h as usize;
+		for y in 0..crop_h.div_ceil(2) as usize {
+			for x in 0..(crop_w as usize / 2) {
+				surface[uv_base + y * stride + x * 2] = 90 + ((x + y * 5) % 100) as u8;
+				surface[uv_base + y * stride + x * 2 + 1] = 140 + ((x * 3 + y) % 90) as u8;
+			}
+		}
+		let format = OutputFormat {
+			width: surface_w,
+			height: surface_h,
+			stride: stride as u32,
+			crop: (0, 0, crop_w, crop_h),
+			color: Color::WEBRTC,
+			output_buffer_size: 0,
+		};
+		let pool = BufferPool::new(4, 1024 * 1024);
+		let first = crop_nv12_with_pool(&surface, format, &pool, true).unwrap();
+		assert_eq!(first.y_stride(), 512);
+		assert_eq!(first.uv_stride(), 512);
+		assert!(matches!(
+			first.layout,
+			Layout::Nv12Strided {
+				y_stride: 512,
+				uv_stride: 512
+			}
+		));
+		let packed = crop_nv12_with_pool(&surface, format, &pool, false).unwrap();
+		assert_eq!(packed.layout, Layout::Nv12);
+		assert_eq!(first.to_rgba(), packed.to_rgba());
+
+		// Recycling the strided frame lets the next decode reuse the exact heap allocation.
+		let ptr = first.data.as_ptr();
+		pool.recycle(first.data);
+		let second = crop_nv12_with_pool(&surface, format, &pool, true).unwrap();
+		assert_eq!(second.data.as_ptr(), ptr);
+		assert_eq!(second.to_rgba(), packed.to_rgba());
+	}
+
+	#[test]
+	fn hardware_decoders_share_single_d3d11_device() {
+		let first = H264Decoder::new(Box::new(|_| {})).unwrap();
+		let second = H264Decoder::new(Box::new(|_| {})).unwrap();
+		if let (Some(a), Some(b)) = (&first.shared_d3d, &second.shared_d3d) {
+			assert!(Arc::ptr_eq(a, b));
+		}
 	}
 }

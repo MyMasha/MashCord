@@ -1,7 +1,12 @@
 //! Transport-wide arrival feedback (WebRTC RTPFB/FMT=15). No bandwidth estimate:
 //! report only authenticated extension-5 sequence numbers and observed arrival times.
-use std::{collections::VecDeque, time::Instant};
+use std::{
+	collections::VecDeque,
+	time::{Duration, Instant},
+};
 
+/// Standard WebRTC TWCC feedback cadence (50 ms) for tighter SFU bandwidth estimation.
+pub(crate) const FEEDBACK_INTERVAL: Duration = Duration::from_millis(50);
 const HISTORY: usize = 2048;
 const REPORT: usize = 256;
 const AGE_TICKS: i64 = 4000; // One second, in 250 us units.
@@ -92,8 +97,11 @@ impl TransportFeedback {
 		for (index, arrival) in self.arrivals.iter().take(limit).enumerate() {
 			let Some(at) = arrival else {
 				// Hold unsettled trailing gaps until the reorder grace expires so out-of-order
-				// packets crossing a 100 ms report boundary are not falsely reported as lost.
-				if !force_flush
+				// packets crossing a report boundary (or at the tail of a >256-packet keyframe
+				// burst) are not falsely reported as lost. When the buffer is full and nothing
+				// has been emitted yet (`received == 0`), allow advancing past a leading gap so
+				// the feedback queue never stalls.
+				if (!force_flush || received > 0)
 					&& let Some(&next_arrival) =
 						self.arrivals.iter().skip(index + 1).flatten().next()
 					&& now_ticks.saturating_sub(next_arrival) < REORDER_GRACE_TICKS
@@ -267,5 +275,25 @@ mod tests {
 		assert_eq!((first.received, first.missing), (1, 0));
 		let second = feedback.report(9, at).unwrap();
 		assert!(second.received >= 2);
+
+		// A >256-packet keyframe burst must still honor reorder grace for a fresh trailing gap
+		// instead of falsely reporting in-flight out-of-order packets as lost.
+		let mut burst = TransportFeedback::new(start);
+		let burst_at = start + Duration::from_millis(500);
+		for seq in 0u16..270 {
+			if seq == 250 {
+				continue;
+			}
+			burst.receive(seq, burst_at);
+		}
+		let first = burst
+			.report(9, burst_at + Duration::from_millis(5))
+			.unwrap();
+		assert_eq!((first.received, first.missing), (250, 0));
+		burst.receive(250, burst_at + Duration::from_millis(10));
+		let rest = burst
+			.report(9, burst_at + Duration::from_millis(15))
+			.unwrap();
+		assert_eq!((rest.received, rest.missing), (20, 0));
 	}
 }

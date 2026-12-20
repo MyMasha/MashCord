@@ -60,24 +60,33 @@ pub(crate) fn main() {
 		[0.0; 960]
 	);
 
+	let now = std::time::Instant::now();
 	let mut video = video_receive::Receivers::default();
 	video.announce(1, 100).unwrap();
 	video.announce_rtx(100, 200).unwrap();
 	assert!(
 		video
-			.push(100, 65534, 9000, false, &[0x7c, 0x85, 1])
+			.push_at(100, 65534, 9000, false, &[0x7c, 0x85, 1], now)
 			.is_none()
 	);
-	assert!(video.push(100, 0, 9000, true, &[0x7c, 0x45, 3]).is_none());
-	let mut repaired = vec![0xff, 0xff, 0x7c, 0x05, 2];
-	assert!(video.restore_rtx(201, &mut repaired).is_none());
-	let (ssrc, seq) = video.restore_rtx(200, &mut repaired).unwrap();
-	let (user, frame) = video.push(ssrc, seq, 9000, false, &repaired).unwrap();
+	assert!(
+		video
+			.push_at(100, 0, 9000, true, &[0x7c, 0x45, 3], now)
+			.is_none()
+	);
+	let repaired = [0xff, 0xff, 0x7c, 0x05, 2];
+	assert!(video.restore_rtx_slice(201, &repaired).is_none());
+	let (ssrc, seq, payload) = video.restore_rtx_slice(200, &repaired).unwrap();
+	let (user, frame) = video.push_at(ssrc, seq, 9000, false, payload, now).unwrap();
 	assert_eq!((user, frame), (1, vec![0, 0, 0, 1, 0x65, 1, 2, 3]));
-	assert!(video.push(100, 65535, 9000, false, &repaired).is_none());
+	assert!(
+		video
+			.push_at(100, 65535, 9000, false, payload, now)
+			.is_none()
+	);
 	assert_eq!(video.take_stats().incomplete, 0);
 	video.remove(1);
-	assert!(video.restore_rtx(200, &mut repaired).is_none());
+	assert!(video.restore_rtx_slice(200, &repaired).is_none());
 
 	// Stream snapshots retire old SSRC/RTX state without resetting an unchanged picture.
 	video.announce(1, 100).unwrap();
@@ -85,26 +94,34 @@ pub(crate) fn main() {
 	video.announce(1, 110).unwrap();
 	video.announce_rtx(110, 210).unwrap();
 	video.announce(2, 300).unwrap();
-	assert!(video.push(110, 1, 90, false, &[0x7c, 0x85, 1]).is_none());
+	assert!(
+		video
+			.push_at(110, 1, 90, false, &[0x7c, 0x85, 1], now)
+			.is_none()
+	);
 	video.retain_user_sources(1, &[110]);
-	assert!(video.restore_rtx(200, &mut repaired).is_none());
+	assert!(video.restore_rtx_slice(200, &repaired).is_none());
 	assert_eq!(
 		video.keyframe_requests().collect::<Vec<_>>(),
 		vec![110, 300]
 	);
 	assert_eq!(
-		video.push(110, 2, 90, true, &[0x7c, 0x45, 2]),
+		video.push_at(110, 2, 90, true, &[0x7c, 0x45, 2], now),
 		Some((1, vec![0, 0, 0, 1, 0x65, 1, 2]))
 	);
 	let mut previous = 110;
 	for ssrc in 1000..1100 {
 		video.retain_user_sources(1, &[ssrc]);
 		video.announce(1, ssrc).unwrap();
-		assert!(video.push(previous, 3, 180, true, &[0x65, 3]).is_none());
+		assert!(
+			video
+				.push_at(previous, 3, 180, true, &[0x65, 3], now)
+				.is_none()
+		);
 		assert_eq!(video.keyframe_requests().count(), 2);
 		previous = ssrc;
 	}
-	assert!(video.push(300, 1, 90, true, &[0x65, 4]).is_some());
+	assert!(video.push_at(300, 1, 90, true, &[0x65, 4], now).is_some());
 	video.retain_user_sources(1, &[]);
 	assert_eq!(video.keyframe_requests().collect::<Vec<_>>(), vec![300]);
 

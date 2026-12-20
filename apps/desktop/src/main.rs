@@ -1021,6 +1021,8 @@ struct Desktop {
 	/// messages the timeline never loaded.
 	audio_in_timeline: bool,
 	video: video::Video,
+	/// Cached playing state of the inline attachment video for `&self` checks (e.g. `clear_color`).
+	inline_video_playing: bool,
 	/// Synthetic stream/camera textures the demo view borrows by id.
 	_demo_textures: Vec<egui::TextureHandle>,
 	/// Offline fixture flags start (and optionally pause) the demo attachment without input.
@@ -2604,6 +2606,7 @@ impl Desktop {
 			audio: audio::Audio::default(),
 			audio_in_timeline: false,
 			video: video::Video::default(),
+			inline_video_playing: false,
 			_demo_textures: demo_textures,
 			demo_video_autoplay: if std::env::args().any(|arg| arg == "--demo-video-paused") {
 				Some(true)
@@ -6317,15 +6320,22 @@ impl Desktop {
 			radius,
 		));
 	}
-	/// Whether live video (watching a stream, sharing screen, or camera) is actively presenting.
-	/// On Windows, real-time DWM Acrylic blur (`BackdropType::TransientWindow`) over a 30-60 FPS
-	/// DirectComposition swapchain forces full-screen Gaussian re-blurring behind MashCord every
-	/// frame and starves games and DWM.
+	/// Whether live video (watched streams, screen share, local/remote cameras, camera preview,
+	/// playing inline video, or fullscreen media) is actively presenting. On Windows, real-time
+	/// DWM Acrylic blur (`BackdropType::TransientWindow`) over a 30-60 FPS DirectComposition
+	/// swapchain forces full-screen Gaussian re-blurring behind MashCord every frame and starves
+	/// games and DWM.
 	fn live_video_active(&self) -> bool {
-		self.state.voice.active.as_ref().is_some_and(|call| {
+		let voice_video = self.state.voice.active.as_ref().is_some_and(|call| {
 			call.phase != client_core::voice::Phase::Failed
-				&& (call.watching_any() || self.messaging.screen.sharing || call.camera)
-		})
+				&& (call.watching_any()
+					|| self.messaging.screen.sharing
+					|| call.camera || !self.messaging.voice_remote_video.is_empty())
+		});
+		voice_video
+			|| self.messaging.camera_test_texture.is_some()
+			|| self.inline_video_playing
+			|| self.messaging.is_media_fullscreen()
 	}
 	fn sync_window_effects(&mut self) {
 		if !self.transparency_available {
@@ -6569,9 +6579,7 @@ impl eframe::App for Desktop {
 			self.fixture_only || self.state.demo,
 		);
 		self.messaging.sync_reading_zoom(ctx);
-		gpu_video::begin_batch();
 		self.poll(ctx);
-		gpu_video::flush();
 		#[cfg(feature = "demo")]
 		if self.demo_loading {
 			self.hold_demo_loading();
@@ -6783,6 +6791,7 @@ impl eframe::App for Desktop {
 				self.messaging.audio().stop();
 				self.video.stop();
 				self.messaging.video().stop();
+				self.inline_video_playing = false;
 			}
 			// Minimizing keeps attachment audio playing, like a call does: the output
 			// stream and its decode worker run without a visible window, and restoring
@@ -6791,6 +6800,7 @@ impl eframe::App for Desktop {
 			MediaStop::VideoOnly => {
 				self.video.stop();
 				self.messaging.video().stop();
+				self.inline_video_playing = false;
 			}
 			MediaStop::Nothing => {}
 		}
@@ -6811,7 +6821,11 @@ impl eframe::App for Desktop {
 			self.audio.stop();
 			self.messaging.audio().stop();
 		}
+		// Batch all per-frame GPU video conversions (inline video, remote cameras, and watched
+		// streams) into one shared wgpu CommandEncoder and one queue submission.
+		gpu_video::begin_batch();
 		self.video.poll(self.messaging.video(), ctx);
+		self.inline_video_playing = self.messaging.video().state == ui::VideoState::Playing;
 		let audio = self.audio.poll();
 		let player = self.messaging.audio();
 		player.position = audio.position.as_secs_f64();
@@ -6885,6 +6899,7 @@ impl eframe::App for Desktop {
 		} else {
 			self.voice.stop();
 		}
+		gpu_video::flush();
 		let hold_wake_lock = self.state.auth == AuthState::Authenticated
 			&& !self.fixture_only
 			&& self.state.voice.active.as_ref().is_some_and(|call| {
@@ -6910,7 +6925,8 @@ impl eframe::App for Desktop {
 		if self.state.voice.active.is_some() {
 			// Speaking, notices, remote video, devices, hotkeys and deadlines each wake the UI
 			// themselves; this heartbeat only bounds a missed wake, so a call does not repaint at 20 Hz.
-			ctx.request_repaint_after(std::time::Duration::from_secs(1));
+			let target = self.voice.repaint_viewport(ctx, &self.messaging);
+			ctx.request_repaint_after_for(std::time::Duration::from_secs(1), target);
 		}
 		if self.gsync.swap(false, std::sync::atomic::Ordering::Relaxed) {
 			self.messaging.gsync_detected = true;
@@ -6949,7 +6965,12 @@ impl eframe::App for Desktop {
 				std::mem::take(&mut input.raw.dropped_files),
 			)
 		});
-		ui::design::paint_backdrop(&ctx);
+		if !(self.login.is_none()
+			&& self.state.user.is_some()
+			&& self.messaging.is_media_fullscreen())
+		{
+			ui::design::paint_backdrop(&ctx);
+		}
 		// A history page loading while browsing must not refuse a paste or drop.
 		let upload_allowed = self.state.user.is_some()
 			&& self.state.gateway_connected
@@ -7431,6 +7452,7 @@ impl eframe::App for Desktop {
 					self.fixture_only || self.state.demo,
 				);
 			}
+			self.inline_video_playing = player.state == ui::VideoState::Playing;
 			// Posters download attachments too, so they follow the playback session gate.
 			if !self.state.demo && self.state.auth != AuthState::Authenticated {
 				player.poster_queue.clear();

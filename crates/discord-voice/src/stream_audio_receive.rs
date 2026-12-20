@@ -7,6 +7,21 @@ use std::time::Instant;
 // 320 ms at the shortest legal 2.5 ms packetization: enough for the
 // 240 ms adaptive target plus scheduling/reorder headroom. Bytes remain bounded.
 const PACKETS: usize = 128;
+/// Maximum samples crossfaded when transitioning from leftover PLC into a real packet (2.5 ms).
+const PLC_CROSSFADE_SAMPLES: usize = 120;
+
+/// Rounds a concealed sample count up to a canonical 48 kHz Opus PLC duration
+/// (`120`, `240`, `480`, or `960` samples — multiples of 2.5 ms) so `libopus`
+/// never rejects rate-adjusted gap sizes with `OPUS_BAD_ARG`.
+fn valid_plc_frame_size(needed: usize) -> usize {
+	match needed.clamp(1, 960) {
+		1..=120 => 120,
+		121..=240 => 240,
+		241..=480 => 480,
+		_ => 960,
+	}
+}
+
 struct Packet {
 	sequence: u16,
 	timestamp: u32,
@@ -31,6 +46,12 @@ struct Source {
 	offset: usize,
 	length: usize,
 	missing: u8,
+	/// Fixed reusable scratch for valid-duration Opus PLC/FEC decodes (<= 20 ms mono @ 48 kHz).
+	plc_scratch: Box<[f32; 960]>,
+	/// Bounded remainder when a non-120-aligned gap rounded up to a valid Opus PLC duration.
+	plc_tail: Box<[f32; 960]>,
+	plc_tail_len: usize,
+	plc_tail_timestamp: u32,
 }
 impl Source {
 	fn clear(&mut self) {
@@ -46,6 +67,10 @@ impl Source {
 		self.offset = 0;
 		self.length = 0;
 		self.missing = 0;
+		self.plc_scratch.fill(0.0);
+		self.plc_tail.fill(0.0);
+		self.plc_tail_len = 0;
+		self.plc_tail_timestamp = 0;
 		let _ = self.decoder.reset_state();
 	}
 	fn first(&self) -> Option<usize> {
@@ -162,22 +187,65 @@ impl Source {
 				let gap =
 					first.map(|index| self.packets[index].timestamp.wrapping_sub(cursor) as i32);
 				if gap.is_none_or(|gap| gap > 0) {
-					if self.missing >= 3 {
-						break;
-					}
-					self.missing += 1;
-					let count = gap.map_or(960, |gap| gap as usize).min(960);
-					self.pcm_timestamp = cursor;
-					self.length = self
-						.decoder
-						.decode_float(&[], &mut self.pcm[..count], false)
-						.inspect_err(|_| self.stats[2] += 1)
-						.unwrap_or(0);
-					self.stats[1] += self.length as u64;
-					self.offset = 0;
-					if self.length == 0 {
-						filled += count.min(wanted - filled);
-						continue;
+					let needed = gap.map_or(960, |gap| gap as usize).clamp(1, 960);
+					if self.plc_tail_len > 0 && self.plc_tail_timestamp == cursor {
+						let take = needed.min(self.plc_tail_len);
+						self.pcm[..take].copy_from_slice(&self.plc_tail[..take]);
+						self.pcm_timestamp = cursor;
+						self.offset = 0;
+						self.length = take;
+						let remaining = self.plc_tail_len - take;
+						if remaining > 0 {
+							self.plc_tail.copy_within(take..self.plc_tail_len, 0);
+							self.plc_tail_timestamp = cursor.wrapping_add(take as u32);
+						}
+						self.plc_tail_len = remaining;
+					} else {
+						self.plc_tail_len = 0;
+						if self.missing >= 3 {
+							break;
+						}
+						self.missing += 1;
+						let plc_count = valid_plc_frame_size(needed);
+						// Try Opus in-band FEC from the next queued packet when covering a <=20 ms
+						// gap, falling back to valid-duration Opus PLC.
+						let fec_decoded = first
+							.filter(|_| gap.is_some_and(|g| (1..=960).contains(&g)))
+							.and_then(|index| {
+								self.decoder
+									.decode_float(
+										&self.packets[index].opus,
+										&mut self.plc_scratch[..plc_count],
+										true,
+									)
+									.ok()
+							});
+						let concealed = match fec_decoded {
+							Some(len) => len,
+							None => self
+								.decoder
+								.decode_float(&[], &mut self.plc_scratch[..plc_count], false)
+								.inspect_err(|_| self.stats[2] += 1)
+								.unwrap_or(0),
+						};
+						self.pcm_timestamp = cursor;
+						self.offset = 0;
+						if concealed == 0 {
+							self.length = 0;
+							filled += needed.min(wanted - filled);
+							continue;
+						}
+						let consume = needed.min(concealed);
+						self.pcm[..consume].copy_from_slice(&self.plc_scratch[..consume]);
+						self.length = consume;
+						self.stats[1] += consume as u64;
+						let leftover = concealed - consume;
+						if leftover > 0 {
+							self.plc_tail[..leftover]
+								.copy_from_slice(&self.plc_scratch[consume..concealed]);
+							self.plc_tail_len = leftover;
+							self.plc_tail_timestamp = cursor.wrapping_add(consume as u32);
+						}
 					}
 				} else {
 					let packet = self
@@ -195,6 +263,20 @@ impl Source {
 					self.stats[0] += self.length as u64;
 					self.offset = 0;
 					self.missing = 0;
+					// Smoothly crossfade leftover concealed tail into the next real packet.
+					if self.plc_tail_len > 0
+						&& self.length > 0 && self.plc_tail_timestamp == packet.timestamp
+					{
+						let xfade = self
+							.plc_tail_len
+							.min(self.length)
+							.min(PLC_CROSSFADE_SAMPLES);
+						for i in 0..xfade {
+							let w = (i + 1) as f32 / (xfade + 1) as f32;
+							self.pcm[i] = self.plc_tail[i] * (1.0 - w) + self.pcm[i] * w;
+						}
+					}
+					self.plc_tail_len = 0;
 					if self.length == 0 {
 						continue;
 					}
@@ -219,6 +301,7 @@ impl Source {
 			self.stats[3] += 1;
 			self.cursor = None;
 			self.started = false;
+			self.plc_tail_len = 0;
 			clock.restart_audio(self.ssrc);
 			return None;
 		}
@@ -291,6 +374,10 @@ impl Audio {
 			offset: 0,
 			length: 0,
 			missing: 0,
+			plc_scratch: Box::new([0.0; 960]),
+			plc_tail: Box::new([0.0; 960]),
+			plc_tail_len: 0,
+			plc_tail_timestamp: 0,
 		});
 		Ok(())
 	}
@@ -583,6 +670,80 @@ mod tests {
 					assert!(sync.target(70) < peak_target);
 				}
 			}
+		}
+	}
+
+	#[test]
+	fn non_120_aligned_plc_gaps_conceal_without_opus_bad_arg_or_hard_zeros() {
+		for gap_samples in [137u32, 513u32] {
+			let start = Instant::now();
+			let mut audio = Audio::default();
+			let mut sync = Sync::default();
+			audio.announce(7, 70).unwrap();
+			let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Audio).unwrap();
+			let mut encoded = [0u8; 1275];
+
+			// Warm up the encoder/decoder with 4 steady 20 ms tone frames so Opus PLC has signal.
+			let mut seq = 0u16;
+			let mut ts = 0u32;
+			for i in 0..4u64 {
+				let tone: Frame =
+					std::array::from_fn(|j| ((ts as usize + j) as f32 * 0.05).sin() * 0.35);
+				let len = encoder.encode_float(&tone, &mut encoded).unwrap();
+				audio.push(
+					70,
+					seq,
+					ts,
+					encoded[..len].to_vec(),
+					&mut sync,
+					start + Duration::from_millis(i * 20),
+				);
+				seq = seq.wrapping_add(1);
+				ts = ts.wrapping_add(960);
+			}
+
+			// Introduce a non-120-aligned timestamp gap (matching adaptive rate-correction drift).
+			let gap_end_ts = ts.wrapping_add(gap_samples);
+			let after_tone: Frame =
+				std::array::from_fn(|i| ((gap_end_ts as usize + i) as f32 * 0.05).sin() * 0.35);
+			let len = encoder.encode_float(&after_tone, &mut encoded).unwrap();
+			audio.push(
+				70,
+				seq.wrapping_add(1),
+				gap_end_ts,
+				encoded[..len].to_vec(),
+				&mut sync,
+				start + Duration::from_millis(80),
+			);
+
+			// Play through all 4 initial packets, the unaligned gap, and the following packet.
+			let mut gap_frame = None;
+			for tick in 0..6u64 {
+				let now =
+					start + super::super::stream_sync::BUFFER + Duration::from_millis(tick * 20);
+				let frame = audio.pop(&mut sync, now).expect("continuous audio frame");
+				assert!(frame.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+				if tick == 4 {
+					gap_frame = Some(frame);
+				}
+			}
+
+			let stats = audio.take_stats();
+			assert_eq!(
+				stats[2], 0,
+				"gap={gap_samples}: PLC must never fail with OPUS_BAD_ARG"
+			);
+			assert!(
+				stats[1] >= u64::from(gap_samples),
+				"gap={gap_samples}: expected concealed samples, got {}",
+				stats[1]
+			);
+			let concealed = gap_frame.expect("frame covering the unaligned gap");
+			let gap_slice = &concealed[..gap_samples as usize];
+			assert!(
+				gap_slice.iter().any(|sample| sample.abs() > 0.005),
+				"gap={gap_samples}: concealed region must not be hard zero silence"
+			);
 		}
 	}
 }

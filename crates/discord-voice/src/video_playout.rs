@@ -48,9 +48,11 @@ impl Playout {
 		}
 	}
 	pub fn set_decode_lead(&mut self, lead: std::time::Duration) {
+		// Keep lead within <=45 ms (<3 frames at 60 fps) so decoded pictures never
+		// overflow the desktop presentation queue into a sustained eviction loop.
 		self.lead = lead.clamp(
 			std::time::Duration::from_millis(8),
-			std::time::Duration::from_millis(100),
+			std::time::Duration::from_millis(45),
 		);
 	}
 	#[cfg(test)]
@@ -74,8 +76,8 @@ impl Playout {
 		&mut self,
 		timed: Timed,
 		now: Instant,
-		deadline: Instant,
-		presentation: Option<Presentation>,
+		mut deadline: Instant,
+		mut presentation: Option<Presentation>,
 	) -> Result<(), u64> {
 		let user = timed.frame.user;
 		let rewind = self
@@ -97,14 +99,52 @@ impl Playout {
 			if !timed.frame.keyframe {
 				return Err(user);
 			}
+			// Re-anchor an already-expired or over-ahead keyframe so pop_timed does not
+			// immediately reject the fresh IDR we just accepted and loop PLIs.
+			if expired {
+				deadline = now;
+				if let Some(stamp) = &mut presentation {
+					stamp.at = now;
+				}
+			} else if ahead {
+				deadline = now + MAX_AHEAD;
+				if let Some(stamp) = &mut presentation {
+					stamp.at = deadline;
+				}
+			}
 		}
-		if self.queue.len() >= MAX_FRAMES || timed.frame.data.capacity() > MAX_BYTES - self.bytes {
+		let cap = timed.frame.data.capacity();
+		if self.queue.len() >= MAX_FRAMES || cap > MAX_BYTES.saturating_sub(self.bytes) {
 			self.stats.pressure += 1;
-			self.clear();
-			return Err(user);
+			if timed.frame.keyframe && cap <= MAX_BYTES {
+				self.clear();
+			} else {
+				// Evict whole superseded GOPs starting at newer keyframes without ever
+				// leaving orphaned P-frames after a dropped reference picture.
+				while self.queue.len() >= MAX_FRAMES || cap > MAX_BYTES.saturating_sub(self.bytes) {
+					let Some(next_keyframe) = self
+						.queue
+						.iter()
+						.enumerate()
+						.skip(1)
+						.find_map(|(index, pending)| pending.frame.keyframe.then_some(index))
+					else {
+						break;
+					};
+					for _ in 0..next_keyframe {
+						let dropped = self.queue.pop_front().expect("superseded GOP frame");
+						self.bytes -= dropped.frame.data.capacity();
+						self.stats.dropped += 1;
+					}
+				}
+				if self.queue.len() >= MAX_FRAMES || cap > MAX_BYTES.saturating_sub(self.bytes) {
+					self.clear();
+					return Err(user);
+				}
+			}
 		}
 		self.stats.late += u64::from(deadline < now);
-		self.bytes += timed.frame.data.capacity();
+		self.bytes += cap;
 		self.queue.push_back(Pending {
 			frame: timed.frame,
 			source: timed.source,
@@ -256,14 +296,16 @@ mod tests {
 		let now = Instant::now();
 		for large in [false, true] {
 			let mut queue = Playout::default();
-			for _ in 0..if large { 8 } else { MAX_FRAMES } {
-				let mut frame = frame(0);
+			for index in 0..if large { 8 } else { MAX_FRAMES } {
+				let mut frame = frame(index as u32);
+				frame.frame.keyframe = index == 0;
 				if large {
 					frame.frame.data = vec![0; 1024 * 1024];
 				}
 				queue.push_at(frame, now, Some(now)).unwrap();
 			}
-			let mut extra = frame(0);
+			let mut extra = frame(99);
+			extra.frame.keyframe = false;
 			if large {
 				extra.frame.data = vec![0; 1024 * 1024];
 			}
@@ -296,5 +338,60 @@ mod tests {
 		);
 		queue.remove(7);
 		assert!(queue.deadline().is_none());
+	}
+
+	#[test]
+	fn pressure_replaces_stale_gop_for_keyframes_and_never_orphans_p_frames() {
+		let now = Instant::now();
+		let mut queue = Playout::default();
+		for index in 0..MAX_FRAMES {
+			let mut timed = frame(index as u32);
+			timed.frame.keyframe = index == 0;
+			timed.frame.data = vec![index as u8];
+			queue.push_at(timed, now, Some(now)).unwrap();
+		}
+		// (a) A fresh keyframe under pressure replaces stale frames cleanly without Err.
+		let mut fresh_keyframe = frame(200);
+		fresh_keyframe.frame.keyframe = true;
+		fresh_keyframe.frame.data = vec![0xaa];
+		assert_eq!(queue.push_at(fresh_keyframe, now, Some(now)), Ok(()));
+		let stats = queue.take_stats();
+		assert_eq!((stats.pressure, stats.dropped), (1, MAX_FRAMES as u64));
+		let popped = queue.pop(now).unwrap().unwrap();
+		assert!(popped.keyframe && popped.data == [0xaa]);
+		assert!(queue.pop(now).unwrap().is_none());
+
+		// (b) When a newer keyframe exists mid-queue, non-keyframe overflow drops the
+		// whole superseded older GOP so the queue still starts on an intact keyframe.
+		for index in 0..MAX_FRAMES {
+			let mut timed = frame(index as u32);
+			timed.frame.keyframe = index == 0 || index == 32;
+			timed.frame.data = vec![index as u8];
+			queue.push_at(timed, now, Some(now)).unwrap();
+		}
+		let mut trailing_p = frame(64);
+		trailing_p.frame.keyframe = false;
+		trailing_p.frame.data = vec![64];
+		assert_eq!(queue.push_at(trailing_p, now, Some(now)), Ok(()));
+		let first = queue.pop(now).unwrap().unwrap();
+		assert!(first.keyframe && first.data == [32]);
+		let mut remaining = 1;
+		while let Some(next) = queue.pop(now).unwrap() {
+			assert!(!next.keyframe);
+			remaining += 1;
+		}
+		assert_eq!(remaining, 33);
+
+		// (c) Single-GOP non-keyframe overflow never drops the leading keyframe to leave
+		// orphaned P-frames; it clears and returns Err(user) to request a keyframe.
+		for index in 0..MAX_FRAMES {
+			let mut timed = frame(index as u32);
+			timed.frame.keyframe = index == 0;
+			queue.push_at(timed, now, Some(now)).unwrap();
+		}
+		let mut orphan_trigger = frame(65);
+		orphan_trigger.frame.keyframe = false;
+		assert_eq!(queue.push_at(orphan_trigger, now, Some(now)), Err(7));
+		assert!(queue.pop(now).unwrap().is_none());
 	}
 }

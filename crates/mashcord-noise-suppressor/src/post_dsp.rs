@@ -112,6 +112,27 @@ impl IntelligentVad {
 		enhanced_db: f32,
 		noise_floor_db: f32,
 	) -> bool {
+		self.process_frame_with_lookahead_checked(
+			frame,
+			neural_confidence,
+			lookahead_confidence,
+			enhanced_db,
+			noise_floor_db,
+		)
+		.0
+	}
+
+	/// Internal variant returning `(speech_active, frame_modified)` so callers can skip
+	/// redundant post-VAD RMS passes when the soft gate did not modify `frame`.
+	#[inline]
+	pub(crate) fn process_frame_with_lookahead_checked(
+		&mut self,
+		frame: &mut [f32; FRAME_SAMPLES],
+		neural_confidence: f32,
+		lookahead_confidence: f32,
+		enhanced_db: f32,
+		noise_floor_db: f32,
+	) -> (bool, bool) {
 		let conf = if neural_confidence.is_finite() {
 			neural_confidence.clamp(0.0, 1.0)
 		} else {
@@ -160,7 +181,7 @@ impl IntelligentVad {
 
 		if !self.soft_gate_enabled {
 			self.envelope_gain = 1.0;
-			return self.speech_active;
+			return (self.speech_active, false);
 		}
 
 		let target = if self.speech_active {
@@ -168,16 +189,32 @@ impl IntelligentVad {
 		} else {
 			EXPANDER_FLOOR_GAIN
 		};
-		for sample in frame.iter_mut() {
-			if self.envelope_gain < target {
-				self.envelope_gain = (self.envelope_gain + ATTACK_STEP).min(target);
-			} else if self.envelope_gain > target {
-				self.envelope_gain = (self.envelope_gain - RELEASE_STEP).max(target);
+		if self.envelope_gain == target {
+			if target == 1.0 {
+				return (self.speech_active, false);
 			}
-			*sample *= self.envelope_gain;
+			for sample in frame.iter_mut() {
+				*sample *= target;
+			}
+			return (self.speech_active, true);
 		}
 
-		self.speech_active
+		let start = self.envelope_gain;
+		if start < target {
+			for (i, sample) in frame.iter_mut().enumerate() {
+				let g = (start + (i as f32 + 1.0) * ATTACK_STEP).min(target);
+				*sample *= g;
+			}
+			self.envelope_gain = (start + FRAME_SAMPLES as f32 * ATTACK_STEP).min(target);
+		} else {
+			for (i, sample) in frame.iter_mut().enumerate() {
+				let g = (start - (i as f32 + 1.0) * RELEASE_STEP).max(target);
+				*sample *= g;
+			}
+			self.envelope_gain = (start - FRAME_SAMPLES as f32 * RELEASE_STEP).max(target);
+		}
+
+		(self.speech_active, true)
 	}
 }
 
@@ -226,6 +263,12 @@ impl SoftDynamics {
 		}
 	}
 
+	/// Current AGC gain in dB (`min_gain_db..=max_gain_db`).
+	#[inline]
+	pub fn current_gain_db(&self) -> f32 {
+		self.current_gain_db
+	}
+
 	/// Resets gain tracking state.
 	#[inline]
 	pub fn reset(&mut self) {
@@ -241,8 +284,22 @@ impl SoftDynamics {
 		frame_rms_db: f32,
 		speech_active: bool,
 	) {
+		let _ = self.process_frame_in_place(frame, frame_rms_db, speech_active);
+	}
+
+	/// Internal variant returning `true` when any sample in `frame` was scaled or limited.
+	#[inline]
+	pub(crate) fn process_frame_in_place(
+		&mut self,
+		frame: &mut [f32; FRAME_SAMPLES],
+		frame_rms_db: f32,
+		speech_active: bool,
+	) -> bool {
 		if self.agc_enabled && speech_active && frame_rms_db > -45.0 && frame_rms_db.is_finite() {
-			let error_db = self.target_rms_db - frame_rms_db;
+			// Negative feedback: compare predicted post-AGC output RMS against target so gain
+			// converges smoothly inside target ± deadband instead of integrating to the rail.
+			let effective_rms_db = frame_rms_db + self.current_gain_db;
+			let error_db = self.target_rms_db - effective_rms_db;
 			if error_db.abs() > self.deadband_db {
 				let adjusted = error_db - self.deadband_db.copysign(error_db);
 				let desired =
@@ -259,28 +316,93 @@ impl SoftDynamics {
 			self.current_gain_db = 0.0;
 		}
 
-		let target_linear = 10.0_f32.powf(self.current_gain_db / 20.0);
-		let ramp_step = (target_linear - self.smoothed_gain) / FRAME_SAMPLES as f32;
-
 		// Soft-knee limiter threshold at -1.0 dBFS (~0.891) smoothly saturating up to 1.0.
 		const KNEE: f32 = 0.891_25;
 		const HEADROOM: f32 = 1.0 - KNEE;
+		const INV_HEADROOM: f32 = 1.0 / HEADROOM;
+		const { assert!(FRAME_SAMPLES.is_multiple_of(8)) };
 
-		for sample in frame.iter_mut() {
-			self.smoothed_gain += ramp_step;
-			let x = if sample.is_finite() {
-				*sample * self.smoothed_gain
-			} else {
-				0.0
-			};
-			let abs_x = x.abs();
-			*sample = if abs_x <= KNEE {
-				x
-			} else {
-				let excess = (abs_x - KNEE) / HEADROOM;
-				let limited = KNEE + HEADROOM * excess.tanh();
-				limited.copysign(x).clamp(-1.0, 1.0)
-			};
+		let target_linear = if self.current_gain_db == 0.0 {
+			1.0
+		} else {
+			10.0_f32.powf(self.current_gain_db * (1.0 / 20.0))
+		};
+		let start_gain = self.smoothed_gain;
+		let delta_gain = target_linear - start_gain;
+		self.smoothed_gain = target_linear;
+
+		if start_gain == 1.0 && delta_gain == 0.0 {
+			if !frame_needs_limiting(frame, KNEE) {
+				return false;
+			}
+			for sample in frame.iter_mut() {
+				let x = *sample;
+				if !(-KNEE..=KNEE).contains(&x) {
+					*sample = soft_limit_above_knee(x, KNEE, HEADROOM, INV_HEADROOM);
+				}
+			}
+			return true;
+		}
+
+		let mut any_above_knee = false;
+		if delta_gain == 0.0 {
+			for chunk in frame.as_chunks_mut::<8>().0 {
+				let mut chunk_exceeds = false;
+				for slot in chunk.iter_mut() {
+					let x = *slot * start_gain;
+					*slot = x;
+					chunk_exceeds |= !(-KNEE..=KNEE).contains(&x);
+				}
+				any_above_knee |= chunk_exceeds;
+			}
+		} else {
+			let ramp_step = delta_gain * (1.0 / FRAME_SAMPLES as f32);
+			for (chunk_idx, chunk) in frame.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+				let base = (chunk_idx * 8) as f32;
+				let mut chunk_exceeds = false;
+				for (j, slot) in chunk.iter_mut().enumerate() {
+					let gain = start_gain + (base + j as f32 + 1.0) * ramp_step;
+					let x = *slot * gain;
+					*slot = x;
+					chunk_exceeds |= !(-KNEE..=KNEE).contains(&x);
+				}
+				any_above_knee |= chunk_exceeds;
+			}
+		}
+
+		if any_above_knee {
+			for sample in frame.iter_mut() {
+				let x = *sample;
+				if !(-KNEE..=KNEE).contains(&x) {
+					*sample = soft_limit_above_knee(x, KNEE, HEADROOM, INV_HEADROOM);
+				}
+			}
+		}
+		true
+	}
+}
+
+#[inline]
+fn frame_needs_limiting(frame: &[f32; FRAME_SAMPLES], knee: f32) -> bool {
+	const { assert!(FRAME_SAMPLES.is_multiple_of(8)) };
+	for chunk in frame.as_chunks::<8>().0 {
+		let mut exceeds = false;
+		for &x in chunk {
+			exceeds |= !(-knee..=knee).contains(&x);
+		}
+		if exceeds {
+			return true;
 		}
 	}
+	false
+}
+
+#[inline]
+fn soft_limit_above_knee(x: f32, knee: f32, headroom: f32, inv_headroom: f32) -> f32 {
+	if !x.is_finite() {
+		return 0.0;
+	}
+	let excess = (x.abs() - knee) * inv_headroom;
+	let limited = knee + headroom * excess.tanh();
+	limited.copysign(x).clamp(-1.0, 1.0)
 }

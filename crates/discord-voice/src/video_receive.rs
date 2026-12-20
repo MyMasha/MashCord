@@ -80,6 +80,35 @@ pub(crate) struct DecoderCounters {
 	pub queue_ms: AtomicU64,
 	pub stale: AtomicU64,
 	pub decode_us: AtomicU64,
+	user_pictures: Mutex<Vec<(u64, u64)>>,
+}
+
+impl DecoderCounters {
+	fn record_picture(&self, user: u64) {
+		self.pictures.fetch_add(1, Ordering::Relaxed);
+		if let Ok(mut users) = self.user_pictures.lock() {
+			if let Some((_, count)) = users.iter_mut().find(|(known, _)| *known == user) {
+				*count = count.wrapping_add(1);
+			} else if users.len() < MAX_SOURCES {
+				users.push((user, 1));
+			}
+		}
+	}
+	fn remove_user(&self, user: u64) {
+		if let Ok(mut users) = self.user_pictures.lock() {
+			users.retain(|(known, _)| *known != user);
+		}
+	}
+	pub(crate) fn snapshot_user_pictures(&self, out: &mut [(u64, u64); MAX_SOURCES]) -> usize {
+		let Ok(users) = self.user_pictures.try_lock() else {
+			return 0;
+		};
+		let count = users.len().min(MAX_SOURCES);
+		for (slot, &(user, pics)) in out.iter_mut().zip(users.iter()).take(count) {
+			*slot = (user, pics);
+		}
+		count
+	}
 }
 
 /// A cleartext Annex-B access unit handed to the decoder thread.
@@ -90,14 +119,16 @@ pub(crate) struct Encoded {
 	pub keyframe: bool,
 }
 
+struct DecodeFrame {
+	frame: Encoded,
+	_permit: tokio::sync::OwnedSemaphorePermit,
+	queued: Instant,
+	lifetime: Arc<AtomicBool>,
+	presentation: Option<crate::Presentation>,
+}
+
 enum Decode {
-	Frame(
-		Encoded,
-		tokio::sync::OwnedSemaphorePermit,
-		Instant,
-		Arc<AtomicBool>,
-		Option<crate::Presentation>,
-	),
+	Frame(Box<DecodeFrame>),
 	Wake,
 	#[cfg(test)]
 	Barrier(SyncSender<usize>),
@@ -129,12 +160,24 @@ pub(crate) struct Assembler {
 	lost: bool,
 }
 impl Assembler {
+	#[cfg(test)]
 	fn push(
 		&mut self,
 		sequence: u16,
 		timestamp: u32,
 		marker: bool,
 		payload: &[u8],
+	) -> Option<Vec<u8>> {
+		let mut scratch = Vec::new();
+		self.push_with_recycle(sequence, timestamp, marker, payload, &mut scratch)
+	}
+	fn push_with_recycle(
+		&mut self,
+		sequence: u16,
+		timestamp: u32,
+		marker: bool,
+		payload: &[u8],
+		recycle: &mut Vec<u8>,
 	) -> Option<Vec<u8>> {
 		// Empty RTP payloads are padding/keepalives, not H.264 access units. They
 		// consume a sequence number but have no picture timestamp or marker semantics.
@@ -143,7 +186,9 @@ impl Assembler {
 				.next_sequence
 				.is_some_and(|expected| expected != sequence)
 			{
-				self.broken = true;
+				if self.started {
+					self.broken = true;
+				}
 				self.lost = true;
 			}
 			self.next_sequence = Some(sequence.wrapping_add(1));
@@ -173,8 +218,11 @@ impl Assembler {
 		if !marker {
 			return None;
 		}
-		let complete = (!self.broken && !self.fragmenting && !self.frame.is_empty())
-			.then(|| std::mem::take(&mut self.frame));
+		let complete = (!self.broken && !self.fragmenting && !self.frame.is_empty()).then(|| {
+			let mut next = std::mem::take(recycle);
+			next.clear();
+			std::mem::replace(&mut self.frame, next)
+		});
 		self.lost |= complete.is_none();
 		self.reset_frame();
 		self.started = false;
@@ -345,6 +393,8 @@ pub(crate) struct Receivers {
 	awaiting_keyframe: Vec<u64>,
 	/// Depacketizer outcomes since the last `take_stats`, for diagnostics.
 	stats: ReceiveStats,
+	/// Single reusable frame assembly buffer (capped at 256 KiB) recycled after DAVE decrypt.
+	frame_scratch: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -459,15 +509,55 @@ impl Receivers {
 		self.rtx.push((rtx, media));
 		Ok(())
 	}
-	/// RFC 4588: RTX payload starts with the original sequence number.
+	/// RFC 4588: RTX payload starts with the original sequence number (2-byte OSN, optionally
+	/// followed by media bytes; 2-byte payloads carry retransmitted padding packets).
+	#[cfg(test)]
 	pub fn restore_rtx(&self, ssrc: u32, payload: &mut Vec<u8>) -> Option<(u32, u16)> {
 		let (_, media) = self.rtx.iter().find(|(rtx, _)| *rtx == ssrc)?;
-		if payload.len() < 3 {
+		if payload.len() < 2 {
 			return None;
 		}
 		let sequence = u16::from_be_bytes([payload[0], payload[1]]);
 		payload.drain(..2);
 		Some((*media, sequence))
+	}
+	/// Zero-copy RFC 4588 RTX restoration without moving payload bytes.
+	pub fn restore_rtx_slice<'a>(
+		&self,
+		ssrc: u32,
+		payload: &'a [u8],
+	) -> Option<(u32, u16, &'a [u8])> {
+		let (_, media) = self.rtx.iter().find(|(rtx, _)| *rtx == ssrc)?;
+		if payload.len() < 2 {
+			return None;
+		}
+		let sequence = u16::from_be_bytes([payload[0], payload[1]]);
+		Some((*media, sequence, &payload[2..]))
+	}
+	/// Returns a completed frame buffer after DAVE decryption for reuse by the next frame.
+	pub fn recycle_buffer(&mut self, mut data: Vec<u8>) {
+		data.clear();
+		if data.capacity() <= 256 * 1024 && data.capacity() > self.frame_scratch.capacity() {
+			self.frame_scratch = data;
+		}
+	}
+	/// Snapshots unique announced users and their latest non-padding RTP media arrival time.
+	pub fn user_media_activity(&self, out: &mut [(u64, Option<Instant>); MAX_SOURCES]) -> usize {
+		let mut count = 0;
+		for (_, user, source) in &self.sources {
+			let at = source.activity.map(|(_, at)| at);
+			if let Some((_, existing)) = out[..count].iter_mut().find(|(known, _)| known == user) {
+				*existing = match (*existing, at) {
+					(Some(a), Some(b)) => Some(a.max(b)),
+					(Some(a), None) => Some(a),
+					(None, b) => b,
+				};
+			} else if count < MAX_SOURCES {
+				out[count] = (*user, at);
+				count += 1;
+			}
+		}
+		count
 	}
 	/// A dropped or undecodable picture invalidates every later prediction until an IDR.
 	pub fn require_keyframe(&mut self, user: u64) {
@@ -521,6 +611,7 @@ impl Receivers {
 		!self.awaiting_keyframe.is_empty()
 	}
 	/// Whether any video source has been announced for this connection.
+	#[cfg(test)]
 	pub fn has_sources(&self) -> bool {
 		!self.sources.is_empty()
 	}
@@ -558,6 +649,7 @@ impl Receivers {
 	}
 	/// Queue RTP and return the first ready access unit. Call `pop` afterwards: filling
 	/// one hole can release several pictures, including later RTP timestamps.
+	#[cfg(test)]
 	pub fn push(
 		&mut self,
 		ssrc: u32,
@@ -569,6 +661,19 @@ impl Receivers {
 		self.push_timed(ssrc, sequence, timestamp, marker, payload)
 			.map(|frame| (frame.user, frame.data))
 	}
+	pub fn push_at(
+		&mut self,
+		ssrc: u32,
+		sequence: u16,
+		timestamp: u32,
+		marker: bool,
+		payload: &[u8],
+		now: Instant,
+	) -> Option<(u64, Vec<u8>)> {
+		self.push_timed_at(ssrc, sequence, timestamp, marker, payload, now)
+			.map(|frame| (frame.user, frame.data))
+	}
+	#[cfg(test)]
 	pub fn push_timed(
 		&mut self,
 		ssrc: u32,
@@ -577,16 +682,28 @@ impl Receivers {
 		marker: bool,
 		payload: &[u8],
 	) -> Option<Received> {
-		let Some((_, _, source)) = self.sources.iter_mut().find(|(s, _, _)| *s == ssrc) else {
+		self.push_timed_at(ssrc, sequence, timestamp, marker, payload, Instant::now())
+	}
+	pub fn push_timed_at(
+		&mut self,
+		ssrc: u32,
+		sequence: u16,
+		timestamp: u32,
+		marker: bool,
+		payload: &[u8],
+		now: Instant,
+	) -> Option<Received> {
+		let Some(index) = self.sources.iter().position(|(s, _, _)| *s == ssrc) else {
 			self.stats.unknown_ssrc += 1;
 			return None;
 		};
+		let user = self.sources[index].1;
+		let source = &mut self.sources[index].2;
 		if !payload.is_empty() && source.codec.is_none() {
 			// Cameras and the legacy helpers accept only H.264. Stream packets select
 			// their advertised codec explicitly before entering this common queue.
 			source.codec = Some(Codec::H264);
 		}
-		let now = Instant::now();
 		self.stats.padding_packets += u64::from(payload.is_empty());
 		if source.activity.is_none_or(|(last, _)| {
 			let distance = sequence.wrapping_sub(last);
@@ -602,6 +719,38 @@ impl Receivers {
 				source.activity = Some((sequence, now));
 			}
 		}
+		// Fast path for in-order packets with no buffered holes: feed the borrowed slice
+		// directly into the assembler without allocating a packet Vec or BTreeMap node.
+		if source
+			.window
+			.try_take_in_order(sequence, payload.len(), now)
+		{
+			source.assembler.codec = source.codec.unwrap_or_default();
+			let frame = source.assembler.push_with_recycle(
+				sequence,
+				timestamp,
+				marker,
+				payload,
+				&mut self.frame_scratch,
+			);
+			let lost = std::mem::take(&mut source.assembler.lost);
+			let frame_timestamp = source.assembler.timestamp;
+			let codec = source.codec.unwrap_or_default();
+			self.stats.repair_budget_ms =
+				self.stats.repair_budget_ms.max(source.window.budget_ms());
+			self.stats.incomplete += u64::from(lost);
+			self.stats.complete += u64::from(frame.is_some());
+			if lost {
+				self.require_keyframe(user);
+			}
+			return frame.map(|data| Received {
+				codec,
+				user,
+				source: ssrc,
+				timestamp: frame_timestamp,
+				data,
+			});
+		}
 		if source
 			.window
 			.push(sequence, timestamp, marker, payload, now)
@@ -614,16 +763,18 @@ impl Receivers {
 		self.pop_timed_at(now)
 	}
 	/// Also called on transport ticks so a missing packet cannot hold video forever.
+	#[cfg(test)]
 	pub fn pop(&mut self) -> Option<(u64, Vec<u8>)> {
 		self.pop_at(Instant::now())
 	}
-	fn pop_at(&mut self, now: Instant) -> Option<(u64, Vec<u8>)> {
+	pub fn pop_at(&mut self, now: Instant) -> Option<(u64, Vec<u8>)> {
 		self.pop_timed_at(now).map(|frame| (frame.user, frame.data))
 	}
+	#[cfg(test)]
 	pub fn pop_timed(&mut self) -> Option<Received> {
 		self.pop_timed_at(Instant::now())
 	}
-	fn pop_timed_at(&mut self, now: Instant) -> Option<Received> {
+	pub fn pop_timed_at(&mut self, now: Instant) -> Option<Received> {
 		for index in 0..self.sources.len() {
 			let (ssrc, user, source) = &mut self.sources[index];
 			let ssrc = *ssrc;
@@ -641,11 +792,12 @@ impl Receivers {
 					break;
 				};
 				source.assembler.codec = source.codec.unwrap_or_default();
-				frame = source.assembler.push(
+				frame = source.assembler.push_with_recycle(
 					packet.sequence,
 					packet.timestamp,
 					packet.marker,
 					&packet.payload,
+					&mut self.frame_scratch,
 				);
 				if frame.is_some() {
 					break;
@@ -699,8 +851,9 @@ impl Receivers {
 /// Decoder thread: cleartext access units in, bounded RGBA frames out through the sink.
 /// Dropping the returned sender ends the thread and releases every decoder.
 pub(crate) fn spawn_decoder(sink: VideoSink) -> Result<(DecoderQueue, Lost), &'static str> {
-	// Keep short bursts, but recover from a fresh keyframe instead of replaying stale video.
-	let (send, receive) = sync_channel(24);
+	// Keep short bursts within the 16 MiB byte budget, recovering from a fresh keyframe
+	// instead of replaying stale video.
+	let (send, receive) = sync_channel(48);
 	let lost: Lost = Arc::new(Mutex::new(Vec::new()));
 	let report = lost.clone();
 	let counters = Arc::new(DecoderCounters::default());
@@ -771,13 +924,13 @@ pub(crate) fn offer_timed(
 			.or_insert_with(|| Arc::new(AtomicBool::new(true)))
 			.clone()
 	};
-	match sender.send.try_send(Decode::Frame(
+	match sender.send.try_send(Decode::Frame(Box::new(DecodeFrame {
 		frame,
-		permit,
-		Instant::now(),
-		active,
+		_permit: permit,
+		queued: Instant::now(),
+		lifetime: active,
 		presentation,
-	)) {
+	}))) {
 		Ok(()) => Ok(true),
 		Err(TrySendError::Full(_)) => Ok(false),
 		Err(TrySendError::Disconnected(_)) => Err("Video decoder stopped"),
@@ -791,24 +944,28 @@ pub(crate) fn remove(sender: &DecoderQueue, user: u64) {
 	{
 		active.store(false, Ordering::Release);
 	}
+	sender.counters.remove_user(user);
 	// A full queue already wakes the worker; cancellation lives outside that queue.
 	let _ = sender.send.try_send(Decode::Wake);
 }
 
 /// Drop decoders whose final SSRC disappeared, including SSRCs reassigned to another user.
 pub(crate) fn retain_sources(sender: &DecoderQueue, receivers: &Receivers) {
-	let mut cancelled = false;
+	let mut cancelled = Vec::new();
 	if let Ok(mut users) = sender.active.lock() {
 		users.retain(|user, active| {
 			let retained = receivers.sources.iter().any(|(_, owner, _)| owner == user);
 			if !retained {
 				active.store(false, Ordering::Release);
-				cancelled = true;
+				cancelled.push(*user);
 			}
 			retained
 		});
 	}
-	if cancelled {
+	if !cancelled.is_empty() {
+		for user in cancelled {
+			sender.counters.remove_user(user);
+		}
 		let _ = sender.send.try_send(Decode::Wake);
 	}
 }
@@ -880,14 +1037,24 @@ struct Decoder {
 	timing: Arc<Mutex<Timings>>,
 }
 
+/// Maximum smoothed decode processing estimate tracked for playout lead-time control.
+/// Stays below the 45 ms playout clamp so 60 fps streams never overflow pending display slots.
+const MAX_DECODE_TIME_US: u64 = 42_000;
+
 /// Hardware decoding where the OS offers it; the software decoder is the fallback and the
-/// only option on the other platforms. Hardware pictures reach the sink asynchronously.
+/// only option on the other platforms. Uses a fast-decay 1/8 EWMA instead of peak-hold so
+/// a single slow frame or sparse screen-share gap never pins decode lead time high.
 fn record_decode_time(counters: &DecoderCounters, elapsed: std::time::Duration) {
-	let value = elapsed.as_micros().min(100_000) as u64;
+	let value = elapsed.as_micros().min(u128::from(MAX_DECODE_TIME_US)) as u64;
 	let _ = counters
 		.decode_us
 		.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-			Some(value.max(old.saturating_mul(99) / 100))
+			let next = if old == 0 {
+				value
+			} else {
+				(old.saturating_mul(7).saturating_add(value)) / 8
+			};
+			Some(next.min(MAX_DECODE_TIME_US))
 		});
 }
 #[derive(Default)]
@@ -936,8 +1103,10 @@ impl Backend {
 			counters,
 			lifetime,
 			Arc::default(),
+			&platform::video::BufferPool::default(),
 		)
 	}
+	#[allow(clippy::too_many_arguments)]
 	fn new_timed(
 		codec: Codec,
 		prefer_hardware: bool,
@@ -946,11 +1115,16 @@ impl Backend {
 		counters: &Arc<DecoderCounters>,
 		lifetime: &Arc<AtomicBool>,
 		timings: Arc<Mutex<Timings>>,
+		pool: &platform::video::BufferPool,
 	) -> Option<Self> {
 		if prefer_hardware || codec != Codec::H264 {
 			let sink = sink.clone();
 			let counters = counters.clone();
 			let lifetime = lifetime.clone();
+			#[cfg(target_os = "windows")]
+			let deliver_pool = pool.clone();
+			#[cfg(not(target_os = "windows"))]
+			let _ = pool;
 			let deliver: platform::video::TimedLiveSink = Box::new(move |frame, tag| {
 				let Some((presentation, elapsed)) = timings
 					.lock()
@@ -958,20 +1132,29 @@ impl Backend {
 					.and_then(|mut timings| timings.take(tag))
 				else {
 					counters.stale.fetch_add(1, Ordering::Relaxed);
+					#[cfg(target_os = "windows")]
+					deliver_pool.recycle(frame.data);
 					return;
 				};
+				// Windows MFT decodes synchronously inside `decode_timed`, so `Worker::decode`
+				// measures exact decode duration without inter-frame buffering gaps.
+				#[cfg(not(target_os = "windows"))]
 				record_decode_time(&counters, elapsed);
+				#[cfg(target_os = "windows")]
+				let _ = elapsed;
 				if lifetime.load(Ordering::Acquire)
 					&& bounded(frame.width as usize, frame.height as usize).is_ok()
 				{
 					counters.sizes.record(frame.width, frame.height);
-					counters.pictures.fetch_add(1, Ordering::Relaxed);
+					counters.record_picture(user);
 					sink(RemoteFrame {
 						presentation,
 						user,
 						picture: frame.borrow(),
 					});
 				}
+				#[cfg(target_os = "windows")]
+				deliver_pool.recycle(frame.data);
 			});
 			if codec != Codec::H264 {
 				#[cfg(target_os = "linux")]
@@ -985,6 +1168,13 @@ impl Backend {
 				#[cfg(not(target_os = "linux"))]
 				return None;
 			}
+			#[cfg(target_os = "windows")]
+			if let Ok(decoder) =
+				platform::video::live::H264Decoder::new_timed_with_pool(deliver, pool.clone())
+			{
+				return Some(Self::Hardware(decoder));
+			}
+			#[cfg(not(target_os = "windows"))]
 			if let Ok(decoder) = platform::video::live::H264Decoder::new_timed(deliver) {
 				return Some(Self::Hardware(decoder));
 			}
@@ -1095,13 +1285,18 @@ fn decode_loop(
 		participants: HashMap::new(),
 		serial: 0,
 		scratch: Vec::new(),
+		pool: platform::video::BufferPool::default(),
 	};
 	while let Ok(message) = receive.recv() {
 		worker.release_cancelled();
-		let (frame, _permit, queued, lifetime, presentation) = match message {
-			Decode::Frame(frame, permit, queued, lifetime, presentation) => {
-				(frame, permit, queued, lifetime, presentation)
-			}
+		let DecodeFrame {
+			frame,
+			_permit,
+			queued,
+			lifetime,
+			presentation,
+		} = match message {
+			Decode::Frame(item) => *item,
 			Decode::Wake => continue,
 			#[cfg(test)]
 			Decode::Barrier(done) => {
@@ -1135,6 +1330,8 @@ struct Worker {
 	serial: u64,
 	/// Software pictures, shared across participants.
 	scratch: Vec<u8>,
+	/// Bounded decoded-frame buffer pool shared across Windows hardware decoders.
+	pool: platform::video::BufferPool,
 }
 impl Worker {
 	fn release_cancelled(&mut self) {
@@ -1144,6 +1341,7 @@ impl Worker {
 		// Only cancellation of the final lifetime releases scratch; decode errors keep reuse.
 		if had_participants && self.participants.is_empty() {
 			self.scratch = Vec::new();
+			self.pool.clear();
 		}
 		self.count_decoders();
 	}
@@ -1199,8 +1397,9 @@ impl Worker {
 			Ordering::Relaxed,
 		);
 		if age > MAX_DECODE_AGE {
+			// Keep healthy hardware decoders intact instead of tearing down DXVA/MFT on a
+			// transient queue slip; skip predictions and request a fresh keyframe only.
 			counters.stale.fetch_add(1, Ordering::Relaxed);
-			participant.decoder = None;
 			participant.mark_broken(user, lost);
 			return;
 		}
@@ -1250,6 +1449,7 @@ impl Worker {
 				counters,
 				lifetime,
 				timing.clone(),
+				&self.pool,
 			) else {
 				counters.errors.fetch_add(1, Ordering::Relaxed);
 				return;
@@ -1278,17 +1478,37 @@ impl Worker {
 			return;
 		}
 		let scratch = &mut self.scratch;
+		let before_pictures = counters.pictures.load(Ordering::Relaxed);
+		let mut decode_elapsed = Duration::ZERO;
+		let busy_deadline = if others > 0 {
+			(queued + MAX_DECODE_AGE).min(Instant::now() + Duration::from_millis(25))
+		} else {
+			queued + MAX_DECODE_AGE
+		};
 		let Some(result) = decode_when_ready(
-			queued + MAX_DECODE_AGE,
+			busy_deadline,
 			lifetime,
-			|| decoder.backend.decode_timed(&frame.data, scratch, serial),
+			|| {
+				let started = Instant::now();
+				let outcome = decoder.backend.decode_timed(&frame.data, scratch, serial);
+				decode_elapsed = started.elapsed();
+				outcome
+			},
 			std::thread::sleep,
 		) else {
 			return;
 		};
 		let (width, height) = match result {
 			Ok(Some(picture)) => picture,
-			Ok(None) => return,
+			Ok(None) => {
+				#[cfg(target_os = "windows")]
+				if counters.pictures.load(Ordering::Relaxed) != before_pictures {
+					record_decode_time(counters, decode_elapsed);
+				}
+				#[cfg(not(target_os = "windows"))]
+				let _ = (before_pictures, decode_elapsed);
+				return;
+			}
 			Err(DecodeError::Busy) => {
 				// The retry budget expired: keep the decoder and its hardware path,
 				// and skip predictions until the requested keyframe arrives.
@@ -1312,8 +1532,8 @@ impl Worker {
 			return;
 		}
 		counters.sizes.record(width, height);
-		counters.pictures.fetch_add(1, Ordering::Relaxed);
-		let (presentation, elapsed) = decoder
+		counters.record_picture(user);
+		let (presentation, _) = decoder
 			.timing
 			.lock()
 			.ok()
@@ -1322,7 +1542,7 @@ impl Worker {
 				timing.take(tag)
 			})
 			.unwrap_or((None, std::time::Duration::ZERO));
-		record_decode_time(counters, elapsed);
+		record_decode_time(counters, decode_elapsed);
 		(self.sink)(RemoteFrame {
 			presentation,
 			user,
@@ -1377,6 +1597,53 @@ mod tests {
 		assert!(
 			timings.take(18).is_none(),
 			"duplicate output must not be delivered"
+		);
+	}
+
+	#[test]
+	fn decode_time_ewma_caps_outliers_and_decays_rapidly() {
+		let counters = DecoderCounters::default();
+		// A huge sparse inter-frame gap is clamped to MAX_DECODE_TIME_US (42 ms).
+		record_decode_time(&counters, Duration::from_millis(400));
+		assert_eq!(
+			counters.decode_us.load(Ordering::Relaxed),
+			MAX_DECODE_TIME_US
+		);
+		// Subsequent fast 2 ms HW decodes decay quickly rather than pinning at peak-hold.
+		for _ in 0..24 {
+			record_decode_time(&counters, Duration::from_millis(2));
+		}
+		let settled = counters.decode_us.load(Ordering::Relaxed);
+		assert!(
+			settled <= 4_500,
+			"decode_us failed to decay after spike: {settled} us"
+		);
+	}
+
+	#[test]
+	fn two_byte_rtx_padding_and_idle_padding_gap_preserve_following_idr() {
+		let mut receivers = Receivers::default();
+		receivers.announce(7, 700).unwrap();
+		receivers.announce_rtx(700, 701).unwrap();
+		assert!(receivers.push(700, 1, 900, true, &[0x65, 1]).is_some());
+		assert!(receivers.accept(7, true));
+		// Sequence 2 is a 0-byte padding packet dropped and repaired via 2-byte RFC 4588 RTX.
+		assert!(receivers.push(700, 3, 1800, true, &[0x41, 2]).is_none());
+		let (ssrc, seq, rest) = receivers.restore_rtx_slice(701, &[0, 2]).unwrap();
+		assert_eq!((ssrc, seq, rest), (700, 2, &[][..]));
+		assert!(receivers.push(ssrc, seq, 0, false, rest).is_some());
+		assert!(receivers.accept(7, false));
+
+		// A sequence gap on an empty padding packet while between pictures must flag loss
+		// without setting `broken` on the next intact IDR keyframe.
+		let mut assembler = Assembler::default();
+		assert!(assembler.push(10, 900, true, &[0x65, 1]).is_some());
+		assert!(assembler.push(12, 0, false, &[]).is_none());
+		assert!(assembler.lost);
+		assert!(!assembler.broken);
+		assert_eq!(
+			assembler.push(13, 1800, true, &[0x65, 2]),
+			Some(vec![0, 0, 0, 1, 0x65, 2])
 		);
 	}
 

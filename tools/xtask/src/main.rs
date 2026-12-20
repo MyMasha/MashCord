@@ -43,7 +43,13 @@ fn policy() -> Result<(), String> {
 		.output()
 		.map_err(|e| e.to_string())?;
 	if !output.status.success() {
-		return Err("cargo metadata failed".into());
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		let stderr = stderr.trim();
+		return Err(if stderr.is_empty() {
+			"cargo metadata failed".into()
+		} else {
+			format!("cargo metadata failed: {stderr}")
+		});
 	}
 	let metadata: serde_json::Value =
 		serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
