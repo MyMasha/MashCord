@@ -5783,8 +5783,13 @@ impl MessagingUi {
 
 		// Dedicated AI Noise Suppression (MashKrisp / DeepFilter) control with live status badge.
 		let (badge_text, badge_fill, badge_fg) = match effective.suppression {
+			NoiseSuppression::Studio => (
+				"ACTIVE • STUDIO AI",
+				colors.accent.gamma_multiply(0.28),
+				colors.text_strong,
+			),
 			NoiseSuppression::DeepFilter => (
-				"ACTIVE • MAXIMUM (STUDIO AI)",
+				"ACTIVE • MAXIMUM AI",
 				colors.accent.gamma_multiply(0.24),
 				colors.text_strong,
 			),
@@ -5814,7 +5819,7 @@ impl MessagingUi {
 
 		let mut ai_enabled = matches!(
 			effective.suppression,
-			NoiseSuppression::RnNoise | NoiseSuppression::DeepFilter
+			NoiseSuppression::RnNoise | NoiseSuppression::DeepFilter | NoiseSuppression::Studio
 		);
 		if design::switch(
 			ui,
@@ -5837,12 +5842,17 @@ impl MessagingUi {
 			(
 				NoiseSuppression::RnNoise,
 				"Balanced (Low CPU)",
-				"Ultra-light RNNoise neural engine + 75 Hz high-pass filter + adaptive VAD (~0.1 ms/frame).",
+				"Ultra-light RNNoise + 120 Hz 4th-order HPF + 15 ms lookahead voice gate (-72 dB pauses, ~0.05 ms/frame).",
 			),
 			(
 				NoiseSuppression::DeepFilter,
-				"Maximum (Studio AI)",
-				"DeepFilterNet3 48 kHz full-band AI + adaptive noise floor + hangover VAD for Krisp-grade clarity.",
+				"Maximum (AI Clarity)",
+				"DeepFilterNet3 48 kHz AI + RNNoise cross-VAD + 135 Hz HPF / 10.5 kHz LPF + 15 ms lookahead gate (-78 dB pauses).",
+			),
+			(
+				NoiseSuppression::Studio,
+				"Studio (Close Keyboard)",
+				"160 Hz HPF + 2 ms pre-neural de-click guard + DeepFilterNet3 + RNNoise cross-VAD + 9 kHz LPF + lookahead gate (-82 dB pauses).",
 			),
 		] {
 			if design::radio_row(ui, current_mode == mode, label, Some(detail)).clicked() {
@@ -5850,7 +5860,10 @@ impl MessagingUi {
 			}
 		}
 
-		if self.voice_processing.effective().suppression == NoiseSuppression::DeepFilter {
+		if matches!(
+			self.voice_processing.effective().suppression,
+			NoiseSuppression::DeepFilter | NoiseSuppression::Studio
+		) {
 			ui.add_space(4.0);
 			let mut atten = self.voice_processing.effective().attenuation_limit_db;
 			ui.horizontal(|ui| {
@@ -5869,7 +5882,7 @@ impl MessagingUi {
 			}
 			design::hint(
 				ui,
-				"Limits maximum suppression to preserve natural vocal warmth without cutting consonants (40 dB recommended).",
+				"Limits maximum DeepFilterNet3 suppression (100 dB uncapped recommended for cleanest keyboard and fan removal).",
 			);
 		}
 
@@ -5959,6 +5972,7 @@ impl MessagingUi {
 				(NoiseSuppression::Off, "Off"),
 				(NoiseSuppression::RnNoise, "Balanced (RNNoise)"),
 				(NoiseSuppression::DeepFilter, "Maximum (DeepFilter AI)"),
+				(NoiseSuppression::Studio, "Studio (Close Keyboard)"),
 				(NoiseSuppression::WebRtc, "WebRTC"),
 			];
 			design::row(

@@ -153,16 +153,19 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — Thèmes Animés Anime & Stabilité Voix/Streams
+          NOTES="## MashCord ${TAG} — Streams Zero-Copy GPU & Voix IA Studio/Krisp
 
-          ### Nouveaux thèmes animés anime
-          - **Moteur d'arrière-plan animé borné** : prise en charge des fonds animés WebP, GIF et APNG (≤ 2 MiB compressé, décodage hors thread UI, une texture GPU réutilisée, pause fenêtre minimisée et respect de *Reduced Motion*).
-          - **5 nouveaux thèmes animés intégrés** : **Masha Kujou · Animated**, **Alya Kujou · Animated**, **Frieren · Animated**, **Zero Two · Animated** et **Rem · Animated** (mouvement des cheveux, clignement naturel des yeux, mouvement des mains et particules d'ambiance).
+          ### Streams — Pipeline Windows Zero-Copy GPU, Fluidité & UI Focus
+          - **Capture & encodage 100 % GPU sur Windows** : capture WGC native (\`CreateFreeThreaded\`, anneau VRAM recyclé) → conversion et mise à l'échelle \`ID3D11VideoProcessor\` BGRA→NV12 directement vers l'encodeur matériel Media Foundation (\`d3d11=true\`, \`IMFAsyncCallback\` événementiel, zéro readback PCIe quand la prévisualisation est masquée).
+          - **Réception & décodage accélérés** : \`BufferPool\` borné, upload \`Layout::Nv12Strided\` aligné 256 octets directement vers \`wgpu\` sans re-padding, partage d'un seul \`ID3D11Device\` DXVA, décodage pièces jointes en \`MFVideoFormat_NV12\` (~3,4× plus rapide) et correction du batching \`begin_batch/flush\` + skip des mipmaps en plein écran (-25 % VRAM).
+          - **Fluidité, A/V Sync & UI** : EWMA rapide sur le délai de décodage, éviction playout consciente des GOP/keyframes, buffers UDP 2 MiB + drain par lots, writer WebSocket non-bloquant, crypto RTP \`AeadInPlace\` zéro-alloc, suppression des tempêtes PLI sur écran statique, skip des panneaux masqués et du backdrop en plein écran, et correction du gel pop-out lorsque la fenêtre principale est minimisée.
 
-          ### Correctifs réseau, micro & streams (Go Live)
-          - **Fin des bugs micro dans le temps** : suppression du rechargement ONNX DeepFilterNet3 synchrone sur le thread audio lors d'un reset (clonage instantané d'un modèle compilé), vidage des anneaux pendant les transitions DAVE et bornage de la dérive d'horloge haut-parleur/micro.
-          - **Stabilité réseau & vocal** : TCP keepalive 30 s sur Gateway/Voice, Opus vocal passé en 96 kbps VBR VoIP avec FEC in-band, 5 tentatives de reprise WebSocket (\`op 7\`) avec backoff, tolérance de 3 ACK heartbeat manqués et délai de reconnexion relevé.
-          - **Fin des crashs stream & chutes en 420p** : grâce de réordonnancement TWCC de 40 ms + padding RFC 3550 + extensions RTP 2 octets RFC 8285, fenêtre de réordonnancement vidéo étendue (1 024 paquets / 2 MiB par source), reprise WebSocket \`op 7\`/\`op 9\` et migration \`STREAM_SERVER_UPDATE\`, \`op 15\` sink wants par SSRC, lissage/reprise du débit sortant, et tolérance Windows WGC + bascule gracieuse vidéo seule en cas de coupure audio loopback.
+          ### Voix — Nouveaux Modes IA Balanced / Maximum / Studio & Stabilité WASAPI
+          - **3 profils de débruitage IA validés sur micro sensible & clavier mécanique** :
+            - **Balanced (RNNoise)** (~0,05 ms) : HPF 4ᵉ ordre 120 Hz + RNNoise + gate lookahead 15 ms (\`-72 dB\`, hold 240 ms anti-coupure fin de phrase).
+            - **Maximum (DeepFilter AI)** (défaut 100 dB, ~0,56 ms) : HPF 135 Hz + DeepFilterNet3 (\`Zero-Mask -8 dB\`, \`PF 0.03\`) + Cross-VAD RNNoise + gate lookahead 15 ms (\`-78 dB\`) + LPF doux 10,5 kHz.
+            - **Studio (Clavier proche)** : HPF 160 Hz + De-Clic transitoires 2 ms (\`-22 dB\` hors-voix) + DeepFilterNet3 + Cross-VAD RNNoise + gate lookahead 15 ms (\`-82 dB\`) + LPF 9 kHz.
+          - **Chaîne audio temps réel & reconnexion** : \`GainController2\` déplacé avant le débruitage (zéro remontée du bruit en silence), priorité Windows MMCSS \`Pro Audio\`, thread \`voice-playback\` découplé du DSP micro, fondus cosinus 5 ms anti-craquement, buffer de gigue adaptatif 16 slots avec FEC in-band Opus, PLC stream aligné 120 échantillons, hot-swap WASAPI instantané via \`IMMNotificationClient\`, et reprise loopback audio isolée sans couper la vidéo.
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
@@ -173,10 +176,10 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --title "MashCord ${TAG} — Thèmes Animés Anime & Stabilité Voix/Streams" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --title "MashCord ${TAG} — Streams Zero-Copy GPU & Voix IA Studio/Krisp" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" release-assets/* \
-              --title "MashCord ${TAG} — Thèmes Animés Anime & Stabilité Voix/Streams" \
+              --title "MashCord ${TAG} — Streams Zero-Copy GPU & Voix IA Studio/Krisp" \
               --notes "${NOTES}" \
               --latest
           fi

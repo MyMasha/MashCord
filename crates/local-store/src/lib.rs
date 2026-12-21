@@ -2965,6 +2965,16 @@ mod tests {
 			.attenuation_limit_db = 35;
 		store.save_app_preferences(&value).unwrap();
 		assert_eq!(store.app_preferences().unwrap(), value);
+		value.voice_processing.as_mut().unwrap().custom.suppression =
+			model::voice_settings::NoiseSuppression::Studio;
+		value
+			.voice_processing
+			.as_mut()
+			.unwrap()
+			.custom
+			.attenuation_limit_db = 100;
+		store.save_app_preferences(&value).unwrap();
+		assert_eq!(store.app_preferences().unwrap(), value);
 		value.transparency = 101;
 		assert!(store.save_app_preferences(&value).is_err());
 		value.transparency = 30;

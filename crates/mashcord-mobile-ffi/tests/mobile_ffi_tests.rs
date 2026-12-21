@@ -124,7 +124,21 @@ fn voice_session_end_to_end_denoises_encodes_seals_opens_decodes_and_bounds_deco
 
 #[test]
 fn mobile_audio_pipeline_hotswaps_all_tiers_cleanly() {
-	let mut pipe = MobileAudioPipeline::new(SuppressorMode::Off, 40.0).expect("init off");
+	assert_eq!(MobileAudioPipeline::mode_from_i32(0), SuppressorMode::Off);
+	assert_eq!(
+		MobileAudioPipeline::mode_from_i32(1),
+		SuppressorMode::Balanced
+	);
+	assert_eq!(
+		MobileAudioPipeline::mode_from_i32(2),
+		SuppressorMode::Maximum
+	);
+	assert_eq!(
+		MobileAudioPipeline::mode_from_i32(3),
+		SuppressorMode::Studio
+	);
+
+	let mut pipe = MobileAudioPipeline::new(SuppressorMode::Off, 100.0).expect("init off");
 	let mut frame = [0_i16; FRAME_SAMPLES];
 	for (i, slot) in frame.iter_mut().enumerate() {
 		*slot = (((i * 37) % 1000) as i16 - 500) * 4;
@@ -133,10 +147,11 @@ fn mobile_audio_pipeline_hotswaps_all_tiers_cleanly() {
 		SuppressorMode::Off,
 		SuppressorMode::Balanced,
 		SuppressorMode::Maximum,
+		SuppressorMode::Studio,
 		SuppressorMode::Balanced,
 		SuppressorMode::Off,
 	] {
-		pipe.configure(mode, 35.0).expect("configure mode");
+		pipe.configure(mode, 100.0).expect("configure mode");
 		let mut copy = frame;
 		let t = pipe.process_pcm16_frame(&mut copy).expect("process frame");
 		assert!(t.input_db.is_finite() && t.output_db.is_finite());

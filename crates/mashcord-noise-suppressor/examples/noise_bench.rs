@@ -151,45 +151,35 @@ fn main() {
 			"Off (Bypass)",
 			SuppressorConfig {
 				mode: SuppressorMode::Off,
-				soft_agc: false,
 				..SuppressorConfig::default()
 			},
 		),
 		(
-			"Balanced (RNNoise + HPF + VAD)",
+			"Balanced (HPF4 120 + RNNoise + LA Gate -72dB)",
 			SuppressorConfig {
 				mode: SuppressorMode::Balanced,
-				soft_agc: false,
 				..SuppressorConfig::default()
 			},
 		),
 		(
-			"Maximum (DFN3, atten=30dB, pf=0.00)",
-			SuppressorConfig {
-				mode: SuppressorMode::Maximum,
-				attenuation_limit_db: 30.0,
-				post_filter_beta: 0.0,
-				soft_agc: false,
-				..SuppressorConfig::default()
-			},
-		),
-		(
-			"Maximum (DFN3, atten=40dB, pf=0.00) [DEFAULT]",
+			"Maximum (DFN3 40dB, PF0.03, LA Gate -78dB)",
 			SuppressorConfig {
 				mode: SuppressorMode::Maximum,
 				attenuation_limit_db: 40.0,
-				post_filter_beta: 0.0,
-				soft_agc: false,
 				..SuppressorConfig::default()
 			},
 		),
 		(
-			"Maximum (DFN3, atten=100dB, pf=0.03)",
+			"Maximum (DFN3 100dB, PF0.03, -78dB) [DEFAULT]",
 			SuppressorConfig {
 				mode: SuppressorMode::Maximum,
-				attenuation_limit_db: 100.0,
-				post_filter_beta: 0.03,
-				soft_agc: false,
+				..SuppressorConfig::default()
+			},
+		),
+		(
+			"Studio (DeClick + DFN3 100dB + LPF9k -82dB)",
+			SuppressorConfig {
+				mode: SuppressorMode::Studio,
 				..SuppressorConfig::default()
 			},
 		),

@@ -130,33 +130,6 @@ impl BiquadHighPass {
 		self.z1 = z1;
 		self.z2 = z2;
 	}
-
-	/// Fast in-place biquad pass for frames already sanitized to finite `[-1.0, 1.0]`.
-	///
-	/// Flushes subnormals once per 64-sample block (poles stay well above `f32::MIN_POSITIVE`
-	/// across 64 samples) and keeps all 7 filter scalars in registers.
-	#[inline]
-	pub(crate) fn process_sanitized_in_place(&mut self, samples: &mut [f32]) {
-		let (b0, b1, b2, a1, a2) = (self.b0, self.b1, self.b2, self.a1, self.a2);
-		let (mut z1, mut z2) = (self.z1, self.z2);
-		for chunk in samples.chunks_mut(64) {
-			for sample in chunk {
-				let x = *sample;
-				let y = b0 * x + z1;
-				z1 = b1 * x - a1 * y + z2;
-				z2 = b2 * x - a2 * y;
-				*sample = y;
-			}
-			if z1.abs() < DENORMAL_FLUSH {
-				z1 = 0.0;
-			}
-			if z2.abs() < DENORMAL_FLUSH {
-				z2 = 0.0;
-			}
-		}
-		self.z1 = z1;
-		self.z2 = z2;
-	}
 }
 
 /// High-precision mono resampler targeting canonical 48 kHz 10 ms (`480`-sample) frames.

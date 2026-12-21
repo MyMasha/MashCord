@@ -30,13 +30,14 @@ fn suppressor_config(settings: Processing) -> Option<SuppressorConfig> {
 	let mode = match settings.suppression {
 		NoiseSuppression::RnNoise => SuppressorMode::Balanced,
 		NoiseSuppression::DeepFilter => SuppressorMode::Maximum,
+		NoiseSuppression::Studio => SuppressorMode::Studio,
 		NoiseSuppression::Off | NoiseSuppression::WebRtc => return None,
 	};
 	Some(SuppressorConfig {
 		mode,
 		attenuation_limit_db: f32::from(settings.attenuation_limit_db.clamp(6, 100)),
 		// Digital AGC2 is handled explicitly below when `settings.automatic_gain` is on;
-		// keep the built-in soft peak limiter active while avoiding double AGC.
+		// keep the built-in `-1 dBFS` soft peak limiter active while avoiding double AGC.
 		soft_agc: false,
 		..SuppressorConfig::default()
 	})
@@ -58,7 +59,10 @@ impl Echo {
 	}
 
 	pub fn has_deep_filter(&self) -> bool {
-		self.settings.suppression == NoiseSuppression::DeepFilter && self.suppressor.is_some()
+		matches!(
+			self.settings.suppression,
+			NoiseSuppression::DeepFilter | NoiseSuppression::Studio
+		) && self.suppressor.is_some()
 	}
 
 	pub fn has_neural_suppressor(&self) -> bool {
@@ -107,7 +111,9 @@ impl Echo {
 			});
 		}
 		if settings.automatic_gain && self.gain.is_none() {
-			// Digital-only AGC runs after the chosen denoiser. It never changes OS mic gain.
+			// Digital-only AGC runs BEFORE neural suppression + lookahead gating (so it never
+			// amplifies post-gate pauses back up into Opus); for WebRTC/Off it runs after WebRTC.
+			// It never changes OS mic gain.
 			self.gain = Some(processor(Config {
 				gain_controller2: Some(GainController2 {
 					adaptive_digital: Some(AdaptiveDigital {
@@ -207,6 +213,14 @@ impl Echo {
 					.map_err(|_| "Microphone processing failed")?;
 				chunk.copy_from_slice(&output);
 			}
+			if self.suppressor.is_some()
+				&& let Some(gain) = &mut self.gain
+			{
+				let mut output = [0.0; 480];
+				gain.process_capture_f32(&[chunk], &mut [&mut output])
+					.map_err(|_| "Automatic gain processing failed")?;
+				chunk.copy_from_slice(&output);
+			}
 			if let Some(suppressor) = &mut self.suppressor {
 				let start = time_noise.then(Instant::now);
 				let stats = suppressor.process_frame(chunk)?;
@@ -232,7 +246,9 @@ impl Echo {
 		} else {
 			raw_input_db
 		};
-		if let Some(gain) = &mut self.gain {
+		if self.suppressor.is_none()
+			&& let Some(gain) = &mut self.gain
+		{
 			for chunk in frame.as_chunks_mut::<480>().0 {
 				let mut output = [0.0; 480];
 				gain.process_capture_f32(&[chunk], &mut [&mut output])
@@ -275,5 +291,44 @@ impl Echo {
 		};
 
 		Ok(noise_time)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn studio_activates_deep_filter_and_agc_runs_before_noise_gate() {
+		let mut echo = Echo::new();
+		echo.configure(Processing {
+			suppression: NoiseSuppression::Studio,
+			attenuation_limit_db: 100,
+			echo_cancellation: false,
+			automatic_gain: true,
+			..Processing::default()
+		})
+		.expect("configure studio + agc");
+		assert!(echo.has_deep_filter());
+		assert!(echo.has_neural_suppressor());
+
+		// Feed 40 frames (800 ms) of quiet -58 dBFS room hiss with AGC2 enabled:
+		// because NoiseSuppressor + LookaheadVoiceGate run AFTER GainController2, pauses must stay
+		// crushed well below -65 dBFS instead of being amplified back up by AGC2.
+		let mut lcg: u32 = 0x1357_9BDF;
+		let mut last_out_db = 0.0_f32;
+		for _ in 0..40 {
+			let mut frame: [f32; 960] = std::array::from_fn(|_| {
+				lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+				let white = ((lcg >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0;
+				white * 0.002
+			});
+			echo.capture(&mut frame, false).expect("capture hiss");
+			last_out_db = rms_db(&frame);
+		}
+		assert!(
+			last_out_db < -65.0,
+			"AGC2 must not amplify post-gate silence/hiss back up (got {last_out_db:.1} dBFS)"
+		);
 	}
 }

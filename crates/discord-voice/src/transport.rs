@@ -137,24 +137,24 @@ fn configure_udp_socket(socket: &UdpSocket) {
 #[allow(unsafe_code)]
 fn configure_udp_socket(socket: &UdpSocket) {
 	use std::os::unix::io::AsRawFd;
-	const UDP_BUFFER_BYTES: libc::c_int = 2 * 1024 * 1024;
+	let buf_bytes: libc::c_int = 2 * 1024 * 1024;
 	let fd = socket.as_raw_fd();
 	let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-	// SAFETY: `fd` is a live socket descriptor owned by `socket`, and `UDP_BUFFER_BYTES`
-	// is a valid `c_int` of length `len`.
+	// SAFETY: `fd` is a live socket descriptor owned by `socket`, and `buf_bytes`
+	// is a valid `c_int` of length `len` alive for both `setsockopt` calls.
 	unsafe {
 		let _ = libc::setsockopt(
 			fd,
 			libc::SOL_SOCKET,
 			libc::SO_RCVBUF,
-			(&UDP_BUFFER_BYTES as *const libc::c_int).cast::<libc::c_void>(),
+			(&raw const buf_bytes).cast::<libc::c_void>(),
 			len,
 		);
 		let _ = libc::setsockopt(
 			fd,
 			libc::SOL_SOCKET,
 			libc::SO_SNDBUF,
-			(&UDP_BUFFER_BYTES as *const libc::c_int).cast::<libc::c_void>(),
+			(&raw const buf_bytes).cast::<libc::c_void>(),
 			len,
 		);
 	}

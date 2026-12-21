@@ -508,8 +508,10 @@ impl Audio {
 					}
 					let processing = *selected_processing.borrow_and_update();
 					let mut processing_applied = true;
-					if processing.suppression == NoiseSuppression::DeepFilter
-						&& !echo.has_deep_filter()
+					if matches!(
+						processing.suppression,
+						NoiseSuppression::DeepFilter | NoiseSuppression::Studio
+					) && !echo.has_deep_filter()
 					{
 						match df_warm_state.load(Ordering::Acquire) {
 							DF_WARM_IDLE => {
@@ -634,7 +636,7 @@ impl Audio {
 										Ordering::Relaxed,
 									);
 									worker_gate.preview_reduction_tenths.store(
-										(telemetry.reduction_db.clamp(0.0, 60.0) * 10.0) as u16,
+										(telemetry.reduction_db.clamp(0.0, 90.0) * 10.0) as u16,
 										Ordering::Relaxed,
 									);
 									worker_gate.preview_noise_floor.store(
@@ -2415,6 +2417,7 @@ pub fn debug_processing_check() {
 	for suppression in [
 		NoiseSuppression::RnNoise,
 		NoiseSuppression::DeepFilter,
+		NoiseSuppression::Studio,
 		NoiseSuppression::WebRtc,
 	] {
 		dsp.configure(Processing {

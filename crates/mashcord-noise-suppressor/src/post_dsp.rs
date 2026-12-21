@@ -2,8 +2,8 @@
 
 use crate::FRAME_SAMPLES;
 
-/// Default hangover time in 10 ms frames (30 frames = 300 ms) so word tails never clip.
-pub const DEFAULT_VAD_HANGOVER_FRAMES: u16 = 30;
+/// Default hangover time in 10 ms frames (25 frames = 250 ms) so word tails never clip.
+pub const DEFAULT_VAD_HANGOVER_FRAMES: u16 = 25;
 
 /// Gentle soft-expander floor applied only during dual-confirmed deep pauses (~-14 dB) so
 /// residual ticks fade smoothly without ever cutting soft consonants or word onsets.

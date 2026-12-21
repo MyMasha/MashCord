@@ -33,12 +33,14 @@ pub enum NoiseSuppression {
 	#[default]
 	RnNoise,
 	WebRtc,
-	/// Studio / Krisp-grade full-band 48 kHz AI suppression (DeepFilterNet3).
+	/// Maximum full-band 48 kHz AI suppression (DeepFilterNet3 + RNNoise Cross-VAD + lookahead gate).
 	DeepFilter,
+	/// Studio / Close Keyboard AI suppression (DeepFilterNet3 + de-click + spectral gate).
+	Studio,
 }
 
 const fn default_attenuation_limit_db() -> u8 {
-	40
+	100
 }
 
 /// Live acoustic telemetry from the voice capture pipeline for the microphone test and meters.
@@ -48,7 +50,7 @@ pub struct VoiceTelemetry {
 	pub input_db: f32,
 	/// Post-DSP processed microphone RMS level in dBFS (`-100.0..=0.0`).
 	pub output_db: f32,
-	/// Smoothed noise reduction applied in dB (`0.0..=60.0`).
+	/// Smoothed noise reduction applied in dB (`0.0..=90.0`).
 	pub reduction_db: f32,
 	/// Adaptive ambient noise floor estimate in dBFS (`-90.0..=-20.0`).
 	pub noise_floor_db: f32,

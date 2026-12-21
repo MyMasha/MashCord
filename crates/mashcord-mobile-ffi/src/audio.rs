@@ -14,12 +14,13 @@ pub struct MobileAudioPipeline {
 }
 
 impl MobileAudioPipeline {
-	/// Maps integer mode from Kotlin/JNI (`0 = Off`, `1 = Balanced`, `2 = Maximum Dual-AI v3`).
+	/// Maps integer mode from Kotlin/JNI (`0 = Off`, `1 = Balanced`, `2 = Maximum`, `3 = Studio`).
 	#[must_use]
 	pub fn mode_from_i32(raw: i32) -> SuppressorMode {
 		match raw {
 			0 => SuppressorMode::Off,
 			1 => SuppressorMode::Balanced,
+			3 => SuppressorMode::Studio,
 			_ => SuppressorMode::Maximum,
 		}
 	}
