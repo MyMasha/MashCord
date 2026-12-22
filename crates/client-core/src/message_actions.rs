@@ -57,7 +57,7 @@ impl State {
 	pub(crate) fn cancel_message_actions(&mut self) {
 		self.polls.reset();
 		for ((channel, message), edit) in std::mem::take(&mut self.message_actions.edits) {
-			self.resident.remove(channel);
+			self.resident.mark_dirty(channel);
 			if !edit.observed
 				&& self.selected == Some(channel)
 				&& self
@@ -68,6 +68,7 @@ impl State {
 				let _ = self
 					.timeline
 					.patch(content_patch(channel, message, edit.before));
+				self.bump_timeline_revision();
 			}
 			self.message_actions
 				.failed_edits
@@ -125,6 +126,7 @@ impl State {
 			},
 		);
 		self.revision += 1;
+		self.bump_timeline_revision();
 		Some(request)
 	}
 	pub fn apply_edit_result(
@@ -142,7 +144,7 @@ impl State {
 		{
 			return;
 		}
-		self.resident.remove(channel);
+		self.resident.mark_dirty(channel);
 		let Some(edit) = self.message_actions.edits.remove(&(channel, message)) else {
 			return;
 		};
@@ -183,6 +185,9 @@ impl State {
 			}
 		}
 		self.revision += 1;
+		if self.selected == Some(channel) {
+			self.bump_timeline_revision();
+		}
 	}
 	pub(crate) fn optimistic_pin(&mut self, channel: Id, message: Id, pinned: bool) -> Option<u64> {
 		if self.message_actions.pin_pending(channel, message)
@@ -218,6 +223,9 @@ impl State {
 			},
 		);
 		self.revision += 1;
+		if self.selected == Some(channel) {
+			self.bump_timeline_revision();
+		}
 		Some(request)
 	}
 	pub fn apply_pin_result(
@@ -260,6 +268,9 @@ impl State {
 			self.pins_changed = Some(channel);
 		}
 		self.revision += 1;
+		if self.selected == Some(channel) {
+			self.bump_timeline_revision();
+		}
 	}
 }
 pub(crate) fn content_patch(channel: Id, id: Id, content: String) -> MessagePatch {

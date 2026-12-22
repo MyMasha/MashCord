@@ -481,6 +481,7 @@ pub(crate) fn activity_card(
 						.ends_at
 						.map_or(activity.started_at.is_some(), |end| end > now)
 						&& ui.is_rect_visible(ui.min_rect())
+						&& design::viewport_active(ui.ctx())
 					{
 						ui.ctx()
 							.request_repaint_after(std::time::Duration::from_secs(1));
@@ -1418,11 +1419,13 @@ pub(crate) fn typing_badge(ui: &mut egui::Ui, rect: Rect, status: Option<&str>, 
 	let painter = ui.painter();
 	painter.rect_filled(pill.expand(ring_width), radius + ring_width, ring);
 	painter.rect_filled(pill, radius, fill);
+	let active = design::viewport_active(ui.ctx());
 	let time = ui.input(|input| input.time);
-	let animate = !crate::power_modules::tweak_on(
-		ui.ctx(),
-		extensions::InterfaceTweak::StaticTypingIndicator,
-	) && !crate::power_modules::reduced_motion(ui.ctx());
+	let animate = active
+		&& !crate::power_modules::tweak_on(
+			ui.ctx(),
+			extensions::InterfaceTweak::StaticTypingIndicator,
+		) && !crate::power_modules::reduced_motion(ui.ctx());
 	for dot in 0..3 {
 		// Each dot brightens a third of a 1.2 s cycle after the previous one.
 		let phase = (time / 1.2 - f64::from(dot) / 3.0).rem_euclid(1.0);
@@ -1440,14 +1443,15 @@ pub(crate) fn typing_badge(ui: &mut egui::Ui, rect: Rect, status: Option<&str>, 
 			dot_color.gamma_multiply(0.45 + 0.55 * pulse),
 		);
 	}
-	// Animates only while someone is typing; indicators expire within ten seconds, so still
-	// dots still need a slow frame to disappear on time.
-	ui.ctx()
-		.request_repaint_after(std::time::Duration::from_millis(if animate {
-			50
-		} else {
-			1000
-		}));
+	// Animates only while focused & visible; static dots sleep until typing expiry (~10 s)
+	// instead of polling every second, and unfocused windows schedule zero background repaints.
+	if animate {
+		ui.ctx()
+			.request_repaint_after(std::time::Duration::from_millis(80));
+	} else if active {
+		ui.ctx()
+			.request_repaint_after(std::time::Duration::from_secs(10));
+	}
 	ui.allocate_rect(pill.expand(ring_width), egui::Sense::hover())
 		.on_hover_text(crate::i18n::translate("typing-badge-typing"));
 }
@@ -1855,67 +1859,8 @@ fn section(ui: &mut egui::Ui, theme: &Theme, count: &mut usize, text: &str, full
 		ui.add_space(2.0);
 	}
 }
-/// Stand-ins for the sections every profile that is not private lists, laid out like [`section`]
-/// and the row under it: Member Since with its date row and, when `note` is shown, the private
-/// note. About Me, roles and connections depend on the profile, so they are not sketched.
-fn pending_sections(ui: &mut egui::Ui, count: &mut usize, full: bool, note: bool) {
-	let (gap, after_heading, heading, body) = if full {
-		(18.0, 4.0, 13.0, 15.0)
-	} else {
-		(10.0, 2.0, 12.0, 13.0)
-	};
-	if *count > 0 {
-		ui.add_space(gap);
-	}
-	let drawn = 1 + usize::from(note);
-	*count += drawn;
-	// Labels lay text out on whole-point rows.
-	let (heading, body) = ui.fonts_mut(|fonts| {
-		(
-			fonts
-				.row_height(&egui::FontId::proportional(heading))
-				.round(),
-			fonts.row_height(&egui::FontId::proportional(body)).round(),
-		)
-	});
-	let spacing = ui.spacing().item_spacing.y;
-	// The date row is a wrapped horizontal row, at least one control tall.
-	let date = ui.spacing().interact_size.y.max(body);
-	let section = heading + spacing + after_heading;
-	let note_height = if note {
-		spacing + gap + section + body
-	} else {
-		0.0
-	};
-	let height = section + date + note_height;
-	crate::skeleton::custom(
-		ui,
-		&crate::i18n::translate("profiles-show-loading-profile"),
-		vec2(ui.available_width(), height),
-		|painter, rect, fill| {
-			// (section top, heading width, row height, row width) for Member Since, then the note.
-			let note_top = rect.top() + section + date + spacing + gap;
-			let sections = [
-				(rect.top(), 88.0, date, 160.0),
-				(note_top, 56.0, body, rect.width() * 0.6),
-			];
-			for (top, heading_width, row, row_width) in sections.into_iter().take(drawn) {
-				crate::skeleton::bar(
-					painter,
-					fill,
-					pos2(rect.left(), top + (heading - 10.0) * 0.5),
-					vec2(heading_width, 10.0),
-				);
-				crate::skeleton::bar(
-					painter,
-					fill,
-					pos2(rect.left(), top + section + (row - 10.0) * 0.5),
-					vec2(row_width.min(rect.width()), 10.0),
-				);
-			}
-		},
-	);
-}
+/// Profile metadata reconciles silently when it arrives without flashing grey skeleton blocks.
+fn pending_sections(_ui: &mut egui::Ui, _count: &mut usize, _full: bool, _note: bool) {}
 /// The compact card's all-caps headings read as shouting at full-profile scale.
 fn sentence(text: &str) -> String {
 	let turkish = crate::i18n::current().resolved() == crate::i18n::Language::Turkish;
@@ -2746,31 +2691,12 @@ pub(crate) fn debug_activity_panel(state: &State) {
 	);
 }
 
-/// A [`mutual_row`]: a 32px face inset 8px, then the name 12px after it.
-const PENDING_MUTUAL: crate::skeleton::Row = crate::skeleton::Row {
-	height: MUTUAL_ROW,
-	avatar: 32.0,
-	square: false,
-	lines: 1,
-	inset: 8.0,
-};
-
-/// The Board tab while the profile loads. A loaded board is often only its "empty" or
-/// "unavailable" line, so one text line stands in for it.
+/// Calm status label while full-profile tab metadata loads in the background.
 fn pending_board(ui: &mut egui::Ui, label: &str) {
-	let line = ui.text_style_height(&egui::TextStyle::Body);
-	crate::skeleton::custom(
-		ui,
-		label,
-		vec2(ui.available_width(), line),
-		|painter, rect, fill| {
-			crate::skeleton::bar(
-				painter,
-				fill,
-				pos2(rect.left(), rect.center().y - 5.0),
-				vec2((rect.width() * 0.5).min(200.0), 10.0),
-			);
-		},
+	ui.label(
+		RichText::new(label)
+			.size(13.0)
+			.color(design::palette(ui).muted),
 	);
 }
 
@@ -2890,12 +2816,7 @@ fn full_panel(
 			&& data.is_none()
 		{
 			let label = crate::i18n::translate("profiles-show-loading-profile");
-			if *tab == FullTab::Board {
-				pending_board(ui, &label);
-			} else {
-				let gap = ui.spacing().item_spacing.y;
-				crate::skeleton::rows_spaced(ui, &label, PENDING_MUTUAL, 3, gap);
-			}
+			pending_board(ui, &label);
 			return;
 		}
 		match tab {
@@ -3446,10 +3367,12 @@ fn message_input(
 				);
 				let label = crate::i18n::translate("profiles-message-send");
 				if session.message_pending {
-					egui::Spinner::new()
-						.size(16.0)
-						.color(theme.muted)
-						.paint_at(ui, rect.shrink(7.0));
+					icons::paint(
+						ui.painter(),
+						Icon::Send,
+						rect.shrink(8.0),
+						theme.muted.gamma_multiply(0.5),
+					);
 				} else {
 					if can_send {
 						ui.painter().circle_filled(

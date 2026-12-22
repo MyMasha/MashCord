@@ -90,6 +90,8 @@ pub struct Gate {
 	output_latency_ms: AtomicU16,
 	/// Playback frames dropped by `voice-playback` when the output ring was full.
 	playback_drops: AtomicU64,
+	/// True while `CapturePipeline` holds a staged 10 ms half-frame waiting for its second half.
+	capture_half_pending: AtomicBool,
 }
 impl Default for Gate {
 	fn default() -> Self {
@@ -124,6 +126,7 @@ impl Default for Gate {
 			output_gaps: std::array::from_fn(|_| AtomicU64::new(0)),
 			output_latency_ms: AtomicU16::new(0),
 			playback_drops: AtomicU64::new(0),
+			capture_half_pending: AtomicBool::new(false),
 		}
 	}
 }
@@ -240,6 +243,7 @@ impl Audio {
 			.spawn(move || playback_worker(playback_gate, playback, playback_handoff))
 			.map_err(|_| "Could not start audio playback worker")?;
 		let playback_thread = playback_handle.thread().clone();
+		worker_handoff.set_thread(playback_thread.clone());
 		let (settings, mut selected) = tokio::sync::watch::channel(settings);
 		let (processing, mut selected_processing) =
 			tokio::sync::watch::channel(VoiceProcessing::from_legacy(false).effective());
@@ -248,7 +252,8 @@ impl Audio {
 			.name("voice-audio".into())
 			.spawn(move || {
 				let _priority = crate::timer::AudioThreadPriority::acquire();
-				let _resolution = crate::timer::Resolution::acquire();
+				// Only hold 1 ms OS timer resolution while capture is actively running.
+				let mut resolution: Option<crate::timer::Resolution> = None;
 				let worker_thread = std::thread::current();
 				let hot_swap = Arc::new(HotSwapFlags::default());
 				#[cfg(target_os = "windows")]
@@ -263,8 +268,9 @@ impl Audio {
 				let mut full_echo_reset = false;
 				let df_warm_state = Arc::new(AtomicU8::new(DF_WARM_IDLE));
 				let mut opened_at: Option<Instant> = None;
-				let mut last_selection: Option<Devices> = None;
+				let mut last_selection = selected.borrow_and_update().clone();
 				let mut opened_once = false;
+				let mut was_capturing = false;
 				// Unplugged headphones or a changed system default reopen devices instead of
 				// ending the call; only a persistent failure is reported.
 				let mut recovery_attempts = 0u8;
@@ -273,12 +279,15 @@ impl Audio {
 				let mut next_input_retry = Instant::now() + input_backoff;
 				'audio: while !worker_gate.stopped.load(Ordering::Acquire) {
 					let revision = worker_gate.revision.load(Ordering::Acquire);
-					let current = selected.borrow_and_update().clone();
-					if last_selection.as_ref() != Some(&current) {
-						last_selection = Some(current.clone());
-						recovery_attempts = 0;
-						input_backoff = FAST_RECOVERY_MIN;
+					if selected.has_changed().unwrap_or(false) {
+						let next = selected.borrow_and_update();
+						if last_selection != *next {
+							last_selection.clone_from(&next);
+							recovery_attempts = 0;
+							input_backoff = FAST_RECOVERY_MIN;
+						}
 					}
+					let current = &last_selection;
 					if streams.is_some()
 						&& opened_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(5))
 					{
@@ -290,6 +299,11 @@ impl Audio {
 					{
 						worker_handoff.replace(None);
 						streams = None;
+						resolution = None;
+						was_capturing = false;
+						worker_gate
+							.capture_half_pending
+							.store(false, Ordering::Release);
 					}
 					let render_changed = hot_swap
 						.default_render_changed
@@ -305,11 +319,11 @@ impl Audio {
 						}
 						// Direction-isolated output hot-swap (never drops healthy mic if avoidable).
 						let want_output_reopen = (render_changed || poll_due)
-							&& active.default_output_changed(&current)
-							|| (state_changed && active.selected_output_reclaimable(&current));
+							&& active.default_output_changed(current)
+							|| (state_changed && active.selected_output_reclaimable(current));
 						if want_output_reopen {
 							if active.reopen_output_only(
-								&current,
+								current,
 								&worker_gate,
 								revision,
 								&worker_handoff,
@@ -320,18 +334,20 @@ impl Audio {
 								worker_gate.revision.fetch_add(1, Ordering::AcqRel);
 								worker_handoff.replace(None);
 								streams = None;
+								resolution = None;
+								was_capturing = false;
 								continue;
 							}
 						}
 						// Direction-isolated microphone hot-swap (never interrupts speaker playback).
 						let want_input_reopen = (capture_changed || poll_due)
 							&& worker_gate.input_enabled.load(Ordering::Acquire)
-							&& active.default_input_changed(&current);
+							&& active.default_input_changed(current);
 						if want_input_reopen {
 							active._input = None;
 							active.input_id = None;
 							if active.try_reopen_input(
-								&current,
+								current,
 								&worker_gate,
 								revision,
 								&worker_thread,
@@ -355,17 +371,22 @@ impl Audio {
 						}
 					}
 					if !worker_gate.ready.load(Ordering::Acquire) {
+						resolution = None;
 						// An established stream can stay open across a brief MLS rekey.
 						// The callback gate silences it, and the generation flushes old PCM.
 						if let Some((_, active)) = &mut streams {
-							drain_raw_ring(&mut active.input);
-							active.capture_pipeline.reset();
-							for _ in 0..RING_FRAMES {
-								let _ = active.reference.pop();
+							if was_capturing || active.input.slots() > 0 {
+								drain_raw_ring(&mut active.input);
+								active.capture_pipeline.reset();
+								was_capturing = false;
+								worker_gate
+									.capture_half_pending
+									.store(false, Ordering::Release);
 							}
+							while active.reference.pop().is_ok() {}
 						}
 						metrics.poll(false, 0, false, 0);
-						std::thread::park_timeout(Duration::from_millis(10));
+						std::thread::park_timeout(Duration::from_millis(100));
 						continue;
 					}
 					if worker_gate.failed_revision.load(Ordering::Acquire) == revision
@@ -377,6 +398,8 @@ impl Audio {
 						worker_gate.revision.fetch_add(1, Ordering::AcqRel);
 						worker_handoff.replace(None);
 						streams = None;
+						resolution = None;
+						was_capturing = false;
 						if recovery_attempts >= MAX_RECOVERY_ATTEMPTS {
 							worker_gate.devices_missing.store(true, Ordering::Release);
 							recovery_attempts = 0;
@@ -389,7 +412,7 @@ impl Audio {
 					}
 					if streams.is_none() {
 						match Streams::open_with_fallback(
-							&current,
+							current,
 							worker_gate.clone(),
 							revision,
 							recovery_attempts > 0,
@@ -477,7 +500,7 @@ impl Audio {
 						&& worker_gate.ready.load(Ordering::Acquire)
 						&& Instant::now() >= next_input_retry
 					{
-						if active.try_reopen_input(&current, &worker_gate, revision, &worker_thread)
+						if active.try_reopen_input(current, &worker_gate, revision, &worker_thread)
 						{
 							full_echo_reset = true;
 							input_backoff = FAST_RECOVERY_MIN;
@@ -498,6 +521,9 @@ impl Audio {
 						}
 						active.input_gate = crate::activity::InputGate::default();
 						active.capture_pipeline.reset();
+						worker_gate
+							.capture_half_pending
+							.store(false, Ordering::Release);
 						drain_raw_ring(&mut active.input);
 						for _ in 0..RING_FRAMES {
 							let _ = active.reference.pop();
@@ -569,30 +595,35 @@ impl Audio {
 						worker_gate.output_latency_ms.load(Ordering::Relaxed),
 					));
 					let neural_noise = echo.has_neural_suppressor();
-					// If speaker crystal drift lets the reference ring build up far ahead of
-					// mic capture, drop stale oldest reference frames so AEC3 stays phase-aligned.
-					let samples_per_20ms = (active.capture_pipeline.rate as usize / 50).max(1);
-					let queued_input_frames = active.input.slots() / samples_per_20ms;
-					while active.reference.slots() > queued_input_frames.saturating_add(4) {
-						if active.reference.pop().is_err() {
-							break;
+					let capturing = worker_gate.capture();
+					if capturing {
+						if resolution.is_none() {
+							resolution = Some(crate::timer::Resolution::acquire());
 						}
-					}
-					for _ in 0..RING_FRAMES {
-						let Ok(frame) = active.reference.pop() else {
-							break;
-						};
-						if worker_gate.capture() {
-							let start = metrics.start();
-							let result = echo.render(&frame);
-							metrics.finish(Stage::EchoRender, start);
-							if let Err(error) = result {
-								emit(Err(error));
-								break 'audio;
+						was_capturing = true;
+						// If speaker crystal drift lets the reference ring build up far ahead of
+						// mic capture, drop stale oldest reference frames so AEC3 stays phase-aligned.
+						let samples_per_20ms = (active.capture_pipeline.rate as usize / 50).max(1);
+						let queued_input_frames = active.input.slots() / samples_per_20ms;
+						while active.reference.slots() > queued_input_frames.saturating_add(4) {
+							if active.reference.pop().is_err() {
+								break;
 							}
 						}
-					}
-					if worker_gate.capture() {
+						for _ in 0..RING_FRAMES {
+							let Ok(frame) = active.reference.pop() else {
+								break;
+							};
+							if worker_gate.capture() {
+								let start = metrics.start();
+								let result = echo.render(&frame);
+								metrics.finish(Stage::EchoRender, start);
+								if let Err(error) = result {
+									emit(Err(error));
+									break 'audio;
+								}
+							}
+						}
 						let mut fatal_dsp_error: Option<&'static str> = None;
 						let drain_result = active.capture_pipeline.drain_frames(
 							&mut active.input,
@@ -616,17 +647,24 @@ impl Audio {
 										return;
 									}
 								}
-								let gain =
-									f32::from(worker_gate.input_gain.load(Ordering::Relaxed))
-										/ 100.0;
-								for sample in &mut frame {
-									*sample = amplify(*sample, gain);
-								}
+								let telemetry = echo.telemetry();
+								let input_gain_pct = worker_gate.input_gain.load(Ordering::Relaxed);
+								let out_db = if input_gain_pct == 100 {
+									// `echo.capture` already sanitized samples and computed RMS.
+									telemetry.output_db
+								} else if input_gain_pct == 0 || telemetry.output_db <= -99.9 {
+									frame.fill(0.0);
+									-100.0
+								} else {
+									let gain = f32::from(input_gain_pct) / 100.0;
+									for sample in &mut frame {
+										*sample = amplify(*sample, gain);
+									}
+									crate::activity::level_db(&frame)
+								};
 								if worker_gate.capture()
 									&& !worker_gate.echo_reset.load(Ordering::Acquire)
 								{
-									let telemetry = echo.telemetry();
-									let out_db = crate::activity::level_db(&frame);
 									worker_gate.preview_input_level.store(
 										(telemetry.input_db.clamp(-100.0, 0.0) + 100.0) as u16,
 										Ordering::Relaxed,
@@ -662,13 +700,26 @@ impl Audio {
 								}
 							},
 						);
+						worker_gate
+							.capture_half_pending
+							.store(active.capture_pipeline.has_partial(), Ordering::Release);
 						if let Some(error) = fatal_dsp_error.or(drain_result.err()) {
 							emit(Err(error));
 							break 'audio;
 						}
 					} else {
-						drain_raw_ring(&mut active.input);
-						active.capture_pipeline.reset();
+						resolution = None;
+						if was_capturing {
+							was_capturing = false;
+							drain_raw_ring(&mut active.input);
+							active.capture_pipeline.reset();
+							worker_gate
+								.capture_half_pending
+								.store(false, Ordering::Release);
+						} else if active.input.slots() > 0 {
+							drain_raw_ring(&mut active.input);
+						}
+						while active.reference.pop().is_ok() {}
 					}
 					if worker_gate.diagnostics {
 						metrics.device_playback(
@@ -679,7 +730,20 @@ impl Audio {
 						);
 					}
 					metrics.poll(reset, drops, false, noise_frames);
-					std::thread::park_timeout(Duration::from_millis(4));
+					let park_duration = if capturing {
+						// Event-driven: `Capture::process` unparks as soon as a frame is ready.
+						Duration::from_millis(20)
+					} else if active._input.is_none()
+						&& worker_gate.input_enabled.load(Ordering::Acquire)
+						&& worker_gate.ready.load(Ordering::Acquire)
+					{
+						next_input_retry
+							.saturating_duration_since(Instant::now())
+							.clamp(Duration::from_millis(10), Duration::from_millis(250))
+					} else {
+						Duration::from_millis(250)
+					};
+					std::thread::park_timeout(park_duration);
 				}
 				worker_gate.stopped.store(true, Ordering::Release);
 				worker_handoff.replace(None);
@@ -777,6 +841,7 @@ impl Audio {
 				// The canceller hears the far end only while capturing; restart it on resume.
 				self.gate.echo_reset.store(true, Ordering::Release);
 			}
+			self.thread.unpark();
 		}
 		if self.gate.deafened.swap(deafened, Ordering::AcqRel) != deafened {
 			self.gate.playback_generation.fetch_add(1, Ordering::AcqRel);
@@ -879,6 +944,7 @@ struct PlaybackSink {
 struct PlaybackHandoff {
 	dirty: AtomicBool,
 	state: Mutex<Option<Option<PlaybackSink>>>,
+	thread: Mutex<Option<std::thread::Thread>>,
 }
 
 impl PlaybackHandoff {
@@ -886,7 +952,16 @@ impl PlaybackHandoff {
 		Self {
 			dirty: AtomicBool::new(false),
 			state: Mutex::new(None),
+			thread: Mutex::new(None),
 		}
+	}
+
+	fn set_thread(&self, thread: std::thread::Thread) {
+		let mut guard = self
+			.thread
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		*guard = Some(thread);
 	}
 
 	fn replace(&self, next: Option<PlaybackSink>) {
@@ -896,6 +971,15 @@ impl PlaybackHandoff {
 			.unwrap_or_else(std::sync::PoisonError::into_inner);
 		*guard = Some(next);
 		self.dirty.store(true, Ordering::Release);
+		drop(guard);
+		if let Some(thread) = self
+			.thread
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.as_ref()
+		{
+			thread.unpark();
+		}
 	}
 
 	fn take_update(&self) -> Option<Option<PlaybackSink>> {
@@ -918,7 +1002,6 @@ fn playback_worker(
 	handoff: Arc<PlaybackHandoff>,
 ) {
 	let _priority = crate::timer::AudioThreadPriority::acquire();
-	let _resolution = crate::timer::Resolution::acquire();
 	let mut sink: Option<PlaybackSink> = None;
 	let mut channel_open = true;
 
@@ -934,7 +1017,7 @@ fn playback_worker(
 		}
 
 		if channel_open {
-			match playback.recv_timeout(Duration::from_millis(20)) {
+			match playback.recv_timeout(Duration::from_millis(250)) {
 				Ok(first) => {
 					if let Some(updated) = handoff.take_update() {
 						if let Some(old) = &mut sink {
@@ -967,7 +1050,7 @@ fn playback_worker(
 				}
 			}
 		} else {
-			std::thread::park_timeout(Duration::from_millis(20));
+			std::thread::park_timeout(Duration::from_millis(250));
 		}
 	}
 
@@ -1169,6 +1252,10 @@ impl CapturePipeline {
 	fn reset(&mut self) {
 		self.resampler.reset();
 		self.first_half = None;
+	}
+
+	fn has_partial(&self) -> bool {
+		self.first_half.is_some()
 	}
 
 	fn drain_frames(
@@ -1676,7 +1763,7 @@ fn open_input_stream(
 			let stream_config = apply_linux_pulse_buffer(host, base_config);
 			let (input_write, input_read) =
 				rtrb::RingBuffer::new(capture_ring_samples(stream_config.sample_rate));
-			let capture = Capture::new(input_write);
+			let capture = Capture::with_wake(input_write, wake.clone(), stream_config.sample_rate);
 			let stream = match sample_format {
 				cpal::SampleFormat::F32 => input_stream::<f32>(
 					&input,
@@ -1917,14 +2004,35 @@ fn apply_crossfade(incoming: &mut Frame, outgoing: &Frame) {
 struct Capture {
 	media_generation: u64,
 	output: rtrb::Producer<f32>,
+	wake: Option<std::thread::Thread>,
+	wake_full_samples: usize,
+	wake_half_samples: usize,
 	overrun: bool,
 	overrun_streak: u8,
 }
 impl Capture {
+	#[cfg(test)]
 	fn new(output: rtrb::Producer<f32>) -> Self {
 		Self {
 			media_generation: 0,
 			output,
+			wake: None,
+			wake_full_samples: 0,
+			wake_half_samples: 0,
+			overrun: false,
+			overrun_streak: 0,
+		}
+	}
+	fn with_wake(output: rtrb::Producer<f32>, wake: std::thread::Thread, sample_rate: u32) -> Self {
+		let rate = sample_rate.clamp(8_000, 192_000) as usize;
+		Self {
+			media_generation: 0,
+			output,
+			wake: Some(wake),
+			// ~18 ms full-frame threshold wakes `voice-audio` at 50 Hz on 10/20 ms callbacks;
+			// ~9 ms half-frame threshold avoids adding 10 ms lag if a partial half is staged.
+			wake_full_samples: ((rate * 18) / 1000).max(1),
+			wake_half_samples: ((rate * 9) / 1000).max(1),
 			overrun: false,
 			overrun_streak: 0,
 		}
@@ -1960,6 +2068,21 @@ impl Capture {
 				let sum: f32 = frame.iter().map(|v| v.to_sample::<f32>()).sum();
 				amplify(sum * inv_channels, 1.0)
 			}));
+		}
+		if let Some(wake) = &self.wake {
+			let threshold = if gate.capture_half_pending.load(Ordering::Acquire) {
+				self.wake_half_samples
+			} else {
+				self.wake_full_samples
+			};
+			let filled = self
+				.output
+				.buffer()
+				.capacity()
+				.saturating_sub(self.output.slots());
+			if filled >= threshold {
+				wake.unpark();
+			}
 		}
 		self.note_overrun(gate);
 	}
@@ -3142,5 +3265,46 @@ mod tests {
 		assert!(default_device_changed(None, Some("broken-default"), || {
 			Some("new-headset".into())
 		}));
+	}
+
+	#[test]
+	fn capture_callback_unparks_worker_only_when_frame_ready_and_unmuted() {
+		let gate = Arc::new(Gate::default());
+		gate.ready.store(true, Ordering::Release);
+		assert!(gate.acknowledge(gate.revision.load(Ordering::Acquire)));
+
+		let (woke_tx, woke_rx) = mpsc::sync_channel(4);
+		let stop = Arc::new(AtomicBool::new(false));
+		let stop_worker = stop.clone();
+		let worker = std::thread::spawn(move || {
+			while !stop_worker.load(Ordering::Acquire) {
+				std::thread::park();
+				if stop_worker.load(Ordering::Acquire) {
+					break;
+				}
+				let _ = woke_tx.try_send(());
+			}
+		});
+
+		let (send, mut receive) = rtrb::RingBuffer::new(capture_ring_samples(48_000));
+		let mut capture = Capture::with_wake(send, worker.thread().clone(), 48_000);
+
+		// First 10 ms (480 samples) stays below the 18 ms full-frame threshold -> no wakeup.
+		capture.process(&[0.25_f32; 480], 1, &gate);
+		assert!(woke_rx.recv_timeout(Duration::from_millis(25)).is_err());
+
+		// Second 10 ms (960 samples total) crosses threshold -> wakes worker immediately.
+		capture.process(&[0.25_f32; 480], 1, &gate);
+		assert!(woke_rx.recv_timeout(Duration::from_millis(200)).is_ok());
+		drain_raw_ring(&mut receive);
+
+		// When muted, capture drops callbacks and never unparks the worker.
+		gate.muted.store(true, Ordering::Release);
+		capture.process(&[0.25_f32; 960], 1, &gate);
+		assert!(woke_rx.recv_timeout(Duration::from_millis(25)).is_err());
+
+		stop.store(true, Ordering::Release);
+		worker.thread().unpark();
+		worker.join().expect("worker exit");
 	}
 }

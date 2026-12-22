@@ -7,7 +7,118 @@ use model::{
 	Channel, Id,
 	archives::{Cursor, Kind, Page},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+
+const MAX_ARCHIVES_CACHE_ENTRIES: usize = 8;
+const MAX_ARCHIVES_CACHE_BYTES: usize = MAX_ARCHIVES_CACHE_ENTRIES * model::archives::MAX_BYTES;
+
+fn clone_archive_page(page: &Page) -> Page {
+	Page {
+		threads: page.threads.clone(),
+		next: page.next,
+	}
+}
+
+struct CachedArchive {
+	parent: Id,
+	guild: Id,
+	kind: Kind,
+	page: Page,
+	bytes: usize,
+}
+
+/// Bounded per-`(parent, kind)` LRU cache of first-page archived threads (max 8 entries / 512 KiB).
+#[derive(Default)]
+pub struct Cache {
+	entries: VecDeque<CachedArchive>,
+	bytes: usize,
+}
+
+impl Cache {
+	pub fn len(&self) -> usize {
+		self.entries.len()
+	}
+	pub fn is_empty(&self) -> bool {
+		self.entries.is_empty()
+	}
+	pub fn bytes(&self) -> usize {
+		self.bytes
+	}
+	pub(crate) fn clear(&mut self) {
+		self.entries.clear();
+		self.bytes = 0;
+	}
+	pub(crate) fn remove_parent(&mut self, parent: Id) {
+		self.entries.retain(|entry| {
+			if entry.parent == parent {
+				self.bytes = self.bytes.saturating_sub(entry.bytes);
+				false
+			} else {
+				true
+			}
+		});
+	}
+	pub(crate) fn remove_guild(&mut self, guild: Id) {
+		self.entries.retain(|entry| {
+			if entry.guild == guild {
+				self.bytes = self.bytes.saturating_sub(entry.bytes);
+				false
+			} else {
+				true
+			}
+		});
+	}
+	pub(crate) fn remove_thread(&mut self, guild: Id, thread_id: Id) {
+		self.entries.retain(|entry| {
+			if entry.guild == guild && entry.page.threads.iter().any(|t| t.id == thread_id) {
+				self.bytes = self.bytes.saturating_sub(entry.bytes);
+				false
+			} else {
+				true
+			}
+		});
+	}
+	pub(crate) fn get_cloned(&mut self, parent: Id, kind: Kind) -> Option<Page> {
+		let index = self
+			.entries
+			.iter()
+			.position(|entry| entry.parent == parent && entry.kind == kind)?;
+		let entry = self.entries.remove(index)?;
+		let page = clone_archive_page(&entry.page);
+		self.entries.push_back(entry);
+		Some(page)
+	}
+	pub(crate) fn put(&mut self, parent: Id, guild: Id, kind: Kind, page: Page) {
+		if let Some(index) = self
+			.entries
+			.iter()
+			.position(|entry| entry.parent == parent && entry.kind == kind)
+			&& let Some(removed) = self.entries.remove(index)
+		{
+			self.bytes = self.bytes.saturating_sub(removed.bytes);
+		}
+		let entry_bytes = size_of::<CachedArchive>().saturating_add(page.bytes());
+		if entry_bytes > MAX_ARCHIVES_CACHE_BYTES {
+			return;
+		}
+		self.bytes = self.bytes.saturating_add(entry_bytes);
+		self.entries.push_back(CachedArchive {
+			parent,
+			guild,
+			kind,
+			page,
+			bytes: entry_bytes,
+		});
+		while self.entries.len() > MAX_ARCHIVES_CACHE_ENTRIES
+			|| self.bytes > MAX_ARCHIVES_CACHE_BYTES
+		{
+			let Some(evicted) = self.entries.pop_front() else {
+				break;
+			};
+			self.bytes = self.bytes.saturating_sub(evicted.bytes);
+		}
+	}
+}
 
 pub struct View {
 	pub parent: Id,
@@ -60,6 +171,21 @@ impl State {
 			}) {
 			return None;
 		}
+		// Retain existing/cached first-page archive threads while refreshing in background.
+		let retained_page = if before.is_none() {
+			self.archives
+				.take()
+				.filter(|view| {
+					view.parent == parent
+						&& view.guild == guild
+						&& view.kind == kind
+						&& view.before.is_none()
+				})
+				.and_then(|view| view.page)
+				.or_else(|| self.archives_cache.get_cloned(parent, kind))
+		} else {
+			None
+		};
 		self.clear_search();
 		self.archives = Some(View {
 			parent,
@@ -69,7 +195,7 @@ impl State {
 			request: self.search_request,
 			loading: true,
 			error: None,
-			page: None,
+			page: retained_page,
 		});
 		Some(Command::Archives {
 			parent,
@@ -107,6 +233,7 @@ impl State {
 			return;
 		}
 		let expected_kind = self.archive_thread_kind(parent, view.kind);
+		let cache_key = (view.guild, view.kind, view.before.is_none());
 		let view = self.archives.as_mut().unwrap();
 		view.loading = false;
 		match result {
@@ -114,10 +241,22 @@ impl State {
 				if page.valid(parent, view.guild, view.kind, view.before)
 					&& page.threads.iter().all(|c| Some(c.kind) == expected_kind) =>
 			{
+				if cache_key.2 {
+					self.archives_cache.put(
+						parent,
+						cache_key.0,
+						cache_key.1,
+						clone_archive_page(&page),
+					);
+				}
 				view.page = Some(page);
 				view.error = None;
 			}
-			Ok(_) => view.error = Some("Archived threads were invalid or too large"),
+			Ok(_) => {
+				view.page = None;
+				view.error = Some("Archived threads were invalid or too large");
+				self.archives_cache.remove_parent(parent);
+			}
 			Err(failure) => view.error = Some(failure.label()),
 		}
 	}

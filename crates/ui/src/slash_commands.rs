@@ -1144,40 +1144,16 @@ fn command_icon(
 	}
 }
 
-/// Placeholder rows for application commands still loading. A flat list gives each row its
-/// application icon; a grouped one leads them with a group heading instead.
-fn command_placeholders(ui: &mut egui::Ui, flat: bool) {
-	if !flat {
-		crate::skeleton::custom(
-			ui,
-			"",
-			egui::vec2(ui.available_width(), HEADING),
-			|painter, rect, fill| {
-				let icon = egui::Rect::from_min_size(
-					rect.min + egui::vec2(10.0, 7.0),
-					egui::Vec2::splat(16.0),
-				);
-				crate::skeleton::block(painter, fill, icon, 4.0);
-				crate::skeleton::bar(
-					painter,
-					fill,
-					egui::pos2(rect.left() + 34.0, icon.center().y - 5.0),
-					egui::vec2(96.0, 10.0),
-				);
-			},
-		);
-	}
-	crate::skeleton::rows(
-		ui,
-		&crate::i18n::translate("slash-commands-list-loading-application-commands"),
-		crate::skeleton::Row {
-			height: ROW,
-			avatar: if flat { 36.0 } else { 0.0 },
-			square: true,
-			lines: 2,
-			inset: 12.0,
-		},
-		PLACEHOLDER_ROWS,
+/// Calm status row for application commands still loading (no grey skeleton bars).
+fn command_placeholders(ui: &mut egui::Ui, _flat: bool) {
+	let (rect, _) =
+		ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::hover());
+	ui.painter().text(
+		rect.center(),
+		egui::Align2::CENTER_CENTER,
+		crate::i18n::translate("slash-commands-list-loading-application-commands"),
+		egui::FontId::proportional(13.0),
+		design::palette(ui).muted,
 	);
 }
 

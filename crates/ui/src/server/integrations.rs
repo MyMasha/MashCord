@@ -263,16 +263,13 @@ impl IntegrationsUi {
 			&& (self.can_manage_webhooks(state, guild)
 				|| self.channel.is_none() && state.can_manage_guild(guild));
 		if state.server_admin.pending && !first_load {
-			ui.horizontal(|ui| {
-				ui.spinner();
-				ui.weak(crate::i18n::translate_if_key(
-					if state.server_admin.saving {
-						"server-integrations-show-updating-integrations"
-					} else {
-						"server-integrations-show-loading-integrations"
-					},
-				));
-			});
+			ui.weak(crate::i18n::translate_if_key(
+				if state.server_admin.saving {
+					"server-integrations-show-updating-integrations"
+				} else {
+					"server-integrations-show-loading-integrations"
+				},
+			));
 		}
 		if self.page == Page::Editor {
 			ui.add_enabled_ui(!state.server_admin.pending, |ui| {
@@ -1061,48 +1058,12 @@ fn app_slot(rect: egui::Rect) -> (egui::Rect, egui::Rect) {
 	)
 }
 
-/// The overview's help link and its webhook and followed-channel cards while they load, as
-/// the channel settings' integrations page also shows them before the channel loads.
+/// Calm status text while integrations overview loads (zero grey skeleton cards).
 pub(crate) fn pending_summary(ui: &mut egui::Ui, label: &str) {
-	use crate::skeleton::{bar, block, width_factor};
 	help_link(ui);
-	let spacing = ui.spacing().item_spacing.y;
-	let (name, count) = ui.fonts_mut(|fonts| {
-		(
-			fonts.row_height(&egui::FontId::new(15.0, design::medium_family(ui.ctx()))),
-			fonts.row_height(&egui::FontId::proportional(12.0)),
-		)
-	});
-	// The two cards sit 8px plus one item spacing apart.
-	let pitch = SUMMARY_CARD + 8.0 + spacing;
-	crate::skeleton::custom(
-		ui,
-		label,
-		Vec2::new(ui.available_width(), pitch + SUMMARY_CARD),
-		|painter, rect, fill| {
-			for index in 0..2 {
-				let card = egui::Rect::from_min_size(
-					rect.min + Vec2::new(0.0, index as f32 * pitch),
-					Vec2::new(rect.width(), SUMMARY_CARD),
-				);
-				crate::skeleton::outline(painter, fill, card, 8.0);
-				let (glyph, text) = summary_layout(card);
-				block(painter, fill, glyph, 6.0);
-				bar(
-					painter,
-					fill,
-					text.min + Vec2::new(0.0, (name - 12.0) * 0.5),
-					Vec2::new(96.0 + 32.0 * width_factor(index), 12.0),
-				);
-				bar(
-					painter,
-					fill,
-					text.min + Vec2::new(0.0, name + spacing + (count - 10.0) * 0.5),
-					Vec2::new(72.0, 10.0),
-				);
-			}
-		},
-	);
+	if !label.is_empty() {
+		ui.weak(label);
+	}
 }
 
 /// The overview's help link, pulled up under the page header.
@@ -1116,64 +1077,11 @@ fn help_link(ui: &mut egui::Ui) {
 	);
 	ui.add_space(20.0);
 }
-/// App cards while the list loads, as many as the list's height shows: the card, the app's
-/// avatar, its name, its service chip and the Manage button. The added-by line depends on the
-/// app, so the chip sits where cards without it put it.
+/// Calm status text while integration apps load (zero grey skeleton cards).
 fn pending_apps(ui: &mut egui::Ui, label: &str) {
-	use crate::skeleton::{bar, circle, control, outline, width_factor};
-	let spacing = ui.spacing();
-	let (gap, padding) = (spacing.item_spacing, spacing.button_padding.y);
-	let (name, chip) = ui.fonts_mut(|fonts| {
-		(
-			fonts.row_height(&egui::FontId::new(15.0, design::medium_family(ui.ctx()))),
-			fonts.row_height(&egui::FontId::proportional(12.0)),
-		)
-	});
-	let chip = chip + 2.0 * padding;
-	// The list spaces its slots by the item spacing too.
-	let pitch = APP_SLOT + gap.y;
-	let height = design::list_height(ui, 0.0);
-	let count = crate::skeleton::fitting_count(height, pitch, gap.y);
-	crate::skeleton::custom(
-		ui,
-		label,
-		Vec2::new(ui.available_width(), count as f32 * pitch - gap.y),
-		|painter, rect, fill| {
-			for index in 0..count {
-				let slot = egui::Rect::from_min_size(
-					rect.min + Vec2::new(0.0, index as f32 * pitch),
-					Vec2::new(rect.width(), APP_SLOT),
-				);
-				let (card, content) = app_slot(slot);
-				outline(painter, fill, card, 8.0);
-				circle(painter, fill, content.min + Vec2::splat(22.0), 22.0);
-				let text = content.left() + 44.0 + gap.x;
-				// The text block leaves 94px of the row for the Manage button.
-				let text_width = (content.right() - text - 94.0).max(48.0);
-				bar(
-					painter,
-					fill,
-					egui::pos2(text, content.top() + (name - 12.0) * 0.5),
-					Vec2::new(80.0 + 48.0 * width_factor(index), 12.0),
-				);
-				control(
-					painter,
-					fill,
-					egui::Rect::from_min_size(
-						egui::pos2(text, content.top() + name + gap.y),
-						Vec2::new(44.0, chip),
-					),
-					3.0,
-				);
-				bar(
-					painter,
-					fill,
-					egui::pos2(text + text_width + gap.x, content.top() + 33.0),
-					Vec2::new(64.0, 10.0),
-				);
-			}
-		},
-	);
+	if !label.is_empty() {
+		ui.weak(label);
+	}
 }
 fn app_avatar(ui: &mut egui::Ui, integration: &Integration, avatars: &mut Avatars, demo: bool) {
 	if let Some(bot) = integration

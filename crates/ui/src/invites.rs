@@ -355,7 +355,13 @@ fn server_card(
 					images.paint_guild(ui, &guild, icon, demo, 18);
 				}
 				_ if looking_up => {
-					crate::skeleton::block(ui.painter(), crate::skeleton::fill(ui), icon, 18.0);
+					ui.painter().rect_filled(icon, 18, colors.sidebar);
+					crate::icons::paint(
+						ui.painter(),
+						crate::icons::Icon::Compass,
+						icon.shrink(14.0),
+						colors.muted,
+					);
 				}
 				_ => {
 					ui.painter().rect_filled(icon, 18, colors.sidebar);
@@ -464,40 +470,12 @@ fn server_card(
 /// The name and counts of a server card whose invite is still being looked up. The founding date
 /// and description are optional, so they are left out.
 fn pending_details(ui: &mut egui::Ui) {
-	let spacing = ui.spacing().item_spacing.y;
-	let (title, detail) = ui.fonts_mut(|fonts| {
-		(
-			fonts
-				.row_height(&egui::FontId::new(
-					16.0,
-					crate::design::semibold_family(ui.ctx()),
-				))
-				.round(),
-			fonts.row_height(&egui::FontId::proportional(13.0)).round(),
-		)
-	});
-	// Title, a 2px gap and the counts row (a horizontal row, one control tall).
-	let counts = ui.spacing().interact_size.y.max(detail);
-	// (top, row height, bar height, width share)
-	let rows = [
-		(0.0, title, 12.0, 0.6),
-		(title + spacing + 2.0, counts, 10.0, 0.7),
-	];
-	let height = rows[1].0 + counts;
-	crate::skeleton::custom(
-		ui,
-		&crate::i18n::translate("invites-show-fetching-server-details"),
-		egui::vec2(ui.available_width(), height),
-		|painter, rect, fill| {
-			for (top, row, bar, share) in rows {
-				crate::skeleton::bar(
-					painter,
-					fill,
-					egui::pos2(rect.left(), rect.top() + top + (row - bar) * 0.5),
-					egui::vec2(rect.width() * share, bar),
-				);
-			}
-		},
+	ui.label(
+		egui::RichText::new(crate::i18n::translate(
+			"invites-show-fetching-server-details",
+		))
+		.size(13.0)
+		.color(crate::design::palette(ui).muted),
 	);
 }
 

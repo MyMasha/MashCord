@@ -141,6 +141,11 @@ fn real_time_audio_callback_and_all_dsp_modes_perform_zero_mashcord_heap_allocat
 		let _ = studio.process_frame(&mut frame).expect("warm studio sil");
 	}
 
+	assert!(maximum.is_sleeping());
+	assert!(studio.is_sleeping());
+
+	let max_neural_before = maximum.neural_frames_processed();
+	let studio_neural_before = studio.neural_frames_processed();
 	let before_sil = allocs();
 	for _ in 0..FRAMES {
 		frame.fill(0.0);
@@ -152,6 +157,39 @@ fn real_time_audio_callback_and_all_dsp_modes_perform_zero_mashcord_heap_allocat
 	assert_eq!(
 		sil_delta, 0,
 		"Maximum and Studio settled-silence path must allocate 0 times (got {sil_delta})"
+	);
+	assert_eq!(
+		maximum.neural_frames_processed(),
+		max_neural_before,
+		"Maximum mode must skip neural inference during digital-silence sleep"
+	);
+	assert_eq!(
+		studio.neural_frames_processed(),
+		studio_neural_before,
+		"Studio mode must skip neural inference during digital-silence sleep"
+	);
+
+	// Also prove Balanced mode digital-silence sleep + wake allocates strictly 0 times.
+	for _ in 0..45 {
+		frame.fill(0.0);
+		let _ = balanced.process_frame(&mut frame).expect("bal sil warm");
+	}
+	assert!(balanced.is_sleeping());
+	let bal_neural_before = balanced.neural_frames_processed();
+	let before_bal_sleep = allocs();
+	for _ in 0..FRAMES {
+		frame.fill(0.0);
+		let _ = balanced.process_frame(&mut frame).expect("bal sil");
+	}
+	assert_eq!(balanced.neural_frames_processed(), bal_neural_before);
+	frame.copy_from_slice(&src_48k);
+	let _ = balanced.process_frame(&mut frame).expect("bal wake");
+	assert!(!balanced.is_sleeping());
+	assert_eq!(balanced.neural_frames_processed(), bal_neural_before + 1);
+	let bal_sleep_wake_delta = allocs() - before_bal_sleep;
+	assert_eq!(
+		bal_sleep_wake_delta, 0,
+		"Balanced sleep + instant wake must allocate 0 times (got {bal_sleep_wake_delta})"
 	);
 
 	// Now drive strong voiced speech (> +15 dB LSNR) so bare DfTract, Maximum, and Studio all

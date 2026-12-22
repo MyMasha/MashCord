@@ -146,9 +146,11 @@ fn pending_card_frame(ui: &mut egui::Ui) -> (Rect, Rect) {
 pub fn loading_card(ui: &mut egui::Ui) {
 	let colors = design::palette(ui);
 	let (_, preview_rect) = pending_card_frame(ui);
-	ui.put(
+	crate::icons::paint(
+		ui.painter(),
+		crate::icons::Icon::File,
 		Rect::from_center_size(preview_rect.center(), egui::Vec2::splat(28.0)),
-		egui::Spinner::new().size(28.0).color(colors.muted),
+		colors.muted,
 	);
 	ui.put(
 		Rect::from_min_size(
@@ -1406,22 +1408,13 @@ fn quality_pill(ui: &egui::Ui, stage: Rect, quality: Quality) {
 			egui::pos2(pill.left() + size.y / 2.0, pill.bottom() - 3.0),
 			egui::pos2(pill.right() - size.y / 2.0, pill.bottom() - 1.0),
 		);
-		let sweep = track.width() * 0.3;
-		let phase = (ui.input(|input| input.time) % 1.2 / 1.2) as f32;
-		let left = track.left() - sweep + (track.width() + sweep) * phase;
-		let bar = Rect::from_min_max(
-			egui::pos2(left.max(track.left()), track.top()),
-			egui::pos2((left + sweep).min(track.right()), track.bottom()),
-		);
-		if bar.is_positive() {
+		if track.is_positive() {
 			painter.rect_filled(
-				bar,
+				track,
 				1,
-				Color32::from_white_alpha(160).gamma_multiply(opacity),
+				Color32::from_white_alpha(120).gamma_multiply(opacity),
 			);
 		}
-		ui.ctx()
-			.request_repaint_after(std::time::Duration::from_millis(33));
 	}
 }
 

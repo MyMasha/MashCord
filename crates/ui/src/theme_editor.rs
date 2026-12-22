@@ -422,8 +422,13 @@ impl ThemeEditor {
 		});
 		if busy {
 			ui.horizontal(|ui| {
-				ui.spacing_mut().item_spacing.x = 8.0;
-				ui.add(egui::Spinner::new().size(14.0));
+				ui.spacing_mut().item_spacing.x = 6.0;
+				crate::icons::inline(
+					ui,
+					crate::icons::Icon::Reload,
+					14.0,
+					design::palette(ui).muted,
+				);
 				ui.label(
 					egui::RichText::new(crate::i18n::translate("theme-editor-toolbar-working"))
 						.size(12.0)

@@ -445,6 +445,7 @@ struct Held {
 	painted: Instant,
 	used: u64,
 	painted_pass: u64,
+	inline_pass: u64,
 }
 
 impl Held {
@@ -597,9 +598,14 @@ pub(crate) struct MediaLibrary {
 	clock: u64,
 	swept_pass: u64,
 	viewer_painted: bool,
+	has_viewer_entries: bool,
+	next_release_at: Option<Instant>,
 }
 
 impl MediaLibrary {
+	fn note_release_deadline(&mut self, at: Instant) {
+		self.next_release_at = Some(self.next_release_at.map_or(at, |cur| cur.min(at)));
+	}
 	fn source(&mut self, raw: &str) -> Option<Source> {
 		if let Some(source) = self.canonical.get(raw) {
 			return source.clone();
@@ -666,6 +672,7 @@ impl MediaLibrary {
 		)
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	fn texture(
 		&mut self,
 		source: &Source,
@@ -674,22 +681,35 @@ impl MediaLibrary {
 		playing: bool,
 		lane: Lane,
 		pass: u64,
-	) -> Option<TextureHandle> {
+		inline_pass: u64,
+		anim_now: Instant,
+	) -> (Option<TextureHandle>, Option<Instant>) {
 		self.clock += 1;
-		let held = self.slots.get_mut(source)?.held.get_mut(index)?;
+		let Some(held) = self
+			.slots
+			.get_mut(source)
+			.and_then(|s| s.held.get_mut(index))
+		else {
+			return (None, None);
+		};
 		held.used = self.clock;
 		held.painted = Instant::now();
 		held.painted_pass = pass;
+		held.inline_pass = inline_pass;
 		if lane == Lane::Inline {
 			held.lane = Lane::Inline;
 		}
-		Some(match &mut held.pixels {
-			Pixels::Still(still) => still.clone(),
-			Pixels::Playing { still, animation } => playing
-				.then(|| animation.advance(ctx))
-				.flatten()
-				.unwrap_or_else(|| still.clone()),
-		})
+		match &mut held.pixels {
+			Pixels::Still(still) => (Some(still.clone()), None),
+			Pixels::Playing { still, animation } => {
+				if playing {
+					let (frame, wake) = animation.advance(ctx, anim_now);
+					(Some(frame.unwrap_or_else(|| still.clone())), wake)
+				} else {
+					(Some(still.clone()), None)
+				}
+			}
+		}
 	}
 
 	pub(super) fn set_animation(&mut self, enabled: bool) {
@@ -749,6 +769,10 @@ impl MediaLibrary {
 		let texture = ctx.load_texture("service-image", image, egui::TextureOptions::LINEAR);
 		self.clock += 1;
 		let used = self.clock;
+		let now = Instant::now();
+		if lane == Lane::Viewer {
+			self.has_viewer_entries = true;
+		}
 		let pool = match slot.index(motion, size) {
 			Some(index) => {
 				let held = &mut slot.held[index];
@@ -756,7 +780,7 @@ impl MediaLibrary {
 					Pixels::Still(still) | Pixels::Playing { still, .. } => *still = texture,
 				}
 				held.used = used;
-				held.painted = Instant::now();
+				held.painted = now;
 				held.pool()
 			}
 			None => {
@@ -775,16 +799,20 @@ impl MediaLibrary {
 					size,
 					lane,
 					pixels: Pixels::Still(texture),
-					arrived: Instant::now(),
-					painted: Instant::now(),
+					arrived: now,
+					painted: now,
 					used,
 					painted_pass: self.swept_pass,
+					inline_pass: 0,
 				};
 				let pool = held.pool();
 				slot.held.push(held);
 				pool
 			}
 		};
+		if lane == Lane::Inline {
+			self.note_release_deadline(now + IDLE_TEXTURES);
+		}
 		self.evict(pool, (&source, motion, size));
 		true
 	}
@@ -873,6 +901,9 @@ impl MediaLibrary {
 		};
 		held.arrived = now;
 		let pool = held.pool();
+		if held.lane == Lane::Inline {
+			self.note_release_deadline(now + super::IDLE_FRAMES);
+		}
 		self.evict(pool, (&source, motion, size));
 	}
 
@@ -944,10 +975,11 @@ impl MediaLibrary {
 
 	/// Once per frame after painting: a closed viewer releases its full-size pixels at once.
 	pub(super) fn end_frame(&mut self) {
-		if !std::mem::take(&mut self.viewer_painted) {
+		if !std::mem::take(&mut self.viewer_painted) && self.has_viewer_entries {
 			for slot in self.slots.values_mut() {
 				slot.held.retain(|held| held.lane == Lane::Inline);
 			}
+			self.has_viewer_entries = false;
 		}
 	}
 
@@ -956,6 +988,10 @@ impl MediaLibrary {
 	/// frames are requested again once the rendition can play. Entire inline renditions expire
 	/// after a minute without painting, even when the still pool has not filled.
 	pub(super) fn release_idle(&mut self, now: Instant) {
+		if self.next_release_at.is_none_or(|at| now < at) {
+			return;
+		}
+		let mut next: Option<Instant> = None;
 		for slot in self.slots.values_mut() {
 			slot.held.retain_mut(|held| {
 				if held.lane != Lane::Inline {
@@ -969,22 +1005,36 @@ impl MediaLibrary {
 				{
 					held.pixels = Pixels::Still(still.clone());
 				}
+				let deadline = match &held.pixels {
+					Pixels::Playing { animation, .. } => {
+						(animation.played + super::IDLE_FRAMES).min(held.painted + IDLE_TEXTURES)
+					}
+					Pixels::Still(_) => held.painted + IDLE_TEXTURES,
+				};
+				next = Some(next.map_or(deadline, |cur| cur.min(deadline)));
 				true
 			});
 		}
+		self.next_release_at = next;
 	}
-	pub(super) fn next_release(&self) -> Option<Instant> {
+	pub(super) fn next_release_for_pass(&self, completed_pass: u64) -> Option<Instant> {
+		self.next_release_at?;
 		self.slots
 			.values()
 			.flat_map(|slot| &slot.held)
 			.filter(|held| held.lane == Lane::Inline)
-			.map(|held| match &held.pixels {
+			.filter_map(|held| match &held.pixels {
 				Pixels::Playing { animation, .. } => {
-					(animation.played + super::IDLE_FRAMES).min(held.painted + IDLE_TEXTURES)
+					Some((animation.played + super::IDLE_FRAMES).min(held.painted + IDLE_TEXTURES))
 				}
-				Pixels::Still(_) => held.painted + IDLE_TEXTURES,
+				Pixels::Still(_) => (completed_pass == 0 || held.inline_pass != completed_pass)
+					.then_some(held.painted + IDLE_TEXTURES),
 			})
 			.min()
+	}
+	#[cfg(test)]
+	pub(super) fn next_release(&self) -> Option<Instant> {
+		self.next_release_for_pass(0)
 	}
 
 	/// False once this clip failed to decode, so a gifv embed can use its GIF or poster instead.
@@ -1267,7 +1317,9 @@ mod retention_tests {
 			}
 		}
 		library.slots.get_mut(&viewer.source).unwrap().held[0].lane = Lane::Viewer;
-		drop(library.texture(&visible.source, 0, &ctx, false, Lane::Inline, 1));
+		library.has_viewer_entries = true;
+		library.next_release_at = Some(now);
+		drop(library.texture(&visible.source, 0, &ctx, false, Lane::Inline, 1, 0, now));
 		library.release_idle(Instant::now());
 		assert!(library.texture_id(&visible).is_some());
 		assert!(library.texture_id(&hidden).is_none());
@@ -1525,7 +1577,7 @@ impl Avatars {
 		} else {
 			choice
 		};
-		let playing = allow_motion && ui.ctx().input(|input| input.focused);
+		let playing = allow_motion && crate::design::viewport_active(ui.ctx());
 		// A shown still waits for playback before asking for frames, so an unfocused window
 		// does not decode frames that would only be released again unplayed.
 		let deferred = want.motion == Motion::Animated && !playing && choice.base.is_some();
@@ -1535,14 +1587,48 @@ impl Avatars {
 				.slot(&source)
 				.record(want.motion, want.size, Attempt::Pending);
 		}
-		let mut texture = |index| {
-			self.media
-				.texture(&source, index, ui.ctx(), playing, lane, pass)
+		let inline_pass = self.current_paint_pass();
+		let anim_now = if playing {
+			self.animation_now(ui.ctx())
+		} else {
+			now
 		};
-		let base = choice.base.and_then(&mut texture);
-		let fade = choice
-			.fade
-			.and_then(|(index, progress)| Some((texture(index)?, progress)));
+		let mut wakes: Vec<Instant> = Vec::new();
+		let base = choice.base.and_then(|index| {
+			let (tex, wake) = self.media.texture(
+				&source,
+				index,
+				ui.ctx(),
+				playing,
+				lane,
+				pass,
+				inline_pass,
+				anim_now,
+			);
+			if let Some(wake) = wake {
+				wakes.push(wake);
+			}
+			tex
+		});
+		let fade = choice.fade.and_then(|(index, progress)| {
+			let (tex, wake) = self.media.texture(
+				&source,
+				index,
+				ui.ctx(),
+				playing,
+				lane,
+				pass,
+				inline_pass,
+				anim_now,
+			);
+			if let Some(wake) = wake {
+				wakes.push(wake);
+			}
+			Some((tex?, progress))
+		});
+		for wake in wakes {
+			self.schedule_animation_wake(ui.ctx(), wake);
+		}
 		let loading = matches!(
 			choice.quality,
 			Quality::Upgrading | Quality::Placeholder { failed: false }
@@ -1582,7 +1668,9 @@ impl Avatars {
 		}
 		if let Some((texture, progress)) = &fade {
 			paint_one(ui, texture, Color32::WHITE.gamma_multiply(*progress));
-			ui.ctx().request_repaint();
+			if crate::design::viewport_active(ui.ctx()) {
+				ui.ctx().request_repaint();
+			}
 		}
 		let active_texture = fade
 			.as_ref()

@@ -192,6 +192,13 @@ struct Live {
 	remote_video_visible: Arc<std::sync::atomic::AtomicBool>,
 	/// Whether remote camera frame wakes should target the detached pop-out viewport.
 	remote_video_popout: Arc<std::sync::atomic::AtomicBool>,
+	/// Set when at least one remote camera picture has arrived, so audio-only calls skip
+	/// per-frame remote-video mutex polling completely.
+	remote_video_has_frames: Arc<std::sync::atomic::AtomicBool>,
+	/// Whether either the root window or an active voice pop-out is focused and visible.
+	ui_focused: Arc<std::sync::atomic::AtomicBool>,
+	/// Whether focused voice status repaints should target the detached pop-out viewport.
+	status_popout: Arc<std::sync::atomic::AtomicBool>,
 	/// Whether this call already opened audio before a server migration or automatic rejoin.
 	had_audio: bool,
 	/// Decoded audio of a watched stream, mixed into this call's playback.
@@ -534,10 +541,9 @@ pub struct Voice {
 	pub gateway_check: bool,
 }
 impl Voice {
-	/// Viewport that should receive periodic voice wakeup heartbeats (pop-out when detached,
-	/// otherwise root).
-	pub fn repaint_viewport(&self, ctx: &egui::Context, ui: &ui::MessagingUi) -> egui::ViewportId {
-		crate::watch::voice_video_visibility(ctx, ui.voice_popout_open).1
+	/// Whether a live or negotiating voice session is currently active.
+	pub fn in_call(&self) -> bool {
+		self.live.is_some() || self.pending.is_some()
 	}
 
 	pub fn stop(&mut self) {
@@ -1508,11 +1514,26 @@ impl Voice {
 			failure = live.failure.get().copied();
 			let devices_ready = live.audio.is_ready();
 			ui.voice_microphone_unavailable = live.audio.microphone_unavailable();
+			let (voice_focused, status_viewport) =
+				crate::watch::voice_viewport_active(ctx, ui.voice_popout_open);
+			live.ui_focused
+				.store(voice_focused, std::sync::atomic::Ordering::Release);
+			live.status_popout.store(
+				status_viewport == crate::watch::voice_popout_viewport_id(),
+				std::sync::atomic::Ordering::Release,
+			);
+			let root_active = ctx.input(|input| {
+				input.focused
+					&& input.viewport().minimized != Some(true)
+					&& input.viewport().occluded != Some(true)
+			});
 			if ui.voice_settings_open() {
 				let telemetry = live.audio.preview_telemetry();
 				ui.voice_preview_level = Some(telemetry.output_db);
 				ui.voice_preview_telemetry = Some(telemetry);
-				ctx.request_repaint_after(Duration::from_millis(50));
+				if root_active {
+					ctx.request_repaint_after(Duration::from_millis(50));
+				}
 			} else {
 				ui.voice_preview_telemetry = None;
 			}
@@ -1597,70 +1618,86 @@ impl Voice {
 				wake_viewport == crate::watch::voice_popout_viewport_id(),
 				std::sync::atomic::Ordering::Release,
 			);
-			if !hidden {
-				if let Ok(mut slot) = live.remote_video.try_lock() {
-					slot.take_dirty_into(&mut self.pending_remote_uploads);
-				} else {
-					ctx.request_repaint_of(wake_viewport);
-				}
-				self.pending_remote_recycles.clear();
-				for (user_id, picture) in self.pending_remote_uploads.drain(..) {
-					let user = Id(user_id);
-					let index = match self
-						.remote_textures
-						.iter()
-						.position(|entry| entry.user == user)
-					{
-						Some(index) => index,
-						None if self.remote_textures.len() < MAX_REMOTE_VIDEO => {
-							self.remote_textures.push(RemoteTexture {
-								user,
-								label: format!("remote-camera-{}", user.0),
-								texture: Default::default(),
-							});
-							self.remote_textures.len() - 1
-						}
-						None => {
-							self.pending_remote_recycles.push(picture.data);
-							continue;
-						}
-					};
-					let entry = &mut self.remote_textures[index];
-					if let Some(texture) = entry.texture.upload(ctx, &entry.label, picture.borrow())
-					{
-						match ui.voice_remote_video.iter_mut().find(|(id, _)| *id == user) {
-							Some((_, shown)) => *shown = texture,
-							None => ui.voice_remote_video.push((user, texture)),
-						}
-					}
-					self.pending_remote_recycles.push(picture.data);
-				}
-				if !self.pending_remote_recycles.is_empty() {
+			let remote_video_active = live
+				.remote_video_has_frames
+				.load(std::sync::atomic::Ordering::Acquire)
+				|| !self.remote_textures.is_empty()
+				|| !ui.voice_remote_video.is_empty();
+			if remote_video_active {
+				if !hidden {
 					if let Ok(mut slot) = live.remote_video.try_lock() {
-						for data in self.pending_remote_recycles.drain(..) {
-							slot.recycle_buffer(data);
+						slot.take_dirty_into(&mut self.pending_remote_uploads);
+						if slot.slots.is_empty() {
+							live.remote_video_has_frames
+								.store(false, std::sync::atomic::Ordering::Release);
 						}
 					} else {
-						self.pending_remote_recycles.clear();
+						ctx.request_repaint_of(wake_viewport);
+					}
+					self.pending_remote_recycles.clear();
+					for (user_id, picture) in self.pending_remote_uploads.drain(..) {
+						let user = Id(user_id);
+						let index = match self
+							.remote_textures
+							.iter()
+							.position(|entry| entry.user == user)
+						{
+							Some(index) => index,
+							None if self.remote_textures.len() < MAX_REMOTE_VIDEO => {
+								self.remote_textures.push(RemoteTexture {
+									user,
+									label: format!("remote-camera-{}", user.0),
+									texture: Default::default(),
+								});
+								self.remote_textures.len() - 1
+							}
+							None => {
+								self.pending_remote_recycles.push(picture.data);
+								continue;
+							}
+						};
+						let entry = &mut self.remote_textures[index];
+						if let Some(texture) =
+							entry.texture.upload(ctx, &entry.label, picture.borrow())
+						{
+							match ui.voice_remote_video.iter_mut().find(|(id, _)| *id == user) {
+								Some((_, shown)) => *shown = texture,
+								None => ui.voice_remote_video.push((user, texture)),
+							}
+						}
+						self.pending_remote_recycles.push(picture.data);
+					}
+					if !self.pending_remote_recycles.is_empty() {
+						if let Ok(mut slot) = live.remote_video.try_lock() {
+							for data in self.pending_remote_recycles.drain(..) {
+								slot.recycle_buffer(data);
+							}
+						} else {
+							self.pending_remote_recycles.clear();
+						}
 					}
 				}
-			}
-			// Cameras announced off, or participants who left, release their textures.
-			let has_video = |user: Id| {
-				state.voice.active.as_ref().is_some_and(|call| {
-					call.participants
-						.iter()
-						.any(|participant| participant.video && participant.user == user)
-				})
-			};
-			if !ui.voice_remote_video.is_empty() {
-				ui.voice_remote_video.retain(|(id, _)| has_video(*id));
-			}
-			if !self.remote_textures.is_empty() {
-				self.remote_textures.retain(|entry| has_video(entry.user));
-			}
-			if let Ok(mut pictures) = live.remote_video.try_lock() {
-				pictures.retain_users(|id| has_video(Id(id)));
+				// Cameras announced off, or participants who left, release their textures.
+				let has_video = |user: Id| {
+					state.voice.active.as_ref().is_some_and(|call| {
+						call.participants
+							.iter()
+							.any(|participant| participant.video && participant.user == user)
+					})
+				};
+				if !ui.voice_remote_video.is_empty() {
+					ui.voice_remote_video.retain(|(id, _)| has_video(*id));
+				}
+				if !self.remote_textures.is_empty() {
+					self.remote_textures.retain(|entry| has_video(entry.user));
+				}
+				if let Ok(mut pictures) = live.remote_video.try_lock() {
+					pictures.retain_users(|id| has_video(Id(id)));
+					if pictures.slots.is_empty() {
+						live.remote_video_has_frames
+							.store(false, std::sync::atomic::Ordering::Release);
+					}
+				}
 			}
 		}
 		if failure.is_none()
@@ -1855,7 +1892,13 @@ impl Voice {
 		} else {
 			"Opening microphone and speakers…"
 		};
-		ctx.request_repaint_after(Duration::from_millis(50));
+		if ctx.input(|input| {
+			input.focused
+				&& input.viewport().minimized != Some(true)
+				&& input.viewport().occluded != Some(true)
+		}) {
+			ctx.request_repaint_after(Duration::from_millis(50));
+		}
 	}
 
 	fn poll_camera_test(&mut self, state: &State, ui: &mut ui::MessagingUi, ctx: &egui::Context) {
@@ -1934,7 +1977,11 @@ impl Voice {
 		});
 		if let Some(image) = image {
 			if let Some(texture) = &mut ui.camera_test_texture {
-				texture.set(image, egui::TextureOptions::LINEAR);
+				if texture.resolution() == image.resolution() {
+					texture.set_partial([0, 0], (*image).clone(), egui::TextureOptions::LINEAR);
+				} else {
+					texture.set(image, egui::TextureOptions::LINEAR);
+				}
 			} else {
 				ui.camera_test_texture =
 					Some(ctx.load_texture("settings-camera", image, egui::TextureOptions::LINEAR));
@@ -2201,13 +2248,21 @@ impl Voice {
 			Arc::new(std::sync::Mutex::new(RemotePictures::default()));
 		let (initially_hidden, initial_wake) =
 			crate::watch::voice_video_visibility(ctx, ui.voice_popout_open);
+		let (initially_focused, initial_status_wake) =
+			crate::watch::voice_viewport_active(ctx, ui.voice_popout_open);
 		let remote_video_visible = Arc::new(std::sync::atomic::AtomicBool::new(!initially_hidden));
 		let remote_video_popout = Arc::new(std::sync::atomic::AtomicBool::new(
 			initial_wake == crate::watch::voice_popout_viewport_id(),
 		));
+		let remote_video_has_frames = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let ui_focused = Arc::new(std::sync::atomic::AtomicBool::new(initially_focused));
+		let status_popout = Arc::new(std::sync::atomic::AtomicBool::new(
+			initial_status_wake == crate::watch::voice_popout_viewport_id(),
+		));
 		let pictures = remote_video.clone();
 		let sink_visible = remote_video_visible.clone();
 		let sink_popout = remote_video_popout.clone();
+		let sink_has_frames = remote_video_has_frames.clone();
 		let picture_wake = ctx.clone();
 		let sink: discord_voice::VideoSink = Arc::new(move |frame: discord_voice::RemoteFrame| {
 			if !sink_visible.load(std::sync::atomic::Ordering::Acquire) {
@@ -2231,6 +2286,9 @@ impl Voice {
 			let stored = pictures
 				.lock()
 				.is_ok_and(|mut guard| guard.push_prepared(frame.user, picture));
+			if stored {
+				sink_has_frames.store(true, std::sync::atomic::Ordering::Release);
+			}
 			if stored && sink_visible.load(std::sync::atomic::Ordering::Acquire) {
 				let target = if sink_popout.load(std::sync::atomic::Ordering::Acquire) {
 					crate::watch::voice_popout_viewport_id()
@@ -2275,8 +2333,21 @@ impl Voice {
 		let media_identity = identity.clone();
 		let transport_failure = failure.clone();
 		let wake = ctx.clone();
+		let status_focused = ui_focused.clone();
+		let status_popout_flag = status_popout.clone();
 		let task = runtime.spawn(async move {
 			let status_wake = wake.clone();
+			let wake_if_focused = move || {
+				if status_focused.load(std::sync::atomic::Ordering::Acquire) {
+					let target = if status_popout_flag.load(std::sync::atomic::Ordering::Acquire) {
+						crate::watch::voice_popout_viewport_id()
+					} else {
+						egui::ViewportId::ROOT
+					};
+					status_wake.request_repaint_of(target);
+				}
+			};
+			let lifecycle_wake = wake.clone();
 			let result = discord_voice::run_with_identity(
 				credentials,
 				capture,
@@ -2297,19 +2368,19 @@ impl Voice {
 							} else {
 								latency_send.send_replace(ui::VoiceLatency::default());
 							}
-							status_wake.request_repaint();
+							wake_if_focused();
 							return Ok(());
 						}
 						Status::Speaking(users) => {
 							speaking.send_replace(*users);
-							status_wake.request_repaint();
+							wake_if_focused();
 							return Ok(());
 						}
 						Status::RemoteAudio => {
 							if status_events.strong_count() == 0 {
 								return Err(());
 							}
-							status_wake.request_repaint();
+							wake_if_focused();
 							return Ok(());
 						}
 						_ => {}
@@ -2346,7 +2417,7 @@ impl Voice {
 						Status::RemoteAudio | Status::Latency(_) | Status::Speaking(_) => {}
 					}
 					drop(notices);
-					status_wake.request_repaint();
+					lifecycle_wake.request_repaint();
 					Ok(())
 				},
 				media_identity,
@@ -2391,6 +2462,9 @@ impl Voice {
 			remote_video,
 			remote_video_visible,
 			remote_video_popout,
+			remote_video_has_frames,
+			ui_focused,
+			status_popout,
 			had_audio,
 			stream_audio,
 			moved: None,
@@ -3499,6 +3573,9 @@ mod tests {
 			remote_video: Arc::new(std::sync::Mutex::new(RemotePictures::default())),
 			remote_video_visible: Arc::new(std::sync::atomic::AtomicBool::new(true)),
 			remote_video_popout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			remote_video_has_frames: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			ui_focused: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+			status_popout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			had_audio: false,
 			stream_audio,
 		});
@@ -3834,6 +3911,9 @@ mod tests {
 			remote_video: Arc::new(std::sync::Mutex::new(RemotePictures::default())),
 			remote_video_visible: Arc::new(std::sync::atomic::AtomicBool::new(true)),
 			remote_video_popout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			remote_video_has_frames: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			ui_focused: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+			status_popout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			had_audio: true,
 			stream_audio,
 		});

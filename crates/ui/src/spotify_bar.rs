@@ -207,7 +207,10 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &State, avatars: &mut Avatars) -> O
 						);
 					});
 				});
-				if end_ms > now_ms && ui.is_rect_visible(bar_rect) {
+				if end_ms > now_ms
+					&& ui.is_rect_visible(bar_rect)
+					&& design::viewport_active(ui.ctx())
+				{
 					ui.ctx()
 						.request_repaint_after(std::time::Duration::from_secs(1));
 				}
@@ -219,7 +222,7 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &State, avatars: &mut Avatars) -> O
 						.size(10.0)
 						.color(colors.muted),
 				);
-				if ui.is_rect_visible(ui.min_rect()) {
+				if ui.is_rect_visible(ui.min_rect()) && design::viewport_active(ui.ctx()) {
 					ui.ctx()
 						.request_repaint_after(std::time::Duration::from_secs(1));
 				}
@@ -231,7 +234,10 @@ pub(crate) fn show(ui: &mut egui::Ui, state: &State, avatars: &mut Avatars) -> O
 						.size(10.0)
 						.color(colors.muted),
 				);
-				if end_ms > now_ms && ui.is_rect_visible(ui.min_rect()) {
+				if end_ms > now_ms
+					&& ui.is_rect_visible(ui.min_rect())
+					&& design::viewport_active(ui.ctx())
+				{
 					ui.ctx()
 						.request_repaint_after(std::time::Duration::from_secs(1));
 				}

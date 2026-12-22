@@ -1135,6 +1135,7 @@ impl State {
 			self.clear_search();
 			self.clear_archives();
 			self.timeline.clear();
+			self.bump_timeline_revision();
 			self.reply = None;
 			self.reactions.reset();
 			self.invalidate_members();

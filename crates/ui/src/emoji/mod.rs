@@ -5,7 +5,7 @@ pub(crate) mod picker;
 
 use egui::{Context, Image, TextureHandle};
 use image::ImageDecoder;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const ATLAS: &[u8] = include_bytes!("../../../../assets/twemoji/atlas.png");
 const INDEX: &str = include_str!("../../../../assets/twemoji/index.tsv");
@@ -87,16 +87,104 @@ fn decode_atlas() -> Result<egui::ColorImage, image::ImageError> {
 	Ok(image)
 }
 
-/// Decode once during application creation, outside the render callback.
+enum AtlasWorker {
+	Idle,
+	Decoding(Vec<Context>),
+	Done,
+}
+
+static ATLAS_WORKER: Mutex<AtlasWorker> = Mutex::new(AtlasWorker::Idle);
+
+fn decode_atlas_shared() -> Option<Arc<egui::ColorImage>> {
+	#[cfg(test)]
+	{
+		static CACHED: OnceLock<Option<Arc<egui::ColorImage>>> = OnceLock::new();
+		CACHED
+			.get_or_init(|| decode_atlas().ok().map(Arc::new))
+			.clone()
+	}
+	#[cfg(not(test))]
+	{
+		decode_atlas().ok().map(Arc::new)
+	}
+}
+
+/// Start asynchronous Twemoji atlas decoding during application creation without blocking frame 0.
+/// While decoding completes (~30–100 ms off-thread), [`image`] and [`atlas`] return `None` so
+/// Unicode text glyphs render immediately; once decoded, the texture is uploaded and each
+/// registered context is woken once via `request_repaint()`.
 pub fn install(ctx: &Context) -> Result<(), image::ImageError> {
+	if ready(ctx) {
+		return Ok(());
+	}
+	let spawn_for = {
+		let mut state = ATLAS_WORKER
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		match &mut *state {
+			AtlasWorker::Idle => {
+				*state = AtlasWorker::Decoding(vec![ctx.clone()]);
+				Some(true)
+			}
+			AtlasWorker::Decoding(waiters) => {
+				if !waiters.iter().any(|existing| existing == ctx) {
+					waiters.push(ctx.clone());
+				}
+				None
+			}
+			AtlasWorker::Done => Some(false),
+		}
+	};
+	if let Some(primary) = spawn_for {
+		let target = (!primary).then(|| ctx.clone());
+		let _ = std::thread::Builder::new()
+			.name("twemoji-atlas".into())
+			.spawn(move || {
+				let decoded = decode_atlas_shared();
+				let _ = entries();
+				if primary {
+					let waiters = {
+						let mut state = ATLAS_WORKER
+							.lock()
+							.unwrap_or_else(|poisoned| poisoned.into_inner());
+						match std::mem::replace(&mut *state, AtlasWorker::Done) {
+							AtlasWorker::Decoding(waiters) => waiters,
+							_ => Vec::new(),
+						}
+					};
+					if let Some(image) = decoded {
+						for ctx in waiters {
+							upload_atlas(&ctx, Arc::clone(&image));
+						}
+					}
+				} else if let (Some(ctx), Some(image)) = (target, decoded) {
+					upload_atlas(&ctx, image);
+				}
+			});
+	}
+	Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn wait_until_ready(ctx: &Context) {
+	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+	while !ready(ctx) {
+		assert!(
+			std::time::Instant::now() < deadline,
+			"timed out waiting for async Twemoji atlas decode"
+		);
+		std::thread::sleep(std::time::Duration::from_millis(5));
+	}
+}
+
+fn upload_atlas(ctx: &Context, image: Arc<egui::ColorImage>) {
 	let texture = ctx.load_texture(
 		"Twemoji 17.0.3",
-		decode_atlas()?,
+		egui::ImageData::Color(image),
 		egui::TextureOptions::LINEAR,
 	);
 	ctx.data_mut(|data| data.insert_temp(egui::Id::unique("twemoji"), texture));
-	entries();
-	Ok(())
+	ctx.request_repaint();
 }
 
 pub(crate) fn ready(ctx: &Context) -> bool {
@@ -319,5 +407,15 @@ mod tests {
 		for text in ["hello", "1", "©\u{fe0e}", "👩\u{200d}🦀", "<:custom:123>"] {
 			assert!(lookup(text).is_none(), "unexpected {text}");
 		}
+	}
+
+	#[test]
+	fn install_decodes_atlas_asynchronously_and_wakes_context() {
+		let ctx = egui::Context::default();
+		assert!(!ready(&ctx));
+		install(&ctx).unwrap();
+		wait_until_ready(&ctx);
+		assert!(ready(&ctx));
+		assert!(image(&ctx, "👍", 18.0).is_some());
 	}
 }

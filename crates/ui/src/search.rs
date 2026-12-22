@@ -1076,16 +1076,16 @@ impl SearchUi {
 					.inner
 					.clicked();
 			}
-			// Every pins request clears its page; placeholder cards hold the list's place.
-			if view.loading {
-				result_placeholders(
-					ui,
-					if view.pin_before.is_some() {
-						"search-pins-content-loading-older-pins"
-					} else {
-						"search-pins-content-loading-pinned-messages"
-					},
-					3,
+			if view.loading && view.page.is_none() {
+				let key = if view.pin_before.is_some() {
+					"search-pins-content-loading-older-pins"
+				} else {
+					"search-pins-content-loading-pinned-messages"
+				};
+				ui.label(
+					RichText::new(crate::i18n::translate(key))
+						.size(13.0)
+						.color(colors.muted),
 				);
 			}
 			if let Some(page) = &view.page {
@@ -1293,28 +1293,11 @@ impl SearchUi {
 		}
 		match &view.page {
 			None if view.loading => {
-				// Every page opens with its first hit's channel heading.
-				// Decorative: the result cards below carry the region's label.
-				crate::skeleton::custom(
-					ui,
-					"",
-					egui::vec2(ui.available_width(), CHANNEL_HEADING_HEIGHT),
-					|painter, rect, fill| {
-						crate::skeleton::bar(
-							painter,
-							fill,
-							rect.left_top() + egui::vec2(0.0, 4.0),
-							egui::vec2(120.0, 12.0),
-						);
-					},
+				ui.label(
+					RichText::new(crate::i18n::translate("search-pane-searching"))
+						.size(13.0)
+						.color(colors.muted),
 				);
-				// As many cards as fit above the pager without scrolling.
-				let count = crate::skeleton::fitting_count(
-					ui.available_height() - PAGER_HEIGHT,
-					RESULT_CARD_HEIGHT + RESULT_GAP,
-					RESULT_GAP,
-				);
-				result_placeholders(ui, "search-pane-searching", count);
 			}
 			None => {}
 			Some(page) => {
@@ -2235,25 +2218,6 @@ fn hairline(ui: &mut egui::Ui) {
 }
 /// Height of [`channel_heading`] above a group of results.
 const CHANNEL_HEADING_HEIGHT: f32 = 20.0;
-/// A [`SearchUi::result_card`] with a one-line excerpt: 40px avatar, author row and text.
-const RESULT_CARD_HEIGHT: f32 = 65.0;
-/// Results and pins are spaced like this.
-const RESULT_GAP: f32 = 8.0;
-
-/// Placeholder result cards while a search or pins page loads, labelled by locale `key`.
-fn result_placeholders(ui: &mut egui::Ui, key: &str, count: usize) {
-	crate::skeleton::cards(
-		ui,
-		&crate::i18n::translate(key),
-		crate::skeleton::Card {
-			height: RESULT_CARD_HEIGHT,
-			avatar: 40.0,
-			gap: RESULT_GAP,
-			lines: 0,
-		},
-		count,
-	);
-}
 
 /// Section heading above a result: where the message lives, and its thread parent or category.
 fn channel_heading(ui: &mut egui::Ui, state: &State, channel: &model::Channel) {

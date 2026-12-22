@@ -9,6 +9,15 @@ use sonora::{
 };
 use std::time::{Duration, Instant};
 
+/// Input RMS threshold (dBFS) at or below which audio is treated as digital silence.
+const DIGITAL_SILENCE_DB: f32 = -80.0;
+/// Mean-square threshold matching `-80.0 dBFS` (`10^(-80/10) = 1e-8`).
+const DIGITAL_SILENCE_MS: f32 = 1e-8;
+/// Consecutive silent 10 ms capture frames (`100 ms`) before skipping `sonora` AEC3/NS capture DSP.
+const CAPTURE_SILENCE_10MS_FRAMES: u16 = 10;
+/// Consecutive silent 20 ms render frames (`500 ms` > AEC3 tail) before skipping `sonora` render DSP.
+const RENDER_SILENCE_20MS_FRAMES: u16 = 25;
+
 pub struct Echo {
 	processor: AudioProcessing,
 	gain: Option<AudioProcessing>,
@@ -16,6 +25,12 @@ pub struct Echo {
 	settings: Processing,
 	telemetry: VoiceTelemetry,
 	stream_delay_ms: i32,
+	render_silent_frames: u16,
+	capture_silent_10ms_frames: u16,
+	#[cfg(test)]
+	render_dsp_calls: u64,
+	#[cfg(test)]
+	capture_dsp_calls: u64,
 }
 
 fn processor(config: Config) -> AudioProcessing {
@@ -55,6 +70,12 @@ impl Echo {
 			settings: VoiceProcessing::from_legacy(false).effective(),
 			telemetry: VoiceTelemetry::default(),
 			stream_delay_ms: 0,
+			render_silent_frames: RENDER_SILENCE_20MS_FRAMES,
+			capture_silent_10ms_frames: 0,
+			#[cfg(test)]
+			render_dsp_calls: 0,
+			#[cfg(test)]
+			capture_dsp_calls: 0,
 		}
 	}
 
@@ -109,6 +130,7 @@ impl Echo {
 				}),
 				..Default::default()
 			});
+			self.capture_silent_10ms_frames = 0;
 		}
 		if settings.automatic_gain && self.gain.is_none() {
 			// Digital-only AGC runs BEFORE neural suppression + lookahead gating (so it never
@@ -144,6 +166,8 @@ impl Echo {
 			let _ = suppressor.reset();
 		}
 		self.telemetry = VoiceTelemetry::default();
+		self.render_silent_frames = RENDER_SILENCE_20MS_FRAMES;
+		self.capture_silent_10ms_frames = 0;
 	}
 
 	/// Resets transient AEC/AGC/STFT rolling state on unmute, PTT resume, or overrun while
@@ -165,6 +189,8 @@ impl Echo {
 		} else {
 			self.telemetry = VoiceTelemetry::default();
 		}
+		self.render_silent_frames = RENDER_SILENCE_20MS_FRAMES;
+		self.capture_silent_10ms_frames = 0;
 	}
 
 	pub fn telemetry(&self) -> VoiceTelemetry {
@@ -175,11 +201,23 @@ impl Echo {
 		if !self.settings.echo_cancellation {
 			return Ok(());
 		}
+		if frame_is_digital_silence(frame) {
+			if self.render_silent_frames >= RENDER_SILENCE_20MS_FRAMES {
+				return Ok(());
+			}
+			self.render_silent_frames = self.render_silent_frames.saturating_add(1);
+		} else {
+			self.render_silent_frames = 0;
+		}
 		let mut output = [0.0; 480];
 		for chunk in frame.as_chunks::<480>().0 {
 			self.processor
 				.process_render_f32(&[chunk], &mut [&mut output])
 				.map_err(|_| "Echo cancellation could not process speaker audio")?;
+			#[cfg(test)]
+			{
+				self.render_dsp_calls += 1;
+			}
 		}
 		Ok(())
 	}
@@ -189,31 +227,50 @@ impl Echo {
 		frame: &mut [f32; 960],
 		time_noise: bool,
 	) -> Result<Duration, &'static str> {
-		for sample in frame.iter_mut() {
-			*sample = if sample.is_finite() {
-				sample.clamp(-1.0, 1.0)
-			} else {
-				0.0
-			};
-		}
-		let raw_input_db = rms_db(frame);
+		let chunk_ms = sanitize_and_chunk_ms(frame);
+		let raw_input_db = mean_square_to_db(0.5 * (chunk_ms[0] + chunk_ms[1]));
 		let mut noise_time = Duration::ZERO;
 		let mut combined_telemetry: Option<FrameTelemetry> = None;
+		let mut suppressor_out_db = [-100.0_f32; 2];
 		let run_webrtc = self.settings.echo_cancellation
 			|| self.settings.suppression == NoiseSuppression::WebRtc;
+		let render_silent = !self.settings.echo_cancellation
+			|| self.render_silent_frames >= RENDER_SILENCE_20MS_FRAMES;
 
-		for chunk in frame.as_chunks_mut::<480>().0 {
+		for (idx, chunk) in frame.as_chunks_mut::<480>().0.iter_mut().enumerate() {
+			let chunk_db = mean_square_to_db(chunk_ms[idx]);
+			if chunk_db <= DIGITAL_SILENCE_DB {
+				self.capture_silent_10ms_frames = self.capture_silent_10ms_frames.saturating_add(1);
+			} else {
+				self.capture_silent_10ms_frames = 0;
+			}
+			let skip_sonora =
+				render_silent && self.capture_silent_10ms_frames >= CAPTURE_SILENCE_10MS_FRAMES;
+
 			if run_webrtc {
-				let mut output = *chunk;
-				self.processor
-					.set_stream_delay_ms(self.stream_delay_ms)
-					.map_err(|_| "Echo cancellation delay is invalid")?;
-				self.processor
-					.process_capture_f32(&[chunk], &mut [&mut output])
-					.map_err(|_| "Microphone processing failed")?;
-				chunk.copy_from_slice(&output);
+				if skip_sonora {
+					if self.suppressor.is_none()
+						&& self.settings.suppression == NoiseSuppression::WebRtc
+					{
+						chunk.fill(0.0);
+					}
+				} else {
+					let mut output = *chunk;
+					self.processor
+						.set_stream_delay_ms(self.stream_delay_ms)
+						.map_err(|_| "Echo cancellation delay is invalid")?;
+					self.processor
+						.process_capture_f32(&[chunk], &mut [&mut output])
+						.map_err(|_| "Microphone processing failed")?;
+					chunk.copy_from_slice(&output);
+					#[cfg(test)]
+					{
+						self.capture_dsp_calls += 1;
+					}
+				}
 			}
 			if self.suppressor.is_some()
+				&& !skip_sonora
 				&& let Some(gain) = &mut self.gain
 			{
 				let mut output = [0.0; 480];
@@ -227,6 +284,7 @@ impl Echo {
 				if let Some(start) = start {
 					noise_time += start.elapsed();
 				}
+				suppressor_out_db[idx] = stats.output_db;
 				combined_telemetry = Some(match combined_telemetry {
 					Some(prev) => FrameTelemetry {
 						input_db: prev.input_db.max(stats.input_db),
@@ -246,7 +304,10 @@ impl Echo {
 		} else {
 			raw_input_db
 		};
+		let skip_post_gain =
+			render_silent && self.capture_silent_10ms_frames >= CAPTURE_SILENCE_10MS_FRAMES;
 		if self.suppressor.is_none()
+			&& !skip_post_gain
 			&& let Some(gain) = &mut self.gain
 		{
 			for chunk in frame.as_chunks_mut::<480>().0 {
@@ -256,14 +317,20 @@ impl Echo {
 				chunk.copy_from_slice(&output);
 			}
 		}
-		for sample in frame.iter_mut() {
-			*sample = if sample.is_finite() {
-				sample.clamp(-1.0, 1.0)
+		// `NoiseSuppressor::process_frame` already sanitizes every sample to finite `[-1.0, 1.0]`
+		// and reports exact per-10ms `output_db`; reuse those directly to avoid redundant scans.
+		let output_db = if combined_telemetry.is_some() {
+			if suppressor_out_db[0] <= -99.999 && suppressor_out_db[1] <= -99.999 {
+				-100.0
 			} else {
-				0.0
-			};
-		}
-		let output_db = rms_db(frame);
+				let ms0 = 10.0_f32.powf(suppressor_out_db[0] * 0.1);
+				let ms1 = 10.0_f32.powf(suppressor_out_db[1] * 0.1);
+				mean_square_to_db(0.5 * (ms0 + ms1))
+			}
+		} else {
+			let out_ms = sanitize_and_chunk_ms(frame);
+			mean_square_to_db(0.5 * (out_ms[0] + out_ms[1]))
+		};
 
 		self.telemetry = if let Some(stats) = combined_telemetry {
 			VoiceTelemetry {
@@ -294,9 +361,122 @@ impl Echo {
 	}
 }
 
+#[inline]
+fn mean_square_to_db(mean_square: f32) -> f32 {
+	(10.0 * mean_square.max(1e-10).log10()).clamp(-100.0, 0.0)
+}
+
+#[inline]
+fn sanitize_and_chunk_ms(frame: &mut [f32; 960]) -> [f32; 2] {
+	let mut out = [0.0_f32; 2];
+	for (slot, chunk) in out
+		.iter_mut()
+		.zip(frame.as_chunks_mut::<480>().0.iter_mut())
+	{
+		let mut acc = [0.0_f32; 8];
+		for lane in chunk.as_chunks_mut::<8>().0 {
+			for (a, s) in acc.iter_mut().zip(lane.iter_mut()) {
+				let clean = if s.is_finite() {
+					s.clamp(-1.0, 1.0)
+				} else {
+					0.0
+				};
+				*s = clean;
+				*a += clean * clean;
+			}
+		}
+		let energy = (acc[0] + acc[4]) + (acc[1] + acc[5]) + (acc[2] + acc[6]) + (acc[3] + acc[7]);
+		*slot = energy * (1.0 / 480.0);
+	}
+	out
+}
+
+#[inline]
+fn frame_is_digital_silence(frame: &[f32; 960]) -> bool {
+	let mut acc = [0.0_f32; 8];
+	for lane in frame.as_chunks::<8>().0 {
+		for (a, &s) in acc.iter_mut().zip(lane.iter()) {
+			if s.is_finite() {
+				let c = s.clamp(-1.0, 1.0);
+				*a += c * c;
+			}
+		}
+	}
+	let energy = (acc[0] + acc[4]) + (acc[1] + acc[5]) + (acc[2] + acc[6]) + (acc[3] + acc[7]);
+	energy * (1.0 / 960.0) <= DIGITAL_SILENCE_MS
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn digital_silence_skips_sonora_aec3_and_wakes_immediately_on_audio() {
+		let mut echo = Echo::new();
+		echo.configure(Processing {
+			suppression: NoiseSuppression::DeepFilter,
+			echo_cancellation: true,
+			automatic_gain: false,
+			..Processing::default()
+		})
+		.expect("configure aec3 + deepfilter");
+
+		// Fresh Echo starts with silent render; feeding silent render skips AEC3 render DSP.
+		for _ in 0..10 {
+			echo.render(&[0.0; 960]).expect("silent render");
+		}
+		assert_eq!(echo.render_dsp_calls, 0);
+
+		// First 5 x 20 ms (= 10 x 10 ms) silent capture frames prime/flush, then AEC3 capture sleeps.
+		for _ in 0..5 {
+			let mut sil = [0.0_f32; 960];
+			echo.capture(&mut sil, false).expect("prime silence");
+		}
+		let calls_after_prime = echo.capture_dsp_calls;
+		assert!(calls_after_prime <= 10);
+
+		for _ in 0..20 {
+			let mut sil = [0.0_f32; 960];
+			echo.capture(&mut sil, false).expect("sleep silence");
+			assert_eq!(sil, [0.0; 960]);
+			assert_eq!(echo.telemetry().output_db, -100.0);
+			assert!(!echo.telemetry().speech_active);
+		}
+		assert_eq!(
+			echo.capture_dsp_calls, calls_after_prime,
+			"AEC3 capture DSP must stay asleep during digital silence with silent render"
+		);
+
+		// Active remote speaker audio wakes BOTH render and capture AEC3 immediately.
+		let remote: [f32; 960] = std::array::from_fn(|i| (i as f32 * 0.05).sin() * 0.25);
+		echo.render(&remote).expect("remote audio render");
+		assert_eq!(echo.render_dsp_calls, 2);
+		let mut sil = [0.0_f32; 960];
+		echo.capture(&mut sil, false)
+			.expect("capture while remote plays");
+		assert_eq!(
+			echo.capture_dsp_calls,
+			calls_after_prime + 2,
+			"AEC3 capture must run whenever remote render audio is active"
+		);
+
+		// After 25 consecutive silent 20 ms render frames (500 ms tail), render goes back to sleep.
+		for _ in 0..RENDER_SILENCE_20MS_FRAMES {
+			echo.render(&[0.0; 960]).expect("drain render tail");
+		}
+		let render_after_drain = echo.render_dsp_calls;
+		for _ in 0..10 {
+			echo.render(&[0.0; 960]).expect("settled silent render");
+		}
+		assert_eq!(echo.render_dsp_calls, render_after_drain);
+
+		// Speech onset on capture wakes AEC3 capture immediately on the very first frame.
+		let capture_before_speech = echo.capture_dsp_calls;
+		let mut speech: [f32; 960] = std::array::from_fn(|i| (i as f32 * 0.04).sin() * 0.3);
+		echo.capture(&mut speech, false).expect("speech wake");
+		assert_eq!(echo.capture_dsp_calls, capture_before_speech + 2);
+		assert!(speech.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+	}
 
 	#[test]
 	fn studio_activates_deep_filter_and_agc_runs_before_noise_gate() {

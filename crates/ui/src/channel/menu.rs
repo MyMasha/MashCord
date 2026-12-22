@@ -1045,10 +1045,7 @@ impl ChannelMenu {
 				.width(420.0)
 				.show(ctx, |d| {
 					d.content(|ui| {
-						ui.horizontal(|ui| {
-							ui.spinner();
-							ui.weak("Running bounded sequential moderation commands...");
-						});
+						ui.weak("Running bounded sequential moderation commands...");
 					});
 					d.footer(|ui| {
 						cancel =
@@ -1498,86 +1495,47 @@ impl Dialog {
 		}
 	}
 
-	/// The selected settings page while the channel's settings load: its real headings and
-	/// labels, with placeholders for the controls sized from the loaded ones.
+	/// Calm local-first view while channel settings metadata refreshes in the background.
 	fn pending_page(&self, ui: &mut egui::Ui, state: &State) {
-		use crate::skeleton::form as pending;
-		let label = crate::i18n::translate("channel-menu-show-loading-channel-settings");
-		let kind = state.channel(self.channel).map(|channel| channel.kind);
-		let category = kind == Some(4);
+		let colors = design::palette(ui);
+		let channel = state.channel(self.channel);
+		let category = channel.is_some_and(|c| c.kind == 4);
 		match self.page {
 			Page::Overview => {
 				design::page_title(ui, "channel-menu-editor-overview");
-				dialog::label(
-					ui,
-					if category {
-						"channel-menu-overview-category-name"
-					} else {
-						"channel-menu-overview-channel-name"
-					},
-				);
-				pending::input(ui, &label, None, 1);
-				if matches!(kind, Some(0 | 5)) {
-					ui.add_space(14.0);
-					dialog::label(ui, "channel-menu-overview-topic");
-					pending::input(ui, "", None, TOPIC_ROWS);
-					ui.add_space(14.0);
-					dialog::label(ui, "channel-menu-overview-slowmode");
-					// The slowmode picker is at most 560px wide.
-					let width = ui.available_width().min(560.0);
-					pending::controls(ui, "", &[width], design::SELECT_HEIGHT);
-					dialog::hint(
+				if let Some(ch) = channel {
+					dialog::label(
 						ui,
-						"channel-menu-overview-members-will-be-restricted-to-one-message-in-this-interval",
+						if category {
+							"channel-menu-overview-category-name"
+						} else {
+							"channel-menu-overview-channel-name"
+						},
 					);
-					ui.add_space(6.0);
-					pending::switch(
-						ui,
-						"",
-						"channel-menu-overview-age-restricted-channel",
-						Some(
-							"channel-menu-overview-members-must-confirm-they-are-of-age-before-viewing",
-						),
+					ui.label(
+						egui::RichText::new(&ch.name)
+							.size(14.0)
+							.color(colors.text_strong),
 					);
-				} else if kind == Some(2) {
-					let width = ui.available_width().min(560.0);
-					ui.add_space(14.0);
-					dialog::label(ui, "Bitrate");
-					pending::controls(ui, "", &[width], 24.0);
-					ui.add_space(14.0);
-					dialog::label(ui, "User Limit");
-					pending::controls(ui, "", &[width], 24.0);
-					ui.add_space(14.0);
-					dialog::label(ui, "Region Override");
-					pending::controls(ui, "", &[width], design::SELECT_HEIGHT);
-					ui.add_space(14.0);
-					dialog::label(ui, "Video Quality");
-					pending::controls(ui, "", &[width], 44.0);
+					ui.add_space(8.0);
 				}
+				ui.label(
+					egui::RichText::new(crate::i18n::translate(
+						"channel-menu-show-loading-channel-settings",
+					))
+					.size(13.0)
+					.color(colors.muted),
+				);
 			}
 			Page::Permissions => {
 				design::page_title(ui, "server-roles-editor-permissions");
-				let colors = design::palette(ui);
-				// The private-channel card, framed as the loaded page frames it.
-				egui::Frame::new()
-					.fill(colors.raised)
-					.stroke(egui::Stroke::new(1.0, colors.border))
-					.corner_radius(12)
-					.inner_margin(16)
-					.show(ui, |ui| {
-						let (title, detail) = if category {
-							(
-								"channel-permissions-show-private-category",
-								"channel-permissions-show-only-selected-members-and-roles-can-view-this-category-synced",
-							)
-						} else {
-							(
-								"channel-permissions-show-private-channel",
-								"channel-permissions-show-only-selected-members-and-roles-can-view-this-channel-administrators",
-							)
-						};
-						pending::switch(ui, &label, title, Some(detail));
-					});
+				ui.label(
+					egui::RichText::new(crate::i18n::translate(
+						"channel-menu-show-loading-channel-settings",
+					))
+					.size(13.0)
+					.color(colors.muted),
+				);
 			}
 			Page::Integrations => {
 				ui.set_max_width(ui.available_width().min(720.0));
@@ -1589,7 +1547,13 @@ impl Dialog {
 					),
 					|_| {},
 				);
-				crate::server::integrations::pending_summary(ui, &label);
+				ui.label(
+					egui::RichText::new(crate::i18n::translate(
+						"channel-menu-show-loading-channel-settings",
+					))
+					.size(13.0)
+					.color(colors.muted),
+				);
 			}
 		}
 	}

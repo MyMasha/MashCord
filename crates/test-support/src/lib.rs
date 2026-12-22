@@ -2272,7 +2272,10 @@ mod tests {
 			(Id(20), Some(Id(10)), None, 50)
 		);
 		assert_eq!(retained_query, query);
-		assert!(state.search.as_ref().unwrap().page.is_none());
+		// Retain the previous page while fetching the next page to avoid blank flashes.
+		let retained = state.search.as_ref().unwrap().page.as_ref().unwrap();
+		assert_eq!(retained.hits.len(), 1);
+		assert_eq!(retained.hits[0].id, Id(499));
 		assert_eq!(state.search.as_ref().unwrap().total, Some(51));
 		state.apply_search(Id(20), request, Ok(page(499, 100)));
 		assert!(state.search.as_ref().unwrap().loading);
@@ -2287,18 +2290,9 @@ mod tests {
 			panic!()
 		};
 		state.apply_search(Id(20), request, Ok(page(449, 51)));
-		assert_eq!(
-			state
-				.search
-				.as_ref()
-				.unwrap()
-				.page
-				.as_ref()
-				.unwrap()
-				.hits
-				.len(),
-			1
-		);
+		let replaced = state.search.as_ref().unwrap().page.as_ref().unwrap();
+		assert_eq!(replaced.hits.len(), 1);
+		assert_eq!(replaced.hits[0].id, Id(449));
 		let Command::Search {
 			request, offset: 0, ..
 		} = state.request_search_page(0).unwrap()

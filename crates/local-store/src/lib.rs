@@ -1,6 +1,7 @@
 //! Account-isolated bounded SQLite cache. This is not Discord's authoritative state.
 mod account_presence;
 mod channel_preferences;
+mod workspace_snapshot;
 use model::{Id, Message, ReadingPreferences, User};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -8,11 +9,18 @@ use std::{
 	ffi::OsString,
 	path::{Path, PathBuf},
 };
+pub use workspace_snapshot::{
+	MAX_SNAPSHOT_CHANNELS_PER_GUILD, MAX_SNAPSHOT_GUILDS, MAX_SNAPSHOT_NAME_BYTES,
+	MAX_SNAPSHOT_PREVIEW_BYTES, MAX_SNAPSHOT_PRIVATE_CHANNELS, MAX_SNAPSHOT_RECENT_CHANNELS,
+	MAX_SNAPSHOT_RECIPIENTS_PER_DM, MAX_SNAPSHOT_TOTAL_CHANNELS, MAX_WORKSPACE_SNAPSHOT_BYTES,
+	SnapshotChannel, SnapshotChannelPreview, SnapshotGuild, WORKSPACE_SNAPSHOT_VERSION,
+	WorkspaceSnapshot,
+};
 
 const MAX_MEDIA_JSON: usize = 256 * 1024;
 const MAX_WINDOW_BYTES: usize = 4 * 1024 * 1024;
-const NATIVE_SCHEMA: u32 = 29;
-const READABLE_SCHEMA: u32 = 29;
+const NATIVE_SCHEMA: u32 = 30;
+const READABLE_SCHEMA: u32 = 30;
 #[derive(serde::Deserialize)]
 struct CachedMentions(#[serde(deserialize_with = "model::deserialize_mentions")] Vec<User>);
 fn parse_author_roles(raw: &str) -> std::result::Result<Vec<Id>, StoreError> {
@@ -40,6 +48,38 @@ fn deserialize_server_columns<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<u8, D::Error> {
 	let value = <u8 as serde::Deserialize>::deserialize(deserializer)?;
 	Ok(model::clamp_server_columns(value))
+}
+
+/// All small startup singleton rows and the active account's workspace snapshot,
+/// read in one consistent read-only SQLite transaction.
+pub struct StartupBundle {
+	pub app_preferences: Result<AppPreferences>,
+	pub appearance: Result<Appearance>,
+	pub theme_variant: Result<Option<String>>,
+	pub accounts: Result<Vec<model::SavedAccount>>,
+	pub account_presences: Result<BTreeMap<Id, model::OwnPresence>>,
+	pub minimize_to_tray: Result<bool>,
+	pub game_activity: Result<bool>,
+	pub reading_preferences: Result<ReadingPreferences>,
+	pub power_modules: Result<model::PowerModulesConfig>,
+	pub custom_css: Result<CustomCssSettings>,
+	pub active_account: Option<Id>,
+	pub workspace_snapshot: Result<Option<WorkspaceSnapshot>>,
+	pub last_channel_messages: Result<Vec<Message>>,
+	pub last_channel_history_start: Result<bool>,
+}
+
+struct ReadTransaction<'a>(&'a Connection);
+impl<'a> ReadTransaction<'a> {
+	fn begin(connection: &'a Connection) -> Result<Self> {
+		connection.execute_batch("BEGIN DEFERRED;")?;
+		Ok(Self(connection))
+	}
+}
+impl Drop for ReadTransaction<'_> {
+	fn drop(&mut self) {
+		let _ = self.0.execute_batch("ROLLBACK;");
+	}
 }
 
 pub struct LocalStore(Connection);
@@ -558,6 +598,11 @@ impl LocalStore {
                 discriminator INTEGER NOT NULL CHECK(typeof(discriminator)='integer' AND discriminator BETWEEN 0 AND 9999),
                 touched INTEGER NOT NULL CHECK(typeof(touched)='integer'),
                 has_token INTEGER NOT NULL DEFAULT 0 CHECK(typeof(has_token)='integer' AND has_token IN (0,1))
+            );
+            CREATE TABLE IF NOT EXISTS workspace_snapshot(
+                account TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL CHECK(typeof(value)='text' AND length(CAST(value AS BLOB))<=2097152),
+                updated_at INTEGER NOT NULL DEFAULT 0 CHECK(typeof(updated_at)='integer')
             );")?;
 
 		// Single PRAGMA table_info pass per migrated table instead of one query per column.
@@ -742,6 +787,64 @@ impl LocalStore {
 		transaction.pragma_update(None, "user_version", version.max(NATIVE_SCHEMA))?;
 		transaction.commit()?;
 		Ok(Self(connection))
+	}
+	/// Reads all small startup singleton rows, the most recently used account's workspace
+	/// snapshot, and that snapshot's last selected channel messages in a single read-only
+	/// SQLite transaction. Large blobs (such as custom fonts) remain on their own async path.
+	pub fn load_startup_bundle(&self) -> Result<StartupBundle> {
+		let _read_txn = ReadTransaction::begin(&self.0)?;
+		let app_preferences = self.app_preferences();
+		let appearance = self.appearance();
+		let theme_variant = self.theme_variant();
+		let accounts = self.accounts();
+		let account_presences = self.account_presences();
+		let minimize_to_tray = self.minimize_to_tray();
+		let game_activity = self.game_activity_enabled();
+		let reading_preferences = self.reading_preferences();
+		let power_modules = self.load_power_modules();
+		let custom_css = self.load_custom_css();
+		let active_account = accounts
+			.as_ref()
+			.ok()
+			.and_then(|roster| roster.first())
+			.map(|account| account.id);
+		let workspace_snapshot = match active_account {
+			Some(account) => self.load_workspace_snapshot(account),
+			None => Ok(None),
+		};
+		let (last_channel_messages, last_channel_history_start) = match (
+			active_account,
+			workspace_snapshot
+				.as_ref()
+				.ok()
+				.and_then(|snap| snap.as_ref())
+				.and_then(|snap| snap.last_selected_channel),
+		) {
+			(Some(account), Some(channel)) => match self.load_channel(account, channel) {
+				Ok(messages) => {
+					let start = self.history_start(account, channel, &messages);
+					(Ok(messages), start)
+				}
+				Err(error) => (Err(error), Ok(false)),
+			},
+			_ => (Ok(Vec::new()), Ok(false)),
+		};
+		Ok(StartupBundle {
+			app_preferences,
+			appearance,
+			theme_variant,
+			accounts,
+			account_presences,
+			minimize_to_tray,
+			game_activity,
+			reading_preferences,
+			power_modules,
+			custom_css,
+			active_account,
+			workspace_snapshot,
+			last_channel_messages,
+			last_channel_history_start,
+		})
 	}
 	pub fn app_preferences(&self) -> Result<AppPreferences> {
 		let value: Option<Option<String>> = self
@@ -2090,6 +2193,10 @@ impl LocalStore {
 		transaction.execute("DELETE FROM messages WHERE account=?1", [&account])?;
 		transaction.execute("DELETE FROM channels WHERE account=?1", [&account])?;
 		transaction.execute("DELETE FROM history_starts WHERE account=?1", [&account])?;
+		transaction.execute(
+			"DELETE FROM workspace_snapshot WHERE account=?1",
+			[&account],
+		)?;
 		transaction.commit()?;
 		self.0
 			.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum(64);")?;
@@ -2279,6 +2386,7 @@ impl LocalStore {
 			"account_presence",
 			"message_logs",
 			"message_bookmarks",
+			"workspace_snapshot",
 			"accounts",
 		] {
 			transaction.execute(&format!("DELETE FROM {table} WHERE account=?1"), [&account])?;
@@ -4831,6 +4939,130 @@ mod component_storage_tests {
 			store.save_account_presence(Id(1), &bad_presence),
 			Err(StoreError::Capacity)
 		);
+	}
+
+	#[test]
+	fn startup_bundle_reads_all_singletons_and_active_workspace_in_one_transaction() {
+		let mut store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+		// Empty database returns defaults and no active workspace snapshot.
+		let empty = store.load_startup_bundle().unwrap();
+		assert_eq!(empty.app_preferences.unwrap(), AppPreferences::default());
+		assert_eq!(empty.appearance.unwrap(), Appearance::System);
+		assert_eq!(empty.theme_variant.unwrap(), None);
+		assert!(empty.accounts.unwrap().is_empty());
+		assert!(empty.account_presences.unwrap().is_empty());
+		assert!(empty.minimize_to_tray.unwrap());
+		assert!(!empty.game_activity.unwrap());
+		assert_eq!(
+			empty.reading_preferences.unwrap(),
+			ReadingPreferences::default()
+		);
+		assert_eq!(
+			empty.power_modules.unwrap(),
+			model::PowerModulesConfig::default()
+		);
+		assert_eq!(empty.custom_css.unwrap(), CustomCssSettings::default());
+		assert_eq!(empty.active_account, None);
+		assert_eq!(empty.workspace_snapshot.unwrap(), None);
+		assert!(empty.last_channel_messages.unwrap().is_empty());
+		assert!(!empty.last_channel_history_start.unwrap());
+
+		// Populate singletons, active account, workspace snapshot, and cached messages.
+		let prefs = AppPreferences {
+			hide_title_bar: true,
+			..Default::default()
+		};
+		store.save_app_preferences(&prefs).unwrap();
+		store.save_appearance(Appearance::Dark).unwrap();
+		store.save_theme_variant(Some("midnight")).unwrap();
+		store.save_minimize_to_tray(false).unwrap();
+		store.save_game_activity_enabled(true).unwrap();
+		let reading = ReadingPreferences {
+			zoom_percent: 110,
+			..Default::default()
+		};
+		store.save_reading_preferences(reading).unwrap();
+		let css = CustomCssSettings {
+			enabled: true,
+			css: "/* synthetic */".into(),
+			active_theme_file: Some("custom.theme.css".into()),
+		};
+		store.save_custom_css(&css).unwrap();
+		let account = model::SavedAccount {
+			id: Id(77),
+			name: "bundleuser".into(),
+			display: Some("Bundle User".into()),
+			avatar: None,
+			discriminator: 0,
+			has_token: true,
+		};
+		store.save_account(&account).unwrap();
+		let presence = model::OwnPresence {
+			status: model::PresenceStatus::DoNotDisturb,
+			custom_status: "Focusing".into(),
+			expires_at_ms: None,
+		};
+		store.save_account_presence(account.id, &presence).unwrap();
+		let snapshot = WorkspaceSnapshot {
+			version: WORKSPACE_SNAPSHOT_VERSION,
+			current_user: account.user(),
+			guilds: vec![SnapshotGuild {
+				id: Id(10),
+				name: "Guild".into(),
+				icon: None,
+				banner: None,
+				channels: vec![SnapshotChannel {
+					id: Id(20),
+					parent_id: None,
+					kind: 0,
+					position: 0,
+					name: "general".into(),
+					icon: None,
+					last_message: Some(Id(500)),
+					recipients: Vec::new(),
+					nsfw: false,
+				}],
+			}],
+			private_channels: Vec::new(),
+			last_selected_guild: Some(Id(10)),
+			last_selected_channel: Some(Id(20)),
+			recent_channels: Vec::new(),
+		};
+		store
+			.save_workspace_snapshot(account.id, &snapshot)
+			.unwrap();
+		store
+			.0
+			.execute(
+				"INSERT INTO messages(account,channel,id,author,name,content,edited,unsupported)
+                 VALUES('77','20','500','77','Bundle User','Instant Frame 1',0,0)",
+				[],
+			)
+			.unwrap();
+		store
+			.0
+			.execute("INSERT INTO history_starts VALUES('77','20','500')", [])
+			.unwrap();
+
+		let bundle = store.load_startup_bundle().unwrap();
+		assert_eq!(bundle.app_preferences.unwrap(), prefs);
+		assert_eq!(bundle.appearance.unwrap(), Appearance::Dark);
+		assert_eq!(bundle.theme_variant.unwrap().as_deref(), Some("midnight"));
+		assert_eq!(bundle.accounts.unwrap().len(), 1);
+		assert_eq!(
+			bundle.account_presences.unwrap().get(&Id(77)),
+			Some(&presence)
+		);
+		assert!(!bundle.minimize_to_tray.unwrap());
+		assert!(bundle.game_activity.unwrap());
+		assert_eq!(bundle.reading_preferences.unwrap(), reading);
+		assert_eq!(bundle.custom_css.unwrap(), css);
+		assert_eq!(bundle.active_account, Some(Id(77)));
+		assert_eq!(bundle.workspace_snapshot.unwrap(), Some(snapshot));
+		let messages = bundle.last_channel_messages.unwrap();
+		assert_eq!(messages.len(), 1);
+		assert_eq!(messages[0].content, "Instant Frame 1");
+		assert!(bundle.last_channel_history_start.unwrap());
 	}
 }
 

@@ -152,7 +152,7 @@ impl State {
 							&& session_cache::Timeline::valid_message(&updated) =>
 					{
 						let updated = *updated;
-						self.resident.remove(channel);
+						self.resident.mark_dirty(channel);
 						if message.is_none() {
 							self.polls.created = self.polls.created.wrapping_add(1);
 							self.apply(crate::Envelope {
@@ -176,6 +176,7 @@ impl State {
 							patch.extra_content.poll = Patch::Value(true);
 							self.timeline.patch(patch)?;
 							self.revision += 1;
+							self.bump_timeline_revision();
 						}
 					}
 					result => {
@@ -202,7 +203,7 @@ impl State {
 				answer,
 				add,
 			} => {
-				self.resident.remove(channel);
+				self.resident.mark_dirty(channel);
 				if self.selected != Some(channel) || !self.can_read_history(channel) {
 					return Ok(());
 				}
@@ -237,6 +238,7 @@ impl State {
 				patch.poll = Patch::Value(Some(poll));
 				self.timeline.patch(patch)?;
 				self.revision += 1;
+				self.bump_timeline_revision();
 			}
 		}
 		Ok(())

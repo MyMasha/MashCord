@@ -155,74 +155,76 @@ pub fn show(
 			}
 			let clicked = response.clicked();
 			let secondary_clicked = response.secondary_clicked();
-			let colors = crate::design::palette(ui);
-			let width = 320.0_f32.min((ui.ctx().content_rect().width() - 40.0).max(180.0));
-			egui::Popup::from_response(&response)
-				.kind(egui::PopupKind::Tooltip)
-				.open(response.enabled() && egui::Tooltip::should_show_tooltip(&response, false))
-				.gap(4.0)
-				.width(width)
-				.interactable(false)
-				.frame(
-					egui::Frame::popup(ui.style())
-						.fill(colors.base)
-						.stroke(egui::Stroke::new(1.0, colors.border))
-						.inner_margin(12)
-						.corner_radius(6),
-				)
-				.show(|ui| {
-					ui.set_width(width - 24.0);
-					ui.horizontal_centered(|ui| {
-						if let Some(image) = match reaction.emoji.id {
-							Some(id) => Some(
-								media
-									.0
-									.custom_image(ui.ctx(), id, 52.0, media.1)
-									.unwrap_or_else(|| crate::emoji::blank(ui.ctx(), 52.0)),
-							),
-							// The full-size raster matches message artwork; the atlas cell bridges it.
-							None => crate::emoji::lookup(&reaction.emoji.label())
-								.and_then(|cell| media.0.unicode_image(ui.ctx(), cell, 52.0))
-								.or_else(|| {
-									crate::emoji::image(ui.ctx(), &reaction.emoji.label(), 52.0)
-								}),
-						} {
-							ui.add(image);
-						} else {
-							ui.label(
-								egui::RichText::new(reaction.emoji.label())
-									.size(26.0)
-									.color(colors.text_strong),
+			if response.enabled() && egui::Tooltip::should_show_tooltip(&response, false) {
+				let colors = crate::design::palette(ui);
+				let width = 320.0_f32.min((ui.ctx().content_rect().width() - 40.0).max(180.0));
+				egui::Popup::from_response(&response)
+					.kind(egui::PopupKind::Tooltip)
+					.open(true)
+					.gap(4.0)
+					.width(width)
+					.interactable(false)
+					.frame(
+						egui::Frame::popup(ui.style())
+							.fill(colors.base)
+							.stroke(egui::Stroke::new(1.0, colors.border))
+							.inner_margin(12)
+							.corner_radius(6),
+					)
+					.show(|ui| {
+						ui.set_width(width - 24.0);
+						ui.horizontal_centered(|ui| {
+							if let Some(image) = match reaction.emoji.id {
+								Some(id) => Some(
+									media
+										.0
+										.custom_image(ui.ctx(), id, 52.0, media.1)
+										.unwrap_or_else(|| crate::emoji::blank(ui.ctx(), 52.0)),
+								),
+								// The full-size raster matches message artwork; the atlas cell bridges it.
+								None => crate::emoji::lookup(&reaction.emoji.label())
+									.and_then(|cell| media.0.unicode_image(ui.ctx(), cell, 52.0))
+									.or_else(|| {
+										crate::emoji::image(ui.ctx(), &reaction.emoji.label(), 52.0)
+									}),
+							} {
+								ui.add(image);
+							} else {
+								ui.label(
+									egui::RichText::new(reaction.emoji.label())
+										.size(26.0)
+										.color(colors.text_strong),
+								);
+							}
+							ui.add_space(8.0);
+							let summary = if let Some(value) = matching
+								&& !value.users.is_empty()
+							{
+								let reactors = reacting_names(
+									value.users.iter().map(|user| user.name.as_str()),
+									reaction.count,
+								);
+								crate::i18n::translate_args(
+									"reactions-tooltip-reacted-by",
+									&[
+										("emoji", &summary_name(&reaction.emoji)),
+										("reactors", &reactors),
+									],
+								)
+							} else if matching.is_some_and(|value| value.error.is_some()) {
+								crate::i18n::translate("reactions-tooltip-unavailable")
+							} else {
+								crate::i18n::translate("reactions-show-users-loading-reactions")
+							};
+							ui.add(
+								egui::Label::new(
+									egui::RichText::new(summary).size(15.0).color(colors.text),
+								)
+								.wrap(),
 							);
-						}
-						ui.add_space(8.0);
-						let summary = if let Some(value) = matching
-							&& !value.users.is_empty()
-						{
-							let reactors = reacting_names(
-								value.users.iter().map(|user| user.name.as_str()),
-								reaction.count,
-							);
-							crate::i18n::translate_args(
-								"reactions-tooltip-reacted-by",
-								&[
-									("emoji", &summary_name(&reaction.emoji)),
-									("reactors", &reactors),
-								],
-							)
-						} else if matching.is_some_and(|value| value.error.is_some()) {
-							crate::i18n::translate("reactions-tooltip-unavailable")
-						} else {
-							crate::i18n::translate("reactions-show-users-loading-reactions")
-						};
-						ui.add(
-							egui::Label::new(
-								egui::RichText::new(summary).size(15.0).color(colors.text),
-							)
-							.wrap(),
-						);
+						});
 					});
-				});
+			}
 			if secondary_clicked {
 				action = Some(Action::Inspect(reaction.emoji.clone(), true));
 			} else if clicked {
@@ -333,27 +335,18 @@ pub fn quick_button(ui: &mut egui::Ui, emoji: &str, reacted: bool) -> egui::Resp
 
 /// Vertical space the who-reacted dialog keeps for its title, emoji tabs and footer.
 const LIST_RESERVED: f32 = 190.0;
+const REACTOR_AVATAR: f32 = 36.0;
 
-/// A who-reacted row: [`Avatars::show_plain`] at 36px and the name beside it.
-///
-/// [`Avatars::show_plain`]: crate::avatars::Avatars::show_plain
-const REACTOR: crate::skeleton::Row = crate::skeleton::Row {
-	height: 36.0,
-	avatar: 36.0,
-	square: false,
-	lines: 1,
-	inset: 0.0,
-};
-
-/// `count` reactor rows, spaced like the list.
-fn pending_reactors(ui: &mut egui::Ui, count: usize) {
-	let gap = ui.spacing().item_spacing.y;
-	crate::skeleton::rows_spaced(
-		ui,
-		&crate::i18n::translate("reactions-show-users-loading-reactions"),
-		REACTOR,
-		count,
-		gap,
+/// Calm status label while reactor list loads (zero skeleton placeholder bars).
+fn pending_reactors(ui: &mut egui::Ui) {
+	let colors = crate::design::palette(ui);
+	ui.add_space(8.0);
+	ui.label(
+		egui::RichText::new(crate::i18n::translate(
+			"reactions-show-users-loading-reactions",
+		))
+		.size(13.0)
+		.color(colors.muted),
 	);
 }
 
@@ -405,18 +398,9 @@ pub fn show_users(
 				}
 			});
 		});
-		// As many reactor rows as the reaction counts, up to what the list shows unscrolled.
-		// Dialog content spaces its rows 8px apart.
-		let pitch = REACTOR.height + 8.0;
-		let fits = ((dialog.scroll_height(LIST_RESERVED) + 8.0) / pitch).floor();
-		let first_page = reactions
-			.iter()
-			.find(|reaction| details.emoji.same(&reaction.emoji))
-			.map_or(3, |reaction| reaction.count as usize)
-			.clamp(1, fits.max(1.0) as usize);
 		dialog.scroll(LIST_RESERVED, |ui| {
 			if details.users.is_empty() && details.loading {
-				pending_reactors(ui, first_page);
+				pending_reactors(ui);
 			} else if details.users.is_empty() {
 				crate::dialog::hint(
 					ui,
@@ -428,7 +412,7 @@ pub fn show_users(
 			for user in &details.users {
 				let row = ui
 					.horizontal(|ui| {
-						avatars.show_plain(ui, user, REACTOR.avatar, state.demo);
+						avatars.show_plain(ui, user, REACTOR_AVATAR, state.demo);
 						ui.label(crate::design::medium(ui, &user.name, 15.0));
 					})
 					.response;
@@ -462,9 +446,9 @@ pub fn show_users(
 				}
 			} else if !details.exhausted {
 				if details.loading {
-					// A first page shows its placeholder rows above instead.
+					// A first page shows its status label above instead.
 					if !details.users.is_empty() {
-						pending_reactors(ui, 2);
+						pending_reactors(ui);
 					}
 				} else if crate::dialog::action(
 					ui,

@@ -405,12 +405,11 @@ impl SplitViewUi {
 				if !rendered_any {
 					ui.add_space(20.0);
 					ui.vertical_centered(|ui| {
-						let status = if self.preload_attempted == Some(channel_id) {
-							"Loading messages…"
-						} else {
-							"No loaded messages in this pane yet."
-						};
-						ui.label(RichText::new(status).size(13.0).color(colors.muted));
+						ui.label(
+							RichText::new("No messages in this pane yet.")
+								.size(13.0)
+								.color(colors.muted),
+						);
 						ui.add_space(8.0);
 						if ui
 							.add(

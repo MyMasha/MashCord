@@ -27,6 +27,8 @@ pub struct Runtime {
 	ptt: PttCues,
 	badge: Option<u32>,
 	badge_check: Option<Instant>,
+	badge_state_key: Option<(u64, u64, bool, bool)>,
+	badge_mute_expiry: Option<Instant>,
 	badge_status: &'static str,
 	/// Direct conversations that alerted since they were last read, with the message that
 	/// alerted, for one ping per DM.
@@ -144,6 +146,9 @@ impl Runtime {
 			let _ = platform::badge::set(window, 0);
 		}
 		self.badge = None;
+		self.badge_check = None;
+		self.badge_state_key = None;
+		self.badge_mute_expiry = None;
 		// Another account may sign in next; its conversations start without alert history.
 		self.pinged_directs.clear();
 	}
@@ -189,28 +194,44 @@ impl Runtime {
 		if let Some(sound) = sound {
 			self.sounds.play(sound, options.volume, ctx);
 		}
-		// Counts otherwise only change while frames run: a throttled frame schedules one
-		// follow-up recount, and then the window can sleep until the next mute expiry.
-		let since = self.badge_check.map(|time| time.elapsed());
-		if since.is_none_or(|since| since >= Duration::from_secs(1)) || !badges || !live {
-			self.badge_check = Some(Instant::now());
-			let pings = if live && badges {
-				badge_count(state)
-			} else {
-				0
-			};
-			if platform::badge::supported() && self.badge != Some(pings) {
-				self.badge_status = platform::badge::set(window, pings).err().unwrap_or("");
-				self.badge = Some(pings);
+		// Recount only when unread/mute state changed (or a timed mute lapsed), and only
+		// schedule a trailing 1 s wake when state actually changed during the throttle window.
+		let now = Instant::now();
+		let state_key = (state.generation, state.revision, live, badges);
+		let state_changed = self.badge_state_key != Some(state_key);
+		let mute_expired = self.badge_mute_expiry.is_some_and(|expiry| now >= expiry);
+		let since = self
+			.badge_check
+			.map(|time| now.saturating_duration_since(time));
+		if !badges || !live {
+			if state_changed || self.badge.is_some_and(|count| count > 0) {
+				self.badge_check = Some(now);
+				self.badge_state_key = Some(state_key);
+				self.badge_mute_expiry = None;
+				if platform::badge::supported() && self.badge != Some(0) {
+					self.badge_status = platform::badge::set(window, 0).err().unwrap_or("");
+					self.badge = Some(0);
+				}
 			}
-			// A lapsing timed mute changes the count without any other activity.
-			if live
-				&& badges && let Some(expiry) = state.next_mute_expiry()
-			{
-				ctx.request_repaint_after(expiry);
+		} else if state_changed || mute_expired {
+			if since.is_none_or(|elapsed| elapsed >= Duration::from_secs(1)) {
+				self.badge_check = Some(now);
+				self.badge_state_key = Some(state_key);
+				let pings = badge_count(state);
+				if platform::badge::supported() && self.badge != Some(pings) {
+					self.badge_status = platform::badge::set(window, pings).err().unwrap_or("");
+					self.badge = Some(pings);
+				}
+				// A lapsing timed mute changes the count without any other activity.
+				if let Some(expiry) = state.next_mute_expiry() {
+					self.badge_mute_expiry = Some(now + expiry);
+					ctx.request_repaint_after(expiry);
+				} else {
+					self.badge_mute_expiry = None;
+				}
+			} else if let Some(elapsed) = since {
+				ctx.request_repaint_after(Duration::from_secs(1).saturating_sub(elapsed));
 			}
-		} else if let Some(since) = since {
-			ctx.request_repaint_after(Duration::from_secs(1).saturating_sub(since));
 		}
 		let ptt_error = self.ptt_sounds.error();
 		let sound_status = if !ptt_error.is_empty() {

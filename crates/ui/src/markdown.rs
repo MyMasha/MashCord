@@ -1574,11 +1574,12 @@ impl Formatted {
 	) {
 		let (channels, channel, guilds, roles) = references;
 		let (images, demo, revealed) = media;
-		// Relative timestamps age without input; a coarse tick keeps them honest without a timer.
-		if self
-			.spans
-			.iter()
-			.any(|(_, style)| matches!(style.timestamp, Some((_, b'R'))))
+		// Relative timestamps age without input; a coarse tick keeps them honest while active.
+		if crate::design::viewport_active(ui.ctx())
+			&& self
+				.spans
+				.iter()
+				.any(|(_, style)| matches!(style.timestamp, Some((_, b'R'))))
 		{
 			ui.ctx()
 				.request_repaint_after(crate::local_time::TIMESTAMP_REFRESH);

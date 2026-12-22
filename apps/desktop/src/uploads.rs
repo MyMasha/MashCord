@@ -405,6 +405,7 @@ pub struct Uploads {
 	image_draft: Option<String>,
 	scope: Option<(u64, Id)>,
 	selected: Vec<Chosen>,
+	selection_revision: u64,
 	next_key: u64,
 	/// Thumbnails still decoding for pasted files, by `Chosen::key`; at most `MAX_FILES`.
 	previewing: Vec<(u64, mpsc::Receiver<Option<egui::ColorImage>>)>,
@@ -421,6 +422,12 @@ pub struct Uploads {
 	notice: Option<&'static str>,
 }
 impl Uploads {
+	pub fn selection_revision(&self) -> u64 {
+		self.selection_revision
+	}
+	fn bump_selection(&mut self) {
+		self.selection_revision = self.selection_revision.wrapping_add(1);
+	}
 	#[allow(clippy::too_many_arguments)]
 	pub fn start_external(
 		&mut self,
@@ -807,6 +814,7 @@ impl Uploads {
 			self.scope = Some(parked.scope);
 			self.selected = parked.selected;
 			self.previewing = parked.previewing;
+			self.bump_selection();
 		}
 	}
 	fn park(&mut self, scope: (u64, Id)) {
@@ -867,9 +875,13 @@ impl Uploads {
 					if result.is_ok()
 						&& let Some(key) = upload.key
 					{
+						let before = self.selected.len();
 						self.selected.retain(|chosen| chosen.key != key);
 						self.previewing
 							.retain(|(preview_key, _)| *preview_key != key);
+						if self.selected.len() != before {
+							self.bump_selection();
+						}
 					}
 					self.public_result = Some(result);
 				}
@@ -905,17 +917,22 @@ impl Uploads {
 				Err(error) => self.notice = Some(error),
 			}
 		}
+		let mut preview_updated = false;
 		self.previewing
 			.retain(|(key, receive)| match receive.try_recv() {
 				Ok(thumbnail) => {
 					if let Some(chosen) = self.selected.iter_mut().find(|c| c.key == *key) {
 						chosen.preview = thumbnail.map(Arc::new);
+						preview_updated = true;
 					}
 					false
 				}
 				Err(mpsc::TryRecvError::Disconnected) => false,
 				Err(mpsc::TryRecvError::Empty) => true,
 			});
+		if preview_updated {
+			self.bump_selection();
+		}
 		if let Some(uploading) = &mut self.uploading {
 			let status = uploading.progress.borrow_and_update().clone();
 			let closed = uploading.progress.has_changed().is_err();
@@ -961,6 +978,7 @@ impl Uploads {
 			source,
 			preview: preview.map(Arc::new),
 		});
+		self.bump_selection();
 		key
 	}
 	fn admit<'a>(
@@ -1012,12 +1030,17 @@ impl Uploads {
 		let Some(chosen) = self.selected.get_mut(index) else {
 			return Err("Selected attachment is no longer available");
 		};
-		chosen.source.apply_edit(filename, spoiler, description)
+		let outcome = chosen.source.apply_edit(filename, spoiler, description);
+		if outcome.is_ok() {
+			self.bump_selection();
+		}
+		outcome
 	}
 	pub fn remove_at(&mut self, index: usize) {
 		if !self.busy() && index < self.selected.len() {
 			let removed = self.selected.remove(index);
 			self.previewing.retain(|(key, _)| *key != removed.key);
+			self.bump_selection();
 		}
 	}
 
@@ -1070,10 +1093,14 @@ impl Uploads {
 		self.notice.take()
 	}
 	pub fn remove(&mut self) {
+		let had_selected = !self.selected.is_empty();
 		self.selected.clear();
 		self.previewing.clear();
 		self.cancel();
 		self.last = None;
+		if had_selected {
+			self.bump_selection();
+		}
 	}
 	pub fn cancel(&mut self) {
 		self.cancel_public();
@@ -1095,12 +1122,15 @@ impl Uploads {
 			return None;
 		}
 		self.previewing.clear();
-		(!self.selected.is_empty()).then(|| {
-			std::mem::take(&mut self.selected)
-				.into_iter()
-				.map(|c| c.source)
-				.collect()
-		})
+		if self.selected.is_empty() {
+			return None;
+		}
+		let taken = std::mem::take(&mut self.selected)
+			.into_iter()
+			.map(|c| c.source)
+			.collect();
+		self.bump_selection();
+		Some(taken)
 	}
 	pub fn begin_upload(
 		&mut self,
@@ -1829,6 +1859,7 @@ mod tests {
 				files: Arc::new(AtomicUsize::new(1)),
 			}],
 			selected: vec![],
+			selection_revision: 0,
 			next_key: 0,
 			previewing: vec![],
 			parked: vec![],

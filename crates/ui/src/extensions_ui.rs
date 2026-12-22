@@ -930,9 +930,9 @@ impl ExtensionUi {
 			}
 		}
 		if self.previews.get(id).is_some_and(|preview| preview.loading) {
-			// The artwork is on its way; a flat placeholder holds its area.
+			// Subtle raised surface while preview artwork arrives (no grey skeleton pulse).
 			ui.painter()
-				.rect_filled(rect, radius, crate::skeleton::fill(ui));
+				.rect_filled(rect, radius, design::palette(ui).raised);
 			return;
 		}
 		if entry.manifest.kind == ExtensionKind::Plugin {
@@ -1353,18 +1353,25 @@ impl ExtensionUi {
 								.desired_width((ui.available_width() - trailing).max(60.0)),
 						);
 						if working {
-							ui.add(egui::Spinner::new().size(16.0).color(colors.muted))
-								.on_hover_text(crate::i18n::translate_if_key(
-									&(if self.catalog_refreshing {
-										crate::i18n::translate(
-											"extensions-ui-toolbar-checking-for-packages-and-updates",
-										)
-									} else {
-										crate::i18n::translate(
-											"extensions-ui-toolbar-working-on-your-last-action",
-										)
-									}),
-								));
+							let (icon_rect, icon_response) = ui
+								.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+							icons::paint(
+								ui.painter(),
+								icons::Icon::Reload,
+								icon_rect,
+								colors.muted,
+							);
+							icon_response.on_hover_text(crate::i18n::translate_if_key(
+								&(if self.catalog_refreshing {
+									crate::i18n::translate(
+										"extensions-ui-toolbar-checking-for-packages-and-updates",
+									)
+								} else {
+									crate::i18n::translate(
+										"extensions-ui-toolbar-working-on-your-last-action",
+									)
+								}),
+							));
 						}
 						if !self.query.is_empty()
 							&& icons::button(
@@ -1559,20 +1566,17 @@ impl ExtensionUi {
 			sw: 0,
 			se: 0,
 		};
-		// A refresh with nothing listed yet shows cards, not the empty catalog.
 		let placeholder = entries.is_empty() && self.catalog_refreshing && query_empty;
-		let themes = self.themes;
 		let mut visible = Vec::new();
 		ui.vertical(|ui| {
 			ui.spacing_mut().item_spacing.y = gap;
 			if placeholder {
-				let rows = crate::skeleton::visible_count(ui, row_height + gap, 4);
-				catalog_placeholder(
-					ui,
-					themes,
-					(columns, rows),
-					egui::vec2(width, row_height),
-					gap,
+				ui.label(
+					egui::RichText::new(crate::i18n::translate(
+						"extensions-ui-toolbar-checking-for-packages-and-updates",
+					))
+					.size(13.0)
+					.color(design::palette(ui).muted),
 				);
 			}
 			for row in entries.chunks(columns) {
@@ -3418,94 +3422,6 @@ fn draw_native_preview(
 fn theme_card_body(ui: &egui::Ui) -> f32 {
 	let control = ui.spacing().interact_size.y;
 	2.0 * control + 8.0 + FOOTER_HEIGHT.max(control) + 24.0
-}
-
-/// Placeholder catalog cards on the grid of [`ExtensionUi::settings`], each `cell` in size:
-/// its preview area, the body text of a plugin or theme card and the footer button.
-fn catalog_placeholder(
-	ui: &mut egui::Ui,
-	themes: bool,
-	(columns, rows): (usize, usize),
-	cell: egui::Vec2,
-	gap: f32,
-) {
-	let size = egui::vec2(ui.available_width(), rows as f32 * (cell.y + gap) - gap);
-	let control = ui.spacing().interact_size.y;
-	crate::skeleton::custom(
-		ui,
-		&crate::i18n::translate("extensions-ui-toolbar-checking-for-packages-and-updates"),
-		size,
-		|painter, rect, fill| {
-			for index in 0..columns * rows {
-				let (row, column) = (index / columns, index % columns);
-				let frame = egui::Rect::from_min_size(
-					rect.min
-						+ egui::vec2(column as f32 * (cell.x + gap), row as f32 * (cell.y + gap)),
-					cell,
-				);
-				crate::skeleton::outline(painter, fill, frame, f32::from(CARD_RADIUS));
-				// Inside the 1px stroke: the 16:9 preview, then the body's 14px side padding.
-				let card = frame.shrink(1.0);
-				let preview = egui::Rect::from_min_size(
-					card.min,
-					egui::vec2(card.width(), card.width() * 9.0 / 16.0),
-				);
-				painter.rect_filled(
-					preview,
-					egui::CornerRadius {
-						nw: CARD_RADIUS,
-						ne: CARD_RADIUS,
-						sw: 0,
-						se: 0,
-					},
-					fill,
-				);
-				let left = card.left() + 14.0;
-				let body = card.width() - 28.0;
-				let factor = crate::skeleton::width_factor(index);
-				// Offset below the preview, height and width share of each line `card_body`
-				// draws below its 12px top padding. Themes centre name and creator in a
-				// control-tall row each; plugins centre their kind eyebrow in one, then stack
-				// name, creator and description.
-				let centred = |row: f32, height: f32| 12.0 + row + (control - height) * 0.5;
-				let text = 12.0 + control + 6.0;
-				let footer = FOOTER_HEIGHT.max(control);
-				let lines: &[(f32, f32, f32)] = if themes {
-					&[
-						(centred(0.0, 14.0), 14.0, 0.6 * factor),
-						(centred(control + 6.0, 10.0), 10.0, 0.35),
-					]
-				} else {
-					&[
-						(centred(0.0, 10.0), 10.0, 0.12),
-						(text + 4.0, 14.0, 0.6 * factor),
-						(text + 29.0, 10.0, 0.35),
-						(text + 45.0, 10.0, 0.9 * factor),
-					]
-				};
-				for &(top, height, share) in lines {
-					crate::skeleton::bar(
-						painter,
-						fill,
-						egui::pos2(left, preview.bottom() + top),
-						egui::vec2(body * share, height),
-					);
-				}
-				crate::skeleton::block(
-					painter,
-					fill,
-					egui::Rect::from_min_size(
-						egui::pos2(
-							left,
-							card.bottom() - 12.0 - footer + (footer - FOOTER_HEIGHT) * 0.5,
-						),
-						egui::vec2(body, FOOTER_HEIGHT),
-					),
-					8.0,
-				);
-			}
-		},
-	);
 }
 
 /// Card action button: fixed size, hover feedback and the shared button typography.

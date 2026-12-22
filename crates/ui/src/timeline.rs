@@ -125,8 +125,6 @@ pub struct TimelineView {
 	starter_row: Option<Id>,
 	/// Whether the direct-message introduction leads the rows of an exhausted conversation.
 	intro_row: bool,
-	/// Whether a placeholder for the pending older page leads the rows.
-	older_row: bool,
 	suppressed_deleted_highlight: BTreeSet<Id>,
 	expanded_edits: BTreeSet<Id>,
 	pub(super) remove_preserved: Option<Id>,
@@ -145,6 +143,8 @@ pub struct TimelineView {
 	width: f32,
 	rows: Vec<(Id, f32)>,
 	pub(super) revision: u64,
+	labels_revision: Option<u64>,
+	game_mentions_revision: Option<u64>,
 	layout_fingerprint: u64,
 	/// Whether the last layout left out blocked users' messages.
 	hidden_blocked: bool,
@@ -183,6 +183,8 @@ pub struct TimelineView {
 	text_size: f32,
 	font_revision: (usize, usize, u32),
 	scale: f32,
+	/// Cached compact timestamp column width keyed by `(text_size, font_revision)`.
+	compact_clock_column: Option<(f32, (usize, usize, u32), f32)>,
 	pub(super) load_older: bool,
 	pub(super) latest: bool,
 	pub(super) visible_authors: Vec<Id>,
@@ -294,85 +296,6 @@ fn channel_welcome(ui: &mut egui::Ui, channel: &model::Channel, height: f32) {
 		});
 }
 
-/// Placeholder rows standing in for a pending older page.
-const OLDER_ROWS: usize = 2;
-fn loading_messages(ui: &mut egui::Ui, compact: bool) {
-	let height = ui.available_height().max(0.0);
-	let pitch = placeholder_pitch(compact);
-	// A partial last row fills the view; the region stops at `height` and clips it, so it never
-	// paints over the composer below.
-	let count = ((height.max(pitch) / pitch).ceil() as usize).min(crate::skeleton::MAX_ITEMS);
-	placeholder_messages(
-		ui,
-		&crate::i18n::translate("timeline-loading-messages-loading-messages"),
-		compact,
-		count,
-		Some(height),
-	);
-}
-/// Height of one [`placeholder_messages`] row.
-fn placeholder_pitch(compact: bool) -> f32 {
-	if compact { 28.0 } else { 68.0 }
-}
-/// `count` placeholder conversation rows: cozy (40px avatar, name, two lines) or compact (one
-/// line, no avatar). `height` caps the region; rows beyond it are clipped.
-fn placeholder_messages(
-	ui: &mut egui::Ui,
-	label: &str,
-	compact: bool,
-	count: usize,
-	height: Option<f32>,
-) -> egui::Response {
-	use crate::skeleton::{bar, circle, width_factor};
-	use egui::{pos2, vec2};
-	let pitch = placeholder_pitch(compact);
-	let width = ui.available_width();
-	let rows = pitch * count as f32;
-	crate::skeleton::custom(
-		ui,
-		label,
-		vec2(width, height.map_or(rows, |height| height.min(rows))),
-		|painter, rect, fill| {
-			for index in 0..count {
-				let factor = width_factor(index);
-				if compact {
-					let origin = rect.min + vec2(16.0, 9.0 + index as f32 * pitch);
-					let body_left = 16.0 + 44.0 + compact_author_width(width) + 8.0;
-					bar(painter, fill, origin, vec2(36.0, 10.0));
-					bar(
-						painter,
-						fill,
-						origin + vec2(44.0, 0.0),
-						vec2(64.0 + 40.0 * factor, 10.0),
-					);
-					let body = (width - body_left - 16.0).clamp(0.0, 480.0) * factor;
-					bar(
-						painter,
-						fill,
-						pos2(rect.left() + body_left, origin.y),
-						vec2(body, 10.0),
-					);
-				} else {
-					let text_width = (width - 88.0).clamp(0.0, 480.0);
-					let origin = rect.min + vec2(16.0, 12.0 + index as f32 * pitch);
-					circle(painter, fill, origin + vec2(20.0, 20.0), 20.0);
-					for (y, line_width, height) in [
-						(0.0, text_width.min(96.0), 12.0),
-						(22.0, text_width * factor, 10.0),
-						(40.0, text_width * factor * 0.7, 10.0),
-					] {
-						bar(
-							painter,
-							fill,
-							origin + vec2(56.0, y),
-							vec2(line_width, height),
-						);
-					}
-				}
-			}
-		},
-	)
-}
 fn ease_out_cubic(t: f32) -> f32 {
 	let rest = 1.0 - t;
 	1.0 - rest * rest * rest
@@ -1058,9 +981,7 @@ fn starter_row(
 }
 /// Row id of the direct-message introduction; no message uses snowflake 0.
 const INTRO: Id = Id(0);
-/// Row id of the pending older page's placeholder. It shares the introduction's slot (the
-/// introduction only leads a complete history, which has no older page left to load) and,
-/// like the introduction, is anchored as negative inset on the first message.
+#[cfg(test)]
 const OLDER: Id = INTRO;
 const INTRO_ESTIMATE: f32 = 236.0;
 
@@ -3029,7 +2950,8 @@ impl TimelineView {
 		let text_size = egui::TextStyle::Body.resolve(ui.style()).size;
 		let font_revision = crate::fonts::revision(ui.ctx());
 		let scale = ui.ctx().pixels_per_point();
-		let group_spacing_px = crate::power_modules::config(ui.ctx())
+		let power_cfg = crate::power_modules::config(ui.ctx());
+		let group_spacing_px = power_cfg
 			.message_group_spacing_px
 			.min(model::power_modules::MAX_MESSAGE_GROUP_SPACING_PX);
 		let width_changed = (self.width - width).abs() > 1.0;
@@ -3074,16 +2996,16 @@ impl TimelineView {
 				.any(|p| Some(p.channel) == state.selected);
 		let intro = intro(state, intro_empty);
 		let intro_height_key = intro.as_ref().map(|intro| intro_key(intro, state));
-		// An older page on its way shows placeholder rows above the first loaded message. They
-		// join the rows like the introduction, so the reading anchor absorbs their height.
-		let older_row = intro.is_none()
-			&& state.history_pending
-			&& state.history_before.is_some()
-			&& state.timeline.display_iter().next().is_some();
+		let labels_revision = state.channel_labels_revision();
+		let game_mentions_revision = state.game_mentions.revision;
 		let mut layout_changed = false;
-		if self.revision != state.revision {
-			// Member/presence and other unrelated updates must not restore the scroll
-			// anchor or reintroduce estimates for already settled message geometry.
+		if self.revision != state.timeline_revision
+			|| self.labels_revision != Some(labels_revision)
+			|| self.game_mentions_revision != Some(game_mentions_revision)
+		{
+			// Guard row hashing on `timeline_revision`, `channel_labels_revision()`, and
+			// `game_mentions.revision` so unrelated presence/typing/voice/other-channel traffic
+			// skips O(N) timeline hashing while channel/role renames still invalidate mention pills.
 			let mut fingerprint = DefaultHasher::new();
 			let mut previous = None;
 			for message in
@@ -3108,15 +3030,13 @@ impl TimelineView {
 			|| dimensions_changed
 			|| self.starter_row != starter_id
 			|| self.intro_row != intro.is_some()
-			|| self.older_row != older_row
 			|| intro_height_key
 				.is_some_and(|key| self.heights.get(&INTRO).is_some_and(|(old, _)| *old != key));
 		self.starter_row = starter_id;
 		self.intro_row = intro.is_some();
-		self.older_row = older_row;
 		self.hidden_blocked = hide_blocked;
 		self.relationship_view = state.relationship_view();
-		if changed || self.revision != state.revision || self.width != width {
+		if changed {
 			self.measured_rows.clear();
 		}
 		let mut offset = None;
@@ -3170,6 +3090,7 @@ impl TimelineView {
 			let mut previous = None;
 			let mut lead_basis = 0.0;
 			let mut stale_heights = Vec::new();
+			let no_mosaic = power_cfg.is_enabled(model::PowerModuleId::NoMosaic);
 			self.rows = starter
 				.into_iter()
 				.chain(display_rows(state, hide_blocked, hide_ignored))
@@ -3187,8 +3108,6 @@ impl TimelineView {
 								.max(1.0)
 						})
 						.sum::<f32>();
-					let no_mosaic =
-						crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::NoMosaic);
 					let mut estimate = (if m.embeds_suppressed {
 						0.0
 					} else {
@@ -3230,11 +3149,6 @@ impl TimelineView {
 				self.rows.insert(0, (INTRO, height));
 				lead_basis += height;
 			}
-			if older_row {
-				let height = placeholder_pitch(self.compact_messages) * OLDER_ROWS as f32;
-				self.rows.insert(0, (OLDER, height));
-				lead_basis += height;
-			}
 			lead_rows = Some(lead_basis);
 			if !self.following
 				&& let Some((id, inset)) = self.anchor
@@ -3242,7 +3156,9 @@ impl TimelineView {
 				offset = Some(anchor_offset(&self.rows, id, inset));
 			}
 		}
-		self.revision = state.revision;
+		self.revision = state.timeline_revision;
+		self.labels_revision = Some(labels_revision);
+		self.game_mentions_revision = Some(game_mentions_revision);
 		let history_available = state
 			.selected
 			.is_some_and(|channel| state.can_read_history(channel));
@@ -3270,8 +3186,9 @@ impl TimelineView {
 			));
 		}
 		if history_available && state.freshness == model::Freshness::Loading && empty {
+			// Render the clean empty timeline surface directly without flashing grey skeleton bars.
 			let area = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-			loading_messages(ui, self.compact_messages);
+			ui.allocate_space(ui.available_size_before_wrap().max(egui::Vec2::ZERO));
 			session.bind(ui, ui.scope_id().with(("timeline", state.selected)), area);
 			let latest = state
 				.selected
@@ -3518,7 +3435,6 @@ impl TimelineView {
 		let mut intro_action = None;
 		let mut selected_reply = None;
 		let mut reveal_all_channel_spoilers = false;
-		let power_cfg = crate::power_modules::config(ui.ctx());
 		let reply_timestamp_on = power_cfg.is_enabled(model::PowerModuleId::ReplyTimestamp);
 		let pin_icon_on = power_cfg.is_enabled(model::PowerModuleId::PinIcon);
 		let message_latency_on = power_cfg.is_enabled(model::PowerModuleId::MessageLatency);
@@ -3528,6 +3444,47 @@ impl TimelineView {
 		let reveal_all_spoilers_on = power_cfg.is_enabled(model::PowerModuleId::RevealAllSpoilers);
 		let view_raw_on = power_cfg.is_enabled(model::PowerModuleId::ViewRaw);
 		let no_delete_safety_on = power_cfg.is_enabled(model::PowerModuleId::NoDeleteSafety);
+		let message_logger_on = power_cfg.is_enabled(model::PowerModuleId::MessageLogger);
+		let dot_only = !power_cfg.is_enabled(model::PowerModuleId::BetterRoleDot)
+			&& power_cfg.is_enabled(model::PowerModuleId::RoleDot);
+		let irc_colors_on = power_cfg.is_enabled(model::PowerModuleId::IrcColors);
+		let status_everywhere_cfg = power_cfg.is_enabled(model::PowerModuleId::StatusEverywhere);
+		let platform_indicators_cfg =
+			power_cfg.is_enabled(model::PowerModuleId::PlatformIndicators);
+		let show_me_your_name_on = power_cfg.is_enabled(model::PowerModuleId::ShowMeYourName);
+		let clan_tags_in_chat_on = power_cfg.is_enabled(model::PowerModuleId::ClanTagsInChat);
+		let staff_tag_on = power_cfg.is_enabled(model::PowerModuleId::StaffTag);
+		let user_messages_pronouns_on =
+			power_cfg.is_enabled(model::PowerModuleId::UserMessagesPronouns);
+		let show_timeout_duration_on =
+			power_cfg.is_enabled(model::PowerModuleId::ShowTimeoutDuration);
+		let hide_media_on = power_cfg.is_enabled(model::PowerModuleId::HideMedia);
+		let blur_nsfw_cfg = power_cfg.is_enabled(model::PowerModuleId::BlurNsfw);
+		let compact_base_column = if self.compact_messages {
+			match self.compact_clock_column {
+				Some((ts, fr, width)) if ts == text_size && fr == font_revision => width,
+				_ => {
+					let muted = crate::design::palette(ui).muted;
+					let computed = crate::local_time::widest_clocks()
+						.into_iter()
+						.map(|clock| {
+							ui.painter()
+								.layout_no_wrap(
+									clock.to_owned(),
+									egui::FontId::proportional(12.0),
+									muted,
+								)
+								.size()
+								.x
+						})
+						.fold(0.0, f32::max);
+					self.compact_clock_column = Some((text_size, font_revision, computed));
+					computed
+				}
+			}
+		} else {
+			0.0
+		};
 		// ScrollArea consumes wheel input while applying it; retain the viewing gesture.
 		let scroll_delta = wheel.y + autoscroll_delta;
 		let allow_hover = !session.holding()
@@ -3611,17 +3568,6 @@ impl TimelineView {
 				}
 				end = index + 1;
 				let id = self.rows[index].0;
-				if id == OLDER && older_row {
-					let response = placeholder_messages(
-						ui,
-						&crate::i18n::translate("timeline-loading-messages-loading-messages"),
-						self.compact_messages,
-						OLDER_ROWS,
-						None,
-					);
-					measurements.push((index, id, 0, response.rect.height()));
-					continue;
-				}
 				if id == INTRO
 					&& let Some(intro) = intro.as_ref()
 				{
@@ -3681,8 +3627,6 @@ impl TimelineView {
 					.checked_sub(1)
 					.and_then(|i| display_message(state, self.rows[i].0));
 				let deleted = state.timeline.is_deleted(id);
-				let message_logger_on =
-					crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::MessageLogger);
 				let is_ghost_ping = message_logger_on && state.message_logger.is_ghost_ping(id);
 				let edit_revisions = if message_logger_on {
 					state.message_edits(id)
@@ -4132,12 +4076,6 @@ impl TimelineView {
 							let system = message.system_message();
 							let msg_guild = state.channel(message.channel).and_then(|c| c.guild);
 							let author_colors = state.message_author_colors(message);
-							let dot_only = crate::power_modules::role_dot_mode(ui.ctx())
-								== crate::power_modules::RoleDotMode::DotOnly;
-							let irc_colors_on = crate::power_modules::enabled(
-								ui.ctx(),
-								model::PowerModuleId::IrcColors,
-							);
 							let base_name_color = if author_colors.is_none()
 								&& irc_colors_on && !message.author.webhook
 							{
@@ -4161,16 +4099,10 @@ impl TimelineView {
 									)
 								})
 							};
-							let status_everywhere_on = !message.author.webhook
-								&& crate::power_modules::enabled(
-									ui.ctx(),
-									model::PowerModuleId::StatusEverywhere,
-								);
-							let platform_indicators_on = !message.author.webhook
-								&& crate::power_modules::enabled(
-									ui.ctx(),
-									model::PowerModuleId::PlatformIndicators,
-								);
+							let status_everywhere_on =
+								!message.author.webhook && status_everywhere_cfg;
+							let platform_indicators_on =
+								!message.author.webhook && platform_indicators_cfg;
 							let (author_status, author_clients) = if (status_everywhere_on
 								|| platform_indicators_on)
 								&& !compact && system.is_none()
@@ -4212,21 +4144,7 @@ impl TimelineView {
 									ui.spacing_mut().item_spacing.x = 8.0;
 									let time = timestamp(id);
 									let time_text = message_timestamp(time, false, &power_cfg);
-									// The time column is as wide as the widest clock, so authors
-									// line up whatever the minutes are.
-									let base_column = crate::local_time::widest_clocks()
-										.into_iter()
-										.map(|clock| {
-											ui.painter()
-												.layout_no_wrap(
-													clock.to_owned(),
-													egui::FontId::proportional(12.0),
-													colors.muted,
-												)
-												.size()
-												.x
-										})
-										.fold(0.0, f32::max);
+									let base_column = compact_base_column;
 									let column = if power_cfg
 										.is_enabled(model::PowerModuleId::CustomTimestamps)
 									{
@@ -4455,10 +4373,7 @@ impl TimelineView {
 													&mut surface,
 												);
 												if !message.author.webhook
-													&& crate::power_modules::enabled(
-														ui.ctx(),
-														model::PowerModuleId::ShowMeYourName,
-													) && let Some(suffix) =
+													&& show_me_your_name_on && let Some(suffix) =
 													crate::identity_tools::show_me_your_name_suffix(
 														display_name,
 														crate::identity_tools::author_username(
@@ -4476,38 +4391,32 @@ impl TimelineView {
 													);
 													surface.exclude(handle_label.rect);
 												}
-												if crate::power_modules::enabled(
-													ui.ctx(),
-													model::PowerModuleId::ClanTagsInChat,
-												) && !avatars.cosmetics.hide_clan_tags
-													&& let Some(tag) = message
-														.author
-														.primary_guild
-														.as_deref()
-														.or_else(|| {
+												if clan_tags_in_chat_on
+													&& !avatars.cosmetics.hide_clan_tags && let Some(
+													tag,
+												) =
+													message.author.primary_guild.as_deref().or_else(
+														|| {
 															state
 																.known_profile(message.author.id)
 																.and_then(|p| p.clan.as_ref())
-														}) {
+														},
+													) {
 													let tag_resp = crate::profiles::server_tag(
 														ui, tag, avatars, state.demo,
 													);
 													surface.exclude(tag_resp.rect);
 												}
 												if !message.author.webhook
-													&& crate::power_modules::enabled(
-														ui.ctx(),
-														model::PowerModuleId::StaffTag,
-													) && let Some(guild_id) = msg_guild && let Some(
-													tier,
-												) =
-													crate::identity_tools::member_staff_tier(
-														state,
-														guild_id,
-														Some(message.channel),
-														message.author.id,
-														&message.author_roles,
-													) {
+													&& staff_tag_on && let Some(guild_id) = msg_guild
+													&& let Some(tier) =
+														crate::identity_tools::member_staff_tier(
+															state,
+															guild_id,
+															Some(message.channel),
+															message.author.id,
+															&message.author_roles,
+														) {
 													let badge_resp =
 														crate::identity_tools::staff_badge(
 															ui, tier,
@@ -4522,10 +4431,9 @@ impl TimelineView {
 													);
 												}
 												if !message.author.webhook
-													&& crate::power_modules::enabled(
-														ui.ctx(),
-														model::PowerModuleId::UserMessagesPronouns,
-													) && let Some(pronouns) =
+													&& user_messages_pronouns_on && let Some(
+													pronouns,
+												) =
 													crate::identity_tools::cached_pronouns(
 														state,
 														msg_guild,
@@ -4542,10 +4450,9 @@ impl TimelineView {
 													surface.exclude(pron_label.rect);
 												}
 												if !message.author.webhook
-													&& crate::power_modules::enabled(
-														ui.ctx(),
-														model::PowerModuleId::ShowTimeoutDuration,
-													) && let Some(remaining) =
+													&& show_timeout_duration_on && let Some(
+													remaining,
+												) =
 													crate::identity_tools::member_timeout_remaining(
 														state,
 														msg_guild,
@@ -4738,10 +4645,6 @@ impl TimelineView {
 												);
 											}
 											let has_media = message_has_media(message);
-											let hide_media_on = crate::power_modules::enabled(
-												ui.ctx(),
-												model::PowerModuleId::HideMedia,
-											);
 											let media_hidden =
 												hide_media_on
 													&& has_media && self.hidden_media.contains(&id);
@@ -4768,10 +4671,8 @@ impl TimelineView {
 													ui.ctx().request_repaint();
 												}
 											} else {
-												let blur_nsfw = crate::power_modules::enabled(
-													ui.ctx(),
-													model::PowerModuleId::BlurNsfw,
-												) && has_media && state
+												let blur_nsfw = blur_nsfw_cfg
+													&& has_media && state
 													.channel(message.channel)
 													.is_some_and(|c| c.nsfw) && !self
 													.nsfw_revealed
@@ -6389,10 +6290,6 @@ impl TimelineView {
 			self.user_action = Some(action);
 		}
 		for (_, id, key, height) in measurements {
-			if id == OLDER && older_row {
-				// The placeholder has a fixed height and nothing to settle.
-				continue;
-			}
 			self.measured_rows.insert(id);
 			if self
 				.heights
@@ -7168,15 +7065,15 @@ mod tests {
 		for _ in 0..8 {
 			frame(&mut view, &mut state, vec![]);
 		}
-		assert_eq!(
+		assert_ne!(
 			view.rows.first().map(|(id, _)| *id),
 			Some(OLDER),
-			"a pending older page leads with its placeholder"
+			"pending older page must not insert grey skeleton rows"
 		);
 		let pending = reading(frame(&mut view, &mut state, vec![]));
 		assert!(
 			(before - pending).abs() <= 1.0,
-			"the placeholder opens above the reader: {before} -> {pending}"
+			"reading row stays steady while older page loads: {before} -> {pending}"
 		);
 		let older_day = day - 2 * 86_400_000;
 		state.apply(client_core::Envelope {

@@ -367,7 +367,7 @@ impl MessagingUi {
 						});
 					}
 					if self.updates.busy {
-						ui.add(egui::Spinner::new().size(16.0));
+						crate::icons::inline(ui, crate::icons::Icon::Reload, 16.0, colors.muted);
 					}
 					// Reserve the action's width before laying out the status beside it.
 					ui.vertical(|ui| {

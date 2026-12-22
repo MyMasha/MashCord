@@ -102,37 +102,15 @@ fn spam_heading(ui: &mut egui::Ui) {
 	);
 }
 
-/// The spam and DM cards while the preferences load: their real headings and titles, with
-/// the choices, server picker and switches stood in for at their loaded sizes.
+/// Calm status label while messaging permissions load without grey skeleton cards.
 fn pending_cards(ui: &mut egui::Ui, nav: &mut Navigation) {
-	use crate::skeleton::form as pending;
-	let mut label = crate::i18n::translate(
-		"messaging-permissions-messaging-permissions-settings-loading-your-preferences",
-	);
 	nav.heading(ui, Tab::Spam);
 	design::card(ui, |ui| {
 		spam_heading(ui);
-		for (_, title, detail) in SPAM_FILTERS {
-			pending::radio(ui, &std::mem::take(&mut label), title, detail);
-		}
-	});
-	nav.heading(ui, Tab::DirectMessages);
-	design::card(ui, |ui| {
-		design::row(
+		detail(
 			ui,
-			"messaging-permissions-messaging-permissions-settings-server",
-			Some(
-				"messaging-permissions-messaging-permissions-settings-changes-apply-to-all-current-servers-and-set-the-default",
-			),
-			|ui| {
-				let width = ui.available_width().min(GUILD_PICKER_WIDTH);
-				pending::controls(ui, "", &[width], design::SELECT_HEIGHT);
-			},
+			"messaging-permissions-messaging-permissions-settings-loading-your-preferences",
 		);
-		design::card_divider(ui);
-		pending::switch(ui, "", ALLOW_DMS, None);
-		design::card_divider(ui);
-		pending::switch(ui, "", FILTER_REQUESTS.0, Some(FILTER_REQUESTS.1));
 	});
 }
 impl MessagingUi {
@@ -183,15 +161,11 @@ impl MessagingUi {
 			});
 		}
 		let busy = state.messaging_permissions.pending;
-		// Saving keeps its status line; the first load is sketched where the settings go.
 		if busy && state.messaging_permissions.snapshot.is_some() {
-			ui.horizontal(|ui| {
-				ui.add(egui::Spinner::new().size(14.0));
-				detail(
-					ui,
-					"messaging-permissions-messaging-permissions-settings-saving",
-				);
-			});
+			detail(
+				ui,
+				"messaging-permissions-messaging-permissions-settings-saving",
+			);
 		}
 		if let Some(error) = state.messaging_permissions.error {
 			design::notice(ui, design::Level::Error, error.label());

@@ -520,6 +520,7 @@ impl State {
 				break;
 			}
 		}
+		self.bump_timeline_revision();
 		true
 	}
 	pub fn request_profile(&mut self, user: Id, guild: Option<Id>) -> Option<Command> {

@@ -168,18 +168,14 @@ impl Editor {
 			}
 		}
 		let colors = design::palette(ui);
-		// A reload keeps this line over the form; the first load sketches the form instead.
 		if state.own_profile.loading && state.own_profile.data.is_some() {
-			ui.horizontal(|ui| {
-				ui.add(egui::Spinner::new().size(14.0));
-				ui.label(
-					egui::RichText::new(crate::i18n::translate(
-						"profile-edit-show-loading-your-profile",
-					))
-					.size(13.0)
-					.color(colors.muted),
-				);
-			});
+			ui.label(
+				egui::RichText::new(crate::i18n::translate(
+					"profile-edit-show-loading-your-profile",
+				))
+				.size(13.0)
+				.color(colors.muted),
+			);
 		}
 		if let Some(error) = state.own_profile.error {
 			design::notice(ui, design::Level::Error, error);
@@ -298,7 +294,6 @@ impl Editor {
 				ui.horizontal(|ui| {
 					ui.spacing_mut().item_spacing.x = 12.0;
 					if state.own_profile.saving {
-						ui.add(egui::Spinner::new().size(14.0));
 						ui.label(
 							egui::RichText::new(crate::i18n::translate(
 								"profile-edit-show-saving-profile",
@@ -437,7 +432,7 @@ fn form(
 				action = Some(AvatarAction::Remove);
 			}
 			if choosing {
-				ui.add(egui::Spinner::new().size(14.0));
+				ui.weak(crate::i18n::translate("theme-editor-toolbar-working"));
 			}
 		},
 	);
@@ -603,125 +598,14 @@ fn preview_heading(ui: &mut egui::Ui) {
 	ui.add_space(4.0);
 }
 
-/// The editor while the profile loads: the form's real titles, labels and hints over input
-/// placeholders, and beside it on wide pages the preview's banner, avatar and name lines.
+/// Calm status label while profile data loads (no grey skeleton form).
 fn pending_editor(ui: &mut egui::Ui) {
-	let label = crate::i18n::translate("profile-edit-show-loading-your-profile");
-	let width = ui.available_width();
-	if let Some(form_width) = columns(width) {
-		ui.horizontal_top(|ui| {
-			ui.spacing_mut().item_spacing.x = COLUMN_GAP;
-			ui.allocate_ui_with_layout(
-				egui::vec2(form_width, 0.0),
-				egui::Layout::top_down(egui::Align::Min),
-				|ui| pending_form(ui, &label),
-			);
-			ui.vertical(|ui| {
-				ui.set_width(PREVIEW_WIDTH);
-				pending_preview(ui);
-			});
-		});
-	} else {
-		pending_form(ui, &label);
-	}
-}
-
-fn pending_form(ui: &mut egui::Ui, label: &str) {
-	use crate::skeleton::form as pending;
-	ui.spacing_mut().item_spacing.y = 6.0;
-	design::row(
-		ui,
-		"profile-edit-form-profile-picture",
-		Some("profile-edit-form-png-jpeg-gif-or-webp-up-to-8-mb-cropped"),
-		|ui| pending::controls(ui, label, &[92.0], design::BUTTON_HEIGHT),
-	);
-	ui.add_space(10.0);
-	for (index, (key, rows)) in [
-		("profile-edit-form-display-name", 1),
-		("profile-edit-form-pronouns", 1),
-		("profile-edit-form-about-me", BIO_ROWS),
-	]
-	.into_iter()
-	.enumerate()
-	{
-		if index > 0 {
-			ui.add_space(8.0);
-		}
-		field_label(ui, key, None);
-		pending::input(ui, "", Some(field_font()), rows);
-		if index == 0 {
-			name_hint(ui);
-		}
-	}
-	ui.add_space(8.0);
-	design::row(
-		ui,
-		"profile-edit-form-profile-color",
-		Some("profile-edit-form-tints-your-banner-when-you-have-not-set-a-banner"),
-		|ui| {
-			let height = ui.spacing().interact_size.y;
-			pending::controls(ui, "", &[96.0], height);
-		},
-	);
-}
-
-/// The preview card's banner, avatar and details panel with the name and username lines.
-fn pending_preview(ui: &mut egui::Ui) {
-	use crate::skeleton::{bar, circle, frame_tint, outline};
-	use egui::{pos2, vec2};
-	preview_heading(ui);
-	let page = design::palette(ui).chat;
-	let (name, username) = ui.fonts_mut(|fonts| {
-		(
-			fonts.row_height(&egui::FontId::new(20.0, design::semibold_family(ui.ctx()))),
-			fonts.row_height(&egui::FontId::proportional(13.0)),
-		)
-	});
-	// The panel starts 12px under the avatar, which hangs half below the banner, and pads
-	// its lines by 12px; the card adds 12px under it.
-	let panel_top = BANNER + AVATAR * 0.5 + 12.0;
-	let panel = PANEL_MIN_HEIGHT + 24.0;
-	crate::skeleton::custom(
-		ui,
-		"",
-		vec2(ui.available_width(), panel_top + panel + 12.0),
-		|painter, rect, fill| {
-			let width = rect.width();
-			// One card frames the banner and the inset panel, as the loaded preview does;
-			// without it the panel's inset reads as misalignment.
-			outline(painter, fill, rect, 12.0);
-			// The banner is the card's top, rounded like the loaded card's.
-			outline(
-				painter,
-				fill,
-				egui::Rect::from_min_size(rect.min, vec2(width, BANNER)),
-				BANNER_CORNERS,
-			);
-			// A ring in the card's own colour sets the avatar off the banner, as on the
-			// loaded card: the page colour under the card's frame tint.
-			let avatar = pos2(rect.left() + 16.0 + AVATAR * 0.5, rect.top() + BANNER);
-			circle(painter, page, avatar, AVATAR_RING);
-			circle(painter, frame_tint(fill), avatar, AVATAR_RING);
-			circle(painter, fill, avatar, AVATAR * 0.5);
-			let panel = egui::Rect::from_min_size(
-				rect.min + vec2(12.0, panel_top),
-				vec2(width - 24.0, panel),
-			);
-			outline(painter, fill, panel, 8.0);
-			let text = panel.min + vec2(12.0, 12.0);
-			bar(
-				painter,
-				fill,
-				text + vec2(0.0, (name - 12.0) * 0.5),
-				vec2(width * 0.5, 12.0),
-			);
-			bar(
-				painter,
-				fill,
-				text + vec2(0.0, name + 4.0 + (username - 10.0) * 0.5),
-				vec2(width * 0.35, 10.0),
-			);
-		},
+	ui.label(
+		egui::RichText::new(crate::i18n::translate(
+			"profile-edit-show-loading-your-profile",
+		))
+		.size(13.0)
+		.color(design::palette(ui).muted),
 	);
 }
 

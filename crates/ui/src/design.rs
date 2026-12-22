@@ -778,6 +778,30 @@ struct BackgroundTexture {
 	frame: usize,
 }
 
+const BACKGROUND_ANIMATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// Whether the root viewport is focused and visible (neither minimized nor occluded).
+pub(crate) fn viewport_active(ctx: &egui::Context) -> bool {
+	ctx.input(|input| {
+		input.focused
+			&& input.viewport().minimized != Some(true)
+			&& input.viewport().occluded != Some(true)
+	})
+}
+
+/// Whether an animated theme background is actively advancing in a focused, visible window.
+pub fn animated_background_active(ctx: &egui::Context) -> bool {
+	if crate::power_modules::reduced_motion(ctx) || !viewport_active(ctx) {
+		return false;
+	}
+	BACKGROUND_IMAGE.with(|image| {
+		image
+			.borrow()
+			.as_ref()
+			.is_some_and(|slot| slot.media.is_animated() && !slot.total.is_zero())
+	})
+}
+
 impl BackgroundTexture {
 	fn advance(&mut self, ctx: &egui::Context) {
 		let ThemeBackground::Animated(frames) = &self.media else {
@@ -786,14 +810,8 @@ impl BackgroundTexture {
 		if frames.len() <= 1 || self.total.is_zero() {
 			return;
 		}
-		let reduced = crate::power_modules::reduced_motion(ctx);
-		let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
-		if reduced || minimized {
-			if self.frame != 0 {
-				self.texture
-					.set(frames[0].1.clone(), egui::TextureOptions::LINEAR);
-				self.frame = 0;
-			}
+		if crate::power_modules::reduced_motion(ctx) || !viewport_active(ctx) {
+			// Keep the current frame frozen on the GPU so focus loss/regain incurs zero uploads.
 			return;
 		}
 		let now = std::time::Instant::now();
@@ -812,17 +830,24 @@ impl BackgroundTexture {
 			elapsed = elapsed.saturating_sub(*delay);
 		}
 		if target != self.frame && now >= self.next_upload {
-			self.texture
-				.set(frames[target].1.clone(), egui::TextureOptions::LINEAR);
+			let next = frames[target].1.clone();
+			if self.texture.resolution() == next.resolution() {
+				self.texture
+					.set_partial([0, 0], next, egui::TextureOptions::LINEAR);
+			} else {
+				self.texture.set(next, egui::TextureOptions::LINEAR);
+			}
 			self.frame = target;
-			self.next_upload = now + std::time::Duration::from_millis(16);
+			self.next_upload = now + BACKGROUND_ANIMATION_INTERVAL;
 		}
 		let wait = if target != self.frame {
 			self.next_upload
 				.saturating_duration_since(now)
-				.max(std::time::Duration::from_millis(1))
+				.max(BACKGROUND_ANIMATION_INTERVAL)
 		} else {
-			remaining.max(std::time::Duration::from_millis(16))
+			remaining
+				.max(self.next_upload.saturating_duration_since(now))
+				.max(BACKGROUND_ANIMATION_INTERVAL)
 		};
 		ctx.request_repaint_after(wait);
 	}
@@ -1654,55 +1679,71 @@ pub fn paint_backdrop(ctx: &egui::Context) {
 	}
 	let rect = ctx.content_rect();
 	let painter = ctx.layer_painter(egui::LayerId::background());
-	let extension_backdrop = EXTENSION_THEME
-		.get()
-		.is_some_and(|palettes| palettes[usize::from(dark)].backdrop.is_some());
-	if current_variant == Variant::CustomGradient && !extension_backdrop {
-		let custom = custom_gradient();
-		let mut stops: Vec<Color32> = custom_gradient_stops(&custom)
-			.into_iter()
-			.map(apply_saturation)
-			.collect();
-		let (enabled, transparency, _) = window_effects();
-		if enabled && transparency > 0 {
-			let alpha = 100 - u16::from(transparency);
-			for color in &mut stops {
-				let [r, g, b, a] = color.to_srgba_unmultiplied();
-				*color =
-					Color32::from_rgba_unmultiplied(r, g, b, (u16::from(a) * alpha / 100) as u8);
-			}
-		}
-		paint_gradient_mesh(&painter, rect, &stops, custom.angle_deg);
-	} else {
-		let [top, bottom] = palette.backdrop.unwrap_or_else(|| {
+	let window_background = has_image.then(|| {
+		EXTENSION_THEME
+			.get()
+			.and_then(|palettes| palettes[usize::from(dark)].background)
+			.unwrap_or_default()
+	});
+	// Skip full-viewport gradient overdraw when an opaque Cover window image completely fills it.
+	let opaque_cover_image = window_background.is_some_and(|bg| {
+		bg.target == extensions::BackgroundTarget::Window
+			&& bg.fit == extensions::BackgroundFit::Cover
+			&& bg.opacity == 100
+			&& !window_effects().0
+	});
+	if !opaque_cover_image {
+		let extension_backdrop = EXTENSION_THEME
+			.get()
+			.is_some_and(|palettes| palettes[usize::from(dark)].backdrop.is_some());
+		if current_variant == Variant::CustomGradient && !extension_backdrop {
+			let custom = custom_gradient();
+			let mut stops: Vec<Color32> = custom_gradient_stops(&custom)
+				.into_iter()
+				.map(apply_saturation)
+				.collect();
 			let (enabled, transparency, _) = window_effects();
-			let mut base = resolved_colors(dark, current_variant).base.to_opaque();
-			if enabled {
-				base = base.gamma_multiply(f32::from(100 - transparency) / 100.0);
+			if enabled && transparency > 0 {
+				let alpha = 100 - u16::from(transparency);
+				for color in &mut stops {
+					let [r, g, b, a] = color.to_srgba_unmultiplied();
+					*color = Color32::from_rgba_unmultiplied(
+						r,
+						g,
+						b,
+						(u16::from(a) * alpha / 100) as u8,
+					);
+				}
 			}
-			[base; 2]
-		});
-		let mut mesh = egui::Mesh::default();
-		let mid = Color32::from_rgba_premultiplied(
-			((top.r() as u16 + bottom.r() as u16) / 2) as u8,
-			((top.g() as u16 + bottom.g() as u16) / 2) as u8,
-			((top.b() as u16 + bottom.b() as u16) / 2) as u8,
-			((top.a() as u16 + bottom.a() as u16) / 2) as u8,
-		);
-		mesh.colored_vertex(rect.left_top(), top);
-		mesh.colored_vertex(rect.right_top(), mid);
-		mesh.colored_vertex(rect.right_bottom(), bottom);
-		mesh.colored_vertex(rect.left_bottom(), mid);
-		mesh.add_triangle(0, 1, 2);
-		mesh.add_triangle(0, 2, 3);
-		painter.add(egui::Shape::mesh(mesh));
+			paint_gradient_mesh(&painter, rect, &stops, custom.angle_deg);
+		} else {
+			let [top, bottom] = palette.backdrop.unwrap_or_else(|| {
+				let (enabled, transparency, _) = window_effects();
+				let mut base = resolved_colors(dark, current_variant).base.to_opaque();
+				if enabled {
+					base = base.gamma_multiply(f32::from(100 - transparency) / 100.0);
+				}
+				[base; 2]
+			});
+			let mut mesh = egui::Mesh::default();
+			let mid = Color32::from_rgba_premultiplied(
+				((top.r() as u16 + bottom.r() as u16) / 2) as u8,
+				((top.g() as u16 + bottom.g() as u16) / 2) as u8,
+				((top.b() as u16 + bottom.b() as u16) / 2) as u8,
+				((top.a() as u16 + bottom.a() as u16) / 2) as u8,
+			);
+			mesh.colored_vertex(rect.left_top(), top);
+			mesh.colored_vertex(rect.right_top(), mid);
+			mesh.colored_vertex(rect.right_bottom(), bottom);
+			mesh.colored_vertex(rect.left_bottom(), mid);
+			mesh.add_triangle(0, 1, 2);
+			mesh.add_triangle(0, 2, 3);
+			painter.add(egui::Shape::mesh(mesh));
+		}
 	}
 	BACKGROUND_IMAGE.with(|image| {
 		if let Some(slot) = image.borrow_mut().as_mut() {
-			let background = EXTENSION_THEME
-				.get()
-				.and_then(|palettes| palettes[usize::from(dark)].background)
-				.unwrap_or_default();
+			let background = window_background.unwrap_or_default();
 			if background.target != extensions::BackgroundTarget::Window {
 				return;
 			}
@@ -5086,5 +5127,159 @@ mod sign_in_widget_tests {
 			fit_rect(egui::Rect::ZERO, egui::vec2(10.0, 10.0)),
 			egui::Rect::ZERO
 		);
+	}
+
+	#[test]
+	fn animated_background_pauses_when_unfocused_or_occluded_and_uses_partial_uploads() {
+		let ctx = egui::Context::default();
+		for _ in 0..3 {
+			ctx.run_ui(
+				egui::RawInput {
+					focused: true,
+					..Default::default()
+				},
+				|_| {},
+			)
+			.drop_without_applying_deltas();
+		}
+		let frames = std::sync::Arc::new(vec![
+			(
+				std::time::Duration::from_millis(40),
+				std::sync::Arc::new(egui::ColorImage::filled([8, 8], Color32::RED)),
+			),
+			(
+				std::time::Duration::from_millis(40),
+				std::sync::Arc::new(egui::ColorImage::filled([8, 8], Color32::BLUE)),
+			),
+		]);
+		let mut theme = extensions::Theme::default();
+		theme.dark.background = Some(extensions::Background {
+			target: extensions::BackgroundTarget::Window,
+			fit: extensions::BackgroundFit::Cover,
+			opacity: 100,
+			sections: None,
+		});
+		set_extension_theme(Some(&theme));
+		set_background_image(&ctx, Some(ThemeBackground::Animated(frames)));
+		// Drain initial load_texture delta.
+		ctx.tex_manager().write().take_delta().clear();
+
+		// Backdate started + next_upload so frame 1 is immediately due.
+		BACKGROUND_IMAGE.with(|slot| {
+			let mut slot = slot.borrow_mut();
+			let bg = slot.as_mut().expect("animated background");
+			bg.started = std::time::Instant::now() - std::time::Duration::from_millis(50);
+			bg.next_upload = std::time::Instant::now() - std::time::Duration::from_millis(50);
+		});
+
+		// Focused & visible: updates in-place with pos: Some([0, 0]) and schedules >= 33 ms.
+		let mut out = ctx.run_ui(
+			egui::RawInput {
+				focused: true,
+				..Default::default()
+			},
+			|ui| {
+				assert!(animated_background_active(ui.ctx()));
+				paint_backdrop(ui.ctx());
+			},
+		);
+		let repaint_delay = out
+			.viewport_output
+			.get(&egui::ViewportId::ROOT)
+			.map(|vp| vp.repaint_delay)
+			.unwrap_or(std::time::Duration::MAX);
+		let bg_positions: Vec<Option<[usize; 2]>> = out
+			.textures_delta
+			.set
+			.values()
+			.flat_map(|deltas| deltas.iter())
+			.filter(|delta| delta.image.resolution() == [8, 8])
+			.map(|delta| delta.pos)
+			.collect();
+		out.textures_delta.clear();
+		assert!(
+			repaint_delay >= BACKGROUND_ANIMATION_INTERVAL,
+			"expected repaint_delay >= 33ms, got {repaint_delay:?}"
+		);
+		assert_eq!(bg_positions.len(), 1, "expected one in-place frame upload");
+		assert_eq!(
+			bg_positions[0],
+			Some([0, 0]),
+			"same-size background frame must use set_partial([0, 0]) instead of full recreate"
+		);
+
+		// Unfocused: pauses immediately, schedules zero repaints, keeps frame 1 frozen (no reset).
+		let mut unfocused_out = ctx.run_ui(
+			egui::RawInput {
+				focused: false,
+				..Default::default()
+			},
+			|ui| {
+				assert!(!animated_background_active(ui.ctx()));
+				paint_backdrop(ui.ctx());
+			},
+		);
+		let unfocused_delay = unfocused_out
+			.viewport_output
+			.get(&egui::ViewportId::ROOT)
+			.map(|vp| vp.repaint_delay)
+			.unwrap_or(std::time::Duration::MAX);
+		let unfocused_uploads = unfocused_out
+			.textures_delta
+			.set
+			.values()
+			.flat_map(|deltas| deltas.iter())
+			.filter(|delta| delta.image.resolution() == [8, 8])
+			.count();
+		unfocused_out.textures_delta.clear();
+		assert_eq!(
+			unfocused_delay,
+			std::time::Duration::MAX,
+			"unfocused animated background must schedule zero repaints"
+		);
+		assert_eq!(
+			unfocused_uploads, 0,
+			"unfocused pause must not re-upload frame 0"
+		);
+
+		// Occluded while focused: also pauses with zero repaints and zero uploads.
+		let mut occluded_input = egui::RawInput {
+			focused: true,
+			..Default::default()
+		};
+		occluded_input
+			.viewports
+			.entry(egui::ViewportId::ROOT)
+			.or_default()
+			.occluded = Some(true);
+		let mut occluded_out = ctx.run_ui(occluded_input, |ui| {
+			assert!(!animated_background_active(ui.ctx()));
+			paint_backdrop(ui.ctx());
+		});
+		let occluded_delay = occluded_out
+			.viewport_output
+			.get(&egui::ViewportId::ROOT)
+			.map(|vp| vp.repaint_delay)
+			.unwrap_or(std::time::Duration::MAX);
+		let occluded_uploads = occluded_out
+			.textures_delta
+			.set
+			.values()
+			.flat_map(|deltas| deltas.iter())
+			.filter(|delta| delta.image.resolution() == [8, 8])
+			.count();
+		occluded_out.textures_delta.clear();
+		assert_eq!(
+			occluded_delay,
+			std::time::Duration::MAX,
+			"occluded animated background must schedule zero repaints"
+		);
+		assert_eq!(
+			occluded_uploads, 0,
+			"occluded pause must not upload texture frames"
+		);
+
+		set_background_image(&ctx, None);
+		set_extension_theme(None);
 	}
 }

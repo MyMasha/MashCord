@@ -359,6 +359,7 @@ impl State {
 		self.timeline.clear_window_preserving_deletions();
 		self.history_targeted = true;
 		self.revision += 1;
+		self.bump_timeline_revision();
 		let command = self.history_range(None, Some(after));
 		self.enforce_resident_budget();
 		command

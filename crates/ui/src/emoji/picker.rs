@@ -2337,20 +2337,10 @@ fn status_row(ui: &mut egui::Ui, colors: &crate::design::Palette, text: &str) {
 	});
 }
 
-/// Placeholder tiles on the two-column grid that [`gif_grid`] and [`gif_home`] share, `count`
-/// of them or the rows that fit the view. Results vary in height, so every placeholder stands
-/// at the home tile height. `label` is a locale key.
-fn gif_placeholder(ui: &mut egui::Ui, label: &str, count: Option<usize>) {
-	let count = count.unwrap_or_else(|| {
-		2 * crate::skeleton::fitting_count(ui.available_height(), TILE_HEIGHT + TILE_GAP, TILE_GAP)
-	});
-	crate::skeleton::tiles(
-		ui,
-		&crate::i18n::translate(label),
-		egui::vec2((ui.available_width() - TILE_GAP) / 2.0, TILE_HEIGHT),
-		TILE_GAP,
-		count,
-	);
+/// Calm status label while GIF results load (zero grey skeleton grid).
+fn gif_placeholder(ui: &mut egui::Ui, label: &str, _count: Option<usize>) {
+	let colors = crate::design::palette(ui);
+	status_row(ui, &colors, label);
 }
 
 pub(crate) fn paint_cover(

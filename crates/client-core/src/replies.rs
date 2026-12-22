@@ -525,6 +525,7 @@ impl State {
 		self.newer_may_have_more = false;
 		self.history_targeted = true;
 		self.revision += 1;
+		self.bump_timeline_revision();
 		let command = self.history(Some(before));
 		if let Command::History {
 			channel, request, ..

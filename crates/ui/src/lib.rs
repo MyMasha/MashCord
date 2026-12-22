@@ -111,7 +111,6 @@ mod server;
 mod settings;
 mod setup;
 mod shortcuts;
-mod skeleton;
 mod spotify_bar;
 mod switcher;
 mod text_menu;
@@ -196,25 +195,20 @@ fn shift_clicked(ui: &egui::Ui, response: &egui::Response) -> bool {
 /// Height of every member list row, group header or person.
 const MEMBER_ROW: f32 = 42.0;
 
-/// A person row that has not arrived, where `member_rows` paints the 32px avatar inset 8px and
-/// the name 12px after it. Status lines are optional, so only the name is drawn.
-const PENDING_MEMBER: skeleton::Row = skeleton::Row {
-	lines: 1,
-	height: MEMBER_ROW,
-	..skeleton::Row::PERSON
-};
+enum ThreadMemberRow {
+	Group(String, u64),
+	Slot(usize),
+}
 
-fn thread_member_rows<'a>(
-	state: &'a State,
-	list: &'a model::MemberList,
-) -> Vec<(std::borrow::Cow<'a, model::MemberSlot>, Option<u64>)> {
-	use std::borrow::Cow;
+type ThreadMemberRowsCache = ((u64, u64, Id, u64), Vec<ThreadMemberRow>);
+
+fn thread_member_rows(state: &State, list: &model::MemberList) -> Vec<ThreadMemberRow> {
 	let mut members: Vec<_> = list
 		.slots
 		.iter()
-		.flatten()
-		.filter_map(|slot| {
-			let model::MemberSlot::Person(member) = slot else {
+		.enumerate()
+		.filter_map(|(slot_idx, slot)| {
+			let model::MemberSlot::Person(member) = slot.as_ref()? else {
 				return None;
 			};
 			let offline = !profiles::member_presence(state, member, list.guild)
@@ -224,7 +218,7 @@ fn thread_member_rows<'a>(
 				.guild
 				.and_then(|guild| state.member_roles(guild, member).0)
 				.filter(|_| !offline);
-			Some((slot, offline, role))
+			Some((slot_idx, offline, role))
 		})
 		.collect();
 	members.sort_by(|a, b| {
@@ -244,11 +238,8 @@ fn thread_member_rows<'a>(
 				.2
 				.map_or_else(|| "online".into(), |role| role.id.to_string())
 		};
-		rows.push((
-			Cow::Owned(model::MemberSlot::Group(id)),
-			Some(group.len() as u64),
-		));
-		rows.extend(group.iter().map(|row| (Cow::Borrowed(row.0), None)));
+		rows.push(ThreadMemberRow::Group(id, group.len() as u64));
+		rows.extend(group.iter().map(|row| ThreadMemberRow::Slot(row.0)));
 	}
 	rows
 }
@@ -589,8 +580,14 @@ pub struct MessagingUi {
 	voice_channel_log: voice::VoiceChannelLogState,
 	/// Bounded cache of shaped stage name badges and static fullscreen control labels.
 	voice_label_cache: voice::VoiceLabelCache,
-	/// Cached recent timeline author IDs keyed by `(generation, selected, revision, len)`.
+	/// Cached recent timeline author IDs keyed by `(generation, selected, timeline_revision, len)`.
 	author_lookup_cache: Option<AuthorLookupCache>,
+	/// Cached sorted thread member rows keyed by `(generation, revision, channel, request)`.
+	thread_member_rows_cache: Option<ThreadMemberRowsCache>,
+	/// Cached in-voice user set keyed by `(generation, revision)`.
+	voice_users_cache: Option<((u64, u64), std::collections::BTreeSet<Id>)>,
+	/// Last synced `(generation, state.gifs.favorites_revision)` for the download GIF favorite set.
+	gif_favorites_cache: Option<(u64, u64)>,
 	/// Pending confirmation dialog when `PowerModuleId::MentionEveryoneWarning` intercepts a send.
 	mention_everyone_confirm: Option<MentionEveryoneConfirm>,
 	/// Speakers silenced on this device only; never sent to Discord.
@@ -2264,16 +2261,38 @@ impl MessagingUi {
 				});
 		}
 		// Thread snapshots contain people only; paged channel lists supply their own headers.
-		let thread_rows = (!list.lazy
+		let is_thread_list = !list.lazy
 			&& state
 				.channel(list.channel)
-				.is_some_and(|channel| matches!(channel.kind, 10..=12)))
-		.then(|| thread_member_rows(state, list));
+				.is_some_and(|channel| matches!(channel.kind, 10..=12));
 		let channel = list.channel;
 		let lazy = list.lazy;
 		let start = list.start;
 		let guild = list.guild;
-		let voice_users = profiles::voice_users(state);
+		if is_thread_list {
+			let rows_key = (state.generation, state.revision, channel, list.request);
+			if self
+				.thread_member_rows_cache
+				.as_ref()
+				.is_none_or(|(key, _)| *key != rows_key)
+			{
+				let built = thread_member_rows(state, list);
+				self.thread_member_rows_cache = Some((rows_key, built));
+			}
+		}
+		let voice_key = (state.generation, state.revision);
+		if self
+			.voice_users_cache
+			.as_ref()
+			.is_none_or(|(key, _)| *key != voice_key)
+		{
+			self.voice_users_cache = Some((voice_key, profiles::voice_users(state)));
+		}
+		let thread_rows_len = is_thread_list.then(|| {
+			self.thread_member_rows_cache
+				.as_ref()
+				.map_or(0, |(_, rows)| rows.len())
+		});
 		let guild_or_channel = guild.unwrap_or(channel);
 		let member_key = (state.generation, guild_or_channel, list.request);
 		let reset_scroll = self.member_extent.is_none_or(|(key, _)| key != member_key);
@@ -2284,68 +2303,47 @@ impl MessagingUi {
 		let row_count = if lazy {
 			self.member_extent.unwrap().1.min(total)
 		} else {
-			thread_rows.as_ref().map_or(list.slots.len(), Vec::len)
+			thread_rows_len.unwrap_or(list.slots.len())
 		};
-		// An invalidated list keeps its total but will not fill its slots, so it shows no
-		// placeholders.
-		let placeholders = list.freshness != Freshness::Unavailable;
+		// Render resident member rows immediately without flashing grey skeleton walls.
 		if !has_entry {
-			if placeholders && list.freshness != Freshness::Fresh {
-				if row_count == 0 {
-					// Guild and thread lists both open with a group header such as ONLINE — N,
-					// its 12px label centred below a 16px top margin; as many people as fit
-					// follow it.
-					let people = ((ui.available_height() - MEMBER_ROW) / MEMBER_ROW)
-						.floor()
-						.max(1.0) as usize;
-					ui.scope(|ui| {
-						ui.spacing_mut().item_spacing.y = 0.0;
-						let (header, _) = ui.allocate_exact_size(
-							egui::vec2(ui.available_width(), MEMBER_ROW),
-							egui::Sense::hover(),
-						);
-						skeleton::bar(
-							ui.painter(),
-							skeleton::fill(ui),
-							egui::pos2(header.left() + 8.0, header.top() + 24.0),
-							egui::vec2(72.0, 10.0),
-						);
-						skeleton::rows(
-							ui,
-							&language.text("loading-people"),
-							PENDING_MEMBER,
-							people,
-						);
-					});
-					return;
-				}
-				// Otherwise the list's own empty slots hold the placeholders below.
-			} else if !placeholders {
+			if list.freshness == Freshness::Unavailable {
 				ui.add_space(8.0);
 				ui.label(
 					RichText::new(language.text("people-unavailable"))
 						.small()
 						.color(colors.muted),
 				);
-			} else {
+			} else if list.freshness == Freshness::Fresh {
 				ui.add_space(8.0);
 				ui.label(
 					RichText::new(language.text("no-people"))
 						.small()
 						.color(colors.muted),
 				);
+			} else if row_count == 0 {
+				return;
 			}
 		}
 		let row_spacing = ui.spacing().item_spacing.y;
 		ui.spacing_mut().item_spacing.y = 0.0;
-		// Slots that have not arrived yet hold a person placeholder; only the first visible one
-		// is announced.
-		let mut announced = false;
 		let mut visible = 0usize..0;
 		let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
 		if reset_scroll {
 			area = area.vertical_scroll_offset(0.0);
 		}
+		let thread_rows_slice = if is_thread_list {
+			self.thread_member_rows_cache
+				.as_ref()
+				.map(|(_, rows)| rows.as_slice())
+		} else {
+			None
+		};
+		let voice_users = &self
+			.voice_users_cache
+			.as_ref()
+			.expect("voice users cache")
+			.1;
 		let output = self
 			.scroll
 			.attach(ui, ("people", guild_or_channel, list.request), area)
@@ -2353,22 +2351,57 @@ impl MessagingUi {
 				visible = range.clone();
 				let now = std::time::Instant::now();
 				for index in range {
+					enum ResolvedSlot<'a> {
+						Group(&'a str, Option<u64>),
+						Person(&'a model::Member),
+					}
 					let slot = if lazy {
-						state.member_slot(index).or_else(|| {
-							if index >= start {
-								list.slots.get(index - start).and_then(|slot| slot.as_ref())
-							} else {
-								None
+						state
+							.member_slot(index)
+							.or_else(|| {
+								if index >= start {
+									list.slots.get(index - start).and_then(|slot| slot.as_ref())
+								} else {
+									None
+								}
+							})
+							.map(|slot| match slot {
+								model::MemberSlot::Group(id) => {
+									ResolvedSlot::Group(id.as_str(), None)
+								}
+								model::MemberSlot::Person(m) => ResolvedSlot::Person(m),
+							})
+					} else if let Some(rows) = thread_rows_slice {
+						rows.get(index).and_then(|row| match row {
+							ThreadMemberRow::Group(id, count) => {
+								Some(ResolvedSlot::Group(id.as_str(), Some(*count)))
+							}
+							ThreadMemberRow::Slot(slot_idx) => {
+								match list.slots.get(*slot_idx).and_then(|s| s.as_ref()) {
+									Some(model::MemberSlot::Person(m)) => {
+										Some(ResolvedSlot::Person(m))
+									}
+									Some(model::MemberSlot::Group(id)) => {
+										Some(ResolvedSlot::Group(id.as_str(), None))
+									}
+									None => None,
+								}
 							}
 						})
-					} else if let Some(rows) = &thread_rows {
-						rows.get(index).map(|row| row.0.as_ref())
 					} else {
-						list.slots.get(index).and_then(|s| s.as_ref())
+						list.slots
+							.get(index)
+							.and_then(|s| s.as_ref())
+							.map(|slot| match slot {
+								model::MemberSlot::Group(id) => {
+									ResolvedSlot::Group(id.as_str(), None)
+								}
+								model::MemberSlot::Person(m) => ResolvedSlot::Person(m),
+							})
 					};
 					match slot {
-						Some(model::MemberSlot::Group(id)) => {
-							let name: std::borrow::Cow<'_, str> = match id.as_str() {
+						Some(ResolvedSlot::Group(id, thread_count)) => {
+							let name: std::borrow::Cow<'_, str> = match id {
 								"online" => std::borrow::Cow::Owned(language.text("status-online")),
 								"offline" => {
 									std::borrow::Cow::Owned(language.text("status-offline"))
@@ -2394,7 +2427,7 @@ impl MessagingUi {
 								.iter()
 								.find(|(group_id, _)| group_id == id)
 								.map(|(_, count)| *count)
-								.or_else(|| thread_rows.as_ref().and_then(|rows| rows[index].1))
+								.or(thread_count)
 								.map(|count| std::borrow::Cow::Owned(format!("{name} - {count}")))
 								.unwrap_or(name);
 							let (rect, _) = ui.allocate_exact_size(
@@ -2425,7 +2458,7 @@ impl MessagingUi {
 								)
 								.on_hover_text(text.as_ref());
 						}
-						Some(model::MemberSlot::Person(member)) => {
+						Some(ResolvedSlot::Person(member)) => {
 							let name = member
 								.nick
 								.as_deref()
@@ -2717,21 +2750,6 @@ impl MessagingUi {
 									);
 								}
 							});
-						}
-						None if placeholders => {
-							let label = if std::mem::replace(&mut announced, true) {
-								String::new()
-							} else {
-								language.text("loading-people")
-							};
-							skeleton::custom(
-								ui,
-								&label,
-								egui::vec2(ui.available_width(), MEMBER_ROW),
-								|painter, rect, fill| {
-									skeleton::paint_row(painter, fill, rect, PENDING_MEMBER, index);
-								},
-							);
 						}
 						None => {
 							ui.allocate_exact_size(
@@ -3053,7 +3071,7 @@ impl MessagingUi {
 				}
 				Err(_) => listed.set(
 					under_list,
-					egui::Shape::rect_filled(frame, 0, skeleton::fill(ui)),
+					egui::Shape::rect_filled(frame, 0, design::palette(ui).raised),
 				),
 			}
 		}
@@ -6057,19 +6075,15 @@ impl MessagingUi {
 		name_styles::set_enabled(self.cosmetics.name_styles);
 		role_names::set_gradients(!self.cosmetics.solid_names);
 		let cosmetics_refresh = state.set_profile_cosmetics(self.cosmetics);
-		if self.timeline.download.gif_favorites.len() != state.gifs.favorites.len()
-			|| !state
-				.gifs
-				.favorites
-				.iter()
-				.all(|gif| self.timeline.download.gif_favorites.contains(&gif.url))
-		{
+		let fav_key = (state.generation, state.gifs.favorites_revision);
+		if self.gif_favorites_cache != Some(fav_key) {
 			self.timeline.download.gif_favorites = state
 				.gifs
 				.favorites
 				.iter()
 				.map(|gif| gif.url.clone())
 				.collect();
+			self.gif_favorites_cache = Some(fav_key);
 		}
 		crate::scroll::apply_preferences(ui.ctx(), self.reading_preferences);
 		if self.keybind_capture.is_none()
@@ -7298,7 +7312,7 @@ impl MessagingUi {
 							let lookup_key = (
 								state.generation,
 								state.selected,
-								state.revision,
+								state.timeline_revision,
 								state.timeline.len(),
 							);
 							let cache_miss = self

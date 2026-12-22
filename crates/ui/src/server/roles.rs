@@ -385,16 +385,13 @@ impl RolesUi {
 			crate::server::admin::first_load(state, state.server_admin.roles.is_some())
 				&& self.selected.is_none();
 		if state.server_admin.pending && !first_load {
-			ui.horizontal(|ui| {
-				ui.spinner();
-				ui.weak(crate::i18n::translate_if_key(
-					if state.server_admin.saving {
-						"server-roles-show-saving"
-					} else {
-						"server-roles-show-loading-roles"
-					},
-				));
-			});
+			ui.weak(crate::i18n::translate_if_key(
+				if state.server_admin.saving {
+					"server-roles-show-saving"
+				} else {
+					"server-roles-show-loading-roles"
+				},
+			));
 		}
 		if self.selected.is_some() {
 			let width = ui.available_width().min(600.0);
@@ -1444,71 +1441,9 @@ const ROLE_ROW: f32 = 58.0;
 const LABEL_ROW: f32 = 36.0;
 const BOXED_ICON: f32 = 36.0;
 
-/// The role table while roles load: the real Members heading beside a placeholder for the
-/// role count, then rows of colour dot, name, member count and the edit and actions buttons.
-fn pending_roles(ui: &mut egui::Ui, width: f32) {
-	use crate::skeleton::{bar, circle, control, custom, visible_count, width_factor};
-	use egui::{pos2, vec2};
-	let label = crate::i18n::translate("server-roles-show-loading-roles");
-	let gap = ui.spacing().item_spacing;
-	ui.horizontal(|ui| {
-		custom(
-			ui,
-			&label,
-			vec2(width * 0.52, LABEL_ROW),
-			|painter, rect, fill| {
-				bar(
-					painter,
-					fill,
-					pos2(rect.left(), rect.center().y - 6.0),
-					vec2(88.0, 12.0),
-				);
-			},
-		);
-		fixed_label(
-			ui,
-			&crate::i18n::translate("server-roles-list-members"),
-			members_heading_width(width),
-			true,
-		);
-	});
-	ui.separator();
-	let count_left = width * 0.52 + gap.x;
-	let buttons = count_left + member_count_width(width) + gap.x;
-	// Each row sits over a 6px separator, one item spacing either side.
-	for index in 0..visible_count(ui, ROLE_ROW + 6.0 + 2.0 * gap.y, 12) {
-		custom(ui, "", vec2(width, ROLE_ROW), |painter, rect, fill| {
-			let middle = rect.center().y;
-			circle(painter, fill, pos2(rect.left() + 9.0, middle), 8.0);
-			bar(
-				painter,
-				fill,
-				pos2(rect.left() + 28.0, middle - 6.0),
-				vec2(
-					((width * 0.52 - 60.0) * 0.5 * width_factor(index)).max(48.0),
-					12.0,
-				),
-			);
-			bar(
-				painter,
-				fill,
-				pos2(rect.left() + count_left, middle - 6.0),
-				vec2(16.0, 12.0),
-			);
-			for offset in [0.0, BOXED_ICON + gap.x] {
-				control(
-					painter,
-					fill,
-					egui::Rect::from_min_size(
-						pos2(rect.left() + buttons + offset, middle - BOXED_ICON * 0.5),
-						vec2(BOXED_ICON, BOXED_ICON),
-					),
-					8.0,
-				);
-			}
-		});
-		ui.separator();
-	}
+/// Calm status text while roles load (zero grey skeleton table).
+fn pending_roles(ui: &mut egui::Ui, _width: f32) {
+	ui.weak(crate::i18n::translate("server-roles-show-loading-roles"));
 }
 fn boxed_icon(ui: &mut egui::Ui, icon: icons::Icon, label: &str) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
@@ -1537,14 +1472,6 @@ fn colored_name(ui: &mut egui::Ui, text: &str, colors: Colors, size: f32) {
 fn section(ui: &mut egui::Ui, title: &str) {
 	design::divider(ui);
 	design::section(ui, title, None);
-}
-/// Width of the Members heading over a role list `width` wide.
-fn members_heading_width(width: f32) -> f32 {
-	(width * 0.48 - 108.0).max(48.0)
-}
-/// Width of a role row's member count, before its edit and menu buttons.
-fn member_count_width(width: f32) -> f32 {
-	(width * 0.48 - 116.0).max(48.0)
 }
 fn fixed_label(ui: &mut egui::Ui, text: &str, width: f32, strong: bool) {
 	ui.allocate_ui_with_layout(

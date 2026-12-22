@@ -288,7 +288,7 @@ impl Hotkeys {
 				continue;
 			}
 			if is_mouse_button(&chord.key) {
-				// Windows polls mouse bindings below; elsewhere they stay focused-only.
+				// Windows observes mouse bindings below; elsewhere they stay focused-only.
 				failed |= cfg!(not(target_os = "windows"));
 				continue;
 			}
@@ -864,27 +864,60 @@ fn code_name(name: &str) -> Option<&'static str> {
 	}
 }
 
-/// Windows has no global mouse-button hotkeys, so the physical button state is polled instead.
+/// Windows has no global mouse-button hotkeys, so a hidden message-only window observes
+/// mouse buttons via Raw Input (`RIDEV_INPUTSINK`) with zero idle CPU and falls back to
+/// allocation-free polling only if Raw Input registration fails.
 #[cfg(target_os = "windows")]
 mod mouse {
 	use super::{KeyChord, KeybindAction, MOUSE_ID, NativeInput};
 	use model::keybinds::{ALT, CTRL, PRIMARY, SHIFT};
 	use std::sync::{
-		Arc,
+		Arc, OnceLock,
 		atomic::{AtomicBool, Ordering},
+		mpsc,
 	};
 	use std::time::Duration;
-	use windows::Win32::UI::Input::KeyboardAndMouse::{
-		GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MBUTTON, VK_MENU, VK_SHIFT, VK_XBUTTON1,
-		VK_XBUTTON2,
+	use windows::{
+		Win32::{
+			Foundation::{
+				ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+			},
+			System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+			UI::{
+				Input::{
+					GetRawInputData, GetRegisteredRawInputDevices, HRAWINPUT,
+					KeyboardAndMouse::{
+						GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MBUTTON, VK_MENU, VK_SHIFT,
+						VK_XBUTTON1, VK_XBUTTON2,
+					},
+					RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWMOUSE, RID_INPUT, RIDEV_INPUTSINK,
+					RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
+				},
+				WindowsAndMessaging::{
+					CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+					HWND_MESSAGE, IsWindow, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW,
+					RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN,
+					RI_MOUSE_BUTTON_5_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
+					RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_INPUT, WM_QUIT,
+					WNDCLASSW,
+				},
+			},
+		},
+		core::{PCWSTR, w},
 	};
 
-	/// Well under an ordinary click, which stays down for tens of milliseconds.
-	const PERIOD: Duration = Duration::from_millis(10);
+	const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+	const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
+	const WINDOW_CLASS: PCWSTR = w!("MashCord.MouseHotkeys");
+
+	/// Fallback polling cadence used only if Raw Input registration fails.
+	const FALLBACK_PERIOD: Duration = Duration::from_millis(10);
 
 	/// Runs only while a global voice action is bound to a mouse button.
 	pub(super) struct Poller {
 		stop: Arc<AtomicBool>,
+		/// `(hwnd, thread_id)` of the hidden `HWND_MESSAGE` window when Raw Input is active.
+		raw_target: Option<(isize, u32)>,
 		thread: Option<std::thread::JoinHandle<()>>,
 		toggles: u8,
 		chords: Vec<(KeybindAction, KeyChord)>,
@@ -909,7 +942,7 @@ mod mouse {
 					_ => 0,
 				}
 			});
-			// Only mouse chords are polled, so keyboard chords never count as global here.
+			// Only mouse chords are watched, so keyboard chords never count as global here.
 			let chords: Vec<_> = bindings
 				.iter()
 				.filter(|(_, chord)| button(&chord.key).is_some())
@@ -929,73 +962,408 @@ mod mouse {
 			}
 			let stop = Arc::new(AtomicBool::new(false));
 			let stopped = stop.clone();
+			let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<(isize, u32)>>(1);
 			let thread = std::thread::Builder::new()
 				.name("mashcord-mouse-keybinds".into())
 				.spawn(move || {
-					let mut held = vec![false; watched.len()];
-					let mut held_toggles = vec![false; toggle_groups.len()];
-					while !stopped.load(Ordering::Relaxed) {
-						let next: Vec<bool> = watched
-							.iter()
-							.map(|(_, button, modifiers)| {
-								key_down(*button) && modifiers_match(*modifiers)
-							})
-							.collect();
-						for (index, ((action, ..), (was, now))) in
-							watched.iter().zip(held.iter().zip(&next)).enumerate()
-						{
-							// Toggle chords fold into one transition per button below.
-							if was != now
-								&& !matches!(
-									action,
-									KeybindAction::ToggleMute | KeybindAction::ToggleDeafen
-								) {
-								native.apply(MOUSE_ID + index as u32, *action, *now);
-							}
-						}
-						for (group, (action, button)) in toggle_groups.iter().enumerate() {
-							let down = watched.iter().zip(&next).any(
-								|((watched, watched_button, _), down)| {
-									watched == action && watched_button.0 == button.0 && *down
-								},
-							);
-							if down != held_toggles[group] {
-								held_toggles[group] = down;
-								native.apply(MOUSE_ID + 64 + group as u32, *action, down);
-							}
-						}
-						held = next;
-						std::thread::sleep(PERIOD);
+					let mut tracker = MouseTracker::new(watched, toggle_groups);
+					if let Some((hwnd, thread_id, previous)) = setup_raw_input() {
+						let _ = ready_tx.send(Some((hwnd.0 as isize, thread_id)));
+						run_raw_input_loop(&mut tracker, &native, &stopped);
+						teardown_raw_input(hwnd, previous);
+					} else {
+						let _ = ready_tx.send(None);
+						run_fallback_poll_loop(&mut tracker, &native, &stopped);
 					}
 				})
 				.ok()?;
+			let raw_target = ready_rx.recv().ok().flatten();
 			Some(Self {
 				stop,
+				raw_target,
 				thread: Some(thread),
 				toggles,
 				chords,
 			})
 		}
 
-		/// Mute/deafen bits this poller owns, so focused input does not toggle them twice.
+		/// Mute/deafen bits this listener owns, so focused input does not toggle them twice.
 		pub(super) fn toggle_mask(&self) -> u8 {
 			self.toggles
 		}
 
-		/// Whether this poller watches the exact chord.
+		/// Whether this listener watches the exact chord.
 		pub(super) fn registers(&self, action: KeybindAction, chord: &KeyChord) -> bool {
 			self.chords
 				.iter()
 				.any(|(watched, current)| *watched == action && current == chord)
 		}
+
+		#[cfg(test)]
+		pub(super) fn uses_raw_input(&self) -> bool {
+			self.raw_target.is_some()
+		}
 	}
 
 	impl Drop for Poller {
 		fn drop(&mut self) {
-			self.stop.store(true, Ordering::Relaxed);
+			self.stop.store(true, Ordering::Release);
+			if let Some((raw_hwnd, thread_id)) = self.raw_target.take() {
+				wake_raw_input_thread(raw_hwnd, thread_id);
+			}
 			if let Some(thread) = self.thread.take() {
 				let _ = thread.join();
 			}
+		}
+	}
+
+	/// Allocation-free transition state shared by the event-driven Raw Input loop and the
+	/// polling fallback.
+	struct MouseTracker {
+		watched: Vec<(KeybindAction, VIRTUAL_KEY, u8)>,
+		toggle_groups: Vec<(KeybindAction, VIRTUAL_KEY)>,
+		held: Vec<bool>,
+		next: Vec<bool>,
+		held_toggles: Vec<bool>,
+		watched_down_flags: u16,
+		watched_up_flags: u16,
+	}
+
+	impl MouseTracker {
+		fn new(
+			watched: Vec<(KeybindAction, VIRTUAL_KEY, u8)>,
+			toggle_groups: Vec<(KeybindAction, VIRTUAL_KEY)>,
+		) -> Self {
+			let mut watched_down_flags = 0u16;
+			let mut watched_up_flags = 0u16;
+			for (_, vk, _) in &watched {
+				let (down, up) = button_raw_flags(*vk);
+				watched_down_flags |= down;
+				watched_up_flags |= up;
+			}
+			let len = watched.len();
+			let toggle_len = toggle_groups.len();
+			Self {
+				watched,
+				toggle_groups,
+				held: vec![false; len],
+				next: vec![false; len],
+				held_toggles: vec![false; toggle_len],
+				watched_down_flags,
+				watched_up_flags,
+			}
+		}
+
+		fn watched_flags(&self) -> u16 {
+			self.watched_down_flags | self.watched_up_flags
+		}
+
+		/// Processes `RAWMOUSE.usButtonFlags` without heap allocation. Down transitions run
+		/// before up transitions so a coalesced down+up packet triggers toggles and releases push
+		/// actions cleanly.
+		fn handle_raw_flags(
+			&mut self,
+			button_flags: u16,
+			modifiers_match: impl Fn(u8) -> bool,
+			native: &NativeInput,
+		) {
+			if button_flags & self.watched_flags() == 0 {
+				return;
+			}
+			let downs = button_flags & self.watched_down_flags;
+			if downs != 0 {
+				self.next.copy_from_slice(&self.held);
+				for (slot, (_, vk, modifiers)) in self.next.iter_mut().zip(&self.watched) {
+					let (down_flag, _) = button_raw_flags(*vk);
+					if downs & down_flag != 0 {
+						*slot = modifiers_match(*modifiers);
+					}
+				}
+				self.commit_transitions(native);
+			}
+			let ups = button_flags & self.watched_up_flags;
+			if ups != 0 {
+				self.next.copy_from_slice(&self.held);
+				for (slot, (_, vk, _)) in self.next.iter_mut().zip(&self.watched) {
+					let (_, up_flag) = button_raw_flags(*vk);
+					if ups & up_flag != 0 {
+						*slot = false;
+					}
+				}
+				self.commit_transitions(native);
+			}
+		}
+
+		/// Fallback single-tick evaluation reusing `self.next` with zero per-tick allocations.
+		fn poll_once(
+			&mut self,
+			is_down: impl Fn(VIRTUAL_KEY) -> bool,
+			modifiers_match: impl Fn(u8) -> bool,
+			native: &NativeInput,
+		) {
+			self.next.clear();
+			self.next.extend(
+				self.watched
+					.iter()
+					.map(|(_, vk, modifiers)| is_down(*vk) && modifiers_match(*modifiers)),
+			);
+			self.commit_transitions(native);
+		}
+
+		fn commit_transitions(&mut self, native: &NativeInput) {
+			for (index, ((action, ..), (was, now))) in self
+				.watched
+				.iter()
+				.zip(self.held.iter().zip(&self.next))
+				.enumerate()
+			{
+				// Toggle chords fold into one transition per button below.
+				if was != now
+					&& !matches!(
+						action,
+						KeybindAction::ToggleMute | KeybindAction::ToggleDeafen
+					) {
+					native.apply(MOUSE_ID + index as u32, *action, *now);
+				}
+			}
+			for (group, (action, button)) in self.toggle_groups.iter().enumerate() {
+				let down = self.watched.iter().zip(&self.next).any(
+					|((watched, watched_button, _), down)| {
+						watched == action && watched_button.0 == button.0 && *down
+					},
+				);
+				if down != self.held_toggles[group] {
+					self.held_toggles[group] = down;
+					native.apply(MOUSE_ID + 64 + group as u32, *action, down);
+				}
+			}
+			std::mem::swap(&mut self.held, &mut self.next);
+		}
+	}
+
+	#[allow(unsafe_code)]
+	unsafe extern "system" fn raw_input_wnd_proc(
+		hwnd: HWND,
+		msg: u32,
+		wparam: WPARAM,
+		lparam: LPARAM,
+	) -> LRESULT {
+		if msg == WM_CLOSE {
+			// Leave `DestroyWindow` to the post-loop cleanup so Raw Input unregistration runs
+			// while `hwnd` is still valid.
+			// SAFETY: `PostQuitMessage` only posts `WM_QUIT` to the current thread's queue.
+			unsafe { PostQuitMessage(0) };
+			return LRESULT(0);
+		}
+		// SAFETY: forwards unhandled messages (including `WM_INPUT` buffer cleanup) to Windows.
+		unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+	}
+
+	#[allow(unsafe_code)]
+	fn ensure_window_class(hinstance: HINSTANCE) -> bool {
+		static REGISTERED: OnceLock<bool> = OnceLock::new();
+		*REGISTERED.get_or_init(|| {
+			let class = WNDCLASSW {
+				lpfnWndProc: Some(raw_input_wnd_proc),
+				hInstance: hinstance,
+				lpszClassName: WINDOW_CLASS,
+				..Default::default()
+			};
+			// SAFETY: `WINDOW_CLASS` is a static NUL-terminated UTF-16 string and
+			// `raw_input_wnd_proc` is a valid `extern "system"` window procedure.
+			let atom = unsafe { RegisterClassW(&class) };
+			if atom != 0 {
+				return true;
+			}
+			// SAFETY: read immediately after `RegisterClassW` returned 0.
+			unsafe { GetLastError() == ERROR_CLASS_ALREADY_EXISTS }
+		})
+	}
+
+	#[allow(unsafe_code)]
+	fn registered_raw_mouse_device() -> Option<RAWINPUTDEVICE> {
+		let mut count = 0u32;
+		let stride = size_of::<RAWINPUTDEVICE>() as u32;
+		// SAFETY: querying device count with a null buffer only writes `count`.
+		let _ = unsafe { GetRegisteredRawInputDevices(None, &mut count, stride) };
+		if count == 0 {
+			return None;
+		}
+		let mut devices = vec![RAWINPUTDEVICE::default(); count as usize];
+		// SAFETY: `devices` has capacity for `count` `RAWINPUTDEVICE` entries.
+		let written =
+			unsafe { GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, stride) };
+		if written == u32::MAX {
+			return None;
+		}
+		devices.into_iter().take(written as usize).find(|device| {
+			device.usUsagePage == HID_USAGE_PAGE_GENERIC
+				&& device.usUsage == HID_USAGE_GENERIC_MOUSE
+		})
+	}
+
+	#[allow(unsafe_code)]
+	fn setup_raw_input() -> Option<(HWND, u32, Option<RAWINPUTDEVICE>)> {
+		// SAFETY: `None` requests the current executable's HMODULE.
+		let module = unsafe { GetModuleHandleW(None) }.ok()?;
+		let hinstance = HINSTANCE(module.0);
+		if !ensure_window_class(hinstance) {
+			return None;
+		}
+		// SAFETY: `WINDOW_CLASS` is registered above and `HWND_MESSAGE` creates a hidden
+		// message-only window owned by this worker thread.
+		let hwnd = unsafe {
+			CreateWindowExW(
+				WINDOW_EX_STYLE::default(),
+				WINDOW_CLASS,
+				w!(""),
+				WINDOW_STYLE::default(),
+				0,
+				0,
+				0,
+				0,
+				Some(HWND_MESSAGE),
+				None,
+				Some(hinstance),
+				None,
+			)
+		}
+		.ok()?;
+		let previous = registered_raw_mouse_device();
+		let device = RAWINPUTDEVICE {
+			usUsagePage: HID_USAGE_PAGE_GENERIC,
+			usUsage: HID_USAGE_GENERIC_MOUSE,
+			dwFlags: RIDEV_INPUTSINK,
+			hwndTarget: hwnd,
+		};
+		// SAFETY: `device` references the live message-only window created on this thread.
+		if unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
+			.is_err()
+		{
+			// SAFETY: cleans up the message-only window after failed registration.
+			let _ = unsafe { DestroyWindow(hwnd) };
+			return None;
+		}
+		// SAFETY: `GetCurrentThreadId` takes no parameters and returns this thread's Win32 ID.
+		let thread_id = unsafe { GetCurrentThreadId() };
+		Some((hwnd, thread_id, previous))
+	}
+
+	#[allow(unsafe_code)]
+	fn run_raw_input_loop(tracker: &mut MouseTracker, native: &NativeInput, stopped: &AtomicBool) {
+		let mut msg = MSG::default();
+		loop {
+			// SAFETY: `msg` is stack-allocated; `None` waits on this thread's message queue.
+			let status = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+			if status.0 <= 0 {
+				// `0` is `WM_QUIT`; `-1` indicates an OS error.
+				break;
+			}
+			if msg.message == WM_INPUT && !stopped.load(Ordering::Acquire) {
+				let hrawinput = HRAWINPUT(msg.lParam.0 as *mut _);
+				if let Some(button_flags) = read_raw_mouse_button_flags(hrawinput) {
+					tracker.handle_raw_flags(button_flags, modifiers_match, native);
+				}
+			}
+			// SAFETY: dispatches `WM_CLOSE` (which posts `WM_QUIT`) and lets `DefWindowProcW`
+			// release `WM_INPUT` handles cleanly.
+			unsafe {
+				DispatchMessageW(&msg);
+			}
+		}
+	}
+
+	#[allow(unsafe_code)]
+	fn read_raw_mouse_button_flags(hrawinput: HRAWINPUT) -> Option<u16> {
+		let mut raw = RAWINPUT::default();
+		let mut size = size_of::<RAWINPUT>() as u32;
+		// SAFETY: `raw` is a writable stack buffer of `size` bytes and `cbSizeHeader` matches
+		// `RAWINPUTHEADER`.
+		let read = unsafe {
+			GetRawInputData(
+				hrawinput,
+				RID_INPUT,
+				Some((&mut raw as *mut RAWINPUT).cast()),
+				&mut size,
+				size_of::<RAWINPUTHEADER>() as u32,
+			)
+		};
+		let min_mouse_size = size_of::<RAWINPUTHEADER>() + size_of::<RAWMOUSE>();
+		if read == u32::MAX || (read as usize) < min_mouse_size {
+			return None;
+		}
+		if raw.header.dwType != RIM_TYPEMOUSE.0 {
+			return None;
+		}
+		// SAFETY: `dwType == RIM_TYPEMOUSE.0` and `read >= min_mouse_size` guarantee the
+		// `mouse` union payload was populated by `GetRawInputData`.
+		Some(unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags })
+	}
+
+	#[allow(unsafe_code)]
+	fn teardown_raw_input(hwnd: HWND, previous: Option<RAWINPUTDEVICE>) {
+		// Only alter the process's mouse Raw Input registration if we still own it.
+		if registered_raw_mouse_device().is_some_and(|current| current.hwndTarget == hwnd) {
+			let restored = previous
+				.filter(|prev| {
+					prev.hwndTarget.0.is_null() || {
+						// SAFETY: validates that the previously registered target window is still live.
+						unsafe { IsWindow(Some(prev.hwndTarget)) }.as_bool()
+					}
+				})
+				.is_some_and(|prev| {
+					// SAFETY: restores the previously registered Raw Input mouse target.
+					unsafe { RegisterRawInputDevices(&[prev], size_of::<RAWINPUTDEVICE>() as u32) }
+						.is_ok()
+				});
+			if !restored {
+				let remove = RAWINPUTDEVICE {
+					usUsagePage: HID_USAGE_PAGE_GENERIC,
+					usUsage: HID_USAGE_GENERIC_MOUSE,
+					dwFlags: RIDEV_REMOVE,
+					hwndTarget: HWND::default(),
+				};
+				// SAFETY: `RIDEV_REMOVE` with null `hwndTarget` unregisters mouse Raw Input.
+				let _ = unsafe {
+					RegisterRawInputDevices(&[remove], size_of::<RAWINPUTDEVICE>() as u32)
+				};
+			}
+		}
+		// SAFETY: `hwnd` was created on this thread and has not been destroyed yet.
+		let _ = unsafe { DestroyWindow(hwnd) };
+	}
+
+	#[allow(unsafe_code)]
+	fn wake_raw_input_thread(raw_hwnd: isize, thread_id: u32) {
+		let hwnd = HWND(raw_hwnd as *mut _);
+		// SAFETY: `hwnd` remains alive until the worker thread exits its `GetMessageW` loop
+		// upon receiving `WM_CLOSE`/`WM_QUIT`, before `Drop` joins the thread.
+		if unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_err() {
+			// SAFETY: fallback wake directly targeting the live worker thread's message queue.
+			let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+		}
+	}
+
+	fn run_fallback_poll_loop(
+		tracker: &mut MouseTracker,
+		native: &NativeInput,
+		stopped: &AtomicBool,
+	) {
+		while !stopped.load(Ordering::Acquire) {
+			tracker.poll_once(key_down, modifiers_match, native);
+			std::thread::sleep(FALLBACK_PERIOD);
+		}
+	}
+
+	const fn button_raw_flags(button: VIRTUAL_KEY) -> (u16, u16) {
+		match button.0 {
+			x if x == VK_MBUTTON.0 => (
+				RI_MOUSE_MIDDLE_BUTTON_DOWN as u16,
+				RI_MOUSE_MIDDLE_BUTTON_UP as u16,
+			),
+			x if x == VK_XBUTTON1.0 => (RI_MOUSE_BUTTON_4_DOWN as u16, RI_MOUSE_BUTTON_4_UP as u16),
+			x if x == VK_XBUTTON2.0 => (RI_MOUSE_BUTTON_5_DOWN as u16, RI_MOUSE_BUTTON_5_UP as u16),
+			_ => (0, 0),
 		}
 	}
 
@@ -1020,6 +1388,138 @@ mod mouse {
 	fn key_down(key: VIRTUAL_KEY) -> bool {
 		// SAFETY: GetAsyncKeyState only reads global input state for a virtual-key code.
 		unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+		use crate::hotkeys::NativeState;
+		use std::sync::{
+			Mutex,
+			atomic::{AtomicUsize, Ordering},
+		};
+		use std::time::Instant;
+
+		fn test_native() -> (Arc<NativeInput>, Arc<AtomicUsize>) {
+			let wakes = Arc::new(AtomicUsize::new(0));
+			let counter = wakes.clone();
+			let native = Arc::new(NativeInput {
+				state: Mutex::new(NativeState::default()),
+				wake: Arc::new(move || {
+					counter.fetch_add(1, Ordering::Relaxed);
+				}),
+			});
+			(native, wakes)
+		}
+
+		#[test]
+		fn raw_flags_drive_ptt_and_toggle_groups_without_movement_wakes() {
+			let (native, wakes) = test_native();
+			let mut tracker = MouseTracker::new(
+				vec![
+					(KeybindAction::PushToTalk, VK_XBUTTON1, 0),
+					(KeybindAction::ToggleMute, VK_XBUTTON2, 0),
+					(KeybindAction::ToggleMute, VK_XBUTTON2, SHIFT),
+				],
+				vec![(KeybindAction::ToggleMute, VK_XBUTTON2)],
+			);
+
+			// Mouse motion (button_flags == 0) and unwatched middle button produce zero wakes.
+			tracker.handle_raw_flags(0, |_| true, &native);
+			tracker.handle_raw_flags(RI_MOUSE_MIDDLE_BUTTON_DOWN as u16, |_| true, &native);
+			assert_eq!(wakes.load(Ordering::Relaxed), 0);
+			assert!(!native.push_down(KeybindAction::PushToTalk));
+
+			// XButton1 press activates PTT; release clears it.
+			tracker.handle_raw_flags(RI_MOUSE_BUTTON_4_DOWN as u16, |_| true, &native);
+			assert!(native.push_down(KeybindAction::PushToTalk));
+			tracker.handle_raw_flags(RI_MOUSE_BUTTON_4_UP as u16, |_| true, &native);
+			assert!(!native.push_down(KeybindAction::PushToTalk));
+
+			// XButton2 with Shift matches both modifier variants but folds into one toggle.
+			tracker.handle_raw_flags(RI_MOUSE_BUTTON_5_DOWN as u16, |_| true, &native);
+			assert_eq!(native.take_toggles(), 1);
+			tracker.handle_raw_flags(RI_MOUSE_BUTTON_5_UP as u16, |_| true, &native);
+			assert_eq!(native.take_toggles(), 0);
+
+			// Coalesced down+up in a single packet still triggers toggle and releases cleanly.
+			tracker.handle_raw_flags(
+				(RI_MOUSE_BUTTON_5_DOWN | RI_MOUSE_BUTTON_5_UP) as u16,
+				|_| true,
+				&native,
+			);
+			assert_eq!(native.take_toggles(), 1);
+			// Second press still triggers because the up phase cleared `held_toggles`.
+			tracker.handle_raw_flags(RI_MOUSE_BUTTON_5_DOWN as u16, |_| true, &native);
+			assert_eq!(native.take_toggles(), 1);
+		}
+
+		#[test]
+		fn raw_flags_respect_modifiers_on_press_and_always_release_on_up() {
+			let (native, _) = test_native();
+			let mut tracker = MouseTracker::new(
+				vec![(KeybindAction::PushToTalk, VK_XBUTTON1, CTRL)],
+				Vec::new(),
+			);
+
+			// Pressing without Ctrl must not activate Ctrl+XButton1.
+			tracker.handle_raw_flags(RI_MOUSE_BUTTON_4_DOWN as u16, |_| false, &native);
+			assert!(!native.push_down(KeybindAction::PushToTalk));
+
+			// Pressing with Ctrl activates PTT.
+			tracker.handle_raw_flags(RI_MOUSE_BUTTON_4_DOWN as u16, |m| m == CTRL, &native);
+			assert!(native.push_down(KeybindAction::PushToTalk));
+
+			// Releasing XButton1 must release PTT even if Ctrl was already released beforehand.
+			tracker.handle_raw_flags(RI_MOUSE_BUTTON_4_UP as u16, |_| false, &native);
+			assert!(!native.push_down(KeybindAction::PushToTalk));
+		}
+
+		#[test]
+		fn fallback_poll_once_reuses_buffers_and_tracks_transitions() {
+			let (native, _) = test_native();
+			let mut tracker =
+				MouseTracker::new(vec![(KeybindAction::PushToMute, VK_MBUTTON, 0)], Vec::new());
+			let held_cap = tracker.held.capacity();
+			let next_cap = tracker.next.capacity();
+
+			tracker.poll_once(|vk| vk == VK_MBUTTON, |_| true, &native);
+			assert!(native.push_down(KeybindAction::PushToMute));
+			tracker.poll_once(|_| false, |_| true, &native);
+			assert!(!native.push_down(KeybindAction::PushToMute));
+
+			assert_eq!(tracker.held.capacity(), held_cap);
+			assert_eq!(tracker.next.capacity(), next_cap);
+		}
+
+		#[test]
+		fn raw_input_listener_registers_and_shuts_down_promptly() {
+			let (native, _) = test_native();
+			let bindings = vec![(KeybindAction::PushToTalk, KeyChord::new("MouseExtra1", 0))];
+			let poller = Poller::start(&bindings, native).expect("mouse listener starts");
+			assert!(
+				poller.uses_raw_input(),
+				"Windows mouse keybinds should use event-driven Raw Input"
+			);
+			assert!(poller.registers(KeybindAction::PushToTalk, &KeyChord::new("MouseExtra1", 0)));
+			let registered = registered_raw_mouse_device()
+				.expect("mouse Raw Input device should be registered while listener is active");
+			assert!(registered.dwFlags.contains(RIDEV_INPUTSINK));
+			assert_eq!(registered.usUsagePage, HID_USAGE_PAGE_GENERIC);
+			assert_eq!(registered.usUsage, HID_USAGE_GENERIC_MOUSE);
+			let listener_hwnd = registered.hwndTarget;
+			let started_drop = Instant::now();
+			drop(poller);
+			assert!(
+				started_drop.elapsed() < Duration::from_secs(2),
+				"WM_CLOSE shutdown must wake GetMessageW immediately"
+			);
+			// Listener must unregister its own HWND on drop so no stale target remains.
+			assert!(
+				registered_raw_mouse_device()
+					.is_none_or(|current| current.hwndTarget != listener_hwnd)
+			);
+		}
 	}
 }
 

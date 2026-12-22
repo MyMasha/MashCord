@@ -145,12 +145,16 @@ impl State {
 					&& rows.iter().map(Member::bytes).sum::<usize>() <= MAX_BYTES =>
 			{
 				if request.slot == 1 {
+					let mut author_changed = false;
 					for member in &rows {
-						self.timeline.apply_author_membership(
+						author_changed |= self.timeline.apply_author_membership(
 							member.user.id,
 							&member.roles,
 							member.nick.as_deref(),
 						);
+					}
+					if author_changed {
+						self.bump_timeline_revision();
 					}
 				}
 				self.member_search[request.slot].rows = rows;

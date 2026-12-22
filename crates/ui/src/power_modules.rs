@@ -9,13 +9,52 @@ const KEY: &str = "power-modules-config";
 static DEFAULT_CONFIG: LazyLock<Arc<PowerModulesConfig>> =
 	LazyLock::new(|| Arc::new(PowerModulesConfig::default()));
 
+thread_local! {
+	static CONFIG_CACHE: std::cell::RefCell<Option<(egui::Context, Arc<PowerModulesConfig>)>> =
+		const { std::cell::RefCell::new(None) };
+	static TWEAKS_CACHE: std::cell::RefCell<
+		Option<(
+			egui::Context,
+			Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>,
+		)>,
+	> = const { std::cell::RefCell::new(None) };
+}
+
 /// Publishes this frame's active [`PowerModulesConfig`] into `ctx` for fast widget reads.
 pub(crate) fn publish(ctx: &egui::Context, config: &Arc<PowerModulesConfig>) {
-	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(KEY), config.clone()));
+	let key = egui::Id::unique(KEY);
+	let unchanged = CONFIG_CACHE.with(|cache| {
+		let mut cache = cache.borrow_mut();
+		if let Some((cached_ctx, cached_cfg)) = &*cache
+			&& cached_ctx == ctx
+			&& Arc::ptr_eq(cached_cfg, config)
+		{
+			return true;
+		}
+		*cache = Some((ctx.clone(), config.clone()));
+		false
+	});
+	if !unchanged {
+		let ctx_unchanged = ctx.data(|data| {
+			data.get_temp::<Arc<PowerModulesConfig>>(key)
+				.is_some_and(|existing| Arc::ptr_eq(&existing, config))
+		});
+		if !ctx_unchanged {
+			ctx.data_mut(|data| data.insert_temp(key, config.clone()));
+		}
+	}
 }
 
 /// Fast per-frame check for whether a native module is currently switched on.
 pub fn enabled(ctx: &egui::Context, id: PowerModuleId) -> bool {
+	if let Some(value) = CONFIG_CACHE.with(|cache| {
+		cache
+			.borrow()
+			.as_ref()
+			.and_then(|(cached_ctx, cfg)| (cached_ctx == ctx).then(|| cfg.is_enabled(id)))
+	}) {
+		return value;
+	}
 	ctx.data(|data| {
 		data.get_temp::<Arc<PowerModulesConfig>>(egui::Id::unique(KEY))
 			.map_or_else(|| id.default_enabled(), |cfg| cfg.is_enabled(id))
@@ -24,6 +63,14 @@ pub fn enabled(ctx: &egui::Context, id: PowerModuleId) -> bool {
 
 /// Returns the active frame's [`PowerModulesConfig`] (or the shared default if not yet published).
 pub fn config(ctx: &egui::Context) -> Arc<PowerModulesConfig> {
+	if let Some(cfg) = CONFIG_CACHE.with(|cache| {
+		cache
+			.borrow()
+			.as_ref()
+			.and_then(|(cached_ctx, cfg)| (cached_ctx == ctx).then(|| Arc::clone(cfg)))
+	}) {
+		return cfg;
+	}
 	ctx.data(|data| {
 		data.get_temp::<Arc<PowerModulesConfig>>(egui::Id::unique(KEY))
 			.unwrap_or_else(|| DEFAULT_CONFIG.clone())
@@ -70,23 +117,44 @@ pub(crate) fn publish_tweaks(
 	tweaks: &Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>,
 ) {
 	let key = egui::Id::unique(TWEAKS_KEY);
-	let unchanged = ctx.data(|data| {
-		data.get_temp::<Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>>(key)
-			.is_some_and(|existing| Arc::ptr_eq(&existing, tweaks))
+	let unchanged = TWEAKS_CACHE.with(|cache| {
+		let mut cache = cache.borrow_mut();
+		if let Some((cached_ctx, cached_tweaks)) = &*cache
+			&& cached_ctx == ctx
+			&& Arc::ptr_eq(cached_tweaks, tweaks)
+		{
+			return true;
+		}
+		*cache = Some((ctx.clone(), tweaks.clone()));
+		false
 	});
 	if !unchanged {
-		ctx.data_mut(|data| data.insert_temp(key, tweaks.clone()));
+		let ctx_unchanged = ctx.data(|data| {
+			data.get_temp::<Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>>(key)
+				.is_some_and(|existing| Arc::ptr_eq(&existing, tweaks))
+		});
+		if !ctx_unchanged {
+			ctx.data_mut(|data| data.insert_temp(key, tweaks.clone()));
+		}
 	}
 }
 
 /// Whether an enabled plugin or native module toggle switched `tweak` on.
 pub(crate) fn tweak_on(ctx: &egui::Context, tweak: extensions::InterfaceTweak) -> bool {
-	let plugin_on = ctx.data(|data| {
-		data.get_temp::<Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>>(
-			egui::Id::unique(TWEAKS_KEY),
-		)
-		.is_some_and(|tweaks| !tweaks.is_empty() && tweaks.contains(&tweak))
-	});
+	let plugin_on = if let Some(on) = TWEAKS_CACHE.with(|cache| {
+		cache.borrow().as_ref().and_then(|(cached_ctx, tweaks)| {
+			(cached_ctx == ctx).then(|| !tweaks.is_empty() && tweaks.contains(&tweak))
+		})
+	}) {
+		on
+	} else {
+		ctx.data(|data| {
+			data.get_temp::<Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>>(
+				egui::Id::unique(TWEAKS_KEY),
+			)
+			.is_some_and(|tweaks| !tweaks.is_empty() && tweaks.contains(&tweak))
+		})
+	};
 	plugin_on || native_module_for_tweak(tweak).is_some_and(|module| enabled(ctx, module))
 }
 

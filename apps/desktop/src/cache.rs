@@ -112,6 +112,9 @@ pub enum Operation {
 	LoadBookmarks,
 	UpsertBookmark(model::MessageBookmark),
 	RemoveBookmark(Id),
+	SaveWorkspaceSnapshot(Box<local_store::WorkspaceSnapshot>),
+	LoadWorkspaceSnapshot,
+	Flush(mpsc::SyncSender<()>),
 	ClearHistory,
 	Forget,
 }
@@ -135,6 +138,13 @@ pub enum Outcome {
 	GifFavorites(Vec<model::Gif>),
 	MessageLogs(Result<Vec<model::LoggedMessageEntry>, StoreError>),
 	Bookmarks(Result<Vec<model::MessageBookmark>, StoreError>),
+	WorkspaceSnapshotSaved(Result<(), StoreError>),
+	WorkspaceSnapshot {
+		account: Id,
+		snapshot: Result<Option<local_store::WorkspaceSnapshot>, StoreError>,
+		last_channel_messages: Vec<Message>,
+		last_channel_history_start: bool,
+	},
 	ChannelPreferences(Result<model::ChannelPreferences, StoreError>),
 	ChannelPreferencesSaved(Result<(), StoreError>),
 	AccountPresences(Result<std::collections::BTreeMap<model::Id, model::OwnPresence>, StoreError>),
@@ -235,6 +245,28 @@ impl HistoryClears {
 	}
 }
 impl Cache {
+	/// Waits up to `timeout` for all previously queued cache operations to finish committing.
+	pub fn flush(&self, timeout: std::time::Duration) -> bool {
+		// Drain pending outcomes first so the worker cannot block trying to publish into `receive`.
+		while self.receive.try_recv().is_ok() {}
+		let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+		if !self.queue(0, Id(0), Operation::Flush(ack_tx)) {
+			return false;
+		}
+		let deadline = std::time::Instant::now() + timeout;
+		loop {
+			while self.receive.try_recv().is_ok() {}
+			let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+			if remaining.is_zero() {
+				return ack_rx.try_recv().is_ok();
+			}
+			match ack_rx.recv_timeout(remaining.min(std::time::Duration::from_millis(20))) {
+				Ok(()) => return true,
+				Err(mpsc::RecvTimeoutError::Timeout) => {}
+				Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+			}
+		}
+	}
 	pub fn delete_messages(&self, generation: u64, account: Id, channel: Id, ids: Vec<Id>) -> bool {
 		let blocked = !self.history.allows(self.history.epoch());
 		self.history.invalidate();
@@ -333,6 +365,12 @@ impl Cache {
 				}
 				account.heap_bytes()
 			}
+			Operation::SaveWorkspaceSnapshot(snapshot) => {
+				if !snapshot.is_valid() {
+					return false;
+				}
+				local_store::MAX_WORKSPACE_SNAPSHOT_BYTES
+			}
 			_ => 0,
 		};
 		let ids = match &operation {
@@ -391,6 +429,11 @@ impl Cache {
 					store = LocalStore::open_default();
 					opened = std::time::Instant::now();
 				}
+				if let Operation::Flush(ack) = operation {
+					drop(reservation);
+					let _ = ack.try_send(());
+					continue;
+				}
 				let outcome = execute(&mut store, &worker_history, account, epoch, operation);
 				drop(reservation);
 				let bytes = match &outcome {
@@ -414,6 +457,15 @@ impl Cache {
 						.iter()
 						.map(model::MessageBookmark::bytes)
 						.sum::<usize>(),
+					Outcome::WorkspaceSnapshot {
+						snapshot,
+						last_channel_messages,
+						..
+					} => {
+						usize::from(snapshot.as_ref().is_ok_and(Option::is_some))
+							* local_store::MAX_WORKSPACE_SNAPSHOT_BYTES
+							+ message_bytes(last_channel_messages)
+					}
 					Outcome::Accounts { roster, pruned } => {
 						roster.as_ref().map_or(0, |accounts| {
 							accounts
@@ -598,6 +650,46 @@ fn execute(
 				Err(error) => Err(*error),
 			});
 		}
+		Operation::SaveWorkspaceSnapshot(snapshot) => {
+			return Outcome::WorkspaceSnapshotSaved(match store {
+				Ok(store) => store.save_workspace_snapshot(account, snapshot),
+				Err(error) => Err(*error),
+			});
+		}
+		Operation::LoadWorkspaceSnapshot => {
+			let (snapshot, last_channel_messages, last_channel_history_start) = match store {
+				Ok(store) => match store.load_workspace_snapshot(account) {
+					Ok(Some(snap)) => {
+						let (messages, start) = match snap.last_selected_channel {
+							Some(channel) => match store.load_channel(account, channel) {
+								Ok(messages) => {
+									let start = store
+										.history_start(account, channel, &messages)
+										.unwrap_or(false);
+									(messages, start)
+								}
+								Err(_) => (Vec::new(), false),
+							},
+							None => (Vec::new(), false),
+						};
+						(Ok(Some(snap)), messages, start)
+					}
+					Ok(None) => (Ok(None), Vec::new(), false),
+					Err(error) => (Err(error), Vec::new(), false),
+				},
+				Err(error) => (Err(*error), Vec::new(), false),
+			};
+			return Outcome::WorkspaceSnapshot {
+				account,
+				snapshot,
+				last_channel_messages,
+				last_channel_history_start,
+			};
+		}
+		Operation::Flush(ack) => {
+			let _ = ack.try_send(());
+			return Outcome::Saved;
+		}
 		_ => {}
 	}
 	if matches!(
@@ -670,7 +762,10 @@ fn execute(
 		| Operation::LoadMinimizeToTray
 		| Operation::SaveMinimizeToTray(_)
 		| Operation::LoadAccountPresences
-		| Operation::SaveAccountPresence(_) => unreachable!(),
+		| Operation::SaveAccountPresence(_)
+		| Operation::SaveWorkspaceSnapshot(_)
+		| Operation::LoadWorkspaceSnapshot
+		| Operation::Flush(_) => unreachable!(),
 	};
 	let result = match store {
 		Ok(store) => match operation {
@@ -693,7 +788,10 @@ fn execute(
 			| Operation::LoadMinimizeToTray
 			| Operation::SaveMinimizeToTray(_)
 			| Operation::LoadAccountPresences
-			| Operation::SaveAccountPresence(_) => {
+			| Operation::SaveAccountPresence(_)
+			| Operation::SaveWorkspaceSnapshot(_)
+			| Operation::LoadWorkspaceSnapshot
+			| Operation::Flush(_) => {
 				unreachable!()
 			}
 			Operation::LoadAppearance => store

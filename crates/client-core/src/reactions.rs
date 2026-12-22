@@ -246,12 +246,14 @@ impl State {
 			self.reactions.preview = Some(preview);
 		}
 		self.revision += 1;
+		self.bump_timeline_revision();
 		Ok(())
 	}
 	pub fn refresh_reactions(&mut self, message: Id) {
 		if self.queue_reaction_read(message) {
 			let _ = self.timeline.set_reactions(message, None);
 			self.revision += 1;
+			self.bump_timeline_revision();
 		}
 	}
 	pub(super) fn queue_reaction_read(&mut self, message: Id) -> bool {
@@ -387,6 +389,7 @@ impl State {
 		self.reactions.cancel_read();
 		self.reactions.preview = Some((message, before, after));
 		self.revision += 1;
+		self.bump_timeline_revision();
 		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
 		let request = self.reactions.sequence;
 		self.reactions.writing = Some((message, request));
@@ -466,6 +469,7 @@ impl State {
 						{
 							self.reactions.preview = None;
 						}
+						self.bump_timeline_revision();
 					}
 					Ok(_) => {} // A newer invalidation schedules one fresh read, never an old snapshot.
 					Err(failure) => {
@@ -477,6 +481,7 @@ impl State {
 							&& let Some((_, _, after)) = self.reactions.preview.take()
 						{
 							self.timeline.set_reactions(message, Some(after))?;
+							self.bump_timeline_revision();
 						}
 						self.reactions.dirty.remove(&message); // No retry storm on a rejected read.
 						self.status = if self
@@ -531,6 +536,7 @@ impl State {
 							self.timeline.set_reactions(message, Some(before))?;
 						}
 						self.revision += 1;
+						self.bump_timeline_revision();
 						self.status = failure.label();
 						if failure.ends_session() {
 							self.fail(failure);

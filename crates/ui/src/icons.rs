@@ -398,11 +398,13 @@ fn decoded() -> egui::ColorImage {
 	egui::ColorImage::from_rgba_unmultiplied(size, &image)
 }
 
-/// Upload the atlas for `ctx` during application creation, outside the render callback.
+/// Upload all 4 icon atlas layers from one single decode during startup, avoiding first-frame
+/// PNG re-decode hitches on 1.0x DPI displays.
 pub fn install(ctx: &egui::Context) {
 	let source = decoded();
-	let _ = layer_id_with_source(ctx, 64, Some(&source));
-	let _ = layer_id_with_source(ctx, 32, Some(&source));
+	for &cell in &LAYER_CELLS {
+		let _ = layer_id_with_source(ctx, cell, Some(&source));
+	}
 }
 
 #[derive(Clone, Default)]
@@ -416,7 +418,26 @@ struct AtlasIds {
 	rows: f32,
 }
 
+thread_local! {
+	static ATLAS_IDS_CACHE: std::cell::RefCell<Option<(egui::Context, AtlasIds)>> =
+		const { std::cell::RefCell::new(None) };
+}
+
 fn layer_id(ctx: &egui::Context, cell: u32) -> (egui::TextureId, f32) {
+	if let Some(hit) = ATLAS_IDS_CACHE.with(|cache| {
+		cache.borrow().as_ref().and_then(|(cached_ctx, ids)| {
+			if cached_ctx == ctx {
+				ids.cells
+					.iter()
+					.find_map(|(stored, id)| (*stored == cell).then_some((*id)?))
+					.map(|id| (id, ids.rows))
+			} else {
+				None
+			}
+		})
+	}) {
+		return hit;
+	}
 	layer_id_with_source(ctx, cell, None)
 }
 
@@ -429,6 +450,7 @@ fn layer_id_with_source(
 	if let Some(ids) = ctx.data(|data| data.get_temp::<AtlasIds>(ids_key))
 		&& let Some((_, Some(texture_id))) = ids.cells.iter().find(|(stored, _)| *stored == cell)
 	{
+		ATLAS_IDS_CACHE.with(|cache| *cache.borrow_mut() = Some((ctx.clone(), ids)));
 		return (*texture_id, ids.rows);
 	}
 	let handles_key = egui::Id::unique(TEXTURE_KEY);
@@ -455,6 +477,7 @@ fn layer_id_with_source(
 	);
 	let texture = ctx.load_texture("Phosphor Icons 2.1.1", image, egui::TextureOptions::LINEAR);
 	let texture_id = texture.id();
+	let mut updated_ids = AtlasIds::default();
 	ctx.data_mut(|data| {
 		let mut layers = data
 			.get_temp::<AtlasLayers>(handles_key)
@@ -469,9 +492,11 @@ fn layer_id_with_source(
 		for (slot, (stored, handle)) in ids.cells.iter_mut().zip(layers.cells.iter()) {
 			*slot = (*stored, Some(handle.id()));
 		}
+		updated_ids = ids;
 		data.insert_temp(handles_key, layers);
 		data.insert_temp(ids_key, ids);
 	});
+	ATLAS_IDS_CACHE.with(|cache| *cache.borrow_mut() = Some((ctx.clone(), updated_ids)));
 	(texture_id, rows)
 }
 

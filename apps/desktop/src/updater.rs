@@ -350,9 +350,9 @@ impl Updater {
 		if let Some(log) = self.log.take() {
 			view.log = log;
 		}
-		if self.job.is_some() {
+		if self.job.as_ref().is_some_and(|job| job.total > 0) {
 			ctx.request_repaint_after(Duration::from_millis(200));
-		} else if self.staged.is_none() {
+		} else if self.job.is_none() && self.staged.is_none() {
 			ctx.request_repaint_after(
 				self.next_check
 					.saturating_duration_since(Instant::now())

@@ -53,6 +53,39 @@ pub(crate) fn voice_video_visibility(
 	})
 }
 
+/// Computes `(active, target_viewport)` for voice UI repaints (speaking rings, latency ticks,
+/// and periodic heartbeats). Returns `active == false` whenever both root and any open pop-out
+/// viewport are unfocused, minimized, or occluded behind a fullscreen app/game.
+pub(crate) fn voice_viewport_active(
+	ctx: &egui::Context,
+	popout_open: bool,
+) -> (bool, egui::ViewportId) {
+	let popout_id = voice_popout_viewport_id();
+	ctx.input(|input| {
+		let root_active = input.focused
+			&& input.viewport().minimized != Some(true)
+			&& input.viewport().occluded != Some(true);
+		if !popout_open {
+			return (root_active, egui::ViewportId::ROOT);
+		}
+		match input.raw.viewports.get(&popout_id) {
+			Some(popout) => {
+				let popout_active = popout.focused == Some(true)
+					&& popout.minimized != Some(true)
+					&& popout.occluded != Some(true);
+				if popout_active {
+					(true, popout_id)
+				} else if root_active {
+					(true, egui::ViewportId::ROOT)
+				} else {
+					(false, popout_id)
+				}
+			}
+			None => (root_active, egui::ViewportId::ROOT),
+		}
+	})
+}
+
 /// Latest stream picture and whether the UI still has to upload it.
 type Slot = Option<(platform::video::Picture, bool)>;
 

@@ -216,7 +216,11 @@ impl VideoUi {
 		let image = std::sync::Arc::clone(frame);
 		let texture = match &mut self.managed {
 			Some(texture) => {
-				texture.set(image, egui::TextureOptions::LINEAR);
+				if texture.resolution() == [width, height] {
+					texture.set_partial([0, 0], image, egui::TextureOptions::LINEAR);
+				} else {
+					texture.set(image, egui::TextureOptions::LINEAR);
+				}
 				texture
 			}
 			None => self.managed.insert(ctx.load_texture(
@@ -455,9 +459,22 @@ impl VideoUi {
 		let white = egui::Color32::WHITE;
 		let show_center = match state {
 			VideoState::Loading => {
-				ui.put(
-					egui::Rect::from_center_size(center, egui::Vec2::splat(36.0)),
-					egui::Spinner::new().size(36.0).color(white),
+				let radius = 28.0;
+				painter.circle_filled(
+					center,
+					radius,
+					egui::Color32::from_rgba_unmultiplied(0, 0, 0, 160),
+				);
+				painter.circle_stroke(
+					center,
+					radius,
+					egui::Stroke::new(1.5, egui::Color32::from_white_alpha(60)),
+				);
+				crate::icons::paint(
+					&painter,
+					crate::icons::Icon::Reload,
+					egui::Rect::from_center_size(center, egui::Vec2::splat(22.0)),
+					white.gamma_multiply(0.85),
 				);
 				false
 			}

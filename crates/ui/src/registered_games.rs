@@ -300,19 +300,7 @@ impl MessagingUi {
 		ui.add_space(4.0);
 		match &self.running_processes {
 			None => {
-				// As many rows as fill the list once it scrolls, glyph centred like the real one.
-				crate::skeleton::rows(
-					ui,
-					&tr("settings-activity-reading-programs"),
-					crate::skeleton::Row {
-						height: PROCESS_ROW,
-						avatar: 18.0,
-						square: true,
-						lines: 2,
-						inset: 9.0,
-					},
-					(PICKER_HEIGHT / PROCESS_ROW) as usize,
-				);
+				design::hint(ui, "settings-activity-reading-programs");
 			}
 			Some(paths) => {
 				let query = picker.query.trim().to_lowercase();

@@ -542,10 +542,22 @@ pub fn cached_pronouns(state: &State, guild: Option<Id>, user: Id) -> Option<Str
 
 /// Paints a subtle 3-dot typing indicator inside `rect` for a sidebar channel row.
 pub fn paint_channel_typing_dots(ui: &mut Ui, rect: egui::Rect, color: Color32) {
+	paint_channel_typing_dots_until(ui, rect, color, None);
+}
+
+/// Paints a subtle 3-dot typing indicator inside `rect`, sleeping until `expiry` when static
+/// and pausing completely when unfocused, minimized, or occluded.
+pub fn paint_channel_typing_dots_until(
+	ui: &mut Ui,
+	rect: egui::Rect,
+	color: Color32,
+	expiry: Option<std::time::Duration>,
+) {
 	if !ui.is_rect_visible(rect) {
 		return;
 	}
-	let animate = ui.input(|input| input.focused)
+	let active = design::viewport_active(ui.ctx());
+	let animate = active
 		&& !crate::power_modules::tweak_on(
 			ui.ctx(),
 			extensions::InterfaceTweak::StaticTypingIndicator,
@@ -569,12 +581,13 @@ pub fn paint_channel_typing_dots(ui: &mut Ui, rect: egui::Rect, color: Color32) 
 			color.gamma_multiply(0.35 + 0.65 * pulse),
 		);
 	}
-	ui.ctx()
-		.request_repaint_after(std::time::Duration::from_millis(if animate {
-			80
-		} else {
-			1000
-		}));
+	if animate {
+		ui.ctx()
+			.request_repaint_after(std::time::Duration::from_millis(80));
+	} else if active {
+		ui.ctx()
+			.request_repaint_after(expiry.unwrap_or(std::time::Duration::from_secs(10)));
+	}
 }
 
 /// Computes online, total, and in-voice counts for the active member list pane.

@@ -490,13 +490,14 @@ pub(super) fn stream_video_packet(
 	}
 	Some((rtp, changed))
 }
-/// Bind every video SSRC of a client announcement (opcode 12) to its user; zero clears them.
-pub(super) fn announce_video(
-	receivers: &mut Receivers,
-	decoder: &DecoderQueue,
-	user: u64,
-	data: &Value,
-) -> Result<(), &'static str> {
+struct ParsedVideoAnnouncement {
+	primary: Option<u32>,
+	has_streams: bool,
+	sources: Vec<(u32, Option<u32>)>,
+}
+
+/// Parses and validates an opcode 12 video announcement without side effects.
+fn parse_video_announcement(data: &Value) -> Result<ParsedVideoAnnouncement, &'static str> {
 	let ssrc = |value: &Value| value.as_u64().and_then(|v| u32::try_from(v).ok());
 	let streams = data
 		.get("streams")
@@ -517,14 +518,29 @@ pub(super) fn announce_video(
 			sources.push((value, ssrc(&stream["rtx_ssrc"])));
 		}
 	}
-	if streams.is_some() {
+	Ok(ParsedVideoAnnouncement {
+		primary,
+		has_streams: streams.is_some(),
+		sources,
+	})
+}
+
+/// Bind every video SSRC of a client announcement (opcode 12) to its user; zero clears them.
+pub(super) fn announce_video(
+	receivers: &mut Receivers,
+	decoder: &DecoderQueue,
+	user: u64,
+	data: &Value,
+) -> Result<(), &'static str> {
+	let parsed = parse_video_announcement(data)?;
+	if parsed.has_streams {
 		// A present list is the current snapshot; absent lists are partial updates.
-		let keep: Vec<_> = sources.iter().map(|(ssrc, _)| *ssrc).collect();
+		let keep: Vec<_> = parsed.sources.iter().map(|(ssrc, _)| *ssrc).collect();
 		receivers.retain_user_sources(user, &keep);
-	} else if primary == Some(0) {
+	} else if parsed.primary == Some(0) {
 		receivers.remove(user);
 	}
-	for (ssrc, rtx) in sources {
+	for (ssrc, rtx) in parsed.sources {
 		receivers.announce(user, ssrc)?;
 		if let Some(rtx) = rtx {
 			receivers.announce_rtx(ssrc, rtx)?;
@@ -624,10 +640,10 @@ async fn run_inner(
 	local_test: bool,
 ) -> Result<(), &'static str> {
 	let video_capable = camera.is_some() || remote_video.is_some();
-	let (decoder, lost) = match remote_video.map(spawn_decoder).transpose()? {
-		Some((decoder, lost)) => (Some(decoder), Some(lost)),
-		None => (None, None),
-	};
+	// Lazily spawn the `remote-video` decoder thread on the first active video SSRC announcement
+	// so 100% audio-only calls incur zero decoder thread or video-bookkeeping overhead.
+	let mut decoder: Option<DecoderQueue> = None;
+	let mut lost: Option<crate::video_receive::Lost> = None;
 	let mut receivers = Receivers::default();
 	let mut watch = VideoWatch::new();
 	let mut metrics = crate::diagnostics::Metrics::new(crate::diagnostics::Scope::Transport);
@@ -982,47 +998,63 @@ async fn run_inner(
 					if let Some(frame)=frame {drops = u64::from(playback.try_send(frame).is_err());}
 					if !heard && remote_audio {heard=true;emit(Status::RemoteAudio).map_err(|_|"Call interface closed")?;}
 				} else {mixer.clear();if let Some(aux)=&stream_audio {let _=stream_playout.next(aux,0,false,false);}}
-				if enabled && let Some(decoder)=&decoder {
-					receive_video(&mut receivers,decoder,&mut dave,&mut metrics,None,now_std)?;
-				}
-				if enabled && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
-					for (header,body) in receivers.nacks(ssrc,now_std) {
-						crypto.seal_rtcp_into(&header,&body,&mut wire_buf)?;
-						udp_failures.send(socket,&wire_buf,"Voice NACK send failed")?;
-						metrics.video(Video::NacksSent,1);
+				if receivers.sources().next().is_some() {
+					if enabled && let Some(decoder) = &decoder {
+						receive_video(&mut receivers, decoder, &mut dave, &mut metrics, None, now_std)?;
 					}
-					if decoder.is_some() && now>=next_receive_report {
-						receive_reports.retain(|source| receivers.has_source(source));
-						let (header,body)=receive_reports.report(ssrc,now_std);
-						crypto.seal_rtcp_into(&header,&body,&mut wire_buf)?;
-						udp_failures.send(socket,&wire_buf,"Voice reception report failed")?;
-						metrics.video(Video::ReceiverReportsSent,1);
-						next_receive_report=now+Duration::from_secs(1);
-					}
-					if decoder.is_some() && now>=next_transport_feedback {
-						// Bound feedback rate, datagram size and work per tick.
-						for _ in 0..2 {
-							let Some(report)=transport_feedback.report(ssrc,now_std) else {break;};
-							crypto.seal_rtcp_into(&report.header,&report.body,&mut wire_buf)?;
-							udp_failures.send(socket,&wire_buf,"Voice transport feedback failed")?;
-							metrics.video(Video::TwccSent,1);
-							metrics.video(Video::TwccReported,report.received);
-							metrics.video(Video::TwccMissing,report.missing);
+					if enabled && let Some(crypto) = encryption.as_mut() && let Some(socket) = &udp {
+						for (header, body) in receivers.nacks(ssrc, now_std) {
+							crypto.seal_rtcp_into(&header, &body, &mut wire_buf)?;
+							udp_failures.send(socket, &wire_buf, "Voice NACK send failed")?;
+							metrics.video(Video::NacksSent, 1);
 						}
-						metrics.video(Video::TwccDiscarded,transport_feedback.take_discarded());
-						next_transport_feedback=now+crate::transport_feedback::FEEDBACK_INTERVAL;
+						if decoder.is_some() && now >= next_receive_report {
+							receive_reports.retain(|source| receivers.has_source(source));
+							let (header, body) = receive_reports.report(ssrc, now_std);
+							crypto.seal_rtcp_into(&header, &body, &mut wire_buf)?;
+							udp_failures.send(socket, &wire_buf, "Voice reception report failed")?;
+							metrics.video(Video::ReceiverReportsSent, 1);
+							next_receive_report = now + Duration::from_secs(1);
+						}
+						if decoder.is_some() && now >= next_transport_feedback {
+							// Bound feedback rate, datagram size and work per tick.
+							for _ in 0..2 {
+								let Some(report) = transport_feedback.report(ssrc, now_std) else {
+									break;
+								};
+								crypto.seal_rtcp_into(&report.header, &report.body, &mut wire_buf)?;
+								udp_failures.send(
+									socket,
+									&wire_buf,
+									"Voice transport feedback failed",
+								)?;
+								metrics.video(Video::TwccSent, 1);
+								metrics.video(Video::TwccReported, report.received);
+								metrics.video(Video::TwccMissing, report.missing);
+							}
+							metrics.video(
+								Video::TwccDiscarded,
+								transport_feedback.take_discarded(),
+							);
+							next_transport_feedback =
+								now + crate::transport_feedback::FEEDBACK_INTERVAL;
+						}
 					}
-				}
-				watch.tick(&mut metrics,&mut receivers,decoder.as_ref(),now);
-				// Lost or stalled pictures stay frozen until the sender refreshes; ask twice a second at most.
-				if enabled && let Some(lost)=&lost && let Some(crypto)=encryption.as_mut() && let Some(socket)=&udp {
-					receivers.absorb(lost);
-					let requests=receivers.take_keyframe_requests(now_std);
-					metrics.video(Video::PliSent,requests.len() as u64);
-					for media in requests {
-						let (header,body)=pli(ssrc,media);
-						crypto.seal_rtcp_into(&header,&body,&mut wire_buf)?;
-						udp_failures.send(socket,&wire_buf,"Voice RTCP send failed")?;
+					watch.tick(&mut metrics, &mut receivers, decoder.as_ref(), now);
+					// Lost or stalled pictures stay frozen until the sender refreshes; ask twice a second at most.
+					if enabled
+						&& let Some(lost) = &lost
+						&& let Some(crypto) = encryption.as_mut()
+						&& let Some(socket) = &udp
+					{
+						receivers.absorb(lost);
+						let requests = receivers.take_keyframe_requests(now_std);
+						metrics.video(Video::PliSent, requests.len() as u64);
+						for media in requests {
+							let (header, body) = pli(ssrc, media);
+							crypto.seal_rtcp_into(&header, &body, &mut wire_buf)?;
+							udp_failures.send(socket, &wire_buf, "Voice RTCP send failed")?;
+						}
 					}
 				}
 				let camera_enabled=enabled && video.available() && control.camera!=0;
@@ -1101,7 +1133,7 @@ async fn run_inner(
 					if length>MAX_PACKET {continue;}
 					if discovering {
 						let (address,port)=discovery(&packet[..length],ssrc)?;
-						ws.try_send_json(json!({"op":1,"d":{"protocol":"udp","data":{"address":address.to_string(),"port":port,"mode":MODE},"codecs":if video_capable{vec![json!({"name":"opus","type":"audio","priority":1000,"payload_type":120}),json!({"name":"H264","type":"video","priority":1000,"payload_type":101,"rtx_payload_type":102,"encode":camera.is_some(),"decode":decoder.is_some()})]}else{vec![json!({"name":"opus","type":"audio","priority":1000,"payload_type":120})]}}}))?;
+						ws.try_send_json(json!({"op":1,"d":{"protocol":"udp","data":{"address":address.to_string(),"port":port,"mode":MODE},"codecs":if video_capable{vec![json!({"name":"opus","type":"audio","priority":1000,"payload_type":120}),json!({"name":"H264","type":"video","priority":1000,"payload_type":101,"rtx_payload_type":102,"encode":camera.is_some(),"decode":remote_video.is_some()})]}else{vec![json!({"name":"opus","type":"audio","priority":1000,"payload_type":120})]}}}))?;
 						discovering=false;break;
 					}
 					let Some(crypto)=&encryption else{continue;};
@@ -1120,7 +1152,7 @@ async fn run_inner(
 					}
 					let start = metrics.start();
 					let Some(mut rtp)=crypto.open_in_place(&mut packet[..length]) else{metrics.video(Video::OpenFailed,1);continue;};
-					if dave.ready && decoder.is_some() && let Some(sequence)=rtp.transport_sequence {
+					if dave.ready && decoder.is_some() && receivers.sources().next().is_some() && let Some(sequence)=rtp.transport_sequence {
 						transport_feedback.receive(sequence,received_at);
 						metrics.video(Video::TwccReceived,1);
 					}
@@ -1238,7 +1270,12 @@ async fn run_inner(
 								}
 							},
 							13=>{
-								let user=id(data,"user_id")?;mixer.remove(user);receivers.remove(user);if let Some(decoder)=decoder.as_ref(){remove_decoder(decoder,user);}
+								let user=id(data,"user_id")?;mixer.remove(user);receivers.remove(user);if let Some(active_decoder)=decoder.as_ref(){remove_decoder(active_decoder,user);}
+								if receivers.sources().next().is_none() {
+									decoder = None;
+									lost = None;
+									watch.users.clear();
+								}
 								let was_group_member=dave.is_group_member(user);
 								let was_ready=dave.ready;
 								if dave.disconnect(user)? {
@@ -1315,7 +1352,24 @@ async fn run_inner(
 								let user=id(data,"user_id")?;
 								if user!=credentials.user.0 && dave.contains(user) {
 									if let Some(value)=data["audio_ssrc"].as_u64().and_then(|v|u32::try_from(v).ok()) {mixer.announce(user,value)?;}
-									if let Some(decoder) = decoder.as_ref() {announce_video(&mut receivers,decoder,user,data)?;}
+									if let Some(sink) = remote_video.as_ref() {
+										if decoder.is_none() {
+											let parsed = parse_video_announcement(data)?;
+											if !parsed.sources.is_empty() {
+												let (new_decoder, new_lost) = spawn_decoder(sink.clone())?;
+												decoder = Some(new_decoder);
+												lost = Some(new_lost);
+											}
+										}
+										if let Some(active_decoder) = decoder.as_ref() {
+											announce_video(&mut receivers, active_decoder, user, data)?;
+										}
+										if receivers.sources().next().is_none() {
+											decoder = None;
+											lost = None;
+											watch.users.clear();
+										}
+									}
 								}
 							},
 							14..=20=>{},
@@ -2676,6 +2730,28 @@ mod tests {
 		// Predicted pictures already in flight are still dropped until the new IDR.
 		assert!(!video.accepts(&frame(3, false)));
 		assert!(video.accepts(&frame(4, true)));
+	}
+	#[test]
+	fn parse_video_announcement_distinguishes_audio_only_from_active_video() {
+		let parsed =
+			parse_video_announcement(&json!({"audio_ssrc": 100, "video_ssrc": 0, "streams": []}))
+				.unwrap();
+		assert_eq!(parsed.primary, Some(0));
+		assert!(parsed.has_streams);
+		assert!(parsed.sources.is_empty());
+
+		let parsed = parse_video_announcement(&json!({
+			"video_ssrc": 700,
+			"rtx_ssrc": 701,
+			"streams": [{"type": "video", "ssrc": 710, "rtx_ssrc": 711}]
+		}))
+		.unwrap();
+		assert_eq!(parsed.primary, Some(700));
+		assert!(parsed.has_streams);
+		assert_eq!(parsed.sources, vec![(700, Some(701)), (710, Some(711))]);
+
+		assert!(parse_video_announcement(&json!({"video_ssrc": "bad"})).is_err());
+		assert!(parse_video_announcement(&json!({"streams": "bad"})).is_err());
 	}
 	#[test]
 	fn stream_negotiation_advertises_only_available_receive_codecs_and_keeps_h264_senders() {

@@ -4,6 +4,37 @@ use model::{Channel, Id, permissions as p};
 
 pub const MAX_TITLE: usize = 100;
 pub const SUMMARY_BATCH: usize = 4;
+/// Bounded per-forum LRU cache retaining previews, summaries, and pagination state.
+pub const MAX_CACHED_FORUMS: usize = 8;
+const MAX_CACHED_FORUM_BYTES: usize = 2 * 1024 * 1024;
+
+struct CachedForum {
+	parent: Id,
+	loaded: usize,
+	fetched: bool,
+	more: bool,
+	summaries: std::collections::BTreeMap<Id, (Option<Id>, Option<model::forum::Summary>)>,
+	previews: std::collections::BTreeMap<Id, model::forum::Starter>,
+	bytes: usize,
+}
+
+fn forum_cache_bytes(
+	summaries: &std::collections::BTreeMap<Id, (Option<Id>, Option<model::forum::Summary>)>,
+	previews: &std::collections::BTreeMap<Id, model::forum::Starter>,
+) -> usize {
+	size_of::<CachedForum>()
+		+ summaries
+			.values()
+			.map(|(_, summary)| {
+				size_of::<(Id, Option<Id>, Option<model::forum::Summary>)>()
+					+ summary.as_ref().map_or(0, model::forum::Summary::bytes)
+			})
+			.sum::<usize>()
+		+ previews
+			.values()
+			.map(|starter| size_of::<Id>() + starter.bytes())
+			.sum::<usize>()
+}
 
 /// The on-demand active-post list of one forum; the gateway only delivers joined posts.
 /// The forum on screen and its boundary from before this visit acknowledged it.
@@ -26,6 +57,13 @@ pub struct Posts {
 	summary_pending: Option<u64>,
 	// At most 200 starter previews, bounded like the summaries they sit beside.
 	previews: std::collections::BTreeMap<Id, model::forum::Starter>,
+	// Bounded LRU cache of up to 8 recently visited forums (previews, summaries, pagination).
+	cached_forums: std::collections::VecDeque<CachedForum>,
+	cached_bytes: usize,
+	/// Explicit reload marker: allows refetching page 0 while retaining cached posts/previews.
+	stale: bool,
+	/// Active request started at offset 0 over a retained view; reply replaces `loaded`.
+	refresh_reset: bool,
 	pub parent: Option<Id>,
 	pub request: u64,
 	pub loading: bool,
@@ -38,12 +76,94 @@ pub struct Posts {
 }
 
 impl Posts {
+	pub fn cached_forum_count(&self) -> usize {
+		self.cached_forums.len()
+	}
+
+	pub fn cached_forum_bytes(&self) -> usize {
+		self.cached_bytes
+	}
+
 	pub(crate) fn clear_summaries(&mut self) {
 		self.sidebar_guild = None;
 		self.sidebar_attempts.clear();
 		self.summaries.clear();
 		self.summary_pending = None;
 		self.previews.clear();
+		self.cached_forums.clear();
+		self.cached_bytes = 0;
+		self.stale = false;
+		self.refresh_reset = false;
+	}
+
+	pub(crate) fn remove_cached_forum(&mut self, parent: Id) {
+		if let Some(index) = self
+			.cached_forums
+			.iter()
+			.position(|entry| entry.parent == parent)
+			&& let Some(removed) = self.cached_forums.remove(index)
+		{
+			self.cached_bytes = self.cached_bytes.saturating_sub(removed.bytes);
+		}
+	}
+
+	fn park_current_forum(&mut self) {
+		let Some(parent) = self.parent else {
+			return;
+		};
+		let summaries = std::mem::take(&mut self.summaries);
+		let previews = std::mem::take(&mut self.previews);
+		self.summary_pending = None;
+		if !self.fetched && self.loaded == 0 && summaries.is_empty() && previews.is_empty() {
+			return;
+		}
+		self.remove_cached_forum(parent);
+		let bytes = forum_cache_bytes(&summaries, &previews);
+		if bytes > MAX_CACHED_FORUM_BYTES {
+			return;
+		}
+		self.cached_bytes = self.cached_bytes.saturating_add(bytes);
+		self.cached_forums.push_back(CachedForum {
+			parent,
+			loaded: self.loaded,
+			fetched: self.fetched,
+			more: self.more,
+			summaries,
+			previews,
+			bytes,
+		});
+		while self.cached_forums.len() > MAX_CACHED_FORUMS
+			|| self.cached_bytes > MAX_CACHED_FORUM_BYTES
+		{
+			let Some(evicted) = self.cached_forums.pop_front() else {
+				break;
+			};
+			self.cached_bytes = self.cached_bytes.saturating_sub(evicted.bytes);
+		}
+	}
+
+	fn restore_cached_forum(&mut self, parent: Id) -> bool {
+		let Some(index) = self
+			.cached_forums
+			.iter()
+			.position(|entry| entry.parent == parent)
+		else {
+			return false;
+		};
+		let Some(entry) = self.cached_forums.remove(index) else {
+			return false;
+		};
+		self.cached_bytes = self.cached_bytes.saturating_sub(entry.bytes);
+		self.parent = Some(parent);
+		self.loaded = entry.loaded;
+		self.fetched = entry.fetched;
+		self.more = entry.more;
+		self.summaries = entry.summaries;
+		self.previews = entry.previews;
+		self.summary_pending = None;
+		self.error = None;
+		self.stale = false;
+		true
 	}
 
 	/// Remember what a post card shows of its starter; fixtures seed theirs the same way.
@@ -74,6 +194,25 @@ impl State {
 		let mut previews = std::mem::take(&mut self.posts.previews);
 		previews.retain(|channel, _| self.can_read_history(*channel));
 		self.posts.previews = previews;
+		let cached = std::mem::take(&mut self.posts.cached_forums);
+		let mut kept = std::collections::VecDeque::with_capacity(cached.len());
+		let mut bytes = 0usize;
+		for mut entry in cached {
+			if !self.can_read_history(entry.parent) {
+				continue;
+			}
+			entry
+				.summaries
+				.retain(|channel, _| self.can_read_history(*channel));
+			entry
+				.previews
+				.retain(|channel, _| self.can_read_history(*channel));
+			entry.bytes = forum_cache_bytes(&entry.summaries, &entry.previews);
+			bytes = bytes.saturating_add(entry.bytes);
+			kept.push_back(entry);
+		}
+		self.posts.cached_forums = kept;
+		self.posts.cached_bytes = bytes;
 	}
 
 	/// The starter message's first image, shown beside the post card.
@@ -424,24 +563,37 @@ impl State {
 				return None;
 			}
 		} else if current
+			&& !self.posts.stale
 			&& (self.posts.fetched || self.posts.loaded > 0 || self.posts.error.is_some())
 		{
 			return None;
 		}
 		let guild = self.channel(parent)?.guild?;
 		let offset = if more { self.posts.loaded } else { 0 };
+		let restored_cache = if !current {
+			self.posts.park_current_forum();
+			self.posts.restore_cached_forum(parent)
+		} else {
+			false
+		};
 		self.posts.request = self.posts.request.wrapping_add(1);
 		self.posts.parent = Some(parent);
 		self.posts.loading = true;
 		self.posts.error = None;
-		if !current {
-			self.posts.summaries.clear();
-			self.posts.summary_pending = None;
-			self.posts.previews.clear();
-		}
+		self.posts.stale = false;
 		if !more {
-			self.posts.loaded = 0;
-			self.posts.more = false;
+			// Preserve cached `fetched` / `loaded` / previews when refreshing or reopening a
+			// cached forum so Frame 0 displays existing posts with zero skeleton flash.
+			if restored_cache || (current && self.posts.fetched) {
+				self.posts.refresh_reset = true;
+			} else {
+				self.posts.loaded = 0;
+				self.posts.more = false;
+				self.posts.fetched = false;
+				self.posts.refresh_reset = false;
+			}
+		} else {
+			self.posts.refresh_reset = false;
 		}
 		Some(Command::ForumPosts {
 			parent,
@@ -451,17 +603,14 @@ impl State {
 		})
 	}
 
-	/// Re-arms the loader so the next frame of this forum fetches its posts again.
+	/// Re-arms the loader so the next frame of this forum fetches its posts again,
+	/// retaining cached previews, summaries, and `fetched` state during the refresh.
 	pub fn reload_forum_posts(&mut self, parent: Id) {
 		if self.posts.parent == Some(parent) && !self.posts.loading {
-			// Keep the request counter monotonic so a late reply cannot match a fresh load.
-			self.posts = Posts {
-				sidebar_guild: self.posts.sidebar_guild,
-				sidebar_attempts: std::mem::take(&mut self.posts.sidebar_attempts),
-				request: self.posts.request,
-				summary_request: self.posts.summary_request,
-				..Posts::default()
-			};
+			self.posts.stale = true;
+			self.posts.loaded = 0;
+			self.posts.more = false;
+			self.posts.error = None;
 		}
 	}
 
@@ -483,6 +632,7 @@ impl State {
 			return;
 		}
 		self.posts.loading = false;
+		let refresh_reset = std::mem::take(&mut self.posts.refresh_reset);
 		let guild = self
 			.channel(parent)
 			.and_then(|c| c.guild)
@@ -539,7 +689,11 @@ impl State {
 			self.channels.push(post);
 			self.invalidate_navigation();
 		}
-		self.posts.loaded = self.posts.loaded.saturating_add(returned);
+		self.posts.loaded = if refresh_reset {
+			returned
+		} else {
+			self.posts.loaded.saturating_add(returned)
+		};
 		self.posts.fetched = true;
 		self.posts.more = page.more && returned > 0;
 	}

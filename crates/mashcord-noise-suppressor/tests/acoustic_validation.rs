@@ -852,3 +852,124 @@ fn deep_filter_preserves_clean_speech_and_reports_exact_algorithmic_delay() {
 		"post-reset DeepFilterNet3 output should retain speech energy, got {post_reset_rms}"
 	);
 }
+
+#[test]
+fn digital_silence_sleep_skips_neural_inference_and_wakes_cleanly_on_speech_onset() {
+	let voiced = gen_voiced_speech_frames(80, 0.75);
+	for mode in [
+		SuppressorMode::Balanced,
+		SuppressorMode::Maximum,
+		SuppressorMode::Studio,
+	] {
+		let mut engine = NoiseSuppressor::new(SuppressorConfig {
+			mode,
+			..SuppressorConfig::default()
+		})
+		.expect("engine init");
+
+		// 1. Feed 15 frames of digital silence (both exact zeros and -86 dBFS sub-threshold).
+		for idx in 0..15 {
+			let mut frame = if idx % 2 == 0 {
+				[0.0_f32; FRAME_SAMPLES]
+			} else {
+				[5e-5_f32; FRAME_SAMPLES]
+			};
+			let tel = engine.process_frame(&mut frame).expect("prime silence");
+			assert!(tel.input_db <= -80.0);
+			assert!(!tel.speech_active);
+		}
+		assert!(
+			engine.is_sleeping(),
+			"{mode:?} must enter digital-silence sleep after >= 10 silent frames"
+		);
+
+		// 2. Over 100 more silent frames, 0 neural frames execute and output is exact clean silence.
+		let neural_at_sleep = engine.neural_frames_processed();
+		for _ in 0..100 {
+			let mut frame = [0.0_f32; FRAME_SAMPLES];
+			let tel = engine.process_frame(&mut frame).expect("sleeping frame");
+			assert!(engine.is_sleeping());
+			assert_eq!(frame, [0.0; FRAME_SAMPLES]);
+			assert_eq!(tel.output_db, -100.0);
+			assert!(!tel.speech_active);
+			assert!(tel.input_db <= -80.0);
+		}
+		assert_eq!(
+			engine.neural_frames_processed(),
+			neural_at_sleep,
+			"{mode:?} ran neural inference while in digital-silence sleep"
+		);
+
+		// 3. First speech frame wakes instantaneously with zero click and preserves onset energy.
+		let mut prev_sample = 0.0_f32;
+		let mut speech_opened = false;
+		let mut steady_pow = 0.0_f64;
+		let mut in_steady_pow = 0.0_f64;
+		for (idx, &src) in voiced.iter().enumerate() {
+			let mut frame = src;
+			let tel = engine.process_frame(&mut frame).expect("wake speech");
+			if idx == 0 {
+				assert!(
+					!engine.is_sleeping(),
+					"{mode:?} must wake on the very first non-silent frame"
+				);
+				assert_eq!(
+					engine.neural_frames_processed(),
+					neural_at_sleep + 1,
+					"{mode:?} must execute neural inference immediately on wake frame"
+				);
+				assert!(
+					frame[0].abs() < 0.01,
+					"{mode:?} wake injected click at sample 0: {}",
+					frame[0]
+				);
+			}
+			assert!(
+				frame
+					.iter()
+					.all(|s| s.is_finite() && (-1.0..=1.0).contains(s))
+			);
+			if idx < 4 {
+				let boundary_step = (frame[0] - prev_sample).abs();
+				assert!(
+					boundary_step < 0.05,
+					"{mode:?} wake onset boundary click at frame {idx}: step={boundary_step:.4}"
+				);
+			}
+			prev_sample = frame[FRAME_SAMPLES - 1];
+			speech_opened |= tel.speech_active;
+			if idx >= 20 {
+				steady_pow += frame.iter().map(|&s| f64::from(s * s)).sum::<f64>();
+				in_steady_pow += src.iter().map(|&s| f64::from(s * s)).sum::<f64>();
+			}
+		}
+		assert!(
+			speech_opened,
+			"{mode:?} failed to open voice gate after waking from sleep"
+		);
+		let loss_db = 10.0 * (in_steady_pow / steady_pow.max(1e-12)).log10();
+		assert!(
+			loss_db <= 2.5,
+			"{mode:?} over-attenuated speech after waking from digital-silence sleep: {loss_db:.2} dB"
+		);
+
+		// 4. Returning to digital silence holds the speech tail, closes the gate, flushes lookahead,
+		// and re-enters zero-inference sleep cleanly.
+		for _ in 0..45 {
+			let mut sil = [0.0_f32; FRAME_SAMPLES];
+			let _ = engine.process_frame(&mut sil).expect("post-speech silence");
+		}
+		assert!(
+			engine.is_sleeping(),
+			"{mode:?} must re-enter digital-silence sleep once gate closes and lookahead flushes"
+		);
+		let neural_resleep = engine.neural_frames_processed();
+		for _ in 0..20 {
+			let mut sil = [0.0_f32; FRAME_SAMPLES];
+			let tel = engine.process_frame(&mut sil).expect("resleep frame");
+			assert_eq!(sil, [0.0; FRAME_SAMPLES]);
+			assert_eq!(tel.output_db, -100.0);
+		}
+		assert_eq!(engine.neural_frames_processed(), neural_resleep);
+	}
+}

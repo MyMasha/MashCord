@@ -32,22 +32,24 @@ fn clipped(texture: &TextureHandle, rect: Rect, clip: Rect, tint: Color32) -> Op
 }
 
 /// Clockwise outline of `rect` with corners rounded by `radius`, starting at the top right.
-fn rounded_outline(rect: Rect, radius: f32) -> Vec<Pos2> {
+fn rounded_outline(rect: Rect, radius: f32) -> [Pos2; 36] {
 	let radius = radius
 		.min(rect.width() * 0.5)
 		.min(rect.height() * 0.5)
 		.max(0.0);
-	let mut outline: Vec<Pos2> = Vec::with_capacity(36);
+	let mut outline = [Pos2::ZERO; 36];
 	let corners = [
 		(pos2(rect.right() - radius, rect.top() + radius), -90.0_f32),
 		(pos2(rect.right() - radius, rect.bottom() - radius), 0.0),
 		(pos2(rect.left() + radius, rect.bottom() - radius), 90.0),
 		(pos2(rect.left() + radius, rect.top() + radius), 180.0),
 	];
+	let mut idx = 0usize;
 	for (center, start) in corners {
 		for step in 0..=8 {
 			let angle = (start + step as f32 * 90.0 / 8.0).to_radians();
-			outline.push(center + vec2(angle.cos(), angle.sin()) * radius);
+			outline[idx] = center + vec2(angle.cos(), angle.sin()) * radius;
+			idx += 1;
 		}
 	}
 	outline
@@ -62,53 +64,75 @@ fn clipped_rounded(
 	(card, radius): (Rect, f32),
 	tint: Color32,
 ) -> Option<Shape> {
-	let visible = rect.intersect(clip);
+	let visible = rect.intersect(clip).intersect(card);
 	if !visible.is_positive() || !rect.is_positive() {
 		return None;
 	}
+	let r = radius
+		.min(card.width() * 0.5)
+		.min(card.height() * 0.5)
+		.max(0.0);
+	let touches_corner = r > 0.0
+		&& ((visible.left() < card.left() + r && visible.top() < card.top() + r)
+			|| (visible.right() > card.right() - r && visible.top() < card.top() + r)
+			|| (visible.right() > card.right() - r && visible.bottom() > card.bottom() - r)
+			|| (visible.left() < card.left() + r && visible.bottom() > card.bottom() - r));
+	if !touches_corner {
+		return clipped(texture, rect, visible, tint);
+	}
+	thread_local! {
+		static CLIP_SCRATCH: std::cell::RefCell<(Vec<Pos2>, Vec<Pos2>)> =
+			std::cell::RefCell::new((Vec::with_capacity(44), Vec::with_capacity(44)));
+	}
 	// Sutherland–Hodgman against the convex outline, which runs clockwise on screen.
-	let mut polygon = vec![
-		visible.left_top(),
-		visible.right_top(),
-		visible.right_bottom(),
-		visible.left_bottom(),
-	];
-	let outline = rounded_outline(card, radius);
-	for (index, &a) in outline.iter().enumerate() {
-		let b = outline[(index + 1) % outline.len()];
-		let edge = b - a;
-		let side = |p: Pos2| edge.x * (p.y - a.y) - edge.y * (p.x - a.x);
-		let input = std::mem::take(&mut polygon);
-		for (at, &p) in input.iter().enumerate() {
-			let q = input[(at + 1) % input.len()];
-			let (sp, sq) = (side(p), side(q));
-			if sp >= 0.0 {
-				polygon.push(p);
+	let outline = rounded_outline(card, r);
+	CLIP_SCRATCH.with(|buffers| {
+		let (polygon, scratch) = &mut *buffers.borrow_mut();
+		polygon.clear();
+		polygon.extend_from_slice(&[
+			visible.left_top(),
+			visible.right_top(),
+			visible.right_bottom(),
+			visible.left_bottom(),
+		]);
+		for (index, &a) in outline.iter().enumerate() {
+			let b = outline[(index + 1) % outline.len()];
+			let edge = b - a;
+			let side = |p: Pos2| edge.x * (p.y - a.y) - edge.y * (p.x - a.x);
+			scratch.clear();
+			for (at, &p) in polygon.iter().enumerate() {
+				let q = polygon[(at + 1) % polygon.len()];
+				let (sp, sq) = (side(p), side(q));
+				if sp >= 0.0 {
+					scratch.push(p);
+				}
+				if (sp >= 0.0) != (sq >= 0.0) {
+					scratch.push(p + (q - p) * (sp / (sp - sq)));
+				}
 			}
-			if (sp >= 0.0) != (sq >= 0.0) {
-				polygon.push(p + (q - p) * (sp / (sp - sq)));
+			std::mem::swap(polygon, scratch);
+			if polygon.len() < 3 {
+				return None;
 			}
 		}
-		if polygon.len() < 3 {
-			return None;
+		let mut mesh = egui::Mesh::with_texture(texture.id());
+		mesh.vertices.reserve(polygon.len());
+		for point in polygon.iter() {
+			let uv = pos2(
+				(point.x - rect.min.x) / rect.width(),
+				(point.y - rect.min.y) / rect.height(),
+			);
+			mesh.vertices.push(egui::epaint::Vertex {
+				pos: *point,
+				uv,
+				color: tint,
+			});
 		}
-	}
-	let mut mesh = egui::Mesh::with_texture(texture.id());
-	for point in &polygon {
-		let uv = pos2(
-			(point.x - rect.min.x) / rect.width(),
-			(point.y - rect.min.y) / rect.height(),
-		);
-		mesh.vertices.push(egui::epaint::Vertex {
-			pos: *point,
-			uv,
-			color: tint,
-		});
-	}
-	for index in 1..polygon.len() as u32 - 1 {
-		mesh.add_triangle(0, index, index + 1);
-	}
-	Some(Shape::mesh(mesh))
+		for index in 1..polygon.len() as u32 - 1 {
+			mesh.add_triangle(0, index, index + 1);
+		}
+		Some(Shape::mesh(mesh))
+	})
 }
 
 /// Rounded rectangle filled with a left-to-right gradient.
@@ -143,8 +167,10 @@ impl Avatars {
 			}
 		}
 		let _ = ctx;
-		if let Some((used, texture)) = self.textures.get_mut(key) {
+		let pass = self.current_paint_pass();
+		if let Some((used, texture, painted_pass)) = self.textures.get_mut(key) {
 			*used = Instant::now();
+			*painted_pass = pass;
 			return Some(texture.clone());
 		}
 		if !demo {
@@ -220,12 +246,16 @@ impl Avatars {
 		}
 		let still = nameplate.key();
 		let mut texture = self.cosmetic(ui.ctx(), &still, demo);
-		let allow_motion = self.animate_gifs && !crate::power_modules::reduced_motion(ui.ctx());
+		let allow_motion = self.animate_gifs
+			&& !crate::power_modules::reduced_motion(ui.ctx())
+			&& crate::design::viewport_active(ui.ctx());
 		if hovered && !demo && allow_motion {
 			let animated = nameplate.animated_key();
 			if self.textures.contains_key(&animated) {
-				if let Some((used, _)) = self.textures.get_mut(&animated) {
+				let pass = self.current_paint_pass();
+				if let Some((used, _, painted_pass)) = self.textures.get_mut(&animated) {
 					*used = Instant::now();
+					*painted_pass = pass;
 				}
 				if let Some(frame) = self.advance_animation(ui.ctx(), &animated, true) {
 					texture = Some(frame);
@@ -268,7 +298,7 @@ impl Avatars {
 	) -> bool {
 		if !self.animate_gifs
 			|| crate::power_modules::reduced_motion(ui.ctx())
-			|| !ui.input(|input| input.focused)
+			|| !crate::design::viewport_active(ui.ctx())
 		{
 			return false;
 		}
@@ -359,12 +389,13 @@ impl Avatars {
 			}
 			return;
 		}
-		let Some(elapsed) = elapsed.filter(|_| ui.input(|input| input.focused)) else {
+		let Some(elapsed) = elapsed.filter(|_| crate::design::viewport_active(ui.ctx())) else {
 			return;
 		};
+		let anim_now = self.animation_now(ui.ctx());
 		let intro = Duration::from_millis(model::EFFECT_INTRO_MS);
 		let Some(timeline) = elapsed.checked_sub(intro) else {
-			ui.ctx().request_repaint_after(intro - elapsed);
+			self.schedule_animation_wake(ui.ctx(), anim_now + (intro - elapsed));
 			return;
 		};
 		let timeline = timeline.as_millis() as u64;
@@ -381,7 +412,7 @@ impl Avatars {
 			let Some(still) = self.cosmetic(ui.ctx(), &key, demo) else {
 				continue;
 			};
-			let texture = match self.animations.get_mut(&key) {
+			let (texture, wake) = match self.animations.get_mut(&key) {
 				Some(animation) if !animation.total.is_zero() => {
 					let total = animation.total.as_millis().max(1) as u64;
 					let local = if layer.looping && layer.loop_delay_ms == 0 {
@@ -393,27 +424,35 @@ impl Avatars {
 					} else {
 						local.min(total - 1)
 					};
-					animation.seek(ui.ctx(), Duration::from_millis(local))
+					animation.seek(ui.ctx(), anim_now, Duration::from_millis(local))
 				}
 				_ => {
 					// Idle frames were released; decode them again from the disk cache.
 					if self.released.contains(&key) {
 						self.request(key.clone());
 					}
-					None
+					(None, None)
 				}
+			};
+			if let Some(wake) = wake {
+				self.schedule_animation_wake(ui.ctx(), wake);
 			}
-			.unwrap_or(still);
+			let texture = texture.unwrap_or(still);
 			let rect = place(layer.position, layer.size);
 			if let Some(shape) = clipped_rounded(&texture, rect, clip, (card, radius), tint) {
 				painter.add(shape);
 			}
 		}
 		match next {
-			Some(at) if at <= timeline => ui.ctx().request_repaint_after(EFFECT_FRAME),
-			Some(at) => ui
-				.ctx()
-				.request_repaint_after(Duration::from_millis(at - timeline)),
+			Some(at) if at <= timeline => {
+				self.schedule_animation_wake(ui.ctx(), anim_now + EFFECT_FRAME);
+			}
+			Some(at) => {
+				self.schedule_animation_wake(
+					ui.ctx(),
+					anim_now + Duration::from_millis(at - timeline),
+				);
+			}
 			None => {}
 		}
 	}

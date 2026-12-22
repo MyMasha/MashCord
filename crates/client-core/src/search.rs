@@ -2,7 +2,100 @@ use crate::{
 	Command, State,
 	auth::{AuthState, Failure},
 };
-use model::{Freshness, Id, SearchPage};
+use model::{Freshness, Id, SearchHit, SearchPage};
+use std::collections::VecDeque;
+
+const MAX_PINS_CACHE_CHANNELS: usize = 8;
+const MAX_PINS_CACHE_BYTES: usize = MAX_PINS_CACHE_CHANNELS * model::MAX_SEARCH_BYTES;
+
+fn clone_search_page(page: &SearchPage) -> SearchPage {
+	SearchPage {
+		hits: page
+			.hits
+			.iter()
+			.map(|hit| SearchHit {
+				id: hit.id,
+				channel: hit.channel,
+				author: hit.author.clone(),
+				mentions: hit.mentions.clone(),
+				excerpt: hit.excerpt.clone(),
+				attachments: hit.attachments.clone(),
+				embeds: hit.embeds.clone(),
+			})
+			.collect(),
+		total: page.total,
+		partial: page.partial,
+		pin_cursor: page.pin_cursor,
+	}
+}
+
+struct CachedPins {
+	channel: Id,
+	page: SearchPage,
+	bytes: usize,
+}
+
+/// Bounded per-channel LRU cache of recent pinned-message pages (max 8 channels / 2 MiB).
+#[derive(Default)]
+pub struct PinsCache {
+	entries: VecDeque<CachedPins>,
+	bytes: usize,
+}
+
+impl PinsCache {
+	pub fn len(&self) -> usize {
+		self.entries.len()
+	}
+	pub fn is_empty(&self) -> bool {
+		self.entries.is_empty()
+	}
+	pub fn bytes(&self) -> usize {
+		self.bytes
+	}
+	pub(crate) fn clear(&mut self) {
+		self.entries.clear();
+		self.bytes = 0;
+	}
+	pub(crate) fn remove(&mut self, channel: Id) {
+		if let Some(index) = self
+			.entries
+			.iter()
+			.position(|entry| entry.channel == channel)
+			&& let Some(removed) = self.entries.remove(index)
+		{
+			self.bytes = self.bytes.saturating_sub(removed.bytes);
+		}
+	}
+	pub(crate) fn get_cloned(&mut self, channel: Id) -> Option<SearchPage> {
+		let index = self
+			.entries
+			.iter()
+			.position(|entry| entry.channel == channel)?;
+		let entry = self.entries.remove(index)?;
+		let page = clone_search_page(&entry.page);
+		self.entries.push_back(entry);
+		Some(page)
+	}
+	pub(crate) fn put(&mut self, channel: Id, page: SearchPage) {
+		self.remove(channel);
+		let entry_bytes = size_of::<CachedPins>().saturating_add(page.bytes());
+		if entry_bytes > MAX_PINS_CACHE_BYTES {
+			return;
+		}
+		self.bytes = self.bytes.saturating_add(entry_bytes);
+		self.entries.push_back(CachedPins {
+			channel,
+			page,
+			bytes: entry_bytes,
+		});
+		while self.entries.len() > MAX_PINS_CACHE_CHANNELS || self.bytes > MAX_PINS_CACHE_BYTES {
+			let Some(evicted) = self.entries.pop_front() else {
+				break;
+			};
+			self.bytes = self.bytes.saturating_sub(evicted.bytes);
+		}
+	}
+}
 
 pub struct SearchView {
 	pub pins: bool,
@@ -66,6 +159,17 @@ impl State {
 		}
 		self.search_request = self.search_request.wrapping_add(1);
 		self.archives = None;
+		// Retain previous search results in the same scope during refresh to avoid skeleton flashes.
+		let (retained_page, retained_total) = if before.is_none()
+			&& let Some(prev) = self.search.take()
+			&& !prev.pins
+			&& (prev.channel == channel || (guild.is_some() && prev.guild == guild))
+		{
+			let total = (prev.query == query).then_some(prev.total).flatten();
+			(prev.page, total)
+		} else {
+			(None, None)
+		};
 		self.search = Some(SearchView {
 			pins: false,
 			channel,
@@ -74,12 +178,12 @@ impl State {
 			before,
 			oldest: self.search_oldest,
 			offset: 0,
-			total: None,
+			total: retained_total,
 			pin_before: None,
 			request: self.search_request,
 			loading: true,
 			error: None,
-			page: None,
+			page: retained_page,
 		});
 		Some(Command::Search {
 			channel,
@@ -112,7 +216,7 @@ impl State {
 		view.request = self.search_request;
 		view.loading = true;
 		view.error = None;
-		view.page = None;
+		// Retain previous page while fetching the newly requested page in the background.
 		Some(Command::Search {
 			channel: view.channel,
 			guild,
@@ -145,6 +249,16 @@ impl State {
 		let channel = self.selected?;
 		self.search_request = self.search_request.wrapping_add(1);
 		self.archives = None;
+		// Retain previous/cached first-page pins while refreshing; older cursor pagination loads fresh.
+		let retained_page = if before.is_none() {
+			self.search
+				.take()
+				.filter(|prev| prev.pins && prev.channel == channel && prev.pin_before.is_none())
+				.and_then(|prev| prev.page)
+				.or_else(|| self.pins_cache.get_cloned(channel))
+		} else {
+			None
+		};
 		self.search = Some(SearchView {
 			pins: true,
 			channel,
@@ -158,7 +272,7 @@ impl State {
 			request: self.search_request,
 			loading: true,
 			error: None,
-			page: None,
+			page: retained_page,
 		});
 		Some(Command::Pins {
 			channel,
@@ -213,10 +327,17 @@ impl State {
 						!page.hits.is_empty() && view.pin_before.is_none_or(|b| cursor < b)
 					}) =>
 			{
+				let is_first = view.pin_before.is_none();
 				self.message_actions
-					.reconcile_pins(channel, &page, view.pin_before.is_none());
+					.reconcile_pins(channel, &page, is_first);
+				if is_first {
+					self.pins_cache.put(channel, clone_search_page(&page));
+				}
 				view.page = Some(page);
 				view.error = None;
+				if self.selected == Some(channel) {
+					self.bump_timeline_revision();
+				}
 			}
 			Ok(Outcome::Indexing) if !view.pins => {
 				view.error = Some("Discord is indexing this conversation. Try Search again later.")

@@ -77,6 +77,103 @@ pub const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 pub const EVENT_SLOTS: usize = 8; // UI drain batch; reliable events share a 32 MiB byte budget.
 pub const COMMAND_SLOTS: usize = 16; // ordinary commands <=16 KiB; bulk DM settings <=33 KiB; channel edit <=128 KiB; group icon <=350 KiB
 
+/// Hard ceiling for exported workspace snapshots (2 MiB, matching `local_store`).
+pub const MAX_WORKSPACE_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_SNAPSHOT_GUILDS: usize = 256;
+pub const MAX_SNAPSHOT_CHANNELS_PER_GUILD: usize = 1024;
+pub const MAX_SNAPSHOT_TOTAL_CHANNELS: usize = 8192;
+pub const MAX_SNAPSHOT_PRIVATE_CHANNELS: usize = 512;
+pub const MAX_SNAPSHOT_RECENT_CHANNELS: usize = 64;
+pub const MAX_SNAPSHOT_NAME_BYTES: usize = 128;
+pub const MAX_SNAPSHOT_PREVIEW_BYTES: usize = 256;
+
+/// Compact channel structure exported for instant Frame-1 startup hydration.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SnapshotChannel {
+	pub id: Id,
+	pub parent_id: Option<Id>,
+	pub kind: u8,
+	pub position: i32,
+	pub name: String,
+	pub icon: Option<String>,
+	pub last_message: Option<Id>,
+	pub recipients: Vec<User>,
+	pub nsfw: bool,
+}
+
+/// Compact guild structure (with visible channels) exported for instant Frame-1 startup hydration.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SnapshotGuild {
+	pub id: Id,
+	pub name: String,
+	pub icon: Option<String>,
+	pub banner: Option<String>,
+	pub channels: Vec<SnapshotChannel>,
+}
+
+/// Compact preview metadata for a recently active channel (no secrets or tokens).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SnapshotChannelPreview {
+	pub channel_id: Id,
+	pub last_message_id: Option<Id>,
+	pub author_name: Option<String>,
+	pub excerpt: Option<String>,
+}
+
+/// Compact, bounded workspace snapshot exported from / hydrated into [`State`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct WorkspaceSnapshot {
+	pub current_user: User,
+	pub guilds: Vec<SnapshotGuild>,
+	pub private_channels: Vec<SnapshotChannel>,
+	pub last_selected_guild: Option<Id>,
+	pub last_selected_channel: Option<Id>,
+	pub recent_channels: Vec<SnapshotChannelPreview>,
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+	if input.len() <= max_bytes {
+		return input.to_owned();
+	}
+	let mut end = max_bytes;
+	while end > 0 && !input.is_char_boundary(end) {
+		end -= 1;
+	}
+	input[..end].to_owned()
+}
+
+fn strip_ephemeral_user_fields(user: &User) -> User {
+	User {
+		kind: user.kind,
+		webhook: user.webhook,
+		id: user.id,
+		name: truncate_utf8(&user.name, 512),
+		avatar: user
+			.avatar
+			.as_deref()
+			.filter(|h| valid_avatar_hash(h))
+			.map(str::to_owned),
+		discriminator: user.discriminator,
+		primary_guild: None,
+		cosmetics: None,
+	}
+}
+
+fn estimate_snapshot_channel_json_bytes(channel: &SnapshotChannel) -> usize {
+	128 + channel.name.len()
+		+ channel.icon.as_ref().map_or(0, String::len)
+		+ channel
+			.recipients
+			.iter()
+			.map(|u| 96 + u.name.len() + u.avatar.as_ref().map_or(0, String::len))
+			.sum::<usize>()
+}
+
+fn estimate_snapshot_preview_json_bytes(preview: &SnapshotChannelPreview) -> usize {
+	96 + preview.author_name.as_ref().map_or(0, String::len)
+		+ preview.excerpt.as_ref().map_or(0, String::len)
+}
+
 pub enum Command {
 	Polls(polls::Request),
 	StickerPacks,
@@ -802,6 +899,8 @@ pub struct State {
 	pub typing: typing::Typing,
 	pub permissions: permissions::Permissions,
 	pub archives: Option<archives::View>,
+	#[doc(hidden)]
+	pub archives_cache: archives::Cache,
 	pub posting: forum::Posting,
 	pub posts: forum::Posts,
 	/// The forum on screen, for its once-per-visit acknowledgement and card boundary.
@@ -810,6 +909,8 @@ pub struct State {
 	pub thread_starter: thread_starter::Starter,
 	pub thread_previews: thread_previews::Previews,
 	pub search: Option<search::SearchView>,
+	#[doc(hidden)]
+	pub pins_cache: search::PinsCache,
 	pub search_request: u64,
 	pub gifs: gifs::Gifs,
 	pub emoji_frecency: emoji_frecency::EmojiFrecency,
@@ -851,6 +952,8 @@ pub struct State {
 	pub user: Option<User>,
 	pub members: Option<MemberList>,
 	pub member_chunks: MemberChunks,
+	#[doc(hidden)]
+	pub member_list_cache: MemberListCache,
 	pub member_search: [member_search::View; 2],
 	pub member_search_nonce: u64,
 	pub direct_presences: Vec<MemberPresence>,
@@ -917,6 +1020,9 @@ pub struct State {
 	pub older_exhausted: bool,
 	pub gateway_connected: bool,
 	pub revision: u64,
+	/// Dedicated revision bumped ONLY on mutations affecting active-channel messages, reactions,
+	/// pins, blocks/ignores, channel switch, or author roles (never global presence/typing/voice).
+	pub timeline_revision: u64,
 	pub demo: bool,
 	#[doc(hidden)]
 	pub trail: Trail,
@@ -925,6 +1031,129 @@ pub struct State {
 const MEMBER_CHUNK: usize = 100;
 const MEMBER_CACHE_BYTES: usize = 1024 * 1024;
 const MEMBER_CACHE_CHUNKS: usize = 32;
+const MEMBER_LIST_CACHE_MAX_LISTS: usize = 16;
+const MEMBER_LIST_CACHE_MAX_SLOTS: usize = 200;
+const MEMBER_LIST_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+fn member_list_bytes(list: &MemberList) -> usize {
+	size_of::<MemberList>()
+		+ list.slots.capacity() * size_of::<Option<MemberSlot>>()
+		+ list.slot_bytes()
+		+ list.groups.capacity() * size_of::<(String, u64)>()
+		+ list
+			.groups
+			.iter()
+			.map(|(id, _)| id.capacity())
+			.sum::<usize>()
+		+ list.ranges.capacity() * size_of::<[usize; 2]>()
+}
+
+struct CachedMemberList {
+	guild: Id,
+	list_id: String,
+	list: MemberList,
+	bytes: usize,
+}
+
+/// Bounded per-`(guild, list_id)` LRU cache of member-list snapshots (max 16 lists / 2 MiB).
+#[derive(Default)]
+pub struct MemberListCache {
+	entries: std::collections::VecDeque<CachedMemberList>,
+	bytes: usize,
+}
+
+impl MemberListCache {
+	pub fn len(&self) -> usize {
+		self.entries.len()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.entries.is_empty()
+	}
+
+	pub fn bytes(&self) -> usize {
+		self.bytes
+	}
+
+	pub(crate) fn clear(&mut self) {
+		self.entries.clear();
+		self.bytes = 0;
+	}
+
+	pub(crate) fn remove_guild(&mut self, guild: Id) {
+		self.entries.retain(|entry| {
+			if entry.guild == guild {
+				self.bytes = self.bytes.saturating_sub(entry.bytes);
+				false
+			} else {
+				true
+			}
+		});
+	}
+
+	pub(crate) fn prune_guilds(&mut self, guilds: &BTreeSet<Id>) {
+		self.entries.retain(|entry| {
+			if guilds.contains(&entry.guild) {
+				true
+			} else {
+				self.bytes = self.bytes.saturating_sub(entry.bytes);
+				false
+			}
+		});
+	}
+
+	pub(crate) fn get_cloned(&mut self, guild: Id, list_id: &str) -> Option<MemberList> {
+		let index = self
+			.entries
+			.iter()
+			.position(|entry| entry.guild == guild && entry.list_id == list_id)?;
+		let entry = self.entries.remove(index)?;
+		let list = entry.list.clone();
+		self.entries.push_back(entry);
+		Some(list)
+	}
+
+	pub(crate) fn put(&mut self, guild: Id, list_id: String, list: MemberList) {
+		if guild.0 == 0
+			|| list_id.is_empty()
+			|| !list.lazy
+			|| list.freshness == Freshness::Unavailable
+			|| list.slots.len() > MEMBER_LIST_CACHE_MAX_SLOTS
+			|| !list.slots.iter().any(Option::is_some)
+		{
+			return;
+		}
+		if let Some(index) = self
+			.entries
+			.iter()
+			.position(|entry| entry.guild == guild && entry.list_id == list_id)
+			&& let Some(removed) = self.entries.remove(index)
+		{
+			self.bytes = self.bytes.saturating_sub(removed.bytes);
+		}
+		let entry_bytes = size_of::<CachedMemberList>()
+			.saturating_add(list_id.capacity())
+			.saturating_add(member_list_bytes(&list));
+		if entry_bytes > MEMBER_LIST_CACHE_MAX_BYTES {
+			return;
+		}
+		self.bytes = self.bytes.saturating_add(entry_bytes);
+		self.entries.push_back(CachedMemberList {
+			guild,
+			list_id,
+			list,
+			bytes: entry_bytes,
+		});
+		while self.entries.len() > MEMBER_LIST_CACHE_MAX_LISTS
+			|| self.bytes > MEMBER_LIST_CACHE_MAX_BYTES
+		{
+			let Some(evicted) = self.entries.pop_front() else {
+				break;
+			};
+			self.bytes = self.bytes.saturating_sub(evicted.bytes);
+		}
+	}
+}
 
 /// Decoded member-list chunks for the open request. The gateway subscription stays on the
 /// viewport. This cache is what the sidebar paints when the user scrolls back.
@@ -1054,6 +1283,7 @@ impl Default for State {
 			typing: typing::Typing::default(),
 			permissions: permissions::Permissions::default(),
 			archives: None,
+			archives_cache: archives::Cache::default(),
 			posting: forum::Posting::default(),
 			posts: forum::Posts::default(),
 			forum_visit: None,
@@ -1061,6 +1291,7 @@ impl Default for State {
 			thread_starter: Default::default(),
 			thread_previews: Default::default(),
 			search: None,
+			pins_cache: search::PinsCache::default(),
 			search_request: 0,
 			gifs: gifs::Gifs::default(),
 			emoji_frecency: emoji_frecency::EmojiFrecency::default(),
@@ -1093,6 +1324,7 @@ impl Default for State {
 			user: None,
 			members: None,
 			member_chunks: MemberChunks::default(),
+			member_list_cache: MemberListCache::default(),
 			member_search: Default::default(),
 			member_search_nonce: 0,
 			game_mentions: Default::default(),
@@ -1138,6 +1370,7 @@ impl Default for State {
 			older_exhausted: false,
 			gateway_connected: false,
 			revision: 0,
+			timeline_revision: 0,
 			demo: false,
 			trail: Trail::default(),
 		}
@@ -1150,6 +1383,374 @@ fn navigable(channel: &Channel) -> bool {
 		|| (channel.guild.is_some() && matches!(channel.kind, 15 | 16))
 }
 impl State {
+	/// Bumps [`Self::timeline_revision`] after an external timeline mutation (e.g. seeding from disk).
+	pub fn bump_timeline_revision(&mut self) {
+		self.timeline_revision = self.timeline_revision.wrapping_add(1);
+	}
+
+	/// Exports a compact, bounded workspace snapshot (no secrets/tokens) for Frame-1 startup.
+	pub fn export_workspace_snapshot(&self) -> Option<WorkspaceSnapshot> {
+		let user = self.user.as_ref().filter(|u| u.id.0 != 0)?;
+		let current_user = strip_ephemeral_user_fields(user);
+		let mut budget = MAX_WORKSPACE_SNAPSHOT_BYTES.saturating_sub(
+			256 + current_user.name.len() + current_user.avatar.as_ref().map_or(0, String::len),
+		);
+		let mut kept_channels = BTreeSet::new();
+		let mut kept_guilds = BTreeSet::new();
+		let mut total_channels = 0usize;
+
+		// Export private channels (DMs / group DMs), newest activity first.
+		let mut dm_refs: Vec<&Channel> = self
+			.channels
+			.iter()
+			.filter(|c| {
+				c.guild.is_none()
+					&& matches!(c.kind, 1 | 3)
+					&& c.id.0 != 0 && Some(c.id) != self.archived_thread
+			})
+			.collect();
+		dm_refs.sort_by(|a, b| {
+			b.last_message
+				.unwrap_or(b.id)
+				.cmp(&a.last_message.unwrap_or(a.id))
+				.then(b.id.cmp(&a.id))
+		});
+		let mut private_channels = Vec::new();
+		for channel in dm_refs.into_iter().take(MAX_SNAPSHOT_PRIVATE_CHANNELS) {
+			if total_channels >= MAX_SNAPSHOT_TOTAL_CHANNELS {
+				break;
+			}
+			let entry = SnapshotChannel {
+				id: channel.id,
+				parent_id: None,
+				kind: channel.kind,
+				position: channel.position,
+				name: truncate_utf8(&channel.name, 512),
+				icon: channel
+					.icon
+					.as_deref()
+					.filter(|h| valid_avatar_hash(h))
+					.map(str::to_owned),
+				last_message: channel.last_message.filter(|id| id.0 != 0),
+				recipients: channel
+					.recipients
+					.iter()
+					.filter(|r| r.id.0 != 0)
+					.take(64)
+					.map(strip_ephemeral_user_fields)
+					.collect(),
+				nsfw: channel.nsfw,
+			};
+			let cost = estimate_snapshot_channel_json_bytes(&entry);
+			if cost > budget {
+				break;
+			}
+			budget -= cost;
+			total_channels += 1;
+			kept_channels.insert(entry.id);
+			private_channels.push(entry);
+		}
+
+		// Group visible guild channels per guild so export is O(channels).
+		let mut by_guild: BTreeMap<Id, Vec<&Channel>> = BTreeMap::new();
+		for channel in &self.channels {
+			let Some(guild_id) = channel.guild else {
+				continue;
+			};
+			if channel.id.0 == 0
+				|| Some(channel.id) == self.archived_thread
+				|| (channel.kind != 4 && !self.can_view(channel.id))
+			{
+				continue;
+			}
+			by_guild.entry(guild_id).or_default().push(channel);
+		}
+		let mut guilds = Vec::new();
+		for guild in self.guilds.iter().take(MAX_SNAPSHOT_GUILDS) {
+			if guild.id.0 == 0 {
+				continue;
+			}
+			let guild_name = truncate_utf8(&guild.name, 512);
+			let guild_icon = guild
+				.icon
+				.as_deref()
+				.filter(|h| valid_avatar_hash(h))
+				.map(str::to_owned);
+			let guild_banner = guild
+				.banner
+				.as_deref()
+				.filter(|h| valid_avatar_hash(h))
+				.map(str::to_owned);
+			let guild_cost = 128
+				+ guild_name.len()
+				+ guild_icon.as_ref().map_or(0, String::len)
+				+ guild_banner.as_ref().map_or(0, String::len);
+			if guild_cost > budget {
+				break;
+			}
+			budget -= guild_cost;
+			let mut snap_channels = Vec::new();
+			if let Some(mut list) = by_guild.remove(&guild.id) {
+				list.sort_by_key(|c| (c.position, c.id));
+				for channel in list.into_iter().take(MAX_SNAPSHOT_CHANNELS_PER_GUILD) {
+					if total_channels >= MAX_SNAPSHOT_TOTAL_CHANNELS {
+						break;
+					}
+					let entry = SnapshotChannel {
+						id: channel.id,
+						parent_id: channel.parent_id.filter(|id| id.0 != 0),
+						kind: channel.kind,
+						position: channel.position,
+						name: truncate_utf8(&channel.name, 512),
+						icon: channel
+							.icon
+							.as_deref()
+							.filter(|h| valid_avatar_hash(h))
+							.map(str::to_owned),
+						last_message: channel.last_message.filter(|id| id.0 != 0),
+						recipients: Vec::new(),
+						nsfw: channel.nsfw,
+					};
+					let cost = estimate_snapshot_channel_json_bytes(&entry);
+					if cost > budget {
+						break;
+					}
+					budget -= cost;
+					total_channels += 1;
+					kept_channels.insert(entry.id);
+					snap_channels.push(entry);
+				}
+			}
+			kept_guilds.insert(guild.id);
+			guilds.push(SnapshotGuild {
+				id: guild.id,
+				name: guild_name,
+				icon: guild_icon,
+				banner: guild_banner,
+				channels: snap_channels,
+			});
+		}
+
+		let last_selected_channel = self.selected.filter(|id| kept_channels.contains(id));
+		let last_selected_guild = last_selected_channel
+			.and_then(|id| self.channel(id))
+			.and_then(|channel| channel.guild)
+			.filter(|guild| kept_guilds.contains(guild));
+
+		// Export bounded recent-channel preview metadata (active timeline + dormant windows).
+		let mut recent_channels = Vec::new();
+		let mut previewed = BTreeSet::new();
+		let active_preview = self.selected.and_then(|channel_id| {
+			let msg = self
+				.timeline
+				.iter()
+				.rev()
+				.find(|m| !self.timeline.is_deleted(m.id))?;
+			Some((channel_id, msg))
+		});
+		for (channel_id, message) in active_preview
+			.into_iter()
+			.chain(self.resident.latest_previews())
+		{
+			if recent_channels.len() >= MAX_SNAPSHOT_RECENT_CHANNELS {
+				break;
+			}
+			if !kept_channels.contains(&channel_id) || !previewed.insert(channel_id) {
+				continue;
+			}
+			let excerpt_source = message.display_text();
+			let trimmed = excerpt_source.trim();
+			let preview = SnapshotChannelPreview {
+				channel_id,
+				last_message_id: Some(message.id),
+				author_name: (!message.author.name.is_empty())
+					.then(|| truncate_utf8(&message.author.name, MAX_SNAPSHOT_NAME_BYTES)),
+				excerpt: (!trimmed.is_empty())
+					.then(|| truncate_utf8(trimmed, MAX_SNAPSHOT_PREVIEW_BYTES)),
+			};
+			let cost = estimate_snapshot_preview_json_bytes(&preview);
+			if cost > budget {
+				break;
+			}
+			budget -= cost;
+			recent_channels.push(preview);
+		}
+
+		Some(WorkspaceSnapshot {
+			current_user,
+			guilds,
+			private_channels,
+			last_selected_guild,
+			last_selected_channel,
+			recent_channels,
+		})
+	}
+
+	/// Hydrates [`State`] from a locally cached [`WorkspaceSnapshot`] so Frame 1 immediately
+	/// renders `state.user`, guilds, channels, and the last selected conversation before live
+	/// Gateway `READY` arrives and reconciles authoritatively.
+	///
+	/// Grants read-only view/history visibility for snapshotted channels while keeping
+	/// `auth = AuthState::Authenticating`, `gateway_connected = false`, and `freshness = Freshness::Stale`
+	/// so no writes/actions can occur until Gateway `READY` replaces permissions.
+	pub fn hydrate_workspace_snapshot(&mut self, snap: WorkspaceSnapshot) -> bool {
+		if snap.current_user.id.0 == 0
+			|| snap.current_user.name.is_empty()
+			|| snap.guilds.len() > MAX_SNAPSHOT_GUILDS
+			|| snap.private_channels.len() > MAX_SNAPSHOT_PRIVATE_CHANNELS
+		{
+			return false;
+		}
+		let mut guilds = Vec::with_capacity(snap.guilds.len());
+		let mut channels = Vec::new();
+		let mut perm_guilds = Vec::with_capacity(snap.guilds.len());
+		let mut perm_channels = Vec::new();
+
+		let placeholder_owner = if snap.current_user.id.0 == u64::MAX {
+			Id(u64::MAX - 1)
+		} else {
+			Id(u64::MAX)
+		};
+		for guild in snap.guilds {
+			if guild.id.0 == 0 || guild.channels.len() > MAX_SNAPSHOT_CHANNELS_PER_GUILD {
+				return false;
+			}
+			let guild_id = guild.id;
+			guilds.push(Guild {
+				default_message_notifications: None,
+				stickers: None,
+				emojis: None,
+				id: guild_id,
+				name: guild.name,
+				icon: guild.icon,
+				banner: guild.banner,
+			});
+			perm_guilds.push(model::permissions::Guild {
+				id: guild_id,
+				owner: Some(placeholder_owner),
+				roles: Some(vec![model::permissions::Role {
+					id: guild_id,
+					bits: model::permissions::VIEW_CHANNEL
+						| model::permissions::READ_MESSAGE_HISTORY,
+					name: String::new(),
+					color: 0,
+					secondary_color: None,
+					tertiary_color: None,
+					position: 0,
+					hoist: false,
+					managed: false,
+				}]),
+				member: Some(model::permissions::Member {
+					roles: Vec::new(),
+					timeout_until: None,
+				}),
+			});
+			for channel in guild.channels {
+				if channel.id.0 == 0 {
+					return false;
+				}
+				if !matches!(channel.kind, 10..=12) {
+					perm_channels.push(model::permissions::Channel {
+						id: channel.id,
+						guild: guild_id,
+						overwrites: Some(Vec::new()),
+					});
+				}
+				channels.push(Channel {
+					icon: channel.icon,
+					last_message: channel.last_message,
+					id: channel.id,
+					guild: Some(guild_id),
+					parent_id: channel.parent_id,
+					position: channel.position,
+					name: channel.name,
+					kind: channel.kind,
+					recipients: Vec::new(),
+					member_list_id: None,
+					message_count: None,
+					user_limit: None,
+					slowmode: 0,
+					nsfw: channel.nsfw,
+					tags: None,
+				});
+			}
+		}
+		for channel in snap.private_channels {
+			if channel.id.0 == 0 || channel.recipients.len() > 64 {
+				return false;
+			}
+			channels.push(Channel {
+				icon: channel.icon,
+				last_message: channel.last_message,
+				id: channel.id,
+				guild: None,
+				parent_id: None,
+				position: channel.position,
+				name: channel.name,
+				kind: channel.kind,
+				recipients: channel.recipients,
+				member_list_id: None,
+				message_count: None,
+				user_limit: None,
+				slowmode: 0,
+				nsfw: channel.nsfw,
+				tags: None,
+			});
+		}
+		let perm_snapshot = model::permissions::Snapshot {
+			guilds: perm_guilds,
+			channels: perm_channels,
+		};
+		let spare_bytes = (guilds.capacity() - guilds.len()) * size_of::<Guild>()
+			+ (channels.capacity() - channels.len()) * size_of::<Channel>();
+		let Ok(permission_state) = prepare_navigation(
+			&snap.current_user,
+			&guilds,
+			&channels,
+			perm_snapshot,
+			spare_bytes,
+		) else {
+			return false;
+		};
+
+		let generation = self.generation;
+		*self = Self {
+			generation,
+			auth: auth::AuthState::Authenticating,
+			user: Some(snap.current_user),
+			guilds,
+			channels,
+			permissions: permission_state,
+			freshness: Freshness::Stale,
+			gateway_connected: false,
+			status: "Connecting…",
+			revision: 1,
+			timeline_revision: 1,
+			..Self::default()
+		};
+		if let Some(channel_id) = snap.last_selected_channel
+			&& let Some(channel) = self.channel(channel_id)
+			&& navigable(channel)
+			&& self.can_view(channel_id)
+		{
+			let guild_id = channel.guild;
+			let is_dm = guild_id.is_none() && matches!(channel.kind, 1 | 3);
+			self.selected = Some(channel_id);
+			if is_dm {
+				self.last_viewed_dm = Some(channel_id);
+			} else if let Some(guild) = guild_id {
+				self.last_viewed_channels.push((guild, channel_id));
+			}
+		} else if let Some(guild_id) = snap.last_selected_guild
+			&& let Some(target) = self.guild_target(guild_id)
+		{
+			self.selected = Some(target);
+			self.last_viewed_channels.push((guild_id, target));
+		}
+		self.invalidate_navigation();
+		true
+	}
+
 	pub(crate) fn navigation_bytes(&self) -> usize {
 		if let Some((channels, guilds, bytes)) = self.navigation_index.bytes.get()
 			&& channels == self.channels.len()
@@ -1425,7 +2026,27 @@ impl State {
 		self.history_targeted = false;
 		self.history_navigation.clear();
 		if self.shared_member_list_id(channel).is_none() {
-			self.members = None;
+			let was_open = self.members.is_some();
+			self.park_current_member_list();
+			if was_open
+				&& let Some((guild, list_id)) = self
+					.channel(channel)
+					.filter(|c| !matches!(c.kind, 10..=12))
+					.and_then(|c| Some((c.guild?, self.member_list_id(c)?)))
+				&& let Some(mut cached) = self.member_list_cache.get_cloned(guild, &list_id)
+			{
+				// Keep cached members visible on Frame 0 while leaving `list.channel != selected`
+				// so the UI immediately issues `request_members()` to refresh live updates.
+				// Use `Id(0)` so `shared_member_list_id` and `park_current_member_list` never
+				// treat this cached preview as a live subscription on another guild's channel.
+				cached.freshness = Freshness::Stale;
+				cached.channel = Id(0);
+				self.member_chunks.clear();
+				self.member_chunks.merge(&cached);
+				self.members = Some(cached);
+			} else {
+				self.members = None;
+			}
 		}
 		self.member_search = Default::default();
 		self.selected = Some(channel);
@@ -1441,6 +2062,7 @@ impl State {
 		self.older_exhausted = false;
 		self.restore_reply(channel, parked_reply);
 		self.revision += 1;
+		self.bump_timeline_revision();
 		if self.channel(channel).is_some_and(|c| !c.supports_text()) {
 			self.cancel_history();
 			self.freshness = Freshness::Fresh;
@@ -1527,7 +2149,9 @@ impl State {
 		self.link_resolution.clear();
 		self.last_viewed_dm = None;
 		self.application_commands.clear();
-		self.selected = None;
+		if self.selected.take().is_some() {
+			self.bump_timeline_revision();
+		}
 		self.history_navigation.clear();
 		self.search_target = None;
 		self.restore_scroll = false;
@@ -1542,7 +2166,9 @@ impl State {
 		{
 			self.trail.drop_current();
 		}
-		self.selected = None;
+		if self.selected.take().is_some() {
+			self.bump_timeline_revision();
+		}
 		self.link_resolution.clear();
 		self.history_navigation.clear();
 		self.search_target = None;
@@ -1575,7 +2201,9 @@ impl State {
 				Place::Home => {
 					self.park_reply();
 					self.application_commands.clear();
-					self.selected = None;
+					if self.selected.take().is_some() {
+						self.bump_timeline_revision();
+					}
 					self.link_resolution.clear();
 					self.history_navigation.clear();
 					self.search_target = None;
@@ -1640,6 +2268,30 @@ impl State {
 			.filter(|current| current == &next_id)
 	}
 
+	fn park_current_member_list(&mut self) {
+		let Some(list) = self.members.as_ref() else {
+			return;
+		};
+		if !list.lazy
+			|| list.freshness == Freshness::Unavailable
+			|| !list.slots.iter().any(Option::is_some)
+		{
+			return;
+		}
+		let Some(guild) = list.guild else {
+			return;
+		};
+		let Some(list_id) = self
+			.channel(list.channel)
+			.filter(|c| c.guild == Some(guild) && !matches!(c.kind, 10..=12))
+			.and_then(|c| self.member_list_id(c))
+		else {
+			return;
+		};
+		let snapshot = list.clone();
+		self.member_list_cache.put(guild, list_id, snapshot);
+	}
+
 	pub fn request_members(&mut self) -> Option<Command> {
 		let index = self.channel_index(self.selected?)?;
 		let channel_id = self.channels[index].id;
@@ -1658,6 +2310,7 @@ impl State {
 				ranges,
 			});
 		}
+		self.park_current_member_list();
 		let channel = &self.channels[index];
 		self.member_request = self.member_request.wrapping_add(1);
 		self.member_chunks.clear();
@@ -1665,13 +2318,35 @@ impl State {
 			return None;
 		}
 		let thread = matches!(channel.kind, 10..=12);
+		let guild = channel.guild;
 		let list_id = self.member_list_id(channel);
-		let lazy = channel.guild.is_some() && !thread;
+		let lazy = guild.is_some() && !thread;
 		let ranges = if lazy && list_id.is_some() && self.freshness != Freshness::Unavailable {
 			vec![[0, 99]]
 		} else {
 			vec![]
 		};
+		if lazy
+			&& self.freshness != Freshness::Unavailable
+			&& let (Some(guild_id), Some(id)) = (guild, list_id.as_deref())
+			&& let Some(mut cached) = self.member_list_cache.get_cloned(guild_id, id)
+		{
+			cached.channel = channel_id;
+			cached.request = self.member_request;
+			cached.freshness = Freshness::Stale;
+			cached.ranges = ranges.clone();
+			self.member_chunks.merge(&cached);
+			self.members = Some(cached);
+			return Some(Command::Members {
+				thread: false,
+				guild,
+				channel: Some(channel_id),
+				request: self.member_request,
+				list_id,
+				ranges,
+			});
+		}
+		let channel = &self.channels[index];
 		let slots = if channel.guild.is_none() && self.freshness != Freshness::Unavailable {
 			let mut users = channel.recipients.clone();
 			if let Some(user) = &self.user
@@ -1731,6 +2406,7 @@ impl State {
 		Some(command)
 	}
 	pub fn close_members(&mut self) -> Command {
+		self.park_current_member_list();
 		self.member_request = self.member_request.wrapping_add(1);
 		self.member_chunks.clear();
 		self.members = None;
@@ -1829,6 +2505,7 @@ impl State {
 		self.newer_cursor = None;
 		self.newer_may_have_more = false;
 		self.revision += 1;
+		self.bump_timeline_revision();
 		let command = self.history_range(None, Some(after));
 		self.timeline.begin_page(false);
 		self.history_targeted = true;
@@ -1881,6 +2558,7 @@ impl State {
 			self.reply = None;
 			self.invalidate_members();
 			self.timeline.clear();
+			self.bump_timeline_revision();
 			self.cancel_history();
 			self.freshness = Freshness::Unavailable;
 			self.status = "Conversation no longer available in navigation";
@@ -1889,6 +2567,7 @@ impl State {
 		if !self.can_read_history(channel) {
 			self.cancel_history();
 			self.timeline.clear();
+			self.bump_timeline_revision();
 			self.reply = None;
 			self.freshness = if self.can_view(channel) && self.gateway_connected {
 				Freshness::Fresh
@@ -2099,6 +2778,7 @@ impl State {
 		}
 		if self.selected == Some(channel) {
 			self.search_target = None;
+			self.bump_timeline_revision();
 		}
 		Some(Command::Send {
 			sticker: sticker.map(|s| s.id),
@@ -2158,6 +2838,9 @@ impl State {
 		if !self.pending.iter().any(|p| p.delivery == Delivery::Sending) {
 			self.send_throttle_seen = false;
 		}
+		if self.selected == Some(channel) {
+			self.bump_timeline_revision();
+		}
 		self.status = failure;
 		true
 	}
@@ -2178,7 +2861,11 @@ impl State {
 			.pending
 			.iter()
 			.position(|p| p.nonce == nonce && p.delivery != Delivery::Sending)?;
-		Some(self.pending.remove(index).channel)
+		let channel = self.pending.remove(index).channel;
+		if self.selected == Some(channel) {
+			self.bump_timeline_revision();
+		}
+		Some(channel)
 	}
 	/// Reports a command the transport could not accept as a bounded outcome error.
 	pub fn command_rejected(&mut self, command: Command) {
@@ -2879,8 +3566,9 @@ impl State {
 			Event::ThreadChanged { guild, patch } => Some((*guild, patch.id)),
 			_ => None,
 		};
-		if let Some((_, id)) = archive_mutation {
+		if let Some((guild, id)) = archive_mutation {
 			self.forget_channel_reference_name(id);
+			self.archives_cache.remove_thread(guild, id);
 		}
 		if archive_mutation.is_some_and(|(guild, id)| {
 			self.archives.as_ref().is_some_and(|view| {
@@ -3042,8 +3730,54 @@ impl State {
 						*guild = actual;
 					}
 				}
+				let selected_guild = self
+					.selected
+					.and_then(|id| self.channel(id))
+					.and_then(|c| c.guild);
+				let affects_selected_roles = match &event {
+					permissions::Event::Snapshot(_) => {
+						self.member_list_cache.clear();
+						self.archives_cache.clear();
+						selected_guild.is_some()
+					}
+					permissions::Event::Guild(guild) => {
+						self.member_list_cache.remove_guild(guild.id);
+						self.archives_cache.remove_guild(guild.id);
+						selected_guild == Some(guild.id)
+					}
+					permissions::Event::Role { guild, .. }
+					| permissions::Event::RoleRemoved { guild, .. }
+					| permissions::Event::Owner { guild, .. }
+					| permissions::Event::UnavailableGuild(guild) => {
+						self.member_list_cache.remove_guild(*guild);
+						self.archives_cache.remove_guild(*guild);
+						selected_guild == Some(*guild)
+					}
+					permissions::Event::Member { guild, .. } => {
+						self.member_list_cache.remove_guild(*guild);
+						selected_guild == Some(*guild)
+					}
+					permissions::Event::Members(members) => {
+						for (guild, _, _) in members {
+							self.member_list_cache.remove_guild(*guild);
+						}
+						selected_guild
+							.is_some_and(|sg| members.iter().any(|(guild, _, _)| *guild == sg))
+					}
+					permissions::Event::Channel { guild, .. } => {
+						if let Some(guild) = guild {
+							self.member_list_cache.remove_guild(*guild);
+							self.archives_cache.remove_guild(*guild);
+						}
+						selected_guild.is_some() && *guild == selected_guild
+					}
+				};
 				self.server_admin.permissions_changed(&event);
-				self.update_permissions(event)
+				let res = self.update_permissions(event);
+				if affects_selected_roles {
+					self.bump_timeline_revision();
+				}
+				res
 			}
 			Event::Archives {
 				parent,
@@ -3059,6 +3793,9 @@ impl State {
 				result,
 			} => {
 				self.apply_thread_starter(thread, request, result);
+				if self.selected == Some(thread) {
+					self.bump_timeline_revision();
+				}
 				Ok(())
 			}
 			Event::ThreadPreview {
@@ -3067,6 +3804,7 @@ impl State {
 				result,
 			} => {
 				self.apply_thread_preview(thread, request, result);
+				self.bump_timeline_revision();
 				Ok(())
 			}
 			Event::ForumSummaries { request, results } => {
@@ -3170,7 +3908,25 @@ impl State {
 						| user_actions::Event::Friend { .. }
 						| user_actions::Event::Relationship { .. }
 				);
+				let affects_timeline = matches!(
+					&event,
+					user_actions::Event::Relationships(_)
+						| user_actions::Event::Relationship { .. }
+						| user_actions::Event::Restrictions(_)
+						| user_actions::Event::Restriction { .. }
+						| user_actions::Event::Nicknames(_)
+						| user_actions::Event::Nickname { .. }
+						| user_actions::Event::Written {
+							action: user_actions::Action::Block { .. }
+								| user_actions::Action::Ignore { .. }
+								| user_actions::Action::Nickname { .. },
+							..
+						}
+				);
 				let result = self.apply_user_action(event);
+				if affects_timeline {
+					self.bump_timeline_revision();
+				}
 				// A new friend's direct presence is authoritative; drop any shared-guild stand-in.
 				if friendship && !self.shared_presence_users.is_empty() {
 					self.prune_direct_presence();
@@ -3189,7 +3945,10 @@ impl State {
 				parents,
 				threads,
 				removed,
-			} => self.apply_threads_sync(guild, parents, threads, removed),
+			} => {
+				self.archives_cache.remove_guild(guild);
+				self.apply_threads_sync(guild, parents, threads, removed)
+			}
 			Event::ThreadInfo { guild, changes } => {
 				self.apply_thread_changes(Some(guild), changes);
 				Ok(())
@@ -3400,6 +4159,7 @@ impl State {
 					self.fail(auth::Failure::Capacity);
 					return;
 				}
+				self.archives_cache.remove_parent(channel.id);
 				if self
 					.archives
 					.as_ref()
@@ -3443,6 +4203,7 @@ impl State {
 				Ok(())
 			}
 			Event::ChannelChanged(patch) | Event::ThreadChanged { patch, .. } => {
+				self.archives_cache.remove_parent(patch.id);
 				if self
 					.archives
 					.as_ref()
@@ -3519,6 +4280,7 @@ impl State {
 						self.arrived_home();
 						self.invalidate_members();
 						self.timeline.clear();
+						self.bump_timeline_revision();
 						self.cancel_history();
 						self.freshness = Freshness::Unavailable;
 					}
@@ -3568,6 +4330,7 @@ impl State {
 					if self.selected == Some(channel) {
 						self.invalidate_members();
 						self.timeline.clear();
+						self.bump_timeline_revision();
 						self.freshness = Freshness::Unavailable;
 						self.cancel_history();
 						self.status = "Conversation unavailable; account removed";
@@ -3653,14 +4416,18 @@ impl State {
 					}
 				} else {
 					let kept_ranges = self.members.as_ref().map(|m| m.ranges.clone());
+					let mut author_membership_changed = false;
 					for slot in list.slots.iter().flatten() {
 						if let MemberSlot::Person(member) = slot {
-							self.timeline.apply_author_membership(
+							author_membership_changed |= self.timeline.apply_author_membership(
 								member.user.id,
 								&member.roles,
 								member.nick.as_deref(),
 							);
 						}
+					}
+					if author_membership_changed {
+						self.bump_timeline_revision();
 					}
 					let mut list = list;
 					if list.ranges.is_empty()
@@ -3670,7 +4437,27 @@ impl State {
 					}
 					self.member_chunks.merge(&list);
 					self.member_chunks.evict(&list.ranges);
-					self.members = Some(list);
+					let pending_holes = list.freshness != Freshness::Fresh
+						&& list.slots.iter().all(Option::is_none);
+					if list.lazy
+						&& list.freshness == Freshness::Fresh
+						&& list.slots.iter().any(Option::is_some)
+						&& let Some(guild) = list.guild
+						&& let Some(list_id) = self
+							.channel(list.channel)
+							.and_then(|channel| self.member_list_id(channel))
+					{
+						self.member_list_cache.put(guild, list_id, list.clone());
+					}
+					if pending_holes
+						&& let Some(existing) = self.members.as_mut()
+						&& existing.slots.iter().any(Option::is_some)
+					{
+						// Keep cached rows visible while waiting for the first populated snapshot.
+						existing.ranges = list.ranges;
+					} else {
+						self.members = Some(list);
+					}
 				}
 				Ok(())
 			}
@@ -3747,6 +4534,9 @@ impl State {
 				self.voice.dm_ringing.clear();
 				self.voice.ring_error = None;
 				self.members = None;
+				self.member_list_cache.clear();
+				self.pins_cache.clear();
+				self.archives_cache.clear();
 				self.member_search = Default::default();
 				self.clear_profile();
 				self.profile_cache.clear();
@@ -3771,6 +4561,7 @@ impl State {
 				self.interrupt_gif_favorites();
 				self.auth = auth::AuthState::Authenticated;
 				self.gateway_connected = true;
+				self.bump_timeline_revision();
 				self.status = if unavailable {
 					"Conversation no longer available in navigation"
 				} else {
@@ -3871,6 +4662,7 @@ impl State {
 					} else {
 						Freshness::Stale
 					};
+					self.bump_timeline_revision();
 				}
 				r
 			}
@@ -3916,6 +4708,7 @@ impl State {
 					self.application_commands.clear();
 					self.invalidate_members();
 					self.timeline.clear();
+					self.bump_timeline_revision();
 					self.freshness = Freshness::Unavailable;
 					self.status = "Channel unavailable or permission denied";
 				} else {
@@ -3972,12 +4765,17 @@ impl State {
                     // Loaded edits still reconcile; navigation/read state continues to observe it.
                     && (!self.history_targeted || self.timeline.get(m.id).is_some())
 				{
-					self.timeline.insert(m, true, false)
+					let res = self.timeline.insert(m, true, false);
+					if res.is_ok() {
+						self.bump_timeline_revision();
+					}
+					res
 				} else {
 					Ok(())
 				}
 			}
 			Event::Patch(mut p) => {
+				self.pins_cache.remove(p.channel);
 				if !matches!(p.content, Patch::Absent)
 					&& self.timeline.get(p.id).is_some_and(
 						|old| !matches!(p.edited, Patch::Value(at) if old.edited_at.is_some_and(|old| at < old)),
@@ -4001,12 +4799,17 @@ impl State {
 					&& self.can_view(p.channel)
 					&& self.freshness != Freshness::Unavailable
 				{
-					self.timeline.patch(p)
+					let res = self.timeline.patch(p);
+					if res.is_ok() {
+						self.bump_timeline_revision();
+					}
+					res
 				} else {
 					Ok(())
 				}
 			}
 			Event::Delete { channel, id } => {
+				self.pins_cache.remove(channel);
 				self.parked_replies.forget_targets(channel, &[id]);
 				self.read_state.activity.delete(channel, id);
 				self.forget_pending_replies(channel, &[id]);
@@ -4025,7 +4828,11 @@ impl State {
 					if self.reply_target() == Some(id) {
 						self.reply = None;
 					}
-					self.timeline.delete(id)
+					let res = self.timeline.delete(id);
+					if res.is_ok() {
+						self.bump_timeline_revision();
+					}
+					res
 				} else {
 					Ok(())
 				}
@@ -4046,10 +4853,12 @@ impl State {
 				request,
 				result,
 			} => {
+				self.pins_cache.remove(channel);
 				self.apply_pin_result(channel, message, pinned, request, result);
 				Ok(())
 			}
 			Event::DeleteBulk { channel, ids } => {
+				self.pins_cache.remove(channel);
 				self.parked_replies.forget_targets(channel, &ids);
 				self.thread_previews.forget(channel, &ids);
 				if ids.len() <= 100 {
@@ -4075,13 +4884,18 @@ impl State {
 					if self.reply_target().is_some_and(|id| ids.contains(&id)) {
 						self.reply = None;
 					}
-					ids.into_iter().try_for_each(|id| self.timeline.delete(id))
+					let res = ids.into_iter().try_for_each(|id| self.timeline.delete(id));
+					if res.is_ok() {
+						self.bump_timeline_revision();
+					}
+					res
 				} else {
 					Ok(())
 				}
 			}
 			Event::SendResult { nonce, result } => {
 				let mut reconciliation = Ok(());
+				let mut touched_selected = false;
 				match result {
 					Ok(m) => {
 						let correlated = self
@@ -4115,6 +4929,7 @@ impl State {
 						if let Some(p) = self.pending.iter_mut().find(|p| p.nonce == nonce) {
 							p.delivery = Delivery::Confirmed;
 							p.confirmed = Some(m.id);
+							touched_selected |= self.selected == Some(p.channel);
 						}
 						if accepted_reference
 							&& self.selected == Some(m.channel)
@@ -4129,9 +4944,12 @@ impl State {
 							&& self.timeline.get(m.id).is_none()
 							&& !self.history_targeted
 							&& (!m.reply_deleted || accepted_reference)
-							&& self.timeline.insert(m, false, false).is_err()
 						{
-							reconciliation = Err("Message exceeds safe capacity");
+							if self.timeline.insert(m, false, false).is_err() {
+								reconciliation = Err("Message exceeds safe capacity");
+							} else {
+								touched_selected = true;
+							}
 						}
 					}
 					Err(f) => {
@@ -4145,6 +4963,7 @@ impl State {
 							} else {
 								Delivery::Rejected
 							};
+							touched_selected |= self.selected == Some(p.channel);
 						}
 						if f.ends_session() {
 							self.fail(f);
@@ -4156,6 +4975,9 @@ impl State {
 				self.pending.retain(|p| p.delivery != Delivery::Confirmed);
 				if !self.pending.iter().any(|p| p.delivery == Delivery::Sending) {
 					self.send_throttle_seen = false;
+				}
+				if touched_selected && reconciliation.is_ok() {
+					self.bump_timeline_revision();
 				}
 				reconciliation
 			}
@@ -4231,7 +5053,11 @@ impl State {
 				);
 				self.member_search = Default::default();
 				self.members = None;
+				self.member_list_cache.clear();
+				self.pins_cache.clear();
+				self.archives_cache.clear();
 				self.timeline.clear();
+				self.bump_timeline_revision();
 				self.freshness = Freshness::Stale;
 				self.cancel_history();
 				self.status = "";
@@ -4272,6 +5098,7 @@ impl State {
 			self.status = status;
 			self.freshness = Freshness::Stale;
 			self.timeline.clear();
+			self.bump_timeline_revision();
 			self.cancel_history();
 		}
 		if self
@@ -4295,6 +5122,8 @@ impl State {
 			self.reconcile_notifications();
 			self.prune_resident();
 			self.prune_post_summaries();
+			let live_guilds: BTreeSet<_> = self.guilds.iter().map(|guild| guild.id).collect();
+			self.member_list_cache.prune_guilds(&live_guilds);
 		}
 		if self.search.is_some() && !self.can_search() {
 			self.clear_search();
@@ -4372,6 +5201,9 @@ impl State {
 		self.thread_info.retain(|id, _| !removed.contains(id));
 		for id in removed {
 			self.resident.remove(*id);
+			self.pins_cache.remove(*id);
+			self.archives_cache.remove_parent(*id);
+			self.posts.remove_cached_forum(*id);
 		}
 		if self
 			.archives
@@ -4398,6 +5230,7 @@ impl State {
 			self.reply = None;
 			self.invalidate_members();
 			self.timeline.clear();
+			self.bump_timeline_revision();
 			self.freshness = Freshness::Unavailable;
 			self.cancel_history();
 			self.status = "Conversation no longer available in navigation";
@@ -4451,6 +5284,9 @@ impl State {
 			self.profile_cache.clear();
 			self.disconnect_voice(failure.label());
 			self.gateway_connected = false;
+			self.member_list_cache.clear();
+			self.pins_cache.clear();
+			self.archives_cache.clear();
 			self.invalidate_members();
 			self.cancel_history();
 		}
@@ -6987,5 +7823,780 @@ mod tests {
 			apply(&mut state, Event::Message(message(200)));
 			assert!(state.timeline.is_empty()); // queued live content cannot undo revocation
 		}
+	}
+
+	#[test]
+	fn workspace_snapshot_export_hydrate_and_ready_reconcile_without_clearing_timeline() {
+		let own_user = User {
+			primary_guild: None,
+			cosmetics: None,
+			id: Id(50),
+			name: "SnapshotUser".into(),
+			avatar: Some("0123456789abcdef0123456789abcdef".into()),
+			webhook: false,
+			kind: AccountKind::Human,
+			discriminator: 0,
+		};
+		let friend = User {
+			id: Id(51),
+			name: "Friend".into(),
+			..own_user.clone()
+		};
+		let guild = Guild {
+			default_message_notifications: None,
+			stickers: None,
+			emojis: None,
+			id: Id(100),
+			name: "Main Guild".into(),
+			icon: Some("abcdef0123456789abcdef0123456789".into()),
+			banner: None,
+		};
+		let guild_channel = Channel {
+			icon: None,
+			last_message: Some(Id(500)),
+			id: Id(101),
+			guild: Some(Id(100)),
+			parent_id: None,
+			position: 0,
+			name: "general".into(),
+			kind: 0,
+			recipients: vec![],
+			member_list_id: Some("everyone".into()),
+			message_count: None,
+			user_limit: None,
+			slowmode: 0,
+			nsfw: false,
+			tags: None,
+		};
+		let dm_channel = Channel {
+			icon: None,
+			last_message: Some(Id(600)),
+			id: Id(201),
+			guild: None,
+			parent_id: None,
+			position: 0,
+			name: String::new(),
+			kind: 1,
+			recipients: vec![friend],
+			member_list_id: None,
+			message_count: None,
+			user_limit: None,
+			slowmode: 0,
+			nsfw: false,
+			tags: None,
+		};
+		let mut source = State {
+			auth: auth::AuthState::Authenticated,
+			gateway_connected: true,
+			freshness: Freshness::Fresh,
+			user: Some(own_user.clone()),
+			guilds: vec![guild.clone()],
+			channels: vec![guild_channel.clone(), dm_channel.clone()],
+			selected: Some(Id(101)),
+			..State::default()
+		};
+		grant_permissions(&mut source);
+		let mut msg = message(500);
+		msg.channel = Id(101);
+		source.timeline.insert(msg.clone(), false, false).unwrap();
+
+		let snap = source
+			.export_workspace_snapshot()
+			.expect("authenticated state exports snapshot");
+		assert_eq!(snap.current_user.id, Id(50));
+		assert_eq!(snap.guilds.len(), 1);
+		assert_eq!(snap.guilds[0].channels.len(), 1);
+		assert_eq!(snap.private_channels.len(), 1);
+		assert_eq!(snap.last_selected_guild, Some(Id(100)));
+		assert_eq!(snap.last_selected_channel, Some(Id(101)));
+		assert_eq!(snap.recent_channels.len(), 1);
+		assert_eq!(snap.recent_channels[0].channel_id, Id(101));
+
+		// Hydrate into a fresh startup State: Frame 1 immediately sees user, sidebar, and read access.
+		let mut restored = State::default();
+		assert!(restored.hydrate_workspace_snapshot(snap.clone()));
+		assert_eq!(restored.user.as_ref().map(|u| u.id), Some(Id(50)));
+		assert_eq!(restored.auth, auth::AuthState::Authenticating);
+		assert!(!restored.gateway_connected);
+		assert_eq!(restored.freshness, Freshness::Stale);
+		assert_eq!(restored.selected, Some(Id(101)));
+		assert!(restored.can_view(Id(101)));
+		assert!(restored.can_read_history(Id(101)));
+		assert!(!restored.can_send(Id(101)));
+
+		// Seed cached messages (as Desktop::new does from LocalStore), then reconcile live READY.
+		restored.timeline.seed_cache(vec![msg]).unwrap();
+		restored.bump_timeline_revision();
+		apply(
+			&mut restored,
+			Event::Ready {
+				user: own_user,
+				guilds: vec![guild],
+				channels: vec![guild_channel, dm_channel],
+				permissions: model::permissions::Snapshot {
+					guilds: vec![model::permissions::Guild {
+						id: Id(100),
+						owner: Some(Id(50)),
+						roles: Some(vec![]),
+						member: Some(model::permissions::Member {
+							roles: vec![],
+							timeout_until: None,
+						}),
+					}],
+					channels: vec![model::permissions::Channel {
+						id: Id(101),
+						guild: Id(100),
+						overwrites: Some(vec![]),
+					}],
+				},
+			},
+		);
+		assert_eq!(restored.auth, auth::AuthState::Authenticated);
+		assert!(restored.gateway_connected);
+		assert_eq!(restored.selected, Some(Id(101)));
+		assert!(
+			restored.timeline.get(Id(500)).is_some(),
+			"live READY reconciles over hydrated workspace without clearing visible messages"
+		);
+
+		// Invalid snapshot is rejected without mutating existing state.
+		let mut invalid = snap;
+		invalid.current_user.id = Id(0);
+		assert!(!restored.hydrate_workspace_snapshot(invalid));
+		assert_eq!(restored.user.as_ref().map(|u| u.id), Some(Id(50)));
+	}
+
+	#[test]
+	fn member_list_lru_cache_restores_on_switch_enforces_bound_and_clears_on_permissions() {
+		let user = message(1).author;
+		let total_guilds = MEMBER_LIST_CACHE_MAX_LISTS as u64 + 2;
+		let guilds: Vec<_> = (1..=total_guilds)
+			.map(|g| Guild {
+				default_message_notifications: None,
+				stickers: None,
+				emojis: None,
+				id: Id(g),
+				name: format!("Guild {g}"),
+				icon: None,
+				banner: None,
+			})
+			.collect();
+		let channels: Vec<_> = (1..=total_guilds)
+			.map(|g| Channel {
+				icon: None,
+				last_message: None,
+				id: Id(100 + g),
+				guild: Some(Id(g)),
+				parent_id: None,
+				position: 0,
+				name: format!("ch-{g}"),
+				kind: 0,
+				recipients: vec![],
+				member_list_id: Some(format!("list-{g}")),
+				message_count: None,
+				user_limit: None,
+				slowmode: 0,
+				nsfw: false,
+				tags: None,
+			})
+			.collect();
+		let mut state = State {
+			user: Some(user.clone()),
+			auth: auth::AuthState::Authenticated,
+			gateway_connected: true,
+			freshness: Freshness::Fresh,
+			guilds,
+			channels,
+			..State::default()
+		};
+		state
+			.permissions
+			.replace(model::permissions::Snapshot {
+				guilds: (1..=total_guilds)
+					.map(|g| model::permissions::Guild {
+						id: Id(g),
+						owner: Some(Id(999)),
+						roles: Some(vec![model::permissions::Role {
+							id: Id(g),
+							bits: model::permissions::VIEW_CHANNEL
+								| model::permissions::READ_MESSAGE_HISTORY,
+							name: String::new(),
+							color: 0,
+							secondary_color: None,
+							tertiary_color: None,
+							position: 0,
+							hoist: false,
+							managed: false,
+						}]),
+						member: Some(model::permissions::Member {
+							roles: vec![],
+							timeout_until: None,
+						}),
+					})
+					.collect(),
+				channels: (1..=total_guilds)
+					.map(|g| model::permissions::Channel {
+						id: Id(100 + g),
+						guild: Id(g),
+						overwrites: Some(vec![]),
+					})
+					.collect(),
+			})
+			.unwrap();
+
+		let populate_guild = |state: &mut State, g: u64| {
+			let ch = Id(100 + g);
+			state.select(ch);
+			let cmd = state.request_members().unwrap();
+			let Command::Members { request, .. } = cmd else {
+				panic!("expected Members command")
+			};
+			apply(
+				state,
+				Event::Members(MemberList {
+					guild: Some(Id(g)),
+					channel: ch,
+					request,
+					start: 0,
+					slots: vec![Some(MemberSlot::Person(Member {
+						roles: vec![],
+						user: user.clone(),
+						nick: Some(format!("Member-{g}")),
+						status: Some("online".into()),
+						custom_status: None,
+						activities: vec![],
+						clients: model::ClientPlatforms::default(),
+					}))],
+					total: 1,
+					lazy: true,
+					freshness: Freshness::Fresh,
+					groups: vec![("online".into(), 1)],
+					ranges: vec![[0, 99]],
+				}),
+			);
+		};
+
+		// Populate all 18 guilds; LRU cache stays strictly capped at 16 lists and <= 2 MiB.
+		for g in 1..=total_guilds {
+			populate_guild(&mut state, g);
+		}
+		assert_eq!(state.member_list_cache.len(), MEMBER_LIST_CACHE_MAX_LISTS);
+		assert!(state.member_list_cache.bytes() <= MEMBER_LIST_CACHE_MAX_BYTES);
+
+		// Switching back to a cached guild restores its members immediately (never None!).
+		let target = total_guilds - 1;
+		state.select(Id(100 + target));
+		assert!(state.members.is_some());
+		let cmd = state.request_members().unwrap();
+		assert!(matches!(cmd, Command::Members { .. }));
+		let restored = state.members.as_ref().unwrap();
+		assert_eq!(restored.guild, Some(Id(target)));
+		assert_eq!(restored.freshness, Freshness::Stale);
+		match state.member_slot(0) {
+			Some(MemberSlot::Person(m)) => {
+				assert_eq!(m.nick.as_deref(), Some(format!("Member-{target}").as_str()))
+			}
+			_ => panic!("cached member slot should be restored immediately on switch"),
+		}
+
+		// A Loading hole update does not wipe restored cached rows.
+		let req = restored.request;
+		apply(
+			&mut state,
+			Event::Members(MemberList {
+				guild: Some(Id(target)),
+				channel: Id(100 + target),
+				request: req,
+				start: 0,
+				slots: vec![None; 100],
+				total: 1,
+				lazy: true,
+				freshness: Freshness::Loading,
+				groups: vec![],
+				ranges: vec![[0, 99]],
+			}),
+		);
+		assert!(state.members.as_ref().unwrap().slots[0].is_some());
+
+		// PermissionsChanged clears cached member lists.
+		apply(&mut state, Event::PermissionsChanged);
+		assert!(state.member_list_cache.is_empty());
+	}
+
+	#[test]
+	fn search_pins_archives_and_forum_retain_results_during_refresh_and_bound_caches() {
+		let user = message(1).author;
+		let mut channels = Vec::new();
+		for id in 1..=10u64 {
+			channels.push(Channel {
+				icon: None,
+				last_message: Some(Id(id * 10)),
+				id: Id(id),
+				guild: Some(Id(1)),
+				parent_id: None,
+				position: id as i32,
+				name: format!("ch-{id}"),
+				kind: 0,
+				recipients: vec![],
+				member_list_id: None,
+				message_count: None,
+				user_limit: None,
+				slowmode: 0,
+				nsfw: false,
+				tags: None,
+			});
+			channels.push(Channel {
+				icon: None,
+				last_message: Some(Id(id * 100)),
+				id: Id(200 + id),
+				guild: Some(Id(1)),
+				parent_id: None,
+				position: id as i32,
+				name: format!("forum-{id}"),
+				kind: 15,
+				recipients: vec![],
+				member_list_id: None,
+				message_count: None,
+				user_limit: None,
+				slowmode: 0,
+				nsfw: false,
+				tags: None,
+			});
+		}
+		let mut state = State {
+			auth: auth::AuthState::Authenticated,
+			gateway_connected: true,
+			freshness: Freshness::Fresh,
+			user: Some(user.clone()),
+			guilds: vec![Guild {
+				default_message_notifications: None,
+				stickers: None,
+				emojis: None,
+				id: Id(1),
+				name: "Guild".into(),
+				icon: None,
+				banner: None,
+			}],
+			channels,
+			selected: Some(Id(1)),
+			..State::default()
+		};
+		grant_permissions(&mut state);
+
+		let hit = |channel: Id, id: u64| SearchHit {
+			id: Id(id),
+			channel,
+			author: user.clone(),
+			mentions: vec![],
+			excerpt: "cached hit".into(),
+			attachments: vec![],
+			embeds: vec![],
+		};
+
+		// Search keeps previous results during new search & page change.
+		state.request_search("hello".into(), None).unwrap();
+		state.apply_search(
+			Id(1),
+			state.search_request,
+			Ok(search::Outcome::Page(SearchPage {
+				hits: vec![hit(Id(1), 50)],
+				total: 50,
+				partial: false,
+				pin_cursor: None,
+			})),
+		);
+		state.request_search_page(1).unwrap();
+		assert!(state.search.as_ref().unwrap().loading);
+		assert!(
+			state.search.as_ref().unwrap().page.is_some(),
+			"page switch retains previous page while loading"
+		);
+		state.request_search("world".into(), None).unwrap();
+		assert!(
+			state.search.as_ref().unwrap().page.is_some(),
+			"new search in same scope retains previous page while loading"
+		);
+
+		// Pins cache retains up to 8 channels and restores immediately on reopen.
+		for ch in 1..=10u64 {
+			state.selected = Some(Id(ch));
+			state.request_pins().unwrap();
+			state.apply_search(
+				Id(ch),
+				state.search_request,
+				Ok(search::Outcome::Pins(SearchPage {
+					hits: vec![hit(Id(ch), 100 + ch)],
+					total: 1,
+					partial: false,
+					pin_cursor: None,
+				})),
+			);
+			state.clear_search();
+		}
+		assert_eq!(state.pins_cache.len(), 8);
+		state.selected = Some(Id(10));
+		state.request_pins().unwrap();
+		assert!(state.search.as_ref().unwrap().loading);
+		assert_eq!(
+			state.search.as_ref().unwrap().page.as_ref().unwrap().hits[0].id,
+			Id(110)
+		);
+
+		// Archives cache retains up to 8 entries and restores immediately on refresh/reopen.
+		for ch in 1..=10u64 {
+			state
+				.request_archives(Id(ch), model::archives::Kind::Public, None)
+				.unwrap();
+			let thread = Channel {
+				icon: None,
+				last_message: None,
+				id: Id(500 + ch),
+				guild: Some(Id(1)),
+				parent_id: Some(Id(ch)),
+				position: 0,
+				name: "archived".into(),
+				kind: 11,
+				recipients: vec![],
+				member_list_id: None,
+				message_count: None,
+				user_limit: None,
+				slowmode: 0,
+				nsfw: false,
+				tags: None,
+			};
+			state.apply_archives(
+				Id(ch),
+				state.search_request,
+				Ok(model::archives::Page {
+					threads: vec![thread],
+					next: None,
+				}),
+			);
+			state.clear_archives();
+		}
+		assert_eq!(state.archives_cache.len(), 8);
+		state
+			.request_archives(Id(10), model::archives::Kind::Public, None)
+			.unwrap();
+		assert!(state.archives.as_ref().unwrap().loading);
+		assert_eq!(
+			state
+				.archives
+				.as_ref()
+				.unwrap()
+				.page
+				.as_ref()
+				.unwrap()
+				.threads[0]
+				.id,
+			Id(510)
+		);
+
+		// Forum cache retains up to 8 forums and keeps fetched/previews on reload and revisit.
+		for i in 1..=10u64 {
+			let forum_id = Id(200 + i);
+			let post_id = Id(800 + i);
+			state.request_forum_posts(forum_id, false).unwrap();
+			let post = Channel {
+				icon: None,
+				last_message: Some(Id(900 + i)),
+				id: post_id,
+				guild: Some(Id(1)),
+				parent_id: Some(forum_id),
+				position: 0,
+				name: format!("post-{i}"),
+				kind: 11,
+				recipients: vec![],
+				member_list_id: None,
+				message_count: Some(1),
+				user_limit: None,
+				slowmode: 0,
+				nsfw: false,
+				tags: None,
+			};
+			let starter = model::forum::Starter {
+				image: None,
+				reactions: vec![model::Reaction {
+					emoji: model::ReactionEmoji {
+						id: None,
+						name: Some("🔥".into()),
+					},
+					count: 3,
+					me: false,
+					me_burst: false,
+				}],
+			};
+			state.apply_forum_posts(
+				forum_id,
+				state.posts.request,
+				Ok(model::forum::Page {
+					threads: vec![post],
+					more: false,
+					previews: vec![(post_id, starter)],
+				}),
+			);
+		}
+		assert_eq!(state.posts.cached_forum_count(), forum::MAX_CACHED_FORUMS);
+		// Reloading current forum retains `fetched` and cached post preview while refreshing.
+		state.reload_forum_posts(Id(210));
+		assert!(state.posts.fetched);
+		assert!(
+			state
+				.post_reaction(state.channel(Id(810)).unwrap())
+				.is_some()
+		);
+		state.request_forum_posts(Id(210), false).unwrap();
+		assert!(state.posts.loading && state.posts.fetched);
+		// Switching back to cached forum 209 restores its preview and fetched flag immediately.
+		state.request_forum_posts(Id(209), false).unwrap();
+		assert!(state.posts.loading && state.posts.fetched);
+		assert!(
+			state
+				.post_reaction(state.channel(Id(809)).unwrap())
+				.is_some()
+		);
+	}
+
+	#[test]
+	fn timeline_revision_filters_unrelated_events_and_favorites_revision_tracks_gif_changes() {
+		let own = User {
+			primary_guild: None,
+			cosmetics: None,
+			id: Id(1),
+			name: "Self".into(),
+			avatar: None,
+			webhook: false,
+			kind: AccountKind::Human,
+			discriminator: 0,
+		};
+		let mut state = State {
+			auth: auth::AuthState::Authenticated,
+			gateway_connected: true,
+			freshness: Freshness::Fresh,
+			user: Some(own.clone()),
+			guilds: vec![Guild {
+				default_message_notifications: None,
+				stickers: None,
+				emojis: None,
+				id: Id(10),
+				name: "Guild".into(),
+				icon: None,
+				banner: None,
+			}],
+			channels: vec![
+				Channel {
+					icon: None,
+					last_message: None,
+					id: Id(1),
+					guild: Some(Id(10)),
+					parent_id: None,
+					position: 0,
+					name: "active".into(),
+					kind: 0,
+					recipients: vec![],
+					member_list_id: Some("list".into()),
+					message_count: None,
+					user_limit: None,
+					slowmode: 0,
+					nsfw: false,
+					tags: None,
+				},
+				Channel {
+					icon: None,
+					last_message: None,
+					id: Id(2),
+					guild: Some(Id(10)),
+					parent_id: None,
+					position: 1,
+					name: "other".into(),
+					kind: 0,
+					recipients: vec![],
+					member_list_id: Some("list".into()),
+					message_count: None,
+					user_limit: None,
+					slowmode: 0,
+					nsfw: false,
+					tags: None,
+				},
+			],
+			selected: Some(Id(1)),
+			..State::default()
+		};
+		grant_permissions(&mut state);
+
+		// Seed active message authored by user Id(9).
+		let mut active_msg = message(100);
+		active_msg.channel = Id(1);
+		active_msg.author.id = Id(9);
+		let rev_before = state.timeline_revision;
+		apply(&mut state, Event::Message(active_msg));
+		assert_eq!(state.timeline_revision, rev_before + 1);
+
+		// Unrelated events (presence, typing, voice, other-channel message/delete/reactions) do NOT bump timeline_revision.
+		let settled = state.timeline_revision;
+		apply(
+			&mut state,
+			Event::DirectPresence(vec![presence::Update {
+				user: Id(9),
+				avatar: Patch::Absent,
+				status: Patch::Value("online".into()),
+				custom_status: Patch::Absent,
+				activities: Patch::Absent,
+				clients: Patch::Absent,
+			}]),
+		);
+		apply(
+			&mut state,
+			Event::Typing(typing::Signal {
+				channel: Id(1),
+				user: Id(9),
+				timestamp: 1_700_000_000,
+			}),
+		);
+		apply(
+			&mut state,
+			Event::Voice(voice::Event::Snapshot {
+				partial: false,
+				guild: Some(Id(10)),
+				participants: vec![],
+			}),
+		);
+		let mut other_msg = message(200);
+		other_msg.channel = Id(2);
+		apply(&mut state, Event::Message(other_msg));
+		apply(
+			&mut state,
+			Event::Delete {
+				channel: Id(2),
+				id: Id(200),
+			},
+		);
+		assert_eq!(
+			state.timeline_revision, settled,
+			"presence/typing/voice/other-channel events must not bump timeline_revision"
+		);
+
+		// Active-channel patch, block relationship, author role update, and channel switch DO bump timeline_revision.
+		apply(
+			&mut state,
+			Event::Patch(MessagePatch {
+				poll: Patch::Absent,
+				sticker_items: Patch::Absent,
+				flags: Patch::Absent,
+				components: Patch::Absent,
+				application_id: Patch::Absent,
+				extra_content: Default::default(),
+				reactions: Patch::Absent,
+				id: Id(100),
+				channel: Id(1),
+				content: Patch::Value("Edited".into()),
+				mentions: Patch::Absent,
+				edited: Patch::Value(10),
+				embeds: Patch::Absent,
+				embeds_suppressed: Patch::Absent,
+				attachments: Patch::Absent,
+			}),
+		);
+		assert!(state.timeline_revision > settled);
+
+		let after_patch = state.timeline_revision;
+		apply(
+			&mut state,
+			Event::UserAction(user_actions::Event::Relationship {
+				user: Id(9),
+				blocked: true,
+			}),
+		);
+		assert!(state.timeline_revision > after_patch);
+
+		// Members event with unrelated user does NOT bump timeline_revision; author role update DOES.
+		let cmd = state.request_members().unwrap();
+		let Command::Members { request, .. } = cmd else {
+			panic!()
+		};
+		let before_members = state.timeline_revision;
+		apply(
+			&mut state,
+			Event::Members(MemberList {
+				guild: Some(Id(10)),
+				channel: Id(1),
+				request,
+				start: 0,
+				slots: vec![Some(MemberSlot::Person(Member {
+					roles: vec![Id(44)],
+					user: User {
+						id: Id(777),
+						name: "NotAnAuthor".into(),
+						..own.clone()
+					},
+					nick: Some("Nick".into()),
+					status: None,
+					custom_status: None,
+					activities: vec![],
+					clients: ClientPlatforms::default(),
+				}))],
+				total: 1,
+				lazy: true,
+				freshness: Freshness::Fresh,
+				groups: vec![],
+				ranges: vec![[0, 99]],
+			}),
+		);
+		assert_eq!(state.timeline_revision, before_members);
+		apply(
+			&mut state,
+			Event::Members(MemberList {
+				guild: Some(Id(10)),
+				channel: Id(1),
+				request,
+				start: 0,
+				slots: vec![Some(MemberSlot::Person(Member {
+					roles: vec![Id(44)],
+					user: User {
+						id: Id(9),
+						name: "Author".into(),
+						..own
+					},
+					nick: Some("NewNick".into()),
+					status: None,
+					custom_status: None,
+					activities: vec![],
+					clients: ClientPlatforms::default(),
+				}))],
+				total: 1,
+				lazy: true,
+				freshness: Freshness::Fresh,
+				groups: vec![],
+				ranges: vec![[0, 99]],
+			}),
+		);
+		assert!(state.timeline_revision > before_members);
+
+		// Channel switch bumps timeline_revision.
+		let before_switch = state.timeline_revision;
+		state.select(Id(2));
+		assert!(state.timeline_revision > before_switch);
+
+		// state.gifs.favorites_revision bumps on favorite changes, never on GIF search.
+		let gif = Gif {
+			id: "g1".into(),
+			title: "Wave".into(),
+			url: "https://tenor.com/view/synthetic-wave-1".into(),
+			preview: "https://media.tenor.com/g1/tenor.png".into(),
+			width: 200,
+			height: 150,
+		};
+		assert_eq!(state.gifs.favorites_revision, 0);
+		let _ = state.request_gifs(Some("wave"));
+		assert_eq!(state.gifs.favorites_revision, 0);
+		state.restore_gif_favorites(vec![gif.clone()]);
+		assert_eq!(state.gifs.favorites_revision, 1);
+		assert!(state.toggle_gif_favorite(&gif));
+		assert_eq!(state.gifs.favorites_revision, 2);
+		let Some(Command::GifFavorites { request, .. }) = state.request_gif_favorites() else {
+			panic!()
+		};
+		state.apply_gif_favorites(request, Ok(vec![gif]));
+		assert_eq!(state.gifs.favorites_revision, 3);
 	}
 }

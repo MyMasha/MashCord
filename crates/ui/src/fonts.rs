@@ -161,19 +161,7 @@ impl Settings {
 		const SELECT: f32 = design::SELECT_HEIGHT;
 		let colors = design::palette(ui);
 		ui.add_space(4.0);
-		let Some(families) = &self.families else {
-			// The family list opens from this select, so the select is what stands in for it.
-			crate::skeleton::custom(
-				ui,
-				&crate::i18n::translate("fonts-show-loading"),
-				egui::vec2(ui.available_width(), SELECT),
-				|painter, rect, fill| {
-					// Field-shaped, like the select it stands in for.
-					crate::skeleton::control(painter, fill, rect, crate::skeleton::CONTROL_RADIUS);
-				},
-			);
-			return;
-		};
+		let families: &[String] = self.families.as_deref().unwrap_or(&[]);
 		let default = crate::i18n::translate("fonts-show-inter-default");
 		let current = self.name.clone().unwrap_or_else(|| default.clone());
 		let (rect, button) = ui.allocate_exact_size(

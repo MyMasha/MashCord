@@ -51,11 +51,24 @@ pub const FRAME_EDGE: u32 = 1024;
 pub const EFFECT_EDGE: u32 = 1024;
 const REQUESTS: usize = 128;
 const RETRY: Duration = Duration::from_secs(5);
+const RETRY_BACKOFF: [Duration; 3] = [
+	Duration::from_secs(5),
+	Duration::from_secs(15),
+	Duration::from_secs(60),
+];
 /// A load unanswered for this long (beyond the 15 s HTTP timeout plus 5 s connect) is treated as
 /// failed for painting, so a stranded request shows fallback art rather than loading forever.
 const STALLED: Duration = Duration::from_secs(30);
 /// Most image loads tracked at once; [`Avatars::request`] refuses new keys beyond it.
 const ATTEMPTS: usize = 2048;
+
+fn format_emoji_key(buf: &mut [u8; 32], id: model::Id) -> &str {
+	use std::io::Write as _;
+	let mut cursor = std::io::Cursor::new(&mut buf[..]);
+	let _ = write!(cursor, "emoji-{id}");
+	let len = cursor.position() as usize;
+	std::str::from_utf8(&buf[..len]).expect("ascii key")
+}
 
 struct Fit {
 	edge: u32,
@@ -93,8 +106,8 @@ pub(crate) struct Avatars {
 	/// Effect layers already decoded again once; losing their frames again (an effect larger
 	/// than the animation pool) shows them as stills instead of decoding in a loop.
 	effect_reloaded: HashSet<String>,
-	textures: HashMap<String, (Instant, TextureHandle)>,
-	emoji_textures: HashMap<String, (Instant, TextureHandle)>,
+	textures: HashMap<String, (Instant, TextureHandle, u64)>,
+	emoji_textures: HashMap<String, (Instant, TextureHandle, u64)>,
 	sources: HashMap<String, Arc<ColorImage>>,
 	source_bytes: usize,
 	fits: HashMap<String, Vec<Fit>>,
@@ -105,25 +118,49 @@ pub(crate) struct Avatars {
 	bytes: usize,
 	pub revision: u64,
 	attempts: HashMap<String, (Instant, bool)>,
+	/// Consecutive failure count per key for exponential backoff + max retry cap.
+	retry_counts: HashMap<String, u8>,
 	/// Keys whose last load failed. Their fallback art stays up through retries instead of
 	/// flickering back to the loading placeholder; a successful load clears the mark.
 	failed: HashSet<String>,
 	requests: Vec<String>,
 	media: media::MediaLibrary,
+	/// Shared per-pass timestamp and coalesced 33 ms wakeup so N staggered animations share one tick.
+	animation_wake_pass: u64,
+	animation_pass_now: Option<Instant>,
+	next_animation_wake: Option<Instant>,
+	/// Monotonic frame pass counter (`current_paint_pass = paint_pass + 1`).
+	paint_pass: u64,
+	last_completed_pass: u64,
+	/// Lower bound on the next idle release across animations, textures and emoji textures.
+	next_release_at: Option<Instant>,
 }
 
 impl Animation {
-	fn advance(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
+	fn advance(
+		&mut self,
+		ctx: &egui::Context,
+		now: Instant,
+	) -> (Option<TextureHandle>, Option<Instant>) {
 		let total_nanos = self.total.as_nanos();
 		if total_nanos == 0 {
-			return None;
+			return (None, None);
 		}
-		let elapsed_nanos = (self.started.elapsed().as_nanos() % total_nanos) as u64;
-		self.seek(ctx, Duration::from_nanos(elapsed_nanos))
+		let elapsed_nanos =
+			(now.saturating_duration_since(self.started).as_nanos() % total_nanos) as u64;
+		self.seek(ctx, now, Duration::from_nanos(elapsed_nanos))
 	}
 	/// Shows the frame at `elapsed` into the clip, which must be shorter than `total`.
-	fn seek(&mut self, ctx: &egui::Context, mut elapsed: Duration) -> Option<TextureHandle> {
-		let now = Instant::now();
+	/// Returns the active texture handle and the desired next wakeup instant (coalesced by caller).
+	fn seek(
+		&mut self,
+		ctx: &egui::Context,
+		now: Instant,
+		mut elapsed: Duration,
+	) -> (Option<TextureHandle>, Option<Instant>) {
+		if !crate::design::viewport_active(ctx) {
+			return (self.texture.clone(), None);
+		}
 		self.played = now;
 		let mut target_index = self.frames.len().saturating_sub(1);
 		let mut frame_remaining = Duration::ZERO;
@@ -137,13 +174,16 @@ impl Animation {
 		}
 
 		if self.frame != target_index {
-			if now < self.next_upload {
-				ctx.request_repaint_after(self.next_upload - now);
-				return self.texture.clone();
+			if self.frame != usize::MAX && now < self.next_upload {
+				return (self.texture.clone(), Some(self.next_upload));
 			}
 			let image = &self.frames[target_index].1;
 			if let Some(texture) = &mut self.texture {
-				texture.set(image.clone(), egui::TextureOptions::LINEAR);
+				if texture.resolution() == image.resolution() {
+					texture.set_partial([0, 0], image.clone(), egui::TextureOptions::LINEAR);
+				} else {
+					texture.set(image.clone(), egui::TextureOptions::LINEAR);
+				}
 			} else {
 				self.texture = Some(ctx.load_texture(
 					"service-animation",
@@ -155,8 +195,10 @@ impl Animation {
 			self.next_upload = now + ANIMATION_INTERVAL;
 		}
 
-		ctx.request_repaint_after(frame_remaining.max(Duration::from_millis(1)));
-		self.texture.clone()
+		let delay = frame_remaining
+			.max(self.next_upload.saturating_duration_since(now))
+			.max(ANIMATION_INTERVAL);
+		(self.texture.clone(), Some(now + delay))
 	}
 }
 
@@ -227,6 +269,68 @@ fn is_animated_profile_or_avatar_key(key: &str) -> bool {
 }
 
 impl Avatars {
+	#[inline]
+	fn current_paint_pass(&self) -> u64 {
+		self.paint_pass + 1
+	}
+
+	fn note_release_deadline(&mut self, at: Instant) {
+		self.next_release_at = Some(self.next_release_at.map_or(at, |cur| cur.min(at)));
+	}
+
+	fn animation_now(&mut self, ctx: &egui::Context) -> Instant {
+		let pass = ctx.cumulative_pass_nr();
+		if self.animation_wake_pass != pass || self.animation_pass_now.is_none() {
+			self.animation_wake_pass = pass;
+			self.animation_pass_now = Some(Instant::now());
+			self.next_animation_wake = None;
+		}
+		self.animation_pass_now.expect("animation pass now")
+	}
+
+	pub(super) fn schedule_animation_wake(&mut self, ctx: &egui::Context, target: Instant) {
+		if !crate::design::viewport_active(ctx) {
+			return;
+		}
+		let pass_now = self.animation_now(ctx);
+		let raw_wait = target
+			.saturating_duration_since(pass_now)
+			.max(ANIMATION_INTERVAL);
+		let step_ms = ANIMATION_INTERVAL.as_millis() as u64;
+		let wait_ms = raw_wait.as_millis().min(u128::from(u64::MAX - step_ms)) as u64;
+		let snapped_ms = ((wait_ms + step_ms / 2) / step_ms).max(1) * step_ms;
+		let snapped = Duration::from_millis(snapped_ms);
+		let wake = pass_now + snapped;
+		if self.next_animation_wake.is_none_or(|prev| wake < prev) {
+			self.next_animation_wake = Some(wake);
+			ctx.request_repaint_after(snapped);
+		}
+	}
+
+	fn retry_backoff(&self, key: &str) -> Option<Duration> {
+		let count = self.retry_counts.get(key).copied().unwrap_or(0);
+		if count == 0 {
+			Some(RETRY)
+		} else {
+			RETRY_BACKOFF.get(usize::from(count - 1)).copied()
+		}
+	}
+
+	fn schedule_retry_repaint(&self, ctx: &egui::Context, key: &str) {
+		if !crate::design::viewport_active(ctx) {
+			return;
+		}
+		if let Some((attempted, true)) = self.attempts.get(key)
+			&& let Some(backoff) = self.retry_backoff(key)
+		{
+			ctx.request_repaint_after(
+				backoff
+					.saturating_sub(attempted.elapsed())
+					.max(Duration::from_secs(1)),
+			);
+		}
+	}
+
 	/// Expand playback to a hovered row or an open profile, still gated by settings and focus.
 	pub fn with_avatar_animation<R>(
 		&mut self,
@@ -243,7 +347,7 @@ impl Avatars {
 		self.textures
 			.get(key)
 			.or_else(|| self.emoji_textures.get(key))
-			.map(|(_, texture)| texture.id())
+			.map(|(_, texture, _)| texture.id())
 			.or_else(|| self.media.texture_id(&media::Rendition::parse(key)?))
 	}
 	pub fn set_animation(&mut self, enabled: bool) {
@@ -259,7 +363,7 @@ impl Avatars {
 		self.media.set_animation(enabled);
 		if !enabled {
 			self.clear_animations();
-			self.textures.retain(|key, (_, texture)| {
+			self.textures.retain(|key, (_, texture, _)| {
 				if key.starts_with("anim:") {
 					self.bytes -= texture.byte_size();
 					false
@@ -268,6 +372,7 @@ impl Avatars {
 				}
 			});
 			self.attempts.retain(|key, _| !key.starts_with("anim:"));
+			self.retry_counts.retain(|key, _| !key.starts_with("anim:"));
 			self.requests.retain(|key| !key.starts_with("anim:"));
 		}
 	}
@@ -357,19 +462,23 @@ impl Avatars {
 			self.remove_animation(&oldest);
 		}
 		self.animation_bytes += bytes;
+		let now = Instant::now();
 		self.animations.insert(
 			key,
 			Animation {
 				frames,
 				texture: None,
 				total,
-				started: Instant::now(),
-				played: Instant::now(),
-				next_upload: Instant::now(),
+				started: now,
+				played: now,
+				next_upload: now,
 				frame: usize::MAX,
 				bytes,
 			},
 		);
+		self.animation_pass_now = None;
+		self.next_animation_wake = None;
+		self.note_release_deadline(now + IDLE_FRAMES);
 	}
 	fn release(&mut self, key: String) {
 		if self.released.len() >= RELEASED {
@@ -381,65 +490,93 @@ impl Avatars {
 	pub fn take_requests(&mut self) -> Vec<String> {
 		self.media.end_frame();
 		self.release_idle(Instant::now());
+		self.last_completed_pass = self.current_paint_pass();
+		self.paint_pass = self.paint_pass.wrapping_add(1);
+		self.animation_pass_now = None;
+		self.next_animation_wake = None;
 		std::mem::take(&mut self.requests)
 	}
 	/// Releases idle decoded frames and artwork textures; visible artwork refreshes its deadline.
 	fn release_idle(&mut self, now: Instant) {
-		let idle: Vec<String> = self
-			.animations
-			.iter()
-			.filter(|(_, animation)| now.saturating_duration_since(animation.played) >= IDLE_FRAMES)
-			.map(|(key, _)| key.clone())
-			.collect();
-		for key in idle {
-			self.remove_animation(&key);
-			self.release(key);
-		}
-		if self.wanted.len() > REQUESTS {
-			self.wanted.clear();
-		}
-		for (textures, bytes) in [
-			(&mut self.textures, &mut self.bytes),
-			(&mut self.emoji_textures, &mut self.emoji_bytes),
-		] {
-			textures.retain(|key, (used, texture)| {
-				if now.saturating_duration_since(*used) < IDLE_TEXTURES {
-					return true;
-				}
-				*bytes -= texture.byte_size();
-				self.revision += 1;
-				if let Some(removed) = self.animations.remove(key) {
-					self.animation_bytes = self.animation_bytes.saturating_sub(removed.bytes);
-				}
-				self.released.remove(key);
-				self.wanted.remove(key);
-				if let Some(image) = self.sources.remove(key) {
-					self.source_bytes = self.source_bytes.saturating_sub(image.pixels().len() * 4);
-				}
-				if let Some(fits) = self.fits.remove(key) {
-					for fit in fits {
-						self.fit_bytes = self.fit_bytes.saturating_sub(fit.texture.byte_size());
+		if self.next_release_at.is_some_and(|at| now >= at) {
+			let idle: Vec<String> = self
+				.animations
+				.iter()
+				.filter(|(_, animation)| {
+					now.saturating_duration_since(animation.played) >= IDLE_FRAMES
+				})
+				.map(|(key, _)| key.clone())
+				.collect();
+			for key in idle {
+				self.remove_animation(&key);
+				self.release(key);
+			}
+			if self.wanted.len() > REQUESTS {
+				self.wanted.clear();
+			}
+			for (textures, bytes) in [
+				(&mut self.textures, &mut self.bytes),
+				(&mut self.emoji_textures, &mut self.emoji_bytes),
+			] {
+				textures.retain(|key, (used, texture, _)| {
+					if now.saturating_duration_since(*used) < IDLE_TEXTURES {
+						return true;
 					}
-				}
-				false
-			});
+					*bytes -= texture.byte_size();
+					self.revision += 1;
+					if let Some(removed) = self.animations.remove(key) {
+						self.animation_bytes = self.animation_bytes.saturating_sub(removed.bytes);
+					}
+					self.released.remove(key);
+					self.wanted.remove(key);
+					if let Some(image) = self.sources.remove(key) {
+						self.source_bytes =
+							self.source_bytes.saturating_sub(image.pixels().len() * 4);
+					}
+					if let Some(fits) = self.fits.remove(key) {
+						for fit in fits {
+							self.fit_bytes = self.fit_bytes.saturating_sub(fit.texture.byte_size());
+						}
+					}
+					false
+				});
+			}
+			self.next_release_at = self
+				.animations
+				.values()
+				.map(|animation| animation.played + IDLE_FRAMES)
+				.chain(
+					self.textures
+						.values()
+						.chain(self.emoji_textures.values())
+						.map(|(used, _, _)| *used + IDLE_TEXTURES),
+				)
+				.min();
+		} else if self.wanted.len() > REQUESTS {
+			self.wanted.clear();
 		}
 		self.media.release_idle(now);
 	}
-	/// Next idle frame/artwork release or request stall; the host wakes then to trim an idle
-	/// window, or to swap a stalled image's loading placeholder for its fallback art.
+	/// Next idle frame/artwork release or request stall; skips static entries painted on the
+	/// latest completed frame so an idle chat window does not wake every 30 seconds forever.
 	pub fn next_release(&self) -> Option<Instant> {
 		let now = Instant::now();
+		let completed = self.last_completed_pass;
+		let texture_wake = if self.next_release_at.is_none() {
+			None
+		} else {
+			self.textures
+				.values()
+				.chain(self.emoji_textures.values())
+				.filter(|(_, _, pass)| completed == 0 || *pass != completed)
+				.map(|(used, _, _)| *used + IDLE_TEXTURES)
+				.min()
+		};
 		self.animations
 			.values()
 			.map(|animation| animation.played + IDLE_FRAMES)
-			.chain(self.media.next_release())
-			.chain(
-				self.textures
-					.values()
-					.chain(self.emoji_textures.values())
-					.map(|(used, _)| *used + IDLE_TEXTURES),
-			)
+			.chain(self.media.next_release_for_pass(completed))
+			.chain(texture_wake)
 			.chain(
 				self.attempts
 					.values()
@@ -451,21 +588,35 @@ impl Avatars {
 	}
 	fn request(&mut self, key: String) {
 		let now = Instant::now();
-		self.attempts
-			.retain(|_, (at, failed)| !*failed || now.duration_since(*at) < RETRY);
+		let retry_counts = &self.retry_counts;
+		self.attempts.retain(|k, (at, failed)| {
+			if !*failed {
+				return true;
+			}
+			match retry_counts.get(k).copied().unwrap_or(0) {
+				0 => now.duration_since(*at) < RETRY,
+				count => match RETRY_BACKOFF.get(usize::from(count - 1)) {
+					Some(&backoff) => now.duration_since(*at) < backoff,
+					None => true,
+				},
+			}
+		});
 		if self.attempts.len() >= ATTEMPTS {
 			// Failed ThumbHash placeholders are local decode markers and must never starve
 			// real image loads while waiting for RETRY to expire.
 			self.attempts
 				.retain(|k, (_, failed)| !(*failed && k.starts_with("thumb:")));
 		}
+		let Some(backoff) = self.retry_backoff(&key) else {
+			return;
+		};
 		if key.len() <= 2054
 			&& self.attempts.len() < ATTEMPTS
 			&& self.requests.len() < REQUESTS
 			&& self
 				.attempts
 				.get(&key)
-				.is_none_or(|(at, failed)| *failed && now.duration_since(*at) >= RETRY)
+				.is_none_or(|(at, failed)| *failed && now.duration_since(*at) >= backoff)
 		{
 			self.attempts.insert(key.clone(), (now, false));
 			self.requests.push(key);
@@ -494,21 +645,16 @@ impl Avatars {
 		#[cfg(not(any(test, feature = "demo")))]
 		false
 	}
-	/// Paints the loading shape while `key`'s image is on its way; false when fallback art should
-	/// paint instead.
+	/// Instant fallback art renders directly while images are in flight (no grey skeleton flash).
 	fn paint_loading(
 		&self,
-		ui: &egui::Ui,
-		key: &str,
-		demo: bool,
-		rect: egui::Rect,
-		radius: f32,
+		_ui: &egui::Ui,
+		_key: &str,
+		_demo: bool,
+		_rect: egui::Rect,
+		_radius: f32,
 	) -> bool {
-		let loading = (!demo || self.holding_demo_images()) && self.awaiting_image(key);
-		if loading {
-			crate::skeleton::block(ui.painter(), crate::skeleton::fill(ui), rect, radius);
-		}
-		loading
+		false
 	}
 	fn forget_raster(&mut self, key: &str) {
 		if let Some(image) = self.sources.remove(key) {
@@ -612,7 +758,12 @@ impl Avatars {
 					.find(|fit| fit.edge == edge && fit.frame.is_some() == frame.is_some())
 					.expect("fit slot");
 				let before = slot.texture.byte_size();
-				slot.texture.set(image, egui::TextureOptions::LINEAR);
+				if slot.texture.resolution() == image.resolution() {
+					slot.texture
+						.set_partial([0, 0], image, egui::TextureOptions::LINEAR);
+				} else {
+					slot.texture.set(image, egui::TextureOptions::LINEAR);
+				}
 				slot.frame = frame;
 				(slot.texture.clone(), before, slot.texture.byte_size())
 			};
@@ -683,6 +834,11 @@ impl Avatars {
 			if let Some(attempt) = self.attempts.get_mut(&key) {
 				*attempt = (Instant::now(), true);
 			}
+			if self.retry_counts.len() >= ATTEMPTS && !self.retry_counts.contains_key(&key) {
+				self.retry_counts.clear();
+			}
+			let count = self.retry_counts.entry(key.clone()).or_insert(0);
+			*count = count.saturating_add(1);
 			if self.failed.len() >= ATTEMPTS {
 				self.failed.clear();
 			}
@@ -695,6 +851,7 @@ impl Avatars {
 		};
 		let image = Arc::new(image);
 		self.attempts.remove(&key);
+		self.retry_counts.remove(&key);
 		self.failed.remove(&key);
 		self.forget_raster(&key);
 		self.remember_source(&key, &image);
@@ -708,13 +865,13 @@ impl Avatars {
 		} else {
 			(&mut self.textures, &mut self.bytes, TEXTURES, TEXTURE_BYTES)
 		};
-		if let Some((_, old)) = textures.remove(&key) {
+		if let Some((_, old, _)) = textures.remove(&key) {
 			*bytes -= old.byte_size();
 		}
 		while textures.len() >= limit || *bytes + image.pixels().len() * 4 > byte_limit {
 			let oldest = textures
 				.iter()
-				.min_by_key(|(_, (age, _))| *age)
+				.min_by_key(|(_, (age, _, _))| *age)
 				.map(|(key, _)| key.clone())
 				.expect("texture cache over budget");
 			if let Some(removed) = self.animations.remove(&oldest) {
@@ -741,16 +898,14 @@ impl Avatars {
 		);
 		*bytes += texture.byte_size();
 		self.revision += 1;
-		textures.insert(key, (Instant::now(), texture));
+		let now = Instant::now();
+		textures.insert(key, (now, texture, 0));
+		self.note_release_deadline(now + IDLE_TEXTURES);
 	}
 	/// Read-only admission hint; this never queues an image request or changes recency.
 	pub(crate) fn custom_image_cached(&self, id: model::Id) -> bool {
-		use std::io::Write as _;
 		let mut buf = [0u8; 32];
-		let mut cursor = std::io::Cursor::new(&mut buf[..]);
-		let _ = write!(cursor, "emoji-{id}");
-		let len = cursor.position() as usize;
-		let key = std::str::from_utf8(&buf[..len]).expect("ascii key");
+		let key = format_emoji_key(&mut buf, id);
 		self.emoji_textures.contains_key(key)
 	}
 	pub(crate) fn unicode_image(
@@ -771,8 +926,10 @@ impl Avatars {
 			256
 		};
 		let key = format!("emoji-unicode-{cell}-{edge}");
+		let pass = self.current_paint_pass();
 		if let Some(entry) = self.emoji_textures.get_mut(&key) {
 			entry.0 = Instant::now();
+			entry.2 = pass;
 			Some(egui::Image::new(&entry.1).fit_to_exact_size(egui::Vec2::splat(size)))
 		} else {
 			self.request(key);
@@ -786,9 +943,10 @@ impl Avatars {
 		size: f32,
 		demo: bool,
 	) -> Option<egui::Image<'static>> {
-		let key = format!("emoji-{id}");
+		let mut buf = [0u8; 32];
+		let key = format_emoji_key(&mut buf, id);
 		#[cfg(any(test, feature = "demo"))]
-		if demo && matches!(id.0, 9001 | 9002) && !self.emoji_textures.contains_key(&key) {
+		if demo && matches!(id.0, 9001 | 9002) && !self.emoji_textures.contains_key(key) {
 			let mut image = ColorImage::filled([32, 32], egui::Color32::TRANSPARENT);
 			for y in 3..29 {
 				for x in 3..29 {
@@ -801,16 +959,19 @@ impl Avatars {
 					}
 				}
 			}
-			self.attempts.insert(key.clone(), (Instant::now(), false));
-			self.accept(_ctx, key.clone(), Some(image));
+			let owned = key.to_owned();
+			self.attempts.insert(owned.clone(), (Instant::now(), false));
+			self.accept(_ctx, owned, Some(image));
 		}
-		if let Some(entry) = self.emoji_textures.get_mut(&key) {
+		let pass = self.current_paint_pass();
+		if let Some(entry) = self.emoji_textures.get_mut(key) {
 			entry.0 = Instant::now();
+			entry.2 = pass;
 			let image = egui::Image::new(&entry.1).fit_to_exact_size(egui::Vec2::splat(size));
 			Some(image)
 		} else {
 			if !demo {
-				self.request(key);
+				self.request(key.to_owned());
 			}
 			None
 		}
@@ -838,8 +999,10 @@ impl Avatars {
 			{
 				self.request(key.clone());
 			}
+			let pass = self.current_paint_pass();
 			if let Some(entry) = self.textures.get_mut(&key) {
 				entry.0 = Instant::now();
+				entry.2 = pass;
 				return Some(
 					egui::Image::new(frame.as_ref().unwrap_or(&entry.1))
 						.fit_to_exact_size(egui::Vec2::splat(size)),
@@ -847,13 +1010,13 @@ impl Avatars {
 			}
 			self.request(key);
 			// A still cached earlier bridges the download without fetching it as well.
-			return self
-				.emoji_textures
-				.get_mut(&format!("emoji-{id}"))
-				.map(|entry| {
-					entry.0 = Instant::now();
-					egui::Image::new(&entry.1).fit_to_exact_size(egui::Vec2::splat(size))
-				});
+			let mut buf = [0u8; 32];
+			let still_key = format_emoji_key(&mut buf, id);
+			return self.emoji_textures.get_mut(still_key).map(|entry| {
+				entry.0 = Instant::now();
+				entry.2 = pass;
+				egui::Image::new(&entry.1).fit_to_exact_size(egui::Vec2::splat(size))
+			});
 		}
 		self.custom_image(ctx, id, size, demo)
 	}
@@ -916,21 +1079,17 @@ impl Avatars {
 			model::ImageShare::Sticker { id, format_type } => {
 				let key = self.sticker_key(ctx, id, format_type, demo);
 				let animated = self.advance_animation(ctx, &key, false);
+				let pass = self.current_paint_pass();
 				if let Some(entry) = self.textures.get_mut(&key) {
 					entry.0 = Instant::now();
+					entry.2 = pass;
 					Some(
 						egui::Image::new(animated.as_ref().unwrap_or(&entry.1))
 							.fit_to_exact_size(egui::Vec2::splat(size)),
 					)
 				} else {
 					if !demo {
-						if let Some((attempted, _)) = self.attempts.get(&key) {
-							ctx.request_repaint_after(
-								RETRY
-									.saturating_sub(attempted.elapsed())
-									.max(Duration::from_secs(1)),
-							);
-						}
+						self.schedule_retry_repaint(ctx, &key);
 						self.request(key);
 					}
 					None
@@ -950,14 +1109,17 @@ impl Avatars {
 		if demo {
 			return self.share_image(ctx, asset, size, true);
 		}
+		let mut buf = [0u8; 32];
 		let texture = match asset {
-			model::ImageShare::Emoji { id, .. } => self.emoji_textures.get(&format!("emoji-{id}")),
+			model::ImageShare::Emoji { id, .. } => {
+				self.emoji_textures.get(format_emoji_key(&mut buf, id))
+			}
 			model::ImageShare::Sticker { id, format_type } => {
 				let key = self.sticker_key(ctx, id, format_type, false);
 				self.textures.get(&key)
 			}
 		};
-		texture.map(|(_, texture)| {
+		texture.map(|(_, texture, _)| {
 			egui::Image::new(texture).fit_to_exact_size(egui::Vec2::splat(size))
 		})
 	}
@@ -975,23 +1137,17 @@ impl Avatars {
 				(self.sticker_key(ctx, id, format_type, false), false)
 			}
 		};
+		let pass = self.current_paint_pass();
 		let textures = if emoji {
 			&mut self.emoji_textures
 		} else {
 			&mut self.textures
 		};
-		if let Some((used, _)) = textures.get_mut(&key) {
+		if let Some((used, _, painted_pass)) = textures.get_mut(&key) {
 			*used = Instant::now();
+			*painted_pass = pass;
 		} else if !demo {
-			if let Some((attempted, failed)) = self.attempts.get(&key)
-				&& *failed
-			{
-				ctx.request_repaint_after(
-					RETRY
-						.saturating_sub(attempted.elapsed())
-						.max(Duration::from_secs(1)),
-				);
-			}
+			self.schedule_retry_repaint(ctx, &key);
 			self.request(key);
 		}
 	}
@@ -1024,24 +1180,17 @@ impl Avatars {
 				));
 			}
 			if !demo && supported {
-				// Retry uses the shared bounded cooldown, including when the pointer is idle.
-				if let Some((attempted, _)) = self.attempts.get(&key) {
-					ui.ctx().request_repaint_after(
-						RETRY
-							.saturating_sub(attempted.elapsed())
-							.max(Duration::from_secs(1)),
-					);
-				}
+				self.schedule_retry_repaint(ui.ctx(), &key);
 				self.request(key);
 			}
 		}
 		response
 	}
-	/// Whether GIFs animate right now: animation is on, reduced motion is off, and the window has focus.
+	/// Whether GIFs animate right now: animation is on, reduced motion is off, and the window is active.
 	pub(crate) fn gifs_playing(&self, ctx: &egui::Context) -> bool {
 		self.animate_gifs
 			&& !crate::power_modules::reduced_motion(ctx)
-			&& ctx.input(|input| input.focused)
+			&& crate::design::viewport_active(ctx)
 	}
 	/// Picker preview texture; a small GIF preview plays, never the full-size original.
 	/// Synthetic previews are painted locally.
@@ -1101,8 +1250,10 @@ impl Avatars {
 	) -> Option<(egui::TextureId, [usize; 2])> {
 		let key = self.preview_key(preview);
 		let animated_texture = self.advance_animation(ctx, &key, false);
+		let pass = self.current_paint_pass();
 		if let Some(entry) = self.textures.get_mut(&key) {
 			entry.0 = Instant::now();
+			entry.2 = pass;
 			let texture = animated_texture.as_ref().unwrap_or(&entry.1);
 			let texture = (texture.id(), texture.resolution());
 			Some(texture)
@@ -1130,15 +1281,7 @@ impl Avatars {
 				.map(|rgb| egui::Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)))
 			.unwrap_or(crate::design::palette(ui).accent.gamma_multiply(0.4));
 		let key = profile.banner_key();
-		// The colour is the banner of profiles without an image, not of one still loading.
-		let backdrop = if (!demo || self.holding_demo_images())
-			&& key.as_ref().is_some_and(|key| self.awaiting_image(key))
-		{
-			crate::skeleton::fill(ui)
-		} else {
-			color
-		};
-		ui.painter().rect_filled(rect, corner, backdrop);
+		ui.painter().rect_filled(rect, corner, color);
 		if ui.is_rect_visible(rect)
 			&& let Some(key) = key
 			&& let Some(texture) = self.banner_texture(ui.ctx(), key, true, color, demo)
@@ -1181,6 +1324,7 @@ impl Avatars {
 		let is_animated = is_animated_profile_or_avatar_key(&key);
 		if self.animate_gifs
 			&& is_animated
+			&& (play || self.avatar_animation)
 			&& !self.animations.contains_key(&key)
 			&& !self.no_animations.contains(&key)
 			&& !self.released.contains(&key)
@@ -1203,8 +1347,10 @@ impl Avatars {
 			self.attempts.insert(key.clone(), (Instant::now(), false));
 			self.accept(ctx, key.clone(), Some(image));
 		}
+		let pass = self.current_paint_pass();
 		if let Some(entry) = self.textures.get_mut(&key) {
 			entry.0 = Instant::now();
+			entry.2 = pass;
 			Some(animated_texture.unwrap_or_else(|| entry.1.clone()))
 		} else {
 			if !demo {
@@ -1392,13 +1538,18 @@ impl Avatars {
 	) -> Option<TextureHandle> {
 		if !self.animate_gifs
 			|| crate::power_modules::reduced_motion(ctx)
-			|| !ctx.input(|input| input.focused)
+			|| !crate::design::viewport_active(ctx)
 			|| !(hovered || self.avatar_animation || !is_animated_profile_or_avatar_key(key))
 		{
 			return None;
 		}
+		let now = self.animation_now(ctx);
 		if let Some(animation) = self.animations.get_mut(key) {
-			return animation.advance(ctx);
+			let (texture, wake) = animation.advance(ctx, now);
+			if let Some(wake) = wake {
+				self.schedule_animation_wake(ctx, wake);
+			}
+			return texture;
 		}
 		if is_animated_profile_or_avatar_key(key) {
 			if self.wanted.len() >= REQUESTS {
@@ -1475,8 +1626,15 @@ impl Avatars {
 	) -> bool {
 		let mut animated_texture = None;
 		if ui.is_rect_visible(rect) {
-			let is_animated = key.starts_with("anim:") || is_animated_profile_or_avatar_key(key);
-			if is_animated
+			let hovered = ui.rect_contains_pointer(rect);
+			let profile_or_avatar = is_animated_profile_or_avatar_key(key);
+			let still_missing = !self.textures.contains_key(key);
+			let wants_animation = if profile_or_avatar {
+				still_missing || hovered || self.avatar_animation
+			} else {
+				key.starts_with("anim:")
+			};
+			if wants_animation
 				&& self.animate_gifs
 				&& !self.animations.contains_key(key)
 				&& !self.no_animations.contains(key)
@@ -1484,16 +1642,17 @@ impl Avatars {
 			{
 				self.request(key.to_string());
 			}
-			animated_texture =
-				self.advance_animation(ui.ctx(), key, ui.rect_contains_pointer(rect));
+			animated_texture = self.advance_animation(ui.ctx(), key, hovered);
 		}
 		let animated = animated_texture.is_some();
+		let pass = self.current_paint_pass();
 		let full = {
 			let Some(entry) = self.textures.get_mut(key) else {
 				return false;
 			};
 			if ui.is_rect_visible(rect) {
 				entry.0 = Instant::now();
+				entry.2 = pass;
 			}
 			animated_texture.unwrap_or_else(|| entry.1.clone())
 		};
@@ -2081,13 +2240,14 @@ mod tests {
 			);
 		}
 		let now = Instant::now();
-		for (used, _) in avatars
+		for (used, _, _) in avatars
 			.textures
 			.values_mut()
 			.chain(avatars.emoji_textures.values_mut())
 		{
 			*used = now - IDLE_TEXTURES;
 		}
+		avatars.next_release_at = Some(now);
 		assert_eq!(avatars.next_release(), Some(now));
 		avatars.release_idle(now - Duration::from_millis(1));
 		assert_eq!(avatars.textures.len() + avatars.emoji_textures.len(), 4);
@@ -2181,6 +2341,7 @@ mod tests {
 				.show(ui);
 			avatars.emoji_textures.get_mut("emoji-1").unwrap().0 = now - IDLE_TEXTURES;
 			avatars.textures.get_mut("anim:sticker-2-4").unwrap().0 = now - IDLE_TEXTURES;
+			avatars.next_release_at = Some(now);
 			layout.paint(ui, &edit, &mut avatars);
 		})
 		.drop_without_applying_deltas();
@@ -2206,13 +2367,14 @@ mod tests {
 			);
 		}
 		let now = Instant::now();
-		for (used, _) in avatars
+		for (used, _, _) in avatars
 			.textures
 			.values_mut()
 			.chain(avatars.emoji_textures.values_mut())
 		{
 			*used = now - IDLE_TEXTURES;
 		}
+		avatars.next_release_at = Some(now);
 		let mut layout = crate::composer_text::Layout::default();
 		let mut text =
 			"<:synthetic:1> [sticker](https://cdn.discordapp.com/stickers/2.png)".to_owned();
@@ -2295,13 +2457,14 @@ mod tests {
 				Some(ColorImage::filled([64, 64], egui::Color32::WHITE)),
 			);
 			let now = Instant::now();
-			for (used, _) in avatars
+			for (used, _, _) in avatars
 				.textures
 				.values_mut()
 				.chain(avatars.emoji_textures.values_mut())
 			{
 				*used = now - IDLE_TEXTURES;
 			}
+			avatars.next_release_at = Some(now);
 			for _ in 0..2 {
 				ctx.run_ui(Default::default(), |ui| {
 					crate::design::jumbo_emoji(ui);
@@ -2602,10 +2765,11 @@ mod tests {
 		let server = |images: &mut Avatars, ui: &mut egui::Ui| {
 			images.show_guild_sized(ui, &guild, false, false, 48.0);
 		};
-		// While a picture downloads, custom or default, nothing claims a look it may not have.
-		assert!(!initials(&mut images, &person(&pictured)));
-		assert!(!initials(&mut images, &person(&plain)));
-		assert!(!initials(&mut images, &server));
+		// While a picture downloads, instant fallback initials render directly (no skeleton flash)
+		// while the image requests are still queued in the background.
+		assert!(initials(&mut images, &person(&pictured)));
+		assert!(initials(&mut images, &person(&plain)));
+		assert!(initials(&mut images, &server));
 		let requests = images.take_requests();
 		let default = plain.avatar_key();
 		assert!(requests.contains(&pictured.avatar_key()));
@@ -2617,7 +2781,7 @@ mod tests {
 				.next_release()
 				.is_some_and(|at| at <= Instant::now() + STALLED)
 		);
-		// A failed download, even while it is retried, falls back to initials.
+		// A failed download, even while it is retried, keeps fallback initials.
 		for key in requests.into_iter().filter(|key| *key != default) {
 			images.accept(&ctx, key, None);
 		}
@@ -2629,8 +2793,8 @@ mod tests {
 		assert!(initials(&mut images, &server));
 		assert!(!images.take_requests().is_empty());
 		assert!(initials(&mut images, &person(&pictured)));
-		// A load that is never answered stops counting as loading; a late answer still shows.
-		assert!(!initials(&mut images, &person(&plain)));
+		// A load that is never answered keeps fallback initials; a late answer swaps in the image.
+		assert!(initials(&mut images, &person(&plain)));
 		images.attempts.get_mut(&default).unwrap().0 -= STALLED;
 		assert!(initials(&mut images, &person(&plain)));
 		images.accept(
@@ -3394,7 +3558,7 @@ mod tests {
 			avatars
 				.textures
 				.values()
-				.map(|(_, texture)| texture.byte_size())
+				.map(|(_, texture, _)| texture.byte_size())
 				.sum::<usize>(),
 			TEXTURES * 128 * 128 * 4
 		);
@@ -3443,7 +3607,7 @@ mod tests {
 			avatars
 				.textures
 				.values()
-				.map(|(_, texture)| texture.byte_size())
+				.map(|(_, texture, _)| texture.byte_size())
 				.sum::<usize>(),
 			TEXTURE_BYTES
 		);
@@ -3556,6 +3720,157 @@ mod tests {
 		assert!(
 			requests.iter().all(|req| !req.contains(":x1x")),
 			"zero-width GIF must not request a 1xH exact rendition: {requests:?}"
+		);
+	}
+
+	#[test]
+	fn staggered_animations_coalesce_to_33ms_use_partial_upload_and_pause_unfocused() {
+		let ctx = egui::Context::default();
+		for _ in 0..3 {
+			ctx.run_ui(
+				egui::RawInput {
+					focused: true,
+					..Default::default()
+				},
+				|_| {},
+			)
+			.drop_without_applying_deltas();
+		}
+		let mut avatars = Avatars::default();
+		avatars.set_animation(true);
+		let now = Instant::now();
+		for i in 0..10u64 {
+			let key = format!("anim:emoji-{}", 100 + i);
+			avatars.request(key.clone());
+			let _ = avatars.take_requests();
+			avatars.accept(
+				&ctx,
+				key.clone(),
+				Some(ColorImage::filled([8, 8], egui::Color32::WHITE)),
+			);
+			avatars.accept_animation(
+				key.clone(),
+				vec![
+					(
+						Duration::from_millis(20 + (i % 5) * 4),
+						Arc::new(ColorImage::filled([8, 8], egui::Color32::RED)),
+					),
+					(
+						Duration::from_millis(20 + (i % 3) * 5),
+						Arc::new(ColorImage::filled([8, 8], egui::Color32::BLUE)),
+					),
+				],
+			);
+			// Stagger start timestamps across animations by 3 ms each.
+			if let Some(anim) = avatars.animations.get_mut(&key) {
+				anim.started = now - Duration::from_millis(i * 3 + 1);
+				anim.next_upload = now - Duration::from_millis(50);
+			}
+		}
+		ctx.tex_manager().write().take_delta().clear();
+
+		// First focused frame loads initial animation textures and schedules coalesced >= 33 ms wake.
+		let mut out1 = ctx.run_ui(
+			egui::RawInput {
+				focused: true,
+				..Default::default()
+			},
+			|ui| {
+				for i in 0..10u64 {
+					let _ = avatars.custom_emoji(ui.ctx(), model::Id(100 + i), true, 24.0, false);
+				}
+			},
+		);
+		let delay1 = out1
+			.viewport_output
+			.get(&egui::ViewportId::ROOT)
+			.map(|vp| vp.repaint_delay)
+			.unwrap_or(Duration::MAX);
+		out1.textures_delta.clear();
+		assert!(
+			delay1 >= ANIMATION_INTERVAL,
+			"expected coalesced repaint >= 33ms, got {delay1:?}"
+		);
+
+		// Advance past frame 0 duration and verify same-size frame update uses set_partial([0, 0]).
+		let now2 = Instant::now();
+		for anim in avatars.animations.values_mut() {
+			anim.frame = 0;
+			anim.started = now2 - Duration::from_millis(25);
+			anim.next_upload = now2 - Duration::from_millis(50);
+		}
+		let mut out2 = ctx.run_ui(
+			egui::RawInput {
+				focused: true,
+				..Default::default()
+			},
+			|ui| {
+				let _ = avatars.custom_emoji(ui.ctx(), model::Id(100), true, 24.0, false);
+			},
+		);
+		let anim_positions: Vec<Option<[usize; 2]>> = out2
+			.textures_delta
+			.set
+			.values()
+			.flat_map(|deltas| deltas.iter())
+			.filter(|delta| delta.image.resolution() == [8, 8])
+			.map(|delta| delta.pos)
+			.collect();
+		out2.textures_delta.clear();
+		assert!(
+			!anim_positions.is_empty(),
+			"expected frame upload for advancing animated emoji"
+		);
+		assert!(
+			anim_positions.iter().all(|pos| *pos == Some([0, 0])),
+			"same-size animation frame must update in place via set_partial([0, 0])"
+		);
+
+		// Unfocused: animations pause and schedule zero repaints.
+		let mut out_unfocused = ctx.run_ui(
+			egui::RawInput {
+				focused: false,
+				..Default::default()
+			},
+			|ui| {
+				for i in 0..10u64 {
+					let _ = avatars.custom_emoji(ui.ctx(), model::Id(100 + i), true, 24.0, false);
+				}
+			},
+		);
+		let unfocused_delay = out_unfocused
+			.viewport_output
+			.get(&egui::ViewportId::ROOT)
+			.map(|vp| vp.repaint_delay)
+			.unwrap_or(Duration::MAX);
+		out_unfocused.textures_delta.clear();
+		assert_eq!(
+			unfocused_delay,
+			Duration::MAX,
+			"unfocused animated emojis must schedule zero repaints"
+		);
+	}
+
+	#[test]
+	fn visible_static_avatars_do_not_schedule_perpetual_30s_release_wakeups() {
+		let ctx = egui::Context::default();
+		let mut avatars = Avatars::default();
+		avatars.request("static-visible".into());
+		let _ = avatars.take_requests();
+		avatars.accept(
+			&ctx,
+			"static-visible".into(),
+			Some(ColorImage::filled([32, 32], egui::Color32::WHITE)),
+		);
+		ctx.run_ui(egui::RawInput::default(), |ui| {
+			let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(32.0, 32.0));
+			assert!(avatars.paint(ui, "static-visible", rect, 0));
+		})
+		.drop_without_applying_deltas();
+		let _ = avatars.take_requests();
+		assert!(
+			avatars.next_release().is_none(),
+			"on-screen static avatars painted on the latest pass must not wake an idle window every 30s"
 		);
 	}
 }

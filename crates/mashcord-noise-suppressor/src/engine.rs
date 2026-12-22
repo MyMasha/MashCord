@@ -35,6 +35,17 @@ const DF_MAX_DB_DF_THRESH: f32 = 35.0;
 /// Exact IEEE-754 reciprocal of `32768.0` (`2^-15`) for SIMD-friendly RNNoise rescaling.
 const INV_PCM16_SCALE: f32 = 1.0 / 32768.0;
 
+/// Input RMS threshold (dBFS) at or below which input is treated as digital silence
+/// (e.g. hardware flip-to-mute headset or muted capture path).
+const DIGITAL_SILENCE_DB: f32 = -80.0;
+
+/// Consecutive 10 ms frames of digital silence required before entering zero-inference sleep.
+const DIGITAL_SILENCE_SLEEP_FRAMES: u16 = 10;
+
+/// Consecutive closed-gate silent 10 ms frames required after the lookahead gate closes so the
+/// 15 ms (`720`-sample) lookahead buffer is completely flushed silent before sleeping.
+const LOOKAHEAD_FLUSH_FRAMES: u16 = 2;
+
 /// Shared RNNoise model weights parsed once per process.
 static RNNOISE_MODEL: OnceLock<RnnModel> = OnceLock::new();
 
@@ -225,6 +236,10 @@ pub struct NoiseSuppressor {
 	rn_vad_ring: [f32; RN_ALIGN_RING_LEN],
 	rn_ring_idx: usize,
 	last_gate_open: bool,
+	digital_silence_frames: u16,
+	gate_closed_silence_frames: u16,
+	digital_silence_sleeping: bool,
+	neural_frames_processed: u64,
 	crossfade_from: f32,
 	crossfade_pending: bool,
 	last_sample: f32,
@@ -270,6 +285,10 @@ impl NoiseSuppressor {
 			rn_vad_ring: [0.0; RN_ALIGN_RING_LEN],
 			rn_ring_idx: 0,
 			last_gate_open: false,
+			digital_silence_frames: 0,
+			gate_closed_silence_frames: 0,
+			digital_silence_sleeping: false,
+			neural_frames_processed: 0,
 			crossfade_from: 0.0,
 			crossfade_pending: false,
 			last_sample: 0.0,
@@ -318,6 +337,18 @@ impl NoiseSuppressor {
 		self.last_telemetry
 	}
 
+	/// Whether the engine is currently in zero-inference digital-silence sleep.
+	#[inline]
+	pub fn is_sleeping(&self) -> bool {
+		self.digital_silence_sleeping
+	}
+
+	/// Total number of 10 ms frames processed through neural inference (RNNoise / DeepFilterNet3).
+	#[inline]
+	pub fn neural_frames_processed(&self) -> u64 {
+		self.neural_frames_processed
+	}
+
 	/// Hot-swaps configuration mid-stream without restarting audio devices or causing clicks.
 	///
 	/// Adjusting attenuation limit, post-filter, or hold frames applies immediately in place
@@ -357,6 +388,9 @@ impl NoiseSuppressor {
 			}
 			self.crossfade_from = self.last_sample;
 			self.crossfade_pending = true;
+			self.digital_silence_frames = 0;
+			self.gate_closed_silence_frames = 0;
+			self.digital_silence_sleeping = false;
 			if next.mode == SuppressorMode::Off {
 				self.smoothed_reduction_db = 0.0;
 				self.last_gate_open = false;
@@ -376,6 +410,9 @@ impl NoiseSuppressor {
 		self.gate.reset();
 		self.reset_alignment_state();
 		self.last_gate_open = false;
+		self.digital_silence_frames = 0;
+		self.gate_closed_silence_frames = 0;
+		self.digital_silence_sleeping = false;
 		self.crossfade_from = 0.0;
 		self.crossfade_pending = false;
 		self.last_sample = 0.0;
@@ -421,6 +458,9 @@ impl NoiseSuppressor {
 		self.gate.reset();
 		self.reset_alignment_state();
 		self.last_gate_open = false;
+		self.digital_silence_frames = 0;
+		self.gate_closed_silence_frames = 0;
+		self.digital_silence_sleeping = false;
 		self.crossfade_from = 0.0;
 		self.crossfade_pending = false;
 		self.last_sample = 0.0;
@@ -460,6 +500,9 @@ impl NoiseSuppressor {
 		let raw_input_db = sanitize_and_rms_db(frame);
 
 		if self.config.mode == SuppressorMode::Off {
+			self.digital_silence_frames = 0;
+			self.gate_closed_silence_frames = 0;
+			self.digital_silence_sleeping = false;
 			let output_db = if self.crossfade_pending {
 				apply_crossfade(frame, self.crossfade_from);
 				self.crossfade_pending = false;
@@ -482,6 +525,76 @@ impl NoiseSuppressor {
 			return Ok(telemetry);
 		}
 
+		// Zero-inference digital-silence sleep path: once `>= 10` consecutive 10 ms frames are
+		// `<= -80 dBFS` AND the lookahead gate is closed with its 15 ms lookahead buffer flushed
+		// silent (and no mode-switch crossfade is pending), skip RNNoise + DeepFilterNet3 DSP.
+		if raw_input_db <= DIGITAL_SILENCE_DB {
+			self.digital_silence_frames = self.digital_silence_frames.saturating_add(1);
+			if self.digital_silence_frames >= DIGITAL_SILENCE_SLEEP_FRAMES
+				&& !self.last_gate_open
+				&& self.gate_closed_silence_frames >= LOOKAHEAD_FLUSH_FRAMES
+				&& !self.crossfade_pending
+			{
+				if !self.digital_silence_sleeping {
+					self.digital_silence_sleeping = true;
+					self.filters.reset();
+					self.declick.reset();
+					self.gate.reset();
+				}
+				frame.fill(0.0);
+				let (aligned_pre_db, floor_aligned) = if self.config.mode.uses_deep_filter() {
+					let rn_w = self.rn_ring_idx;
+					self.rn_vad_ring[rn_w] = 0.0;
+					self.rn_ring_idx = (rn_w + 1) % RN_ALIGN_RING_LEN;
+
+					let w = self.delay_write_idx;
+					self.lsnr_delay[w] = -15.0;
+					self.input_db_delay[w] = raw_input_db;
+					let aligned_idx = (w + 1) % DELAY_RING_LEN;
+					self.delay_write_idx = aligned_idx;
+
+					let floor_aligned = if self.delay_primed_frames >= (DELAY_RING_LEN - 1) as u8 {
+						true
+					} else {
+						self.delay_primed_frames += 1;
+						false
+					};
+					(self.input_db_delay[aligned_idx], floor_aligned)
+				} else {
+					(raw_input_db, true)
+				};
+				let noise_floor_db = if floor_aligned {
+					self.floor.update(aligned_pre_db, true)
+				} else {
+					self.floor.floor_db()
+				};
+				self.last_sample = 0.0;
+				let instant_reduction = (aligned_pre_db - (-100.0)).clamp(0.0, 90.0);
+				let red_alpha = if instant_reduction > self.smoothed_reduction_db {
+					0.35
+				} else {
+					0.12
+				};
+				self.smoothed_reduction_db +=
+					red_alpha * (instant_reduction - self.smoothed_reduction_db);
+				let telemetry = FrameTelemetry {
+					input_db: raw_input_db,
+					output_db: -100.0,
+					reduction_db: self.smoothed_reduction_db,
+					noise_floor_db,
+					lsnr_db: -15.0,
+					speech_active: false,
+					calibrated: self.floor.is_calibrated(),
+				};
+				self.last_telemetry = telemetry;
+				return Ok(telemetry);
+			}
+		} else {
+			self.digital_silence_frames = 0;
+			self.gate_closed_silence_frames = 0;
+			self.digital_silence_sleeping = false;
+		}
+
 		// Stage 1: 4th-order Butterworth HPF (`120 / 135 / 160 Hz`).
 		self.filters.process_pre_hpf(frame);
 
@@ -489,6 +602,7 @@ impl NoiseSuppressor {
 		self.declick.process_frame(frame, self.last_gate_open);
 
 		// Stage 3: Neural denoising + Cross-VAD alignment.
+		self.neural_frames_processed = self.neural_frames_processed.saturating_add(1);
 		let (vad_prob, lookahead_vad, lsnr_db, aligned_pre_db, floor_aligned) =
 			match self.config.mode {
 				SuppressorMode::Off => unreachable!(),
@@ -595,6 +709,11 @@ impl NoiseSuppressor {
 			.gate
 			.process_frame(frame, post_neural_db, vad_prob, lookahead_vad);
 		self.last_gate_open = speech_active;
+		if !speech_active && raw_input_db <= DIGITAL_SILENCE_DB {
+			self.gate_closed_silence_frames = self.gate_closed_silence_frames.saturating_add(1);
+		} else {
+			self.gate_closed_silence_frames = 0;
+		}
 
 		// Stage 6: Always-on `-1.0 dBFS` soft-knee safety limiter (no AGC boosting pauses).
 		soft_limit_frame(frame);

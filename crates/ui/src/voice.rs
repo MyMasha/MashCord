@@ -2063,7 +2063,10 @@ impl MessagingUi {
 				},
 			);
 		}
-		if elapsed.is_some() && ui.is_rect_visible(response.rect) {
+		if elapsed.is_some()
+			&& ui.is_rect_visible(response.rect)
+			&& design::viewport_active(ui.ctx())
+		{
 			ui.ctx()
 				.request_repaint_after(std::time::Duration::from_secs(1));
 		}
@@ -2436,12 +2439,12 @@ impl MessagingUi {
 									(preview.guild, preview.channel, preview.user) == target
 								});
 								if preview.is_some_and(|preview| preview.loading) {
-									ui.put(
-										egui::Rect::from_center_size(
-											rect.center(),
-											egui::Vec2::splat(24.0),
-										),
-										egui::Spinner::new().color(colors.muted),
+									ui.painter().text(
+										rect.center(),
+										egui::Align2::CENTER_CENTER,
+										"Loading preview…",
+										egui::FontId::proportional(13.0),
+										colors.muted,
 									);
 								} else {
 									ui.painter().text(
@@ -4002,11 +4005,16 @@ impl MessagingUi {
 					} else {
 						raw_status
 					};
-					let spinner = egui::Rect::from_center_size(
+					let icon_rect = egui::Rect::from_center_size(
 						rect.center() - egui::vec2(0.0, 18.0),
 						egui::Vec2::splat(24.0),
 					);
-					ui.put(spinner, egui::Spinner::new().color(STAGE_MUTED));
+					crate::icons::paint(
+						ui.painter(),
+						crate::icons::Icon::ScreenShare,
+						icon_rect,
+						STAGE_MUTED,
+					);
 					ui.painter().text(
 						rect.center() + egui::vec2(0.0, 18.0),
 						egui::Align2::CENTER_CENTER,
@@ -7598,10 +7606,6 @@ impl MessagingUi {
 		if share_clicked {
 			self.screen.launch(state);
 		}
-		if connected && ui.is_rect_visible(ui.max_rect()) {
-			ui.ctx()
-				.request_repaint_after(std::time::Duration::from_secs(1));
-		}
 	}
 
 	/// Mic or headphones toggle followed by Discord's small chevron opening voice settings.
@@ -8323,15 +8327,23 @@ fn chrome_shade(ui: &egui::Ui, stage: egui::Rect, height: f32, top: bool, reveal
 /// Discord's ringing seat: a grey ring breathing outward from the avatar.
 fn ringing_pulse(ui: &egui::Ui, avatar: egui::Rect) {
 	const PERIOD: f64 = 1.6;
-	let phase = (ui.input(|input| input.time) % PERIOD / PERIOD) as f32;
+	let animate =
+		design::viewport_active(ui.ctx()) && !crate::power_modules::reduced_motion(ui.ctx());
+	let phase = if animate {
+		(ui.input(|input| input.time) % PERIOD / PERIOD) as f32
+	} else {
+		0.35
+	};
 	ui.painter().circle_stroke(
 		avatar.center(),
 		avatar.width() * 0.5 + 4.0 + phase * 14.0,
 		egui::Stroke::new(3.0, STAGE_MUTED.gamma_multiply(0.9 * (1.0 - phase))),
 	);
-	// The pulse only needs a smooth 30 fps while someone is being rung.
-	ui.ctx()
-		.request_repaint_after(std::time::Duration::from_millis(33));
+	if animate {
+		// The pulse only needs a smooth 30 fps while focused and someone is being rung.
+		ui.ctx()
+			.request_repaint_after(std::time::Duration::from_millis(33));
+	}
 }
 
 fn speaking_avatar(ui: &egui::Ui, avatar: &egui::Response, name: &str) {

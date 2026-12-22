@@ -153,12 +153,9 @@ impl AuditLogUi {
 		// is sketched where it goes; paging and reloads keep this line over the entries.
 		let first_load = state.server_admin.pending && state.server_admin.audit_log.is_none();
 		if state.server_admin.pending && !first_load {
-			ui.horizontal(|ui| {
-				ui.spinner();
-				ui.weak(crate::i18n::translate(
-					"server-audit-log-show-loading-audit-log",
-				));
-			});
+			ui.weak(crate::i18n::translate(
+				"server-audit-log-show-loading-audit-log",
+			));
 		}
 		if let Some(error) = state.server_admin.error {
 			crate::dialog::notice(ui, crate::dialog::Level::Error, error);
@@ -414,49 +411,11 @@ fn entry_parts(rect: egui::Rect) -> EntryParts {
 	}
 }
 
-/// Entry cards while the first page loads, filling the list's height: the action icon, the
-/// actor's avatar slot and the summary and time lines every entry has.
+/// Calm status text while the first audit-log page loads (no grey skeleton cards).
 fn pending_entries(ui: &mut egui::Ui) {
-	use crate::skeleton::{bar, block, circle, outline, width_factor};
-	let height = design::list_height(ui, 0.0);
-	let count = ((height / ENTRY_PITCH).ceil() as usize).min(32);
-	let (summary, time) = ui.fonts_mut(|fonts| {
-		(
-			fonts.row_height(&egui::FontId::new(14.0, design::medium_family(ui.ctx()))),
-			fonts.row_height(&egui::FontId::proportional(12.0)),
-		)
-	});
-	crate::skeleton::custom(
-		ui,
-		&crate::i18n::translate("server-audit-log-show-loading-audit-log"),
-		Vec2::new(ui.available_width(), height),
-		|painter, rect, fill| {
-			for index in 0..count {
-				let card = egui::Rect::from_min_size(
-					rect.min + Vec2::new(0.0, index as f32 * ENTRY_PITCH),
-					Vec2::new(rect.width(), ENTRY_HEIGHT),
-				);
-				let parts = entry_parts(card);
-				outline(painter, fill, card, 8.0);
-				block(painter, fill, parts.kind.shrink(1.0), 5.0);
-				circle(painter, fill, parts.avatar.center(), 18.0);
-				let width = parts.text.width().clamp(0.0, 420.0);
-				// Summary and time lines, one spacing apart.
-				bar(
-					painter,
-					fill,
-					parts.text.min + Vec2::new(0.0, (summary - 12.0) * 0.5),
-					Vec2::new(width * 0.6 * width_factor(index), 12.0),
-				);
-				bar(
-					painter,
-					fill,
-					parts.text.min + Vec2::new(0.0, summary + 1.0 + (time - 10.0) * 0.5),
-					Vec2::new(width.min(140.0), 10.0),
-				);
-			}
-		},
-	);
+	ui.weak(crate::i18n::translate(
+		"server-audit-log-show-loading-audit-log",
+	));
 }
 fn details_height(entry: &Entry) -> f32 {
 	((entry.changes.len() + entry.options.len() + usize::from(entry.reason.is_some())).max(1)

@@ -343,18 +343,14 @@ impl Admin {
 			AdminTab::Emoji => state.server_admin.emojis.is_some(),
 			AdminTab::Bans => state.server_admin.bans.is_some(),
 		};
-		// A first load sketches the list where it will appear; saves and reloads keep this line.
 		if state.server_admin.pending && (loaded || state.server_admin.saving) {
-			ui.horizontal(|ui| {
-				ui.spinner();
-				ui.weak(crate::i18n::translate_if_key(
-					if state.server_admin.saving {
-						"server-admin-show-saving-changes"
-					} else {
-						"server-admin-show-loading"
-					},
-				));
-			});
+			ui.weak(crate::i18n::translate_if_key(
+				if state.server_admin.saving {
+					"server-admin-show-saving-changes"
+				} else {
+					"server-admin-show-loading"
+				},
+			));
 		}
 		ui.add_enabled_ui(!state.server_admin.needs_refresh, |ui| match tab {
 			AdminTab::Members => self.members(ui, state, guild, avatars, profile, commands),
@@ -478,10 +474,7 @@ impl Admin {
 		ui.add_space(10.0);
 		let Some(bans) = state.server_admin.bans.as_ref() else {
 			if state.server_admin.pending {
-				ui.horizontal(|ui| {
-					ui.spinner();
-					ui.weak("Loading bans...");
-				});
+				ui.weak("Loading bans...");
 			}
 			return;
 		};
@@ -1744,181 +1737,19 @@ fn emoji_table_header(ui: &mut egui::Ui) -> (f32, f32) {
 }
 
 /// Whether a server settings page waits on its first data, not yet `loaded`, rather than on a
-/// save or a reload. A first load is sketched in place; saves and reloads keep their spinner line.
+/// save or a reload.
 pub(crate) fn first_load(state: &State, loaded: bool) -> bool {
 	state.server_admin.pending && !state.server_admin.saving && !loaded
 }
 
-/// Height of the 12px cell text, which sits at the top of its cell.
-fn cell_line(ui: &egui::Ui) -> f32 {
-	ui.fonts_mut(|fonts| fonts.row_height(&egui::FontId::proportional(12.0)))
-}
-
-/// The first page of members while it loads: member cards on narrow pages, rows under the
-/// real table headings on wide ones. Roles and signals are optional, so names and dates show.
+/// Calm status text while the first page of members loads (zero grey skeleton cards/rows).
 fn pending_members(ui: &mut egui::Ui) {
-	use crate::skeleton::{bar, circle, custom, visible_count, width_factor};
-	use egui::vec2;
-	let label = crate::i18n::translate("server-admin-show-loading");
-	let label = |index: usize| if index == 0 { label.as_str() } else { "" };
-	let spacing = ui.spacing().item_spacing;
-	if ui.available_width() < WIDE_MEMBERS {
-		// A card's avatar row and Member Details toggle are one control tall each, around
-		// the Member Since line; the card pads them by 12px inside a 1px border.
-		let control = ui.spacing().interact_size.y;
-		let body = ui.text_style_height(&egui::TextStyle::Body);
-		// The name sits at the top of its column.
-		let name = ui.fonts_mut(|fonts| {
-			fonts.row_height(&egui::FontId::new(14.0, design::medium_family(ui.ctx())))
-		});
-		let since = control + spacing.y;
-		let details = since + body + spacing.y;
-		let content = details + control;
-		for index in 0..visible_count(ui, content + 26.0 + spacing.y, 8) {
-			design::card(ui, |ui| {
-				custom(
-					ui,
-					label(index),
-					vec2(ui.available_width(), content),
-					|painter, rect, fill| {
-						let factor = width_factor(index);
-						circle(painter, fill, rect.min + vec2(16.0, control * 0.5), 16.0);
-						bar(
-							painter,
-							fill,
-							rect.min + vec2(32.0 + spacing.x, (name - 12.0) * 0.5),
-							vec2(72.0 + 48.0 * factor, 12.0),
-						);
-						bar(
-							painter,
-							fill,
-							rect.min + vec2(0.0, since + (body - 10.0) * 0.5),
-							vec2(160.0 + 80.0 * factor, 10.0),
-						);
-						bar(
-							painter,
-							fill,
-							rect.min + vec2(0.0, details + (control - 10.0) * 0.5),
-							vec2(112.0, 10.0),
-						);
-					},
-				);
-			});
-		}
-	} else {
-		ui.scope(|ui| {
-			let MemberColumns {
-				names,
-				dates,
-				method,
-				..
-			} = member_table_header(ui);
-			let row = crate::skeleton::Row {
-				height: ROW,
-				avatar: 30.0,
-				square: false,
-				lines: 2,
-				inset: 0.0,
-			};
-			let line = cell_line(ui);
-			// Every row sits over a 6px separator.
-			for index in 0..visible_count(ui, ROW + 6.0, 12) {
-				custom(
-					ui,
-					label(index),
-					vec2(ui.available_width(), ROW),
-					|painter, rect, fill| {
-						let name = egui::Rect::from_min_size(rect.min, vec2(names, ROW));
-						crate::skeleton::paint_row(painter, fill, name, row, index);
-						let mut left = names + spacing.x;
-						for width in [dates, dates, method] {
-							bar(
-								painter,
-								fill,
-								rect.min + vec2(left, (line - 10.0) * 0.5),
-								vec2(width * 0.6 * width_factor(index).max(0.7), 10.0),
-							);
-							left += width + spacing.x;
-						}
-					},
-				);
-				ui.separator();
-			}
-		});
-	}
+	ui.weak(crate::i18n::translate("server-admin-show-loading"));
 }
 
-/// Both emoji sections while the catalog loads: each real title over its slot count and a
-/// card with the real table headings and two rows of image, name and uploader.
+/// Calm status text while the server emoji catalog loads (zero grey skeleton tables).
 fn pending_emojis(ui: &mut egui::Ui) {
-	use crate::skeleton::{bar, block, custom, width_factor};
-	use egui::vec2;
-	const ROWS: usize = 2;
-	let colors = design::palette(ui);
-	let mut label = crate::i18n::translate("server-admin-show-loading");
-	let help = ui.fonts_mut(|fonts| fonts.row_height(&egui::FontId::proportional(13.0)));
-	let line = cell_line(ui);
-	let gap = ui.spacing().item_spacing.x;
-	for (section, title) in [
-		"server-emoji-section-static",
-		"server-admin-emojis-animated-emoji",
-	]
-	.into_iter()
-	.enumerate()
-	{
-		// The section heading, with its slot count as a placeholder line.
-		ui.label(design::medium(ui, crate::i18n::translate(title), 16.0).color(colors.text_strong));
-		custom(
-			ui,
-			&std::mem::take(&mut label),
-			vec2(ui.available_width(), help),
-			|painter, rect, fill| {
-				bar(
-					painter,
-					fill,
-					rect.min + vec2(0.0, (help - 10.0) * 0.5),
-					vec2(104.0, 10.0),
-				);
-			},
-		);
-		ui.add_space(6.0);
-		design::card(ui, |ui| {
-			let (name_width, _) = emoji_table_header(ui);
-			for row in 0..ROWS {
-				custom(
-					ui,
-					"",
-					vec2(ui.available_width(), ROW),
-					|painter, rect, fill| {
-						let factor = width_factor(section * ROWS + row);
-						block(
-							painter,
-							fill,
-							egui::Rect::from_min_size(
-								rect.min + vec2(0.0, (ROW - 36.0) * 0.5),
-								vec2(36.0, 36.0),
-							),
-							8.0,
-						);
-						let name = IMAGE_COLUMN + gap;
-						bar(
-							painter,
-							fill,
-							rect.min + vec2(name, (line - 10.0) * 0.5),
-							vec2((name_width * 0.4 * factor).max(40.0), 10.0),
-						);
-						bar(
-							painter,
-							fill,
-							rect.min + vec2(name + name_width + gap, ROW * 0.5 - 6.0),
-							vec2(80.0 + 40.0 * factor, 12.0),
-						);
-					},
-				);
-			}
-		});
-		ui.add_space(24.0);
-	}
+	ui.weak(crate::i18n::translate("server-admin-show-loading"));
 }
 
 fn cell_text(ui: &mut egui::Ui, text: &str, width: f32, heading: bool) {

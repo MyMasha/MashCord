@@ -199,6 +199,9 @@ pub struct Bridge {
 	connection_interrupted: bool,
 	ticks: BTreeMap<String, TickSchedule>,
 	transitions: BTreeMap<String, Transition>,
+	cached_tick_plugins: Vec<(String, String)>,
+	cached_interface_tweaks: Arc<BTreeSet<extensions::InterfaceTweak>>,
+	pushed_interface_tweaks: Option<Arc<BTreeSet<extensions::InterfaceTweak>>>,
 }
 impl Bridge {
 	fn tick_pending(&self, generation: u64, id: &str) -> bool {
@@ -239,6 +242,33 @@ impl Bridge {
 			})
 			.flat_map(|entry| entry.interface_tweaks.iter().copied())
 			.collect()
+	}
+
+	/// Cached interface tweaks refreshed only on extension install/enable/disable/invoke/logout.
+	pub fn cached_interface_tweaks(&self) -> &Arc<BTreeSet<extensions::InterfaceTweak>> {
+		&self.cached_interface_tweaks
+	}
+
+	fn refresh_cached_plugin_state(&mut self) {
+		let next_tweaks = self.interface_tweaks();
+		if *self.cached_interface_tweaks != next_tweaks {
+			self.cached_interface_tweaks = Arc::new(next_tweaks);
+		}
+		self.cached_tick_plugins.clear();
+		for entry in &self.installed {
+			if entry.error.is_none()
+				&& !self.disabled.contains(&entry.manifest.id)
+				&& let Some(action) = entry
+					.manifest
+					.actions
+					.iter()
+					.find(|action| action.surface == Surface::Tick)
+			{
+				self.cached_tick_plugins
+					.push((entry.manifest.id.clone(), action.id.clone()));
+			}
+		}
+		self.cached_tick_plugins.sort_by(|a, b| a.0.cmp(&b.0));
 	}
 
 	pub fn api_proxy_ready(&self) -> bool {
@@ -525,6 +555,8 @@ impl Bridge {
 		self.theme_preview = None;
 		self.ticks.clear();
 		self.transitions.clear();
+		self.refresh_cached_plugin_state();
+		self.pushed_interface_tweaks = None;
 		self.pending
 			.retain(|_, pending| pending.invocation.is_none() || pending.cleanup);
 		let previous_scope = self.scope.take();
@@ -670,6 +702,7 @@ impl Bridge {
 						{
 							entry.interface_tweaks.clear();
 						}
+						self.refresh_cached_plugin_state();
 						messaging.extensions.status = format!(
 							"{id} animation paused after a failed tick; disable and re-enable it to retry. {error}"
 						);
@@ -685,6 +718,7 @@ impl Bridge {
 						}
 						self.disabled.insert(id.clone());
 						self.refresh_api_proxy();
+						self.refresh_cached_plugin_state();
 						self.apply_theme(ctx);
 						self.entries(messaging);
 					}
@@ -733,6 +767,7 @@ impl Bridge {
 					}
 					self.installed = installed;
 					self.refresh_api_proxy();
+					self.refresh_cached_plugin_state();
 					self.apply_theme(ctx);
 					self.entries(messaging);
 				}
@@ -812,6 +847,7 @@ impl Bridge {
 					self.disabled.remove(&installed.manifest.id);
 					self.installed.push(installed);
 					self.refresh_api_proxy();
+					self.refresh_cached_plugin_state();
 					self.imported = None;
 					self.apply_theme(ctx);
 					self.entries(messaging);
@@ -826,6 +862,7 @@ impl Bridge {
 					self.installed.retain(|entry| entry.manifest.id != id);
 					self.disabled.remove(&id);
 					self.refresh_api_proxy();
+					self.refresh_cached_plugin_state();
 					messaging.extensions.remove_runtime(&id);
 					self.apply_theme(ctx);
 					self.entries(messaging);
@@ -872,7 +909,7 @@ impl Bridge {
 								},
 							);
 							installed.theme = Some(appearance.clone());
-							self.apply_theme(ctx);
+							self.apply_palette_only(ctx);
 						}
 					}
 				}
@@ -917,6 +954,7 @@ impl Bridge {
 								.find(|entry| entry.manifest.id == id)
 						{
 							installed.interface_tweaks.clone_from(tweaks);
+							self.refresh_cached_plugin_state();
 						}
 						if context.is_current(state)
 							&& let Some(config) = &output.api_proxy
@@ -1179,6 +1217,7 @@ impl Bridge {
 						self.pending.retain(|_, pending| pending.cleanup);
 						messaging.extensions.remove_runtime(&id);
 						self.disabled.insert(id.clone());
+						self.refresh_cached_plugin_state();
 						self.apply_theme(ctx);
 						self.entries(messaging);
 						self.submit(
@@ -1301,7 +1340,15 @@ impl Bridge {
 						&& entry.preserve_deleted_messages
 				}),
 		);
-		messaging.set_interface_tweaks(self.interface_tweaks());
+		if self
+			.pushed_interface_tweaks
+			.as_ref()
+			.is_none_or(|pushed| !Arc::ptr_eq(pushed, self.cached_interface_tweaks()))
+		{
+			let tweaks = Arc::clone(self.cached_interface_tweaks());
+			messaging.set_interface_tweaks((*tweaks).clone());
+			self.pushed_interface_tweaks = Some(tweaks);
+		}
 		let max_texture = ctx.input(|input| input.max_texture_side);
 		if self
 			.installed
@@ -1428,66 +1475,53 @@ impl Bridge {
 			self.transitions.clear();
 			return;
 		};
-		let has_tick_plugin = self.installed.iter().any(|entry| {
-			entry.error.is_none()
-				&& !self.disabled.contains(&entry.manifest.id)
-				&& entry
-					.manifest
-					.actions
-					.iter()
-					.any(|action| action.surface == Surface::Tick)
-		});
-		if !has_tick_plugin {
+		if self.cached_tick_plugins.is_empty() {
 			self.ticks.clear();
 			self.transitions.clear();
 			return;
 		}
+		// Never run WASM animation ticks or schedule repaints while hidden, occluded, unfocused,
+		// or when reduced motion is enabled.
+		let viewport_active = ctx.input(|input| {
+			input.focused
+				&& input.viewport().minimized != Some(true)
+				&& input.viewport().occluded != Some(true)
+		});
+		if !viewport_active || ui::power_modules::reduced_motion(ctx) {
+			return;
+		}
 		let now = Instant::now();
-		let active: BTreeSet<String> = self
-			.installed
-			.iter()
-			.filter(|entry| {
-				entry.error.is_none()
-					&& !self.disabled.contains(&entry.manifest.id)
-					&& entry
-						.manifest
-						.actions
-						.iter()
-						.any(|action| action.surface == Surface::Tick)
-			})
-			.map(|entry| entry.manifest.id.clone())
-			.collect();
-		self.ticks.retain(|id, _| active.contains(id));
-		self.transitions.retain(|id, _| active.contains(id));
-		for id in &active {
-			self.ticks.entry(id.clone()).or_insert(TickSchedule {
-				enabled_at: now,
-				next_due: now,
-				paused: false,
-			});
+		self.ticks.retain(|id, _| {
+			self.cached_tick_plugins
+				.iter()
+				.any(|(plugin, _)| plugin == id)
+		});
+		self.transitions.retain(|id, _| {
+			self.cached_tick_plugins
+				.iter()
+				.any(|(plugin, _)| plugin == id)
+		});
+		for (id, _) in &self.cached_tick_plugins {
+			if !self.ticks.contains_key(id) {
+				self.ticks.insert(
+					id.clone(),
+					TickSchedule {
+						enabled_at: now,
+						next_due: now,
+						paused: false,
+					},
+				);
+			}
 		}
 
 		if self.host.as_ref().is_some_and(|host| !host.busy()) {
-			let due = active.iter().find(|id| {
+			let due = self.cached_tick_plugins.iter().find(|(id, _)| {
 				self.ticks
-					.get(*id)
+					.get(id)
 					.is_some_and(|schedule| !schedule.paused && now >= schedule.next_due)
 					&& !self.tick_pending(generation, id)
 			});
-			if let Some(id) = due.cloned()
-				&& let Some(action) = self
-					.installed
-					.iter()
-					.find(|entry| entry.manifest.id == id)
-					.and_then(|entry| {
-						entry
-							.manifest
-							.actions
-							.iter()
-							.find(|action| action.surface == Surface::Tick)
-					})
-					.map(|action| action.id.clone())
-			{
+			if let Some((id, action)) = due.cloned() {
 				let elapsed = now
 					.saturating_duration_since(self.ticks[&id].enabled_at)
 					.as_millis()
@@ -1532,7 +1566,7 @@ impl Bridge {
 			.values()
 			.any(|transition| now < transition.start + transition.duration);
 		if easing {
-			self.apply_theme(ctx);
+			self.apply_palette_only(ctx);
 			ctx.request_repaint_after(Duration::from_millis(TRANSITION_REPAINT_MS));
 		} else if self.host.as_ref().is_some_and(|host| !host.busy())
 			&& let Some(wait) = self
@@ -1542,7 +1576,7 @@ impl Bridge {
 				.map(|(_, schedule)| schedule.next_due.saturating_duration_since(now))
 				.min()
 		{
-			ctx.request_repaint_after(wait);
+			ctx.request_repaint_after(wait.max(Duration::from_millis(TRANSITION_REPAINT_MS)));
 		}
 	}
 	fn refresh_catalog_on_open(&mut self, page: Option<ExtensionKind>, busy: bool) -> bool {
@@ -1742,7 +1776,7 @@ impl Bridge {
 		};
 		Some(blend_theme(&transition.from, &transition.to, t))
 	}
-	fn apply_theme(&self, ctx: &egui::Context) {
+	fn apply_theme_inner(&self, ctx: &egui::Context, update_background: bool) {
 		// Explicit theme first, then enabled plugin appearances in stable ID order.
 		let mut entries: Vec<_> = self
 			.installed
@@ -1776,19 +1810,27 @@ impl Bridge {
 		ui::design::set_extension_theme(
 			(!entries.is_empty() || self.theme_preview.is_some()).then_some(&appearance),
 		);
-		ui::design::set_background_image(
-			ctx,
-			self.theme_preview.as_ref().map_or_else(
-				|| {
-					entries
-						.iter()
-						.find(|entry| entry.active_theme)
-						.and_then(|entry| entry.background_image.clone())
-				},
-				|(_, image)| image.clone(),
-			),
-		);
+		if update_background {
+			ui::design::set_background_image(
+				ctx,
+				self.theme_preview.as_ref().map_or_else(
+					|| {
+						entries
+							.iter()
+							.find(|entry| entry.active_theme)
+							.and_then(|entry| entry.background_image.clone())
+					},
+					|(_, image)| image.clone(),
+				),
+			);
+		}
 		ui::design::apply(ctx);
+	}
+	fn apply_theme(&self, ctx: &egui::Context) {
+		self.apply_theme_inner(ctx, true);
+	}
+	fn apply_palette_only(&self, ctx: &egui::Context) {
+		self.apply_theme_inner(ctx, false);
 	}
 }
 fn source_id(source: &InstallSource) -> &str {
@@ -2265,5 +2307,74 @@ mod tests {
 		assert!(bridge.source_for(&id, &"a".repeat(64), true).is_none());
 		assert!(bridge.source_for(&id, &"b".repeat(64), false).is_none());
 		assert!(bridge.source_for(&id, &"d".repeat(64), true).is_none());
+	}
+
+	#[test]
+	fn schedule_ticks_skips_unfocused_occluded_and_reduced_motion_viewports() {
+		let (mut bridge, state, _) = message_events_fixture();
+		let mut messaging = ui::MessagingUi::default();
+		bridge.installed[0]
+			.manifest
+			.actions
+			.push(extensions::Action {
+				id: "tick".into(),
+				label: "Tick".into(),
+				surface: Surface::Tick,
+			});
+		bridge.refresh_cached_plugin_state();
+		assert_eq!(bridge.cached_tick_plugins.len(), 1);
+		let account = Some(state.user.as_ref().unwrap().id.0.to_string());
+
+		// Unfocused: schedules zero ticks and zero repaints.
+		let ctx = egui::Context::default();
+		for _ in 0..3 {
+			ctx.run_ui(
+				egui::RawInput {
+					focused: true,
+					..Default::default()
+				},
+				|_| {},
+			)
+			.drop_without_applying_deltas();
+		}
+		let mut out = ctx.run_ui(
+			egui::RawInput {
+				focused: false,
+				..Default::default()
+			},
+			|ui| {
+				bridge.schedule_ticks(&account, state.generation, ui.ctx(), &mut messaging);
+			},
+		);
+		let unfocused_delay = out
+			.viewport_output
+			.get(&egui::ViewportId::ROOT)
+			.map(|vp| vp.repaint_delay)
+			.unwrap_or(Duration::MAX);
+		out.textures_delta.clear();
+		assert_eq!(unfocused_delay, Duration::MAX);
+		assert!(bridge.ticks.is_empty());
+
+		// Occluded while focused: also schedules zero ticks and zero repaints.
+		let mut occluded_input = egui::RawInput {
+			focused: true,
+			..Default::default()
+		};
+		occluded_input
+			.viewports
+			.entry(egui::ViewportId::ROOT)
+			.or_default()
+			.occluded = Some(true);
+		let mut out = ctx.run_ui(occluded_input, |ui| {
+			bridge.schedule_ticks(&account, state.generation, ui.ctx(), &mut messaging);
+		});
+		let occluded_delay = out
+			.viewport_output
+			.get(&egui::ViewportId::ROOT)
+			.map(|vp| vp.repaint_delay)
+			.unwrap_or(Duration::MAX);
+		out.textures_delta.clear();
+		assert_eq!(occluded_delay, Duration::MAX);
+		assert!(bridge.ticks.is_empty());
 	}
 }

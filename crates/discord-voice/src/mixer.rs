@@ -17,6 +17,10 @@ pub fn soft_limit_sample(sample: f32) -> f32 {
 	crate::presentation::soft_limit_sample(sample)
 }
 
+/// Consecutive empty jitter pops exceeding `Jitter`'s max priming target (`6` frames) before
+/// marking a speaker idle until the next incoming RTP packet.
+const IDLE_EMPTY_STREAK: u8 = 8;
+
 struct Speaker {
 	user: u64,
 	ssrc: u32,
@@ -26,6 +30,8 @@ struct Speaker {
 	offset: usize,
 	length: usize,
 	activity: u8,
+	jitter_active: bool,
+	empty_streak: u8,
 }
 #[derive(Default)]
 pub(crate) struct Mixer {
@@ -61,6 +67,8 @@ impl Mixer {
 			offset: 0,
 			length: 0,
 			activity: 0,
+			jitter_active: false,
+			empty_streak: 0,
 		});
 		Ok(())
 	}
@@ -76,6 +84,8 @@ impl Mixer {
 	pub fn push(&mut self, ssrc: u32, sequence: u16, opus: Vec<u8>) {
 		if let Some(speaker) = self.speakers.iter_mut().find(|s| s.ssrc == ssrc) {
 			speaker.jitter.push(sequence, opus);
+			speaker.jitter_active = true;
+			speaker.empty_streak = 0;
 		}
 	}
 	pub fn clear(&mut self) {
@@ -85,6 +95,8 @@ impl Mixer {
 			speaker.offset = 0;
 			speaker.length = 0;
 			speaker.activity = 0;
+			speaker.jitter_active = false;
+			speaker.empty_streak = 0;
 		}
 	}
 	pub fn speaking(&self) -> impl Iterator<Item = u64> + '_ {
@@ -99,25 +111,23 @@ impl Mixer {
 		self.pop_with_volumes(&[])
 	}
 	pub fn pop_with_volumes(&mut self, volumes: &[(u64, u16)]) -> (Option<Frame>, bool) {
-		let mut output = [0.0; 960];
+		if self.speakers.is_empty() {
+			return (None, false);
+		}
+		let mut output: Option<Frame> = None;
 		let mut active_speakers = 0usize;
 		let mut heard = false;
 		let mut boosted = false;
 		for speaker in &mut self.speakers {
-			let gain = f32::from(
-				volumes
-					.iter()
-					.take(64)
-					.find(|(user, _)| *user == speaker.user)
-					.map_or(100, |(_, percent)| (*percent).min(MAX_USER_VOLUME_PERCENT)),
-			) / 100.0;
-			if gain > 1.0 {
-				boosted = true;
+			if !speaker.jitter_active && speaker.offset == speaker.length {
+				speaker.activity = speaker.activity.saturating_sub(1);
+				continue;
 			}
+			let mut gain: Option<f32> = None;
 			let mut energy = 0.0;
 			let mut filled = 0;
 			let mut decoded = 0;
-			while filled < output.len() {
+			while filled < 960 {
 				if speaker.offset == speaker.length {
 					// The shortest supported packet is 2.5ms: at most eight decodes per tick.
 					if decoded == 8 {
@@ -182,13 +192,27 @@ impl Mixer {
 					speaker.offset = 0;
 					speaker.length = length;
 				}
-				let count = (output.len() - filled).min(speaker.length - speaker.offset);
-				for (mixed, sample) in output[filled..filled + count]
+				let speaker_gain = *gain.get_or_insert_with(|| {
+					let g = f32::from(
+						volumes
+							.iter()
+							.take(64)
+							.find(|(user, _)| *user == speaker.user)
+							.map_or(100, |(_, percent)| (*percent).min(MAX_USER_VOLUME_PERCENT)),
+					) / 100.0;
+					if g > 1.0 {
+						boosted = true;
+					}
+					g
+				});
+				let out = output.get_or_insert([0.0; 960]);
+				let count = (out.len() - filled).min(speaker.length - speaker.offset);
+				for (mixed, sample) in out[filled..filled + count]
 					.iter_mut()
 					.zip(&speaker.pcm[speaker.offset..speaker.offset + count])
 				{
 					if sample.is_finite() {
-						*mixed += sample * gain;
+						*mixed += sample * speaker_gain;
 						energy += sample * sample;
 					}
 				}
@@ -197,15 +221,24 @@ impl Mixer {
 			}
 			if filled > 0 {
 				active_speakers += 1;
+				speaker.empty_streak = 0;
 				let packet_samples = speaker
 					.decoder
 					.get_last_packet_duration()
 					.unwrap_or(960)
 					.clamp(120, 5760) as usize;
 				speaker.jitter.trim_drift(packet_samples);
+			} else {
+				speaker.empty_streak = speaker.empty_streak.saturating_add(1);
+				if speaker.empty_streak >= IDLE_EMPTY_STREAK {
+					speaker.jitter_active = false;
+				}
 			}
 			speaker.activity = crate::activity::hold(energy, speaker.activity);
 		}
+		let Some(mut output) = output else {
+			return (None, heard);
+		};
 		if boosted || active_speakers > 1 {
 			output
 				.iter_mut()
@@ -215,7 +248,7 @@ impl Mixer {
 				.iter_mut()
 				.for_each(|sample| *sample = sample.clamp(-1.0, 1.0));
 		}
-		((active_speakers > 0).then_some(output), heard)
+		(Some(output), heard)
 	}
 }
 
@@ -508,5 +541,35 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn idle_speakers_fast_path_without_stranding_new_packets() {
+		let mut mixer = Mixer::default();
+		assert_eq!(mixer.pop(), (None, false));
+
+		for user in 1..=8u64 {
+			mixer.announce(user, user as u32 + 10).unwrap();
+		}
+		// Announced speakers start idle and fast-path immediately to `(None, false)`.
+		for _ in 0..20 {
+			assert_eq!(mixer.pop_with_volumes(&[(1, 300)]), (None, false));
+		}
+		assert!(mixer.speakers.iter().all(|s| !s.jitter_active));
+
+		// Pushing a packet wakes that speaker immediately through normal jitter priming.
+		mixer.push(11, 1, opus(0.05));
+		assert!(mixer.speakers[0].jitter_active);
+		assert!(mixer.pop().0.is_none());
+		assert!(mixer.pop().0.is_none());
+		let (frame, heard) = mixer.pop();
+		assert!(frame.is_some() && heard);
+
+		// After PLC + idle ticks, speaker returns to idle fast-path and activity decays to 0.
+		for _ in 0..20 {
+			let _ = mixer.pop();
+		}
+		assert!(!mixer.speakers[0].jitter_active);
+		assert_eq!(mixer.speaking().count(), 0);
 	}
 }

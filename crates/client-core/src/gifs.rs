@@ -37,6 +37,8 @@ pub struct Gifs {
 	pub view: Option<View>,
 	pub request: u64,
 	pub favorites: Vec<Gif>,
+	/// Monotonic revision bumped whenever `favorites` changes, for O(1) UI sync checks.
+	pub favorites_revision: u64,
 	/// Set when displayed favorites changed; the host persists the bounded fallback and clears it.
 	pub favorites_changed: bool,
 	favorites_restored: bool,
@@ -335,6 +337,7 @@ impl State {
 				self.gifs.sync_loaded = true;
 				self.gifs.sync_error = None;
 				self.gifs.favorites_changed = true;
+				self.gifs.favorites_revision = self.gifs.favorites_revision.wrapping_add(1);
 			}
 			Err(failure) if failure.ends_session() && failure != Failure::Capacity => {
 				self.fail(failure)
@@ -372,6 +375,7 @@ impl State {
 		}
 		self.gifs.favorites_changed = true;
 		self.gifs.favorites_edited = true;
+		self.gifs.favorites_revision = self.gifs.favorites_revision.wrapping_add(1);
 		if self.gifs.sync_ready && self.can_browse_gifs() {
 			self.gifs.sync_request = self.gifs.sync_request.wrapping_add(1);
 			self.gifs.sync_pending = Some(self.gifs.sync_request);
@@ -415,6 +419,7 @@ impl State {
 				}
 			}
 			self.gifs.favorites.shrink_to_fit();
+			self.gifs.favorites_revision = self.gifs.favorites_revision.wrapping_add(1);
 			return;
 		}
 		if self.gifs.favorites_changed || !self.gifs.favorites.is_empty() {
@@ -429,6 +434,9 @@ impl State {
 			{
 				restored.push(gif);
 			}
+		}
+		if !restored.is_empty() {
+			self.gifs.favorites_revision = self.gifs.favorites_revision.wrapping_add(1);
 		}
 		self.gifs.favorites = restored;
 	}

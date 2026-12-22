@@ -486,12 +486,18 @@ fn main() -> eframe::Result {
 		return Ok(());
 	}
 	// Native GPU/window capabilities are selected before the first window exists.
-	// The storage worker takes over this connection, so a launch opens the store only once.
+	// Read all small startup singletons and the active workspace snapshot in one fast
+	// read-only SQLite transaction before handing the connection to the storage worker.
 	let store = (!demo).then(local_store::LocalStore::open_default);
-	let preferences = match &store {
-		Some(Ok(store)) => store.app_preferences(),
-		Some(Err(error)) => Err(*error),
-		None => Ok(local_store::AppPreferences::default()),
+	let startup_bundle = match &store {
+		Some(Ok(store)) => store.load_startup_bundle().ok(),
+		_ => None,
+	};
+	let preferences = match (&startup_bundle, &store) {
+		(Some(bundle), _) => bundle.app_preferences.clone(),
+		(None, Some(Ok(store))) => store.app_preferences(),
+		(None, Some(Err(error))) => Err(*error),
+		(None, None) => Ok(local_store::AppPreferences::default()),
 	};
 	let store = store.and_then(Result::ok);
 	// The owner's saved log level takes effect before the window, so an early defect leaves a
@@ -613,6 +619,7 @@ fn main() -> eframe::Result {
 				frame_sample,
 				transparency_available,
 				preferences,
+				startup_bundle,
 				store,
 			)?;
 			let wake = cc.egui_ctx.clone();
@@ -1053,6 +1060,18 @@ struct Desktop {
 	window_minimum: Option<winit::dpi::PhysicalSize<u32>>,
 	/// A sampled placement waiting to remain unchanged for the rest interval.
 	geometry_rest: app_settings::GeometryRest,
+	/// Cached viewport geometry signature so unchanged frames skip OS inner_size/outer_position calls.
+	last_geometry_rects: Option<GeometryRectKey>,
+	cached_native_geometry: Option<local_store::WindowGeometry>,
+	last_wayland_geometry_poll: Option<std::time::Instant>,
+	/// Native Win32 HWND (0 on non-Windows) used for 1 Hz foreground-occlusion queries behind games.
+	window_hwnd: isize,
+	window_focused: bool,
+	window_occluded: bool,
+	last_occlusion_check: Option<std::time::Instant>,
+	windows_backdrop_suspended: bool,
+	/// Timestamp of the last user input or active video/animation frame (for G-SYNC idle settle).
+	last_activity_at: std::time::Instant,
 	#[cfg(feature = "demo")]
 	rendering_demo: Option<demo::rendering::RenderingDemo>,
 	avatars: Option<avatars::AvatarWorker>,
@@ -1081,11 +1100,21 @@ struct Desktop {
 	app_settings: app_settings::Settings,
 	font_picker: Option<std::sync::mpsc::Receiver<font_import::Selected>>,
 	font_families: Option<std::sync::mpsc::Receiver<Vec<String>>>,
-	css_watcher: ui::css_theme::CssThemeWatcher,
+	css_watcher: CssFileWatchWorker,
+	css_discovery:
+		Option<std::sync::mpsc::Receiver<(std::path::PathBuf, Vec<std::path::PathBuf>, bool)>>,
 	css_import_picker: Option<std::sync::mpsc::Receiver<CssImportResult>>,
 	css_export_picker: Option<std::sync::mpsc::Receiver<CssExportResult>>,
 	chat_export_picker: Option<std::sync::mpsc::Receiver<Result<Option<String>, String>>>,
 	css_saving: bool,
+	/// True while `state` was hydrated from a cached workspace snapshot before live READY.
+	hydrated_from_snapshot: bool,
+	snapshot_dirty: bool,
+	snapshot_dirty_since: Option<std::time::Instant>,
+	snapshot_saving: bool,
+	snapshot_tracked_key: Option<(u64, Option<model::Id>, usize, usize)>,
+	uploads_selection_synced: Option<u64>,
+	activity_sync_key: Option<(u64, bool, bool, bool, usize)>,
 	updater: updater::Updater,
 	game_activity: toggle_setting::Settings,
 	game_mentions: game_mentions::Loader,
@@ -1128,8 +1157,6 @@ struct Desktop {
 	/// A diagnostics file being written after the owner picked a destination.
 	diagnostics_save: Option<std::sync::mpsc::Receiver<Option<Result<std::path::PathBuf, ()>>>>,
 	account_presences: std::collections::BTreeMap<model::Id, model::OwnPresence>,
-	presence_load_pending: bool,
-	deferred_connect: Option<(SessionSecret, bool)>,
 	presence_authoritative: bool,
 	presence_saved: Option<(model::Id, model::OwnPresence)>,
 	/// Saved account awaiting the owner's confirmation before it is forgotten.
@@ -1162,6 +1189,332 @@ struct Desktop {
 	synthetic_id: u64,
 	token_input: Zeroizing<String>,
 }
+type GeometryRectKey = (
+	Option<egui::Rect>,
+	Option<egui::Rect>,
+	Option<bool>,
+	Option<f32>,
+);
+
+/// Debounce window before persisting incremental workspace snapshot updates off-thread.
+const WORKSPACE_SNAPSHOT_DEBOUNCE: Duration = Duration::from_secs(5);
+/// After this long with no user input, live video, or animated theme, G-SYNC steady refresh
+/// stops requesting frames so the GPU drops to 0% idle without flickering.
+const STEADY_REFRESH_IDLE_SETTLE: Duration = Duration::from_millis(1500);
+/// Minimum interval between native geometry probes on Wayland (where egui viewport rects are `None`).
+const WAYLAND_GEOMETRY_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Minimum interval between Win32 foreground-occlusion probes while unfocused.
+const WINDOWS_OCCLUSION_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WindowsBackdropInputs {
+	live_video: bool,
+	animated_background: bool,
+	steady_refresh_rate: bool,
+	in_call: bool,
+	window_focused: bool,
+	window_occluded: bool,
+}
+
+fn should_suspend_windows_backdrop(inputs: WindowsBackdropInputs) -> bool {
+	inputs.live_video
+		|| inputs.animated_background
+		|| inputs.steady_refresh_rate
+		|| inputs.in_call
+		|| !inputs.window_focused
+		|| inputs.window_occluded
+}
+
+fn steady_refresh_should_repaint(
+	enabled: bool,
+	focused: bool,
+	minimized: bool,
+	occluded: bool,
+	last_activity_at: std::time::Instant,
+	now: std::time::Instant,
+	active_media_or_animation: bool,
+) -> bool {
+	enabled
+		&& focused
+		&& !minimized
+		&& !occluded
+		&& (active_media_or_animation
+			|| now.saturating_duration_since(last_activity_at) < STEADY_REFRESH_IDLE_SETTLE)
+}
+
+fn voice_heartbeat_interval(
+	phase: client_core::voice::Phase,
+	focused: bool,
+	visible: bool,
+) -> Option<Duration> {
+	if !focused
+		|| !visible
+		|| matches!(
+			phase,
+			client_core::voice::Phase::Connected
+				| client_core::voice::Phase::Waiting
+				| client_core::voice::Phase::Failed
+		) {
+		None
+	} else {
+		Some(Duration::from_secs(10))
+	}
+}
+
+fn is_user_activity_event(event: &egui::Event) -> bool {
+	matches!(
+		event,
+		egui::Event::PointerMoved(_)
+			| egui::Event::PointerButton { .. }
+			| egui::Event::MouseWheel { .. }
+			| egui::Event::Key { .. }
+			| egui::Event::Text(_)
+			| egui::Event::Touch { .. }
+			| egui::Event::Zoom(_)
+			| egui::Event::Ime(_)
+			| egui::Event::Paste(_)
+			| egui::Event::Copy
+			| egui::Event::Cut
+	)
+}
+
+fn to_core_snapshot(snap: local_store::WorkspaceSnapshot) -> client_core::WorkspaceSnapshot {
+	let convert_channel = |ch: local_store::SnapshotChannel| client_core::SnapshotChannel {
+		id: ch.id,
+		parent_id: ch.parent_id,
+		kind: ch.kind,
+		position: ch.position,
+		name: ch.name,
+		icon: ch.icon,
+		last_message: ch.last_message,
+		recipients: ch.recipients,
+		nsfw: ch.nsfw,
+	};
+	client_core::WorkspaceSnapshot {
+		current_user: snap.current_user,
+		guilds: snap
+			.guilds
+			.into_iter()
+			.map(|g| client_core::SnapshotGuild {
+				id: g.id,
+				name: g.name,
+				icon: g.icon,
+				banner: g.banner,
+				channels: g.channels.into_iter().map(convert_channel).collect(),
+			})
+			.collect(),
+		private_channels: snap
+			.private_channels
+			.into_iter()
+			.map(convert_channel)
+			.collect(),
+		last_selected_guild: snap.last_selected_guild,
+		last_selected_channel: snap.last_selected_channel,
+		recent_channels: snap
+			.recent_channels
+			.into_iter()
+			.map(|p| client_core::SnapshotChannelPreview {
+				channel_id: p.channel_id,
+				last_message_id: p.last_message_id,
+				author_name: p.author_name,
+				excerpt: p.excerpt,
+			})
+			.collect(),
+	}
+}
+
+fn to_local_snapshot(snap: client_core::WorkspaceSnapshot) -> local_store::WorkspaceSnapshot {
+	let convert_channel = |ch: client_core::SnapshotChannel| local_store::SnapshotChannel {
+		id: ch.id,
+		parent_id: ch.parent_id,
+		kind: ch.kind,
+		position: ch.position,
+		name: ch.name,
+		icon: ch.icon,
+		last_message: ch.last_message,
+		recipients: ch.recipients,
+		nsfw: ch.nsfw,
+	};
+	local_store::WorkspaceSnapshot {
+		version: local_store::WORKSPACE_SNAPSHOT_VERSION,
+		current_user: snap.current_user,
+		guilds: snap
+			.guilds
+			.into_iter()
+			.map(|g| local_store::SnapshotGuild {
+				id: g.id,
+				name: g.name,
+				icon: g.icon,
+				banner: g.banner,
+				channels: g.channels.into_iter().map(convert_channel).collect(),
+			})
+			.collect(),
+		private_channels: snap
+			.private_channels
+			.into_iter()
+			.map(convert_channel)
+			.collect(),
+		last_selected_guild: snap.last_selected_guild,
+		last_selected_channel: snap.last_selected_channel,
+		recent_channels: snap
+			.recent_channels
+			.into_iter()
+			.map(|p| local_store::SnapshotChannelPreview {
+				channel_id: p.channel_id,
+				last_message_id: p.last_message_id,
+				author_name: p.author_name,
+				excerpt: p.excerpt,
+			})
+			.collect(),
+	}
+}
+
+/// Off-UI-thread `.theme.css` watcher: checks `FileStamp` every 500 ms only while a local
+/// `.theme.css` file is active, parks indefinitely when idle, and wakes the UI only on change.
+struct CssWatchShared {
+	active_file: Option<String>,
+	generation: u64,
+	stopped: bool,
+}
+
+struct CssFileWatchWorker {
+	themes_root: std::path::PathBuf,
+	shared: Arc<(std::sync::Mutex<CssWatchShared>, std::sync::Condvar)>,
+	receiver: std::sync::mpsc::Receiver<(String, ui::css_theme::CssThemeBundle, bool)>,
+}
+
+impl CssFileWatchWorker {
+	fn spawn(themes_root: std::path::PathBuf, ctx: egui::Context) -> Self {
+		let shared = Arc::new((
+			std::sync::Mutex::new(CssWatchShared {
+				active_file: None,
+				generation: 0,
+				stopped: false,
+			}),
+			std::sync::Condvar::new(),
+		));
+		let (send, receiver) = std::sync::mpsc::sync_channel(1);
+		let worker_shared = Arc::clone(&shared);
+		let worker_root = themes_root.clone();
+		let _ = std::thread::Builder::new()
+			.name("css-theme-watch".into())
+			.spawn(move || {
+				let mut watcher = ui::css_theme::CssThemeWatcher::new(worker_root);
+				let mut observed_generation = 0u64;
+				let mut current_name: Option<String> = None;
+				let (lock, wake) = &*worker_shared;
+				loop {
+					let (changed, next_file, stopped) = {
+						let Ok(mut guard) = lock.lock() else { return };
+						if guard.stopped {
+							return;
+						}
+						if guard.generation == observed_generation {
+							if current_name.is_none() {
+								guard = match wake.wait(guard) {
+									Ok(g) => g,
+									Err(_) => return,
+								};
+							} else {
+								guard = match wake
+									.wait_timeout(guard, ui::css_theme::DEFAULT_WATCH_INTERVAL)
+								{
+									Ok((g, _)) => g,
+									Err(_) => return,
+								};
+							}
+						}
+						if guard.stopped {
+							return;
+						}
+						let changed = guard.generation != observed_generation;
+						observed_generation = guard.generation;
+						(changed, guard.active_file.clone(), guard.stopped)
+					};
+					if stopped {
+						return;
+					}
+					if changed {
+						current_name = next_file.clone();
+						if let Some(file_name) = next_file {
+							if let Some(bundle) =
+								watcher.set_active_file(Some(std::path::PathBuf::from(&file_name)))
+							{
+								if send.send((file_name, bundle, false)).is_err() {
+									return;
+								}
+								ctx.request_repaint();
+							}
+						} else {
+							watcher.set_active_file(None);
+						}
+						continue;
+					}
+					if let Some(file_name) = current_name.as_ref()
+						&& let Some(bundle) = watcher.poll_if_changed(std::time::Instant::now())
+					{
+						if send.send((file_name.clone(), bundle, true)).is_err() {
+							return;
+						}
+						ctx.request_repaint();
+					}
+				}
+			});
+		Self {
+			themes_root,
+			shared,
+			receiver,
+		}
+	}
+
+	fn themes_root(&self) -> &std::path::Path {
+		&self.themes_root
+	}
+
+	fn set_active_file(&self, file_name: Option<String>) {
+		let (lock, wake) = &*self.shared;
+		if let Ok(mut guard) = lock.lock() {
+			guard.active_file = file_name;
+			guard.generation = guard.generation.wrapping_add(1);
+			wake.notify_one();
+		}
+	}
+
+	fn try_recv(&self) -> Option<(String, ui::css_theme::CssThemeBundle, bool)> {
+		self.receiver.try_recv().ok()
+	}
+}
+
+impl Drop for CssFileWatchWorker {
+	fn drop(&mut self) {
+		let (lock, wake) = &*self.shared;
+		if let Ok(mut guard) = lock.lock() {
+			guard.stopped = true;
+			wake.notify_one();
+		}
+	}
+}
+
+fn spawn_theme_discovery(
+	runtime: &tokio::runtime::Runtime,
+	themes_root: std::path::PathBuf,
+	ctx: &egui::Context,
+	announce_status: bool,
+) -> std::sync::mpsc::Receiver<(std::path::PathBuf, Vec<std::path::PathBuf>, bool)> {
+	let (send, receive) = std::sync::mpsc::sync_channel(1);
+	let wake = ctx.clone();
+	runtime.spawn_blocking(move || {
+		if announce_status {
+			let _ = std::fs::create_dir_all(&themes_root);
+		}
+		let watcher = ui::css_theme::CssThemeWatcher::new(themes_root.clone());
+		let discovered = watcher.discover_themes();
+		let _ = send.send((themes_root, discovered, announce_status));
+		wake.request_repaint();
+	});
+	receive
+}
+
 /// Why a connection ended. Fixed labels, flags and redacted details only, so the diagnostics
 /// report can show it whether or not logging was on.
 struct SessionStop {
@@ -1655,12 +2008,14 @@ fn align_undecorated_surface(window: &winit::window::Window) {
 }
 
 impl Desktop {
+	#[allow(clippy::too_many_arguments)]
 	fn new(
 		cc: &eframe::CreationContext<'_>,
 		demo: bool,
 		frame_sample: Option<(Duration, Duration)>,
 		transparency_available: bool,
 		preferences: Result<local_store::AppPreferences, local_store::StoreError>,
+		startup_bundle: Option<local_store::StartupBundle>,
 		local_store: Option<local_store::LocalStore>,
 	) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
 		ui::fonts::install(&cc.egui_ctx);
@@ -1863,74 +2218,21 @@ impl Desktop {
 		let loading_saved = store
 			.as_mut()
 			.is_some_and(|store| store.load(state.generation, std::time::Instant::now()));
-		let mut cache_pending = usize::from(cache.as_ref().is_some_and(|cache| {
-			// Appearance has its own singleton table; this account ID is unused.
-			cache.queue(
-				state.generation,
-				model::Id(0),
-				cache::Operation::LoadAppearance,
-			)
-		}));
-		if let Some(cache) = &cache
-			&& cache.queue(
-				state.generation,
-				model::Id(0),
-				cache::Operation::LoadAccounts,
-			) {
-			cache_pending += 1;
-		}
-		let presence_load_pending = cache.as_ref().is_some_and(|cache| {
-			cache.queue(
-				state.generation,
-				model::Id(0),
-				cache::Operation::LoadAccountPresences,
-			)
-		});
-		cache_pending += usize::from(presence_load_pending);
 		let mut app_settings = app_settings::Settings::from_preferences(preferences);
 		let mut reading = reading_settings::ReadingSettings::default();
 		let mut game_activity = toggle_setting::Settings::default();
 		let mut tray_setting = toggle_setting::Settings::with_default(true);
-		if cache.as_ref().is_some_and(|cache| {
-			cache.queue(
-				state.generation,
-				model::Id(0),
-				cache::Operation::LoadMinimizeToTray,
-			)
-		}) {
-			cache_pending += 1;
-		} else if !demo {
-			tray_setting.failed = true;
-		}
-		if cache.as_ref().is_some_and(|cache| {
-			cache.queue(
-				state.generation,
-				model::Id(0),
-				cache::Operation::LoadGameActivity,
-			)
-		}) {
-			cache_pending += 1;
-		} else if !demo {
-			game_activity.failed = true;
-		}
-		if let Some(cache) = &cache {
-			if cache.queue(
-				state.generation,
-				model::Id(0),
-				cache::Operation::LoadReadingPreferences,
-			) {
-				cache_pending += 1;
-			} else {
-				reading.restore(Err(local_store::StoreError::Unavailable));
-			}
-			if cache.queue(
-				state.generation,
-				model::Id(0),
-				cache::Operation::LoadPowerModules,
-			) {
-				cache_pending += 1;
-			}
-		}
+		let mut appearance = if demo && std::env::args().any(|arg| arg == "--demo-light") {
+			egui::ThemePreference::Light
+		} else {
+			egui::ThemePreference::System
+		};
+		let mut account_presences = std::collections::BTreeMap::new();
+		let mut cache_pending = 0usize;
+		let mut cache_error = false;
+		let mut cache_status = "";
+		let mut roster_failed = false;
+		let mut hydrated_from_snapshot = false;
 		#[cfg(feature = "demo")]
 		let synthetic_id = state
 			.timeline
@@ -1938,6 +2240,178 @@ impl Desktop {
 			.last()
 			.map_or(10_000, |m| m.id.0.max(10_000));
 		let mut messaging = ui::MessagingUi::default();
+		let themes_dir = local_store::data_dir()
+			.map(|dir| dir.join("themes"))
+			.unwrap_or_else(|_| std::path::PathBuf::from("themes"));
+		let css_watcher = CssFileWatchWorker::spawn(themes_dir.clone(), cc.egui_ctx.clone());
+		let css_discovery = if !demo {
+			messaging.custom_css.themes_dir = Some(themes_dir.clone());
+			Some(spawn_theme_discovery(
+				&runtime,
+				themes_dir,
+				&cc.egui_ctx,
+				false,
+			))
+		} else {
+			messaging.custom_css.themes_dir = Some(themes_dir);
+			None
+		};
+		if let Some(bundle) = startup_bundle {
+			if let Ok(saved_appearance) = bundle.appearance {
+				appearance = match saved_appearance {
+					local_store::Appearance::System => egui::ThemePreference::System,
+					local_store::Appearance::Light => egui::ThemePreference::Light,
+					local_store::Appearance::Dark => egui::ThemePreference::Dark,
+				};
+				cc.egui_ctx.set_theme(appearance);
+			}
+			if let Ok(saved_variant) = bundle.theme_variant {
+				let variant = saved_variant
+					.as_deref()
+					.and_then(ui::design::Variant::from_key)
+					.unwrap_or_default();
+				ui::design::set_variant(variant);
+				ui::design::apply(&cc.egui_ctx);
+			}
+			match bundle.accounts {
+				Ok(accounts) => {
+					if let Some(store) = &mut store {
+						store.retain_accounts(accounts.iter().map(|account| account.id).collect());
+					}
+					messaging.accounts = accounts;
+				}
+				Err(_) => {
+					roster_failed = true;
+					cache_error = true;
+					cache_status = "Could not read or update the saved account list";
+				}
+			}
+			if let Ok(rows) = bundle.account_presences {
+				account_presences = rows;
+			}
+			tray_setting.restore(bundle.minimize_to_tray);
+			game_activity.restore(bundle.game_activity);
+			messaging.share_game_activity = game_activity.enabled;
+			if let Some(value) = reading.restore(bundle.reading_preferences) {
+				messaging.apply_reading_preferences(&cc.egui_ctx, value);
+			}
+			if let Ok(config) = bundle.power_modules {
+				messaging.set_power_modules(config);
+			}
+			match bundle.custom_css {
+				Ok(settings) => {
+					let file_name = settings.active_theme_file.clone();
+					messaging.custom_css.restore(
+						&cc.egui_ctx,
+						settings.enabled,
+						settings.css,
+						settings.active_theme_file,
+					);
+					if let Some(file_name) = file_name {
+						messaging.custom_css.active_theme_file_changed = false;
+						css_watcher.set_active_file(Some(file_name));
+					}
+				}
+				Err(_) => {
+					messaging.custom_css.status = "Could not load saved Custom CSS.".into();
+				}
+			}
+			if !demo
+				&& loading_saved
+				&& let Ok(Some(snapshot)) = bundle.workspace_snapshot
+				&& state.hydrate_workspace_snapshot(to_core_snapshot(snapshot))
+			{
+				hydrated_from_snapshot = true;
+				if let Some(user) = &state.user
+					&& let Some(cached_presence) = account_presences.get(&user.id).cloned()
+				{
+					messaging.adopt_account_presence(cached_presence);
+				}
+				if let Ok(messages) = bundle.last_channel_messages
+					&& !messages.is_empty()
+					&& let Some(selected) = state.selected
+					&& messages.iter().all(|message| message.channel == selected)
+					&& state.timeline.seed_cache(messages).is_ok()
+				{
+					state.older_exhausted = bundle.last_channel_history_start.unwrap_or(false);
+					state.revision += 1;
+					state.bump_timeline_revision();
+				}
+			}
+		} else if !demo {
+			// Fallback when the store was temporarily unavailable at startup: queue async loads.
+			cache_status = "Loading local appearance…";
+			cache_pending += usize::from(cache.as_ref().is_some_and(|cache| {
+				cache.queue(
+					state.generation,
+					model::Id(0),
+					cache::Operation::LoadAppearance,
+				)
+			}));
+			if let Some(cache) = &cache
+				&& cache.queue(
+					state.generation,
+					model::Id(0),
+					cache::Operation::LoadAccounts,
+				) {
+				cache_pending += 1;
+			}
+			if let Some(cache) = &cache
+				&& cache.queue(
+					state.generation,
+					model::Id(0),
+					cache::Operation::LoadAccountPresences,
+				) {
+				cache_pending += 1;
+			}
+			if cache.as_ref().is_some_and(|cache| {
+				cache.queue(
+					state.generation,
+					model::Id(0),
+					cache::Operation::LoadMinimizeToTray,
+				)
+			}) {
+				cache_pending += 1;
+			} else {
+				tray_setting.failed = true;
+			}
+			if cache.as_ref().is_some_and(|cache| {
+				cache.queue(
+					state.generation,
+					model::Id(0),
+					cache::Operation::LoadGameActivity,
+				)
+			}) {
+				cache_pending += 1;
+			} else {
+				game_activity.failed = true;
+			}
+			if let Some(cache) = &cache {
+				if cache.queue(
+					state.generation,
+					model::Id(0),
+					cache::Operation::LoadReadingPreferences,
+				) {
+					cache_pending += 1;
+				} else {
+					reading.restore(Err(local_store::StoreError::Unavailable));
+				}
+				if cache.queue(
+					state.generation,
+					model::Id(0),
+					cache::Operation::LoadPowerModules,
+				) {
+					cache_pending += 1;
+				}
+				if cache.queue(
+					state.generation,
+					model::Id(0),
+					cache::Operation::LoadCustomCss,
+				) {
+					cache_pending += 1;
+				}
+			}
+		}
 		#[cfg(feature = "demo")]
 		if demo && std::env::args().any(|arg| arg == "--demo-voice") {
 			for millis in [28, 31, 27, 104, 46, 33, 25, 29, 30, 28, 26, 29] {
@@ -1961,27 +2435,6 @@ impl Desktop {
 			} else {
 				"Could not load the saved font."
 			};
-			if cache.as_ref().is_some_and(|cache| {
-				cache.queue(
-					state.generation,
-					model::Id(0),
-					cache::Operation::LoadCustomCss,
-				)
-			}) {
-				cache_pending += 1;
-			}
-		}
-		let themes_dir = local_store::data_dir()
-			.map(|dir| dir.join("themes"))
-			.unwrap_or_else(|_| std::path::PathBuf::from("themes"));
-		let css_watcher = ui::css_theme::CssThemeWatcher::new(themes_dir.clone());
-		if !demo {
-			let discovered = css_watcher.discover_themes();
-			messaging
-				.custom_css
-				.set_discovered_themes(themes_dir, discovered);
-		} else {
-			messaging.custom_css.themes_dir = Some(themes_dir);
 		}
 		messaging.minimize_to_tray = tray_setting.enabled;
 		app_settings.apply(&mut messaging);
@@ -2590,6 +3043,16 @@ impl Desktop {
 			.ok()
 			.map(|menu| (menu, ui::i18n::Language::System))
 		};
+		#[cfg(target_os = "windows")]
+		let window_hwnd = {
+			use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+			match window.window_handle().map(|handle| handle.as_raw()) {
+				Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+				_ => 0,
+			}
+		};
+		#[cfg(not(target_os = "windows"))]
+		let window_hwnd: isize = 0;
 		Ok(Self {
 			proxy_auth: proxy_auth::Authentication::default(),
 			api_proxy: tokio::sync::watch::channel(None).0,
@@ -2645,6 +3108,15 @@ impl Desktop {
 			frame_metrics: FrameMetrics::new(frame_sample),
 			window_minimum: None,
 			geometry_rest: app_settings::GeometryRest::default(),
+			last_geometry_rects: None,
+			cached_native_geometry: None,
+			last_wayland_geometry_poll: None,
+			window_hwnd,
+			window_focused: true,
+			window_occluded: false,
+			last_occlusion_check: None,
+			windows_backdrop_suspended: false,
+			last_activity_at: std::time::Instant::now(),
 			#[cfg(feature = "demo")]
 			rendering_demo: (demo && std::env::args().any(|arg| arg == "--demo-rendering"))
 				.then(demo::rendering::RenderingDemo::default),
@@ -2659,9 +3131,9 @@ impl Desktop {
 			cache,
 			cache_pending,
 			cache_clears: Default::default(),
-			cache_error: false,
-			cache_status: "Loading local appearance…",
-			appearance: egui::ThemePreference::System,
+			cache_error,
+			cache_status,
+			appearance,
 			appearance_changed: false,
 			transparency_available,
 			window_transparent: transparency_available || custom_title_bar,
@@ -2673,10 +3145,18 @@ impl Desktop {
 			font_picker: None,
 			font_families: None,
 			css_watcher,
+			css_discovery,
 			css_import_picker: None,
 			css_export_picker: None,
 			chat_export_picker: None,
 			css_saving: false,
+			hydrated_from_snapshot,
+			snapshot_dirty: false,
+			snapshot_dirty_since: None,
+			snapshot_saving: false,
+			snapshot_tracked_key: None,
+			uploads_selection_synced: None,
+			activity_sync_key: None,
 			updater: updater::Updater::new(demo),
 			game_activity,
 			game_mentions: Default::default(),
@@ -2709,9 +3189,7 @@ impl Desktop {
 			log_verified: false,
 			log_open_refused: false,
 			diagnostics_save: None,
-			account_presences: std::collections::BTreeMap::new(),
-			presence_load_pending,
-			deferred_connect: None,
+			account_presences,
 			presence_authoritative: false,
 			presence_saved: None,
 			confirming_forget: sign_in_forget,
@@ -2730,7 +3208,7 @@ impl Desktop {
 			end_intent: SessionEnd::Logout,
 			switching: None,
 			roster_pending: false,
-			roster_failed: false,
+			roster_failed,
 			roster_generation: None,
 			close_approved: false,
 			fixture_only: demo,
@@ -3145,6 +3623,17 @@ impl Desktop {
 			self.chat_export_picker = Some(receive);
 		}
 
+		if let Some(Ok((root, discovered, announce_status))) = poll_oneshot(&mut self.css_discovery)
+		{
+			let count = discovered.len();
+			self.messaging
+				.custom_css
+				.set_discovered_themes(root, discovered);
+			if announce_status {
+				self.messaging.custom_css.status = format!("Found {count} .theme.css file(s).");
+			}
+		}
+
 		let actions = std::mem::take(&mut self.messaging.custom_css.actions);
 		for action in actions {
 			match action {
@@ -3231,14 +3720,11 @@ impl Desktop {
 				ui::custom_css_ui::CustomCssAction::ImportFile
 				| ui::custom_css_ui::CustomCssAction::ExportFile { .. } => {}
 				ui::custom_css_ui::CustomCssAction::RefreshThemes => {
-					let root = self.css_watcher.themes_root().to_path_buf();
-					let _ = std::fs::create_dir_all(&root);
-					let discovered = self.css_watcher.discover_themes();
-					let count = discovered.len();
-					self.messaging
-						.custom_css
-						.set_discovered_themes(root, discovered);
-					self.messaging.custom_css.status = format!("Found {count} .theme.css file(s).");
+					if self.css_discovery.is_none() {
+						let root = self.css_watcher.themes_root().to_path_buf();
+						self.css_discovery =
+							Some(spawn_theme_discovery(&self.runtime, root, ctx, true));
+					}
 				}
 				ui::custom_css_ui::CustomCssAction::OpenThemesFolder => {
 					let root = self.css_watcher.themes_root().to_path_buf();
@@ -3253,32 +3739,21 @@ impl Desktop {
 
 		if std::mem::take(&mut self.messaging.custom_css.active_theme_file_changed) {
 			if let Some(file_name) = self.messaging.custom_css.active_theme_file.clone() {
-				if let Some(bundle) = self
-					.css_watcher
-					.set_active_file(Some(std::path::PathBuf::from(&file_name)))
-				{
-					self.messaging
-						.custom_css
-						.receive_file_bundle(ctx, &file_name, bundle, false);
-				}
+				self.css_watcher.set_active_file(Some(file_name));
 			} else {
 				self.css_watcher.set_active_file(None);
 				self.messaging.custom_css.clear_file_bundle(ctx);
 			}
 		}
 
-		// Live 500 ms hot-reload polling while a local `.theme.css` file is active.
-		if self.messaging.custom_css.active_theme_file.is_some()
-			&& self.css_watcher.active_file().is_some()
-		{
-			if let Some(bundle) = self.css_watcher.poll_if_changed(now)
-				&& let Some(active_name) = self.messaging.custom_css.active_theme_file.clone()
-			{
+		// Drain reloaded `.theme.css` bundles from the background watcher (zero UI-thread I/O
+		// and zero idle repaints while unchanged).
+		while let Some((file_name, bundle, is_reload)) = self.css_watcher.try_recv() {
+			if self.messaging.custom_css.active_theme_file.as_deref() == Some(file_name.as_str()) {
 				self.messaging
 					.custom_css
-					.receive_file_bundle(ctx, &active_name, bundle, true);
+					.receive_file_bundle(ctx, &file_name, bundle, is_reload);
 			}
-			ctx.request_repaint_after(ui::css_theme::DEFAULT_WATCH_INTERVAL);
 		}
 
 		// Debounced persistence to SQLite so typing never spams disk writes.
@@ -3710,12 +4185,72 @@ impl Desktop {
 			self.presence_saved = Some((account, snapshot));
 		}
 	}
-	fn flush_deferred_connect(&mut self, ctx: &egui::Context) {
-		if self.presence_load_pending {
+	/// Persists a compact workspace snapshot off the UI thread whenever an authenticated
+	/// session reaches READY or its navigation structure changes (debounced).
+	fn sync_workspace_snapshot(&mut self, ctx: &egui::Context) {
+		if self.fixture_only
+			|| self.state.demo
+			|| self.hydrated_from_snapshot
+			|| self.state.auth != AuthState::Authenticated
+		{
 			return;
 		}
-		if let Some((secret, save)) = self.deferred_connect.take() {
-			self.connect(secret, save, ctx);
+		let Some(account) = self.state.user.as_ref().map(|user| user.id) else {
+			return;
+		};
+		let now = std::time::Instant::now();
+		let key = (
+			self.state.generation,
+			self.state.selected,
+			self.state.guilds.len(),
+			self.state.channels.len(),
+		);
+		if self.snapshot_tracked_key != Some(key) {
+			self.snapshot_tracked_key = Some(key);
+			self.snapshot_dirty = true;
+			self.snapshot_dirty_since.get_or_insert(now);
+		}
+		if !self.snapshot_dirty || self.snapshot_saving {
+			return;
+		}
+		if let Some(since) = self.snapshot_dirty_since {
+			let elapsed = now.saturating_duration_since(since);
+			if elapsed < WORKSPACE_SNAPSHOT_DEBOUNCE {
+				ctx.request_repaint_after(WORKSPACE_SNAPSHOT_DEBOUNCE - elapsed);
+				return;
+			}
+		}
+		self.snapshot_dirty = false;
+		self.snapshot_dirty_since = None;
+		if let Some(snapshot) = self
+			.state
+			.export_workspace_snapshot()
+			.map(to_local_snapshot)
+			&& self.queue_cache_for(
+				account,
+				cache::Operation::SaveWorkspaceSnapshot(Box::new(snapshot)),
+			) {
+			self.snapshot_saving = true;
+		}
+	}
+	/// Drops a pre-READY cached workspace hydration if credential lookup or initial auth failed,
+	/// returning cleanly to the sign-in screen without losing auth status/failure details.
+	fn clear_hydrated_snapshot(&mut self, keep_auth_status: bool) {
+		if !self.hydrated_from_snapshot {
+			return;
+		}
+		self.hydrated_from_snapshot = false;
+		let auth = self.state.auth;
+		let status = self.state.status;
+		let detail = self.state.failure_detail.clone();
+		self.state.logout();
+		self.messaging.clear();
+		self.app_settings.apply(&mut self.messaging);
+		self.messaging.share_game_activity = self.game_activity.enabled;
+		if keep_auth_status {
+			self.state.auth = auth;
+			self.state.status = status;
+			self.state.failure_detail = detail;
 		}
 	}
 	fn sync_own_presence(&mut self, ctx: &egui::Context) {
@@ -3791,15 +4326,10 @@ impl Desktop {
 			.push(ui::design::Level::Info, "Custom status cleared");
 	}
 	fn sync_game_activity(&mut self, ctx: &egui::Context) {
-		let previous_sharing = (
-			self.messaging.discord_activity_sharing,
-			self.messaging.discord_activity_sharing_busy,
-			self.messaging.discord_activity_sharing_retry,
-		);
-		let previous_game = self.messaging.own_game.clone();
-		let previous_status = self.messaging.game_activity_status;
 		#[cfg(feature = "demo")]
 		if self.state.demo {
+			let previous_game = self.messaging.own_game.clone();
+			let previous_status = self.messaging.game_activity_status;
 			let activity = self
 				.messaging
 				.share_game_activity
@@ -3850,6 +4380,12 @@ impl Desktop {
 		if self.fixture_only {
 			return;
 		}
+		let previous_sharing = (
+			self.messaging.discord_activity_sharing,
+			self.messaging.discord_activity_sharing_busy,
+			self.messaging.discord_activity_sharing_retry,
+		);
+		let previous_status = self.messaging.game_activity_status;
 		self.registered_games.sync(&mut self.messaging, ctx);
 		self.game_activity
 			.observe(self.messaging.share_game_activity);
@@ -3866,23 +4402,32 @@ impl Desktop {
 			self.game_activity.failed = !accepted;
 			self.cache_pending += usize::from(accepted);
 		}
-		self.messaging.own_game = None;
-		self.messaging.discord_activity_sharing = None;
-		self.messaging.discord_activity_sharing_busy = false;
-		self.messaging.discord_activity_sharing_retry = false;
+		let custom_changed = self.extensions.take_rich_presence_change();
 		let sharing_request = self.messaging.discord_activity_sharing_request.take();
-		let mut own_activity = None;
-		self.messaging.game_activity_status = self.game_activity.status();
-		if let Some(connection) = &self.connection {
-			let custom_changed = self.extensions.take_rich_presence_change();
-			let custom = self.extensions.rich_presence();
-			connection.custom_rich_presence.send_if_modified(|current| {
-				if !custom_changed && current.as_ref() == custom {
-					return false;
-				}
-				*current = custom.cloned();
-				true
-			});
+		let registered_len = self.registered_games.games().len();
+		let sync_key = (
+			self.state.generation,
+			self.connection.is_some(),
+			self.state.gateway_connected,
+			self.game_activity.enabled,
+			registered_len,
+		);
+		let mut dirty = self.activity_sync_key != Some(sync_key)
+			|| custom_changed
+			|| sharing_request.is_some()
+			|| self.game_activity.needs_attention()
+			|| self.messaging.game_activity_status != self.game_activity.status();
+		if let Some(connection) = &mut self.connection {
+			if custom_changed || self.activity_sync_key != Some(sync_key) {
+				let custom = self.extensions.rich_presence();
+				connection.custom_rich_presence.send_if_modified(|current| {
+					if !custom_changed && current.as_ref() == custom {
+						return false;
+					}
+					*current = custom.cloned();
+					true
+				});
+			}
 			let registered = self.registered_games.games();
 			connection.registered_games.send_if_modified(|current| {
 				if current.as_slice() == registered {
@@ -3891,14 +4436,6 @@ impl Desktop {
 				*current = registered.to_vec();
 				true
 			});
-			if self.game_activity.enabled && self.state.gateway_connected {
-				let current_running = connection.running_game.borrow();
-				if self.messaging.running_game != *current_running {
-					self.messaging.running_game.clone_from(&current_running);
-				}
-			} else {
-				self.messaging.running_game = None;
-			}
 			connection.share_activity.send_if_modified(|enabled| {
 				if *enabled == self.game_activity.enabled {
 					return false;
@@ -3906,8 +4443,50 @@ impl Desktop {
 				*enabled = self.game_activity.enabled;
 				true
 			});
+			dirty |= connection.running_game.has_changed().unwrap_or(false)
+				|| connection.rpc_invite.has_changed().unwrap_or(false)
+				|| connection.game_activity.has_changed().unwrap_or(false)
+				|| connection
+					.activity_observation
+					.has_changed()
+					.unwrap_or(false)
+				|| connection.activity_sharing.has_changed().unwrap_or(false)
+				|| connection.spotify_activity.has_changed().unwrap_or(false);
+		}
+		if !dirty {
+			let previous_auto_dnd = self.messaging.auto_dnd_active;
+			let game_active =
+				self.messaging.running_game.is_some() || self.messaging.own_game.is_some();
+			self.messaging.auto_dnd_active = self
+				.messaging
+				.power_modules()
+				.is_enabled(model::PowerModuleId::AutoDndWhilePlaying)
+				&& game_active;
+			if previous_auto_dnd != self.messaging.auto_dnd_active {
+				ctx.request_repaint();
+			}
+			return;
+		}
+		self.activity_sync_key = Some(sync_key);
+		let previous_game = self.messaging.own_game.clone();
+		self.messaging.own_game = None;
+		self.messaging.discord_activity_sharing = None;
+		self.messaging.discord_activity_sharing_busy = false;
+		self.messaging.discord_activity_sharing_retry = false;
+		let mut own_activity = None;
+		self.messaging.game_activity_status = self.game_activity.status();
+		if let Some(connection) = &mut self.connection {
+			if self.game_activity.enabled && self.state.gateway_connected {
+				let current_running = connection.running_game.borrow_and_update();
+				if self.messaging.running_game != *current_running {
+					self.messaging.running_game.clone_from(&current_running);
+				}
+			} else {
+				let _ = connection.running_game.borrow_and_update();
+				self.messaging.running_game = None;
+			}
 			// A local client may ask for an invite once; the dialog then waits for the user.
-			if let Some((count, code)) = &*connection.rpc_invite.borrow()
+			if let Some((count, code)) = &*connection.rpc_invite.borrow_and_update()
 				&& self.rpc_invite_seen < *count
 			{
 				self.rpc_invite_seen = *count;
@@ -3915,16 +4494,14 @@ impl Desktop {
 					.open_rpc_invite(self.state.generation, code.clone());
 			}
 			if self.game_activity.enabled && self.state.gateway_connected {
-				match &*connection.game_activity.borrow() {
+				match &*connection.game_activity.borrow_and_update() {
 					Ok(game) => {
 						self.messaging.own_game = game.as_ref().map(model::RichActivity::summary);
 						own_activity = game.clone();
+						let observation = *connection.activity_observation.borrow_and_update();
 						if game.is_some() && !self.game_activity.needs_attention() {
 							use discord_gateway::ActivityObservation as Observation;
-							self.messaging.game_activity_status = match *connection
-								.activity_observation
-								.borrow()
-							{
+							self.messaging.game_activity_status = match observation {
 								Observation::Unconfirmed => "settings-activity-status-unconfirmed",
 								Observation::ServerReceived => "settings-activity-status-received",
 								Observation::ServerListed => "settings-activity-status-listed",
@@ -3936,9 +4513,12 @@ impl Desktop {
 							};
 						}
 					}
-					Err(error) => self.messaging.game_activity_status = error,
+					Err(error) => {
+						let _ = connection.activity_observation.borrow_and_update();
+						self.messaging.game_activity_status = error;
+					}
 				}
-				match *connection.activity_sharing.borrow() {
+				match *connection.activity_sharing.borrow_and_update() {
 					Ok(value) => {
 						self.messaging.discord_activity_sharing = value;
 						self.messaging.discord_activity_sharing_busy = value.is_none();
@@ -3974,6 +4554,10 @@ impl Desktop {
 							"settings-activity-status-request-failed";
 					}
 				}
+			} else {
+				let _ = connection.game_activity.borrow_and_update();
+				let _ = connection.activity_observation.borrow_and_update();
+				let _ = connection.activity_sharing.borrow_and_update();
 			}
 		} else {
 			self.messaging.running_game = None;
@@ -3986,14 +4570,11 @@ impl Desktop {
 			.min(u128::from(u64::MAX)) as u64;
 		self.registered_games.record(&mut self.messaging, now_ms);
 		// Keep the existing game preview; Spotify fills the activity card while no game is active.
-		if own_activity.is_none() && self.state.gateway_connected {
-			own_activity = self.connection.as_ref().and_then(|connection| {
-				connection
-					.spotify_activity
-					.borrow()
-					.as_ref()
-					.map(|activity| activity.display())
-			});
+		if let Some(connection) = &mut self.connection {
+			let spotify = connection.spotify_activity.borrow_and_update();
+			if own_activity.is_none() && self.state.gateway_connected {
+				own_activity = spotify.as_ref().map(|activity| activity.display());
+			}
 		}
 		let previous_auto_dnd = self.messaging.auto_dnd_active;
 		let game_active =
@@ -5421,6 +6002,7 @@ impl Desktop {
 			self.cache_error = true;
 			self.cache_status = "Local storage worker stopped; restart MashCord.";
 			self.css_saving = false;
+			self.snapshot_saving = false;
 			self.roster_pending = false;
 			self.messaging.draft_restore_pending = false;
 			self.messaging.channel_preferences_save_pending = false;
@@ -5442,10 +6024,6 @@ impl Desktop {
 				self.messaging.channel_preferences_load_pending = false;
 				self.messaging.channel_preferences_status = "Local storage worker stopped; restart MashCord to restore channel preferences.";
 			}
-			if self.presence_load_pending {
-				self.presence_load_pending = false;
-				self.flush_deferred_connect(ctx);
-			}
 		}
 		for (generation, outcome, _reservation) in cached {
 			self.cache_pending = self.cache_pending.saturating_sub(1);
@@ -5462,16 +6040,9 @@ impl Desktop {
 							settings.css,
 							settings.active_theme_file,
 						);
-						if let Some(file_name) = file_name.as_deref() {
+						if let Some(file_name) = file_name {
 							self.messaging.custom_css.active_theme_file_changed = false;
-							if let Some(bundle) = self
-								.css_watcher
-								.set_active_file(Some(std::path::PathBuf::from(file_name)))
-							{
-								self.messaging
-									.custom_css
-									.receive_file_bundle(ctx, file_name, bundle, false);
-							}
+							self.css_watcher.set_active_file(Some(file_name));
 						}
 					}
 					Err(_) => {
@@ -5555,6 +6126,48 @@ impl Desktop {
 						self.messaging.hydrate_bookmarks(bookmarks);
 					}
 				}
+				cache::Outcome::WorkspaceSnapshotSaved(_result) => {
+					self.snapshot_saving = false;
+				}
+				cache::Outcome::WorkspaceSnapshot {
+					account,
+					snapshot,
+					last_channel_messages,
+					last_channel_history_start,
+				} => {
+					if same_generation
+						&& !self.state.demo
+						&& !self.fixture_only
+						&& self.state.user.is_none()
+						&& (self.switching == Some(account)
+							|| self.state.auth == AuthState::Authenticating)
+						&& let Ok(Some(snapshot)) = snapshot
+						&& self
+							.state
+							.hydrate_workspace_snapshot(to_core_snapshot(snapshot))
+					{
+						self.hydrated_from_snapshot = true;
+						if let Some(cached_presence) = self.account_presences.get(&account).cloned()
+						{
+							self.messaging.adopt_account_presence(cached_presence);
+						}
+						if !last_channel_messages.is_empty()
+							&& let Some(selected) = self.state.selected
+							&& last_channel_messages
+								.iter()
+								.all(|message| message.channel == selected)
+							&& self
+								.state
+								.timeline
+								.seed_cache(last_channel_messages)
+								.is_ok()
+						{
+							self.state.older_exhausted = last_channel_history_start;
+							self.state.revision += 1;
+							self.state.bump_timeline_revision();
+						}
+					}
+				}
 				cache::Outcome::Appearance(appearance, variant) => {
 					if !self.state.demo && !self.appearance_changed {
 						self.appearance = match appearance {
@@ -5622,11 +6235,9 @@ impl Desktop {
 					}
 				}
 				cache::Outcome::AccountPresences(result) => {
-					self.presence_load_pending = false;
 					if let Ok(rows) = result {
 						self.account_presences = rows;
 					}
-					self.flush_deferred_connect(ctx);
 				}
 				cache::Outcome::AccountPresenceSaved(result) => {
 					if result.is_err() {
@@ -5736,6 +6347,9 @@ impl Desktop {
 						self.credential_status = "";
 						self.connect(secret, switching.is_some(), ctx);
 					} else {
+						if self.connection.is_none() {
+							self.clear_hydrated_snapshot(false);
+						}
 						self.credential_status = credentials::loaded_status(&result);
 						if let Some(account) = switching {
 							// The entry stays: the owner decides whether to forget it. Signing
@@ -6044,6 +6658,9 @@ impl Desktop {
 				self.queue_cache(cache::Operation::SaveDraft { channel, content });
 			}
 			if ready && self.state.auth == AuthState::Authenticated {
+				self.hydrated_from_snapshot = false;
+				self.snapshot_dirty = true;
+				self.snapshot_dirty_since = None;
 				// The worker survives logout; each accepted account READY restores its own drafts.
 				if !self.messaging.draft_restore_pending {
 					self.messaging.draft_restore_pending =
@@ -6207,6 +6824,9 @@ impl Desktop {
 			if !matches!(self.state.auth, AuthState::Expired | AuthState::Challenged) {
 				self.state.auth = AuthState::Failed;
 			}
+			if self.hydrated_from_snapshot && !stopped.is_some_and(|(ready, _)| ready) {
+				self.clear_hydrated_snapshot(true);
+			}
 			let (ready, gateway) = stopped.unwrap_or_default();
 			self.last_stop = Some(SessionStop {
 				reason: failure.label(),
@@ -6337,8 +6957,33 @@ impl Desktop {
 			|| self.inline_video_playing
 			|| self.messaging.is_media_fullscreen()
 	}
-	fn sync_window_effects(&mut self) {
+	fn in_active_voice_call(&self) -> bool {
+		self.voice.in_call()
+			|| self
+				.state
+				.voice
+				.active
+				.as_ref()
+				.is_some_and(|call| call.phase != client_core::voice::Phase::Failed)
+	}
+	/// Whether Windows DWM Acrylic (`BackdropType::TransientWindow`) must be suspended
+	/// (`BackdropType::None`, opaque solid surface) so DWM performs zero real-time desktop blur
+	/// compositing during live video, animated themes, G-SYNC steady refresh, voice calls, or
+	/// while unfocused / occluded behind a game or another app.
+	fn suspend_windows_backdrop(&self, ctx: &egui::Context) -> bool {
+		cfg!(target_os = "windows")
+			&& should_suspend_windows_backdrop(WindowsBackdropInputs {
+				live_video: self.live_video_active(),
+				animated_background: ui::design::animated_background_active(ctx),
+				steady_refresh_rate: self.messaging.steady_refresh_rate,
+				in_call: self.in_active_voice_call(),
+				window_focused: self.window_focused,
+				window_occluded: self.window_occluded,
+			})
+	}
+	fn sync_window_effects(&mut self, ctx: &egui::Context) {
 		if !self.transparency_available {
+			self.windows_backdrop_suspended = false;
 			return;
 		}
 		let effects = ui::design::window_effects();
@@ -6348,7 +6993,8 @@ impl Desktop {
 			self.window.set_transparent(transparent);
 			self.window_transparent = transparent;
 		}
-		let suppress_windows_blur = cfg!(target_os = "windows") && self.live_video_active();
+		let suppress_windows_blur = self.suspend_windows_backdrop(ctx);
+		self.windows_backdrop_suspended = suppress_windows_blur;
 		if let Some(window_blur) = &mut self.window_blur {
 			#[cfg(target_os = "linux")]
 			{
@@ -6425,7 +7071,16 @@ fn effects_transparent() -> bool {
 }
 impl eframe::App for Desktop {
 	fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-		let suspend_windows_transparency = cfg!(target_os = "windows") && self.live_video_active();
+		let suspend_windows_transparency = cfg!(target_os = "windows")
+			&& (self.windows_backdrop_suspended
+				|| should_suspend_windows_backdrop(WindowsBackdropInputs {
+					live_video: self.live_video_active(),
+					animated_background: false,
+					steady_refresh_rate: self.messaging.steady_refresh_rate,
+					in_call: self.in_active_voice_call(),
+					window_focused: self.window_focused,
+					window_occluded: self.window_occluded,
+				}));
 		if self.window_transparent && effects_transparent() && !suspend_windows_transparency {
 			egui::Color32::TRANSPARENT.to_normalized_gamma_f32()
 		} else {
@@ -6443,16 +7098,58 @@ impl eframe::App for Desktop {
 		matches!(event, winit::event::DeviceEvent::MouseMotion { .. }).then_some(false)
 	}
 	fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+		let now = std::time::Instant::now();
 		// Before the pass begins, so the whole frame resolves System to the same theme.
 		self.sync_system_theme(ctx);
+		if raw_input.viewport_id == egui::ViewportId::ROOT {
+			let focused_now = raw_input.focused;
+			if (focused_now && !self.window_focused)
+				|| raw_input.events.iter().any(is_user_activity_event)
+			{
+				self.last_activity_at = now;
+			}
+			self.window_focused = focused_now;
+			let root_minimized = raw_input
+				.viewports
+				.get(&egui::ViewportId::ROOT)
+				.is_some_and(|vp| vp.minimized == Some(true));
+			if cfg!(target_os = "windows") && self.window_hwnd != 0 {
+				if focused_now || root_minimized {
+					self.window_occluded = false;
+					self.last_occlusion_check = None;
+					if let Some(root) = raw_input.viewports.get_mut(&egui::ViewportId::ROOT) {
+						root.occluded = Some(false);
+					}
+				} else {
+					let due = self.last_occlusion_check.is_none_or(|last| {
+						now.saturating_duration_since(last) >= WINDOWS_OCCLUSION_POLL_INTERVAL
+					});
+					if due {
+						self.last_occlusion_check = Some(now);
+						self.window_occluded =
+							platform::is_window_occluded_by_fullscreen_app(self.window_hwnd);
+					}
+					if let Some(root) = raw_input.viewports.get_mut(&egui::ViewportId::ROOT) {
+						root.occluded = Some(self.window_occluded);
+					}
+				}
+			} else {
+				self.window_occluded = raw_input
+					.viewports
+					.get(&egui::ViewportId::ROOT)
+					.is_some_and(|vp| vp.occluded == Some(true));
+			}
+		} else if raw_input.events.iter().any(is_user_activity_event) {
+			self.last_activity_at = now;
+		}
 		if self.maximize_after_show && self.window.is_visible() == Some(true) {
 			self.maximize_after_show = false;
 			self.window.set_maximized(true);
 		}
 		// Only this frame's sample may schedule the next placement wake.
 		self.geometry_rest.begin_frame();
-		// Read native size independently of viewport rectangles: Wayland has no global position,
-		// so egui-winit cannot supply either rectangle there. Native scale excludes egui zoom.
+		// Read native size only when viewport rects changed (skipping OS syscalls on unchanged
+		// frames; Wayland reports `None` rects and polls at a bounded 250 ms cadence).
 		if !self.fixture_only
 			&& !self.state.demo
 			&& self.app_settings.loaded
@@ -6461,32 +7158,70 @@ impl eframe::App for Desktop {
 			&& viewport.minimized != Some(true)
 			&& viewport.fullscreen != Some(true)
 			&& !viewport.close_requested()
-			&& self.window.is_visible() != Some(false)
 		{
-			// While maximized, keep the normal geometry so un-maximizing after a restart returns to it.
+			let rect_key = (
+				viewport.outer_rect,
+				viewport.inner_rect,
+				viewport.maximized,
+				viewport.native_pixels_per_point,
+			);
+			let has_rects = viewport.outer_rect.is_some() || viewport.inner_rect.is_some();
+			let needs_native_query = if viewport.maximized == Some(true) {
+				false
+			} else if has_rects {
+				self.last_geometry_rects != Some(rect_key) || self.cached_native_geometry.is_none()
+			} else {
+				self.cached_native_geometry.is_none()
+					|| self.last_wayland_geometry_poll.is_none_or(|last| {
+						now.saturating_duration_since(last) >= WAYLAND_GEOMETRY_POLL_INTERVAL
+					})
+			};
 			let geometry = if viewport.maximized == Some(true) {
+				self.last_geometry_rects = Some(rect_key);
 				self.geometry_rest
 					.maximized_geometry(self.app_settings.current.window_geometry)
-			} else {
-				let size = self
-					.window
-					.inner_size()
-					.to_logical::<u32>(self.window.scale_factor());
-				local_store::WindowGeometry {
-					size: [size.width, size.height],
-					position: self
+			} else if needs_native_query {
+				if self.window.is_visible() == Some(false) {
+					self.cached_native_geometry
+						.unwrap_or(local_store::WindowGeometry {
+							size: [0, 0],
+							position: None,
+							maximized: false,
+						})
+				} else {
+					let size = self
 						.window
-						.outer_position()
-						.ok()
-						.map(|position| [position.x, position.y]),
-					maximized: false,
+						.inner_size()
+						.to_logical::<u32>(self.window.scale_factor());
+					let sampled = local_store::WindowGeometry {
+						size: [size.width, size.height],
+						position: self
+							.window
+							.outer_position()
+							.ok()
+							.map(|position| [position.x, position.y]),
+						maximized: false,
+					};
+					self.last_geometry_rects = Some(rect_key);
+					self.cached_native_geometry = Some(sampled);
+					if !has_rects {
+						self.last_wayland_geometry_poll = Some(now);
+					}
+					sampled
 				}
+			} else {
+				self.cached_native_geometry
+					.unwrap_or(local_store::WindowGeometry {
+						size: [0, 0],
+						position: None,
+						maximized: false,
+					})
 			};
 			if geometry.is_valid() {
 				match self.geometry_rest.observe(
 					geometry,
 					self.app_settings.current.window_geometry,
-					std::time::Instant::now(),
+					now,
 				) {
 					app_settings::Observation::Saved | app_settings::Observation::Pending => {}
 					app_settings::Observation::Commit => {
@@ -6537,6 +7272,25 @@ impl eframe::App for Desktop {
 		}
 	}
 	fn on_exit(&mut self) {
+		if !self.fixture_only
+			&& !self.state.demo
+			&& !self.hydrated_from_snapshot
+			&& self.state.auth == AuthState::Authenticated
+			&& let Some(cache) = &self.cache
+		{
+			if let Some(snapshot) = self
+				.state
+				.export_workspace_snapshot()
+				.map(to_local_snapshot)
+			{
+				let _ = cache.queue(
+					self.state.generation,
+					snapshot.current_user.id,
+					cache::Operation::SaveWorkspaceSnapshot(Box::new(snapshot)),
+				);
+			}
+			let _ = cache.flush(Duration::from_millis(500));
+		}
 		diagnostics::record(
 			diagnostics::Category::App,
 			diagnostics::Level::Info,
@@ -6922,25 +7676,47 @@ impl eframe::App for Desktop {
 			_ => {}
 		}
 		self.sync_tray(ctx);
-		if self.state.voice.active.is_some() {
-			// Speaking, notices, remote video, devices, hotkeys and deadlines each wake the UI
-			// themselves; this heartbeat only bounds a missed wake, so a call does not repaint at 20 Hz.
-			let target = self.voice.repaint_viewport(ctx, &self.messaging);
-			ctx.request_repaint_after_for(std::time::Duration::from_secs(1), target);
+		self.sync_window_effects(ctx);
+		self.sync_workspace_snapshot(ctx);
+		if let Some(call) = &self.state.voice.active {
+			let (voice_focused, target) =
+				watch::voice_viewport_active(ctx, self.messaging.voice_popout_open);
+			let (video_hidden, _) =
+				watch::voice_video_visibility(ctx, self.messaging.voice_popout_open);
+			if let Some(interval) =
+				voice_heartbeat_interval(call.phase, voice_focused, !video_hidden)
+			{
+				ctx.request_repaint_after_for(interval, target);
+			}
 		}
 		if self.gsync.swap(false, std::sync::atomic::Ordering::Relaxed) {
 			self.messaging.gsync_detected = true;
 		}
-		// Variable refresh rate displays follow the focused window's presents, so redrawing only on
-		// change swings them between their limits and flickers (#889). The opt-in steady rate asks
-		// for the next frame within half a refresh: a Fifo present blocks until the next refresh
-		// anyway, and a surface that stops blocking (locked or occluded) cannot spin a core.
-		if self.messaging.steady_refresh_rate
-			&& ctx.input(|input| {
-				input.focused
-					&& input.viewport().minimized != Some(true)
-					&& input.viewport().occluded != Some(true)
-			}) {
+		let now = std::time::Instant::now();
+		let active_media_or_animation = self.live_video_active()
+			|| ui::design::animated_background_active(ctx)
+			|| self.frame_metrics.sample.is_some();
+		if active_media_or_animation {
+			self.last_activity_at = now;
+		}
+		// Variable refresh rate displays follow the focused window's presents while interacting or
+		// scrolling, then settle cleanly to 0 FPS after 1.5 s of idle so the GPU rests at 0%.
+		let (input_focused, input_minimized, input_occluded) = ctx.input(|input| {
+			(
+				input.focused,
+				input.viewport().minimized == Some(true),
+				input.viewport().occluded == Some(true),
+			)
+		});
+		if steady_refresh_should_repaint(
+			self.messaging.steady_refresh_rate,
+			self.window_focused && input_focused,
+			input_minimized || self.tray_window.tray_minimized,
+			self.window_occluded || input_occluded,
+			self.last_activity_at,
+			now,
+			active_media_or_animation,
+		) {
 			let interval = (self.frame_period().unwrap_or(Duration::from_millis(16)) / 2)
 				.max(Duration::from_millis(15));
 			ctx.request_repaint_after(interval);
@@ -6958,7 +7734,7 @@ impl eframe::App for Desktop {
 		self.tray_window.ui(&ctx);
 		// Change native hints before drawing, so the clear color and panel alpha
 		// agree for the whole frame. OS calls happen only when an effect changes.
-		self.sync_window_effects();
+		self.sync_window_effects(&ctx);
 		let (close_requested, dropped) = ctx.input_mut(|input| {
 			(
 				input.viewport().close_requested(),
@@ -7113,7 +7889,11 @@ impl eframe::App for Desktop {
 		}
 		// Offline fixtures may stage a synthetic attachment without any upload selection.
 		let selection = self.uploads.selection();
-		if !self.state.demo || selection.is_some() {
+		let selection_rev = self.uploads.selection_revision();
+		if (!self.state.demo || selection.is_some())
+			&& self.uploads_selection_synced != Some(selection_rev)
+		{
+			self.uploads_selection_synced = Some(selection_rev);
 			if let Some((name, size)) = selection {
 				if self
 					.messaging
@@ -7859,8 +8639,6 @@ impl eframe::App for Desktop {
 				self.messaging.logout_requested = false;
 				self.request_session_end(&ctx, SessionEnd::Logout);
 			}
-		} else if let Some(stage) = self.restoring() {
-			self.restoring_screen(ui, &stage);
 		} else {
 			self.sign_in_screen(ui);
 		}
@@ -8632,5 +9410,117 @@ mod tests {
 		assert!(decode_bounded_utf8(vec![b'a', 0xc3], 4).is_err());
 		// Invalid bytes in the middle are always rejected even when hitting the limit.
 		assert!(decode_bounded_utf8(vec![0xff, b'a'], 2).is_err());
+	}
+
+	#[test]
+	fn windows_backdrop_suspends_on_video_animation_call_steady_unfocused_and_occluded() {
+		let idle_focused = WindowsBackdropInputs {
+			window_focused: true,
+			..Default::default()
+		};
+		assert!(!should_suspend_windows_backdrop(idle_focused));
+		assert!(should_suspend_windows_backdrop(WindowsBackdropInputs {
+			live_video: true,
+			..idle_focused
+		}));
+		assert!(should_suspend_windows_backdrop(WindowsBackdropInputs {
+			animated_background: true,
+			..idle_focused
+		}));
+		assert!(should_suspend_windows_backdrop(WindowsBackdropInputs {
+			steady_refresh_rate: true,
+			..idle_focused
+		}));
+		assert!(should_suspend_windows_backdrop(WindowsBackdropInputs {
+			in_call: true,
+			..idle_focused
+		}));
+		assert!(should_suspend_windows_backdrop(WindowsBackdropInputs {
+			window_focused: false,
+			..idle_focused
+		}));
+		assert!(should_suspend_windows_backdrop(WindowsBackdropInputs {
+			window_occluded: true,
+			..idle_focused
+		}));
+	}
+
+	#[test]
+	fn steady_refresh_settles_after_idle_and_stops_when_unfocused_or_occluded() {
+		let now = std::time::Instant::now();
+		assert!(steady_refresh_should_repaint(
+			true, true, false, false, now, now, false
+		));
+		assert!(steady_refresh_should_repaint(
+			true,
+			true,
+			false,
+			false,
+			now,
+			now + Duration::from_millis(1499),
+			false
+		));
+		assert!(!steady_refresh_should_repaint(
+			true,
+			true,
+			false,
+			false,
+			now,
+			now + STEADY_REFRESH_IDLE_SETTLE,
+			false
+		));
+		// Active video or animation keeps steady refresh alive while focused & visible.
+		assert!(steady_refresh_should_repaint(
+			true,
+			true,
+			false,
+			false,
+			now,
+			now + Duration::from_secs(10),
+			true
+		));
+		// Never spins when unfocused, minimized, or occluded.
+		assert!(!steady_refresh_should_repaint(
+			true, false, false, false, now, now, true
+		));
+		assert!(!steady_refresh_should_repaint(
+			true, true, true, false, now, now, true
+		));
+		assert!(!steady_refresh_should_repaint(
+			true, true, false, true, now, now, true
+		));
+		assert!(!steady_refresh_should_repaint(
+			false, true, false, false, now, now, true
+		));
+	}
+
+	#[test]
+	fn voice_heartbeat_skips_steady_and_unfocused_calls() {
+		use client_core::voice::Phase;
+		assert_eq!(voice_heartbeat_interval(Phase::Connected, true, true), None);
+		assert_eq!(voice_heartbeat_interval(Phase::Waiting, true, true), None);
+		assert_eq!(voice_heartbeat_interval(Phase::Failed, true, true), None);
+		assert_eq!(voice_heartbeat_interval(Phase::Securing, false, true), None);
+		assert_eq!(voice_heartbeat_interval(Phase::Securing, true, false), None);
+		assert!(voice_heartbeat_interval(Phase::Securing, true, true).is_some());
+	}
+
+	#[test]
+	fn workspace_snapshot_round_trip_hydrates_frame_one_without_splash() {
+		let state = test_support::demo_state();
+		let exported = state
+			.export_workspace_snapshot()
+			.expect("demo state exports snapshot");
+		let local = to_local_snapshot(exported);
+		assert!(local.is_valid());
+		let mut restored = State::default();
+		assert!(restored.hydrate_workspace_snapshot(to_core_snapshot(local)));
+		assert_eq!(
+			restored.user.as_ref().map(|u| u.id),
+			state.user.as_ref().map(|u| u.id)
+		);
+		assert_eq!(restored.selected, state.selected);
+		assert_eq!(restored.auth, AuthState::Authenticating);
+		assert!(!restored.gateway_connected);
 	}
 }

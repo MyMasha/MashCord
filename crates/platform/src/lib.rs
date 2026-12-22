@@ -24,7 +24,6 @@ pub mod system_theme;
 pub mod tray;
 pub mod video;
 pub mod wake_lock;
-#[cfg(target_os = "macos")]
 pub mod window;
 pub mod window_effects;
 use client_core::auth::{Failure, SessionSecret};
@@ -37,6 +36,7 @@ use std::{
 	},
 	time::{Duration, Instant},
 };
+pub use window::is_window_occluded_by_fullscreen_app;
 #[cfg(not(target_os = "linux"))]
 use wry::{WebView, WebViewBuilder};
 #[cfg(target_os = "linux")]

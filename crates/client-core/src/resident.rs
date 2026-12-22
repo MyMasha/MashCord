@@ -1,6 +1,7 @@
 //! Dormant, account-session-local conversation windows. Entries are moved, never cloned.
-//! Live events evict a window, so one that survives untouched still holds the latest page and
-//! reopens without a request; anything older or changed revalidates. Exact loaded message links
+//! Untouched windows holding the latest page reopen without a request; background mutations
+//! update dormant windows in place (or mark them for silent background refresh) so switching
+//! back paints cached messages on Frame 0 with zero skeleton flash. Exact loaded message links
 //! may use an eligible, previously fresh window without another page.
 use crate::{Event, State, reactions};
 use model::{Channel, Freshness, Id, Message};
@@ -10,7 +11,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-const MAX_WINDOWS: usize = 8; // The shared row/byte budget below evicts sooner for long windows.
+const MAX_WINDOWS: usize = 24; // Bounded by both window count and the shared row/byte budget below.
 /// Hover preloads may hold only a few windows, so a sweep cannot push out visited conversations.
 const MAX_SPECULATIVE: usize = 3;
 /// ponytail: trusting an untouched window assumes the gateway delivered every edit, deletion and
@@ -49,6 +50,9 @@ struct Window {
 	/// the service's latest, so it stays current while that is unchanged, even when the
 	/// latest known message was deleted and the page ends earlier.
 	validated: Option<Id>,
+	/// Set when a background event touched this dormant channel so returning to it shows its
+	/// cached messages immediately while triggering a silent background delta refresh.
+	needs_refresh: bool,
 }
 /// A restored window that may be shown as the current page without revalidation.
 pub(crate) struct Trusted {
@@ -62,6 +66,29 @@ pub struct Windows {
 impl Windows {
 	pub(crate) fn remove(&mut self, channel: Id) {
 		self.entries.retain(|entry| entry.identity.id != channel);
+	}
+	/// Marks a dormant window as needing a silent background refresh when next selected,
+	/// without destroying its cached messages.
+	pub(crate) fn mark_dirty(&mut self, channel: Id) {
+		if let Some(entry) = self
+			.entries
+			.iter_mut()
+			.find(|entry| entry.identity.id == channel)
+		{
+			entry.needs_refresh = true;
+			entry.validated = None;
+		}
+	}
+	/// Latest non-deleted message per dormant window, most recently parked first.
+	pub(crate) fn latest_previews(&self) -> impl Iterator<Item = (Id, &Message)> {
+		self.entries.iter().rev().filter_map(|entry| {
+			let message = entry
+				.timeline
+				.iter()
+				.rev()
+				.find(|m| !entry.timeline.is_deleted(m.id))?;
+			Some((entry.identity.id, message))
+		})
 	}
 	/// Removes the oldest preloaded window, or the oldest window when none was preloaded.
 	fn evict(&mut self, speculative_only: bool) -> Option<Window> {
@@ -86,6 +113,7 @@ impl State {
 		if self.preserve_deleted_messages != effective {
 			self.preserve_deleted_messages = effective;
 			self.revision += 1;
+			self.bump_timeline_revision();
 		}
 		self.timeline.set_preserve_deleted_messages(effective);
 		for entry in &mut self.resident.entries {
@@ -97,6 +125,7 @@ impl State {
 	pub fn discard_preserved_deleted(&mut self, id: Id) {
 		if self.timeline.discard_preserved(id) {
 			self.revision += 1;
+			self.bump_timeline_revision();
 		}
 	}
 
@@ -220,7 +249,8 @@ impl State {
 		let latest = self
 			.channel(entry.identity.id)
 			.and_then(|channel| channel.last_message);
-		self.gateway_connected
+		!entry.needs_refresh
+			&& self.gateway_connected
 			&& entry.parked.elapsed() < TRUST_AGE
 			&& latest.is_some()
 			&& (entry.timeline.iter().next_back().map(|message| message.id) == latest
@@ -286,6 +316,7 @@ impl State {
 			older_exhausted,
 			speculative: true,
 			validated: self.channel(channel).and_then(|entry| entry.last_message),
+			needs_refresh: false,
 		});
 		self.enforce_resident_budget();
 	}
@@ -336,6 +367,7 @@ impl State {
 					older_exhausted,
 					speculative: false,
 					validated: None,
+					needs_refresh: false,
 				});
 			}
 		}
@@ -401,19 +433,45 @@ impl State {
 		};
 		if let Some(channel) = channel {
 			self.preload.conversations.touch(Some(channel));
-			if !matches!(event, Event::RecipientRemoved { .. })
-				&& let Some(window) = self
-					.resident
-					.entries
-					.iter_mut()
-					.find(|w| w.identity.id == channel)
+			if matches!(event, Event::RecipientRemoved { .. }) {
+				self.resident.remove(channel);
+				return;
+			}
+			let can_insert_message = match event {
+				Event::Message(message)
+				| Event::SendResult {
+					result: Ok(message),
+					..
+				} => {
+					!message.ephemeral
+						&& (!message.reply_deleted || self.accepts_reply_source(message))
+				}
+				_ => false,
+			};
+			if let Some(window) = self
+				.resident
+				.entries
+				.iter_mut()
+				.find(|w| w.identity.id == channel)
 			{
-				window.timeline.drop_live_history();
-				if window.timeline.display_iter().next().is_some() {
-					return;
+				// Retain the cached timeline for instant Frame-0 rendering on return and
+				// mark the channel for a silent background delta refresh when selected.
+				window.needs_refresh = true;
+				window.validated = None;
+				match event {
+					Event::Message(message)
+					| Event::SendResult {
+						result: Ok(message),
+						..
+					} if can_insert_message => {
+						let _ = window.timeline.insert(message.clone(), true, false);
+					}
+					Event::Patch(patch) => {
+						let _ = window.timeline.patch(patch.clone());
+					}
+					_ => {}
 				}
 			}
-			self.resident.remove(channel);
 		}
 	}
 }
@@ -739,7 +797,8 @@ mod tests {
 				state.select(Id(1)).unwrap();
 				assert!(state.timeline.get_display(Id(1001)).is_some());
 				assert!(state.timeline.get(Id(1001)).is_none());
-				assert_eq!(state.timeline.row_count(), 1);
+				// Cached live history survives background events alongside preserved deletions.
+				assert!(state.timeline.row_count() >= 50);
 				let request = state.request;
 				apply(
 					&mut state,
@@ -872,11 +931,22 @@ mod tests {
 					assert!(state.timeline.get(Id(1001)).is_none());
 					assert_eq!(state.timeline.row_count(), 50);
 				} else {
-					assert_eq!(state.resident_window_count(), 1);
+					// Background events retain dormant timelines and mark them for silent refresh.
+					assert_eq!(state.resident_window_count(), 2);
 					assert!(state.select(Id(2)).is_none(), "untouched window");
 					assert_eq!(state.timeline.row_count(), 50);
-					state.select(Id(1)).unwrap();
-					assert_eq!(state.timeline.row_count(), 0);
+					assert!(matches!(
+						state.select(Id(1)),
+						Some(Command::History {
+							channel: Id(1),
+							before: None,
+							..
+						})
+					));
+					assert!(
+						state.timeline.row_count() >= 50,
+						"cached timeline stays visible on Frame 0 during silent refresh"
+					);
 				}
 			}
 		}

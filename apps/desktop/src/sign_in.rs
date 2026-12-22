@@ -10,11 +10,6 @@ pub(super) const SIGN_IN_HEADER_HEIGHT: f32 = if cfg!(target_os = "windows") {
 
 impl Desktop {
 	pub(super) fn connect(&mut self, secret: SessionSecret, save: bool, ctx: &egui::Context) {
-		if self.presence_load_pending {
-			self.deferred_connect = Some((secret, save));
-			self.credential_status = "Connecting to Discord…";
-			return;
-		}
 		self.role_icon.cancel();
 		self.role_icon_scope = None;
 		self.group_icon.cancel();
@@ -39,7 +34,6 @@ impl Desktop {
 		self.uploads.cancel();
 		self.uploads.forget_parked();
 		self.login = None;
-		self.deferred_connect = None;
 		self.rpc_invite_seen = 0;
 		self.roster_failed = false;
 		self.cached_history_request = None;
@@ -133,12 +127,17 @@ impl Desktop {
 			self.messaging.clear_avatars();
 		}
 		self.login = None;
-		self.deferred_connect = None;
 		self.connection = None;
 		self.pending_save = None;
 		self.pending_account_save = None;
 		let old_account = self.state.user.as_ref().filter(|_| !was_demo).map(|u| u.id);
 		self.switching = None;
+		self.hydrated_from_snapshot = false;
+		self.snapshot_dirty = false;
+		self.snapshot_dirty_since = None;
+		self.snapshot_tracked_key = None;
+		self.uploads_selection_synced = None;
+		self.activity_sync_key = None;
 		self.roster_pending = false;
 		self.roster_failed = false;
 		self.rpc_invite_seen = 0;
@@ -251,7 +250,8 @@ impl Desktop {
 			self.begin_switch(account);
 		}
 	}
-	/// Reads the saved token of an account already signed in on this device.
+	/// Reads the saved token of an account already signed in on this device and immediately
+	/// requests its cached workspace snapshot so switching renders without a splash screen.
 	fn begin_switch(&mut self, account: model::Id) {
 		if self.fixture_only || self.state.demo {
 			return;
@@ -260,6 +260,9 @@ impl Desktop {
 			store.load_account(self.state.generation, account, std::time::Instant::now())
 		});
 		self.switching = started.then_some(account);
+		if started {
+			self.queue_cache_for(account, cache::Operation::LoadWorkspaceSnapshot);
+		}
 		self.credential_status = if started {
 			"Reading the saved login for that account…"
 		} else {
@@ -350,154 +353,6 @@ impl Desktop {
 }
 
 impl Desktop {
-	/// Boot stage while a saved login is being restored, so launch shows progress
-	/// instead of a welcome card the user cannot act on yet.
-	pub(super) fn restoring(&self) -> Option<String> {
-		// Fixture-only preview of the restore screen, e.g. `--demo --demo-restoring`.
-		#[cfg(feature = "demo")]
-		if self.fixture_only && std::env::args().any(|arg| arg == "--demo-restoring") {
-			return Some(ui::i18n::translate(
-				"main-restoring-checking-your-saved-login",
-			));
-		}
-		if self.fixture_only
-			|| self.state.demo
-			|| self.login.is_some()
-			|| self.forgetting
-			|| matches!(
-				self.state.auth,
-				AuthState::Failed | AuthState::Expired | AuthState::Challenged
-			) {
-			return None;
-		}
-		if self
-			.store
-			.as_ref()
-			.is_some_and(|store| store.remaining(std::time::Instant::now()).is_some())
-		{
-			return Some(ui::i18n::translate(
-				"main-restoring-checking-your-saved-login",
-			));
-		}
-		(self.connection.is_some() || self.deferred_connect.is_some())
-			.then(|| ui::i18n::translate("main-restoring-connecting-to-discord"))
-	}
-	/// Restore screen for returning accounts: no sign-in controls, just the stage,
-	/// an indeterminate bar and a way out to the welcome screen.
-	pub(super) fn restoring_screen(&mut self, ui: &mut egui::Ui, stage: &str) {
-		let p = ui::design::palette(ui);
-		egui::CentralPanel::default()
-			.frame(egui::Frame::NONE.fill(ui::design::window_palette(ui).canvas))
-			.show(ui, |ui| {
-				ui.style_mut().interaction.selectable_labels = false;
-				ui::design::window_drag(ui, ui.max_rect());
-				egui::Frame::NONE
-					.inner_margin(egui::Margin {
-						left: (16.0 + self.traffic_light_inset()) as i8,
-						right: if ui::design::WINDOW_CONTROLS_WIDTH > 0.0 {
-							0
-						} else {
-							16
-						},
-						top: if ui::design::WINDOW_CONTROLS_WIDTH > 0.0 {
-							0
-						} else {
-							16
-						},
-						bottom: 0,
-					})
-					.show(ui, |ui| {
-						ui.horizontal(|ui| {
-							ui.label(
-								ui::design::semibold(
-									ui,
-									ui::i18n::translate("main-restoring-screen-mashcord"),
-									16.0,
-								)
-								.color(p.muted),
-							);
-							ui.with_layout(
-								egui::Layout::right_to_left(egui::Align::Center),
-								|ui| {
-									if !self.messaging.hide_title_bar {
-										ui::design::window_controls(ui);
-									}
-								},
-							);
-						});
-					});
-				let time = ui.input(|i| i.time) as f32;
-				ui.ctx().request_repaint();
-				ui.vertical_centered(|ui| {
-					ui.add_space((ui.available_height() * 0.5 - 140.0).max(12.0));
-					app_mark(ui, 48.0);
-					ui.add_space(20.0);
-					ui.label(
-						ui::design::semibold(
-							ui,
-							ui::i18n::translate("main-restoring-screen-welcome-back"),
-							24.0,
-						)
-						.color(p.text_strong),
-					);
-					ui.add_space(8.0);
-					ui.label(
-						egui::RichText::new(format!("{stage}…"))
-							.size(15.0)
-							.color(p.muted),
-					);
-					ui.add_space(24.0);
-					// Indeterminate track: progress is unknown, so a sweeping segment.
-					let width = ui.available_width().min(260.0);
-					let (track, _) = ui.allocate_exact_size(
-						egui::vec2(width, 4.0),
-						egui::Sense::focusable_noninteractive(),
-					);
-					ui.painter().rect_filled(track, 2, p.raised);
-					let span = track.width() * 0.35;
-					let travel = (track.width() + span) * ((time * 0.5).fract());
-					let left = (track.left() + travel - span).max(track.left());
-					let right = (track.left() + travel).min(track.right());
-					if right > left {
-						ui.painter().rect_filled(
-							egui::Rect::from_min_max(
-								egui::pos2(left, track.top()),
-								egui::pos2(right, track.bottom()),
-							),
-							2,
-							p.accent,
-						);
-					}
-					ui.add_space(24.0);
-					ui.allocate_ui_with_layout(
-						egui::vec2(220.0, 0.0),
-						egui::Layout::top_down(egui::Align::Center),
-						|ui| {
-							if ui::design::secondary_button(
-								ui,
-								&ui::i18n::translate(
-									"main-restoring-screen-use-a-different-account",
-								),
-							)
-							.clicked()
-							{
-								if let Some(store) = &mut self.store {
-									store.cancel_load();
-								}
-								self.deferred_connect = None;
-								self.switching = None;
-								self.connection = None;
-								self.pending_save = None;
-								self.pending_account_save = None;
-								self.state.auth = AuthState::Unauthenticated;
-								self.state.status = "Disconnected";
-								self.credential_status = "Saved-login restore cancelled";
-							}
-						},
-					);
-				});
-			});
-	}
 	pub(super) fn traffic_light_inset(&self) -> f32 {
 		if self.messaging.hide_title_bar {
 			0.0
@@ -668,7 +523,6 @@ impl Desktop {
 			if let Some(store) = &mut self.store {
 				store.cancel_load();
 			}
-			self.deferred_connect = None;
 			self.switching = None;
 			self.credential_status = "Sign in through Discord; saved-login lookup stopped";
 			let wake = ctx.clone();
@@ -889,7 +743,7 @@ impl Desktop {
 							p.warning,
 						);
 					} else if busy {
-						ui.put(icon, egui::Spinner::new().size(14.0).color(p.muted));
+						ui::icons::paint(ui.painter(), ui::icons::Icon::Reload, icon, p.muted);
 					}
 					ui.vertical(|ui| {
 						ui.spacing_mut().item_spacing.y = 4.0;
@@ -1017,7 +871,6 @@ impl Desktop {
 			if let Some(store) = &mut self.store {
 				store.cancel_load();
 			}
-			self.deferred_connect = None;
 			self.switching = None;
 			self.connection = None;
 			self.pending_save = None;
