@@ -14,18 +14,45 @@ pub enum Action {
 		name: Option<String>,
 		icon: Patch<String>,
 	},
+	AddRecipient {
+		channel: Id,
+		user: Id,
+	},
+	RemoveRecipient {
+		channel: Id,
+		user: Id,
+	},
+	TransferOwner {
+		channel: Id,
+		owner: Id,
+	},
+	CreateInvite {
+		channel: Id,
+		max_age: u32,
+		max_uses: u16,
+	},
 }
 
 impl Action {
 	pub fn channel(&self) -> Id {
 		match self {
-			Self::Leave(channel) | Self::Edit { channel, .. } => *channel,
+			Self::Leave(channel)
+			| Self::Edit { channel, .. }
+			| Self::AddRecipient { channel, .. }
+			| Self::RemoveRecipient { channel, .. }
+			| Self::TransferOwner { channel, .. }
+			| Self::CreateInvite { channel, .. } => *channel,
 		}
 	}
 	pub fn valid(&self) -> bool {
 		self.channel().0 != 0
 			&& match self {
 				Self::Leave(_) => true,
+				Self::AddRecipient { user, .. } | Self::RemoveRecipient { user, .. } => user.0 != 0,
+				Self::TransferOwner { owner, .. } => owner.0 != 0,
+				Self::CreateInvite {
+					max_age, max_uses, ..
+				} => *max_age <= 30 * 86_400 && *max_uses <= 100,
 				Self::Edit { name, icon, .. } => {
 					(name.is_some() || !matches!(icon, Patch::Absent))
 						&& name.as_ref().is_none_or(|name| {
@@ -57,6 +84,11 @@ pub enum Event {
 		request: u64,
 		result: Result<Option<ChannelPatch>, Failure>,
 	},
+	InviteCreated {
+		channel: Id,
+		request: u64,
+		result: Result<String, Failure>,
+	},
 }
 #[derive(Default)]
 pub struct Actions {
@@ -65,6 +97,7 @@ pub struct Actions {
 	pending: Option<(Id, u64, bool, bool, bool)>,
 	status: Option<(Id, &'static str)>,
 	completed: Option<(Id, u64, bool)>,
+	created_invite: Option<(Id, String)>,
 }
 impl Actions {
 	pub(crate) fn reset(&mut self) {
@@ -141,6 +174,73 @@ impl State {
 			icon,
 		})
 	}
+	pub fn group_created_invite(&self, channel: Id) -> Option<&str> {
+		self.group_actions
+			.created_invite
+			.as_ref()
+			.filter(|(id, _)| *id == channel)
+			.map(|(_, url)| url.as_str())
+	}
+	pub fn is_group_owner(&self, channel: Id) -> bool {
+		let Some(me) = self.user.as_ref().map(|u| u.id) else {
+			return false;
+		};
+		self.channel(channel)
+			.filter(|c| c.guild.is_none() && c.kind == 3)
+			.and_then(|c| c.owner_id)
+			.is_some_and(|owner| owner == me)
+	}
+	pub fn add_group_recipient(&mut self, channel: Id, user: Id) -> Option<Command> {
+		let group = self
+			.channel(channel)
+			.filter(|c| c.guild.is_none() && c.kind == 3)?;
+		if user.0 == 0
+			|| self.user.as_ref().is_some_and(|me| me.id == user)
+			|| group.recipients.len() >= crate::user_actions::MAX_GROUP_RECIPIENTS
+			|| group.recipients.iter().any(|r| r.id == user)
+		{
+			return None;
+		}
+		self.request_group_action(Action::AddRecipient { channel, user })
+	}
+	pub fn remove_group_recipient(&mut self, channel: Id, user: Id) -> Option<Command> {
+		let group = self
+			.channel(channel)
+			.filter(|c| c.guild.is_none() && c.kind == 3)?;
+		if user.0 == 0
+			|| self.user.as_ref().is_some_and(|me| me.id == user)
+			|| (group.owner_id.is_some() && !self.is_group_owner(channel))
+			|| !group.recipients.iter().any(|r| r.id == user)
+		{
+			return None;
+		}
+		self.request_group_action(Action::RemoveRecipient { channel, user })
+	}
+	pub fn transfer_group_owner(&mut self, channel: Id, owner: Id) -> Option<Command> {
+		let group = self
+			.channel(channel)
+			.filter(|c| c.guild.is_none() && c.kind == 3)?;
+		if owner.0 == 0
+			|| self.user.as_ref().is_some_and(|me| me.id == owner)
+			|| (group.owner_id.is_some() && !self.is_group_owner(channel))
+			|| !group.recipients.iter().any(|r| r.id == owner)
+		{
+			return None;
+		}
+		self.request_group_action(Action::TransferOwner { channel, owner })
+	}
+	pub fn create_group_invite(
+		&mut self,
+		channel: Id,
+		max_age: u32,
+		max_uses: u16,
+	) -> Option<Command> {
+		self.request_group_action(Action::CreateInvite {
+			channel,
+			max_age,
+			max_uses,
+		})
+	}
 	fn request_group_action(&mut self, action: Action) -> Option<Command> {
 		let channel = action.channel();
 		if self.group_action_pending() || !self.is_group_dm(channel) {
@@ -187,11 +287,14 @@ impl State {
 		}
 	}
 	pub(crate) fn apply_group_action(&mut self, event: Event) -> Result<(), &'static str> {
-		let Event::Written {
-			channel,
-			request,
-			result,
-		} = event;
+		let (channel, request) = match &event {
+			Event::Written {
+				channel, request, ..
+			}
+			| Event::InviteCreated {
+				channel, request, ..
+			} => (*channel, *request),
+		};
 		let Some((target, sequence, leaving, renaming, observed)) = self.group_actions.pending
 		else {
 			return Ok(());
@@ -200,8 +303,34 @@ impl State {
 			return Ok(());
 		}
 		self.group_actions.pending = None;
+		if let Event::InviteCreated { result, .. } = event {
+			match result {
+				Ok(url) => {
+					self.group_actions.created_invite = Some((channel, url));
+					self.group_actions.completed = Some((channel, request, true));
+					self.group_actions.status = Some((channel, "Group invite created"));
+					self.status = "Group invite created";
+				}
+				Err(failure) => {
+					self.group_actions.completed = Some((channel, request, false));
+					self.group_actions.status = Some((channel, failure.label()));
+					self.status = failure.label();
+					if failure.ends_session() {
+						self.fail(failure);
+					}
+				}
+			}
+			return Ok(());
+		}
+		let Event::Written { result, .. } = event else {
+			unreachable!()
+		};
 		let result = result.and_then(|patch| {
 			if leaving && patch.is_none() {
+				return Ok(None);
+			}
+			if !leaving && patch.is_none() {
+				// Recipient add/remove returns 204 empty.
 				return Ok(None);
 			}
 			if !leaving
@@ -220,7 +349,7 @@ impl State {
 							model::valid_avatar_hash(hash) && hash.capacity() <= 128
 						}
 						Patch::Null => true,
-						Patch::Absent => false,
+						Patch::Absent => !matches!(p.owner_id, Patch::Absent) || !renaming,
 					}
 				}) {
 				Ok(patch)
@@ -247,21 +376,26 @@ impl State {
 					if let Patch::Value(name) = patch.name {
 						group.name = name;
 					}
-					group.icon = match patch.icon {
-						Patch::Value(hash) => Some(hash),
-						_ => None,
-					};
+					match patch.icon {
+						Patch::Value(hash) => group.icon = Some(hash),
+						Patch::Null => group.icon = None,
+						Patch::Absent => {}
+					}
+					if let Patch::Value(owner) = patch.owner_id {
+						group.owner_id = Some(owner);
+					}
 					self.invalidate_navigation();
 				}
 				"Group updated"
 			}
-			Ok(None) => {
+			Ok(None) if leaving => {
 				self.remove_channels(&std::collections::BTreeSet::from([channel]));
 				if self.selected == Some(channel) {
 					self.arrived_home();
 				}
 				"Left group"
 			}
+			Ok(None) => "Group members updated",
 		};
 		self.group_actions.status = Some((channel, status));
 		self.status = status;
@@ -280,6 +414,8 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(10),
 				guild: None,
@@ -301,6 +437,8 @@ mod tests {
 		ChannelPatch {
 			user_limit: Patch::Absent,
 			slowmode: Patch::Absent,
+			topic: Patch::Absent,
+			owner_id: Patch::Absent,
 			nsfw: Patch::Absent,
 			id: Id(10),
 			name: Patch::Value(name.into()),
@@ -410,6 +548,7 @@ mod tests {
 			delivery: crate::Delivery::Sending,
 			confirmed: None,
 			reply: None,
+			tts: false,
 		});
 		assert!(state.leave_group(Id(10)).is_none());
 		state.pending.clear();

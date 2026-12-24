@@ -10,6 +10,7 @@ mod forum;
 mod gif_favorites;
 mod group_actions;
 mod interactions;
+mod mentions_inbox;
 mod message_options;
 mod onboarding;
 mod profile_cosmetics;
@@ -22,8 +23,10 @@ pub mod rpc;
 mod server;
 mod settings_proto;
 pub mod spotify;
+mod stage_events;
 pub mod upload;
 mod user_actions;
+mod user_settings;
 use client_core::{
 	Command, Event, Reply,
 	auth::{Expiry, ExpirySlot, Failure, SessionSecret},
@@ -49,7 +52,8 @@ const FOREGROUND_PERMITS: usize = 2;
 const READ_RATE_LIMIT_RETRIES: u8 = 2;
 /// Longer JSON limits fail the read at once, so sign-in never stalls silently.
 const MAX_READ_RATE_LIMIT_WAIT: Duration = Duration::from_secs(10);
-const API_ORIGIN: &str = "https://discord.com/api/v10";
+/// v9, as the desktop client calls it, not the bot API's v10.
+const API_ORIGIN: &str = "https://discord.com/api/v9";
 /// One thread channel, or one message, stays far below this documented read budget.
 const THREAD_PREVIEW_BYTES: usize = 64 * 1024;
 
@@ -90,7 +94,7 @@ fn route_label(method: &Method, path: &str) -> Box<str> {
 }
 
 /// The one REST origin. A block or rate limit never moves requests to another host.
-pub fn api_v10_base() -> &'static str {
+pub fn api_v9_base() -> &'static str {
 	API_ORIGIN
 }
 
@@ -134,6 +138,8 @@ struct Extras<'a> {
 	prepare: Option<&'a mut (dyn FnMut() -> Result<serde_json::Value, Failure> + Send)>,
 	/// Sent as percent-encoded `X-Audit-Log-Reason` (capped at 512 bytes) on moderation writes.
 	audit_reason: Option<&'a str>,
+	/// Records the final HTTP status code returned by Discord for this request.
+	status_slot: Option<&'a mut Option<StatusCode>>,
 	/// A rejected token returns `Expired` without ending the session; the Gateway decides.
 	advisory: bool,
 }
@@ -285,8 +291,46 @@ async fn error_code(response: wreq::Response) -> Option<u64> {
 	}
 	decode::<ErrorBody>(&bytes).ok()?.code
 }
+/// `ensure_installation` probes once per process; clearing the device resets it.
+static INSTALLATION_ASKED: std::sync::atomic::AtomicBool =
+	std::sync::atomic::AtomicBool::new(false);
+
+/// Allows the next connection to re-request an installation ID after clearing device state.
+pub fn reset_installation_probe() {
+	INSTALLATION_ASKED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Static redacted label for a Cloudflare HTML/plain-text block page.
+fn cloudflare_block_reason(status: StatusCode, content_type: &str) -> &'static str {
+	let html = content_type.starts_with("text/html");
+	match (status, html) {
+		(StatusCode::FORBIDDEN, true) => "REST HTTP 403 (cloudflare_html)",
+		(StatusCode::FORBIDDEN, false) => "REST HTTP 403 (cloudflare_text)",
+		(StatusCode::TOO_MANY_REQUESTS, true) => "REST HTTP 429 (cloudflare_html)",
+		(StatusCode::TOO_MANY_REQUESTS, false) => "REST HTTP 429 (cloudflare_text)",
+		_ => "REST HTTP (cloudflare_block)",
+	}
+}
+
+/// Static redacted label for a JSON `40333` or unstructured `429` block.
+fn json_block_reason(status: StatusCode, code: Option<u64>, has_retry_after: bool) -> &'static str {
+	if code == Some(40333) {
+		return match status {
+			StatusCode::FORBIDDEN => "REST HTTP 403 (cloudflare_code)",
+			StatusCode::TOO_MANY_REQUESTS => "REST HTTP 429 (cloudflare_code)",
+			_ => "REST HTTP (cloudflare_code)",
+		};
+	}
+	if has_retry_after {
+		"REST HTTP 429 (invalid_retry_after)"
+	} else {
+		"REST HTTP 429 (missing_retry_after)"
+	}
+}
+
 /// Headers the web client was observed sending on every REST call (unofficial). How the
 /// service weighs them is unverified. Locale and timezone are the operating system's.
+/// `Referer` is attached per authenticated request so unauthenticated bootstrap reads omit it.
 fn fingerprint_headers() -> Result<wreq::header::HeaderMap, Failure> {
 	let mut headers = wreq::header::HeaderMap::new();
 	headers.insert(
@@ -307,10 +351,6 @@ fn fingerprint_headers() -> Result<wreq::header::HeaderMap, Failure> {
 		wreq::header::ACCEPT_LANGUAGE,
 		HeaderValue::from_str(client_core::fingerprint::accept_language())
 			.map_err(|_| Failure::Network)?,
-	);
-	headers.insert(
-		wreq::header::REFERER,
-		HeaderValue::from_static("https://discord.com/channels/@me"),
 	);
 	headers.insert(wreq::header::ACCEPT, HeaderValue::from_static("*/*"));
 	headers.insert(
@@ -351,6 +391,7 @@ fn api_client(route: &proxy::ApiProxy) -> Result<Client, Failure> {
 		.timeout(Duration::from_secs(20))
 		.connect_timeout(Duration::from_secs(10))
 		.default_headers(fingerprint_headers()?)
+		.orig_headers(client_core::fingerprint::rest_header_order())
 		.cookie_provider(device::store().clone());
 	route
 		.client_builder(builder)
@@ -429,11 +470,10 @@ impl DiscordApi {
 			installation: String,
 		}
 		// One attempt per process: a reconnect must not wait on an endpoint that gave no ID.
-		static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 		// Without a route yet the request could only wait; a later connection asks instead.
 		if client_core::fingerprint::installation_id().is_some()
 			|| self.proxy_receiver.borrow().is_none()
-			|| ASKED.swap(true, std::sync::atomic::Ordering::Relaxed)
+			|| INSTALLATION_ASKED.swap(true, std::sync::atomic::Ordering::Relaxed)
 		{
 			return;
 		}
@@ -515,7 +555,33 @@ impl DiscordApi {
 		*cached = Some((route, client.clone()));
 		Ok(client)
 	}
-	async fn block_response(&self, retry_after: Option<f64>) -> Failure {
+	#[allow(clippy::too_many_arguments)]
+	async fn block_response(
+		&self,
+		reason: &'static str,
+		status: StatusCode,
+		code: Option<u64>,
+		method: &Method,
+		path: &str,
+		retry_after: Option<f64>,
+		advisory: bool,
+	) -> Failure {
+		diagnostics::record_fields(
+			diagnostics::Category::Session,
+			diagnostics::Level::Warn,
+			"rest request blocked",
+			&[
+				("reason", reason.into()),
+				("status", status.as_u16().into()),
+				("code", code.unwrap_or(0).into()),
+				("advisory", advisory.into()),
+			],
+		);
+		// Optional pre-READY reads must never abort Gateway sign-in or lock out later calls.
+		if advisory {
+			return Failure::ServiceBlocked;
+		}
+		self.note_stop(reason, code, method, path);
 		let delay = safe_delay(retry_after)
 			.unwrap_or(Duration::from_secs(60))
 			.max(Duration::from_secs(60));
@@ -578,6 +644,14 @@ impl DiscordApi {
 			route,
 		});
 	}
+	fn note_stop(&self, source: &'static str, code: Option<u64>, method: &Method, path: &str) {
+		let _ = self.expiry.set(Expiry {
+			source,
+			// A JSON error code is a small number; anything larger is not one.
+			code: code.and_then(|code| u32::try_from(code).ok()),
+			route: Some(route_label(method, path)),
+		});
+	}
 	fn expire(
 		&self,
 		source: &'static str,
@@ -585,12 +659,7 @@ impl DiscordApi {
 		method: &Method,
 		path: &str,
 	) -> Failure {
-		let _ = self.expiry.set(Expiry {
-			source,
-			// A JSON error code is a small number; anything larger is not one.
-			code: code.and_then(|code| u32::try_from(code).ok()),
-			route: Some(route_label(method, path)),
-		});
+		self.note_stop(source, code, method, path);
 		self.stop();
 		Failure::Expired
 	}
@@ -633,6 +702,17 @@ impl DiscordApi {
 		prepare: &mut (dyn FnMut() -> Result<serde_json::Value, Failure> + Send),
 		max_bytes: usize,
 	) -> Result<Vec<u8>, Failure> {
+		self.request_prepared_with_audit_reason(method, path, prepare, max_bytes, None)
+			.await
+	}
+	async fn request_prepared_with_audit_reason(
+		&self,
+		method: Method,
+		path: &str,
+		prepare: &mut (dyn FnMut() -> Result<serde_json::Value, Failure> + Send),
+		max_bytes: usize,
+		audit_reason: Option<&str>,
+	) -> Result<Vec<u8>, Failure> {
 		self.request_with_content(
 			method,
 			path,
@@ -640,6 +720,7 @@ impl DiscordApi {
 			max_bytes,
 			Extras {
 				prepare: Some(prepare),
+				audit_reason,
 				..Extras::default()
 			},
 		)
@@ -658,6 +739,27 @@ impl DiscordApi {
 			body.map(RequestContent::Json),
 			max_bytes,
 			Extras::default(),
+		)
+		.await
+	}
+	pub(crate) async fn request_limited_status(
+		&self,
+		method: Method,
+		path: &str,
+		body: Option<serde_json::Value>,
+		max_bytes: usize,
+		status_slot: &mut Option<StatusCode>,
+	) -> Result<Vec<u8>, Failure> {
+		*status_slot = None;
+		self.request_with_content(
+			method,
+			path,
+			body.map(RequestContent::Json),
+			max_bytes,
+			Extras {
+				status_slot: Some(status_slot),
+				..Extras::default()
+			},
 		)
 		.await
 	}
@@ -763,6 +865,7 @@ impl DiscordApi {
 			context,
 			mut prepare,
 			audit_reason,
+			mut status_slot,
 			advisory,
 		} = extras;
 		// Only typed adapter methods construct paths. Never accept a URL or route from UI/content.
@@ -818,6 +921,7 @@ impl DiscordApi {
 				.rest_client()
 				.await?
 				.request(method.clone(), format!("{base}{path}"))
+				.header(wreq::header::REFERER, "https://discord.com/channels/@me")
 				.header(AUTHORIZATION, authorization);
 			if write {
 				request = request.header(wreq::header::ORIGIN, "https://discord.com");
@@ -917,6 +1021,9 @@ impl DiscordApi {
 			})?;
 			admission.feedback(response.headers());
 			let status = response.status();
+			if let Some(slot) = status_slot.as_mut() {
+				**slot = Some(status);
+			}
 			let exhausted = response
 				.headers()
 				.get("x-ratelimit-remaining")
@@ -938,27 +1045,46 @@ impl DiscordApi {
 					return Err(Failure::Expired);
 				}
 				let code = error_code(response).await;
+				diagnostics::record_fields(
+					diagnostics::Category::Session,
+					diagnostics::Level::Warn,
+					"rest request rejected",
+					&[
+						("status", status.as_u16().into()),
+						("code", code.unwrap_or(0).into()),
+					],
+				);
 				// Unofficial: a route that wants a fresh MFA check answers a valid token with
 				// 401 and code 60003. That is a challenge, not an expired session.
 				if code == Some(60003) {
+					self.note_stop("REST HTTP 401 (mfa_challenge)", code, &method, path);
 					self.stop_with(Failure::Challenged);
 					return Err(Failure::Challenged);
 				}
 				return Err(self.expire("REST HTTP 401", code, &method, path));
 			}
-			let cloudflare_block = response
+			let cloudflare_type = response
 				.headers()
 				.get(CONTENT_TYPE)
 				.and_then(|value| value.to_str().ok())
-				.is_some_and(|value| {
-					value.starts_with("text/html") || value.starts_with("text/plain")
-				});
-			if cloudflare_block
+				.filter(|value| value.starts_with("text/html") || value.starts_with("text/plain"));
+			if let Some(content_type) = cloudflare_type
 				&& matches!(
 					status,
 					StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
 				) {
-				return Err(self.block_response(retry_header.or(reset)).await);
+				let reason = cloudflare_block_reason(status, content_type);
+				return Err(self
+					.block_response(
+						reason,
+						status,
+						None,
+						&method,
+						path,
+						retry_header.or(reset),
+						advisory,
+					)
+					.await);
 			}
 			if exhausted && status != StatusCode::TOO_MANY_REQUESTS {
 				admission.hold(safe_delay(reset).unwrap_or(Duration::from_secs(1)));
@@ -968,7 +1094,17 @@ impl DiscordApi {
 				.is_some_and(|n| n > max_bytes as u64)
 			{
 				if status == StatusCode::TOO_MANY_REQUESTS {
-					return Err(self.block_response(retry_header.or(reset)).await);
+					return Err(self
+						.block_response(
+							"REST HTTP 429 (oversized_content_length)",
+							status,
+							None,
+							&method,
+							path,
+							retry_header.or(reset),
+							advisory,
+						)
+						.await);
 				}
 				return Err(Failure::Capacity);
 			}
@@ -988,7 +1124,17 @@ impl DiscordApi {
 				})? {
 				if bytes.len() + chunk.len() > max_bytes {
 					if status == StatusCode::TOO_MANY_REQUESTS {
-						return Err(self.block_response(retry_header.or(reset)).await);
+						return Err(self
+							.block_response(
+								"REST HTTP 429 (oversized_body)",
+								status,
+								None,
+								&method,
+								path,
+								retry_header.or(reset),
+								advisory,
+							)
+							.await);
 					}
 					return Err(Failure::Capacity);
 				}
@@ -996,6 +1142,20 @@ impl DiscordApi {
 			}
 			if !status.is_success() {
 				let error = decode::<ErrorBody>(&bytes).unwrap_or_default();
+				let missing_note = !write
+					&& status == StatusCode::NOT_FOUND
+					&& path.starts_with("/users/@me/notes/");
+				if !missing_note {
+					diagnostics::record_fields(
+						diagnostics::Category::Session,
+						diagnostics::Level::Warn,
+						"rest request rejected",
+						&[
+							("status", status.as_u16().into()),
+							("code", error.code.unwrap_or(0).into()),
+						],
+					);
+				}
 				if matches!(error.code, Some(40001)) {
 					if advisory {
 						return Err(Failure::Expired);
@@ -1016,6 +1176,7 @@ impl DiscordApi {
 						.map_err(|_| Failure::Protocol)?
 						.rejected(&method, path, error.code, error.retry_after, Instant::now())
 						.unwrap_or(Failure::AccountRestricted);
+					self.note_stop("REST account restricted", error.code, &method, path);
 					self.stop_with(failure);
 					return Err(failure);
 				}
@@ -1044,6 +1205,12 @@ impl DiscordApi {
 						));
 					}
 
+					let reason = if error.captcha_key.is_some() {
+						"REST verification challenge"
+					} else {
+						"REST auth challenge"
+					};
+					self.note_stop(reason, error.code, &method, path);
 					self.stop_with(Failure::Challenged);
 					return Err(Failure::Challenged);
 				}
@@ -1053,7 +1220,18 @@ impl DiscordApi {
 							.retry_after
 							.is_some_and(|s| s.is_finite() && s > 0.0 && s <= 86400.0))
 				{
-					return Err(self.block_response(retry_header.or(reset)).await);
+					let reason = json_block_reason(status, error.code, error.retry_after.is_some());
+					return Err(self
+						.block_response(
+							reason,
+							status,
+							error.code,
+							&method,
+							path,
+							retry_header.or(reset),
+							advisory,
+						)
+						.await);
 				}
 				// Scoped restriction codes hold back the relevant writes and never reach
 				// the automatic resend of a rate-limited message.
@@ -1346,11 +1524,19 @@ impl DiscordApi {
 				content,
 				nonce,
 				reply,
-			} => Some((*sticker, *channel, content.clone(), nonce.clone(), *reply)),
+				tts,
+			} => Some((
+				*sticker,
+				*channel,
+				content.clone(),
+				nonce.clone(),
+				*reply,
+				*tts,
+			)),
 			_ => None,
 		};
 		let mut event = self.execute(command).await;
-		let Some((sticker, channel, content, nonce, reply)) = resend else {
+		let Some((sticker, channel, content, nonce, reply, tts)) = resend else {
 			return event;
 		};
 		for _ in 0..MAX_SEND_RETRIES {
@@ -1372,6 +1558,7 @@ impl DiscordApi {
 					content: content.clone(),
 					nonce: nonce.clone(),
 					reply,
+					tts,
 				})
 				.await;
 		}
@@ -1388,6 +1575,21 @@ impl DiscordApi {
 				request,
 				result: self.application_commands(channel, guild).await,
 			},
+			Command::ApplicationCommandAutocomplete(request) => {
+				let req_id = request.request;
+				let nonce = request.nonce.clone();
+				Event::ApplicationCommandAutocompleteSubmitted {
+					request: req_id,
+					nonce,
+					result: self.autocomplete(&request).await,
+				}
+			}
+			Command::InvokeContextCommand(request) => {
+				Event::Interaction(client_core::interactions::Event::Submitted {
+					result: self.context_command(&request).await,
+					nonce: request.nonce,
+				})
+			}
 			Command::Interaction(request) => {
 				Event::Interaction(client_core::interactions::Event::Submitted {
 					result: self.interaction(&request, None).await,
@@ -1398,11 +1600,32 @@ impl DiscordApi {
 				request,
 				result: self.account_messaging_permissions(change).await,
 			},
+			Command::UserSettings {
+				user,
+				request,
+				action,
+			} => Event::UserSettings {
+				request,
+				result: self.user_settings(user, &action).await,
+			},
 			Command::ServerAdmin {
 				guild,
 				request,
 				action,
 			} => Event::ServerAdmin(self.server_admin(guild, request, &action).await),
+			Command::ServerExtras {
+				guild,
+				request,
+				action,
+			} => Event::ServerExtras {
+				guild,
+				request,
+				result: self.server_extras(guild, &action).await,
+			},
+			Command::StageEvents { request, action } => Event::StageEvents {
+				request,
+				result: self.stage_events(&action).await,
+			},
 			Command::ServerSettings {
 				guild,
 				request,
@@ -1428,12 +1651,23 @@ impl DiscordApi {
 					.await
 					.map(Box::new),
 			}),
+			Command::InviteToServer {
+				guild,
+				channel,
+				user,
+				nonce,
+				request,
+			} => Event::ServerAction(client_core::server_actions::Event::InviteSent {
+				guild,
+				user,
+				request,
+				result: self
+					.create_and_send_server_invite(guild, channel, user, &nonce)
+					.await
+					.map(Box::new),
+			}),
 			Command::GroupAction { action, request } => {
-				Event::GroupAction(client_core::group_actions::Event::Written {
-					channel: action.channel(),
-					request,
-					result: self.group_action(action).await,
-				})
+				Event::GroupAction(self.group_action_event(action, request).await)
 			}
 			Command::JoinInvite {
 				code,
@@ -1459,6 +1693,17 @@ impl DiscordApi {
 				request,
 				result: self.channel_action(guild, channel, &action).await,
 			}),
+			Command::ChannelInvites {
+				guild,
+				channel,
+				request,
+				action,
+			} => Event::ChannelInvites {
+				guild,
+				channel,
+				request,
+				result: self.channel_invites(guild, channel, &action).await,
+			},
 			Command::ServerAction { action, request } => {
 				Event::ServerAction(client_core::server_actions::Event::Written {
 					action,
@@ -1579,6 +1824,97 @@ impl DiscordApi {
 					result,
 				}
 			}
+			Command::ForumSearch {
+				parent,
+				guild,
+				query,
+				archived,
+				offset,
+				request,
+			} => {
+				let result = self
+					.forum_search(parent, guild, &query, archived, offset)
+					.await;
+				Event::ForumSearch {
+					parent,
+					request,
+					result,
+				}
+			}
+			Command::Mentions(command) => {
+				use client_core::mentions_inbox::{Command as M, Event as E};
+				Event::Mentions(match command {
+					M::Load { query, request } => {
+						let result = self.load_mentions(&query).await;
+						E::Loaded {
+							request,
+							query,
+							result,
+						}
+					}
+					M::Dismiss { message, request } => {
+						let result = self.dismiss_mention(message).await;
+						E::Dismissed {
+							message,
+							request,
+							result,
+						}
+					}
+				})
+			}
+			Command::Crosspost {
+				channel,
+				message,
+				request,
+			} => {
+				let result = if channel.0 == 0 || message.0 == 0 {
+					Err(Failure::Protocol)
+				} else {
+					self.request(
+						Method::POST,
+						&format!("/channels/{channel}/messages/{message}/crosspost"),
+						None,
+					)
+					.await
+					.and_then(|bytes| {
+						let dto = decode::<MessageDto>(&bytes).map_err(|_| Failure::Ambiguous)?;
+						if dto.id != message || dto.channel_id != channel {
+							return Err(Failure::Ambiguous);
+						}
+						Ok(Box::new(dto.into_model()))
+					})
+				};
+				Event::Crossposted {
+					channel,
+					message,
+					request,
+					result,
+				}
+			}
+			Command::FollowChannel {
+				source,
+				target,
+				request,
+			} => {
+				let result = if source.0 == 0 || target.0 == 0 || source == target {
+					Err(Failure::Protocol)
+				} else {
+					self.request_limited(
+						Method::POST,
+						&format!("/channels/{source}/followers"),
+						Some(serde_json::json!({"webhook_channel_id": target.to_string()})),
+						16 * 1024,
+					)
+					.await
+					.map(|_| ())
+				};
+				Event::ChannelFollowed {
+					source,
+					target,
+					request,
+					result,
+				}
+			}
 			Command::Archives {
 				parent,
 				guild,
@@ -1632,7 +1968,10 @@ impl DiscordApi {
 			} => Event::ThreadPreview {
 				thread,
 				request,
-				result: self.thread_preview(guild, thread, needs_channel).await,
+				result: self
+					.thread_preview(guild, thread, needs_channel)
+					.await
+					.map(Box::new),
 			},
 			Command::Pins {
 				channel,
@@ -1649,14 +1988,29 @@ impl DiscordApi {
 			Command::Search {
 				channel,
 				guild,
+				global_dm,
 				query,
 				before,
 				offset,
 				oldest,
+				sort,
 				request,
 			} => {
+				let effective_sort = if sort == model::SearchSort::Newest && oldest {
+					model::SearchSort::Oldest
+				} else {
+					sort
+				};
 				let result = self
-					.search(channel, guild, &query, before, offset, oldest)
+					.search_sorted(
+						channel,
+						guild,
+						global_dm,
+						&query,
+						before,
+						offset,
+						effective_sort,
+					)
 					.await;
 				Event::Search {
 					channel,
@@ -1723,6 +2077,39 @@ impl DiscordApi {
 				use client_core::polls::{Action, Event as E};
 				let channel = command.channel;
 				let message = command.message;
+				if let Action::Voters { answer, after } = command.action {
+					let result = async {
+						let id = message.filter(|id| *id != Id(0)).ok_or(Failure::Protocol)?;
+						if channel == Id(0) || answer == 0 {
+							return Err(Failure::Protocol);
+						}
+						let mut path = format!(
+							"/channels/{channel}/polls/{id}/answers/{answer}?limit={}",
+							model::polls::MAX_VOTERS_PAGE
+						);
+						if let Some(after) = after {
+							path.push_str(&format!("&after={after}"));
+						}
+						let bytes = self
+							.request_limited(
+								Method::GET,
+								&path,
+								None,
+								discord_protocol::polls::MAX_VOTERS_WIRE,
+							)
+							.await?;
+						discord_protocol::polls::decode_voters(&bytes)
+							.map_err(|_| Failure::Protocol)
+					}
+					.await;
+					return Event::Polls(E::Voters {
+						channel,
+						message: message.unwrap_or(Id(0)),
+						answer,
+						request: command.request,
+						result,
+					});
+				}
 				let result = async {
 					if channel == Id(0) {
 						return Err(Failure::Protocol);
@@ -1792,7 +2179,7 @@ impl DiscordApi {
 									.await?;
 								}
 								Action::Read => {}
-								Action::Create(_) => unreachable!(),
+								Action::Create(_) | Action::Voters { .. } => unreachable!(),
 							}
 							let bytes = self
 								.request(
@@ -1858,17 +2245,22 @@ impl DiscordApi {
 						message,
 						emoji,
 						add,
+						burst,
 						request,
 					} => {
 						let result = match reaction_path(channel, message, &emoji) {
-							Some(path) => self
-								.request(
+							Some(mut path) => {
+								if burst {
+									path.push_str("?type=1");
+								}
+								self.request(
 									if add { Method::PUT } else { Method::DELETE },
 									&path,
 									None,
 								)
 								.await
-								.map(|_| ()),
+								.map(|_| ())
+							}
 							None => Err(Failure::Protocol),
 						};
 						E::Written {
@@ -1905,6 +2297,70 @@ impl DiscordApi {
 							channel,
 							message,
 							emoji,
+							request,
+							result,
+						}
+					}
+					R::RemoveAll {
+						channel,
+						message,
+						request,
+					} => {
+						let result = self
+							.request(
+								Method::DELETE,
+								&format!("/channels/{channel}/messages/{message}/reactions"),
+								None,
+							)
+							.await
+							.map(|_| ());
+						E::Written {
+							channel,
+							message,
+							request,
+							result,
+						}
+					}
+					R::RemoveEmoji {
+						channel,
+						message,
+						emoji,
+						request,
+					} => {
+						let result = match reaction_emoji_path(channel, message, &emoji) {
+							Some(path) => {
+								self.request(Method::DELETE, &path, None).await.map(|_| ())
+							}
+							None => Err(Failure::Protocol),
+						};
+						E::Written {
+							channel,
+							message,
+							request,
+							result,
+						}
+					}
+					R::RemoveUser {
+						channel,
+						message,
+						emoji,
+						user,
+						request,
+					} => {
+						let result = if user.0 == 0 {
+							Err(Failure::Protocol)
+						} else {
+							match reaction_emoji_path(channel, message, &emoji) {
+								Some(base) => self
+									.request(Method::DELETE, &format!("{base}/{user}"), None)
+									.await
+									.map(|_| ()),
+								None => Err(Failure::Protocol),
+							}
+						};
+						E::Written {
+							channel,
+							message,
 							request,
 							result,
 						}
@@ -2100,8 +2556,9 @@ impl DiscordApi {
 				content,
 				nonce,
 				reply,
+				tts,
 			} => {
-				self.send_text(channel, &content, nonce, reply, sticker, None)
+				self.send_text(channel, &content, nonce, reply, sticker, tts, None)
 					.await
 			}
 			Command::VerifiedSend {
@@ -2110,6 +2567,7 @@ impl DiscordApi {
 				content,
 				nonce,
 				reply,
+				tts,
 				captcha,
 			} => {
 				let target = client_core::captcha::Target::Message {
@@ -2117,8 +2575,16 @@ impl DiscordApi {
 					nonce: nonce.clone(),
 				};
 				if captcha.matches_target(&target) {
-					self.send_text(channel, &content, nonce, reply, sticker, Some(&captcha))
-						.await
+					self.send_text(
+						channel,
+						&content,
+						nonce,
+						reply,
+						sticker,
+						tts,
+						Some(&captcha),
+					)
+					.await
 				} else {
 					Event::SendResult {
 						nonce,
@@ -2379,6 +2845,7 @@ impl DiscordApi {
 			.map(client_core::search::Outcome::Pins)
 			.map_err(|_| Failure::Protocol)
 	}
+	#[cfg_attr(not(test), allow(dead_code))]
 	async fn search(
 		&self,
 		channel: model::Id,
@@ -2388,31 +2855,57 @@ impl DiscordApi {
 		offset: u32,
 		oldest: bool,
 	) -> Result<client_core::search::Outcome, Failure> {
+		self.search_sorted(
+			channel,
+			guild,
+			false,
+			query,
+			before,
+			offset,
+			model::SearchSort::from_oldest(oldest),
+		)
+		.await
+	}
+	#[allow(clippy::too_many_arguments)]
+	async fn search_sorted(
+		&self,
+		channel: model::Id,
+		guild: Option<model::Id>,
+		global_dm: bool,
+		query: &str,
+		before: Option<model::Id>,
+		offset: u32,
+		sort: model::SearchSort,
+	) -> Result<client_core::search::Outcome, Failure> {
 		if !model::valid_search_query(query) || offset > model::MAX_SEARCH_OFFSET {
 			return Err(Failure::Protocol);
 		}
 		let (content, filters) = model::search_terms(query).map_err(|_| Failure::Protocol)?;
 		// Encode values separately; user input cannot add arbitrary query parameters.
 		let encoded = percent_encode(&content);
-		// Server searches span every readable channel unless `in:` narrows them.
-		let mut path = match guild {
-			Some(guild) => format!("/guilds/{guild}/messages/search?"),
-			None => format!("/channels/{channel}/messages/search?"),
+		// Global DM searches span all DMs; server searches span every readable channel unless `in:` narrows them.
+		let mut path = if global_dm {
+			"/users/@me/messages/search?".to_owned()
+		} else {
+			match guild {
+				Some(guild) => format!("/guilds/{guild}/messages/search?"),
+				None => format!("/channels/{channel}/messages/search?"),
+			}
 		};
-		// Discord sorts the whole result set; ascending puts the earliest match on page one.
+		let (sort_by, sort_order) = sort.query_params();
 		path.push_str(&format!(
-			"content={encoded}&limit=25&sort_by=timestamp&sort_order={}",
-			if oldest { "asc" } else { "desc" }
+			"content={encoded}&limit=25&sort_by={sort_by}&sort_order={sort_order}"
 		));
-		// The cursor continues past the previous page's last hit: older for newest-first,
-		// newer for oldest-first.
-		let (mut maximum, mut minimum) = if oldest {
+		let oldest = sort.is_oldest();
+		let (mut maximum, mut minimum) = if sort == model::SearchSort::Relevant {
+			(None, None)
+		} else if oldest {
 			(None, before.map(|id| id.0))
 		} else {
 			(before.map(|id| id.0), None)
 		};
 		for (key, value) in filters {
-			if key == "channel_id" && guild.is_none() {
+			if key == "channel_id" && guild.is_none() && !global_dm {
 				return Err(Failure::Protocol);
 			}
 			if key == "max_id" {
@@ -2452,12 +2945,16 @@ impl DiscordApi {
 			*next = (*next).max(Instant::now() + safe_delay(reply.retry_after)?);
 			return Ok(client_core::search::Outcome::Indexing);
 		}
+		let scope = (guild.is_none() && !global_dm).then_some(channel);
+		let cursor = if sort == model::SearchSort::Relevant {
+			None
+		} else if oldest {
+			minimum.map(model::Id)
+		} else {
+			maximum.map(model::Id)
+		};
 		reply
-			.into_page(
-				guild.is_none().then_some(channel),
-				if oldest { minimum } else { maximum }.map(model::Id),
-				oldest,
-			)
+			.into_page_sorted(scope, cursor, sort)
 			.map(client_core::search::Outcome::Page)
 			.map_err(|_| Failure::Protocol)
 	}
@@ -2516,6 +3013,7 @@ impl DiscordApi {
 		}
 	}
 	/// One text send that reports a service captcha instead of a terminal rejection.
+	#[allow(clippy::too_many_arguments)]
 	async fn send_text(
 		&self,
 		channel: model::Id,
@@ -2523,6 +3021,7 @@ impl DiscordApi {
 		nonce: String,
 		reply: Option<Reply>,
 		sticker: Option<model::Id>,
+		tts: bool,
 		retry: Option<&client_core::captcha::Retry>,
 	) -> Event {
 		let mut challenge = None;
@@ -2531,7 +3030,7 @@ impl DiscordApi {
 				channel,
 				content,
 				&nonce,
-				(reply, None, sticker),
+				(reply, None, sticker, tts),
 				retry,
 				Some(&mut challenge),
 			)
@@ -2558,7 +3057,7 @@ impl DiscordApi {
 			channel,
 			content,
 			nonce,
-			(reply, attachment, sticker),
+			(reply, attachment, sticker, false),
 			None,
 			None,
 		)
@@ -2569,10 +3068,11 @@ impl DiscordApi {
 		channel: model::Id,
 		content: &str,
 		nonce: &str,
-		(reply, attachment, sticker): (
+		(reply, attachment, sticker, tts): (
 			Option<Reply>,
 			Option<Vec<serde_json::Value>>,
 			Option<model::Id>,
+			bool,
 		),
 		retry: Option<&client_core::captcha::Retry>,
 		challenge: Option<&mut Option<client_core::captcha::Challenge>>,
@@ -2588,13 +3088,26 @@ impl DiscordApi {
 		if sticker.is_some_and(|id| id.0 == 0) {
 			return Err(Failure::Protocol);
 		}
+		let is_voice_message = attachment.as_ref().is_some_and(|items| {
+			items.len() == 1
+				&& items[0].get("waveform").is_some()
+				&& items[0].get("duration_secs").is_some()
+		});
+		let mut flags = if silent {
+			u64::from(message_options::SUPPRESS_NOTIFICATIONS)
+		} else {
+			0u64
+		};
+		if is_voice_message {
+			flags |= model::IS_VOICE_MESSAGE;
+		}
 		// Unofficial: the web client's message create always carries these three fields.
 		let mut body = serde_json::json!({
 			"mobile_network_type": "unknown",
 			"content": content,
 			"nonce": nonce,
-			"tts": false,
-			"flags": if silent { message_options::SUPPRESS_NOTIFICATIONS } else { 0 },
+			"tts": tts,
+			"flags": flags,
 			"allowed_mentions": allowed_mentions(content, reply),
 		});
 		if let Some(sticker) = sticker {
@@ -2676,7 +3189,7 @@ impl DiscordApi {
 		})
 	}
 }
-fn reaction_path(
+fn reaction_emoji_path(
 	channel: model::Id,
 	message: model::Id,
 	emoji: &model::ReactionEmoji,
@@ -2691,8 +3204,15 @@ fn reaction_path(
 	// Encode the complete emoji as one path component, including custom-name separators.
 	let encoded = percent_encode(&value);
 	Some(format!(
-		"/channels/{channel}/messages/{message}/reactions/{encoded}/@me"
+		"/channels/{channel}/messages/{message}/reactions/{encoded}"
 	))
+}
+fn reaction_path(
+	channel: model::Id,
+	message: model::Id,
+	emoji: &model::ReactionEmoji,
+) -> Option<String> {
+	reaction_emoji_path(channel, message, emoji).map(|base| format!("{base}/@me"))
 }
 fn reaction_users_path(
 	channel: model::Id,
@@ -2995,16 +3515,17 @@ mod tests {
 					}
 					let request = std::str::from_utf8(&bytes).unwrap();
 					assert!(request.starts_with("POST /invites/synthetic HTTP/1.1"));
+					let lower = request.to_ascii_lowercase();
 					assert_eq!(
-						request.contains("x-captcha-key: synthetic-solution"),
+						lower.contains("x-captcha-key: synthetic-solution"),
 						attempt == 1
 					);
 					assert_eq!(
-						request.contains("x-captcha-rqtoken: synthetic-rqtoken"),
+						lower.contains("x-captcha-rqtoken: synthetic-rqtoken"),
 						attempt == 1
 					);
 					assert_eq!(
-						request.contains("x-captcha-session-id: synthetic-session"),
+						lower.contains("x-captcha-session-id: synthetic-session"),
 						attempt == 1
 					);
 					let (status, body) = match attempt {
@@ -3289,6 +3810,7 @@ mod tests {
 							content: "Synthetic reply".into(),
 							nonce: "local".into(),
 							reply: Some(Reply::to(model::Id(50))),
+							tts: false,
 						})
 						.await
 					else {
@@ -3536,7 +4058,7 @@ mod tests {
                     socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
                 }
             });
-            let Event::Search {channel:Id(1),request:8,result:Ok(Outcome::Page(page))}=api.execute(Command::Search {channel:Id(1),guild:Some(Id(2)),query:"x&#?..".into(),before:None,offset:0,oldest:false,request:8}).await else {panic!()};
+            let Event::Search {channel:Id(1),request:8,result:Ok(Outcome::Page(page))}=api.execute(Command::Search {channel:Id(1),guild:Some(Id(2)),global_dm:false,query:"x&#?..".into(),before:None,offset:0,oldest:false,sort:model::SearchSort::Newest,request:8}).await else {panic!()};
             assert_eq!(page.hits[0].id,Id(9));
             // Oldest first, the cursor is a lower bound: the next page holds newer IDs.
             assert!(matches!(api.search(Id(1),None,"x",Some(Id(9)),0,true).await,Ok(Outcome::Page(p)) if p.hits.len()==1 && p.hits[0].id==Id(10)));
@@ -3741,6 +4263,7 @@ mod tests {
 						message: Id(2),
 						emoji,
 						add,
+						burst: false,
 						request: 1
 					}))
 					.await,
@@ -3821,7 +4344,7 @@ mod tests {
                 let body=r#"{"id":"100","channel_id":"2","author":{"id":"1","username":"Synthetic"},"content":"","nonce":"local","sticker_items":[{"id":"9","name":"Wave","format_type":1}]}"#;
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
             });
-            let result=api.execute(Command::Send{channel:model::Id(2),content:String::new(),nonce:"local".into(),reply:Some(Reply::to(model::Id(50))),sticker:Some(model::Id(9))}).await;
+            let result=api.execute(Command::Send{channel:model::Id(2),content:String::new(),nonce:"local".into(),reply:Some(Reply::to(model::Id(50))),sticker:Some(model::Id(9)),tts:false}).await;
             assert!(matches!(result,Event::SendResult{result:Ok(message),..} if message.sticker_items.len()==1));
             server.await.unwrap();
         }).await.unwrap();
@@ -3993,6 +4516,7 @@ mod tests {
 				content: "Synthetic local test".into(),
 				nonce: "local".into(),
 				reply: None,
+				tts: false,
 			}),
 		)
 		.await
@@ -4254,6 +4778,7 @@ mod tests {
 					content: "e".into(),
 					nonce: "spam".into(),
 					reply: None,
+					tts: false,
 				},
 				|nonce| throttled.push(nonce.to_owned()),
 			),
@@ -4308,8 +4833,104 @@ mod tests {
 				Err(Failure::ServiceBlocked)
 			);
 			assert_eq!(api.stop_reason(), Some(Failure::ServiceBlocked));
+			let recorded = api.expiry.get().expect("block cause recorded");
+			let expected_source = match (status, kind, chunked) {
+				("403 Forbidden", "text/html", _) => "REST HTTP 403 (cloudflare_html)",
+				("429 Too Many Requests", _, false) => "REST HTTP 429 (oversized_content_length)",
+				("429 Too Many Requests", _, true) => "REST HTTP 429 (oversized_body)",
+				_ => unreachable!(),
+			};
+			assert_eq!(recorded.source, expected_source);
+			assert_eq!(
+				recorded.route.as_deref(),
+				Some("POST /channels/{id}/typing")
+			);
 			server.await.unwrap();
 		}
+	}
+
+	#[tokio::test]
+	async fn advisory_block_returns_service_blocked_without_stopping_session() {
+		for (status, kind, body) in [
+			("403 Forbidden", "text/html", "<html>cf</html>"),
+			("403 Forbidden", "text/plain", "error code: 1020"),
+			("429 Too Many Requests", "text/html", "<html>rate</html>"),
+			("403 Forbidden", "application/json", r#"{"code":40333}"#),
+			("429 Too Many Requests", "application/json", "{}"),
+		] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+			let server = tokio::spawn(async move {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut request = [0; 4096];
+				assert!(socket.read(&mut request).await.unwrap() > 0);
+				let response = format!(
+					"HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+					body.len()
+				);
+				let _ = socket.write_all(response.as_bytes()).await;
+			});
+			assert_eq!(
+				api.request_with_content(
+					Method::GET,
+					"/users/@me/settings-proto/1",
+					None,
+					1024,
+					Extras {
+						advisory: true,
+						..Extras::default()
+					},
+				)
+				.await,
+				Err(Failure::ServiceBlocked)
+			);
+			assert_eq!(api.stop_reason(), None);
+			assert!(api.expiry.get().is_none());
+			assert!(*api.cooldown.lock().await <= Instant::now() + Duration::from_secs(1));
+			server.await.unwrap();
+		}
+	}
+
+	#[tokio::test]
+	async fn ensure_installation_omits_referer_header() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+		client_core::fingerprint::clear_installation_id();
+		reset_installation_probe();
+		let (seen, rx) = tokio::sync::oneshot::channel();
+		let server = tokio::spawn(async move {
+			let (mut socket, _) = listener.accept().await.unwrap();
+			let mut request = [0; 4096];
+			let n = socket.read(&mut request).await.unwrap();
+			let text = String::from_utf8_lossy(&request[..n]).into_owned();
+			let body = r#"{"installation":"synthetic-probe-install"}"#;
+			let response = format!(
+				"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+				body.len()
+			);
+			let _ = socket.write_all(response.as_bytes()).await;
+			let _ = seen.send(text);
+		});
+		api.ensure_installation().await;
+		let raw = rx.await.unwrap_or_default();
+		assert!(raw.starts_with("GET /apex/experiments?surface=2 HTTP/1.1\r\n"));
+		assert!(!raw.to_ascii_lowercase().contains("\r\nreferer:"));
+		assert!(raw.contains("\r\nUser-Agent: "));
+		assert!(raw.contains("\r\nX-Super-Properties: "));
+		assert_eq!(
+			client_core::fingerprint::installation_id().as_deref(),
+			Some("synthetic-probe-install")
+		);
+		client_core::fingerprint::clear_installation_id();
+		server.await.unwrap();
 	}
 
 	#[tokio::test]
@@ -4355,11 +4976,14 @@ mod tests {
 			if expected.ends_session() {
 				assert!(api.stopped());
 			}
-			// Only a real expiry records a cause, with the code that tells one 401 from another.
-			assert_eq!(
-				api.expiry.get().map(|expiry| expiry.code),
-				(expected == Failure::Expired).then_some(Some(0))
-			);
+			// Only terminal stop causes are recorded, with redacted labels and codes.
+			let expected_code = match (expected, body) {
+				(Failure::Expired, _) => Some(Some(0)),
+				(Failure::Challenged, "{\"code\":60003}") => Some(Some(60003)),
+				(Failure::Challenged, _) => Some(None),
+				_ => None,
+			};
+			assert_eq!(api.expiry.get().map(|expiry| expiry.code), expected_code);
 			task.await.unwrap();
 		}
 		// Regression (#1003): a 401 on the advisory pre-READY status read must not end the
@@ -4495,6 +5119,7 @@ mod tests {
 						content: "synthetic".into(),
 						nonce: "blocked".into(),
 						reply: None,
+						tts: false,
 					},
 					|_| panic!("block page reached automatic resend"),
 				),
@@ -4511,6 +5136,21 @@ mod tests {
 			assert!(*api.cooldown.lock().await > Instant::now() + Duration::from_secs(30));
 			assert!(api.stopped());
 			assert_eq!(api.stop_reason(), Some(Failure::ServiceBlocked));
+			let recorded = api.expiry.get().expect("block cause recorded");
+			let expected_source = match (status, content_type, block_body) {
+				("429 Too Many Requests", "text/html", _) => "REST HTTP 429 (cloudflare_html)",
+				("429 Too Many Requests", "application/json", _) => {
+					"REST HTTP 429 (missing_retry_after)"
+				}
+				("403 Forbidden", "text/html", _) => "REST HTTP 403 (cloudflare_html)",
+				("403 Forbidden", "application/json", _) => "REST HTTP 403 (cloudflare_code)",
+				_ => unreachable!(),
+			};
+			assert_eq!(recorded.source, expected_source);
+			assert_eq!(
+				recorded.route.as_deref(),
+				Some("POST /channels/{id}/messages")
+			);
 			// The second read fails locally, without releasing queued traffic.
 			assert_eq!(read(&api).await, Err(Failure::ServiceBlocked));
 			server.abort();
@@ -4775,5 +5415,282 @@ mod mention_tests {
 				"{non_session:?}"
 			);
 		}
+	}
+
+	#[tokio::test]
+	async fn reaction_moderation_and_crosspost_routes() {
+		use super::DiscordApi;
+		use client_core::{
+			Command, Event,
+			auth::SessionSecret,
+			reactions::{Command as R, Event as E},
+		};
+		use model::{Id, ReactionEmoji};
+		use std::sync::Arc;
+		use tokio::{
+			io::{AsyncReadExt, AsyncWriteExt},
+			net::TcpListener,
+		};
+
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_MOD_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+
+		let emoji = ReactionEmoji {
+			id: None,
+			name: Some("👍".into()),
+		};
+		let server = tokio::spawn(async move {
+			for (prefix, status, body) in [
+				(
+					"DELETE /channels/1/messages/2/reactions HTTP/1.1\r\n",
+					"204 No Content",
+					"",
+				),
+				(
+					"DELETE /channels/1/messages/2/reactions/%F0%9F%91%8D HTTP/1.1\r\n",
+					"204 No Content",
+					"",
+				),
+				(
+					"DELETE /channels/1/messages/2/reactions/%F0%9F%91%8D/99 HTTP/1.1\r\n",
+					"204 No Content",
+					"",
+				),
+				(
+					"POST /channels/1/messages/2/crosspost HTTP/1.1\r\n",
+					"200 OK",
+					r#"{"id":"2","channel_id":"1","author":{"id":"4","username":"mod"},"content":"news","flags":1}"#,
+				),
+			] {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut buf = [0u8; 2048];
+				let n = socket.read(&mut buf).await.unwrap();
+				let req = std::str::from_utf8(&buf[..n]).unwrap();
+				assert!(req.starts_with(prefix), "unexpected request: {req}");
+				socket
+					.write_all(
+						format!(
+							"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			}
+		});
+
+		assert!(matches!(
+			api.execute(Command::Reactions(R::RemoveAll {
+				channel: Id(1),
+				message: Id(2),
+				request: 1,
+			}))
+			.await,
+			Event::Reactions(E::Written { result: Ok(()), .. })
+		));
+		assert!(matches!(
+			api.execute(Command::Reactions(R::RemoveEmoji {
+				channel: Id(1),
+				message: Id(2),
+				emoji: emoji.clone(),
+				request: 2,
+			}))
+			.await,
+			Event::Reactions(E::Written { result: Ok(()), .. })
+		));
+		assert!(matches!(
+			api.execute(Command::Reactions(R::RemoveUser {
+				channel: Id(1),
+				message: Id(2),
+				emoji,
+				user: Id(99),
+				request: 3,
+			}))
+			.await,
+			Event::Reactions(E::Written { result: Ok(()), .. })
+		));
+		let Event::Crossposted {
+			channel: Id(1),
+			message: Id(2),
+			request: 4,
+			result: Ok(msg),
+		} = api.execute(Command::Crosspost {
+			channel: Id(1),
+			message: Id(2),
+			request: 4,
+		})
+		.await
+		else {
+			panic!("expected crossposted event");
+		};
+		assert!(msg.is_crossposted());
+		server.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn wave5a_burst_reaction_follow_channel_and_search_extensions() {
+		use super::{Command, DiscordApi, Event, Id, SessionSecret};
+		use client_core::reactions::{Command as R, Event as E};
+		use std::sync::Arc;
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		use tokio::net::TcpListener;
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_WAVE5A_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+		let search_body = r#"{"total_results":2,"messages":[[{"id":"50","channel_id":"7","author":{"id":"1","username":"a"},"content":"second","hit":true}],[{"id":"60","channel_id":"8","author":{"id":"2","username":"b"},"content":"first","hit":true}]]}"#;
+		let expected_search = format!(
+			"GET /users/@me/messages/search?content={}&limit=25&sort_by=relevance&sort_order=desc&link_hostname={} HTTP/1.1",
+			super::percent_encode("hello"),
+			super::percent_encode("example.com")
+		);
+		let server = tokio::spawn(async move {
+			for (expected_prefix, status, body) in [
+				(
+					"PUT /channels/1/messages/2/reactions/%F0%9F%94%A5/@me?type=1 HTTP/1.1",
+					"204 No Content",
+					"",
+				),
+				(
+					"DELETE /channels/1/messages/2/reactions/%F0%9F%94%A5/@me?type=1 HTTP/1.1",
+					"204 No Content",
+					"",
+				),
+				(
+					"POST /channels/10/followers HTTP/1.1",
+					"200 OK",
+					r#"{"channel_id":"10","webhook_id":"99"}"#,
+				),
+				(expected_search.as_str(), "200 OK", search_body),
+				(
+					"GET /channels/1/polls/2/answers/3?limit=100 HTTP/1.1",
+					"200 OK",
+					r#"{"users":[{"id":"42","username":"voter"}]}"#,
+				),
+			] {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut request = Vec::new();
+				loop {
+					let mut chunk = [0u8; 4096];
+					let n = socket.read(&mut chunk).await.unwrap();
+					assert!(n > 0);
+					request.extend_from_slice(&chunk[..n]);
+					if request.windows(4).any(|w| w == b"\r\n\r\n") {
+						break;
+					}
+				}
+				let text = std::str::from_utf8(&request).unwrap();
+				assert!(
+					text.starts_with(expected_prefix),
+					"expected {expected_prefix}, got {}",
+					text.lines().next().unwrap_or("")
+				);
+				socket
+					.write_all(
+						format!(
+							"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			}
+		});
+		let emoji = model::ReactionEmoji {
+			id: None,
+			name: Some("🔥".into()),
+		};
+		assert!(matches!(
+			api.execute(Command::Reactions(R::Set {
+				channel: Id(1),
+				message: Id(2),
+				emoji: emoji.clone(),
+				add: true,
+				burst: true,
+				request: 1,
+			}))
+			.await,
+			Event::Reactions(E::Written { result: Ok(()), .. })
+		));
+		assert!(matches!(
+			api.execute(Command::Reactions(R::Set {
+				channel: Id(1),
+				message: Id(2),
+				emoji,
+				add: false,
+				burst: true,
+				request: 2,
+			}))
+			.await,
+			Event::Reactions(E::Written { result: Ok(()), .. })
+		));
+		assert!(matches!(
+			api.execute(Command::FollowChannel {
+				source: Id(10),
+				target: Id(20),
+				request: 3,
+			})
+			.await,
+			Event::ChannelFollowed {
+				source: Id(10),
+				target: Id(20),
+				request: 3,
+				result: Ok(()),
+			}
+		));
+		let Event::Search {
+			request: 4,
+			result: Ok(client_core::search::Outcome::Page(page)),
+			..
+		} = api.execute(Command::Search {
+			channel: Id(1),
+			guild: None,
+			global_dm: true,
+			query: "hello link_hostname:example.com".into(),
+			before: None,
+			offset: 0,
+			oldest: false,
+			sort: model::SearchSort::Relevant,
+			request: 4,
+		})
+		.await
+		else {
+			panic!("expected relevant global DM search page");
+		};
+		// Relevance order preserves Discord's hit order (50 before 60).
+		assert_eq!(page.hits[0].id, Id(50));
+		assert_eq!(page.hits[1].id, Id(60));
+
+		let Event::Polls(client_core::polls::Event::Voters {
+			channel: Id(1),
+			message: Id(2),
+			answer: 3,
+			request: 5,
+			result: Ok(voters),
+		}) = api.execute(Command::Polls(client_core::polls::Request {
+			channel: Id(1),
+			message: Some(Id(2)),
+			request: 5,
+			nonce: String::new(),
+			action: client_core::polls::Action::Voters {
+				answer: 3,
+				after: None,
+			},
+		}))
+		.await
+		else {
+			panic!("expected poll voters event");
+		};
+		assert_eq!(voters.len(), 1);
+		assert_eq!(voters[0].id, Id(42));
+		server.await.unwrap();
 	}
 }

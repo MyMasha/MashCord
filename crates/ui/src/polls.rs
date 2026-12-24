@@ -44,6 +44,7 @@ impl Cards {
 		let results = ended || voted || *preview;
 		let enabled = state.can_vote_poll(message) && state.polls.pending.is_none();
 		let mut action = None;
+		let mut open_voters: Option<u32> = None;
 		let width = (ui.available_width() - 32.0).clamp(48.0, 440.0);
 		egui::Frame::new()
 			.fill(design::message_card_fill(ui, colors.sidebar))
@@ -93,14 +94,18 @@ impl Cards {
 						})
 						.inner;
 					if response.clicked() {
-						changed = true;
-						if checked {
-							selected.retain(|id| *id != answer.id);
-						} else {
-							if !poll.multiselect {
-								selected.clear();
+						if results && poll.results_known && answer.votes > 0 {
+							open_voters = Some(answer.id);
+						} else if !results {
+							changed = true;
+							if checked {
+								selected.retain(|id| *id != answer.id);
+							} else {
+								if !poll.multiselect {
+									selected.clear();
+								}
+								selected.push(answer.id);
 							}
-							selected.push(answer.id);
 						}
 					}
 				}
@@ -232,6 +237,12 @@ impl Cards {
 					ui.label(RichText::new(error).small().color(colors.danger));
 				}
 			});
+		if let Some(answer_id) = open_voters {
+			action = Some(Action::Voters {
+				answer: answer_id,
+				after: None,
+			});
+		}
 		if changed {
 			self.selection = Some(local);
 		}
@@ -318,7 +329,7 @@ fn answer_row(
 	let height = (text.size().y + 24.0 + if stacked { 24.0 } else { 0.0 }).max(48.0);
 	let (rect, response) = ui.allocate_exact_size(
 		egui::vec2(width, height),
-		if results {
+		if results && !(known && answer.votes > 0) {
 			egui::Sense::hover()
 		} else {
 			egui::Sense::click()
@@ -454,8 +465,8 @@ fn answer_row(
 	response
 }
 
-/// Durations Discord's poll creator offers, in hours.
-const DURATIONS: [u16; 6] = [1, 4, 8, 24, 72, 168];
+/// Durations Discord's poll creator offers, in hours (up to 2 weeks / 336h).
+const DURATIONS: [u16; 7] = model::polls::DURATION_CHOICES;
 /// Height shared by the answer fields and the "add another answer" row.
 const FIELD: f32 = 40.0;
 /// Width the trailing remove-answer control and its gap reserve beside each field.
@@ -876,7 +887,84 @@ fn duration_label(hours: u16) -> String {
 		24 => translate("polls-duration-24-hours"),
 		72 => translate("polls-duration-3-days"),
 		168 => translate("polls-duration-1-week"),
+		336 => translate("polls-duration-2-weeks"),
 		_ => translate_args("polls-duration-hours", &[("hours", &hours.to_string())]),
+	}
+}
+
+/// Modal showing who voted for a poll answer (`GET /channels/{c}/polls/{m}/answers/{a}`).
+pub fn voters_modal(
+	ctx: &egui::Context,
+	state: &mut State,
+	avatars: &mut Avatars,
+	commands: &mut Vec<client_core::Command>,
+) {
+	let Some(voters) = state.polls.voters.as_ref() else {
+		return;
+	};
+	let message_id = voters.message;
+	let answer_id = voters.answer;
+	let loading = voters.loading;
+	let exhausted = voters.exhausted;
+	let error = voters.error;
+	let users = voters.users.clone();
+	let answer_label = state
+		.timeline
+		.iter()
+		.find(|m| m.id == message_id)
+		.and_then(|m| m.poll.as_ref())
+		.and_then(|p| p.answers.iter().find(|a| a.id == answer_id))
+		.map(|a| a.media.text.clone())
+		.unwrap_or_default();
+	let last_id = users.last().map(|u| u.id);
+	let mut close = false;
+	let mut load_more = false;
+	let res = dialog::Dialog::new(
+		("poll-voters", message_id, answer_id),
+		translate("polls-voters-title"),
+	)
+	.subtitle(answer_label)
+	.width(400.0)
+	.show(ctx, |d| {
+		d.scroll(320.0, |ui| {
+			if let Some(err) = error {
+				dialog::notice(ui, dialog::Level::Error, err);
+			}
+			if users.is_empty() && loading {
+				ui.label(translate("polls-voters-loading"));
+			} else if users.is_empty() {
+				ui.weak(translate("polls-voters-empty"));
+			} else {
+				for user in &users {
+					ui.horizontal(|ui| {
+						avatars.show_plain(ui, user, 28.0, state.demo);
+						ui.label(user.name.as_str());
+					});
+					ui.add_space(4.0);
+				}
+			}
+		});
+		d.footer(|ui| {
+			if !exhausted && last_id.is_some() {
+				ui.add_enabled_ui(!loading, |ui| {
+					if dialog::action(ui, "polls-voters-load-more", dialog::Action::Neutral)
+						.clicked()
+					{
+						load_more = true;
+					}
+				});
+			}
+			close = dialog::action(ui, "post-menu-show-dismiss", dialog::Action::Primary).clicked();
+		});
+	});
+	if load_more
+		&& let Some(after) = last_id
+		&& let Some(cmd) = state.request_poll_voters(message_id, answer_id, Some(after))
+	{
+		commands.push(cmd);
+	}
+	if close || res.close {
+		state.close_poll_voters();
 	}
 }
 

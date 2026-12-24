@@ -1519,7 +1519,6 @@ fn permissions(
 					"channel-permissions-add-manage-channels",
 				),
 				(p::MANAGE_ROLES, "server-roles-permissions-manage-roles"),
-				(p::MANAGE_GUILD, "server-roles-permissions-manage-server"),
 				(
 					p::CREATE_GUILD_EXPRESSIONS,
 					"server-roles-permissions-create-expressions",
@@ -1528,11 +1527,29 @@ fn permissions(
 					p::MANAGE_GUILD_EXPRESSIONS,
 					"server-roles-permissions-manage-expressions",
 				),
+				(p::VIEW_AUDIT_LOG, "server-roles-permissions-view-audit-log"),
+				(
+					p::VIEW_GUILD_INSIGHTS,
+					"server-roles-permissions-view-server-insights",
+				),
+				(
+					p::VIEW_CREATOR_MONETIZATION_ANALYTICS,
+					"server-roles-permissions-view-creator-monetization-analytics",
+				),
+				(
+					p::MANAGE_WEBHOOKS,
+					"channel-permissions-add-manage-webhooks",
+				),
+				(p::MANAGE_GUILD, "server-roles-permissions-manage-server"),
 			][..],
 		),
 		(
 			"channel-permissions-add-membership-permissions",
 			&[
+				(
+					p::CREATE_INSTANT_INVITE,
+					"channel-permissions-add-create-invite",
+				),
 				(
 					p::CHANGE_NICKNAME,
 					"server-admin-member-menu-change-nickname",
@@ -1542,6 +1559,7 @@ fn permissions(
 					"server-roles-permissions-manage-nicknames",
 				),
 				(p::KICK_MEMBERS, "server-roles-permissions-kick-members"),
+				(p::BAN_MEMBERS, "server-roles-permissions-ban-members"),
 				(
 					p::MODERATE_MEMBERS,
 					"server-roles-permissions-timeout-members",
@@ -1593,6 +1611,15 @@ fn permissions(
 					p::SEND_TTS_MESSAGES,
 					"channel-permissions-add-send-text-to-speech-messages",
 				),
+				(
+					p::SEND_VOICE_MESSAGES,
+					"channel-permissions-add-send-voice-messages",
+				),
+				(p::SEND_POLLS, "channel-permissions-add-create-polls"),
+				(
+					p::BYPASS_SLOWMODE,
+					"channel-permissions-add-bypass-slowmode",
+				),
 			][..],
 		),
 		(
@@ -1601,10 +1628,54 @@ fn permissions(
 				(p::CONNECT, "channel-permissions-add-connect"),
 				(p::SPEAK, "channel-permissions-add-speak"),
 				(p::STREAM, "channel-permissions-add-video"),
+				(p::USE_SOUNDBOARD, "channel-permissions-add-use-soundboard"),
+				(
+					p::USE_EXTERNAL_SOUNDS,
+					"channel-permissions-add-use-external-sounds",
+				),
 				(p::USE_VAD, "channel-permissions-add-use-voice-activity"),
+				(
+					p::PRIORITY_SPEAKER,
+					"channel-permissions-add-priority-speaker",
+				),
 				(p::MUTE_MEMBERS, "channel-permissions-add-mute-members"),
 				(p::DEAFEN_MEMBERS, "channel-permissions-add-deafen-members"),
 				(p::MOVE_MEMBERS, "channel-permissions-add-move-members"),
+				(
+					p::SET_VOICE_CHANNEL_STATUS,
+					"channel-permissions-add-set-voice-channel-status",
+				),
+			][..],
+		),
+		(
+			"server-roles-permissions-apps",
+			&[
+				(
+					p::USE_APPLICATION_COMMANDS,
+					"channel-permissions-add-use-application-commands",
+				),
+				(
+					p::USE_EMBEDDED_ACTIVITIES,
+					"channel-permissions-add-use-activities",
+				),
+				(
+					p::USE_EXTERNAL_APPS,
+					"channel-permissions-add-use-external-apps",
+				),
+			][..],
+		),
+		(
+			"server-roles-permissions-stage",
+			&[(
+				p::REQUEST_TO_SPEAK,
+				"channel-permissions-add-request-to-speak",
+			)][..],
+		),
+		(
+			"server-roles-permissions-events",
+			&[
+				(p::CREATE_EVENTS, "channel-permissions-add-create-events"),
+				(p::MANAGE_EVENTS, "channel-permissions-add-manage-events"),
 			][..],
 		),
 		(

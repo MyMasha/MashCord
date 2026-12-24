@@ -37,8 +37,20 @@ pub struct Envelope<'a> {
 	presences: Option<&'a RawValue>,
 	#[serde(default, borrow)]
 	merged_presences: Option<&'a RawValue>,
+	#[serde(default, borrow)]
+	user_settings_proto: Option<&'a RawValue>,
 }
 impl<'a> Envelope<'a> {
+	/// Initial account presence and idle timeout decoded from `READY.user_settings_proto`,
+	/// when present and valid. Missing, null or malformed values simply return `None`.
+	pub fn initial_status(&self) -> Option<(model::OwnPresence, Option<u32>)> {
+		let raw = self.user_settings_proto?;
+		let encoded: String = serde_json::from_str(raw.get()).ok()?;
+		let settings = crate::activity_sharing::decode_proto_base64(&encoded).ok()?;
+		let presence = crate::activity_sharing::account_presence(&settings).ok()?;
+		presence.valid().then_some((presence, settings.afk_timeout))
+	}
+
 	/// Each guild's initial `presences`. For a normal account these include non-offline users
 	/// with an open DM, the only bootstrap presence for DM recipients who are not friends
 	/// (unofficial). A malformed guild entry is skipped; presence entries are decoded at use.
@@ -323,6 +335,10 @@ struct Guild<'a> {
 	#[serde(default)]
 	voice_states: Lossy<crate::VoiceStateDto, MAX_ENTRIES, true>,
 	#[serde(default)]
+	stage_instances: Lossy<crate::stage_events::StageInstanceWire, 512, true>,
+	#[serde(default)]
+	guild_scheduled_events: Lossy<crate::stage_events::GuildScheduledEventWire, 256, true>,
+	#[serde(default)]
 	members: Lossy<crate::VoiceMemberDto, MAX_ENTRIES, true>,
 }
 #[derive(Default)]
@@ -397,6 +413,8 @@ impl<'de> Deserialize<'de> for Guilds {
 						threads: guild.threads.items,
 						roles: guild.roles.items,
 						voice_states: guild.voice_states.items,
+						stage_instances: guild.stage_instances.items,
+						guild_scheduled_events: guild.guild_scheduled_events.items,
 						members: guild.members.items,
 					});
 				}
@@ -584,6 +602,8 @@ mod tests {
 						id: Id(index as u64 + 100),
 						guild_id: Some(Id(1)),
 						name: None,
+						topic: None,
+						owner_id: None,
 						kind: 0,
 						icon: None,
 						flags: 1 << 17,
@@ -791,6 +811,44 @@ mod tests {
 			let voice = envelope.voice().unwrap();
 			assert_eq!(voice.updated_members.len(), 1);
 			assert_eq!(voice.updated_channels[0].id, Id(2));
+		}
+	}
+
+	#[test]
+	fn ready_user_settings_proto_decodes_initial_status_and_afk_timeout() {
+		use base64::{Engine as _, engine::general_purpose::STANDARD};
+		let mut status = Vec::new();
+		// status.status (1.1) = "dnd"
+		crate::guild_folders::message(1, &[10, 3, b'd', b'n', b'd'], &mut status);
+		// status.custom_status (2.1) = "Focus"
+		crate::guild_folders::message(2, &[10, 5, b'F', b'o', b'c', b'u', b's'], &mut status);
+		let mut voice = Vec::new();
+		crate::guild_folders::integer_wrapper(6, 900, &mut voice);
+		// versions (1) data_version (3) = 7
+		let mut wire = vec![10, 2, 24, 7];
+		crate::guild_folders::message(5, &voice, &mut wire);
+		crate::guild_folders::message(11, &status, &mut wire);
+		let mut payload = fixture();
+		payload["user_settings_proto"] = json!(STANDARD.encode(&wire));
+		let bytes = serde_json::to_vec(&payload).unwrap();
+		let (presence, timeout) = decode(&bytes).unwrap().initial_status().unwrap();
+		assert_eq!(presence.status, model::PresenceStatus::DoNotDisturb);
+		assert_eq!(presence.custom_status, "Focus");
+		assert_eq!(timeout, Some(900));
+
+		// Missing, null, wrong type, or invalid base64 stay non-fatal.
+		for invalid in [
+			None,
+			Some(json!(null)),
+			Some(json!(123)),
+			Some(json!("!!!")),
+		] {
+			let mut payload = fixture();
+			if let Some(value) = invalid {
+				payload["user_settings_proto"] = value;
+			}
+			let bytes = serde_json::to_vec(&payload).unwrap();
+			assert!(decode(&bytes).unwrap().initial_status().is_none());
 		}
 	}
 }

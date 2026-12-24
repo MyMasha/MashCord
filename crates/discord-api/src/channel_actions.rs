@@ -1,7 +1,7 @@
 //! Documented channel administration routes and isolated unofficial user settings writes.
 use crate::{DiscordApi, Failure};
 use client_core::channel_actions::{
-	Action, Edit, ForumEdit, Mute, Outcome, PostDetails, REQUIRE_TAG, VoiceEdit,
+	Action, Edit, ForumEdit, InviteAction, Mute, Outcome, PostDetails, REQUIRE_TAG, VoiceEdit,
 };
 use model::{Id, permissions};
 use serde::Deserialize;
@@ -355,8 +355,13 @@ fn forum_body(body: &mut Value, before: &ForumEdit, after: &ForumEdit) {
 		body["default_auto_archive_duration"] = after.hide_after.into();
 	}
 }
-/// Documented voice channel settings (`type == 2`), falling back to Discord defaults when omitted.
-fn voice_from_value(value: &Value) -> Result<VoiceEdit, Failure> {
+/// Documented voice/stage channel settings (`type == 2 | 13`), falling back to Discord defaults when omitted.
+fn voice_from_value(value: &Value, kind: u64) -> Result<VoiceEdit, Failure> {
+	let max_limit = if kind == 13 {
+		model::voice_channel::MAX_STAGE_USER_LIMIT
+	} else {
+		model::voice_channel::MAX_USER_LIMIT
+	};
 	let bitrate = match value.get("bitrate") {
 		None | Some(Value::Null) => model::voice_channel::DEFAULT_BITRATE_BPS,
 		Some(v) => v
@@ -373,7 +378,7 @@ fn voice_from_value(value: &Value) -> Result<VoiceEdit, Failure> {
 		Some(v) => v
 			.as_u64()
 			.and_then(|n| u16::try_from(n).ok())
-			.filter(|n| *n <= model::voice_channel::MAX_USER_LIMIT)
+			.filter(|n| *n <= max_limit)
 			.ok_or(Failure::Protocol)?,
 	};
 	let rtc_region = match value.get("rtc_region") {
@@ -390,15 +395,22 @@ fn voice_from_value(value: &Value) -> Result<VoiceEdit, Failure> {
 			.and_then(model::voice_channel::VideoQualityMode::from_wire)
 			.ok_or(Failure::Protocol)?,
 	};
+	let voice_status = match value.get("status") {
+		None | Some(Value::Null) => None,
+		Some(Value::String(s)) if s.trim().is_empty() => None,
+		Some(Value::String(s)) if model::voice_channel::valid_voice_status(s) => Some(s.clone()),
+		_ => None,
+	};
 	Ok(VoiceEdit {
 		bitrate,
 		user_limit,
 		rtc_region,
 		video_quality_mode,
+		voice_status,
 	})
 }
-/// The changed voice channel fields of one edit, as a documented channel PATCH body.
-fn voice_body(body: &mut Value, before: &VoiceEdit, after: &VoiceEdit) {
+/// The changed voice/stage channel fields of one edit, as a documented channel PATCH body.
+fn voice_body(body: &mut Value, before: &VoiceEdit, after: &VoiceEdit, stage: bool) {
 	if before.bitrate != after.bitrate {
 		body["bitrate"] = after.bitrate.into();
 	}
@@ -408,22 +420,34 @@ fn voice_body(body: &mut Value, before: &VoiceEdit, after: &VoiceEdit) {
 	if before.rtc_region != after.rtc_region {
 		body["rtc_region"] = after.rtc_region.as_deref().map_or(Value::Null, Into::into);
 	}
-	if before.video_quality_mode != after.video_quality_mode {
+	if !stage && before.video_quality_mode != after.video_quality_mode {
 		body["video_quality_mode"] = after.video_quality_mode.wire().into();
 	}
 }
 fn edit_from_value(value: &Value) -> Result<Edit, Failure> {
+	let kind_raw = value["type"].as_u64();
+	let kind = kind_raw.and_then(|n| u8::try_from(n).ok());
+	let default_auto_archive_duration = if matches!(kind_raw, Some(0 | 5)) {
+		value
+			.get("default_auto_archive_duration")
+			.and_then(Value::as_u64)
+			.and_then(|n| u32::try_from(n).ok())
+			.filter(|n| client_core::channel_actions::HIDE_AFTER.contains(n))
+	} else {
+		None
+	};
 	let edit = Edit {
-		forum: if matches!(value["type"].as_u64(), Some(15 | 16)) {
+		forum: if matches!(kind_raw, Some(15 | 16)) {
 			Some(Box::new(forum_from_value(value)?))
 		} else {
 			None
 		},
-		voice: if value["type"].as_u64() == Some(2) {
-			Some(Box::new(voice_from_value(value)?))
-		} else {
-			None
+		voice: match kind_raw {
+			Some(k @ (2 | 13)) => Some(Box::new(voice_from_value(value, k)?)),
+			_ => None,
 		},
+		kind,
+		default_auto_archive_duration,
 		overwrites: overwrites_from_value(value)?.ok_or(Failure::Protocol)?,
 		name: value["name"].as_str().ok_or(Failure::Protocol)?.to_owned(),
 		topic: match value.get("topic") {
@@ -545,6 +569,22 @@ impl DiscordApi {
 				Err(Failure::Ambiguous)
 			};
 		}
+		if let Action::SetVoiceStatus { status } = action {
+			let bytes = self
+				.request_limited(
+					Method::PUT,
+					&format!("/channels/{channel}/voice-status"),
+					Some(json!({"status": status.as_deref()})),
+					4096,
+				)
+				.await
+				.map_err(crate::write_failure)?;
+			return if bytes.is_empty() {
+				Ok(Outcome::VoiceStatus(status.clone()))
+			} else {
+				Err(Failure::Ambiguous)
+			};
+		}
 		let path = format!("/channels/{channel}");
 		let bytes = self
 			.request_limited(Method::GET, &path, None, MAX_CHANNEL_BYTES)
@@ -563,6 +603,9 @@ impl DiscordApi {
 				| Action::PostPin(_)
 				| Action::PostMute(_)
 				| Action::PostNotifications(_)
+				| Action::EditThread(_)
+				| Action::ThreadMemberAdd { .. }
+				| Action::ThreadMemberRemove { .. }
 		) || (matches!(action, Action::Delete)
 			&& matches!(source["type"].as_u64(), Some(10..=12)))
 		{
@@ -571,8 +614,19 @@ impl DiscordApi {
 		// Validate full overwrite metadata before copying it to a creation request.
 		let dto = validated_channel_dto(&source, guild, Some(channel))?;
 		let initial_outcome = channel_outcome(&source, dto, guild)?;
-		if let Action::CreateThread { name, message } = action {
+		if let Action::CreateThread {
+			name,
+			message,
+			private,
+			invitable,
+			auto_archive_duration,
+			starter_content,
+		} = action
+		{
 			if !matches!(source["type"].as_u64(), Some(0 | 5)) {
+				return Err(Failure::Protocol);
+			}
+			if *private && (message.is_some() || source["type"].as_u64() != Some(0)) {
 				return Err(Failure::Protocol);
 			}
 			// Documented thread creation: from one message, or standalone in the channel.
@@ -580,9 +634,15 @@ impl DiscordApi {
 				Some(message) => format!("/channels/{channel}/messages/{message}/threads"),
 				None => format!("/channels/{channel}/threads"),
 			};
-			let mut body = json!({"name": name, "auto_archive_duration": 4320});
+			let mut body = json!({
+				"name": name,
+				"auto_archive_duration": auto_archive_duration,
+			});
 			if message.is_none() {
-				body["type"] = json!(11);
+				body["type"] = json!(if *private { 12 } else { 11 });
+				if *private {
+					body["invitable"] = json!(invitable);
+				}
 			}
 			let response = self
 				.request_limited(Method::POST, &path, Some(body), MAX_CHANNEL_BYTES)
@@ -620,27 +680,117 @@ impl DiscordApi {
 				}
 				Err(failure) => return Err(crate::write_failure(failure)),
 			};
-			return created_thread_result(&bytes, guild, channel).map_err(|_| Failure::Ambiguous);
+			let outcome =
+				created_thread_result(&bytes, guild, channel).map_err(|_| Failure::Ambiguous)?;
+			if let (
+				Some(content),
+				Outcome::Channel {
+					channel: created, ..
+				},
+			) = (starter_content.as_deref(), &outcome)
+				&& !content.trim().is_empty()
+			{
+				let nonce = client_core::fingerprint::nonce(
+					SystemTime::now()
+						.duration_since(UNIX_EPOCH)
+						.unwrap_or_default()
+						.as_millis(),
+					created.id.0,
+				);
+				let _ = self
+					.send_message(created.id, content, &nonce, None, None, None)
+					.await;
+			}
+			return Ok(outcome);
 		}
 		let (method, path, body) = match action {
 			Action::Reference => unreachable!("handled before channel settings validation"),
 			Action::Load => {
 				return edit_from_value(&source).map(Outcome::Details);
 			}
+			Action::SyncPermissions => {
+				if source["type"].as_u64() == Some(4) {
+					return Err(Failure::Protocol);
+				}
+				let parent_id = optional_id(&source["parent_id"])?.ok_or(Failure::Protocol)?;
+				let parent_bytes = self
+					.request_limited(
+						Method::GET,
+						&format!("/channels/{parent_id}"),
+						None,
+						MAX_CHANNEL_BYTES,
+					)
+					.await?;
+				let parent_val = decode_value(&parent_bytes)?;
+				validated_channel_dto(&parent_val, guild, Some(parent_id))?;
+				if parent_val["type"].as_u64() != Some(4) {
+					return Err(Failure::Protocol);
+				}
+				let expected_overwrites =
+					overwrites_from_value(&parent_val)?.ok_or(Failure::Protocol)?;
+				let write_bytes = self
+					.request_limited(
+						Method::PATCH,
+						&path,
+						Some(json!({"permission_overwrites": parent_val["permission_overwrites"]})),
+						MAX_CHANNEL_BYTES,
+					)
+					.await
+					.map_err(crate::write_failure)?;
+				let outcome = channel_result(&write_bytes, guild, Some(channel))
+					.map_err(|_| Failure::Ambiguous)?;
+				let confirmed = match &outcome {
+					Outcome::Channel { permissions, .. } => permissions
+						.as_ref()
+						.and_then(|p| p.overwrites.as_ref())
+						.is_some_and(|rows| {
+							rows.len() == expected_overwrites.len()
+								&& expected_overwrites.iter().all(|row| rows.contains(row))
+						}),
+					_ => false,
+				};
+				if !confirmed {
+					return Err(Failure::Ambiguous);
+				}
+				return Ok(outcome);
+			}
 			Action::Edit { before, after } => {
 				let current = edit_from_value(&source)?;
 				let mut body = json!({});
-				let forum = matches!(source["type"].as_u64(), Some(15 | 16));
-				// Forum post guidelines allow 4096 characters; a text channel topic 1024.
+				let kind_raw = source["type"].as_u64();
+				let forum = matches!(kind_raw, Some(15 | 16));
+				let text_or_news = matches!(kind_raw, Some(0 | 5));
+				let voice_or_stage = matches!(kind_raw, Some(2 | 13));
+				let stage = kind_raw == Some(13);
+				// Forum post guidelines allow 4096 characters; text/announcement/stage topics 1024.
 				if before.topic != after.topic
-					&& after.topic.chars().count() > if forum { 4096 } else { 1024 }
+					&& (!matches!(kind_raw, Some(0 | 5 | 13 | 15 | 16))
+						|| after.topic.chars().count() > if forum { 4096 } else { 1024 })
 				{
 					return Err(Failure::Protocol);
 				}
-				if !matches!(source["type"].as_u64(), Some(0 | 5 | 15 | 16))
-					&& (before.topic != after.topic
-						|| before.slowmode != after.slowmode
-						|| before.nsfw != after.nsfw)
+				if (before.slowmode != after.slowmode || before.nsfw != after.nsfw)
+					&& !matches!(kind_raw, Some(0 | 2 | 5 | 13 | 15 | 16))
+				{
+					return Err(Failure::Protocol);
+				}
+				let kind_changed =
+					before.kind.is_some() && after.kind.is_some() && before.kind != after.kind;
+				if kind_changed
+					&& !(text_or_news
+						&& matches!(
+							(before.kind, after.kind),
+							(Some(0), Some(5)) | (Some(5), Some(0))
+						)) {
+					return Err(Failure::Protocol);
+				}
+				let archive_changed =
+					before.default_auto_archive_duration != after.default_auto_archive_duration;
+				if archive_changed
+					&& !(text_or_news
+						&& after
+							.default_auto_archive_duration
+							.is_some_and(|d| client_core::channel_actions::HIDE_AFTER.contains(&d)))
 				{
 					return Err(Failure::Protocol);
 				}
@@ -650,20 +800,47 @@ impl DiscordApi {
 				if forum_changed && !forum {
 					return Err(Failure::Protocol);
 				}
-				let voice = source["type"].as_u64() == Some(2);
 				let voice_changed =
 					before.voice.is_some() && after.voice.is_some() && before.voice != after.voice;
-				if voice_changed && !voice {
-					return Err(Failure::Protocol);
+				if voice_changed {
+					let Some(kind_u8) = kind_raw.and_then(|k| u8::try_from(k).ok()) else {
+						return Err(Failure::Protocol);
+					};
+					let (Some(bv), Some(av)) = (&before.voice, &after.voice) else {
+						return Err(Failure::Protocol);
+					};
+					if !voice_or_stage
+						|| !av.valid_for_kind(kind_u8)
+						|| (stage && bv.video_quality_mode != av.video_quality_mode)
+					{
+						return Err(Failure::Protocol);
+					}
 				}
+				let voice_fields_stale = if voice_changed {
+					match (&current.voice, &before.voice) {
+						(Some(cv), Some(bv)) => {
+							cv.bitrate != bv.bitrate
+								|| cv.user_limit != bv.user_limit
+								|| cv.rtc_region != bv.rtc_region
+								|| (!stage && cv.video_quality_mode != bv.video_quality_mode)
+						}
+						_ => true,
+					}
+				} else {
+					false
+				};
 				if (before.overwrites != after.overwrites
 					&& current.overwrites != before.overwrites)
 					|| (before.name != after.name && current.name != before.name)
 					|| (before.topic != after.topic && current.topic != before.topic)
 					|| (before.slowmode != after.slowmode && current.slowmode != before.slowmode)
 					|| (before.nsfw != after.nsfw && current.nsfw != before.nsfw)
+					|| (kind_changed && current.kind != before.kind)
+					|| (archive_changed
+						&& current.default_auto_archive_duration
+							!= before.default_auto_archive_duration)
 					|| (forum_changed && current.forum != before.forum)
-					|| (voice_changed && current.voice != before.voice)
+					|| voice_fields_stale
 				{
 					return Err(Failure::ProtocolAt(
 						"Channel settings changed; reopen the editor before saving",
@@ -686,6 +863,12 @@ impl DiscordApi {
 				if before.nsfw != after.nsfw {
 					body["nsfw"] = after.nsfw.into();
 				}
+				if kind_changed && let Some(new_kind) = after.kind {
+					body["type"] = new_kind.into();
+				}
+				if archive_changed && let Some(duration) = after.default_auto_archive_duration {
+					body["default_auto_archive_duration"] = duration.into();
+				}
 				if let (Some(before), Some(after)) = (&before.forum, &after.forum)
 					&& forum_changed
 				{
@@ -694,7 +877,7 @@ impl DiscordApi {
 				if let (Some(before), Some(after)) = (&before.voice, &after.voice)
 					&& voice_changed
 				{
-					voice_body(&mut body, before, after);
+					voice_body(&mut body, before, after, stage);
 				}
 				if body.as_object().is_some_and(|o| o.is_empty()) {
 					return Ok(initial_outcome);
@@ -707,14 +890,31 @@ impl DiscordApi {
 				format!("/guilds/{guild}/channels"),
 				Some(duplicate_body(&source, name)?),
 			),
-			Action::Create { name, kind } => {
+			Action::Create {
+				name,
+				kind,
+				overwrites,
+			} => {
 				let parent = if source["type"] == 4 {
 					json!(channel.to_string())
 				} else {
 					source["parent_id"].clone()
 				};
 				let mut body = json!({"name":name,"type":kind.wire_kind(),"parent_id":parent});
-				if !parent.is_null() {
+				if let Some(rows) = overwrites {
+					body["permission_overwrites"] = Value::Array(
+						rows.iter()
+							.map(|row| {
+								json!({
+									"id": row.id.to_string(),
+									"type": row.kind,
+									"allow": row.allow.to_string(),
+									"deny": row.deny.to_string(),
+								})
+							})
+							.collect(),
+					);
+				} else if !parent.is_null() {
 					let parent_id = Id::deserialize(&parent).map_err(|_| Failure::Protocol)?;
 					let fetched;
 					let category = if parent_id == channel {
@@ -858,6 +1058,73 @@ impl DiscordApi {
 				(Method::PATCH, path.clone(), Some(json!({"locked":locked})))
 			}
 			Action::PostRename(name) => (Method::PATCH, path.clone(), Some(json!({"name":name}))),
+			Action::EditThread(edit) => {
+				if !edit.valid() {
+					return Err(Failure::Protocol);
+				}
+				let mut payload = serde_json::Map::new();
+				if let Some(name) = &edit.name {
+					payload.insert("name".into(), json!(name));
+				}
+				if let Some(duration) = edit.auto_archive_duration {
+					payload.insert("auto_archive_duration".into(), json!(duration));
+				}
+				if let Some(slowmode) = edit.rate_limit_per_user {
+					payload.insert("rate_limit_per_user".into(), json!(slowmode));
+				}
+				if let Some(tags) = &edit.applied_tags {
+					let wire_tags: Vec<String> = tags.iter().map(Id::to_string).collect();
+					payload.insert("applied_tags".into(), json!(wire_tags));
+				}
+				if let Some(invitable) = edit.invitable {
+					payload.insert("invitable".into(), json!(invitable));
+				}
+				if let Some(archived) = edit.archived {
+					payload.insert("archived".into(), json!(archived));
+				}
+				if let Some(locked) = edit.locked {
+					payload.insert("locked".into(), json!(locked));
+				}
+				(Method::PATCH, path.clone(), Some(Value::Object(payload)))
+			}
+			Action::ThreadMemberAdd { user } => {
+				let bytes = self
+					.request_limited(
+						Method::PUT,
+						&format!("{path}/thread-members/{user}"),
+						None,
+						4096,
+					)
+					.await
+					.map_err(crate::write_failure)?;
+				return if bytes.is_empty() {
+					Ok(Outcome::ThreadMemberChanged {
+						user: *user,
+						added: true,
+					})
+				} else {
+					Err(Failure::Ambiguous)
+				};
+			}
+			Action::ThreadMemberRemove { user } => {
+				let bytes = self
+					.request_limited(
+						Method::DELETE,
+						&format!("{path}/thread-members/{user}"),
+						None,
+						4096,
+					)
+					.await
+					.map_err(crate::write_failure)?;
+				return if bytes.is_empty() {
+					Ok(Outcome::ThreadMemberChanged {
+						user: *user,
+						added: false,
+					})
+				} else {
+					Err(Failure::Ambiguous)
+				};
+			}
 			Action::PostPin(pinned) => {
 				let flags = source
 					.get("flags")
@@ -1030,6 +1297,99 @@ impl DiscordApi {
 			level: row.message_notifications,
 			mute_until: row.mute_config.as_ref().and_then(|m| m.until()),
 		})
+	}
+	async fn fetch_channel_invites(
+		&self,
+		guild: Id,
+		channel: Id,
+	) -> Result<Vec<model::server_invites::Invite>, Failure> {
+		let bytes = self
+			.request_limited(
+				Method::GET,
+				&format!("/channels/{channel}/invites"),
+				None,
+				discord_protocol::server_invites::MAX_WIRE,
+			)
+			.await?;
+		discord_protocol::server_invites::channel_invites(&bytes, guild, channel).map_err(|_| {
+			Failure::ProtocolAt("Channel invites exceeded safe bounds or returned unexpected data")
+		})
+	}
+	pub(super) async fn channel_invites(
+		&self,
+		guild: Id,
+		channel: Id,
+		action: &InviteAction,
+	) -> Result<Vec<model::server_invites::Invite>, Failure> {
+		if guild.0 == 0 || channel.0 == 0 || !action.valid() {
+			return Err(Failure::Protocol);
+		}
+		match action {
+			InviteAction::Load => self.fetch_channel_invites(guild, channel).await,
+			InviteAction::Create(options) => {
+				let bytes = self
+					.request_limited(
+						Method::POST,
+						&format!("/channels/{channel}/invites"),
+						Some(json!({
+							"max_age": options.max_age,
+							"max_uses": options.max_uses,
+							"temporary": options.temporary,
+							"unique": true,
+						})),
+						MAX_CHANNEL_BYTES,
+					)
+					.await
+					.map_err(crate::write_failure)?;
+				let code = discord_protocol::invites::created_code(
+					&bytes,
+					guild,
+					channel,
+					options.max_age,
+					options.max_uses,
+					options.temporary,
+				)
+				.map_err(|_| Failure::Ambiguous)?;
+				match self.fetch_channel_invites(guild, channel).await {
+					Ok(items) => Ok(items),
+					// A member with CREATE_INSTANT_INVITE but without MANAGE_CHANNELS cannot GET /invites.
+					Err(Failure::Forbidden) => Ok(vec![model::server_invites::Invite {
+						code,
+						inviter: None,
+						channel: Some(channel),
+						channel_name: None,
+						uses: Some(0),
+						max_uses: Some(u64::from(options.max_uses)),
+						max_age: Some(u64::from(options.max_age)),
+						created_at: None,
+						expires_at: None,
+						temporary: Some(options.temporary),
+						roles: None,
+					}]),
+					Err(failure) => Err(crate::reconcile_failure(failure)),
+				}
+			}
+			InviteAction::Revoke { code } => {
+				let latest = self.fetch_channel_invites(guild, channel).await?;
+				if !latest.iter().any(|invite| invite.code == *code) {
+					return Ok(latest);
+				}
+				let bytes = self
+					.request_limited(Method::DELETE, &format!("/invites/{code}"), None, 64 * 1024)
+					.await
+					.map_err(crate::write_failure)?;
+				discord_protocol::server_invites::revoked(&bytes, guild, code)
+					.map_err(|_| Failure::Ambiguous)?;
+				let refreshed = self
+					.fetch_channel_invites(guild, channel)
+					.await
+					.map_err(crate::reconcile_failure)?;
+				if refreshed.iter().any(|invite| invite.code == *code) {
+					return Err(Failure::Ambiguous);
+				}
+				Ok(refreshed)
+			}
+		}
 	}
 }
 #[cfg(test)]
@@ -1208,6 +1568,7 @@ mod tests {
 					let create = Action::Create {
 						name: "new".into(),
 						kind,
+						overwrites: None,
 					};
 					let anchor = if direct_category { Id(4) } else { Id(3) };
 					let (result, ()) =
@@ -1248,8 +1609,7 @@ mod tests {
 				slowmode: 30,
 				nsfw: true,
 				overwrites: edit_from_value(&source()).unwrap().overwrites,
-				forum: None,
-				voice: None,
+				..Edit::default()
 			},
 			after: Edit {
 				name: "rename".into(),
@@ -1257,8 +1617,7 @@ mod tests {
 				slowmode: 30,
 				nsfw: true,
 				overwrites: edit_from_value(&source()).unwrap().overwrites,
-				forum: None,
-				voice: None,
+				..Edit::default()
 			},
 		};
 		let (result, ()) = tokio::join!(api.channel_action(Id(2), Id(3), &edit), server);
@@ -1432,6 +1791,10 @@ mod tests {
 		let action = Action::CreateThread {
 			name: "My Thread".into(),
 			message: Some(Id(42)),
+			private: false,
+			invitable: true,
+			auto_archive_duration: 4320,
+			starter_content: None,
 		};
 		let (result, ()) = tokio::join!(api.channel_action(Id(2), Id(3), &action), server);
 		let Outcome::Channel { channel, .. } = result.unwrap() else {
@@ -1467,6 +1830,10 @@ mod tests {
 		let action = Action::CreateThread {
 			name: "My Thread".into(),
 			message: Some(Id(42)),
+			private: false,
+			invitable: true,
+			auto_archive_duration: 4320,
+			starter_content: None,
 		};
 		let (result, ()) = tokio::join!(api.channel_action(Id(2), Id(3), &action), server);
 		assert!(matches!(
@@ -1510,6 +1877,10 @@ mod tests {
 		let action = Action::CreateThread {
 			name: "My Thread".into(),
 			message: Some(Id(42)),
+			private: false,
+			invitable: true,
+			auto_archive_duration: 4320,
+			starter_content: None,
 		};
 		let (result, ()) = tokio::join!(api.channel_action(Id(2), Id(3), &action), server);
 		assert!(matches!(
@@ -1646,5 +2017,521 @@ mod tests {
 		let mut bad_region = voice_source;
 		bad_region["rtc_region"] = "BAD REGION!".into();
 		assert!(edit_from_value(&bad_region).is_err());
+	}
+
+	#[tokio::test]
+	async fn wave3a_voice_slowmode_nsfw_status_stage_text_sync_private_create_and_invites() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_CHANNEL_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+
+		// 1) Voice channel (type 2): slowmode + NSFW PATCH must succeed (regression guard against old rejection).
+		let voice_src = json!({
+			"id": "5",
+			"guild_id": "2",
+			"name": "Lounge",
+			"type": 2,
+			"rate_limit_per_user": 0,
+			"nsfw": false,
+			"bitrate": 64000,
+			"user_limit": 0,
+			"rtc_region": null,
+			"video_quality_mode": 1,
+			"permission_overwrites": []
+		});
+		let before_voice = edit_from_value(&voice_src).unwrap();
+		let mut after_voice = before_voice.clone();
+		after_voice.slowmode = 15;
+		after_voice.nsfw = true;
+		let mut updated_voice = voice_src.clone();
+		updated_voice["rate_limit_per_user"] = 15.into();
+		updated_voice["nsfw"] = true.into();
+		let server = async {
+			reply(
+				&listener,
+				"GET /channels/5 HTTP/1.1",
+				200,
+				voice_src.clone(),
+			)
+			.await;
+			let body = reply(
+				&listener,
+				"PATCH /channels/5 HTTP/1.1",
+				200,
+				updated_voice.clone(),
+			)
+			.await;
+			assert_eq!(body, json!({"rate_limit_per_user": 15, "nsfw": true}));
+		};
+		let edit = Action::Edit {
+			before: before_voice,
+			after: after_voice,
+		};
+		let (res, ()) = tokio::join!(api.channel_action(Id(2), Id(5), &edit), server);
+		assert!(matches!(res, Ok(Outcome::Channel { .. })));
+
+		// 2) Voice channel status: PUT /channels/5/voice-status set & clear.
+		for status in [Some("Playing ranked".to_owned()), None] {
+			let expected_body = json!({"status": status.as_deref()});
+			let server = async {
+				let body = reply(
+					&listener,
+					"PUT /channels/5/voice-status HTTP/1.1",
+					204,
+					Value::Null,
+				)
+				.await;
+				assert_eq!(body, expected_body);
+			};
+			let action = Action::SetVoiceStatus {
+				status: status.clone(),
+			};
+			let (res, ()) = tokio::join!(api.channel_action(Id(2), Id(5), &action), server);
+			assert!(matches!(res, Ok(Outcome::VoiceStatus(got)) if got == status));
+		}
+
+		// 3) Stage channel (type 13): topic, bitrate, user_limit (> 99 up to 10_000), rtc_region.
+		let stage_src = json!({
+			"id": "6",
+			"guild_id": "2",
+			"name": "Town Hall",
+			"type": 13,
+			"topic": "Weekly Q&A",
+			"bitrate": 64000,
+			"user_limit": 100,
+			"rtc_region": null,
+			"permission_overwrites": []
+		});
+		let before_stage = edit_from_value(&stage_src).unwrap();
+		let mut after_stage = before_stage.clone();
+		after_stage.topic = "Release AMA".into();
+		{
+			let v = after_stage.voice.as_deref_mut().unwrap();
+			v.bitrate = 96_000;
+			v.user_limit = 500;
+			v.rtc_region = Some("us-east".into());
+		}
+		let mut updated_stage = stage_src.clone();
+		updated_stage["topic"] = "Release AMA".into();
+		updated_stage["bitrate"] = 96_000.into();
+		updated_stage["user_limit"] = 500.into();
+		updated_stage["rtc_region"] = "us-east".into();
+		let server = async {
+			reply(
+				&listener,
+				"GET /channels/6 HTTP/1.1",
+				200,
+				stage_src.clone(),
+			)
+			.await;
+			let body = reply(
+				&listener,
+				"PATCH /channels/6 HTTP/1.1",
+				200,
+				updated_stage.clone(),
+			)
+			.await;
+			assert_eq!(
+				body,
+				json!({
+					"topic": "Release AMA",
+					"bitrate": 96000,
+					"user_limit": 500,
+					"rtc_region": "us-east"
+				})
+			);
+		};
+		let stage_edit = Action::Edit {
+			before: before_stage,
+			after: after_stage,
+		};
+		let (res, ()) = tokio::join!(api.channel_action(Id(2), Id(6), &stage_edit), server);
+		assert!(matches!(res, Ok(Outcome::Channel { channel, .. }) if channel.kind == 13));
+
+		// 4) Text channel overview: default_auto_archive_duration + Text (0) -> Announcement (5) conversion.
+		let mut text_src = source();
+		text_src["default_auto_archive_duration"] = 1440.into();
+		let before_text = edit_from_value(&text_src).unwrap();
+		assert_eq!(before_text.kind, Some(0));
+		assert_eq!(before_text.default_auto_archive_duration, Some(1440));
+		let mut after_text = before_text.clone();
+		after_text.kind = Some(5);
+		after_text.default_auto_archive_duration = Some(10080);
+		let mut updated_text = text_src.clone();
+		updated_text["type"] = 5.into();
+		updated_text["default_auto_archive_duration"] = 10080.into();
+		let server = async {
+			reply(&listener, "GET /channels/3 HTTP/1.1", 200, text_src.clone()).await;
+			let body = reply(
+				&listener,
+				"PATCH /channels/3 HTTP/1.1",
+				200,
+				updated_text.clone(),
+			)
+			.await;
+			assert_eq!(
+				body,
+				json!({"type": 5, "default_auto_archive_duration": 10080})
+			);
+		};
+		let text_edit = Action::Edit {
+			before: before_text,
+			after: after_text,
+		};
+		let (res, ()) = tokio::join!(api.channel_action(Id(2), Id(3), &text_edit), server);
+		assert!(matches!(res, Ok(Outcome::Channel { channel, .. }) if channel.kind == 5));
+
+		// 5) SyncPermissions: copies category 4 permission_overwrites to child channel 3.
+		let mut cat = source();
+		cat["id"] = "4".into();
+		cat["type"] = 4.into();
+		cat["permission_overwrites"] = json!([{"id":"2","type":0,"allow":"0","deny":"2048"}]);
+		let mut synced = source();
+		synced["permission_overwrites"] = cat["permission_overwrites"].clone();
+		let server = async {
+			reply(&listener, "GET /channels/3 HTTP/1.1", 200, source()).await;
+			reply(&listener, "GET /channels/4 HTTP/1.1", 200, cat.clone()).await;
+			let body = reply(&listener, "PATCH /channels/3 HTTP/1.1", 200, synced.clone()).await;
+			assert_eq!(
+				body,
+				json!({"permission_overwrites": cat["permission_overwrites"]})
+			);
+		};
+		let (res, ()) = tokio::join!(
+			api.channel_action(Id(2), Id(3), &Action::SyncPermissions),
+			server
+		);
+		assert!(
+			matches!(res, Ok(Outcome::Channel { permissions: Some(p), .. }) if p.overwrites.as_ref().is_some_and(|rows| rows.len() == 1 && rows[0].deny == 2048))
+		);
+
+		// 6) Channel creation: Stage (13), Media (16), and Private channel explicit overwrites.
+		let private_overwrites = vec![
+			permissions::Overwrite {
+				id: Id(2),
+				kind: 0,
+				allow: 0,
+				deny: permissions::VIEW_CHANNEL,
+			},
+			permissions::Overwrite {
+				id: Id(55),
+				kind: 1,
+				allow: permissions::VIEW_CHANNEL,
+				deny: 0,
+			},
+		];
+		for (kind, overwrites) in [
+			(CreateKind::Stage, None),
+			(CreateKind::Media, Some(private_overwrites.clone())),
+		] {
+			let server = async {
+				let mut category = source();
+				category["id"] = "4".into();
+				category["type"] = 4.into();
+				reply(&listener, "GET /channels/4 HTTP/1.1", 200, category.clone()).await;
+				let mut resp = source();
+				resp["id"] = "99".into();
+				resp["type"] = kind.wire_kind().into();
+				let body = reply(&listener, "POST /guilds/2/channels HTTP/1.1", 200, resp).await;
+				assert_eq!(body["type"], kind.wire_kind());
+				if overwrites.is_some() {
+					assert_eq!(
+						body["permission_overwrites"],
+						json!([
+							{"id":"2","type":0,"allow":"0","deny":"1024"},
+							{"id":"55","type":1,"allow":"1024","deny":"0"}
+						])
+					);
+				} else {
+					assert_eq!(
+						body["permission_overwrites"],
+						category["permission_overwrites"]
+					);
+				}
+			};
+			let action = Action::Create {
+				name: "room".into(),
+				kind,
+				overwrites: overwrites.clone(),
+			};
+			let (res, ()) = tokio::join!(api.channel_action(Id(2), Id(4), &action), server);
+			assert!(
+				matches!(res, Ok(Outcome::Channel { channel, .. }) if channel.kind == kind.wire_kind())
+			);
+		}
+
+		// 7) Channel invites: GET /channels/3/invites, POST /channels/3/invites, DELETE /invites/{code}.
+		let invite_row = json!({
+			"code": "chanInv1",
+			"guild": {"id": "2"},
+			"channel": {"id": "3", "name": "private"},
+			"uses": 1,
+			"max_uses": 10,
+			"max_age": 3600,
+			"temporary": false
+		});
+		let server = async {
+			reply(
+				&listener,
+				"GET /channels/3/invites HTTP/1.1",
+				200,
+				json!([invite_row.clone()]),
+			)
+			.await;
+		};
+		let (res, ()) = tokio::join!(
+			api.channel_invites(Id(2), Id(3), &InviteAction::Load),
+			server
+		);
+		let invites = res.unwrap();
+		assert_eq!(invites.len(), 1);
+		assert_eq!(invites[0].code, "chanInv1");
+
+		let create_opts = client_core::server_actions::InviteOptions {
+			max_age: 3600,
+			max_uses: 10,
+			temporary: false,
+		};
+		let server = async {
+			let body = reply(
+				&listener,
+				"POST /channels/3/invites HTTP/1.1",
+				200,
+				invite_row.clone(),
+			)
+			.await;
+			assert_eq!(
+				body,
+				json!({"max_age":3600,"max_uses":10,"temporary":false,"unique":true})
+			);
+			reply(
+				&listener,
+				"GET /channels/3/invites HTTP/1.1",
+				200,
+				json!([invite_row.clone()]),
+			)
+			.await;
+		};
+		let create_action = InviteAction::Create(create_opts);
+		let (res, ()) = tokio::join!(api.channel_invites(Id(2), Id(3), &create_action), server);
+		assert_eq!(res.unwrap().len(), 1);
+
+		let server = async {
+			reply(
+				&listener,
+				"GET /channels/3/invites HTTP/1.1",
+				200,
+				json!([invite_row.clone()]),
+			)
+			.await;
+			reply(
+				&listener,
+				"DELETE /invites/chanInv1 HTTP/1.1",
+				200,
+				invite_row.clone(),
+			)
+			.await;
+			reply(
+				&listener,
+				"GET /channels/3/invites HTTP/1.1",
+				200,
+				json!([]),
+			)
+			.await;
+		};
+		let revoke_action = InviteAction::Revoke {
+			code: "chanInv1".into(),
+		};
+		let (res, ()) = tokio::join!(api.channel_invites(Id(2), Id(3), &revoke_action), server);
+		assert!(res.unwrap().is_empty());
+	}
+
+	#[tokio::test]
+	async fn private_thread_edit_and_members_payloads() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_CHANNEL_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+
+		let thread_json = json!({
+			"id": "55",
+			"guild_id": "2",
+			"parent_id": "3",
+			"type": 12,
+			"name": "Private Plan",
+			"thread_metadata": { "archived": false, "locked": false },
+			"member": { "id": "55", "flags": 0, "muted": false }
+		});
+		let server = async {
+			// CreateThread (private, invitable=false, auto_archive=10080, starter_content).
+			reply(&listener, "GET /channels/3 HTTP/1.1", 200, source()).await;
+			let (body, _) = {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut buf = Vec::new();
+				let head_end = loop {
+					let mut chunk = [0u8; 4096];
+					let n = socket.read(&mut chunk).await.unwrap();
+					assert!(n > 0);
+					buf.extend_from_slice(&chunk[..n]);
+					if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+						break end + 4;
+					}
+				};
+				let head = std::str::from_utf8(&buf[..head_end]).unwrap();
+				assert!(head.starts_with("POST /channels/3/threads HTTP/1.1"));
+				let len: usize = head
+					.lines()
+					.find_map(|l| {
+						l.to_ascii_lowercase()
+							.strip_prefix("content-length: ")
+							.and_then(|v| v.parse().ok())
+					})
+					.unwrap_or(0);
+				while buf.len() < head_end + len {
+					let mut chunk = [0u8; 4096];
+					let n = socket.read(&mut chunk).await.unwrap();
+					buf.extend_from_slice(&chunk[..n]);
+				}
+				let body: Value = serde_json::from_slice(&buf[head_end..head_end + len]).unwrap();
+				let payload = thread_json.to_string();
+				socket
+					.write_all(
+						format!(
+							"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+							payload.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+				(body, ())
+			};
+			assert_eq!(body["type"], 12);
+			assert_eq!(body["invitable"], false);
+			assert_eq!(body["auto_archive_duration"], 10080);
+
+			// Starter message POST to created thread.
+			reply(
+				&listener,
+				"POST /channels/55/messages HTTP/1.1",
+				200,
+				json!({"id":"99","channel_id":"55","author":{"id":"1","username":"u"},"content":"Kickoff"}),
+			)
+			.await;
+
+			// EditThread PATCH.
+			reply(
+				&listener,
+				"GET /channels/55 HTTP/1.1",
+				200,
+				thread_json.clone(),
+			)
+			.await;
+			reply(&listener, "GET /channels/3 HTTP/1.1", 200, source()).await;
+			reply(
+				&listener,
+				"PATCH /channels/55 HTTP/1.1",
+				200,
+				thread_json.clone(),
+			)
+			.await;
+			reply(
+				&listener,
+				"GET /channels/55 HTTP/1.1",
+				200,
+				thread_json.clone(),
+			)
+			.await;
+
+			// ThreadMemberAdd PUT & ThreadMemberRemove DELETE.
+			reply(
+				&listener,
+				"GET /channels/55 HTTP/1.1",
+				200,
+				thread_json.clone(),
+			)
+			.await;
+			reply(&listener, "GET /channels/3 HTTP/1.1", 200, source()).await;
+			let (mut s, _) = listener.accept().await.unwrap();
+			let mut b = [0u8; 2048];
+			let n = s.read(&mut b).await.unwrap();
+			assert!(
+				std::str::from_utf8(&b[..n])
+					.unwrap()
+					.starts_with("PUT /channels/55/thread-members/77 HTTP/1.1")
+			);
+			s.write_all(
+				b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			)
+			.await
+			.unwrap();
+
+			reply(&listener, "GET /channels/55 HTTP/1.1", 200, thread_json).await;
+			reply(&listener, "GET /channels/3 HTTP/1.1", 200, source()).await;
+			let (mut s, _) = listener.accept().await.unwrap();
+			let mut b = [0u8; 2048];
+			let n = s.read(&mut b).await.unwrap();
+			assert!(
+				std::str::from_utf8(&b[..n])
+					.unwrap()
+					.starts_with("DELETE /channels/55/thread-members/77 HTTP/1.1")
+			);
+			s.write_all(
+				b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			)
+			.await
+			.unwrap();
+		};
+		let client = async {
+			let create = Action::CreateThread {
+				name: "Private Plan".into(),
+				message: None,
+				private: true,
+				invitable: false,
+				auto_archive_duration: 10080,
+				starter_content: Some("Kickoff".into()),
+			};
+			let Outcome::Channel { channel, .. } =
+				api.channel_action(Id(2), Id(3), &create).await.unwrap()
+			else {
+				panic!("expected created private thread");
+			};
+			assert_eq!(channel.kind, 12);
+
+			let edit = Action::EditThread(client_core::channel_actions::ThreadEdit {
+				auto_archive_duration: Some(1440),
+				rate_limit_per_user: Some(10),
+				applied_tags: Some(vec![Id(5)]),
+				invitable: Some(true),
+				..Default::default()
+			});
+			assert!(matches!(
+				api.channel_action(Id(2), Id(55), &edit).await,
+				Ok(Outcome::Post { .. })
+			));
+
+			assert!(matches!(
+				api.channel_action(Id(2), Id(55), &Action::ThreadMemberAdd { user: Id(77) })
+					.await,
+				Ok(Outcome::ThreadMemberChanged {
+					user: Id(77),
+					added: true
+				})
+			));
+			assert!(matches!(
+				api.channel_action(Id(2), Id(55), &Action::ThreadMemberRemove { user: Id(77) })
+					.await,
+				Ok(Outcome::ThreadMemberChanged {
+					user: Id(77),
+					added: false
+				})
+			));
+		};
+		tokio::join!(client, server);
 	}
 }

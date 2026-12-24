@@ -8,6 +8,10 @@ struct Request {
 	/// The message the thread hangs off, when it was started from one.
 	message: Option<Id>,
 	name: String,
+	private: bool,
+	invitable: bool,
+	auto_archive_duration: u32,
+	starter_content: String,
 	submitted: bool,
 }
 
@@ -50,6 +54,10 @@ impl ThreadCreateUi {
 			channel,
 			message,
 			name: name.chars().take(100).collect(),
+			private: false,
+			invitable: true,
+			auto_archive_duration: 4320,
+			starter_content: String::new(),
 			submitted: false,
 		});
 	}
@@ -63,9 +71,17 @@ impl ThreadCreateUi {
 			return;
 		};
 		let channel = request.channel;
-		if !state.can_create_thread(channel) && !request.submitted {
+		let can_private = request.message.is_none() && state.can_create_private_thread(channel);
+		let can_public = state.can_create_thread(channel);
+		if !can_public && !can_private && !request.submitted {
 			self.request = None;
 			return;
+		}
+		if !can_public && can_private {
+			request.private = true;
+		}
+		if request.message.is_some() || !can_private {
+			request.private = false;
 		}
 		if request.submitted && state.channel_action_succeeded(channel) {
 			// The reducer admitted the new thread; open it like Discord does.
@@ -97,14 +113,14 @@ impl ThreadCreateUi {
 			("create-thread", channel),
 			crate::i18n::translate("thread-create-show-create-thread"),
 		)
-		.subtitle(crate::i18n::translate_if_key(
-			if request.message.is_some() {
-				"thread-create-show-the-selected-message-starts-the-thread-everyone-who-can-see"
-			} else {
-				"thread-create-show-everyone-who-can-see-this-channel-can-see-the-thread"
-			},
-		))
-		.width(420.0)
+		.subtitle(crate::i18n::translate_if_key(if request.private {
+			"thread-create-private-hint"
+		} else if request.message.is_some() {
+			"thread-create-show-the-selected-message-starts-the-thread-everyone-who-can-see"
+		} else {
+			"thread-create-show-everyone-who-can-see-this-channel-can-see-the-thread"
+		}))
+		.width(440.0)
 		.show(ctx, |d| {
 			d.content(|ui| {
 				let label = dialog::label(ui, "thread-create-show-thread-name");
@@ -117,6 +133,59 @@ impl ThreadCreateUi {
 				.labelled_by(label.id);
 				if input.changed() {
 					request.name.shrink_to_fit();
+				}
+				ui.add_space(10.0);
+				let archive_label = dialog::label(ui, "thread-create-auto-archive");
+				let archive_text = |minutes: u32| match minutes {
+					60 => crate::i18n::translate("thread-create-archive-1h"),
+					1440 => crate::i18n::translate("thread-create-archive-24h"),
+					10080 => crate::i18n::translate("thread-create-archive-1w"),
+					_ => crate::i18n::translate("thread-create-archive-3d"),
+				};
+				crate::design::Select::from_id_salt(("thread-archive", channel))
+					.width(ui.available_width())
+					.selected_text(archive_text(request.auto_archive_duration))
+					.show_ui(ui, |ui| {
+						for minutes in client_core::channel_actions::HIDE_AFTER {
+							ui.selectable_value(
+								&mut request.auto_archive_duration,
+								minutes,
+								archive_text(minutes),
+							);
+						}
+					})
+					.response
+					.labelled_by(archive_label.id);
+				if can_private {
+					ui.add_space(10.0);
+					ui.add_enabled(
+						can_public,
+						egui::Checkbox::new(
+							&mut request.private,
+							crate::i18n::translate("thread-create-private"),
+						),
+					);
+					if request.private {
+						ui.checkbox(
+							&mut request.invitable,
+							crate::i18n::translate("thread-create-invitable"),
+						);
+					}
+				}
+				if request.message.is_none() {
+					ui.add_space(10.0);
+					let starter_label = dialog::label(ui, "thread-create-starter-message");
+					let starter = dialog::input(
+						ui,
+						egui::TextEdit::multiline(&mut request.starter_content)
+							.desired_rows(2)
+							.hint_text(crate::i18n::translate("thread-create-starter-hint"))
+							.char_limit(client_core::MAX_CONTENT),
+					)
+					.labelled_by(starter_label.id);
+					if starter.changed() {
+						request.starter_content.shrink_to_fit();
+					}
 				}
 				if let Some(error) = state
 					.channel_action_status(channel)
@@ -134,9 +203,20 @@ impl ThreadCreateUi {
 						if dialog::action(ui, "thread-create-show-create", dialog::Action::Primary)
 							.clicked()
 						{
+							let starter_content = (request.message.is_none()
+								&& !request.starter_content.trim().is_empty())
+							.then(|| request.starter_content.trim().to_owned());
 							let action = Action::CreateThread {
 								name: request.name.trim().to_owned(),
 								message: request.message,
+								private: request.private,
+								invitable: if request.private {
+									request.invitable
+								} else {
+									true
+								},
+								auto_archive_duration: request.auto_archive_duration,
+								starter_content,
 							};
 							if let Some(command) = state.request_channel_action(channel, action) {
 								commands.push(command);

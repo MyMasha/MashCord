@@ -35,6 +35,38 @@ pub const MAX_SATURATION_PERCENT: u8 = 100;
 pub const MAX_CODEBLOCK_THEME_BYTES: usize = 64;
 /// Default codeblock highlight theme name.
 pub const DEFAULT_CODEBLOCK_THEME: &str = "auto";
+/// Maximum number of target user IDs tracked by [`PowerModuleId::VoiceWatcher`].
+pub const MAX_VOICE_WATCHER_TARGETS: usize = 32;
+/// Minimum valid Discord snowflake digit length for Voice Watcher targets.
+pub const MIN_SNOWFLAKE_LEN: usize = 15;
+/// Maximum valid Discord snowflake digit length for Voice Watcher targets.
+pub const MAX_SNOWFLAKE_LEN: usize = 22;
+/// Minimum grouped-leave count required to trigger a Voice Watcher alert.
+pub const MIN_VOICE_WATCHER_LEAVES: u8 = 2;
+/// Default grouped-leave count required to trigger a Voice Watcher alert.
+pub const DEFAULT_VOICE_WATCHER_LEAVES: u8 = 3;
+/// Maximum grouped-leave count required to trigger a Voice Watcher alert.
+pub const MAX_VOICE_WATCHER_LEAVES: u8 = 20;
+/// Minimum rolling detection window in seconds for Voice Watcher.
+pub const MIN_VOICE_WATCHER_WINDOW_SECS: u16 = 1;
+/// Default rolling detection window in seconds for Voice Watcher.
+pub const DEFAULT_VOICE_WATCHER_WINDOW_SECS: u16 = 5;
+/// Maximum rolling detection window in seconds for Voice Watcher.
+pub const MAX_VOICE_WATCHER_WINDOW_SECS: u16 = 30;
+/// Minimum alert cooldown in seconds for Voice Watcher.
+pub const MIN_VOICE_WATCHER_COOLDOWN_SECS: u16 = 1;
+/// Default alert cooldown in seconds for Voice Watcher.
+pub const DEFAULT_VOICE_WATCHER_COOLDOWN_SECS: u16 = 5;
+/// Maximum alert cooldown in seconds for Voice Watcher.
+pub const MAX_VOICE_WATCHER_COOLDOWN_SECS: u16 = 60;
+/// Default target language code for [`PowerModuleId::TranslateInline`].
+pub const DEFAULT_TRANSLATE_TARGET_LANG: &str = "fr";
+/// Maximum byte length of the Translate Inline target language tag.
+pub const MAX_TRANSLATE_LANG_BYTES: usize = 16;
+/// Maximum byte length of a custom Translate Inline HTTPS endpoint URL.
+pub const MAX_TRANSLATE_ENDPOINT_BYTES: usize = 256;
+/// Maximum character length of each [`CustomRpcNativeConfig`] text field.
+pub const MAX_CUSTOM_RPC_FIELD_CHARS: usize = 128;
 /// Hard cap on serialized JSON size in local storage (64 KiB).
 pub const MAX_SERIALIZED_BYTES: usize = 64 * 1024;
 
@@ -1023,6 +1055,102 @@ define_power_modules! {
 		description: "Configure a custom Rich Presence activity natively without external IPC.",
 		default: false,
 	},
+	VoiceWatcher => {
+		key: "voice_watcher",
+		origin: Official,
+		category: Voice,
+		name: "Voice Watcher",
+		description: "Continuously monitor target users' voice channel, capture occupant and joiner IDs, and raise a SPAM DETECTED alert on grouped leaves.",
+		default: false,
+	},
+	FollowUser => {
+		key: "follow_user",
+		origin: Equicord,
+		category: Voice,
+		name: "Follow User",
+		description: "Automatically follow a selected user when they join or switch voice channels.",
+		default: false,
+	},
+	CallTimer => {
+		key: "call_timer",
+		origin: Vencord,
+		category: Voice,
+		name: "Call Timer",
+		description: "Display a live elapsed duration timer for the active voice call.",
+		default: false,
+	},
+	UserVoiceShow => {
+		key: "user_voice_show",
+		origin: Vencord,
+		category: Voice,
+		name: "User Voice Show",
+		description: "Show an inline voice indicator beside users who are currently in a voice channel.",
+		default: false,
+	},
+	VoiceJoinLeaveNotify => {
+		key: "voice_join_leave_notify",
+		origin: Equicord,
+		category: Voice,
+		name: "Voice Join/Leave Notify",
+		description: "Trigger lightweight alerts when users join or leave watched voice channels.",
+		default: false,
+	},
+	ShowHiddenChannels => {
+		key: "show_hidden_channels",
+		origin: BetterDiscord,
+		category: Navigation,
+		name: "Show Hidden Channels",
+		description: "Display permission-hidden channels in the sidebar with read-only metadata details.",
+		default: false,
+	},
+	PinDms => {
+		key: "pin_dms",
+		origin: Vencord,
+		category: Navigation,
+		name: "Pin DMs",
+		description: "Pin favorite direct messages and group conversations to the top of Home.",
+		default: false,
+	},
+	CopyUserUrl => {
+		key: "copy_user_url",
+		origin: Vencord,
+		category: Inspection,
+		name: "Copy User URL",
+		description: "Add a context-menu action to copy a user's Discord profile URL.",
+		default: false,
+	},
+	SendTimestamps => {
+		key: "send_timestamps",
+		origin: Vencord,
+		category: Messaging,
+		name: "Send Timestamps",
+		description: "Insert Discord dynamic timestamp tags directly from the message composer.",
+		default: false,
+	},
+	NormalizeMessageLinks => {
+		key: "normalize_message_links",
+		origin: Vencord,
+		category: Messaging,
+		name: "Normalize Message Links",
+		description: "Strip canary and ptb subdomains from copied or sent Discord message links.",
+		default: false,
+	},
+	CopyFileContents => {
+		key: "copy_file_contents",
+		origin: Vencord,
+		category: Media,
+		name: "Copy File Contents",
+		description: "Add a one-click action to copy text attachment contents to the clipboard.",
+		default: false,
+	},
+	ReverseImageSearch => {
+		key: "reverse_image_search",
+		origin: Vencord,
+		category: Media,
+		name: "Reverse Image Search",
+		description: "Open reverse image search lookups from image attachment context menus.",
+		default: false,
+	},
 }
 
 impl Serialize for PowerModuleId {
@@ -1086,6 +1214,250 @@ fn truncate_utf8(value: &mut String, max_bytes: usize) {
 	}
 }
 
+fn truncate_chars(value: &mut String, max_chars: usize) {
+	if let Some((end, _)) = value.char_indices().nth(max_chars) {
+		value.truncate(end);
+	}
+}
+
+/// Configuration for [`PowerModuleId::VoiceWatcher`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceWatcherConfig {
+	/// Target Discord user snowflake IDs to monitor continuously (max 32 unique IDs).
+	pub target_user_ids: Vec<String>,
+	/// Minimum grouped leaves inside `window_secs` required to raise a `SPAM DETECTED` alert.
+	pub min_leaves: u8,
+	/// Rolling detection window in seconds (`1..=30`).
+	pub window_secs: u16,
+	/// Minimum cooldown in seconds between consecutive alerts (`1..=60`).
+	pub cooldown_secs: u16,
+	/// Play an alert sound when a grouped-leave burst is detected.
+	pub play_sound: bool,
+	/// Show an OS desktop notification when a grouped-leave burst is detected.
+	pub os_notification: bool,
+	/// Count a watched target leaving the channel toward the grouped-leave threshold.
+	pub include_target_leave: bool,
+}
+
+impl Default for VoiceWatcherConfig {
+	fn default() -> Self {
+		Self {
+			target_user_ids: Vec::new(),
+			min_leaves: DEFAULT_VOICE_WATCHER_LEAVES,
+			window_secs: DEFAULT_VOICE_WATCHER_WINDOW_SECS,
+			cooldown_secs: DEFAULT_VOICE_WATCHER_COOLDOWN_SECS,
+			play_sound: true,
+			os_notification: true,
+			include_target_leave: false,
+		}
+	}
+}
+
+impl VoiceWatcherConfig {
+	/// Checks whether `value` is a syntactically valid Discord snowflake (15..=22 ASCII digits).
+	pub fn is_valid_snowflake(value: &str) -> bool {
+		(MIN_SNOWFLAKE_LEN..=MAX_SNOWFLAKE_LEN).contains(&value.len())
+			&& value.bytes().all(|byte| byte.is_ascii_digit())
+	}
+
+	/// Adds a target user snowflake ID if valid, not duplicated, and below [`MAX_VOICE_WATCHER_TARGETS`].
+	pub fn add_target(&mut self, raw: &str) -> bool {
+		let trimmed = raw.trim();
+		if !Self::is_valid_snowflake(trimmed)
+			|| self.target_user_ids.len() >= MAX_VOICE_WATCHER_TARGETS
+			|| self
+				.target_user_ids
+				.iter()
+				.any(|existing| existing == trimmed)
+		{
+			return false;
+		}
+		self.target_user_ids.push(trimmed.to_owned());
+		true
+	}
+
+	/// Removes a target user snowflake ID, returning whether an entry was removed.
+	pub fn remove_target(&mut self, raw: &str) -> bool {
+		let trimmed = raw.trim();
+		let before = self.target_user_ids.len();
+		self.target_user_ids.retain(|existing| existing != trimmed);
+		self.target_user_ids.len() != before
+	}
+
+	/// Filters invalid or duplicate target IDs, enforces the 32-target cap, and clamps timers/thresholds.
+	pub fn sanitize(&mut self) {
+		let mut cleaned =
+			Vec::with_capacity(self.target_user_ids.len().min(MAX_VOICE_WATCHER_TARGETS));
+		for raw in self.target_user_ids.drain(..) {
+			let trimmed = raw.trim();
+			if Self::is_valid_snowflake(trimmed)
+				&& cleaned.len() < MAX_VOICE_WATCHER_TARGETS
+				&& !cleaned.iter().any(|existing: &String| existing == trimmed)
+			{
+				cleaned.push(trimmed.to_owned());
+			}
+		}
+		self.target_user_ids = cleaned;
+		self.min_leaves = self
+			.min_leaves
+			.clamp(MIN_VOICE_WATCHER_LEAVES, MAX_VOICE_WATCHER_LEAVES);
+		self.window_secs = self
+			.window_secs
+			.clamp(MIN_VOICE_WATCHER_WINDOW_SECS, MAX_VOICE_WATCHER_WINDOW_SECS);
+		self.cooldown_secs = self.cooldown_secs.clamp(
+			MIN_VOICE_WATCHER_COOLDOWN_SECS,
+			MAX_VOICE_WATCHER_COOLDOWN_SECS,
+		);
+	}
+
+	/// Checks whether all Voice Watcher bounds and target IDs are valid without mutating.
+	pub fn is_valid(&self) -> bool {
+		if self.target_user_ids.len() > MAX_VOICE_WATCHER_TARGETS
+			|| !(MIN_VOICE_WATCHER_LEAVES..=MAX_VOICE_WATCHER_LEAVES).contains(&self.min_leaves)
+			|| !(MIN_VOICE_WATCHER_WINDOW_SECS..=MAX_VOICE_WATCHER_WINDOW_SECS)
+				.contains(&self.window_secs)
+			|| !(MIN_VOICE_WATCHER_COOLDOWN_SECS..=MAX_VOICE_WATCHER_COOLDOWN_SECS)
+				.contains(&self.cooldown_secs)
+		{
+			return false;
+		}
+		for (index, id) in self.target_user_ids.iter().enumerate() {
+			if !Self::is_valid_snowflake(id)
+				|| self.target_user_ids[..index].iter().any(|prev| prev == id)
+			{
+				return false;
+			}
+		}
+		true
+	}
+
+	/// Approximate heap footprint in bytes, for bounded worker queue accounting.
+	pub fn heap_bytes(&self) -> usize {
+		self.target_user_ids.capacity() * size_of::<String>()
+			+ self
+				.target_user_ids
+				.iter()
+				.map(String::capacity)
+				.sum::<usize>()
+	}
+}
+
+/// Configuration for [`PowerModuleId::TranslateInline`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateInlineConfig {
+	/// Target language tag (trimmed lowercase ASCII alpha/hyphen, max 16 bytes).
+	pub target_lang: String,
+	/// Optional custom `https://` translation endpoint (empty uses the built-in public fallback).
+	pub endpoint_url: String,
+}
+
+impl Default for TranslateInlineConfig {
+	fn default() -> Self {
+		Self {
+			target_lang: DEFAULT_TRANSLATE_TARGET_LANG.to_owned(),
+			endpoint_url: String::new(),
+		}
+	}
+}
+
+impl TranslateInlineConfig {
+	/// Checks whether `url` is either empty (built-in fallback) or a bounded `https://` URL.
+	pub fn is_valid_endpoint_url(url: &str) -> bool {
+		if url.is_empty() {
+			return true;
+		}
+		if url.len() > MAX_TRANSLATE_ENDPOINT_BYTES
+			|| url
+				.bytes()
+				.any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+		{
+			return false;
+		}
+		let Some(rest) = url.strip_prefix("https://") else {
+			return false;
+		};
+		let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+		!host.is_empty() && !host.starts_with(':') && !host.starts_with('.')
+	}
+
+	/// Normalizes `target_lang` and clears invalid or non-HTTPS `endpoint_url` values.
+	pub fn sanitize(&mut self) {
+		let mut lang: String = self
+			.target_lang
+			.trim()
+			.bytes()
+			.filter(|byte| byte.is_ascii_alphabetic() || *byte == b'-')
+			.map(|byte| char::from(byte.to_ascii_lowercase()))
+			.take(MAX_TRANSLATE_LANG_BYTES)
+			.collect();
+		lang = lang.trim_matches('-').to_owned();
+		if lang.is_empty() {
+			lang = DEFAULT_TRANSLATE_TARGET_LANG.to_owned();
+		}
+		self.target_lang = lang;
+
+		let trimmed_url = self.endpoint_url.trim();
+		if Self::is_valid_endpoint_url(trimmed_url) {
+			if trimmed_url.len() != self.endpoint_url.len() {
+				self.endpoint_url = trimmed_url.to_owned();
+			}
+		} else {
+			self.endpoint_url.clear();
+		}
+	}
+
+	/// Checks whether `target_lang` and `endpoint_url` satisfy all bounds without mutating.
+	pub fn is_valid(&self) -> bool {
+		!self.target_lang.is_empty()
+			&& self.target_lang.len() <= MAX_TRANSLATE_LANG_BYTES
+			&& self
+				.target_lang
+				.bytes()
+				.all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+			&& Self::is_valid_endpoint_url(&self.endpoint_url)
+	}
+
+	/// Approximate heap footprint in bytes, for bounded worker queue accounting.
+	pub fn heap_bytes(&self) -> usize {
+		self.target_lang.capacity() + self.endpoint_url.capacity()
+	}
+}
+
+/// Configuration for [`PowerModuleId::CustomRpcNative`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomRpcNativeConfig {
+	/// Activity application name (max 128 chars).
+	pub app_name: String,
+	/// Primary activity details line (max 128 chars).
+	pub details: String,
+	/// Secondary activity state line (max 128 chars).
+	pub state: String,
+}
+
+impl CustomRpcNativeConfig {
+	/// Truncates each Rich Presence field to [`MAX_CUSTOM_RPC_FIELD_CHARS`] characters.
+	pub fn sanitize(&mut self) {
+		truncate_chars(&mut self.app_name, MAX_CUSTOM_RPC_FIELD_CHARS);
+		truncate_chars(&mut self.details, MAX_CUSTOM_RPC_FIELD_CHARS);
+		truncate_chars(&mut self.state, MAX_CUSTOM_RPC_FIELD_CHARS);
+	}
+
+	/// Checks whether every field stays within [`MAX_CUSTOM_RPC_FIELD_CHARS`] characters.
+	pub fn is_valid(&self) -> bool {
+		self.app_name.chars().count() <= MAX_CUSTOM_RPC_FIELD_CHARS
+			&& self.details.chars().count() <= MAX_CUSTOM_RPC_FIELD_CHARS
+			&& self.state.chars().count() <= MAX_CUSTOM_RPC_FIELD_CHARS
+	}
+
+	/// Approximate heap footprint in bytes, for bounded worker queue accounting.
+	pub fn heap_bytes(&self) -> usize {
+		self.app_name.capacity() + self.details.capacity() + self.state.capacity()
+	}
+}
+
 /// Device-local native Modules & Tweaks configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1109,6 +1481,12 @@ pub struct PowerModulesConfig {
 	pub saturation_percent: u8,
 	/// Codeblock highlight theme identifier for [`PowerModuleId::ShikiLineNumbers`].
 	pub codeblock_theme: String,
+	/// Continuous voice-channel watcher settings for [`PowerModuleId::VoiceWatcher`].
+	pub voice_watcher: VoiceWatcherConfig,
+	/// Inline message translation settings for [`PowerModuleId::TranslateInline`].
+	pub translate_inline: TranslateInlineConfig,
+	/// Native Rich Presence settings for [`PowerModuleId::CustomRpcNative`].
+	pub custom_rpc_native: CustomRpcNativeConfig,
 }
 
 impl Default for PowerModulesConfig {
@@ -1123,6 +1501,9 @@ impl Default for PowerModulesConfig {
 			message_group_spacing_px: DEFAULT_MESSAGE_GROUP_SPACING_PX,
 			saturation_percent: MAX_SATURATION_PERCENT,
 			codeblock_theme: DEFAULT_CODEBLOCK_THEME.to_owned(),
+			voice_watcher: VoiceWatcherConfig::default(),
+			translate_inline: TranslateInlineConfig::default(),
+			custom_rpc_native: CustomRpcNativeConfig::default(),
 		}
 	}
 }
@@ -1196,6 +1577,9 @@ impl PowerModulesConfig {
 		if self.codeblock_theme.is_empty() {
 			self.codeblock_theme = DEFAULT_CODEBLOCK_THEME.to_owned();
 		}
+		self.voice_watcher.sanitize();
+		self.translate_inline.sanitize();
+		self.custom_rpc_native.sanitize();
 	}
 
 	/// Checks whether all bounds are currently satisfied without mutating.
@@ -1219,6 +1603,9 @@ impl PowerModulesConfig {
 			&& self.saturation_percent <= MAX_SATURATION_PERCENT
 			&& !self.codeblock_theme.is_empty()
 			&& self.codeblock_theme.len() <= MAX_CODEBLOCK_THEME_BYTES
+			&& self.voice_watcher.is_valid()
+			&& self.translate_inline.is_valid()
+			&& self.custom_rpc_native.is_valid()
 	}
 
 	/// Approximate heap footprint in bytes, for bounded worker queue accounting.
@@ -1238,7 +1625,93 @@ impl PowerModulesConfig {
 				.sum::<usize>()
 			+ self.custom_timestamp_format.capacity()
 			+ self.codeblock_theme.capacity()
+			+ self.voice_watcher.heap_bytes()
+			+ self.translate_inline.heap_bytes()
+			+ self.custom_rpc_native.heap_bytes()
 	}
+}
+
+/// Pure-Rust case-insensitive substring and wildcard (`*`, `?`) matcher for `KeywordNotify`.
+/// Uses bounded iterative matching (no regex engine, no recursion, no backtracking blow-up).
+pub fn keyword_matches<'a>(text: &str, patterns: &'a [String]) -> Option<&'a str> {
+	if text.is_empty() || patterns.is_empty() {
+		return None;
+	}
+	let text_lower: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+	for pattern in patterns.iter().take(MAX_KEYWORD_PATTERNS) {
+		let trimmed = pattern.trim();
+		if trimmed.is_empty() || trimmed.len() > MAX_KEYWORD_PATTERN_BYTES {
+			continue;
+		}
+		let pat_lower: Vec<char> = trimmed.chars().flat_map(char::to_lowercase).collect();
+		if pat_lower.is_empty() {
+			continue;
+		}
+		let matched = if pat_lower.iter().any(|&c| c == '*' || c == '?') {
+			wildcard_contains(&text_lower, &pat_lower)
+		} else {
+			slice_contains(&text_lower, &pat_lower)
+		};
+		if matched {
+			return Some(pattern.as_str());
+		}
+	}
+	None
+}
+
+fn slice_contains(haystack: &[char], needle: &[char]) -> bool {
+	if needle.is_empty() || needle.len() > haystack.len() {
+		return false;
+	}
+	haystack
+		.windows(needle.len())
+		.any(|window| window == needle)
+}
+
+/// Iterative two-pointer wildcard matcher with implicit substring semantics (`*pattern*`).
+/// `*` matches zero or more characters; `?` matches any single character.
+fn wildcard_contains(text: &[char], pattern: &[char]) -> bool {
+	let mut full = Vec::with_capacity(pattern.len() + 2);
+	if pattern.first() != Some(&'*') {
+		full.push('*');
+	}
+	for &ch in pattern {
+		if ch == '*' && full.last() == Some(&'*') {
+			continue;
+		}
+		full.push(ch);
+	}
+	if full.last() != Some(&'*') {
+		full.push('*');
+	}
+	if full.iter().all(|&c| c == '*') {
+		return false;
+	}
+
+	let (mut ti, mut pi) = (0usize, 0usize);
+	let mut star_pi: Option<usize> = None;
+	let mut star_ti = 0usize;
+
+	while ti < text.len() {
+		if pi < full.len() && (full[pi] == '?' || full[pi] == text[ti]) {
+			ti += 1;
+			pi += 1;
+		} else if pi < full.len() && full[pi] == '*' {
+			star_pi = Some(pi);
+			star_ti = ti;
+			pi += 1;
+		} else if let Some(sp) = star_pi {
+			star_ti += 1;
+			ti = star_ti;
+			pi = sp + 1;
+		} else {
+			return false;
+		}
+	}
+	while pi < full.len() && full[pi] == '*' {
+		pi += 1;
+	}
+	pi == full.len()
 }
 
 #[cfg(test)]
@@ -1330,6 +1803,9 @@ mod tests {
 			message_group_spacing_px: 200,
 			saturation_percent: 250,
 			codeblock_theme: String::new(),
+			voice_watcher: VoiceWatcherConfig::default(),
+			translate_inline: TranslateInlineConfig::default(),
+			custom_rpc_native: CustomRpcNativeConfig::default(),
 		};
 
 		assert!(!config.is_valid());
@@ -1390,5 +1866,236 @@ mod tests {
 		config.set_enabled(PowerModuleId::DeveloperMode, false);
 		assert!(!config.is_enabled(PowerModuleId::DeveloperMode));
 		assert_eq!(config.enabled_count(), default_on - 1);
+	}
+
+	#[test]
+	fn registry_contains_116_modules_including_voice_watcher_pack() {
+		assert_eq!(PowerModuleId::ALL.len(), 116);
+		assert_eq!(PowerModuleId::VoiceWatcher.origin(), ModuleOrigin::Official);
+		assert_eq!(
+			PowerModuleId::VoiceWatcher.category(),
+			ModuleCategory::Voice
+		);
+		assert_eq!(PowerModuleId::FollowUser.origin(), ModuleOrigin::Equicord);
+		assert_eq!(PowerModuleId::FollowUser.category(), ModuleCategory::Voice);
+		assert_eq!(PowerModuleId::CallTimer.origin(), ModuleOrigin::Vencord);
+		assert_eq!(PowerModuleId::CallTimer.category(), ModuleCategory::Voice);
+		assert_eq!(PowerModuleId::UserVoiceShow.origin(), ModuleOrigin::Vencord);
+		assert_eq!(
+			PowerModuleId::UserVoiceShow.category(),
+			ModuleCategory::Voice
+		);
+		assert_eq!(
+			PowerModuleId::VoiceJoinLeaveNotify.origin(),
+			ModuleOrigin::Equicord
+		);
+		assert_eq!(
+			PowerModuleId::VoiceJoinLeaveNotify.category(),
+			ModuleCategory::Voice
+		);
+		assert_eq!(
+			PowerModuleId::ShowHiddenChannels.origin(),
+			ModuleOrigin::BetterDiscord
+		);
+		assert_eq!(
+			PowerModuleId::ShowHiddenChannels.category(),
+			ModuleCategory::Navigation
+		);
+		assert_eq!(PowerModuleId::PinDms.origin(), ModuleOrigin::Vencord);
+		assert_eq!(PowerModuleId::PinDms.category(), ModuleCategory::Navigation);
+		assert_eq!(PowerModuleId::CopyUserUrl.origin(), ModuleOrigin::Vencord);
+		assert_eq!(
+			PowerModuleId::CopyUserUrl.category(),
+			ModuleCategory::Inspection
+		);
+		assert_eq!(
+			PowerModuleId::SendTimestamps.origin(),
+			ModuleOrigin::Vencord
+		);
+		assert_eq!(
+			PowerModuleId::SendTimestamps.category(),
+			ModuleCategory::Messaging
+		);
+		assert_eq!(
+			PowerModuleId::NormalizeMessageLinks.origin(),
+			ModuleOrigin::Vencord
+		);
+		assert_eq!(
+			PowerModuleId::NormalizeMessageLinks.category(),
+			ModuleCategory::Messaging
+		);
+		assert_eq!(
+			PowerModuleId::CopyFileContents.origin(),
+			ModuleOrigin::Vencord
+		);
+		assert_eq!(
+			PowerModuleId::CopyFileContents.category(),
+			ModuleCategory::Media
+		);
+		assert_eq!(
+			PowerModuleId::ReverseImageSearch.origin(),
+			ModuleOrigin::Vencord
+		);
+		assert_eq!(
+			PowerModuleId::ReverseImageSearch.category(),
+			ModuleCategory::Media
+		);
+	}
+
+	#[test]
+	fn new_config_structs_sanitize_validate_and_round_trip() {
+		let mut config = PowerModulesConfig {
+			voice_watcher: VoiceWatcherConfig {
+				target_user_ids: (0..40)
+					.map(|index| match index {
+						0 => "not-a-snowflake".into(),
+						1 => "12345".into(),                   // too short (<15)
+						2 => "12345678901234567890123".into(), // too long (>22)
+						3 => " 123456789012345678 ".into(),
+						4 => "123456789012345678".into(), // duplicate of index 3
+						_ => format!("{:018}", 100_000_000_000_000_000u64 + index),
+					})
+					.collect(),
+				min_leaves: 99,
+				window_secs: 0,
+				cooldown_secs: 120,
+				play_sound: false,
+				os_notification: true,
+				include_target_leave: true,
+			},
+			translate_inline: TranslateInlineConfig {
+				target_lang: "  EN-US!123  ".into(),
+				endpoint_url: "http://insecure.example/translate".into(),
+			},
+			custom_rpc_native: CustomRpcNativeConfig {
+				app_name: "é".repeat(160),
+				details: "a".repeat(200),
+				state: "🦀".repeat(140),
+			},
+			..PowerModulesConfig::default()
+		};
+		config.set_enabled(PowerModuleId::VoiceWatcher, true);
+
+		assert!(!config.is_valid());
+		config.sanitize();
+		assert!(config.is_valid());
+
+		assert_eq!(
+			config.voice_watcher.target_user_ids.len(),
+			MAX_VOICE_WATCHER_TARGETS
+		);
+		assert_eq!(
+			config.voice_watcher.target_user_ids[0],
+			"123456789012345678"
+		);
+		assert_eq!(config.voice_watcher.min_leaves, MAX_VOICE_WATCHER_LEAVES);
+		assert_eq!(
+			config.voice_watcher.window_secs,
+			MIN_VOICE_WATCHER_WINDOW_SECS
+		);
+		assert_eq!(
+			config.voice_watcher.cooldown_secs,
+			MAX_VOICE_WATCHER_COOLDOWN_SECS
+		);
+		assert!(!config.voice_watcher.play_sound);
+		assert!(config.voice_watcher.os_notification);
+		assert!(config.voice_watcher.include_target_leave);
+
+		assert_eq!(config.translate_inline.target_lang, "en-us");
+		assert_eq!(config.translate_inline.endpoint_url, "");
+
+		assert_eq!(
+			config.custom_rpc_native.app_name.chars().count(),
+			MAX_CUSTOM_RPC_FIELD_CHARS
+		);
+		assert_eq!(
+			config.custom_rpc_native.details.chars().count(),
+			MAX_CUSTOM_RPC_FIELD_CHARS
+		);
+		assert_eq!(
+			config.custom_rpc_native.state.chars().count(),
+			MAX_CUSTOM_RPC_FIELD_CHARS
+		);
+
+		// Valid HTTPS endpoint survives sanitization and round-trips through JSON.
+		config.translate_inline.endpoint_url =
+			"  https://libretranslate.example/translate  ".into();
+		config.sanitize();
+		assert_eq!(
+			config.translate_inline.endpoint_url,
+			"https://libretranslate.example/translate"
+		);
+		assert!(config.is_valid());
+		assert!(config.heap_bytes() > 0);
+
+		assert!(config.voice_watcher.remove_target("123456789012345678"));
+		assert!(!config.voice_watcher.remove_target("123456789012345678"));
+		assert!(config.voice_watcher.add_target("123456789012345678"));
+		assert!(!config.voice_watcher.add_target("123456789012345678"));
+		assert!(!config.voice_watcher.add_target("bad"));
+	}
+
+	#[test]
+	fn translate_endpoint_and_lang_bounds_are_enforced() {
+		let mut config = TranslateInlineConfig {
+			target_lang: "----".into(),
+			endpoint_url: format!(
+				"https://example.com/{}",
+				"a".repeat(MAX_TRANSLATE_ENDPOINT_BYTES)
+			),
+		};
+		assert!(!config.is_valid());
+		config.sanitize();
+		assert_eq!(config.target_lang, DEFAULT_TRANSLATE_TARGET_LANG);
+		assert_eq!(config.endpoint_url, "");
+		assert!(config.is_valid());
+
+		assert!(!TranslateInlineConfig::is_valid_endpoint_url("https://"));
+		assert!(!TranslateInlineConfig::is_valid_endpoint_url(
+			"https:///path"
+		));
+		assert!(!TranslateInlineConfig::is_valid_endpoint_url(
+			"https://example.com/with space"
+		));
+		assert!(TranslateInlineConfig::is_valid_endpoint_url(
+			"https://translate.example.org/v1"
+		));
+
+		let mut vw = VoiceWatcherConfig {
+			min_leaves: 1,
+			window_secs: 99,
+			cooldown_secs: 0,
+			..VoiceWatcherConfig::default()
+		};
+		assert!(!vw.is_valid());
+		vw.sanitize();
+		assert_eq!(vw.min_leaves, MIN_VOICE_WATCHER_LEAVES);
+		assert_eq!(vw.window_secs, MAX_VOICE_WATCHER_WINDOW_SECS);
+		assert_eq!(vw.cooldown_secs, MIN_VOICE_WATCHER_COOLDOWN_SECS);
+		assert!(vw.is_valid());
+	}
+
+	#[test]
+	fn keyword_matcher_handles_case_insensitivity_wildcards_and_bounds() {
+		let patterns = vec![
+			"deploy".to_owned(),
+			"err*404".to_owned(),
+			"v1.?".to_owned(),
+			"***".to_owned(),
+		];
+		assert_eq!(
+			keyword_matches("Production DEPLOY complete", &patterns),
+			Some("deploy")
+		);
+		assert_eq!(
+			keyword_matches("Got error 404 from edge", &patterns),
+			Some("err*404")
+		);
+		assert_eq!(
+			keyword_matches("Release v1.9 live", &patterns),
+			Some("v1.?")
+		);
+		assert_eq!(keyword_matches("unrelated chat", &patterns), None);
+		assert_eq!(keyword_matches("only stars", &[String::from("***")]), None);
 	}
 }

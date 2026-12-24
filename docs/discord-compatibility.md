@@ -1,5 +1,35 @@
 # Discord compatibility — checked 2026-09-10
 
+## API v9, Stage Channels, Soundboard, Events & parity updates (December 2026)
+
+MashCord targets Discord REST API `v9` (`https://discord.com/api/v9`) and Gateway `v9`
+(`wss://gateway.discord.gg/?v=9&encoding=json&compress=zlib-stream`). Voice Gateway remains `v=8`
+and local RPC remains `v=1`. The following client features have been wired against documented
+and unofficial endpoints; **all live Discord behavior below remains unverified against live
+accounts** (exercised only through offline fixtures and unit tests):
+
+- **Application commands & interactions**: Attachment argument uploads (`type 11`), dynamic
+  autocomplete (`Interaction Type 4`), and User/Message context menu commands (`type 2/3`).
+- **User, Server & Channel Settings**: Extended user settings pages (Accessibility, Authorized
+  Apps, Connections, Devices, Streamer Mode), Server Settings sections (AutoMod, Community,
+  Soundboard, Templates, Vanity URL, Widget), channel permission sync, and private thread /
+  announcement crosspost & follow flows.
+- **Stage Channels (`kind == 13`)**: Native Stage view (`STAGE_INSTANCE_CREATE/UPDATE/DELETE`,
+  `GET/POST/PATCH/DELETE /stage-instances/{channel_id}`, `PATCH /guilds/{g}/voice-states/@me`
+  and `/{user_id}`) with topic header, speakers/audience/raised-hand queue, and moderator controls.
+- **Soundboard & Voice Effects**: Default sounds (`GET /soundboard-default-sounds`), server sounds,
+  playback trigger (`POST /channels/{id}/send-soundboard-sound`), CDN download (`<= 1 MiB`,
+  cached in RAM up to 8 entries, scaled by `soundboard_volume`), emoji effects
+  (`POST /channels/{id}/voice-channel-effects`), and `VOICE_CHANNEL_EFFECT_SEND` rendering.
+  Voice Channel Statuses render directly beneath voice channels in the sidebar.
+- **Guild Scheduled Events**: `GUILD_SCHEDULED_EVENT_*` dispatches and
+  `/guilds/{g}/scheduled-events` CRUD + `Interested` toggle (`/users/@me`).
+- **Voice & composer polish**: Per-stream volume map (`0..=200%`), live screen share action
+  popover (change source/quality/stop), expanded quick voice popup (noise suppression mode,
+  echo cancellation, AGC, sensitivity threshold, PTT, soundboard volume), per-participant video
+  disable enforcement, OS TTS (`Speak Message` / `/tts`), Voice Message recording, Inbox
+  `GET /users/@me/mentions`, and custom status emoji support.
+
 ## Game mentions (October 14, 2026)
 
 The native composer offers `@game`, a searchable game catalog and application references

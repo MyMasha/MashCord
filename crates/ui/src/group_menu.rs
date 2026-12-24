@@ -20,9 +20,17 @@ struct Dialog {
 #[derive(Default)]
 pub(super) struct GroupMenu {
 	dialog: Option<Dialog>,
+	add_friends_channel: Option<Id>,
 	generation: u64,
 	revision: u64,
-	mute: Option<(Id, bool)>,
+	mute: Option<(Id, bool, Option<u32>)>,
+	mark_read: Option<Id>,
+	create_invite: Option<Id>,
+	pending_invite_channel: Option<Id>,
+	remove_member: Option<(Id, Id)>,
+	transfer_owner: Option<(Id, Id)>,
+	add_recipient: Option<(Id, Id)>,
+	pub call_requested: Option<Id>,
 	pub pin_requested: Option<Intent>,
 	pub split_requested: Option<Id>,
 	pub export_requested: Option<(Id, crate::export_chat::ExportFormat)>,
@@ -69,6 +77,16 @@ impl GroupMenu {
 		let enabled = (state.demo || state.gateway_connected)
 			&& !state.group_action_pending()
 			&& !state.user_action_pending();
+		if state.can_mark_channel_read(channel.id)
+			&& row(ui, "group-menu-mark-as-read", colors.text).clicked()
+		{
+			self.mark_read = Some(channel.id);
+			ui.close();
+		}
+		if row(ui, "group-menu-start-call", colors.text).clicked() {
+			self.call_requested = Some(channel.id);
+			ui.close();
+		}
 		if crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::DualChat)
 			&& row(ui, "Open in Split View", colors.text).clicked()
 		{
@@ -125,23 +143,75 @@ impl GroupMenu {
 				self.open(state, channel, true);
 				ui.close();
 			}
+			if row(ui, "group-menu-add-friends", colors.text).clicked() {
+				self.add_friends_channel = Some(channel.id);
+				self.generation = state.generation;
+				ui.close();
+			}
+			if row(ui, "group-menu-create-invite", colors.text).clicked() {
+				self.create_invite = Some(channel.id);
+				self.pending_invite_channel = Some(channel.id);
+				ui.close();
+			}
+			if state.is_group_owner(channel.id) {
+				let others: Vec<_> = channel
+					.recipients
+					.iter()
+					.filter(|u| state.user.as_ref().is_none_or(|me| me.id != u.id))
+					.collect();
+				if !others.is_empty() {
+					ui.menu_button(crate::i18n::translate("group-menu-remove-member"), |ui| {
+						for member in &others {
+							if ui.button(state.user_display_name(member)).clicked() {
+								self.remove_member = Some((channel.id, member.id));
+								ui.close();
+							}
+						}
+					});
+					ui.menu_button(crate::i18n::translate("group-menu-transfer-owner"), |ui| {
+						for member in &others {
+							if ui.button(state.user_display_name(member)).clicked() {
+								self.transfer_owner = Some((channel.id, member.id));
+								ui.close();
+							}
+						}
+					});
+				}
+			}
 			ui.separator();
 			let muted = state.dm_muted(channel.id) == Some(true);
-			if row(
-				ui,
-				if muted {
-					"group-menu-menu-unmute-conversation"
-				} else {
-					"group-menu-menu-mute-conversation"
+			if muted && row(ui, "group-menu-menu-unmute-conversation", colors.text).clicked() {
+				self.mute = Some((channel.id, false, None));
+				ui.close();
+			}
+			ui.menu_button(
+				crate::i18n::translate("group-menu-menu-mute-conversation"),
+				|ui| {
+					for (key, seconds) in [
+						("user-menu-mute-for-15m", Some(900)),
+						("user-menu-mute-for-1h", Some(3600)),
+						("user-menu-mute-for-3h", Some(10800)),
+						("user-menu-mute-for-8h", Some(28800)),
+						("user-menu-mute-for-24h", Some(86400)),
+						("user-menu-mute-indefinite", None),
+					] {
+						if ui.button(crate::i18n::translate(key)).clicked() {
+							self.mute = Some((channel.id, true, seconds));
+							ui.close();
+						}
+					}
 				},
-				colors.text,
-			)
-			.on_hover_text(crate::i18n::translate(
-				"group-menu-menu-mute-notifications-until-you-unmute-this-conversation",
-			))
-			.clicked()
+			);
+			ui.separator();
+			if row(ui, "group-menu-copy-link", colors.text).clicked() {
+				ui.ctx()
+					.copy_text(format!("https://discord.com/channels/@me/{}", channel.id));
+				ui.close();
+			}
+			if crate::power_modules::developer_mode(ui.ctx())
+				&& row(ui, "group-menu-copy-id", colors.text).clicked()
 			{
-				self.mute = Some((channel.id, !muted));
+				ui.ctx().copy_text(channel.id.to_string());
 				ui.close();
 			}
 			ui.separator();
@@ -224,10 +294,112 @@ impl GroupMenu {
 		avatars: &mut Avatars,
 		commands: &mut Vec<Command>,
 	) {
-		if let Some((channel, muted)) = self.mute.take()
-			&& let Some(command) = state.set_dm_muted(channel, muted)
+		if let Some((channel, muted, duration)) = self.mute.take()
+			&& let Some(command) = state.set_dm_muted_for(channel, muted, duration)
 		{
 			commands.push(command);
+		}
+		if let Some(channel) = self.mark_read.take()
+			&& let Some(command) = state.prepare_mark_channel_read(channel)
+		{
+			commands.push(command);
+		}
+		if let Some(channel) = self.create_invite.take()
+			&& let Some(command) = state.create_group_invite(channel, 86_400, 0)
+		{
+			commands.push(command);
+		}
+		if let Some(channel) = self.pending_invite_channel
+			&& let Some(url) = state.group_created_invite(channel)
+		{
+			ctx.copy_text(url.to_owned());
+			self.pending_invite_channel = None;
+		}
+		if let Some((channel, user)) = self.remove_member.take()
+			&& let Some(command) = state.remove_group_recipient(channel, user)
+		{
+			commands.push(command);
+		}
+		if let Some((channel, owner)) = self.transfer_owner.take()
+			&& let Some(command) = state.transfer_group_owner(channel, owner)
+		{
+			commands.push(command);
+		}
+		if let Some((channel, user)) = self.add_recipient.take()
+			&& let Some(command) = state.add_group_recipient(channel, user)
+		{
+			commands.push(command);
+		}
+		if let Some(channel) = self.add_friends_channel {
+			if self.generation != state.generation
+				|| state
+					.channel(channel)
+					.is_none_or(|c| c.kind != 3 || c.guild.is_some())
+			{
+				self.add_friends_channel = None;
+			} else {
+				let existing: std::collections::BTreeSet<Id> = state
+					.channel(channel)
+					.map(|c| c.recipients.iter().map(|u| u.id).collect())
+					.unwrap_or_default();
+				let candidates: Vec<_> = state
+					.friends()
+					.filter(|u| !existing.contains(&u.id))
+					.cloned()
+					.collect();
+				let mut close = false;
+				let response = crate::dialog::Dialog::new(
+					"group-add-friends",
+					crate::i18n::translate("group-menu-add-friends"),
+				)
+				.width(420.0)
+				.show(ctx, |d| {
+					d.scroll(200.0, |ui| {
+						if candidates.is_empty() {
+							crate::dialog::hint(ui, "group-menu-add-friends-empty");
+						} else {
+							for friend in &candidates {
+								ui.horizontal(|ui| {
+									avatars.show_plain(ui, friend, 32.0, state.demo);
+									ui.label(design::medium(
+										ui,
+										state.user_display_name(friend),
+										14.0,
+									));
+									ui.with_layout(
+										egui::Layout::right_to_left(egui::Align::Center),
+										|ui| {
+											if ui
+												.add_enabled(
+													!state.group_action_pending(),
+													egui::Button::new(crate::i18n::translate(
+														"group-menu-add-friends-add",
+													)),
+												)
+												.clicked()
+											{
+												self.add_recipient = Some((channel, friend.id));
+												close = true;
+											}
+										},
+									);
+								});
+							}
+						}
+					});
+					d.footer(|ui| {
+						close |= crate::dialog::action(
+							ui,
+							"group-menu-show-cancel",
+							crate::dialog::Action::Neutral,
+						)
+						.clicked();
+					});
+				});
+				if close || response.close {
+					self.add_friends_channel = None;
+				}
+			}
 		}
 		let Some(dialog) = &mut self.dialog else {
 			return;
@@ -665,6 +837,41 @@ mod tests {
 					&mut commands,
 				);
 				if action == "Mute Conversation" {
+					// Mute Conversation opens the timed presets submenu; select indefinite mute.
+					let sub_text = frame(
+						&ctx,
+						width,
+						&mut menu,
+						&mut state,
+						channel,
+						pointer(position, false, false),
+						&mut commands,
+					);
+					let indefinite = sub_text
+						.iter()
+						.find(|(s, _)| s == "Until I turn it back on")
+						.map(|(_, r)| r.center())
+						.expect("timed mute submenu must show Until I turn it back on");
+					for pressed in [true, false] {
+						frame(
+							&ctx,
+							width,
+							&mut menu,
+							&mut state,
+							channel,
+							pointer(indefinite, false, pressed),
+							&mut commands,
+						);
+					}
+					frame(
+						&ctx,
+						width,
+						&mut menu,
+						&mut state,
+						channel,
+						vec![],
+						&mut commands,
+					);
 					assert_eq!(commands.len(), 1);
 					assert_eq!(state.dm_muted(channel), Some(true));
 					continue;

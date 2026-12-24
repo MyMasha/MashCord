@@ -589,7 +589,7 @@ impl ClientState {
 			model::permissions::VIEW_CHANNEL | model::permissions::CONNECT,
 		) == Some(true)
 			&& self.channel(channel).is_some_and(|c| {
-				(c.guild.is_some() && c.kind == 2)
+				(c.guild.is_some() && matches!(c.kind, 2 | 13))
 					|| (c.guild.is_none()
 						&& ((c.kind == 1 && c.recipients.len() == 1)
 							|| (c.kind == 3 && c.recipients.len() < MAX_PARTICIPANTS)))
@@ -1109,14 +1109,36 @@ impl ClientState {
 					video,
 					streaming,
 				};
+				let own_user = self.user.as_ref().is_some_and(|u| u.id == user);
+				let mut stream_started_notify: Option<(Id, String, String, String)> = None;
 				if let Some(guild) = guild {
+					let was_streaming = self.voice.roster.iter().any(|entry| {
+						entry.guild == guild
+							&& entry.participant.user == user
+							&& entry.participant.streaming
+					});
 					let previous = self.remove_roster_entry(guild, user);
+					let resolved_member = member.map(|member| *member).or(previous);
+					if let Some(ch) = channel
+						&& streaming && !was_streaming
+						&& !own_user && self.local_notifications.stream_notifications
+						&& self.user_blocked(user) != Some(true)
+						&& self.user_ignored(user) != Some(true)
+					{
+						let (name, avatar_key) = self.stream_notifier_identity(
+							user,
+							resolved_member.as_ref().map(|m| &m.user),
+							resolved_member.as_ref().and_then(|m| m.nick.as_deref()),
+						);
+						let body = self.stream_notifier_channel_label(Some(guild), ch);
+						stream_started_notify = Some((ch, name, body, avatar_key));
+					}
 					if let Some(channel) = channel {
 						self.update_roster(RosterEntry {
 							guild,
 							channel,
 							participant,
-							member: member.map(|member| *member).or(previous),
+							member: resolved_member,
 						});
 					}
 				}
@@ -1139,6 +1161,16 @@ impl ClientState {
 								.find(|participant| participant.user == user)
 						})
 						.is_some_and(|participant| participant.streaming);
+					if let Some(ch) = channel
+						&& streaming && !known_streaming
+						&& !own_user && self.local_notifications.stream_notifications
+						&& self.user_blocked(user) != Some(true)
+						&& self.user_ignored(user) != Some(true)
+					{
+						let (name, avatar_key) = self.stream_notifier_identity(user, None, None);
+						let body = self.stream_notifier_channel_label(None, ch);
+						stream_started_notify = Some((ch, name, body, avatar_key));
+					}
 					let participant = Participant {
 						streaming: participant.streaming || known_streaming,
 						..participant
@@ -1161,6 +1193,15 @@ impl ClientState {
 					{
 						self.remember_dm_participants(channel, &[participant]);
 					}
+				}
+				if let Some((ch, name, body, avatar_key)) = stream_started_notify {
+					self.push_local_alert(
+						crate::notifications::LocalAlertKind::StreamStarted,
+						Some(ch),
+						&format!("{name} started streaming"),
+						&body,
+						avatar_key,
+					);
 				}
 				if self.voice.preview.as_ref().is_some_and(|preview| {
 					preview.user == user
@@ -1224,6 +1265,20 @@ impl ClientState {
 				user,
 				streaming,
 			} => {
+				let was_streaming = self
+					.voice
+					.active
+					.as_ref()
+					.filter(|call| call.channel == channel)
+					.and_then(|call| call.participants.iter().find(|p| p.user == user))
+					.is_some_and(|p| p.streaming)
+					|| self
+						.voice
+						.dm_participants
+						.iter()
+						.find(|(known, _)| *known == channel)
+						.and_then(|(_, participants)| participants.iter().find(|p| p.user == user))
+						.is_some_and(|p| p.streaming);
 				// A stream key is the only live signal a private call gives for its participants.
 				if let Some(call) = &mut self.voice.active
 					&& call.channel == channel
@@ -1250,6 +1305,24 @@ impl ClientState {
 					{
 						participant.streaming = streaming;
 					}
+				}
+				if streaming
+					&& !was_streaming
+					&& !self.user.as_ref().is_some_and(|u| u.id == user)
+					&& self.local_notifications.stream_notifications
+					&& self.user_blocked(user) != Some(true)
+					&& self.user_ignored(user) != Some(true)
+				{
+					let guild = self.channel(channel).and_then(|c| c.guild);
+					let (name, avatar_key) = self.stream_notifier_identity(user, None, None);
+					let body = self.stream_notifier_channel_label(guild, channel);
+					self.push_local_alert(
+						crate::notifications::LocalAlertKind::StreamStarted,
+						Some(channel),
+						&format!("{name} started streaming"),
+						&body,
+						avatar_key,
+					);
 				}
 			}
 			Event::Progress {
@@ -1313,6 +1386,54 @@ impl ClientState {
 			| Event::Watch { .. } => {} // The desktop consumes negotiation material; core never retains it.
 		}
 	}
+	fn stream_notifier_identity(
+		&self,
+		user: Id,
+		member_user: Option<&model::User>,
+		member_nick: Option<&str>,
+	) -> (String, String) {
+		if let Some(nick) = member_nick.filter(|n| !n.trim().is_empty()) {
+			let avatar = member_user
+				.or_else(|| self.friend(user))
+				.map(model::User::avatar_key)
+				.unwrap_or_default();
+			return (nick.to_owned(), avatar);
+		}
+		let resolved = member_user.or_else(|| self.friend(user)).or_else(|| {
+			self.channels
+				.iter()
+				.flat_map(|c| &c.recipients)
+				.find(|u| u.id == user)
+		});
+		if let Some(u) = resolved {
+			let name = self.user_display_name(u);
+			let shown = if name.is_empty() {
+				"Someone".to_owned()
+			} else {
+				name.to_owned()
+			};
+			return (shown, u.avatar_key());
+		}
+		("Someone".to_owned(), String::new())
+	}
+
+	fn stream_notifier_channel_label(&self, guild: Option<Id>, channel: Id) -> String {
+		let ch_name = self
+			.channel(channel)
+			.map(|c| c.name.as_str())
+			.filter(|n| !n.is_empty());
+		let guild_name = guild
+			.and_then(|id| self.guild(id))
+			.map(|g| g.name.as_str())
+			.filter(|n| !n.is_empty());
+		match (ch_name, guild_name) {
+			(Some(ch), Some(g)) => format!("Live in #{ch} ({g})"),
+			(Some(ch), None) => format!("Live in {ch}"),
+			(None, Some(g)) => format!("Live in {g}"),
+			(None, None) => "Started a live stream".to_owned(),
+		}
+	}
+
 	fn remove_roster_entry(&mut self, guild: Id, user: Id) -> Option<Member> {
 		let mut bytes = self.voice.roster_bytes();
 		let mut previous = None;
@@ -1481,6 +1602,8 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(20),
 				guild: Some(Id(10)),
@@ -1722,6 +1845,8 @@ mod tests {
 					.map(|id| Channel {
 						user_limit: None,
 						slowmode: 0,
+						topic: None,
+						owner_id: None,
 						nsfw: false,
 						id: Id(id),
 						guild: Some(Id(10)),
@@ -2005,6 +2130,8 @@ mod tests {
 					.map(|id| Channel {
 						user_limit: None,
 						slowmode: 0,
+						topic: None,
+						owner_id: None,
 						nsfw: false,
 						id: Id(id),
 						guild: Some(Id(10)),
@@ -2143,6 +2270,8 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				last_message: None,
 				id: Id(2),
@@ -2437,6 +2566,8 @@ mod tests {
 				channels: vec![Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					last_message: None,
 					id: Id(2),

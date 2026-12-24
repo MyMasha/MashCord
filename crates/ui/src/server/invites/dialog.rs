@@ -411,7 +411,7 @@ impl InviteDialog {
 			.show(ui, |ui| {
 				ui.set_width(ui.available_width());
 				let link = state.created_invite(guild).map(str::to_owned);
-				let streamer_mode = crate::privacy_tools::is_streamer_mode_active(ui.ctx());
+				let streamer_mode = crate::privacy_tools::streamer_hide_invites(ui.ctx());
 				let pending = state.server_action_pending();
 				let text = link
 					.as_deref()

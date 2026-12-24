@@ -136,6 +136,20 @@ impl DiscordApi {
 					.map(Outcome::Bans)
 					.map_err(|_| Failure::Protocol)
 			}
+			Action::SearchBans { query } => {
+				let encoded = crate::percent_encode(query.trim());
+				let bytes = self
+					.request_limited(
+						Method::GET,
+						&format!("/guilds/{guild}/bans/search?query={encoded}&limit=100"),
+						None,
+						MAX_WIRE,
+					)
+					.await?;
+				wire::bans(&bytes, guild)
+					.map(Outcome::Bans)
+					.map_err(|_| Failure::Protocol)
+			}
 			Action::LoadEmojis => self.admin_emojis(guild).await,
 			Action::CreateEmoji { name, image } => {
 				if !wire::valid_emoji_data_uri(image) {
@@ -328,13 +342,30 @@ impl DiscordApi {
 				}
 				Ok(Outcome::Member(member))
 			}
-			Action::Kick { user } => {
+			Action::SetOwnNickname { user, nick } => {
 				let bytes = self
 					.request_limited(
+						Method::PATCH,
+						&format!("/guilds/{guild}/members/@me"),
+						Some(json!({"nick":if nick.is_empty() { None } else { Some(nick) }})),
+						64 * 1024,
+					)
+					.await
+					.map_err(write_failure)?;
+				let member = wire::member(&bytes, *user).map_err(|_| Failure::Ambiguous)?;
+				if member.nick.as_deref().unwrap_or("") != nick {
+					return Err(Failure::Ambiguous);
+				}
+				Ok(Outcome::Member(member))
+			}
+			Action::Kick { user, reason } => {
+				let bytes = self
+					.request_with_audit_reason(
 						Method::DELETE,
 						&format!("/guilds/{guild}/members/{user}"),
 						None,
 						4096,
+						reason.as_deref(),
 					)
 					.await
 					.map_err(write_failure)?;
@@ -384,7 +415,11 @@ impl DiscordApi {
 				}
 				Ok(Outcome::Unbanned(*user))
 			}
-			Action::Timeout { user, seconds } => {
+			Action::Timeout {
+				user,
+				seconds,
+				reason,
+			} => {
 				// The duration starts when the request is admitted, after any shared cooldown.
 				let seconds = *seconds;
 				#[cfg(test)]
@@ -404,11 +439,12 @@ impl DiscordApi {
 					wire::timeout(seconds, now).map_err(|_| Failure::Protocol)
 				};
 				let bytes = self
-					.request_prepared(
+					.request_prepared_with_audit_reason(
 						Method::PATCH,
 						&format!("/guilds/{guild}/members/{user}"),
 						&mut prepare,
 						64 * 1024,
+						reason.as_deref(),
 					)
 					.await
 					.map_err(write_failure)?;
@@ -796,6 +832,7 @@ mod sticker_tests {
 				&Action::Timeout {
 					user: Id(7),
 					seconds: Some(60),
+					reason: None,
 				},
 			)
 			.await
@@ -1091,6 +1128,265 @@ mod sticker_tests {
 				.await,
 				Err(Failure::Ambiguous)
 			));
+
+			server.await.unwrap();
+		})
+		.await
+		.unwrap();
+	}
+
+	#[tokio::test]
+	async fn wave3a_search_bans_audit_reason_on_kick_timeout_and_extended_presets() {
+		use crate::SessionSecret;
+		use std::{sync::Arc, time::Duration};
+		use tokio::{
+			io::{AsyncReadExt, AsyncWriteExt},
+			net::TcpListener,
+		};
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_ADMIN_TOKEN".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+
+			let server = tokio::spawn(async move {
+				// 1) GET /guilds/2/bans/search?query=spam%20bot&limit=100
+				{
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let mut bytes = Vec::new();
+					let end = loop {
+						let mut chunk = [0; 4096];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+						if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+							break end + 4;
+						}
+					};
+					let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+					let expected_route = format!(
+						"GET /guilds/2/bans/search?query={}&limit=100 HTTP/1.1\r\n",
+						crate::percent_encode("spam bot")
+					);
+					assert!(headers.starts_with(&expected_route), "{headers}");
+					let body = json!([
+						{"user": {"id": "44", "username": "spambot"}, "reason": "Raid"}
+					])
+					.to_string();
+					stream
+						.write_all(
+							format!(
+								"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+								body.len()
+							)
+							.as_bytes(),
+						)
+						.await
+						.unwrap();
+				}
+				// 2) DELETE /guilds/2/members/77 with X-Audit-Log-Reason
+				{
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let mut bytes = Vec::new();
+					let end = loop {
+						let mut chunk = [0; 4096];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+						if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+							break end + 4;
+						}
+					};
+					let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+					assert!(headers.starts_with("DELETE /guilds/2/members/77 HTTP/1.1\r\n"));
+					let reason_header = headers
+						.lines()
+						.find_map(|line| {
+							let (name, value) = line.split_once(':')?;
+							name.eq_ignore_ascii_case("x-audit-log-reason")
+								.then(|| value.trim().to_owned())
+						})
+						.expect("expected X-Audit-Log-Reason on kick");
+					assert_eq!(reason_header, "Rule%20violation");
+					stream
+						.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						.await
+						.unwrap();
+				}
+				// 3) PATCH /guilds/2/members/77 for 28-day timeout with X-Audit-Log-Reason
+				{
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let mut bytes = Vec::new();
+					let end = loop {
+						let mut chunk = [0; 4096];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+						if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+							break end + 4;
+						}
+					};
+					let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+					assert!(headers.starts_with("PATCH /guilds/2/members/77 HTTP/1.1\r\n"));
+					let reason_header = headers
+						.lines()
+						.find_map(|line| {
+							let (name, value) = line.split_once(':')?;
+							name.eq_ignore_ascii_case("x-audit-log-reason")
+								.then(|| value.trim().to_owned())
+						})
+						.expect("expected X-Audit-Log-Reason on timeout");
+					assert_eq!(reason_header, "28d%20cooldown");
+					let length = headers
+						.lines()
+						.find_map(|line| {
+							let (name, value) = line.split_once(':')?;
+							name.eq_ignore_ascii_case("content-length")
+								.then(|| value.trim().parse::<usize>().unwrap())
+						})
+						.unwrap();
+					while bytes.len() < end + length {
+						let mut chunk = [0; 256];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+					}
+					let sent: serde_json::Value =
+						serde_json::from_slice(&bytes[end..end + length]).unwrap();
+					let until = sent["communication_disabled_until"]
+						.as_str()
+						.expect("ISO timestamp for 28-day timeout");
+					let body = json!({
+						"user": {"id": "77", "username": "member77"},
+						"roles": [],
+						"communication_disabled_until": until
+					})
+					.to_string();
+					stream
+						.write_all(
+							format!(
+								"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+								body.len()
+							)
+							.as_bytes(),
+						)
+						.await
+						.unwrap();
+				}
+				// 4) PUT /guilds/2/bans/78 for 6h, 12h, 3d delete_message_seconds presets
+				for expected_seconds in [21_600u32, 43_200, 259_200] {
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let mut bytes = Vec::new();
+					let end = loop {
+						let mut chunk = [0; 4096];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+						if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+							break end + 4;
+						}
+					};
+					let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+					assert!(headers.starts_with("PUT /guilds/2/bans/78 HTTP/1.1\r\n"));
+					let length = headers
+						.lines()
+						.find_map(|line| {
+							let (name, value) = line.split_once(':')?;
+							name.eq_ignore_ascii_case("content-length")
+								.then(|| value.trim().parse::<usize>().unwrap())
+						})
+						.unwrap();
+					while bytes.len() < end + length {
+						let mut chunk = [0; 128];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+					}
+					assert_eq!(
+						serde_json::from_slice::<serde_json::Value>(&bytes[end..end + length])
+							.unwrap(),
+						json!({"delete_message_seconds": expected_seconds})
+					);
+					stream
+						.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						.await
+						.unwrap();
+				}
+			});
+
+			let Outcome::Bans(found) = api
+				.server_admin_action(
+					Id(2),
+					&Action::SearchBans {
+						query: "spam bot".into(),
+					},
+				)
+				.await
+				.unwrap()
+			else {
+				panic!("expected Bans outcome");
+			};
+			assert_eq!(found.items.len(), 1);
+			assert_eq!(found.items[0].user.id, Id(44));
+
+			assert!(matches!(
+				api.server_admin_action(
+					Id(2),
+					&Action::Kick {
+						user: Id(77),
+						reason: Some("Rule violation".into()),
+					}
+				)
+				.await,
+				Ok(Outcome::Kicked(Id(77)))
+			));
+
+			let Outcome::Member(timed_out) = api
+				.server_admin_action(
+					Id(2),
+					&Action::Timeout {
+						user: Id(77),
+						seconds: Some(model::server_admin::MAX_TIMEOUT_SECONDS),
+						reason: Some("28d cooldown".into()),
+					},
+				)
+				.await
+				.unwrap()
+			else {
+				panic!("expected Member outcome");
+			};
+			assert!(timed_out.timeout_until.is_some());
+
+			// Over-28-day timeout must be rejected before hitting the wire.
+			assert!(matches!(
+				api.server_admin_action(
+					Id(2),
+					&Action::Timeout {
+						user: Id(77),
+						seconds: Some(model::server_admin::MAX_TIMEOUT_SECONDS + 1),
+						reason: None,
+					}
+				)
+				.await,
+				Err(Failure::Protocol)
+			));
+
+			for delete_seconds in [21_600u32, 43_200, 259_200] {
+				assert!(matches!(
+					api.server_admin_action(
+						Id(2),
+						&Action::Ban {
+							user: Id(78),
+							delete_seconds,
+							reason: None,
+						}
+					)
+					.await,
+					Ok(Outcome::Kicked(Id(78)))
+				));
+			}
 
 			server.await.unwrap();
 		})

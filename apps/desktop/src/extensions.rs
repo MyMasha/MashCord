@@ -1,7 +1,7 @@
 //! Bounded extension work. No package IO or Wasm runs on the UI thread.
 use std::{
 	borrow::Cow,
-	collections::VecDeque,
+	collections::{BTreeMap, VecDeque},
 	fs::{self, File, OpenOptions},
 	io::{Cursor, Read, Write},
 	net::{IpAddr, Ipv4Addr},
@@ -27,6 +27,9 @@ const CATALOG_URL: &str =
 const MAX_PACKAGE: usize = 16 * 1024 * 1024;
 const MAX_RECORD: usize = MAX_PACKAGE + 64 * 1024;
 const MAX_CATALOG: usize = 1024 * 1024;
+const MAX_COMMUNITY_INDEX: usize = 16 * 1024 * 1024;
+const MAX_COMMUNITY_THEME: usize = 2 * 1024 * 1024;
+const MAX_COMMUNITY_ENTRIES: usize = 16_384;
 const MAX_STORAGE: usize = 1024 * 1024;
 const MAX_PER_SCOPE: usize = 256;
 #[cfg(test)]
@@ -63,6 +66,59 @@ pub enum InstallSource {
 	},
 }
 
+/// Summary counts stored in `extensions/community/index.json`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CommunityStats {
+	pub themes: usize,
+	pub plugins: usize,
+	pub by_source: BTreeMap<String, usize>,
+	pub by_support: BTreeMap<String, usize>,
+}
+
+/// Single entry from the disk-backed community ecosystem catalog.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CommunityEntry {
+	pub id: String,
+	pub name: String,
+	pub kind: String,
+	pub source: String,
+	pub support: String,
+	pub native_module_key: Option<String>,
+	pub wasm_package_id: Option<String>,
+	pub theme_file: Option<String>,
+	pub sha256: Option<String>,
+	pub author: String,
+	pub license: String,
+	pub homepage: String,
+	pub description: String,
+	pub tags: Vec<String>,
+	pub has_dark: bool,
+	pub has_light: bool,
+	pub extracted_vars_count: usize,
+}
+
+/// Parsed disk-backed community ecosystem index (`extensions/community/index.json`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CommunityIndex {
+	pub schema_version: u32,
+	pub generated_at: String,
+	pub stats: CommunityStats,
+	pub entries: Vec<CommunityEntry>,
+}
+
+/// Runtime state of the disk-backed community ecosystem catalog loader.
+#[derive(Clone, Debug, Default)]
+pub struct CommunityCatalogState {
+	pub root_dir: Option<PathBuf>,
+	#[allow(dead_code)]
+	pub index: Option<CommunityIndex>,
+	pub loading: bool,
+	pub error: Option<String>,
+}
+
 pub enum Job {
 	EditTheme {
 		id: String,
@@ -82,6 +138,12 @@ pub enum Job {
 		account: Option<String>,
 	},
 	RefreshCatalog,
+	ReloadCommunity,
+	ApplyCommunityTheme {
+		theme_rel_path: String,
+		display_name: String,
+		expected_sha256: Option<String>,
+	},
 	Preview {
 		id: String,
 		preview: Preview,
@@ -593,8 +655,10 @@ pub enum Event {
 		catalog: Option<Catalog>,
 		installed: Vec<InstalledExtension>,
 		starters: Vec<Starter>,
+		community: CommunityCatalogState,
 	},
 	Catalog(Catalog),
+	CommunityLoaded(CommunityCatalogState),
 	Preview {
 		id: String,
 		image: Option<eframe::egui::ColorImage>,
@@ -622,6 +686,8 @@ pub struct ExtensionHost {
 	next_token: u64,
 	active: Option<(u64, Receiver<Result<Event, String>>)>,
 	context: Option<eframe::egui::Context>,
+	community: CommunityCatalogState,
+	community_reload_token: Option<u64>,
 }
 
 impl ExtensionHost {
@@ -634,7 +700,38 @@ impl ExtensionHost {
 			next_token: 0,
 			active: None,
 			context: None,
+			community: CommunityCatalogState::default(),
+			community_reload_token: None,
 		}
+	}
+
+	// Community ecosystem catalog host methods wired by the upcoming catalog UI wave.
+	#[allow(dead_code)]
+	pub fn community_state(&self) -> &CommunityCatalogState {
+		&self.community
+	}
+
+	#[allow(dead_code)]
+	pub fn reload_community(&mut self) -> Result<u64, String> {
+		let token = self.enqueue_job(Job::ReloadCommunity)?;
+		self.community.loading = true;
+		self.community.error = None;
+		self.community_reload_token = Some(token);
+		Ok(token)
+	}
+
+	#[allow(dead_code)]
+	pub fn apply_community_theme(
+		&mut self,
+		theme_rel_path: String,
+		display_name: String,
+		expected_sha256: Option<String>,
+	) -> Result<u64, String> {
+		self.enqueue_job(Job::ApplyCommunityTheme {
+			theme_rel_path,
+			display_name,
+			expected_sha256,
+		})
 	}
 
 	pub fn cancel(&mut self) {
@@ -648,6 +745,19 @@ impl ExtensionHost {
 		});
 	}
 
+	#[allow(dead_code)]
+	fn enqueue_job(&mut self, job: Job) -> Result<u64, String> {
+		if self.queue.len() >= MAX_QUEUE {
+			return Err("Extensions are busy; try again after the current operation".into());
+		}
+		validate_job(&job)?;
+		let token = self.next_token;
+		self.next_token = self.next_token.wrapping_add(1);
+		self.queue.push_back((token, job));
+		self.start_next();
+		Ok(token)
+	}
+
 	pub fn submit(&mut self, job: Job, context: &eframe::egui::Context) -> Result<u64, String> {
 		if matches!(job, Job::Logout) {
 			self.cancel();
@@ -656,10 +766,16 @@ impl ExtensionHost {
 			return Err("Extensions are busy; try again after the current operation".into());
 		}
 		validate_job(&job)?;
+		let is_community_reload = matches!(job, Job::ReloadCommunity | Job::Load { .. });
 		self.context = Some(context.clone());
 		let token = self.next_token;
 		self.next_token = self.next_token.wrapping_add(1);
 		self.queue.push_back((token, job));
+		if is_community_reload {
+			self.community.loading = true;
+			self.community.error = None;
+			self.community_reload_token = Some(token);
+		}
 		self.start_next();
 		Ok(token)
 	}
@@ -675,12 +791,29 @@ impl ExtensionHost {
 		match result {
 			Ok(result) => {
 				self.active = None;
+				match &result {
+					Ok(Event::Loaded { community, .. }) | Ok(Event::CommunityLoaded(community)) => {
+						self.community = community.clone();
+						self.community_reload_token = None;
+					}
+					Err(error) if self.community_reload_token == Some(token) => {
+						self.community.loading = false;
+						self.community.error = Some(error.clone());
+						self.community_reload_token = None;
+					}
+					_ => {}
+				}
 				self.start_next();
 				Some((token, result))
 			}
 			Err(mpsc::TryRecvError::Empty) => None,
 			Err(mpsc::TryRecvError::Disconnected) => {
 				self.active = None;
+				if self.community_reload_token == Some(token) {
+					self.community.loading = false;
+					self.community.error = Some("Extension worker stopped unexpectedly".into());
+					self.community_reload_token = None;
+				}
 				self.start_next();
 				Some((token, Err("Extension worker stopped unexpectedly".into())))
 			}
@@ -939,6 +1072,21 @@ fn validate_job(job: &Job) -> Result<(), String> {
 		Job::InspectImport { path } if path.as_os_str().len() > 4096 => {
 			return Err("Import path is too long".into());
 		}
+		Job::ApplyCommunityTheme {
+			theme_rel_path,
+			display_name,
+			expected_sha256,
+		} => {
+			validate_community_theme_rel_path(theme_rel_path)?;
+			if display_name.len() > 256 {
+				return Err("community theme display name is too long".into());
+			}
+			if let Some(expected) = expected_sha256
+				&& (expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()))
+			{
+				return Err("invalid community theme checksum".into());
+			}
+		}
 		_ => {}
 	}
 	Ok(())
@@ -1043,7 +1191,29 @@ fn run(root: &Path, job: Job, gate: &Gate) -> Result<Event, String> {
 			catalog: read_cached_catalog(root),
 			starters: starters()?,
 			installed: load(root, account.as_deref(), gate)?,
+			community: load_community_from_roots(&community_candidate_dirs(root)),
 		}),
+		Job::ReloadCommunity => Ok(Event::CommunityLoaded(load_community_from_roots(
+			&community_candidate_dirs(root),
+		))),
+		Job::ApplyCommunityTheme {
+			theme_rel_path,
+			display_name,
+			expected_sha256,
+		} => {
+			let community_root = load_community_from_roots(&community_candidate_dirs(root))
+				.root_dir
+				.ok_or("community catalog is not available on disk")?;
+			apply_community_theme_from(
+				root,
+				&community_root,
+				&theme_rel_path,
+				&display_name,
+				expected_sha256.as_deref(),
+				gate,
+			)
+			.map(Event::Enabled)
+		}
 		Job::RefreshCatalog => {
 			match download(CATALOG_URL, MAX_CATALOG, gate, Duration::from_secs(15)) {
 				Ok(bytes) => cache_catalog(root, &bytes, gate).map(Event::Catalog),
@@ -1196,6 +1366,28 @@ fn cache_catalog(root: &Path, bytes: &[u8], gate: &Gate) -> Result<Catalog, Stri
 	Ok(catalog)
 }
 
+fn matching_bundled_starter<'a>(
+	starter: Option<&'a InstallSource>,
+	entry: &CatalogEntry,
+) -> Option<(&'a [u8], Manifest, String)> {
+	let Some(InstallSource::Bundled {
+		bytes,
+		manifest,
+		sha256,
+	}) = starter
+	else {
+		return None;
+	};
+	if digest(bytes).eq_ignore_ascii_case(&entry.sha256)
+		&& sha256.eq_ignore_ascii_case(&entry.sha256)
+		&& *manifest == entry.manifest
+	{
+		Some((*bytes, manifest.clone(), entry.sha256.clone()))
+	} else {
+		None
+	}
+}
+
 fn enable(
 	root: &Path,
 	source: InstallSource,
@@ -1210,18 +1402,11 @@ fn enable(
 			sha256,
 		} => (Cow::Borrowed(bytes), manifest, sha256, true),
 		InstallSource::Catalog(entry) => {
-			if let Some(InstallSource::Bundled {
-				bytes,
-				manifest,
-				sha256,
-			}) = find_bundled_starter(&entry.manifest.id, None).map(|starter| &starter.source)
-			{
-				(
-					Cow::Borrowed(*bytes),
-					manifest.clone(),
-					sha256.clone(),
-					true,
-				)
+			if let Some((bytes, manifest, sha256)) = matching_bundled_starter(
+				find_bundled_starter(&entry.manifest.id, None).map(|starter| &starter.source),
+				&entry,
+			) {
+				(Cow::Borrowed(bytes), manifest, sha256, true)
 			} else {
 				let bytes = download(
 					&entry.release_url,
@@ -2140,6 +2325,176 @@ fn decode_preview(bytes: &[u8], preview: &Preview) -> Option<eframe::egui::Color
 	Some(into_color_image(image))
 }
 
+fn community_candidate_dirs(root: &Path) -> Vec<PathBuf> {
+	let mut dirs = Vec::with_capacity(4);
+	if let Ok(exe) = std::env::current_exe()
+		&& let Some(exe_dir) = exe.parent()
+	{
+		dirs.push(exe_dir.join("extensions").join("community"));
+	}
+	if let Ok(cwd) = std::env::current_dir() {
+		dirs.push(cwd.join("extensions").join("community"));
+		dirs.push(cwd.join("MashCord").join("extensions").join("community"));
+	}
+	if let Some(app_data_dir) = root.parent() {
+		dirs.push(app_data_dir.join("community"));
+	}
+	dirs
+}
+
+fn parse_community_index(bytes: &[u8]) -> Result<CommunityIndex, String> {
+	if bytes.len() > MAX_COMMUNITY_INDEX {
+		return Err("community index exceeds 16 MiB".into());
+	}
+	let index: CommunityIndex =
+		serde_json::from_slice(bytes).map_err(|_| "community index JSON is invalid")?;
+	if index.schema_version != 1 {
+		return Err("unsupported community index schema version".into());
+	}
+	if index.entries.len() > MAX_COMMUNITY_ENTRIES {
+		return Err("community index exceeds entry limit".into());
+	}
+	Ok(index)
+}
+
+fn load_community_from_roots(candidates: &[PathBuf]) -> CommunityCatalogState {
+	let mut last_error = None;
+	for dir in candidates {
+		let index_path = dir.join("index.json");
+		if !index_path.exists() {
+			continue;
+		}
+		match read_bounded(&index_path, MAX_COMMUNITY_INDEX)
+			.and_then(|bytes| parse_community_index(&bytes))
+		{
+			Ok(index) => {
+				return CommunityCatalogState {
+					root_dir: Some(dir.clone()),
+					index: Some(index),
+					loading: false,
+					error: None,
+				};
+			}
+			Err(err) => {
+				last_error = Some(err);
+			}
+		}
+	}
+	CommunityCatalogState {
+		root_dir: None,
+		index: None,
+		loading: false,
+		error: last_error,
+	}
+}
+
+fn validate_community_theme_rel_path(theme_rel_path: &str) -> Result<(), String> {
+	if theme_rel_path.is_empty() || theme_rel_path.len() > 1024 || theme_rel_path.contains('\0') {
+		return Err("invalid community theme path".into());
+	}
+	if theme_rel_path.starts_with('/')
+		|| theme_rel_path.starts_with('\\')
+		|| theme_rel_path.as_bytes().get(1) == Some(&b':')
+	{
+		return Err("community theme path must be relative".into());
+	}
+	let rel = Path::new(theme_rel_path);
+	if rel.is_absolute() {
+		return Err("community theme path must be relative".into());
+	}
+	let mut saw_normal = false;
+	for component in rel.components() {
+		match component {
+			std::path::Component::Normal(_) => saw_normal = true,
+			std::path::Component::CurDir => {}
+			std::path::Component::ParentDir
+			| std::path::Component::RootDir
+			| std::path::Component::Prefix(_) => {
+				return Err("community theme path escapes community directory".into());
+			}
+		}
+	}
+	if !saw_normal {
+		return Err("community theme path must point to a file".into());
+	}
+	Ok(())
+}
+
+fn resolve_community_theme_path(root_dir: &Path, theme_rel_path: &str) -> Result<PathBuf, String> {
+	validate_community_theme_rel_path(theme_rel_path)?;
+	let canonical_root =
+		fs::canonicalize(root_dir).map_err(|_| "community directory is not available")?;
+	let canonical_target = fs::canonicalize(canonical_root.join(theme_rel_path))
+		.map_err(|_| "community theme file does not exist")?;
+	if !canonical_target.starts_with(&canonical_root) {
+		return Err("community theme path escapes community directory".into());
+	}
+	if !fs::metadata(&canonical_target)
+		.map_err(|_| "cannot inspect community theme file")?
+		.is_file()
+	{
+		return Err("community theme path must be a regular file".into());
+	}
+	Ok(canonical_target)
+}
+
+fn sanitize_community_display_name(display_name: &str) -> Option<String> {
+	let cleaned: String = display_name.chars().filter(|ch| !ch.is_control()).collect();
+	let trimmed = cleaned.trim();
+	if trimmed.is_empty() {
+		return None;
+	}
+	let mut end = trimmed.len().min(128);
+	while !trimmed.is_char_boundary(end) {
+		end -= 1;
+	}
+	let slice = trimmed[..end].trim();
+	(!slice.is_empty()).then(|| slice.to_owned())
+}
+
+fn apply_community_theme_from(
+	root: &Path,
+	community_root: &Path,
+	theme_rel_path: &str,
+	display_name: &str,
+	expected_sha256: Option<&str>,
+	gate: &Gate,
+) -> Result<InstalledExtension, String> {
+	let target = resolve_community_theme_path(community_root, theme_rel_path)?;
+	let bytes = read_bounded(&target, MAX_COMMUNITY_THEME)?;
+	let actual_sha256 = digest(&bytes);
+	if let Some(expected) = expected_sha256 {
+		if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+			return Err("invalid community theme checksum".into());
+		}
+		if !actual_sha256.eq_ignore_ascii_case(expected) {
+			return Err("community theme checksum mismatch".into());
+		}
+	}
+	let mut package =
+		extensions::compat::parse_external_package(&bytes).map_err(|e| e.to_string())?;
+	if package.manifest.kind != ExtensionKind::Theme {
+		return Err("community theme file did not parse as a theme".into());
+	}
+	if let Some(name) = sanitize_community_display_name(display_name) {
+		package.manifest.name = name;
+	}
+	package.validate().map_err(|e| e.to_string())?;
+	let stored = Stored {
+		local_theme: true,
+		package,
+		grants: Vec::new(),
+		reviewed: false,
+		sha256: actual_sha256,
+		download_bytes: bytes.len() as u64,
+	};
+	install_stored(root, stored, None, gate)
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+	digest(bytes)
+}
+
 fn digest(bytes: &[u8]) -> String {
 	format!("{:x}", Sha256::digest(bytes))
 }
@@ -3054,5 +3409,143 @@ mod tests {
 				"{id} decoded RGBA bytes {total_bytes} exceed budget"
 			);
 		}
+	}
+
+	#[test]
+	fn catalog_enable_rejects_bundled_starter_on_sha256_or_manifest_mismatch() {
+		let bytes = b"bundled-payload-v1";
+		let real_hash = digest(bytes);
+		let manifest = theme("sample-theme").manifest;
+		let starter = InstallSource::Bundled {
+			bytes,
+			sha256: real_hash.clone(),
+			manifest: manifest.clone(),
+		};
+		let mut entry = CatalogEntry {
+			description: String::new(),
+			preview: None,
+			manifest: manifest.clone(),
+			release_url: "https://example.org/sample.mashcord-extension".into(),
+			sha256: real_hash.to_ascii_uppercase(),
+			download_bytes: bytes.len() as u64,
+			source_commit: "a".repeat(40),
+		};
+		let matched = matching_bundled_starter(Some(&starter), &entry)
+			.expect("matching hash and manifest should reuse bundled starter");
+		assert_eq!(matched.0, bytes);
+		assert_eq!(matched.2, entry.sha256);
+
+		// Mismatch against computed digest must be rejected even if starter metadata claims match.
+		let forged = InstallSource::Bundled {
+			bytes,
+			sha256: "f".repeat(64),
+			manifest: manifest.clone(),
+		};
+		entry.sha256 = "f".repeat(64);
+		assert!(matching_bundled_starter(Some(&forged), &entry).is_none());
+
+		// Mismatched entry sha256 must fall through.
+		entry.sha256 = "0".repeat(64);
+		assert!(matching_bundled_starter(Some(&starter), &entry).is_none());
+
+		// Mismatched manifest must fall through even when sha256 matches.
+		entry.sha256 = real_hash;
+		entry.manifest.version = "2.0.0".into();
+		assert!(matching_bundled_starter(Some(&starter), &entry).is_none());
+	}
+
+	#[test]
+	fn community_theme_resolver_rejects_traversal_and_absolute_paths() {
+		let profile = Profile::new();
+		let community_root = profile.0.join("community");
+		let themes_dir = community_root.join("themes");
+		fs::create_dir_all(&themes_dir).unwrap();
+		let secret = profile.0.join("secret.css");
+		fs::write(&secret, b":root { --accent: #ff0000; }").unwrap();
+		let ok = themes_dir.join("ok.theme.css");
+		fs::write(&ok, b":root { --accent: #00ff00; }").unwrap();
+
+		for bad in [
+			"",
+			"../secret.css",
+			"themes/../../secret.css",
+			"..\\secret.css",
+			"/etc/passwd",
+			"\\Windows\\win.ini",
+			"C:\\Windows\\win.ini",
+			"themes/ok.theme.css\0.css",
+			"themes",
+		] {
+			assert!(
+				resolve_community_theme_path(&community_root, bad).is_err(),
+				"expected rejection for path {bad:?}"
+			);
+		}
+		let abs = secret.to_string_lossy().into_owned();
+		assert!(resolve_community_theme_path(&community_root, &abs).is_err());
+
+		let resolved = resolve_community_theme_path(&community_root, "themes/ok.theme.css")
+			.expect("valid relative theme path should resolve");
+		assert_eq!(resolved, fs::canonicalize(&ok).unwrap());
+	}
+
+	#[test]
+	fn community_theme_apply_checks_sha256_and_activates_theme() {
+		let profile = Profile::new();
+		let ext_root = profile.0.join("extensions");
+		let community_root = profile.0.join("community");
+		let themes_dir = community_root.join("themes");
+		fs::create_dir_all(&themes_dir).unwrap();
+		let css = b"/**\n * @name Midnight Pulse\n * @author Tester\n * @version 1.0.0\n * @description Synthetic community theme\n */\n:root { --background-primary: #10141f; --brand-experiment: #7c3aed; }\n";
+		fs::write(themes_dir.join("midnight-pulse.theme.css"), css).unwrap();
+		let real_hash = digest(css);
+
+		assert!(
+			apply_community_theme_from(
+				&ext_root,
+				&community_root,
+				"themes/midnight-pulse.theme.css",
+				"Midnight Pulse",
+				Some(&"0".repeat(64)),
+				&gate(),
+			)
+			.is_err()
+		);
+		let installed = apply_community_theme_from(
+			&ext_root,
+			&community_root,
+			"themes/midnight-pulse.theme.css",
+			"Midnight Pulse (Community)",
+			Some(&real_hash),
+			&gate(),
+		)
+		.expect("valid community theme should install and activate");
+		assert!(installed.active_theme);
+		assert!(installed.local_theme);
+		assert_eq!(installed.manifest.name, "Midnight Pulse (Community)");
+		assert_eq!(installed.sha256, real_hash);
+		let active = fs::read_to_string(ext_root.join("themes/active.json")).unwrap();
+		assert_eq!(active, installed.manifest.id);
+	}
+
+	#[test]
+	fn real_community_index_parses_cleanly_when_present() {
+		let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/community");
+		if !dir.join("index.json").exists() {
+			return;
+		}
+		let state = load_community_from_roots(&[dir]);
+		assert!(
+			state.error.is_none(),
+			"community index failed: {:?}",
+			state.error
+		);
+		let index = state.index.expect("community index should load");
+		assert_eq!(index.schema_version, 1);
+		assert!(!index.entries.is_empty());
+		assert_eq!(
+			index.stats.themes + index.stats.plugins,
+			index.entries.len()
+		);
 	}
 }

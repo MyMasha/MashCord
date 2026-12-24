@@ -109,6 +109,9 @@ pub struct Draft {
 	query: String,
 	before: String,
 	after: String,
+	link_hostname: String,
+	attachment_extension: String,
+	attachment_filename: String,
 	from_search: String,
 	mentions_search: String,
 	in_search: String,
@@ -797,11 +800,23 @@ impl Draft {
 		};
 		let before = date("before_id");
 		let after = date("after_id");
+		let extract = |key: &str| {
+			query
+				.split_whitespace()
+				.find_map(|token| {
+					let (k, value) = token.split_once(':')?;
+					(k == key).then(|| value.to_owned())
+				})
+				.unwrap_or_default()
+		};
 		Self {
 			query: query.to_owned(),
 			date_open: !before.is_empty() || !after.is_empty(),
 			before,
 			after,
+			link_hostname: extract("link_hostname"),
+			attachment_extension: extract("attachment_extension"),
+			attachment_filename: extract("attachment_filename"),
 			from_search: String::new(),
 			mentions_search: String::new(),
 			in_search: String::new(),
@@ -945,6 +960,38 @@ impl Draft {
 						],
 						false,
 					);
+					ui.add_space(22.0);
+					dialog::label(ui, "search-filters-link-hostname");
+					dialog::input(
+						ui,
+						egui::TextEdit::singleline(&mut self.link_hostname)
+							.align(egui::Align2::LEFT_CENTER)
+							.hint_text(crate::i18n::translate("search-filters-link-hostname-hint"))
+							.char_limit(128)
+							.desired_width(f32::INFINITY),
+					);
+					ui.add_space(12.0);
+					dialog::label(ui, "search-filters-attachment-ext");
+					dialog::input(
+						ui,
+						egui::TextEdit::singleline(&mut self.attachment_extension)
+							.align(egui::Align2::LEFT_CENTER)
+							.hint_text(crate::i18n::translate("search-filters-attachment-ext-hint"))
+							.char_limit(32)
+							.desired_width(f32::INFINITY),
+					);
+					ui.add_space(12.0);
+					dialog::label(ui, "search-filters-attachment-name");
+					dialog::input(
+						ui,
+						egui::TextEdit::singleline(&mut self.attachment_filename)
+							.align(egui::Align2::LEFT_CENTER)
+							.hint_text(crate::i18n::translate(
+								"search-filters-attachment-name-hint",
+							))
+							.char_limit(128)
+							.desired_width(f32::INFINITY),
+					);
 					if let Some(error) = self.error {
 						dialog::notice(ui, dialog::Level::Error, error);
 					}
@@ -988,6 +1035,9 @@ impl Draft {
 							.unwrap_or_default();
 						self.before.clear();
 						self.after.clear();
+						self.link_hostname.clear();
+						self.attachment_extension.clear();
+						self.attachment_filename.clear();
 						self.date_open = false;
 						self.error = None;
 					}
@@ -1012,7 +1062,13 @@ impl Draft {
 		let mut query = self
 			.query
 			.split_whitespace()
-			.filter(|token| !token.starts_with("after_id:") && !token.starts_with("before_id:"))
+			.filter(|token| {
+				!token.starts_with("after_id:")
+					&& !token.starts_with("before_id:")
+					&& !token.starts_with("link_hostname:")
+					&& !token.starts_with("attachment_extension:")
+					&& !token.starts_with("attachment_filename:")
+			})
 			.collect::<Vec<_>>()
 			.join(" ");
 		for (key, id) in [("after_id", after), ("before_id", before)] {
@@ -1021,6 +1077,18 @@ impl Draft {
 					query.push(' ');
 				}
 				let _ = std::fmt::Write::write_fmt(&mut query, format_args!("{key}:{id}"));
+			}
+		}
+		for (key, value) in [
+			("link_hostname", self.link_hostname.trim()),
+			("attachment_extension", self.attachment_extension.trim()),
+			("attachment_filename", self.attachment_filename.trim()),
+		] {
+			if !value.is_empty() && !value.chars().any(char::is_whitespace) {
+				if !query.is_empty() {
+					query.push(' ');
+				}
+				let _ = std::fmt::Write::write_fmt(&mut query, format_args!("{key}:{value}"));
 			}
 		}
 		if !query.is_empty() {

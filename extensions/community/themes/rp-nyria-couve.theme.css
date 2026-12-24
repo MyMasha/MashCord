@@ -1,0 +1,43 @@
+/* [mashcord-sync] skipped untrusted remote import: https://nyri4.github.io/Couve/betterdiscord/app.css */
+:root {
+  --version: "2.3.0";
+  --main-color: #419e85;
+  --avatar-radius: 8px;
+}
+
+.theme-dark {
+  --background-primary: #252a3e;
+  --background-secondary: #1e2337;
+  --background-secondary-alt: #1c2438;
+  --background-secondary-alt-alt: #1b1d31;
+  --background-tertiary: #060c24;
+  --deprecated-store-bg: var(--background-primary);
+  --background-floating: var(--background-secondary);
+  --background-mobile-primary: var(--background-primary);
+  --activity-card-background: var(--background-secondary);
+  --input-background: var(--background-secondary);
+  --modal-background: var(--background-primary);
+  --colortransparency: rgba(0, 0, 0, .2);
+  --card: #212332;
+  --textcolor: #fff;
+  --epicshadow1: rgba(255, 255, 255, .2);
+  --font-display: var(--font-primary) !important;
+}
+
+.theme-light {
+  --background-primary: #fafafa;
+  --background-secondary: #f7f7f7;
+  --background-secondary-alt: #fff;
+  --background-secondary-alt-alt: #eee;
+  --background-tertiary: #fff;
+  --deprecated-store-bg: var(--background-primary);
+  --background-floating: var(--background-secondary);
+  --background-mobile-primary: var(--background-primary);
+  --activity-card-background: var(--background-secondary);
+  --modal-background: var(--background-primary);
+  --colortransparency: rgba(0, 0, 0, .067);
+  --card: #aaa;
+  --textcolor: #000;
+  --epicshadow1: rgba(0, 0, 0, .2);
+}
+

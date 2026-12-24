@@ -14,13 +14,17 @@ pub(super) enum Tab {
 	DirectMessages,
 	FriendRequests,
 	ConnectedGames,
+	ContentFilters,
+	ActivityPrivacy,
 }
 impl Tab {
-	pub const ALL: [Self; 4] = [
+	pub const ALL: [Self; 6] = [
 		Self::Spam,
 		Self::DirectMessages,
 		Self::FriendRequests,
 		Self::ConnectedGames,
+		Self::ContentFilters,
+		Self::ActivityPrivacy,
 	];
 	pub fn label(self) -> &'static str {
 		match self {
@@ -28,6 +32,8 @@ impl Tab {
 			Self::DirectMessages => "messaging-permissions-tab-direct-messages",
 			Self::FriendRequests => "messaging-permissions-tab-friend-requests",
 			Self::ConnectedGames => "messaging-permissions-tab-connected-games",
+			Self::ContentFilters => "messaging-permissions-tab-content-filters",
+			Self::ActivityPrivacy => "messaging-permissions-tab-activity-privacy",
 		}
 	}
 	fn heading(self) -> &'static str {
@@ -36,6 +42,8 @@ impl Tab {
 			Self::DirectMessages => "messaging-permissions-heading-direct-messages",
 			Self::FriendRequests => "messaging-permissions-heading-friend-requests",
 			Self::ConnectedGames => "messaging-permissions-heading-connected-games",
+			Self::ContentFilters => "messaging-permissions-heading-content-filters",
+			Self::ActivityPrivacy => "messaging-permissions-heading-activity-privacy",
 		}
 	}
 }
@@ -48,6 +56,11 @@ pub(super) struct Navigation {
 	guild: Option<Id>,
 }
 impl Navigation {
+	pub fn scope_guild(&mut self, guild: Id) {
+		self.guild = Some(guild);
+		self.active = Tab::DirectMessages;
+		self.jump = Some(Tab::DirectMessages);
+	}
 	fn heading(&mut self, ui: &mut egui::Ui, tab: Tab) {
 		if tab != Tab::Spam {
 			ui.add_space(12.0);
@@ -127,7 +140,7 @@ impl MessagingUi {
 				..Default::default()
 			};
 		}
-		if state.messaging_permissions.snapshot.is_none()
+		if (state.messaging_permissions.snapshot.is_none() || state.messaging_permissions.stale)
 			&& !state.messaging_permissions.pending
 			&& state.messaging_permissions.error.is_none()
 		{
@@ -299,6 +312,162 @@ impl MessagingUi {
 				}
 				if settings.game_dms > 3 {
 					design::hint(ui, &crate::i18n::translate("messaging-permissions-messaging-permissions-settings-your-account-uses-a-custom-in-game-dm-setting-select"));
+				}
+			});
+
+			nav.heading(ui, Tab::ContentFilters);
+			design::card(ui, |ui| {
+				let filter_labels = [
+					crate::i18n::translate("messaging-permissions-filter-show"),
+					crate::i18n::translate("messaging-permissions-filter-blur"),
+					crate::i18n::translate("messaging-permissions-filter-block"),
+				];
+				let filter_refs = [
+					filter_labels[0].as_str(),
+					filter_labels[1].as_str(),
+					filter_labels[2].as_str(),
+				];
+				let filter_row = |ui: &mut egui::Ui,
+				                  label: &str,
+				                  current: u32,
+				                  default_val: u32|
+				 -> Option<u32> {
+					let effective = if (1..=3).contains(&current) {
+						current
+					} else {
+						default_val
+					};
+					let selected = (effective - 1) as usize;
+					design::row(ui, label, None, |ui| {
+						design::segmented(ui, &filter_refs, selected).map(|idx| (idx as u32) + 1)
+					})
+				};
+
+				design::section(
+					ui,
+					&crate::i18n::translate("messaging-permissions-explicit-section"),
+					Some(&crate::i18n::translate(
+						"messaging-permissions-explicit-description",
+					)),
+				);
+				if let Some(v) = filter_row(
+					ui,
+					"messaging-permissions-filter-friends",
+					settings.explicit_content_friend_dm,
+					1,
+				) {
+					change = Some(Change::ExplicitContentFriendDm(v));
+				}
+				design::card_divider(ui);
+				if let Some(v) = filter_row(
+					ui,
+					"messaging-permissions-filter-non-friends",
+					settings.explicit_content_non_friend_dm,
+					2,
+				) {
+					change = Some(Change::ExplicitContentNonFriendDm(v));
+				}
+				design::card_divider(ui);
+				if let Some(v) = filter_row(
+					ui,
+					"messaging-permissions-filter-servers",
+					settings.explicit_content_guild,
+					2,
+				) {
+					change = Some(Change::ExplicitContentGuild(v));
+				}
+				design::card_divider(ui);
+				design::section(
+					ui,
+					&crate::i18n::translate("messaging-permissions-gore-section"),
+					Some(&crate::i18n::translate(
+						"messaging-permissions-gore-description",
+					)),
+				);
+				if let Some(v) = filter_row(
+					ui,
+					"messaging-permissions-filter-friends",
+					settings.gore_content_friend_dm,
+					1,
+				) {
+					change = Some(Change::GoreContentFriendDm(v));
+				}
+				design::card_divider(ui);
+				if let Some(v) = filter_row(
+					ui,
+					"messaging-permissions-filter-non-friends",
+					settings.gore_content_non_friend_dm,
+					2,
+				) {
+					change = Some(Change::GoreContentNonFriendDm(v));
+				}
+				design::card_divider(ui);
+				if let Some(v) = filter_row(
+					ui,
+					"messaging-permissions-filter-servers",
+					settings.gore_content_guild,
+					2,
+				) {
+					change = Some(Change::GoreContentGuild(v));
+				}
+				design::card_divider(ui);
+				if let Some(value) = toggle(
+					ui,
+					"messaging-permissions-nsfw-guilds",
+					Some("messaging-permissions-nsfw-guilds-description"),
+					settings.view_nsfw_guilds,
+				) {
+					change = Some(Change::ViewNsfwGuilds(value));
+				}
+				design::card_divider(ui);
+				if let Some(value) = toggle(
+					ui,
+					"messaging-permissions-nsfw-commands",
+					Some("messaging-permissions-nsfw-commands-description"),
+					settings.view_nsfw_commands,
+				) {
+					change = Some(Change::ViewNsfwCommands(value));
+				}
+			});
+
+			nav.heading(ui, Tab::ActivityPrivacy);
+			design::card(ui, |ui| {
+				if let Some(share_large) = toggle(
+					ui,
+					"messaging-permissions-activity-large-servers",
+					Some("messaging-permissions-activity-large-servers-description"),
+					settings.default_guilds_activity_restricted == 0,
+				) {
+					change = Some(Change::DefaultGuildsActivityRestricted(u32::from(
+						!share_large,
+					)));
+				}
+				design::card_divider(ui);
+				if let Some(value) = toggle(
+					ui,
+					"messaging-permissions-activity-friends-join",
+					Some("messaging-permissions-activity-friends-join-description"),
+					settings.allow_activity_party_privacy_friends,
+				) {
+					change = Some(Change::AllowActivityPartyPrivacyFriends(value));
+				}
+				design::card_divider(ui);
+				if let Some(value) = toggle(
+					ui,
+					"messaging-permissions-activity-voice-join",
+					Some("messaging-permissions-activity-voice-join-description"),
+					settings.allow_activity_party_privacy_voice_channel,
+				) {
+					change = Some(Change::AllowActivityPartyPrivacyVoiceChannel(value));
+				}
+				design::card_divider(ui);
+				if let Some(value) = toggle(
+					ui,
+					"messaging-permissions-private-profile",
+					Some("messaging-permissions-private-profile-description"),
+					settings.private_profile,
+				) {
+					change = Some(Change::PrivateProfile(value));
 				}
 			});
 		});

@@ -296,9 +296,12 @@ impl Connection {
 		let status_changed = Arc::new(tokio::sync::Notify::new());
 		let status_refresh = status_changed.clone();
 		let ready_refresh = status_changed.clone();
+		let spotify_refresh = Arc::new(tokio::sync::Notify::new());
+		let spotify_task_refresh = spotify_refresh.clone();
+		let write_spotify_refresh = spotify_refresh.clone();
 		let task=runtime.spawn(async move {
             let emit=move |event:Event| -> Result<(),Failure> {
-                if let Event::AccountSettings { status: true, .. } = &event { status_changed.notify_one(); }
+                if let Event::AccountSettings { status, voice_and_video, .. } = &event && (*status || *voice_and_video) { status_changed.notify_one(); }
                 if let Event::Typing(signal) = &event {
                     let active = active_typing.load(Ordering::Relaxed);
                     let direct = typing_channels.lock().is_ok_and(|channels| channels.contains_key(&signal.channel));
@@ -325,15 +328,16 @@ impl Connection {
 					remote_changed: status_refresh,
 					presence: presence_send.clone(),
 					account: account_presence_send.clone(),
+					idle_timeout: idle_timeout_send.clone(),
 					note: presence_error_send,
 					finished: finished.clone(),
 					wake: wake.clone(),
                 };
                 let _presence_edits = AbortTask(tokio::spawn(run_presence_sync(presence_sync)));
-				// With a remembered status the gateway identifies with it right away and Discord's
-				// answer corrects it afterwards. Without one, identify waits so an account set to
-				// invisible is never announced as online.
-				let _presence_resolve = if let Some(remembered) = cached.clone() {
+				// Seed initial presence from remembered state (saved login) or Invisible (fresh login)
+				// so Gateway dials immediately without blocking on a pre-READY REST settings-proto read.
+				// READY.user_settings_proto supplies the authoritative status and idle timeout.
+				let initial_baseline = if let Some(remembered) = cached.clone() {
 					let baseline = presence_send.borrow().clone();
 					presence_send.send_if_modified(|slot| {
 						let unedited = *slot == baseline;
@@ -342,33 +346,10 @@ impl Connection {
 						}
 						unedited
 					});
-					let fallback = remembered.clone();
 					let _ = account_presence_send.send_replace(Some(remembered));
 					wake.request_repaint();
-					let (api, presence, idle_timeout, account, wake) = (api.clone(), presence_send.clone(), idle_timeout_send.clone(), account_presence_send.clone(), wake.clone());
-					Some(AbortTask(tokio::spawn(async move {
-						let chosen = resolve_account_presence(&api, &presence, Some(fallback), &idle_timeout).await;
-						let _ = account.send_replace(chosen);
-						wake.request_repaint();
-					})))
+					presence_send.borrow().clone()
 				} else {
-					None
-				};
-				let chosen = if cached.is_some() {
-					None
-				} else {
-					resolve_account_presence(&api, &presence_send, None, &idle_timeout_send).await
-				};
-                let (idle_api, idle_identity, idle_wake) = (api.clone(), identity.clone(), wake.clone());
-                let _idle_timeout_task = AbortTask(tokio::spawn(async move {
-                    if identified(idle_identity).await.is_none() { return; }
-                    run_idle_timeout_sync(idle_api, idle_timeout_edit_events, idle_timeout_error_send, idle_wake).await;
-                }));
-				if chosen.is_some() {
-					wake.request_repaint();
-					let _ = account_presence_send.send_replace(chosen);
-				} else if cached.is_none() {
-					// Status unknown: identify invisible, then read it again once READY arrives.
 					let baseline = model::OwnPresence::default();
 					presence_send.send_if_modified(|slot| {
 						let unedited = *slot == baseline;
@@ -377,8 +358,14 @@ impl Connection {
 						}
 						unedited
 					});
-					ready_refresh.notify_one();
-				}
+					presence_send.borrow().clone()
+				};
+                let (idle_api, idle_identity, idle_wake) = (api.clone(), identity.clone(), wake.clone());
+                let _idle_timeout_task = AbortTask(tokio::spawn(async move {
+                    if identified(idle_identity).await.is_none() { return; }
+                    run_idle_timeout_sync(idle_api, idle_timeout_edit_events, idle_timeout_error_send, idle_wake).await;
+                }));
+				let has_cached_presence = cached.is_some();
 				if let Some(failure)=api.stop_reason() {return Err(failure);}
                 let emit=Arc::new(emit);
                 let (member_send,member_receive)=watch::channel(None);
@@ -396,7 +383,7 @@ impl Connection {
 				}}));
 				let _spotify_task=AbortTask(tokio::spawn({let (identity,wake,api,presence)=(identity.clone(),wake.clone(),api.clone(),presence_receive.clone());async move {
 					let Some(user)=identified(identity).await else {return;};
-					crate::spotify::run(api,user.id,presence,spotify_send,wake).await
+					crate::spotify::run(api,user.id,presence,spotify_send,spotify_task_refresh,wake).await
 				}}));
 				let _idle_task=AbortTask(tokio::spawn(run_auto_idle(auto_idle_receive,afk,wake.clone(),platform::idle::system_idle)));
                 let (recipient_scope,mut recipient_scope_changed)=watch::channel(0u64);
@@ -416,6 +403,25 @@ impl Connection {
                     },move |report| record_gateway_report(&report_slot, report),|event|{
                         if let Event::Interaction(client_core::interactions::Event::Session(session)) = event { return gateway_api.interaction_session(Some(session)); }
                         if matches!(&event,Event::Disconnected|Event::Resync) { gateway_api.interaction_session(None)?; }
+                        if let Event::Startup(startup) = &event {
+                            if let Some((remote, timeout)) = startup.data().initial_status.clone() {
+                                idle_timeout_send.send_replace(Some(timeout.unwrap_or(ui::DEFAULT_IDLE_TIMEOUT_SECS)));
+                                presence_send.send_if_modified(|slot| {
+                                    let unedited = *slot == initial_baseline;
+                                    if unedited && *slot != remote {
+                                        slot.clone_from(&remote);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                let _ = account_presence_send.send_replace(Some(remote));
+                                gateway_wake.request_repaint();
+                            } else if !has_cached_presence {
+                                // READY lacked user_settings_proto; fall back to a post-READY read.
+                                ready_refresh.notify_one();
+                            }
+                        }
                         if let Some((ready_user,_,channels))=event.ready_navigation() {
                             // A saved login must still be its account, and no later READY of
                             // this connection may name another one.
@@ -468,7 +474,20 @@ impl Connection {
                     while let Some((command,typing))=write_receive.recv().await {
                         let Some(_order)=writer_order.begin(typing).await else {continue;};
                         let event=write_api.execute_write(command,|nonce|{let _=write_emit(Event::SendThrottled{nonce:nonce.to_owned()});write_wake.request_repaint();}).await;
-                        let failure=match &event {Event::TypingSent(Err(f)) if f.ends_session() && *f!=Failure::Capacity=>Some(*f),Event::Interaction(client_core::interactions::Event::Submitted{result:Err(f),..})=>Some(*f),Event::MessagingPermissions{result:Err(f),..}=>Some(*f),Event::ChannelAction(client_core::channel_actions::Event::Finished{result:Err(f),..})=>Some(*f),Event::ServerAdmin(client_core::server_admin::Event{result:Err(f),..})=>Some(*f),Event::ServerSettings(client_core::server_settings::Event{result:Err(f),..})=>Some(*f),Event::Onboarding(client_core::onboarding::Event::Loaded{result:Err(f),..}|client_core::onboarding::Event::Submitted{result:Err(f),..})=>Some(*f),Event::Failure(f)=>Some(*f),Event::ProfileEdited{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::Edited{result:Err(f),..}|Event::Pinned{result:Err(f),..}=>Some(*f),Event::GuildFolders(Err(f))=>Some(*f),Event::JoinInvite{result:Err(f),..}|Event::GuildCreated{result:Err(f),..}=>Some(*f),Event::SendResult{result:Err(f),..}=>Some(*f),Event::UserAction(client_core::user_actions::Event::Written{result:Err(f),..})=>Some(*f),Event::UserAction(client_core::user_actions::Event::DmOpened{result:Err(f),..})=>Some(*f),Event::ServerAction(client_core::server_actions::Event::Written{result:Err(f),..})=>Some(*f),Event::ServerAction(client_core::server_actions::Event::InviteSent{result:Err(f),..})=>Some(*f),Event::GroupAction(client_core::group_actions::Event::Written{result:Err(f),..})=>Some(*f),Event::Reactions(client_core::reactions::Event::Written{result:Err(f),..})=>Some(*f),Event::ReadState(client_core::read_state::Event::Result{result:Err(f),..})=>Some(*f),_=>None};
+                        if matches!(
+                            &event,
+                            Event::UserSettings {
+                                result: Ok(
+                                    model::user_settings::Outcome::Connections(_)
+                                        | model::user_settings::Outcome::ConnectionUpdated(_)
+                                        | model::user_settings::Outcome::ConnectionDeleted { .. }
+                                ),
+                                ..
+                            }
+                        ) {
+                            write_spotify_refresh.notify_one();
+                        }
+                        let failure=match &event {Event::TypingSent(Err(f)) if f.ends_session() && *f!=Failure::Capacity=>Some(*f),Event::Interaction(client_core::interactions::Event::Submitted{result:Err(f),..})=>Some(*f),Event::MessagingPermissions{result:Err(f),..}=>Some(*f),Event::UserSettings{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::ChannelAction(client_core::channel_actions::Event::Finished{result:Err(f),..})=>Some(*f),Event::ChannelInvites{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::ServerAdmin(client_core::server_admin::Event{result:Err(f),..})=>Some(*f),Event::ServerExtras{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::StageEvents{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::ServerSettings(client_core::server_settings::Event{result:Err(f),..})=>Some(*f),Event::Onboarding(client_core::onboarding::Event::Loaded{result:Err(f),..}|client_core::onboarding::Event::Submitted{result:Err(f),..})=>Some(*f),Event::Failure(f)=>Some(*f),Event::ProfileEdited{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::Edited{result:Err(f),..}|Event::Pinned{result:Err(f),..}|Event::Crossposted{result:Err(f),..}|Event::ChannelFollowed{result:Err(f),..}=>Some(*f),Event::GuildFolders(Err(f))=>Some(*f),Event::JoinInvite{result:Err(f),..}|Event::GuildCreated{result:Err(f),..}=>Some(*f),Event::SendResult{result:Err(f),..}=>Some(*f),Event::UserAction(client_core::user_actions::Event::Written{result:Err(f),..})=>Some(*f),Event::UserAction(client_core::user_actions::Event::DmOpened{result:Err(f),..})=>Some(*f),Event::ServerAction(client_core::server_actions::Event::Written{result:Err(f),..})=>Some(*f),Event::ServerAction(client_core::server_actions::Event::InviteSent{result:Err(f),..})=>Some(*f),Event::GroupAction(client_core::group_actions::Event::Written{result:Err(f),..}|client_core::group_actions::Event::InviteCreated{result:Err(f),..})=>Some(*f),Event::Mentions(client_core::mentions_inbox::Event::Dismissed{result:Err(f),..}|client_core::mentions_inbox::Event::Loaded{result:Err(f),..}) if *f != Failure::Capacity =>Some(*f),Event::Reactions(client_core::reactions::Event::Written{result:Err(f),..})=>Some(*f),Event::ReadState(client_core::read_state::Event::Result{result:Err(f),..})=>Some(*f),_=>None};
                         let error=write_emit(event).err().or(failure.filter(|f|f.ends_session()));
                         if let Some(error)=error {write_api.stop_with(error);publish_terminal(&write_finished, write_api.stop_reason().unwrap_or(error));write_wake.request_repaint();break;}
                     }
@@ -486,6 +505,7 @@ impl Connection {
                 let mut gif_favorites:Option<AbortTask>=None;
                 let mut emoji_frecency:Option<AbortTask>=None;
                 let mut application_commands:Option<AbortTask>=None;
+                let mut autocomplete:Option<AbortTask>=None;
                 let mut sticker_packs:Option<AbortTask>=None;
                 let mut sticker_detail:Option<AbortTask>=None;
                 let mut reaction_read:Option<AbortTask>=None;
@@ -524,7 +544,7 @@ impl Connection {
                         }
                         changed=voice_availability.changed()=> {
 							if changed.is_err() {break;}
-							if !*voice_availability.borrow_and_update() {drop(ringing.take());drop(recipient_ringing.take());drop(profile.take());drop(stream_preview.take());drop(search.take());voice_request=None;recipient_call.lock().map_err(|_|Failure::Protocol)?.active=None;if let Some(cancel)=&upload_cancel {let _=cancel.send(true);}}
+							if !*voice_availability.borrow_and_update() {drop(ringing.take());drop(recipient_ringing.take());drop(profile.take());drop(stream_preview.take());drop(search.take());drop(autocomplete.take());voice_request=None;recipient_call.lock().map_err(|_|Failure::Protocol)?.active=None;if let Some(cancel)=&upload_cancel {let _=cancel.send(true);}}
                         }
                         request=upload_receive.recv()=>{
                             let Some(request)=request else {break;};
@@ -625,6 +645,18 @@ impl Connection {
                                 })));
                                 continue;
                             }
+                            if matches!(command,Command::ApplicationCommandAutocomplete(_)) {
+                                drop(autocomplete.take());
+                                let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
+                                autocomplete=Some(AbortTask(tokio::spawn(async move {
+                                    let event=api.execute(command).await;
+                                    let failure=match &event {Event::ApplicationCommandAutocompleteSubmitted{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
+                                    let error=emit(event).err().or(failure);
+                                    if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
+                                    wake.request_repaint();
+                                })));
+                                continue;
+                            }
                             if matches!(command,Command::StickerPacks|Command::Sticker(_)) {
                                 let task=if matches!(command,Command::StickerPacks) {&mut sticker_packs} else {&mut sticker_detail};
                                 drop(task.take());
@@ -650,12 +682,12 @@ impl Connection {
                                 })));
                                 continue;
                             }
-                            if matches!(command,Command::Search{..}|Command::Pins{..}|Command::Archives{..}) {
+                            if matches!(command,Command::Search{..}|Command::Pins{..}|Command::Archives{..}|Command::ForumSearch{..}) {
                                 drop(search.take());
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
                                 search=Some(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(command).await;
-                                    let failure=match &event {Event::Search{result:Err(f),..}|Event::Archives{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
+                                    let failure=match &event {Event::Search{result:Err(f),..}|Event::Archives{result:Err(f),..}|Event::ForumSearch{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
                                     let error=emit(event).err().or(failure);
                                     if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
                                     wake.request_repaint();
@@ -1034,36 +1066,6 @@ async fn identified(mut identity: watch::Receiver<Option<model::User>>) -> Optio
 fn own_id(identity: &Option<model::User>) -> model::Id {
 	identity.as_ref().map_or(model::Id(0), |user| user.id)
 }
-async fn resolve_account_presence(
-	api: &DiscordApi,
-	presence: &watch::Sender<model::OwnPresence>,
-	cached: Option<model::OwnPresence>,
-	idle_timeout: &watch::Sender<Option<u32>>,
-) -> Option<model::OwnPresence> {
-	let baseline = presence.borrow().clone();
-	let remote = tokio::time::timeout(Duration::from_secs(8), api.account_status_before_ready())
-		.await
-		.ok()
-		.and_then(Result::ok)
-		.map(|(presence, timeout)| {
-			idle_timeout.send_replace(Some(timeout.unwrap_or(ui::DEFAULT_IDLE_TIMEOUT_SECS)));
-			presence
-		});
-	let edited = presence.borrow().clone() != baseline;
-	if !edited && (remote.is_some() || cached.is_some()) {
-		let chosen = remote.clone().or(cached.clone()).unwrap_or_default();
-		let _ = presence.send_if_modified(|slot| {
-			if *slot == baseline {
-				*slot = chosen;
-				true
-			} else {
-				false
-			}
-		});
-	}
-	let current = presence.borrow().clone();
-	(remote.is_some() || cached.is_some() || current != baseline).then_some(current)
-}
 
 /// Writes owner edits of the idle timeout, newest wins. No retry loop: a failure shows a hint
 /// and the next edit or reconnect tries again.
@@ -1095,6 +1097,7 @@ struct PresenceSync {
 	remote_changed: Arc<tokio::sync::Notify>,
 	presence: watch::Sender<model::OwnPresence>,
 	account: Arc<watch::Sender<Option<model::OwnPresence>>>,
+	idle_timeout: watch::Sender<Option<u32>>,
 	note: watch::Sender<Option<&'static str>>,
 	finished: watch::Sender<Option<Failure>>,
 	wake: egui::Context,
@@ -1110,6 +1113,7 @@ async fn run_presence_sync(sync: PresenceSync) {
 		remote_changed,
 		presence,
 		account,
+		idle_timeout,
 		note,
 		finished,
 		wake,
@@ -1164,15 +1168,27 @@ async fn run_presence_sync(sync: PresenceSync) {
 		if !refresh {
 			continue;
 		}
-		let remote =
-			match tokio::time::timeout(Duration::from_secs(8), api.account_presence()).await {
-				Ok(Ok(remote)) if remote.valid() => remote,
+		let (remote, remote_timeout) =
+			match tokio::time::timeout(Duration::from_secs(8), api.account_status()).await {
+				Ok(Ok((remote, timeout))) if remote.valid() => (remote, timeout),
 				Ok(Err(failure)) if failure.ends_session() => return stop(failure),
 				// Keep the current status; the next change or reconnect reads again.
 				_ => continue,
 			};
+		let timeout_changed = remote_timeout.is_some_and(|secs| {
+			idle_timeout.send_if_modified(|slot| {
+				let changed = *slot != Some(secs);
+				if changed {
+					*slot = Some(secs);
+				}
+				changed
+			})
+		});
 		// An edit made while reading is newer than what Discord returned.
 		if edits.has_changed().unwrap_or(true) {
+			if timeout_changed {
+				wake.request_repaint();
+			}
 			continue;
 		}
 		let modified = presence.send_if_modified(|slot| {
@@ -1191,7 +1207,7 @@ async fn run_presence_sync(sync: PresenceSync) {
 		});
 		// Only adopt remote status while there is no unsaved local edit.
 		let cleared = note.send_replace(None).is_some();
-		if modified || adopted || cleared {
+		if modified || adopted || cleared || timeout_changed {
 			wake.request_repaint();
 		}
 	}
@@ -2015,13 +2031,30 @@ fn write_queue_full_event(command: Command) -> Event {
 		Err(Failure::ProtocolAt(message))
 	}
 	match command {
-		Command::Polls(request) => Event::Polls(client_core::polls::Event::Result {
-			channel: request.channel,
-			message: request.message,
-			request: request.request,
-			result: busy("Write queue is full; poll action was not sent"),
-		}),
+		Command::Polls(request) => match request.action {
+			client_core::polls::Action::Voters { answer, .. } => {
+				Event::Polls(client_core::polls::Event::Voters {
+					channel: request.channel,
+					message: request.message.unwrap_or(model::Id(0)),
+					answer,
+					request: request.request,
+					result: busy("Write queue is full; poll voters were not loaded"),
+				})
+			}
+			_ => Event::Polls(client_core::polls::Event::Result {
+				channel: request.channel,
+				message: request.message,
+				request: request.request,
+				result: busy("Write queue is full; poll action was not sent"),
+			}),
+		},
 		Command::Interaction(request) => {
+			Event::Interaction(client_core::interactions::Event::Submitted {
+				nonce: request.nonce,
+				result: busy("Write queue is full; interaction was not sent"),
+			})
+		}
+		Command::InvokeContextCommand(request) => {
 			Event::Interaction(client_core::interactions::Event::Submitted {
 				nonce: request.nonce,
 				result: busy("Write queue is full; interaction was not sent"),
@@ -2030,6 +2063,10 @@ fn write_queue_full_event(command: Command) -> Event {
 		Command::MessagingPermissions { request, .. } => Event::MessagingPermissions {
 			request,
 			result: busy("Write queue is full; messaging permissions were not sent"),
+		},
+		Command::UserSettings { request, .. } => Event::UserSettings {
+			request,
+			result: busy("Write queue is full; account settings request was not sent"),
 		},
 		Command::ChannelAction {
 			guild,
@@ -2042,6 +2079,17 @@ fn write_queue_full_event(command: Command) -> Event {
 			request,
 			result: busy("Write queue is full; channel action was not sent"),
 		}),
+		Command::ChannelInvites {
+			guild,
+			channel,
+			request,
+			..
+		} => Event::ChannelInvites {
+			guild,
+			channel,
+			request,
+			result: busy("Write queue is full; channel invites request was not sent"),
+		},
 		Command::ServerAdmin { guild, request, .. } => {
 			Event::ServerAdmin(client_core::server_admin::Event {
 				guild,
@@ -2049,6 +2097,15 @@ fn write_queue_full_event(command: Command) -> Event {
 				result: busy("Write queue is full; server administration was not sent"),
 			})
 		}
+		Command::ServerExtras { guild, request, .. } => Event::ServerExtras {
+			guild,
+			request,
+			result: busy("Write queue is full; server settings request was not sent"),
+		},
+		Command::StageEvents { request, .. } => Event::StageEvents {
+			request,
+			result: busy("Write queue is full; stage/event request was not sent"),
+		},
 		Command::ServerSettings { guild, request, .. } => {
 			Event::ServerSettings(client_core::server_settings::Event {
 				guild,
@@ -2091,11 +2148,32 @@ fn write_queue_full_event(command: Command) -> Event {
 		Command::GuildFolders(_) => Event::GuildFolders(busy(
 			"Write queue is full; server organization was not sent",
 		)),
+		Command::InviteToServer {
+			guild,
+			user,
+			request,
+			..
+		} => Event::ServerAction(client_core::server_actions::Event::InviteSent {
+			guild,
+			user,
+			request,
+			result: busy("Write queue is full; invite was not sent"),
+		}),
 		Command::GroupAction { action, request } => {
-			Event::GroupAction(client_core::group_actions::Event::Written {
-				channel: action.channel(),
-				request,
-				result: busy("Write queue is full; group action was not sent"),
+			let channel = action.channel();
+			Event::GroupAction(match action {
+				client_core::group_actions::Action::CreateInvite { .. } => {
+					client_core::group_actions::Event::InviteCreated {
+						channel,
+						request,
+						result: busy("Write queue is full; group invite was not sent"),
+					}
+				}
+				_ => client_core::group_actions::Event::Written {
+					channel,
+					request,
+					result: busy("Write queue is full; group action was not sent"),
+				},
 			})
 		}
 		Command::ServerAction { action, request } => {
@@ -2176,6 +2254,49 @@ fn write_queue_full_event(command: Command) -> Event {
 			request,
 			result: busy("Write queue is full; forum posts were not sent"),
 		},
+		Command::ForumSearch {
+			parent, request, ..
+		} => Event::ForumSearch {
+			parent,
+			request,
+			result: busy("Write queue is full; forum search was not sent"),
+		},
+		Command::Mentions(command) => Event::Mentions(match command {
+			client_core::mentions_inbox::Command::Load { query, request } => {
+				client_core::mentions_inbox::Event::Loaded {
+					request,
+					query,
+					result: busy("Write queue is full; mentions were not loaded"),
+				}
+			}
+			client_core::mentions_inbox::Command::Dismiss { message, request } => {
+				client_core::mentions_inbox::Event::Dismissed {
+					message,
+					request,
+					result: busy("Write queue is full; mention was not dismissed"),
+				}
+			}
+		}),
+		Command::Crosspost {
+			channel,
+			message,
+			request,
+		} => Event::Crossposted {
+			channel,
+			message,
+			request,
+			result: busy("Write queue is full; crosspost was not sent"),
+		},
+		Command::FollowChannel {
+			source,
+			target,
+			request,
+		} => Event::ChannelFollowed {
+			source,
+			target,
+			request,
+			result: busy("Write queue is full; follow channel was not sent"),
+		},
 		Command::ThreadStarter {
 			thread, request, ..
 		} => Event::ThreadStarter {
@@ -2220,6 +2341,23 @@ fn write_queue_full_event(command: Command) -> Event {
 				result: busy("Write queue is full; reaction action was not sent"),
 			},
 			client_core::reactions::Command::Set {
+				channel,
+				message,
+				request,
+				..
+			}
+			| client_core::reactions::Command::RemoveAll {
+				channel,
+				message,
+				request,
+			}
+			| client_core::reactions::Command::RemoveEmoji {
+				channel,
+				message,
+				request,
+				..
+			}
+			| client_core::reactions::Command::RemoveUser {
 				channel,
 				message,
 				request,
@@ -2434,6 +2572,7 @@ mod tests {
 		let (edits, changes) = watch::channel(None);
 		let (presence, _) = watch::channel(model::OwnPresence::default());
 		let (account, _) = watch::channel(None);
+		let (idle_timeout, _) = watch::channel(None);
 		let (note, _) = watch::channel(None);
 		let (finished, reason) = watch::channel(None);
 		edits.send_replace(Some(model::OwnPresence::default()));
@@ -2444,6 +2583,7 @@ mod tests {
 			remote_changed: Arc::new(tokio::sync::Notify::new()),
 			presence,
 			account: Arc::new(account),
+			idle_timeout,
 			note,
 			finished,
 			wake: egui::Context::default(),
@@ -3210,6 +3350,8 @@ mod tests {
 			event: client_core::Event::ChannelCreated(model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: model::Id(id),
 				guild: Some(model::Id(1)),
@@ -3258,6 +3400,7 @@ mod tests {
 			session_dnd: None,
 			warnings,
 			threads: Vec::new(),
+			initial_status: None,
 		}
 	}
 
@@ -3520,6 +3663,8 @@ mod tests {
 				.map(|(index, kind)| Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(11 + index as u64),
 					guild: None,
@@ -4973,6 +5118,7 @@ mod tests {
 			delivery: model::Delivery::Sending,
 			confirmed: None,
 			reply: None,
+			tts: false,
 		});
 
 		let send_event = queue_write(
@@ -4983,6 +5129,7 @@ mod tests {
 				content: "hello".into(),
 				nonce: "n-1".into(),
 				reply: None,
+				tts: false,
 			},
 		)
 		.unwrap()

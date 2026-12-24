@@ -1,5 +1,6 @@
-//! Applies notification device choices to filtered messages and explicit call ringing state.
-use client_core::{State, auth::AuthState};
+//! Applies notification device choices to filtered messages, local PowerModule alerts,
+//! and explicit call ringing state.
+use client_core::{State, auth::AuthState, notifications::LocalAlertKind};
 use model::{
 	Id, PresenceStatus,
 	notification_preferences::{Device, Sound},
@@ -9,6 +10,13 @@ use std::time::{Duration, Instant};
 pub enum Alert {
 	Message {
 		channel: Id,
+		title: String,
+		body: String,
+		avatar_key: String,
+		image_path: Option<String>,
+	},
+	Local {
+		channel: Option<Id>,
 		title: String,
 		body: String,
 		avatar_key: String,
@@ -162,32 +170,47 @@ impl Runtime {
 		fixture: bool,
 	) -> Option<Alert> {
 		let live = !fixture && !state.demo && state.auth == AuthState::Authenticated;
-		let suppressed = ui.streamer_mode_active() || ui.auto_dnd_active;
-		let audible = live && ui.own_presence.status != PresenceStatus::DoNotDisturb && !suppressed;
+		let streamer_active = ui.streamer_mode_active();
+		let dnd = ui.own_presence.status == PresenceStatus::DoNotDisturb;
+		let desktop_allowed = live
+			&& !dnd && !ui.auto_dnd_active
+			&& !(streamer_active && ui.streamer_mode.streamer_disable_notifications);
+		let sound_allowed = live
+			&& !dnd && !ui.auto_dnd_active
+			&& !(streamer_active && ui.streamer_mode.streamer_disable_sounds);
 		let options = ui.notification_options;
 		let badges = platform::badge::supported() && options.unread_badge;
-		if options != self.options || (self.was_audible && !audible) {
+		if options != self.options || (self.was_audible && !sound_allowed) {
 			self.sounds.stop();
 			self.ptt_sounds.stop();
 			self.options = options;
 		}
-		self.was_audible = audible;
+		self.was_audible = sound_allowed;
 		let focused = ctx.input(|i| {
 			i.focused
 				&& i.viewport().visible() != Some(false)
 				&& i.viewport().minimized != Some(true)
 		});
 		let incoming = state.voice.incoming.filter(|id| {
-			audible && state.notification_allowed(*id) && options.allows(Sound::IncomingRing)
+			sound_allowed && state.notification_allowed(*id) && options.allows(Sound::IncomingRing)
 		});
 		// Dialing is explicit local feedback, like mute/camera cues; DND only silences alerts.
-		let outgoing = state
-			.outgoing_ring()
-			.filter(|_| live && options.allows(Sound::OutgoingRing));
+		let outgoing = state.outgoing_ring().filter(|_| {
+			live && !(streamer_active && ui.streamer_mode.streamer_disable_sounds)
+				&& options.allows(Sound::OutgoingRing)
+		});
 		let ringing = incoming
 			.map(|id| (id, Sound::IncomingRing))
 			.or_else(|| outgoing.map(|id| (id, Sound::OutgoingRing)));
-		let (alert, sound) = self.deliver(state, ui, audible, focused, ringing, Instant::now());
+		let (alert, sound) = self.deliver(
+			state,
+			ui,
+			desktop_allowed,
+			sound_allowed,
+			focused,
+			ringing,
+			Instant::now(),
+		);
 		if self.ring.is_some() {
 			ctx.request_repaint_after(Duration::from_millis(250));
 		}
@@ -248,14 +271,16 @@ impl Runtime {
 		};
 		alert
 	}
-	/// Turns queued message notifications, the call ringtone and a settings preview into
-	/// at most one desktop alert and one sound, and records which direct conversations used
-	/// up their one ping.
+	/// Turns queued message notifications, local PowerModule alerts, the call ringtone,
+	/// and a settings preview into at most one desktop alert and one sound, and records
+	/// which direct conversations used up their one ping.
+	#[allow(clippy::too_many_arguments)]
 	fn deliver(
 		&mut self,
 		state: &mut State,
 		ui: &mut ui::MessagingUi,
-		audible: bool,
+		desktop_allowed: bool,
+		sound_allowed: bool,
 		focused: bool,
 		ringing: Option<(Id, Sound)>,
 		now: Instant,
@@ -277,8 +302,8 @@ impl Runtime {
 			} else {
 				Sound::Message
 			};
-			let desktop = audible && ui.notifications_enabled && !current;
-			let audio = audible && options.allows(cue);
+			let desktop = desktop_allowed && ui.notifications_enabled && !current;
+			let audio = sound_allowed && options.allows(cue);
 			let key = (
 				notification.is_direct(),
 				notification.channel,
@@ -311,6 +336,67 @@ impl Runtime {
 			if audio {
 				sound = Some(cue);
 				sounded = Some((key, cue));
+			}
+		}
+		while let Some(local) = state.take_local_alert() {
+			let image_path = (!local.avatar_key.is_empty())
+				.then(|| {
+					state.user.as_ref().and_then(|user| {
+						crate::avatars::notification_image_path(user.id, &local.avatar_key)
+					})
+				})
+				.flatten();
+			match local.kind {
+				LocalAlertKind::KeywordMatch => {
+					let current = focused && local.channel.is_some_and(|ch| ui.viewing_latest(ch));
+					if current {
+						continue;
+					}
+					if desktop_allowed && ui.notifications_enabled {
+						alert = Some(match local.channel {
+							Some(channel) => Alert::Message {
+								channel,
+								title: local.title,
+								body: local.body,
+								avatar_key: local.avatar_key,
+								image_path,
+							},
+							None => Alert::Local {
+								channel: None,
+								title: local.title,
+								body: local.body,
+								avatar_key: local.avatar_key,
+								image_path,
+							},
+						});
+					}
+					if sound_allowed && options.allows(Sound::Message) {
+						sound = Some(Sound::Message);
+					}
+				}
+				LocalAlertKind::FriendOnline
+				| LocalAlertKind::StreamStarted
+				| LocalAlertKind::FriendRemoved
+				| LocalAlertKind::GuildRemoved => {
+					if desktop_allowed && ui.notification_extras.in_app_toasts {
+						ui.toasts.push(
+							ui::design::Level::Info,
+							format!("{}: {}", local.title, local.body),
+						);
+					}
+					if desktop_allowed && ui.notifications_enabled {
+						alert = Some(Alert::Local {
+							channel: local.channel,
+							title: local.title,
+							body: local.body,
+							avatar_key: local.avatar_key,
+							image_path,
+						});
+					}
+					if sound_allowed && options.allows(Sound::Message) {
+						sound = Some(Sound::Message);
+					}
+				}
 			}
 		}
 		// A ringtone or preview chosen below replaces the message sound and its attribution.
@@ -493,7 +579,7 @@ mod tests {
 		let mut runtime = Runtime::default();
 		let deliver =
 			|runtime: &mut Runtime, state: &mut State, ui: &mut ui::MessagingUi, audible: bool| {
-				let (alert, sound) = runtime.deliver(state, ui, audible, false, None, now);
+				let (alert, sound) = runtime.deliver(state, ui, audible, audible, false, None, now);
 				(alert.is_some(), sound)
 			};
 		let first = send(&mut state, dm.id);
@@ -715,5 +801,223 @@ mod tests {
 		assert_eq!(cues.update(true, true, true), Some(Sound::PttStart));
 		assert_eq!(cues.update(false, true, false), None);
 		assert_eq!(cues.update(true, true, false), None);
+	}
+
+	#[test]
+	fn keyword_notify_and_power_module_alerts_respect_mutes_dnd_and_granular_streamer_mode() {
+		use client_core::{
+			Envelope, Event,
+			notifications::{self, LocalNotificationConfig},
+			permissions, presence, user_actions, voice,
+		};
+
+		let mut state = test_support::demo_state();
+		let server = state
+			.channels
+			.iter()
+			.find(|c| c.guild.is_some() && c.kind == 0)
+			.expect("demo has a server text channel")
+			.clone();
+		let dm = state
+			.channels
+			.iter()
+			.find(|c| c.guild.is_none() && c.kind == 1)
+			.expect("demo has a DM")
+			.clone();
+		let friend = dm.recipients[0].clone();
+
+		state
+			.apply_notification_preferences(notifications::Event::Settings {
+				entries: vec![notifications::Setting {
+					guild: server.guild,
+					muted: Some(false),
+					level: Some(1), // Only @mentions
+					..Default::default()
+				}],
+				replace: true,
+			})
+			.unwrap();
+		state
+			.apply_notification_preferences(notifications::Event::Presence(Some(false)))
+			.unwrap();
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::UserAction(user_actions::Event::Friends(Some(vec![(
+				friend.clone(),
+				"demo_friend".into(),
+			)]))),
+		});
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::UserAction(user_actions::Event::Relationships(Some(vec![]))),
+		});
+		state.set_local_notification_config(LocalNotificationConfig {
+			keyword_notify: true,
+			keyword_patterns: vec!["deploy*prod".into(), "urgent".into()],
+			friend_notifications: true,
+			stream_notifications: true,
+			relationship_notifier: true,
+		});
+
+		let mut ui = ui::MessagingUi::default();
+		ui.notifications_enabled = true;
+		let now = Instant::now();
+		let mut runtime = Runtime::default();
+
+		// 1. Background keyword match in mentions-only channel fires desktop alert + sound.
+		let mut msg = test_support::message(9_100_000_001, server.id);
+		msg.author = friend.clone();
+		msg.content = "We are about to DEPLOY to PROD right now".into();
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::Message(msg),
+		});
+		let (alert, sound) = runtime.deliver(&mut state, &mut ui, true, true, false, None, now);
+		assert!(matches!(
+			alert,
+			Some(Alert::Message { channel, ref title, .. }) if channel == server.id && title.contains("deploy*prod")
+		));
+		assert_eq!(sound, Some(Sound::Message));
+
+		// 2. Non-matching message produces nothing.
+		let mut msg2 = test_support::message(9_100_000_002, server.id);
+		msg2.author = friend.clone();
+		msg2.content = "Just saying hello".into();
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::Message(msg2),
+		});
+		let (alert, sound) = runtime.deliver(&mut state, &mut ui, true, true, false, None, now);
+		assert!(alert.is_none() && sound.is_none());
+
+		// 3. Granular Streamer Mode: notifications blocked while sounds still play (and vice versa).
+		let mut msg3 = test_support::message(9_100_000_003, server.id);
+		msg3.author = friend.clone();
+		msg3.content = "URGENT ping".into();
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::Message(msg3),
+		});
+		let (alert, sound) = runtime.deliver(&mut state, &mut ui, false, true, false, None, now);
+		assert!(alert.is_none());
+		assert_eq!(sound, Some(Sound::Message));
+
+		// 4. Muted channel suppresses KeywordNotify.
+		state
+			.apply_notification_preferences(notifications::Event::Settings {
+				entries: vec![notifications::Setting {
+					guild: server.guild,
+					muted: Some(true),
+					level: Some(1),
+					..Default::default()
+				}],
+				replace: true,
+			})
+			.unwrap();
+		let mut msg4 = test_support::message(9_100_000_004, server.id);
+		msg4.author = friend.clone();
+		msg4.content = "URGENT muted".into();
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::Message(msg4),
+		});
+		let (alert, sound) = runtime.deliver(&mut state, &mut ui, true, true, false, None, now);
+		assert!(alert.is_none() && sound.is_none());
+
+		// 5. FriendNotifications emits FriendOnline alert when friend transitions online.
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::DirectPresence(vec![presence::Update {
+				user: friend.id,
+				avatar: model::Patch::Absent,
+				status: model::Patch::Value("offline".into()),
+				custom_status: model::Patch::Null,
+				activities: model::Patch::Null,
+				clients: model::Patch::Null,
+			}]),
+		});
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::DirectPresence(vec![presence::Update {
+				user: friend.id,
+				avatar: model::Patch::Absent,
+				status: model::Patch::Value("online".into()),
+				custom_status: model::Patch::Null,
+				activities: model::Patch::Null,
+				clients: model::Patch::Null,
+			}]),
+		});
+		let (alert, _) = runtime.deliver(&mut state, &mut ui, true, true, false, None, now);
+		assert!(matches!(
+			alert,
+			Some(Alert::Local { ref title, .. }) if title.contains("online")
+		));
+
+		// 6. StreamNotifications emits StreamStarted alert on streaming false -> true.
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::Voice(voice::Event::State {
+				guild: server.guild,
+				channel: Some(server.id),
+				user: friend.id,
+				member: None,
+				request: None,
+				negotiation_revision: None,
+				session: None,
+				muted: false,
+				deafened: false,
+				server_muted: false,
+				server_deafened: false,
+				video: false,
+				streaming: true,
+			}),
+		});
+		let (alert, _) = runtime.deliver(&mut state, &mut ui, true, true, false, None, now);
+		assert!(matches!(
+			alert,
+			Some(Alert::Local { ref title, .. }) if title.contains("started streaming")
+		));
+
+		// 7. RelationshipNotifier emits FriendRemoved on unexpected removal.
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::UserAction(user_actions::Event::Friend {
+				user: friend.id,
+				friend: false,
+				profile: None,
+			}),
+		});
+		let (alert, _) = runtime.deliver(&mut state, &mut ui, true, true, false, None, now);
+		assert!(matches!(
+			alert,
+			Some(Alert::Local { ref title, .. }) if title == "Friend removed"
+		));
+
+		// 8. RelationshipNotifier emits GuildRemoved on unexpected guild removal (not outage/self-leave).
+		let guild_id = server.guild.expect("server channel has guild");
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::Permissions(permissions::Event::UnavailableGuild(guild_id)),
+		});
+		let (alert, _) = runtime.deliver(&mut state, &mut ui, true, true, false, None, now);
+		assert!(matches!(
+			alert,
+			Some(Alert::Local { ref title, .. }) if title == "Removed from server"
+		));
+
+		// 9. Do Not Disturb suppresses local power-module alerts.
+		state
+			.apply_notification_preferences(notifications::Event::Presence(Some(true)))
+			.unwrap();
+		state.apply(Envelope {
+			generation: state.generation,
+			event: Event::UserAction(user_actions::Event::Friend {
+				user: friend.id,
+				friend: false,
+				profile: None,
+			}),
+		});
+		let (alert, sound) = runtime.deliver(&mut state, &mut ui, true, true, false, None, now);
+		assert!(alert.is_none() && sound.is_none());
 	}
 }

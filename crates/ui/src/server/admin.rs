@@ -35,6 +35,7 @@ enum Dialog {
 	Kick {
 		user: Id,
 		name: String,
+		reason: String,
 	},
 	Unban {
 		user: Id,
@@ -61,6 +62,7 @@ pub(crate) struct Admin {
 	query_initialized: bool,
 	query_changed: Option<f64>,
 	ban_search: String,
+	ban_server_query: Option<String>,
 	ban_user_id: String,
 	ban_delete_choice: usize,
 	ban_reason: String,
@@ -452,25 +454,89 @@ impl Admin {
 		});
 		ui.add_space(16.0);
 		design::section(ui, "Banned Users", None);
-		let search_width = (ui.available_width() - 44.0).clamp(140.0, 360.0);
-		egui::Frame::new()
-			.stroke(egui::Stroke::new(1.0, colors.border))
-			.corner_radius(7)
-			.inner_margin(egui::Margin::symmetric(8, 5))
-			.show(ui, |ui| {
-				ui.horizontal(|ui| {
-					icons::inline(ui, icons::Icon::Search, 14.0, colors.muted);
-					ui.add(
-						egui::TextEdit::singleline(&mut self.ban_search)
-							.align(egui::Align2::LEFT_CENTER)
-							.frame(egui::Frame::NONE)
-							.font(egui::FontId::proportional(13.0))
-							.hint_text("Search banned users by username, ID, or reason...")
-							.desired_width(search_width)
-							.char_limit(100),
-					);
+		let search_width = (ui.available_width() - 220.0).clamp(140.0, 340.0);
+		let mut run_server_search = false;
+		let mut clear_server_search = false;
+		ui.horizontal_wrapped(|ui| {
+			egui::Frame::new()
+				.stroke(egui::Stroke::new(1.0, colors.border))
+				.corner_radius(7)
+				.inner_margin(egui::Margin::symmetric(8, 5))
+				.show(ui, |ui| {
+					ui.horizontal(|ui| {
+						icons::inline(ui, icons::Icon::Search, 14.0, colors.muted);
+						let input = ui.add(
+							egui::TextEdit::singleline(&mut self.ban_search)
+								.align(egui::Align2::LEFT_CENTER)
+								.frame(egui::Frame::NONE)
+								.font(egui::FontId::proportional(13.0))
+								.hint_text(crate::i18n::translate("server-bans-search-hint"))
+								.desired_width(search_width)
+								.char_limit(100),
+						);
+						if input.lost_focus()
+							&& ui.input(|i| i.key_pressed(egui::Key::Enter))
+							&& !self.ban_search.trim().is_empty()
+						{
+							run_server_search = true;
+						}
+					});
 				});
-			});
+			let can_search = !self.ban_search.trim().is_empty()
+				&& !state.server_admin.pending
+				&& !state.server_admin.needs_refresh
+				&& (state.demo || state.gateway_connected);
+			if ui
+				.add_enabled_ui(can_search, |ui| {
+					design::button(ui, "server-bans-search-server", design::ButtonKind::Outline)
+				})
+				.inner
+				.clicked()
+			{
+				run_server_search = true;
+			}
+			if self.ban_server_query.is_some()
+				&& ui
+					.add_enabled_ui(!state.server_admin.pending, |ui| {
+						design::button(ui, "server-bans-search-reset", design::ButtonKind::Outline)
+					})
+					.inner
+					.clicked()
+			{
+				clear_server_search = true;
+			}
+		});
+		if run_server_search {
+			let trimmed = self.ban_search.trim().to_owned();
+			if !trimmed.is_empty()
+				&& let Some(command) = state.request_server_admin(
+					guild,
+					Action::SearchBans {
+						query: trimmed.clone(),
+					},
+				) {
+				commands.push(command);
+				self.ban_server_query = Some(trimmed);
+				self.error = None;
+			}
+		} else if clear_server_search {
+			self.ban_search.clear();
+			self.ban_server_query = None;
+			if let Some(command) = state.request_server_admin(guild, Action::LoadBans) {
+				commands.push(command);
+				self.error = None;
+			}
+		}
+		if let Some(active_query) = &self.ban_server_query {
+			ui.label(
+				RichText::new(crate::i18n::translate_args(
+					"server-bans-search-active",
+					&[("query", active_query)],
+				))
+				.size(12.0)
+				.color(colors.muted),
+			);
+		}
 		ui.add_space(10.0);
 		let Some(bans) = state.server_admin.bans.as_ref() else {
 			if state.server_admin.pending {
@@ -1390,6 +1456,7 @@ impl Admin {
 			self.dialog = Some(Dialog::Kick {
 				user: member.user.id,
 				name: member.user.name.clone(),
+				reason: String::new(),
 			});
 			ui.close();
 		}
@@ -1469,7 +1536,10 @@ impl Admin {
 						)
 						.labelled_by(label.id);
 					}
-					Dialog::Delete { .. } | Dialog::Kick { .. } => {}
+					Dialog::Delete { .. } => {}
+					Dialog::Kick { reason, .. } => {
+						crate::moderation::ban_reason_picker(ui, "member-kick-reason", reason);
+					}
 					Dialog::Unban { reason, .. } => {
 						let label = crate::dialog::label(ui, "Audit log reason (optional)");
 						crate::dialog::input(
@@ -1585,7 +1655,7 @@ impl Admin {
 							},
 						);
 					}
-					Dialog::Kick { user, .. } => {
+					Dialog::Kick { user, reason, .. } => {
 						ui.add_enabled_ui(
 							ready && state.can_kick_guild_member(guild, *user),
 							|ui| {
@@ -1596,7 +1666,11 @@ impl Admin {
 								)
 								.clicked()
 								{
-									action = Some(Action::Kick { user: *user });
+									action = Some(Action::Kick {
+										user: *user,
+										reason: (!reason.trim().is_empty())
+											.then(|| reason.trim().to_owned()),
+									});
 								}
 							},
 						);

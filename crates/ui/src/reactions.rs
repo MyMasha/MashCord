@@ -1,9 +1,10 @@
-use model::{Reaction, ReactionEmoji};
+use model::{Id, Reaction, ReactionEmoji};
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
 	Reload,
 	Toggle(ReactionEmoji),
+	ToggleBurst(ReactionEmoji),
 	Inspect(ReactionEmoji, bool),
 }
 
@@ -126,30 +127,74 @@ pub fn show(
 		if writing || refreshing {
 			ui.visuals_mut().disabled_alpha = 1.0;
 		}
+		let who_reacted = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::WhoReacted);
+		let colors = crate::design::palette(ui);
 		for reaction in reactions {
 			let label = format!("{} {}", reaction.emoji.label(), reaction.count);
 			let button =
 				reaction_button(ui.ctx(), media.0, &reaction.emoji, reaction.count, media.1);
+			let active = reaction.me || reaction.me_burst;
+			let mut styled = button
+				.gap(4.0)
+				.min_size(egui::vec2(0.0, 26.0))
+				.corner_radius(6)
+				.selected(active);
+			if reaction.me_burst {
+				styled = styled
+					.fill(crate::design::mix(colors.raised, colors.accent, 0.28))
+					.stroke(egui::Stroke::new(1.5, colors.accent));
+			}
 			let response = ui.add_enabled(
 				!writing
 					&& !refreshing && reaction.emoji.name.is_some()
-					&& can_react(&reaction.emoji, !reaction.me),
-				button
-					.gap(4.0)
-					.min_size(egui::vec2(0.0, 26.0))
-					.corner_radius(6)
-					.selected(reaction.me),
+					&& can_react(&reaction.emoji, !active),
+				styled,
 			);
+			if reaction.me_burst {
+				let badge_center =
+					egui::pos2(response.rect.right() - 2.0, response.rect.top() + 2.0);
+				ui.painter().circle_filled(badge_center, 5.5, colors.accent);
+				crate::icons::paint(
+					ui.painter(),
+					crate::icons::Icon::Sparkle,
+					egui::Rect::from_center_size(badge_center, egui::Vec2::splat(7.5)),
+					colors.accent_text,
+				);
+			}
 			response.widget_info(|| {
-				egui::WidgetInfo::selected(
-					egui::Role::Button,
-					response.enabled(),
-					reaction.me,
-					&label,
-				)
+				egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), active, &label)
 			});
 			let matching = details
 				.filter(|value| value.message == message && value.emoji.same(&reaction.emoji));
+			if who_reacted
+				&& let Some(value) = matching
+				&& !value.users.is_empty()
+			{
+				let colors = crate::design::palette(ui);
+				egui::Frame::new()
+					.fill(colors.base)
+					.stroke(egui::Stroke::new(1.0, colors.border))
+					.corner_radius(12)
+					.inner_margin(egui::Margin::symmetric(5, 2))
+					.show(ui, |ui| {
+						ui.horizontal(|ui| {
+							ui.spacing_mut().item_spacing.x = 3.0;
+							for reactor in value.users.iter().take(3) {
+								media.0.show_plain(ui, reactor, 16.0, media.1);
+							}
+							if let Some(first) = value.users.first() {
+								let summary = if value.users.len() > 1 {
+									format!("{} +{}", first.name, reaction.count.saturating_sub(1))
+								} else {
+									first.name.clone()
+								};
+								ui.label(
+									egui::RichText::new(summary).size(11.0).color(colors.muted),
+								);
+							}
+						});
+					});
+			}
 			if response.hovered() && matching.is_none() && action.is_none() {
 				action = Some(Action::Inspect(reaction.emoji.clone(), false));
 			}
@@ -228,7 +273,11 @@ pub fn show(
 			if secondary_clicked {
 				action = Some(Action::Inspect(reaction.emoji.clone(), true));
 			} else if clicked {
-				action = Some(Action::Toggle(reaction.emoji.clone()));
+				if reaction.me_burst && !reaction.me {
+					action = Some(Action::ToggleBurst(reaction.emoji.clone()));
+				} else {
+					action = Some(Action::Toggle(reaction.emoji.clone()));
+				}
 			}
 		}
 	});
@@ -248,20 +297,25 @@ pub fn show_frozen(
 		ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
 		ui.spacing_mut().interact_size.y = 26.0;
 		ui.visuals_mut().disabled_alpha = 1.0;
+		let colors = crate::design::palette(ui);
 		for reaction in reactions.unwrap_or_default() {
 			let label = format!("{} {}", reaction.emoji.label(), reaction.count);
 			let button =
 				reaction_button(ui.ctx(), media.0, &reaction.emoji, reaction.count, media.1);
-			let response = ui.add_enabled(
-				false,
-				button
-					.gap(4.0)
-					.min_size(egui::vec2(0.0, 26.0))
-					.corner_radius(6)
-					.selected(reaction.me),
-			);
+			let active = reaction.me || reaction.me_burst;
+			let mut styled = button
+				.gap(4.0)
+				.min_size(egui::vec2(0.0, 26.0))
+				.corner_radius(6)
+				.selected(active);
+			if reaction.me_burst {
+				styled = styled
+					.fill(crate::design::mix(colors.raised, colors.accent, 0.28))
+					.stroke(egui::Stroke::new(1.5, colors.accent));
+			}
+			let response = ui.add_enabled(false, styled);
 			response.widget_info(|| {
-				egui::WidgetInfo::selected(egui::Role::Button, false, reaction.me, &label)
+				egui::WidgetInfo::selected(egui::Role::Button, false, active, &label)
 			});
 		}
 	});
@@ -370,6 +424,12 @@ pub fn show_users(
 	let mut more = false;
 	let mut close = false;
 	let mut profile = None;
+	let mut remove_emoji: Option<(Id, Id, ReactionEmoji)> = None;
+	let mut remove_user: Option<(Id, Id, ReactionEmoji, Id)> = None;
+	let can_manage = state.can_manage_reactions(details.channel, details.message);
+	let msg_channel = details.channel;
+	let msg_id = details.message;
+	let current_emoji = details.emoji.clone();
 	let response = crate::dialog::Dialog::new(
 		"reaction-users",
 		crate::i18n::translate("reactions-show-users-reactions"),
@@ -397,6 +457,18 @@ pub fn show_users(
 					}
 				}
 			});
+			if can_manage {
+				ui.add_space(6.0);
+				if ui
+					.button(
+						egui::RichText::new(crate::i18n::translate("reactions-remove-emoji"))
+							.color(crate::design::palette(ui).danger),
+					)
+					.clicked()
+				{
+					remove_emoji = Some((msg_channel, msg_id, current_emoji.clone()));
+				}
+			}
 		});
 		dialog.scroll(LIST_RESERVED, |ui| {
 			if details.users.is_empty() && details.loading {
@@ -410,12 +482,36 @@ pub fn show_users(
 				);
 			}
 			for user in &details.users {
+				let mut removed_this = false;
 				let row = ui
 					.horizontal(|ui| {
 						avatars.show_plain(ui, user, REACTOR_AVATAR, state.demo);
 						ui.label(crate::design::medium(ui, &user.name, 15.0));
+						if can_manage {
+							ui.with_layout(
+								egui::Layout::right_to_left(egui::Align::Center),
+								|ui| {
+									if ui
+										.button(
+											egui::RichText::new(crate::i18n::translate(
+												"reactions-remove-user",
+											))
+											.size(12.0)
+											.color(crate::design::palette(ui).danger),
+										)
+										.clicked()
+									{
+										removed_this = true;
+									}
+								},
+							);
+						}
 					})
 					.response;
+				if removed_this {
+					remove_user = Some((msg_channel, msg_id, current_emoji.clone(), user.id));
+					continue;
+				}
 				// The avatar and name open the full profile, which takes this dialog's place.
 				let person = ui
 					.interact(
@@ -473,8 +569,16 @@ pub fn show_users(
 	close |= response.close || profile.is_some();
 	if close {
 		state.close_reaction_users();
+	} else if let Some((channel, message, emoji)) = remove_emoji {
+		if let Some(command) = state.remove_emoji_reactions(channel, message, emoji) {
+			commands.push(command);
+		}
+	} else if let Some((channel, message, emoji, user)) = remove_user {
+		if let Some(command) = state.remove_user_reaction(channel, message, emoji, user) {
+			commands.push(command);
+		}
 	} else if let Some(emoji) = select {
-		if let Some(command) = state.request_reaction_users(details.message, emoji, true) {
+		if let Some(command) = state.request_reaction_users(msg_id, emoji, true) {
 			commands.push(command);
 		}
 	} else if more && let Some(command) = state.next_reaction_users_page() {

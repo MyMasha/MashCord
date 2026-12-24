@@ -140,6 +140,8 @@ impl MessagingUi {
 						profile.accent_color.map(Some)
 					},
 					avatar: None,
+					banner: None,
+					theme_colors: None,
 				};
 				queue_or(
 					state.save_own_profile(changes),

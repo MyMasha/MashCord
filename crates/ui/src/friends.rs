@@ -34,6 +34,7 @@ enum Tab {
 	All,
 	Pending,
 	Restricted,
+	Ignored,
 	Add,
 }
 fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
@@ -61,7 +62,7 @@ impl Friends {
 		if query.is_empty() {
 			return true;
 		}
-		let username = if self.tab == Tab::Restricted {
+		let username = if matches!(self.tab, Tab::Restricted | Tab::Ignored) {
 			state
 				.restricted_user(user.id)
 				.map(|(_, name, _)| name.as_str())
@@ -85,17 +86,23 @@ impl Friends {
 		}
 		let query = self.query.trim().to_lowercase();
 		// ponytail: cold Online builds scan bounded presences; index only if rebuilds warrant it.
-		let mut friends: Vec<_> = if self.tab == Tab::Restricted {
-			state
+		let mut friends: Vec<_> = match self.tab {
+			Tab::Restricted => state
 				.restricted_users()
+				.filter(|(_, _, ignored)| !*ignored)
 				.map(|(user, _, _)| user)
 				.filter(|user| self.matches(state, user, &query))
-				.collect()
-		} else {
-			state
+				.collect(),
+			Tab::Ignored => state
+				.restricted_users()
+				.filter(|(_, _, ignored)| *ignored)
+				.map(|(user, _, _)| user)
+				.filter(|user| self.matches(state, user, &query))
+				.collect(),
+			_ => state
 				.friends()
 				.filter(|user| self.matches(state, user, &query))
-				.collect()
+				.collect(),
 		};
 		friends.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
 		// At most MAX_RELATIONSHIPS fixed-size IDs (32,000 bytes); no profiles retained.
@@ -452,6 +459,7 @@ impl MessagingUi {
 						(Tab::All, language.text("friends-all")),
 						(Tab::Pending, language.text("friends-pending")),
 						(Tab::Restricted, language.text("friends-blocked-ignored")),
+						(Tab::Ignored, language.text("friends-ignored-tab")),
 						(Tab::Add, language.text("friends-add")),
 					] {
 						let count = (tab == Tab::Pending)
@@ -600,6 +608,7 @@ impl MessagingUi {
 							match self.friends.tab {
 								Tab::All => language.text("friends-all-heading"),
 								Tab::Restricted => language.text("friends-blocked-heading"),
+								Tab::Ignored => language.text("friends-ignored-heading"),
 								_ => language.text("friends-online"),
 							},
 							self.friends.list.len()
@@ -611,34 +620,38 @@ impl MessagingUi {
 				ui.spacing_mut().item_spacing.y = 0.0;
 				if self.friends.list.is_empty() {
 					let searching = !self.friends.query.trim().is_empty();
-					let title =
-						if self.friends.tab == Tab::Restricted && !state.restricted_users_known() {
-							language.text("friends-blocked-unavailable")
-						} else if self.friends.tab != Tab::Restricted && !state.friends_known() {
-							language.text("friends-unavailable")
-						} else if searching {
-							language.text(if self.friends.tab == Tab::Restricted {
-								"friends-no-blocked-search"
-							} else {
-								"friends-no-search"
-							})
-						} else if self.friends.tab == Tab::Restricted {
-							language.text("friends-no-blocked")
-						} else if self.friends.tab == Tab::All {
-							language.text("friends-none-yet")
-						} else {
-							language.text("friends-none-online")
-						};
+					let is_restricted = matches!(self.friends.tab, Tab::Restricted | Tab::Ignored);
+					let title = if is_restricted && !state.restricted_users_known() {
+						language.text("friends-blocked-unavailable")
+					} else if !is_restricted && !state.friends_known() {
+						language.text("friends-unavailable")
+					} else if searching {
+						language.text(match self.friends.tab {
+							Tab::Restricted => "friends-no-blocked-search",
+							Tab::Ignored => "friends-no-ignored-search",
+							_ => "friends-no-search",
+						})
+					} else if self.friends.tab == Tab::Restricted {
+						language.text("friends-no-blocked")
+					} else if self.friends.tab == Tab::Ignored {
+						language.text("friends-no-ignored")
+					} else if self.friends.tab == Tab::All {
+						language.text("friends-none-yet")
+					} else {
+						language.text("friends-none-online")
+					};
 					let detail = if searching {
 						language.text("friends-try-different")
 					} else if self.friends.tab == Tab::Restricted {
 						language.text("friends-blocked-help")
+					} else if self.friends.tab == Tab::Ignored {
+						language.text("friends-ignored-help")
 					} else {
 						language.text("friends-add-help")
 					};
 					design::empty_state(
 						ui,
-						if self.friends.tab == Tab::Restricted {
+						if is_restricted {
 							Icon::ShieldWarning
 						} else {
 							Icon::People
@@ -649,10 +662,13 @@ impl MessagingUi {
 					return;
 				}
 				let mut after_hot = false;
+				let is_restricted = matches!(self.friends.tab, Tab::Restricted | Tab::Ignored);
 				self.scroll
 					.attach(
 						ui,
-						if self.friends.tab == Tab::Restricted {
+						if self.friends.tab == Tab::Ignored {
+							"ignored-users"
+						} else if self.friends.tab == Tab::Restricted {
 							"restricted-users"
 						} else {
 							"friends-list"
@@ -661,7 +677,7 @@ impl MessagingUi {
 					)
 					.show_rows(ui, ROW, self.friends.list.len(), |ui, range| {
 						for index in range {
-							let restricted = (self.friends.tab == Tab::Restricted)
+							let restricted = is_restricted
 								.then(|| state.restricted_user(self.friends.list[index]))
 								.flatten();
 							let user = restricted
@@ -1598,7 +1614,7 @@ mod tests {
 						.user_display_name(user)
 						.to_lowercase()
 						.contains(&query)
-					|| if friends.tab == Tab::Restricted {
+					|| if matches!(friends.tab, Tab::Restricted | Tab::Ignored) {
 						state
 							.restricted_user(user.id)
 							.map(|(_, name, _)| name.as_str())
@@ -1607,14 +1623,20 @@ mod tests {
 					}
 					.is_some_and(|name| name.to_lowercase().contains(&query)))
 		};
-		let mut rows: Vec<_> = if friends.tab == Tab::Restricted {
-			state
+		let mut rows: Vec<_> = match friends.tab {
+			Tab::Restricted => state
 				.restricted_users()
+				.filter(|(_, _, ignored)| !*ignored)
 				.map(|(user, _, _)| user)
 				.filter(filter)
-				.collect()
-		} else {
-			state.friends().filter(filter).collect()
+				.collect(),
+			Tab::Ignored => state
+				.restricted_users()
+				.filter(|(_, _, ignored)| *ignored)
+				.map(|(user, _, _)| user)
+				.filter(filter)
+				.collect(),
+			_ => state.friends().filter(filter).collect(),
 		};
 		rows.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
 		rows.into_iter().map(|user| user.id).collect()

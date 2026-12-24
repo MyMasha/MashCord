@@ -50,6 +50,9 @@ fn link(
 	}
 	if target.is_some() {
 		text = text.color(ui.visuals().hyperlink_color);
+		if crate::design::always_underline_links() {
+			text = text.underline();
+		}
 	}
 	let response = ui.add(egui::Label::new(text).wrap().sense(if target.is_some() {
 		egui::Sense::click()
@@ -567,6 +570,8 @@ pub fn show(
 	if message.embeds_suppressed {
 		return None;
 	}
+	let chat_extras = crate::privacy_tools::chat_extras(ui.ctx());
+	let hide_discord_links = crate::privacy_tools::streamer_hide_links(ui.ctx());
 	let source = crate::mentions::MentionSource {
 		state,
 		channel: message.channel,
@@ -580,6 +585,24 @@ pub fn show(
 		let embed = &group[0];
 		// Poll results render as a dedicated card next to their system row.
 		if embed.kind == "poll_result" {
+			index += count;
+			continue;
+		}
+		if hide_discord_links
+			&& embed
+				.url
+				.as_deref()
+				.is_some_and(crate::privacy_tools::is_discord_url)
+		{
+			index += count;
+			continue;
+		}
+		if inline_image(embed).is_some() {
+			if !chat_extras.show_inline_embeds {
+				index += count;
+				continue;
+			}
+		} else if !chat_extras.render_embeds {
 			index += count;
 			continue;
 		}

@@ -85,6 +85,16 @@ impl Settings {
 			voice_open_streams_in_popout: ui.voice_open_streams_in_popout,
 			voice_input: ui.voice_input.clone(),
 			voice_output: ui.voice_output.clone(),
+			voice_camera_device: ui.voice_camera_device.clone(),
+			voice_camera_rate: ui.voice_camera_rate.fps() as u8,
+			hide_self_camera_preview: ui.voice_stage.hide_self_camera_preview,
+			voice_extras: ui.voice_extras,
+			accessibility: ui.accessibility,
+			chat_extras: ui.chat_extras,
+			notification_extras: ui.notification_extras,
+			streamer_mode: ui.streamer_mode,
+			emoji_skin_tone: ui.emoji_skin_tone,
+			sync_locale: ui.sync_locale,
 			input_percent: ui.voice_gain.input_percent,
 			output_percent: ui.voice_gain.output_percent,
 			keybinds: ui.keybinds.clone(),
@@ -150,6 +160,21 @@ impl Settings {
 		ui.voice_open_streams_in_popout = value.voice_open_streams_in_popout;
 		ui.voice_input.clone_from(&value.voice_input);
 		ui.voice_output.clone_from(&value.voice_output);
+		ui.voice_camera_device
+			.clone_from(&value.voice_camera_device);
+		ui.voice_camera_rate = if value.voice_camera_rate == 15 {
+			model::voice_settings::CameraFrameRate::Fps15
+		} else {
+			model::voice_settings::CameraFrameRate::Fps30
+		};
+		ui.voice_stage.hide_self_camera_preview = value.hide_self_camera_preview;
+		ui.voice_extras = value.voice_extras;
+		ui.accessibility = value.accessibility;
+		ui.chat_extras = value.chat_extras;
+		ui.notification_extras = value.notification_extras;
+		ui.streamer_mode = value.streamer_mode;
+		ui.emoji_skin_tone = value.emoji_skin_tone;
+		ui.sync_locale = value.sync_locale;
 		ui.voice_gain.input_percent = value.input_percent;
 		ui.voice_gain.output_percent = value.output_percent;
 		ui.keybinds = value.keybinds.clone();

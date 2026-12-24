@@ -122,6 +122,8 @@ impl MessagingUi {
 					.size(14.0)
 					.color(p.muted),
 			);
+			design::divider(ui);
+			self.custom_rpc_native_card(ui);
 			return;
 		}
 		ui.add_space(4.0);
@@ -198,6 +200,84 @@ impl MessagingUi {
 				game.hidden = true;
 			} else {
 				self.registered_games.remove(index);
+			}
+		}
+		design::divider(ui);
+		self.custom_rpc_native_card(ui);
+	}
+
+	fn custom_rpc_native_card(&mut self, ui: &mut egui::Ui) {
+		let colors = design::palette(ui);
+		let mut next = (*self.power_modules).clone();
+		let mut enabled = next.is_enabled(model::PowerModuleId::CustomRpcNative);
+		let mut changed = false;
+
+		design::group(ui, "Native Custom Rich Presence", |ui| {
+			if design::switch(
+				ui,
+				"Show custom Rich Presence activity",
+				Some("Display a custom activity status natively on your profile without running an external RPC bridge."),
+				&mut enabled,
+			)
+			.changed()
+			{
+				next.set_enabled(model::PowerModuleId::CustomRpcNative, enabled);
+				changed = true;
+			}
+			if enabled {
+				design::card_divider(ui);
+				for (label, field, hint) in [
+					(
+						"Activity name",
+						&mut next.custom_rpc_native.app_name,
+						"e.g. Coding in Rust",
+					),
+					(
+						"Details",
+						&mut next.custom_rpc_native.details,
+						"Optional primary status line",
+					),
+					(
+						"State",
+						&mut next.custom_rpc_native.state,
+						"Optional secondary status line",
+					),
+				] {
+					ui.horizontal(|ui| {
+						ui.allocate_ui(egui::vec2(104.0, 28.0), |ui| {
+							ui.label(design::medium(ui, label, 13.5).color(colors.text));
+						});
+						if design::input(
+							ui,
+							egui::TextEdit::singleline(field)
+								.char_limit(model::power_modules::MAX_CUSTOM_RPC_FIELD_CHARS)
+								.hint_text(hint)
+								.desired_width((ui.available_width() - 12.0).max(120.0)),
+						)
+						.changed()
+						{
+							changed = true;
+						}
+					});
+				}
+				let active_name = next.custom_rpc_native.app_name.trim();
+				if !active_name.is_empty() {
+					ui.add_space(4.0);
+					ui.label(
+						RichText::new(format!("Active status preview: Playing {active_name}"))
+							.size(12.0)
+							.color(colors.positive),
+					);
+				}
+			}
+		});
+
+		if changed {
+			next.sanitize();
+			if *self.power_modules != next {
+				self.power_modules = std::sync::Arc::new(next);
+				self.power_modules_changed = true;
+				self.sync_power_modules_runtime(ui.ctx());
 			}
 		}
 	}

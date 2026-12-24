@@ -1,0 +1,428 @@
+/**
+ * @name Compact++
+ * @author Grzesiek11
+ * @description Makes Compact mode more like IRC (and thus better).
+ * @version 1.9.3
+ * @authorId 368475654662127616
+ * @authorLink https://grzesiek11.stary.pc.pl/en
+ * @source https://git.stary.pc.pl/Grzesiek11/compactpp
+ */
+
+:root {
+  /* Hide tags */
+  --compactpp-hide-tags: false;
+  /* Hide icons */
+  --compactpp-hide-icons: false;
+  /* Minimize replies */
+  --compactpp-minimize-replies: false;
+  /* Header width */
+  --compactpp-header-width: 160px;
+  /* Header left margin */
+  --compactpp-header-margin-left: 10px;
+  /* Header right margin */
+  --compactpp-header-margin-right: 5px;
+  /* Message right margin */
+  --compactpp-message-margin-right: 15px;
+  /* Avatar size */
+  --compactpp-avatar-size: 1.25rem;
+  /* Reply link line offset */
+  --compactpp-reply-link-line-offset: 30px;
+  /* UserMessagesPronouns pronouns width */
+  --compactpp-pronoundb-pronouns-width: 45px;
+}
+/* Message container */
+.compact_c19a55.wrapper_c19a55 {
+  padding-left: 0;
+  padding-right: var(--compactpp-message-margin-right) !important;
+}
+/* Message content container */
+.compact_c19a55 .contents_c19a55 {
+  margin-left: 0;
+  padding-left: 0;
+  text-indent: 0;
+}
+/* Message markup first header 1 */
+.compact_c19a55 .markup__75297 h1:first-child,
+.compact_c19a55 .markup__75297 h2:first-child,
+.compact_c19a55 .markup__75297 h3:first-child {
+  margin-top: 0;
+}
+/* Message markup last header 1 */
+.compact_c19a55 .markup__75297 h1:last-child,
+.compact_c19a55 .markup__75297 h2:last-child,
+.compact_c19a55 .markup__75297 h3:last-child {
+  margin-bottom: 0;
+}
+/* Message markup first unordered list */
+.compact_c19a55 .markup__75297 ul:first-child,
+.compact_c19a55 .markup__75297 ol:first-child {
+  margin-top: 0;
+}
+/* Message markup list last element */
+.compact_c19a55 .markup__75297 li:last-child {
+  margin-bottom: 0;
+}
+/* Message markup unordered list */
+.compact_c19a55 .markup__75297 ul,
+.compact_c19a55 .markup__75297 ol {
+  margin-bottom: 4px;
+}
+/* Message markup last unordered list */
+.compact_c19a55 .markup__75297 ul:last-child,
+.compact_c19a55 .markup__75297 ol:last-child {
+  margin-bottom: 0px;
+}
+/* Message markup code block */
+.compact_c19a55 .markup__75297 pre {
+  max-width: unset;
+}
+/* Message markup quote container */
+.compact_c19a55 .markup__75297 blockquote {
+  padding-right: 0;
+  max-width: unset;
+  min-width: 0;
+}
+/* Message markup quote line */
+.compact_c19a55 .blockquoteContainer__75297 .blockquoteDivider__75297 {
+  flex-shrink: 0;
+}
+/* Message header container */
+.compact_c19a55 .header_c19a55,
+.zalgo_c19a55.gradient_c19a55.compact_c19a55 .header_c19a55,
+.withDisplayNameStyles_c19a55.withDisplayNameStyles_c19a55.withDisplayNameStyles_c19a55 .header_c19a55 {
+  margin-left: var(--compactpp-header-margin-left);
+  position: absolute;
+  display: flex;
+  width: var(--compactpp-header-width);
+  align-items: center;
+}
+/* Message timestamp */
+.compact_c19a55 .header_c19a55 .timestamp_c19a55 {
+  flex-grow: 1;
+  margin-right: 0;
+  text-align: left;
+  white-space: nowrap;
+  width: unset;
+}
+/* Hidden message timestamp */
+.compact_c19a55 .timestampVisibleOnHover_c19a55 {
+  opacity: unset;
+}
+/* Message avatar */
+.compact_c19a55 .avatar_c19a55 {
+  position: static;
+  width: var(--compactpp-avatar-size);
+  height: var(--compactpp-avatar-size);
+  margin-left: 5px;
+  margin-right: 0;
+  z-index: auto;
+  order: 1;
+}
+/* Message username container */
+.compact_c19a55 .headerText_c19a55 {
+  display: flex;
+  align-items: center;
+  margin-left: 5px;
+  margin-right: 0;
+  min-width: 0;
+  order: 2;
+}
+/* Message tag */
+.compact_c19a55 .botTag_c19a55,
+.compact_c19a55 .systemTag__44492,
+.compact_c19a55 .systemTag_b99f57,
+.compact_c19a55 .clanTagChiplet_c19a55 {
+  margin-left: 0;
+  margin-right: 5px;
+}
+/* Message tag */
+.compact_c19a55 .botTag_c19a55 {
+  position: static;
+}
+/* Message clan tag */
+.compact_c19a55 .clanTagChiplet_c19a55 {
+  white-space: nowrap;
+}
+@container style(--compactpp-hide-tags: true) {
+  /* Message tag */
+  .compact_c19a55 .botTag_c19a55,
+  .compact_c19a55 .systemTag__44492,
+  .compact_c19a55 .systemTag_b99f57,
+  .compact_c19a55 .clanTagChiplet_c19a55 {
+    display: none;
+  }
+}
+/* Message username */
+.compact_c19a55 .headerText_c19a55 .username_c19a55 {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  /* Gradient glow is absolute, we want it relative to the username */
+  position: relative;
+  flex-shrink: 1;
+  z-index: 1;
+  order: 2;
+}
+/* AutoMod message username container */
+.compact__44492.usernameContainer__44492 > :nth-child(2),
+.compact_b99f57.usernameContainer_b99f57 > :nth-child(2) {
+  overflow: hidden;
+  margin-left: 5px;
+}
+/* Message username on hover */
+.mouse-mode .compact_c19a55 .headerText_c19a55 .username_c19a55:hover,
+.mouse-mode .compact__44492.usernameContainer__44492 > :nth-child(2):hover,
+.mouse-mode .compact_b99f57.usernameContainer_b99f57 > :nth-child(2):hover,
+.mouse-mode .compact_c19a55 .headerText_c19a55 .timestamp_c19a55:hover {
+  /* Show full username */
+  overflow: visible;
+  /* Not background-color to override gradient */
+  background: var(--background-secondary-alt);
+  outline: 3px solid var(--background-secondary-alt);
+  border-radius: 3px;
+  /* Disable gradient, as it's in conflict with the full username popup */
+  -webkit-text-fill-color: unset;
+  color: var(--custom-gradient-color-1, var(--text-strong));
+}
+/* Role and new member icon container */
+.compact_c19a55 .headerText_c19a55 :has(.newMemberBadge_f80704),
+.compact_c19a55 .headerText_c19a55 :has(.roleIcon_c19a55) {
+  order: 1;
+}
+/* Role icon */
+.compact_c19a55 .roleIcon_c19a55,
+.compact_c19a55 .newMemberBadge_f80704 {
+  margin-right: 5px;
+  margin-left: 0;
+}
+@container style(--compactpp-hide-icons: true) {
+  /* Role icon */
+  .compact_c19a55 .roleIcon_c19a55,
+  .compact_c19a55 .newMemberBadge_f80704 {
+    display: none;
+  }
+}
+/* Message tag in username container (like the Remix tag) */
+.compact_c19a55 .headerText_c19a55 .botTag_c19a55 {
+  order: 0;
+}
+/* Silent message icon container */
+.compact_c19a55 .badgesContainer_c19a55 {
+  margin-right: 0;
+  margin-left: 5px;
+}
+/* Silent message icon */
+.compact_c19a55 .badge__6ba43 {
+  position: static;
+}
+@container style(--compactpp-hide-icons: true) {
+  /* Silent message icon container */
+  .compact_c19a55 .badgesContainer_c19a55 {
+    display: none;
+  }
+}
+/* Message content */
+.compact_c19a55 .contents_c19a55 .messageContent_c19a55 {
+  display: block;
+  overflow: visible;
+}
+/* Message content */
+.compact_c19a55 .contents_c19a55 .messageContent_c19a55,
+.compact_c19a55 > .container_b7e1cb,
+.compact__44492.messageContent__44492,
+.compact__44492.footerContainer__44492,
+.compact_c19a55 .channelTextArea__5126c,
+.compact_c19a55 .operations_bab751,
+.compact_b99f57.embedCard_b99f57,
+.compact_b99f57.content_b99f57 > :nth-child(2) {
+  margin-left: calc(var(--compactpp-header-width) + var(--compactpp-header-margin-left) + var(--compactpp-header-margin-right));
+}
+/* Message content of message with empty embed container */
+.compact_c19a55:has(> .container_b7e1cb:empty) .contents_c19a55 .messageContent_c19a55 {
+  /* Make the content have at least 1 line of height, in case the client
+     * renders a message with no content and no embeds */
+  /* This has happened before with the 2023-09_soundmoji experiment. If a
+     * client without the experiment enabled received a message with only a
+     * soundmoji, it got rendered without content. */
+  min-height: 1lh;
+}
+/* AutoMod notice content */
+.compact_b99f57.content_b99f57 > :nth-child(2) {
+  line-height: var(--chat-markup-line-height);
+}
+/* AutoMod blocked message notice container */
+.blockedNoticeContainer_b7ab2c.compact_b7ab2c {
+  margin-left: 0;
+}
+/* AutoMod blocked message accessories container */
+.ephemeralAccessories_b7ab2c.compact_b7ab2c {
+  margin-left: 0;
+}
+/* System message container */
+.compact__235ca {
+  margin-left: 0;
+}
+/* System message content */
+.compact_c19a55.systemMessage__5126c > .contents_c19a55 > .messageContent_c19a55,
+.compact_c19a55 .blockedSystemMessage__7a70a {
+  margin-left: calc(var(--compactpp-header-width) + var(--compactpp-header-margin-left) - var(--compactpp-avatar-size));
+}
+/* System message icon */
+.compact_c19a55 .iconContainer__235ca.iconContainer__235ca {
+  margin-right: var(--compactpp-header-margin-right);
+  width: var(--compactpp-avatar-size);
+  height: var(--compactpp-avatar-size);
+  align-items: center;
+  padding-top: 0;
+  /* Attributes copied from Compact mode rule as the group leave message has Cozy mode classes */
+  position: relative;
+  inset-inline-end: auto;
+}
+/* Send welcome sticker button */
+.compact_c19a55 .welcomeCTA_f5d1e2,
+.compact_c19a55 .container_f69538 {
+  margin-left: calc(var(--compactpp-avatar-size) + var(--compactpp-header-margin-right));
+}
+/* Non-AutoMod system message container */
+.compact__235ca.container__235ca:not(.mainContainer__44492) {
+  align-items: center;
+}
+/* AutoMod message container */
+.compact__44492.mainContainer__44492,
+.compact_b99f57.mainContainer_b99f57 {
+  margin-left: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+/* AutoMod message header */
+.compact__44492.usernameContainer__44492,
+.compact_b99f57.usernameContainer_b99f57 {
+  margin-left: var(--compactpp-header-margin-left) !important;
+}
+/* AutoMod message timestamp */
+.compact__44492.mainContainer__44492 .timestamp_c19a55,
+.compact_b99f57.mainContainer_b99f57 .timestamp_c19a55 {
+  flex-shrink: 0;
+}
+/* AutoMod message username container on hover */
+.mouse-mode.full-motion .compact__44492.usernameContainer__44492 > :nth-child(2):hover {
+  z-index: 2;
+}
+/* AutoMod message username */
+.compact_c19a55 .username__44492,
+.compact_c19a55 .username_b99f57 {
+  font-weight: 500;
+  margin-right: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  order: 1;
+  line-height: var(--chat-markup-line-height);
+}
+/* AutoMod message action */
+.compact__44492.usernameContainer__44492 > :nth-child(2) > * > :nth-child(3) {
+  display: none !important;
+}
+/* AutoMod message header flex container */
+.compact_c19a55 .spanCorrection__44492,
+.compact_c19a55 .spanCorrection_b99f57 {
+  flex-wrap: unset;
+  align-items: center;
+}
+/* AutoMod message content */
+.compact_c19a55 .contents_c19a55 .messageContent_c19a55:has(> div > .compact__44492.mainContainer__44492),
+.compact_c19a55 .contents_c19a55 .messageContent_c19a55:has(> div > .compact_b99f57.mainContainer_b99f57) {
+  margin-left: 0;
+}
+/* AutoMod referenced message container */
+.compact__44492.messageContent__44492 {
+  padding-left: 0;
+}
+/* AutoMod referenced message */
+.compact_c19a55 .messageContainer__44c9a {
+  margin-left: 0;
+}
+/* AutoMod referenced message content */
+.compact_c19a55 .messageContainer__44c9a .messageContent_c19a55 {
+  margin-left: calc(var(--compactpp-header-width) + var(--compactpp-header-margin-right));
+}
+/* AutoMod referenced message avatar */
+.compact__44c9a .avatar_c19a55,
+.compact__44c9a .headerText_c19a55:not(.avatar_c19a55 + *) {
+  margin-left: auto;
+}
+/* AutoMod notice content container */
+.compact_b99f57.content_b99f57 {
+  line-height: 1;
+  align-items: unset;
+}
+/* AutoMod notice embed */
+.compact_b99f57.embedCard_b99f57 {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+/* Message reply container */
+.compact_c19a55 .repliedMessage_c19a55 {
+  margin-left: calc(var(--compactpp-header-margin-left) + var(--compactpp-reply-link-line-offset));
+}
+/* Vencord UserMessagesPronouns plugin: Reply pronouns */
+.compact_c19a55 .repliedMessage_c19a55 .timestamp_c19a55 {
+  margin-left: 0;
+}
+@container style(--compactpp-minimize-replies: true) {
+  /* Reply username */
+  .compact_c19a55 .repliedMessage_c19a55 .username_c19a55,
+  .compact_c19a55 .repliedTextPreview_c19a55,
+  .compact_c19a55 .repliedTextContentIcon_da8b30 {
+    opacity: 0;
+    transition: 0.2s;
+  }
+  /* Reply username on message hover */
+  .compact_c19a55.message__5126c:hover .repliedTextPreview_c19a55,
+  .compact_c19a55.message__5126c:hover .repliedMessage_c19a55 .username_c19a55,
+  .compact_c19a55.message__5126c:hover .repliedTextContentIcon_da8b30 {
+    opacity: 1;
+  }
+}
+/* Message thread link line next to the message content */
+.compact_c19a55.hasThread_c19a55 .contents_c19a55::before {
+  display: none;
+}
+/* Message thread link line next to the message embed container */
+.compact_c19a55 .spine__9271d {
+  display: none;
+}
+/* Message thread embed */
+.compact_c19a55 .container__9271d {
+  margin-top: 0;
+}
+/* Edit input */
+.compact_c19a55 .channelTextArea__5126c {
+  width: unset;
+}
+/* Vencord MessageLatency plugin: Latency indicator */
+.compact_c19a55 .headerText_c19a55 > svg {
+  flex-shrink: 0;
+  margin-right: 5px !important;
+}
+/* Vencord UserMessagesPronouns plugin: Message pronouns */
+.compact_c19a55 .headerText_c19a55 .timestamp_c19a55 {
+  width: var(--compactpp-pronoundb-pronouns-width);
+  max-width: fit-content;
+  flex-grow: 1;
+  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  order: 1;
+  margin-left: -2px;
+  margin-right: 4px;
+}
+/* Vencord UserMessagesPronouns plugin: Message pronouns on hover */
+.compact_c19a55 .headerText_c19a55 .timestamp_c19a55:hover {
+  width: unset;
+}
+/* Vencord PlatformIndicators plugin: Message platform indicator */
+.compact_c19a55 .vc-platform-indicator {
+  margin-left: 0 !important;
+  position: static !important;
+  margin-right: 5px;
+}

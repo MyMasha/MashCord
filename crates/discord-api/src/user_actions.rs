@@ -292,10 +292,35 @@ impl DiscordApi {
 					self.request(Method::DELETE, &path, None).await.map(|_| ())
 				}
 			}
-			Action::Mute { channel, muted } => {
+			Action::Mute {
+				channel,
+				muted,
+				duration,
+			} => {
+				if let Some(secs) = duration
+					&& (!*muted || !(1..=86_400).contains(secs))
+				{
+					return Err(Failure::Protocol);
+				}
 				// Unmuting clears the config; a leftover "forever" window keeps the mute on the service.
-				let mute_config =
-					muted.then(|| json!({"end_time": null, "selected_time_window": -1}));
+				let mute_config = if *muted {
+					let end = duration
+						.map(|secs| {
+							let until = std::time::SystemTime::now()
+								.duration_since(std::time::UNIX_EPOCH)
+								.unwrap_or_default()
+								.as_secs() + u64::from(secs);
+							discord_protocol::pins::format_cursor(i128::from(until) * 1_000_000_000)
+						})
+						.transpose()
+						.map_err(|_| Failure::Protocol)?;
+					Some(json!({
+						"end_time": end,
+						"selected_time_window": duration.map_or(-1, i64::from),
+					}))
+				} else {
+					None
+				};
 				let bytes = self.request(Method::PATCH, "/users/@me/guilds/@me/settings",
 					Some(json!({"channel_overrides": {channel.to_string(): {"muted": muted, "mute_config": mute_config}}}))).await?;
 				let setting: discord_protocol::notifications::Setting =
@@ -636,6 +661,7 @@ mod tests {
 				Action::Mute {
 					channel: Id(10),
 					muted: true,
+					duration: None,
 				},
 				"PATCH /users/@me/guilds/@me/settings",
 				Some(
@@ -649,6 +675,7 @@ mod tests {
 				Action::Mute {
 					channel: Id(10),
 					muted: false,
+					duration: None,
 				},
 				"PATCH /users/@me/guilds/@me/settings",
 				Some(json!({"channel_overrides":{"10":{"muted":false,"mute_config":null}}})),
@@ -764,6 +791,75 @@ mod tests {
 			"writes must not retry automatically"
 		);
 	}
+
+	#[tokio::test]
+	async fn dm_timed_mute_sends_window_and_end_time() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_DM_MUTE_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+
+		let server = tokio::spawn(async move {
+			let (mut socket, _) = listener.accept().await.unwrap();
+			let mut bytes = Vec::new();
+			loop {
+				let mut buf = [0u8; 1024];
+				let n = socket.read(&mut buf).await.unwrap();
+				assert!(n > 0);
+				bytes.extend_from_slice(&buf[..n]);
+				if let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
+					let head = std::str::from_utf8(&bytes[..end]).unwrap();
+					assert!(head.starts_with("PATCH /users/@me/guilds/@me/settings HTTP/1.1\r\n"));
+					let len: usize = head
+						.lines()
+						.find_map(|h| {
+							h.to_ascii_lowercase()
+								.strip_prefix("content-length: ")
+								.map(str::to_owned)
+						})
+						.map_or(0, |n| n.parse().unwrap());
+					if bytes.len() >= end + 4 + len {
+						let payload: serde_json::Value =
+							serde_json::from_slice(&bytes[end + 4..end + 4 + len]).unwrap();
+						let cfg = &payload["channel_overrides"]["10"]["mute_config"];
+						assert_eq!(cfg["selected_time_window"], json!(3600));
+						assert!(cfg["end_time"].as_str().is_some_and(|s| s.ends_with('Z')));
+						break;
+					}
+				}
+			}
+			let body =
+				r#"{"guild_id":null,"channel_overrides":[{"channel_id":"10","muted":true}]}"#;
+			socket
+				.write_all(
+					format!(
+						"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+						body.len()
+					)
+					.as_bytes(),
+				)
+				.await
+				.unwrap();
+		});
+
+		let Event::UserAction(client_core::user_actions::Event::Written { result: Ok(()), .. }) =
+			api.execute(Command::UserAction {
+				action: Action::Mute {
+					channel: Id(10),
+					muted: true,
+					duration: Some(3600),
+				},
+				request: 1,
+				captcha: None,
+			})
+			.await
+		else {
+			panic!("expected timed mute ok");
+		};
+		server.await.unwrap();
+	}
 	/// Regression: a challenged friend request surfaces and resumes once with the solution.
 	#[tokio::test]
 	async fn friend_request_captcha_surfaces_and_resumes_once_with_the_solution() {
@@ -788,12 +884,13 @@ mod tests {
 				}
 				let request = std::str::from_utf8(&bytes).unwrap();
 				assert!(request.starts_with("POST /users/@me/relationships HTTP/1.1"));
+				let lower = request.to_ascii_lowercase();
 				assert_eq!(
-					request.contains("x-captcha-key: synthetic-solution"),
+					lower.contains("x-captcha-key: synthetic-solution"),
 					attempt == 1
 				);
 				assert_eq!(
-					request.contains("x-captcha-session-id: synthetic-session"),
+					lower.contains("x-captcha-session-id: synthetic-session"),
 					attempt == 1
 				);
 				let (status, body) = if attempt == 0 {

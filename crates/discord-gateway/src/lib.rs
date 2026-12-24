@@ -142,6 +142,7 @@ fn dispatch_label(name: &str) -> &'static str {
 		"CALL_DELETE",
 		"CHANNEL_INFO",
 		"VOICE_CHANNEL_START_TIME_UPDATE",
+		"VOICE_CHANNEL_STATUS_UPDATE",
 		"VOICE_STATE_UPDATE",
 		"VOICE_SERVER_UPDATE",
 		"STREAM_CREATE",
@@ -162,9 +163,14 @@ fn dispatch_label(name: &str) -> &'static str {
 		"USER_GUILD_SETTINGS_UPDATE",
 		"SESSIONS_REPLACE",
 		"USER_SETTINGS_PROTO_UPDATE",
+		"INTERACTION_CREATE",
 		"INTERACTION_SUCCESS",
 		"INTERACTION_FAILURE",
 		"INTERACTION_MODAL_CREATE",
+		"APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE",
+		"GUILD_APPLICATION_COMMAND_INDEX_UPDATE",
+		"USER_APPLICATION_UPDATE",
+		"USER_APPLICATION_REMOVE",
 		"MESSAGE_CREATE",
 		"MESSAGE_ACK",
 		"PASSIVE_UPDATE_V2",
@@ -195,6 +201,15 @@ fn dispatch_label(name: &str) -> &'static str {
 		"GUILD_ROLE_CREATE",
 		"GUILD_ROLE_UPDATE",
 		"GUILD_ROLE_DELETE",
+		"STAGE_INSTANCE_CREATE",
+		"STAGE_INSTANCE_UPDATE",
+		"STAGE_INSTANCE_DELETE",
+		"VOICE_CHANNEL_EFFECT_SEND",
+		"GUILD_SCHEDULED_EVENT_CREATE",
+		"GUILD_SCHEDULED_EVENT_UPDATE",
+		"GUILD_SCHEDULED_EVENT_DELETE",
+		"GUILD_SCHEDULED_EVENT_USER_ADD",
+		"GUILD_SCHEDULED_EVENT_USER_REMOVE",
 	];
 	HANDLED
 		.iter()
@@ -278,7 +293,7 @@ pub fn validated_url(value: &str) -> Result<String, Failure> {
 	{
 		return Err(Failure::Protocol);
 	}
-	url.set_query(Some("v=10&encoding=json&compress=zlib-stream"));
+	url.set_query(Some("v=9&encoding=json&compress=zlib-stream"));
 	Ok(url.to_string())
 }
 
@@ -2098,6 +2113,7 @@ async fn run_session(
 										let permissions = envelope.permissions().map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid permission metadata"), ready::diagnose(packet.d.get().as_bytes())))?;
 										let gates = envelope.onboarding();
 										let guild_presences = envelope.guild_presences();
+										let initial_status = envelope.initial_status();
 										let (mut ready, mut warnings) = envelope.navigation().map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid READY guild or channel metadata"), ready::diagnose(packet.d.get().as_bytes())))?;
 										owner_id=Some(ready.user.id);
 										if ready.user.username.is_empty() || ready.user.username.len() > 128 || ready.user.username.chars().any(char::is_control) || ready.session_id.is_empty() || ready.session_id.chars().any(char::is_control) {
@@ -2114,8 +2130,35 @@ async fn run_session(
 										known_guilds=channel_events::ready_calls(&ready,&mut calls)?;
 										let mut participants = Vec::new();
 										let mut roster_bytes = 0;
+										let mut stage_voice_states = Vec::new();
+										let mut stage_instances_init = Vec::new();
+										let mut scheduled_events_init = Vec::new();
 										for guild in &mut ready.guilds {
+											if !guild.stage_instances.is_empty()
+												&& let Ok(insts) = discord_protocol::stage_events::decode_stage_instances(
+													std::mem::take(&mut guild.stage_instances),
+													guild.id,
+												)
+												&& !insts.is_empty()
+											{
+												stage_instances_init.push((guild.id, insts));
+											}
+											if !guild.guild_scheduled_events.is_empty()
+												&& let Ok(events) = discord_protocol::stage_events::decode_scheduled_event_wires(
+													std::mem::take(&mut guild.guild_scheduled_events),
+													guild.id,
+													false,
+												)
+												&& !events.is_empty()
+											{
+												scheduled_events_init.push((guild.id, events));
+											}
 											if guild.voice_states.is_empty() { continue; }
+											for svs in calls.stage_voice_snapshot(guild) {
+												if stage_voice_states.len() < model::stage_events::MAX_STAGE_VOICE_STATES {
+													stage_voice_states.push(svs);
+												}
+											}
 											if let Event::Voice(client_core::voice::Event::Snapshot { participants: rows, .. }) = calls.snapshot(guild, false) {
 												for row in rows {
 													if participants.len() == client_core::voice::MAX_ROSTER || roster_bytes + row.bytes() > client_core::voice::MAX_ROSTER_BYTES { break; }
@@ -2147,7 +2190,7 @@ async fn run_session(
 										shared_presence.bootstrap_users=channels.iter().filter(|c|c.guild.is_none() && matches!(c.kind,1|3)).flat_map(|c|c.recipients.iter().map(|u|u.id)).filter(|id|!friends.as_ref().into_iter().flatten().any(|(u,_)|u.id==*id)).take(client_core::presence::MAX_DIRECT_PRESENCES).collect();
 										for (user,_) in friends.iter().flatten() { shared_presence.set_friend(user.id,true); }
 										for user in channels.iter().filter(|c|c.guild.is_none() && matches!(c.kind,1|3)).flat_map(|c|&c.recipients) { shared_presence.add_recipient(user.id); }
-										calls.allowed=channels.iter().filter(|c|(c.guild.is_none() && channel_events::private_call(c.kind,c.recipients.len())) || (c.guild.is_some() && c.kind==2)).map(|c|(c.id,c.guild)).collect();
+										calls.allowed=channels.iter().filter(|c|(c.guild.is_none() && channel_events::private_call(c.kind,c.recipients.len())) || (c.guild.is_some() && matches!(c.kind,2|13))).map(|c|(c.id,c.guild)).collect();
 										if was_ready { emit(Event::Resync)?; }
 										emit(Event::Interaction(client_core::interactions::Event::Session(state.session.clone().ok_or(Failure::Protocol)?)))?;
 										let notifications = ready.user_guild_settings.take().map(|snapshot| {
@@ -2160,9 +2203,20 @@ async fn run_session(
 											read_state: client_core::read_state::Event::Snapshot {entries:read_entries,version:read_version,partial},
 											notifications, session_dnd: ready.sessions.as_ref().and_then(|s| s.dnd()), warnings,
 											threads: std::mem::take(&mut ready.thread_changes),
+											initial_status,
 										}.prepare()?)))?;
 										// A new session does not replay settings changed while disconnected.
-										if was_ready { emit(Event::AccountSettings { status: true, folders: true })?; }
+										if was_ready {
+											emit(Event::AccountSettings {
+												voice_and_video: true,
+												text_and_images: true,
+												privacy: true,
+												appearance: true,
+												status: true,
+												localization: true,
+												folders: true,
+											})?;
+										}
 										was_ready = true;
 										*established = true;
 										emit(Event::Onboarding(client_core::onboarding::Event::Gates { snapshot: true, gates }))?;
@@ -2186,6 +2240,9 @@ async fn run_session(
 										for presences in guild_presences { shared_presence.friends(presences, Instant::now(), &emit)?; }
 										if let Some(guilds) = ready.merged_presences.as_ref().and_then(|m| m.guilds.as_deref()) { shared_presence.guilds(guilds, Instant::now(), &emit)?; }
 										if !participants.is_empty() { emit(Event::Voice(client_core::voice::Event::Snapshot { partial: false, guild: None, participants }))?; }
+										if !stage_voice_states.is_empty() { emit(Event::StageEventsLive(model::stage_events::LiveEvent::VoiceStatesSnapshot { guild_id: None, states: stage_voice_states }))?; }
+										for (guild_id, instances) in stage_instances_init { emit(Event::StageEventsLive(model::stage_events::LiveEvent::StageInstancesSnapshot { guild_id, instances }))?; }
+										for (guild_id, events) in scheduled_events_init { emit(Event::StageEventsLive(model::stage_events::LiveEvent::GuildScheduledEventsSnapshot { guild_id, events }))?; }
 										state.failures = 0;
 										ready_at = Some(Instant::now());
 									}
@@ -2211,8 +2268,14 @@ async fn run_session(
 										if extra.guilds.len() > MAX_NAV || extra.merged_members.len() > MAX_NAV { return Err(Failure::CapacityAt("Supplemental login exceeds 131,072 server groups; connection stopped")); }
 										let mut participants = Vec::new();
 										let mut roster_bytes = 0;
+										let mut stage_voice_states = Vec::new();
 										for (index, guild) in extra.guilds.iter_mut().enumerate() {
 											if let Some(members) = extra.merged_members.get_mut(index) { guild.members.append(members); }
+											for svs in calls.stage_voice_snapshot(guild) {
+												if stage_voice_states.len() < model::stage_events::MAX_STAGE_VOICE_STATES {
+													stage_voice_states.push(svs);
+												}
+											}
 											if let Event::Voice(client_core::voice::Event::Snapshot { participants: rows, .. }) = calls.snapshot(guild, true) {
 												for row in rows {
 													if participants.len() == client_core::voice::MAX_ROSTER || roster_bytes + row.bytes() > client_core::voice::MAX_ROSTER_BYTES { break; }
@@ -2222,10 +2285,34 @@ async fn run_session(
 											}
 										}
 										if !participants.is_empty() { emit(Event::Voice(client_core::voice::Event::Snapshot { partial: true, guild: None, participants }))?; }
+										if !stage_voice_states.is_empty() { emit(Event::StageEventsLive(model::stage_events::LiveEvent::VoiceStatesSnapshot { guild_id: None, states: stage_voice_states }))?; }
 										calls.users.clear();
 									}
 									"RESUMED" => { emit(Event::Interaction(client_core::interactions::Event::Session(state.session.clone().ok_or(Failure::Protocol)?)))?; emit(Event::Resumed)?; state.failures = 0; ready_at = Some(Instant::now()); },
 									"CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" | "CHANNEL_INFO" | "VOICE_CHANNEL_START_TIME_UPDATE" | "VOICE_STATE_UPDATE" | "VOICE_SERVER_UPDATE" | "STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_UPDATE" | "STREAM_DELETE" => calls.dispatch(packet.t.as_deref().unwrap_or(""),packet.d.get().as_bytes(),owner_id,&emit)?,
+									"VOICE_CHANNEL_STATUS_UPDATE" => {
+										#[derive(serde::Deserialize)]
+										struct VoiceStatusWire {
+											id: Id,
+											#[serde(default)]
+											guild_id: Option<Id>,
+											#[serde(default)]
+											status: Option<String>,
+										}
+										if let Ok(wire) = decode::<VoiceStatusWire>(packet.d.get().as_bytes())
+											&& wire.id.0 != 0
+										{
+											let status = wire
+												.status
+												.map(|s| s.trim().to_owned())
+												.filter(|s| !s.is_empty() && model::voice_channel::valid_voice_status(s));
+											emit(Event::VoiceChannelStatus {
+												guild: wire.guild_id,
+												channel: wire.id,
+												status,
+											})?;
+										}
+									}
 									"THREAD_MEMBER_LIST_UPDATE" => {
 										if let Some(active) = &mut active_members {
 											match active.thread_update(packet.d.get().as_bytes()) {
@@ -2328,13 +2415,21 @@ async fn run_session(
 									// Status, appearance and server folders live here. Channel and guild
 									// mutes live on user guild settings, so this event must not clear them.
 									"USER_SETTINGS_PROTO_UPDATE" => {
-										if let Some(touched) = discord_protocol::settings_update::decode(packet.d.get().as_bytes()).unwrap_or(Some(discord_protocol::settings_update::Touched { status: true, folders: true }))
-											&& (touched.status || touched.folders)
+										if let Some(touched) = discord_protocol::settings_update::decode(packet.d.get().as_bytes()).unwrap_or(Some(discord_protocol::settings_update::Touched::everything()))
+											&& touched.any()
 										{
-											emit(Event::AccountSettings { status: touched.status, folders: touched.folders })?;
+											emit(Event::AccountSettings {
+												voice_and_video: touched.voice_and_video,
+												text_and_images: touched.text_and_images,
+												privacy: touched.privacy,
+												appearance: touched.appearance,
+												status: touched.status,
+												localization: touched.localization,
+												folders: touched.folders,
+											})?;
 										}
 									}
-									"INTERACTION_SUCCESS" | "INTERACTION_FAILURE" | "INTERACTION_MODAL_CREATE" => { if let Some(event) = interactions::event(packet.t.as_deref().unwrap_or_default(),packet.d.get().as_bytes())? { emit(event)?; } },
+									"INTERACTION_CREATE" | "INTERACTION_SUCCESS" | "INTERACTION_FAILURE" | "INTERACTION_MODAL_CREATE" | "APPLICATION_COMMAND_AUTOCOMPLETE_RESPONSE" | "GUILD_APPLICATION_COMMAND_INDEX_UPDATE" | "USER_APPLICATION_UPDATE" | "USER_APPLICATION_REMOVE" => { if let Some(event) = interactions::event(packet.t.as_deref().unwrap_or_default(),packet.d.get().as_bytes())? { emit(event)?; } },
 									"MESSAGE_CREATE" => {
 										let message = decode::<MessageDto>(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?.into_model();
 										if message.ephemeral { emit(Event::Interaction(client_core::interactions::Event::Ephemeral(Box::new(message))))?; }
@@ -2444,7 +2539,23 @@ async fn run_session(
 											}
 											emit(event)?;
 										}
+										let stage_voice_states = calls.stage_voice_snapshot(&guild);
+										if !guild.stage_instances.is_empty()
+											&& let Ok(instances) = discord_protocol::stage_events::decode_stage_instances(std::mem::take(&mut guild.stage_instances), guild.id)
+											&& !instances.is_empty()
+										{
+											emit(Event::StageEventsLive(model::stage_events::LiveEvent::StageInstancesSnapshot { guild_id: guild.id, instances }))?;
+										}
+										if !guild.guild_scheduled_events.is_empty()
+											&& let Ok(events) = discord_protocol::stage_events::decode_scheduled_event_wires(std::mem::take(&mut guild.guild_scheduled_events), guild.id, false)
+											&& !events.is_empty()
+										{
+											emit(Event::StageEventsLive(model::stage_events::LiveEvent::GuildScheduledEventsSnapshot { guild_id: guild.id, events }))?;
+										}
 										emit(calls.snapshot(&mut guild, false))?;
+										if !stage_voice_states.is_empty() {
+											emit(Event::StageEventsLive(model::stage_events::LiveEvent::VoiceStatesSnapshot { guild_id: Some(guild.id), states: stage_voice_states }))?;
+										}
 										if let Some(stickers) = guild.stickers { emit(Event::GuildStickers { guild: guild.id, stickers: discord_protocol::stickers::guild_catalog(stickers.0, guild.id).map_err(|_| Failure::Protocol)? })?; }
 										if let Some(emojis) = guild.emojis { emit(Event::GuildEmojis { guild: guild.id, emojis: emojis.0 })?; }
 									}
@@ -2467,6 +2578,8 @@ async fn run_session(
 										for channel in removed { calls.invalidate(channel); emit(Event::Unavailable(channel))?; }
 										emit(Event::GuildStickers { guild: guild.id, stickers: Vec::new() })?;
 										emit(Event::GuildEmojis { guild: guild.id, emojis: Vec::new() })?;
+										emit(Event::StageEventsLive(model::stage_events::LiveEvent::StageInstancesSnapshot { guild_id: guild.id, instances: Vec::new() }))?;
+										emit(Event::StageEventsLive(model::stage_events::LiveEvent::GuildScheduledEventsSnapshot { guild_id: guild.id, events: Vec::new() }))?;
 										emit(Event::Permissions(client_core::permissions::Event::UnavailableGuild(guild.id)))?;
 									}
 									"GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
@@ -2476,6 +2589,54 @@ async fn run_session(
 									"GUILD_ROLE_DELETE" => {
 										let (guild,id)=permissions::role_removed(packet.d.get().as_bytes()).map_err(|_|Failure::Protocol)?;
 										emit(Event::Permissions(client_core::permissions::Event::RoleRemoved {guild,id}))?;
+									}
+									"STAGE_INSTANCE_CREATE" => {
+										if let Ok(inst) = discord_protocol::stage_events::decode_stage_instance(packet.d.get().as_bytes()) {
+											emit(Event::StageEventsLive(model::stage_events::LiveEvent::StageInstanceCreate(inst)))?;
+										}
+									}
+									"STAGE_INSTANCE_UPDATE" => {
+										if let Ok(inst) = discord_protocol::stage_events::decode_stage_instance(packet.d.get().as_bytes()) {
+											emit(Event::StageEventsLive(model::stage_events::LiveEvent::StageInstanceUpdate(inst)))?;
+										}
+									}
+									"STAGE_INSTANCE_DELETE" => {
+										if let Ok((guild_id, channel_id)) = discord_protocol::stage_events::decode_stage_instance_delete(packet.d.get().as_bytes()) {
+											emit(Event::StageEventsLive(model::stage_events::LiveEvent::StageInstanceDelete { guild_id, channel_id }))?;
+										}
+									}
+									"VOICE_CHANNEL_EFFECT_SEND" => {
+										let now_ms = std::time::SystemTime::now()
+											.duration_since(std::time::UNIX_EPOCH)
+											.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+										if let Ok(effect) = discord_protocol::stage_events::decode_voice_channel_effect(packet.d.get().as_bytes(), now_ms) {
+											emit(Event::StageEventsLive(model::stage_events::LiveEvent::VoiceChannelEffect(effect)))?;
+										}
+									}
+									"GUILD_SCHEDULED_EVENT_CREATE" => {
+										if let Ok(ev) = discord_protocol::stage_events::decode_scheduled_event(packet.d.get().as_bytes(), None) {
+											emit(Event::StageEventsLive(model::stage_events::LiveEvent::GuildScheduledEventCreate(Box::new(ev))))?;
+										}
+									}
+									"GUILD_SCHEDULED_EVENT_UPDATE" => {
+										if let Ok(ev) = discord_protocol::stage_events::decode_scheduled_event(packet.d.get().as_bytes(), None) {
+											emit(Event::StageEventsLive(model::stage_events::LiveEvent::GuildScheduledEventUpdate(Box::new(ev))))?;
+										}
+									}
+									"GUILD_SCHEDULED_EVENT_DELETE" => {
+										if let Ok(ev) = discord_protocol::stage_events::decode_scheduled_event(packet.d.get().as_bytes(), None) {
+											emit(Event::StageEventsLive(model::stage_events::LiveEvent::GuildScheduledEventDelete { guild_id: ev.guild_id, event_id: ev.id }))?;
+										}
+									}
+									"GUILD_SCHEDULED_EVENT_USER_ADD" => {
+										if let Ok((guild_id, event_id, user_id)) = discord_protocol::stage_events::decode_scheduled_event_user(packet.d.get().as_bytes()) {
+											emit(Event::StageEventsLive(model::stage_events::LiveEvent::GuildScheduledEventUserAdd { guild_id, event_id, user_id }))?;
+										}
+									}
+									"GUILD_SCHEDULED_EVENT_USER_REMOVE" => {
+										if let Ok((guild_id, event_id, user_id)) = discord_protocol::stage_events::decode_scheduled_event_user(packet.d.get().as_bytes()) {
+											emit(Event::StageEventsLive(model::stage_events::LiveEvent::GuildScheduledEventUserRemove { guild_id, event_id, user_id }))?;
+										}
 									}
 									_ => gateway_diagnostics.record(ignored_dispatch_label(packet.t.as_deref())),
 								},
@@ -2530,6 +2691,9 @@ fn notification_preferences(
 				level: s.message_notifications,
 				suppress_everyone: s.suppress_everyone,
 				suppress_roles: s.suppress_roles,
+				mute_scheduled_events: s.mute_scheduled_events,
+				mobile_push: s.mobile_push,
+				notify_highlights: s.notify_highlights,
 				hide_muted_channels: s.hide_muted_channels,
 				channel_mute_until: s.channel_overrides.as_ref().map_or_else(Vec::new, |c| {
 					c.0.iter()
@@ -2868,7 +3032,7 @@ mod tests {
 	            let game = |name: &str| discord_protocol::rpc::ActivityFields::default().into_activity(Id(42), name.into()).unwrap();
 	            let (activity, receiver) = watch::channel(Some(game("osu!")));
 				let (own_presence, presence_receiver) = watch::channel(model::OwnPresence {
-					status: model::PresenceStatus::DoNotDisturb, custom_status: "Synthetic focus".into(), expires_at_ms: None,
+					status: model::PresenceStatus::DoNotDisturb, custom_status: "Synthetic focus".into(), emoji_id: None, emoji_name: None, expires_at_ms: None,
 				});
 	            let (observations, mut observed) = watch::channel(ActivityObservation::Unconfirmed);
 	            let (finished, done) = tokio::sync::oneshot::channel();
@@ -2930,7 +3094,7 @@ mod tests {
 	                                    observed.wait_for(|value| *value == expected).await.unwrap();
 	                                }
 	                                activity.send(Some(game("Skipped intermediate"))).unwrap();
-									own_presence.send_replace(model::OwnPresence {status:model::PresenceStatus::DoNotDisturb,custom_status:"On a break".into(),expires_at_ms:None});
+									own_presence.send_replace(model::OwnPresence {status:model::PresenceStatus::DoNotDisturb,custom_status:"On a break".into(),emoji_id:None,emoji_name:None,expires_at_ms:None});
 	                                activity.send(Some(game("Minecraft"))).unwrap();
 	                                observed.wait_for(|value| *value == ActivityObservation::Unconfirmed).await.unwrap();
 	                            }
@@ -3367,7 +3531,12 @@ mod tests {
 							Event::Disconnected => "disconnected",
 							// A fresh session after resume failure must refetch account settings.
 							Event::AccountSettings {
+								voice_and_video: true,
+								text_and_images: true,
+								privacy: true,
+								appearance: true,
 								status: true,
+								localization: true,
 								folders: true,
 							} => "settings",
 							Event::ReadState(client_core::read_state::Event::Snapshot {
@@ -3498,7 +3667,7 @@ mod tests {
 			}
 			assert_eq!(
 				validated_url("wss://gateway.discord.gg/?compress=zlib-stream").unwrap(),
-				"wss://gateway.discord.gg/?v=10&encoding=json&compress=zlib-stream"
+				"wss://gateway.discord.gg/?v=9&encoding=json&compress=zlib-stream"
 			);
 		}
 	}

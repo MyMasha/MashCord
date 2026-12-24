@@ -35,6 +35,41 @@ pub fn encode_edit(changes: &model::ProfileEdit) -> Result<serde_json::Value, De
 	if let Some(avatar) = &changes.avatar {
 		fields.insert("avatar".into(), serde_json::json!(avatar));
 	}
+	if let Some(banner) = &changes.banner {
+		fields.insert("banner".into(), serde_json::json!(banner));
+	}
+	if let Some(theme_colors) = changes.theme_colors {
+		fields.insert("theme_colors".into(), serde_json::json!(theme_colors));
+	}
+	Ok(serde_json::Value::Object(fields))
+}
+
+/// Per-server profile PATCH fields for `PATCH /guilds/{guild}/members/@me`.
+pub fn encode_guild_edit(
+	changes: &model::GuildMemberProfileEdit,
+) -> Result<serde_json::Value, DecodeError> {
+	if !changes.valid() {
+		return Err(DecodeError);
+	}
+	let mut fields = serde_json::Map::new();
+	if let Some(nick) = &changes.nick {
+		fields.insert("nick".into(), serde_json::json!(nick));
+	}
+	if let Some(bio) = &changes.bio {
+		fields.insert("bio".into(), serde_json::json!(bio));
+	}
+	if let Some(pronouns) = &changes.pronouns {
+		fields.insert("pronouns".into(), serde_json::json!(pronouns));
+	}
+	if let Some(avatar) = &changes.avatar {
+		fields.insert("avatar".into(), serde_json::json!(avatar));
+	}
+	if let Some(banner) = &changes.banner {
+		fields.insert("banner".into(), serde_json::json!(banner));
+	}
+	if let Some(theme_colors) = changes.theme_colors {
+		fields.insert("theme_colors".into(), serde_json::json!(theme_colors));
+	}
 	Ok(serde_json::Value::Object(fields))
 }
 #[derive(Deserialize)]
@@ -452,6 +487,16 @@ pub fn decode_profile(
 				return Err(DecodeError);
 			}
 			member.roles.items.shrink_to_fit();
+			let guild_theme_colors = profile
+				.theme_colors
+				.as_ref()
+				.filter(|colors| !colors.limited)
+				.and_then(|colors| {
+					let [top, bottom] = colors.items[..] else {
+						return None;
+					};
+					(top <= 0xff_ffff && bottom <= 0xff_ffff).then_some([top, bottom])
+				});
 			Some(GuildProfile {
 				guild,
 				roles: member.roles.items,
@@ -465,6 +510,7 @@ pub fn decode_profile(
 				),
 				pronouns: text(profile.pronouns.unwrap_or_default(), 64, &mut limited),
 				joined_at: timestamp(member.joined_at),
+				theme_colors: guild_theme_colors,
 			})
 		}
 		_ => None,

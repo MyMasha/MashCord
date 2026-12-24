@@ -606,7 +606,7 @@ fn kind_label(kind: u8) -> &'static str {
 		3 => "categories-paint-shelf-rule-group-direct-message",
 		5 => "categories-paint-shelf-rule-announcement-channel",
 		10..=12 => "categories-paint-shelf-rule-thread",
-		13 => "categories-paint-shelf-rule-stage-channel-not-implemented",
+		13 => "categories-paint-shelf-rule-stage-channel",
 		14 => "categories-paint-shelf-rule-directory-not-implemented",
 		15 => "categories-paint-shelf-rule-forum-loaded-posts",
 		16 => "categories-paint-shelf-rule-media-loaded-posts",
@@ -718,7 +718,9 @@ impl MessagingUi {
 			let mut rows = Vec::with_capacity(channel_rows.len() + state.voice.roster.len());
 			for row in channel_rows {
 				let channel = match &row {
-					Row::Channel(channel, _, _) if channel.kind == 2 => Some(channel.id),
+					Row::Channel(channel, _, _) if matches!(channel.kind, 2 | 13) => {
+						Some(channel.id)
+					}
 					_ => None,
 				};
 				rows.push(row);
@@ -767,14 +769,16 @@ impl MessagingUi {
 				self.channel_cache.rows.last(),
 				None | Some(CachedRow::Heading(Heading::DirectMessages))
 			);
-		// A server banner's rows and Browse Channels lead the list and scroll with it.
+		// A server banner's rows, Events pill and Browse Channels lead the list and scroll with it.
 		let banner_rows = self.banner_rows;
+		let events_guild = self.guild;
 		let browse = self
 			.guild
 			.filter(|guild| state.channel_list_opt_in(*guild) == Some(true));
 		let row_count = self.channel_cache.rows.len()
 			+ usize::from(empty_dms)
 			+ banner_rows
+			+ usize::from(events_guild.is_some())
 			+ usize::from(browse.is_some());
 		let previous_spacing = ui.spacing().item_spacing.y;
 		ui.spacing_mut().item_spacing.y = 0.0;
@@ -795,6 +799,78 @@ impl MessagingUi {
 						);
 						continue;
 					};
+					if let Some(guild) = events_guild {
+						if index == 0 {
+							let count =
+								crate::events::EventsUi::active_or_upcoming_count(state, guild);
+							let response = ui
+								.scope(|ui| {
+									ui.spacing_mut().button_padding = egui::vec2(36.0, 8.0);
+									ui.add(
+										egui::Button::new(())
+											.left_text(
+												design::medium(
+													ui,
+													crate::i18n::translate("events-sidebar-label"),
+													15.0,
+												)
+												.color(if count > 0 {
+													colors.text_strong
+												} else {
+													colors.muted
+												}),
+											)
+											.min_size(egui::vec2(ui.available_width(), 34.0))
+											.frame_when_inactive(false)
+											.corner_radius(4),
+									)
+								})
+								.inner;
+							crate::icons::paint(
+								ui.painter(),
+								crate::icons::Icon::Calendar,
+								egui::Rect::from_center_size(
+									egui::pos2(
+										response.rect.left() + 18.0,
+										response.rect.center().y,
+									),
+									egui::Vec2::splat(18.0),
+								),
+								if count > 0 {
+									colors.accent
+								} else {
+									colors.muted
+								},
+							);
+							if count > 0 {
+								let badge_text = count.to_string();
+								let galley = ui.painter().layout_no_wrap(
+									badge_text,
+									egui::FontId::new(11.0, design::medium_family(ui.ctx())),
+									colors.accent_text,
+								);
+								let pill_w = (galley.size().x + 12.0).max(20.0);
+								let pill = egui::Rect::from_center_size(
+									egui::pos2(
+										response.rect.right() - 8.0 - pill_w * 0.5,
+										response.rect.center().y,
+									),
+									egui::vec2(pill_w, 18.0),
+								);
+								ui.painter().rect_filled(pill, 9, colors.accent);
+								ui.painter().galley(
+									pill.center() - galley.size() * 0.5,
+									galley,
+									colors.accent_text,
+								);
+							}
+							if response.clicked() {
+								self.events_ui.open(state, guild, false);
+							}
+							continue;
+						}
+						index -= 1;
+					}
 					if let Some(guild) = browse {
 						if index == 0 {
 							let response = ui
@@ -1036,8 +1112,9 @@ impl MessagingUi {
 							}
 							let access = state.channel_access(channel.id);
 							let visible = !access.hidden();
-							// Forum containers open their post list; Discord lists them as browsable rows.
+							// Forum containers and Stage channels open natively in-app.
 							let forum = channel.guild.is_some() && matches!(channel.kind, 15 | 16);
+							let stage = channel.guild.is_some() && channel.kind == 13;
 							let (unread, count) =
 								crate::notifications::row_activity(state, channel, visible);
 							let new_posts = if visible && forum {
@@ -1045,9 +1122,9 @@ impl MessagingUi {
 							} else {
 								0
 							};
-							let enabled = visible && (channel.supports_text() || forum);
+							let enabled = visible && (channel.supports_text() || forum || stage);
 							// Kinds MashCord cannot render keep Discord's own destination.
-							let external = (!channel.supports_text() && !forum)
+							let external = (!channel.supports_text() && !forum && !stage)
 								.then(|| crate::markdown::discord_url(channel, None))
 								.flatten()
 								.filter(|_| visible);
@@ -2047,6 +2124,8 @@ mod tests {
 		Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			last_message: None,
 			id: Id(id),
@@ -2371,7 +2450,8 @@ mod tests {
 				icon: None,
 				emojis: None,
 			}],
-			channels: vec![channel(9, 13, 0, None)],
+			// Stage channels (13) are native; Directory channels (14) remain external links.
+			channels: vec![channel(9, 14, 0, None)],
 			demo: true,
 			..State::default()
 		};
@@ -2389,7 +2469,7 @@ mod tests {
 			}
 			view.timeline.browser_opening = None;
 			let ctx = egui::Context::default();
-			for key in [egui::Key::Tab, egui::Key::Enter] {
+			for key in [egui::Key::Tab, egui::Key::Tab, egui::Key::Enter] {
 				let output = ctx.run_ui(
 					egui::RawInput {
 						screen_rect: Some(egui::Rect::from_min_size(
@@ -2572,7 +2652,8 @@ mod tests {
 		state.revision += 1;
 		state.invalidate_navigation();
 		let ctx = egui::Context::default();
-		for key in [egui::Key::Tab, egui::Key::Enter] {
+		// Skip the leading Events row, then activate the category header.
+		for key in [egui::Key::Tab, egui::Key::Tab, egui::Key::Enter] {
 			let input = egui::RawInput {
 				events: vec![egui::Event::Key {
 					key,
@@ -2624,8 +2705,13 @@ mod tests {
 		assert_eq!(state.selected, Some(Id(7)));
 		let ctx = egui::Context::default();
 		let mut picked = None;
-		// The forum row itself is a destination; the second Tab reaches the loaded post.
-		for key in [egui::Key::Tab, egui::Key::Tab, egui::Key::Enter] {
+		// Events row -> forum row -> loaded post.
+		for key in [
+			egui::Key::Tab,
+			egui::Key::Tab,
+			egui::Key::Tab,
+			egui::Key::Enter,
+		] {
 			ctx.run_ui(
 				egui::RawInput {
 					events: vec![egui::Event::Key {

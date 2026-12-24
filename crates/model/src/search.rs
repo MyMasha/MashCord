@@ -1,5 +1,29 @@
 use crate::Id;
 
+/// Ordering mode for message search results (`sort_by` / `sort_order`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchSort {
+	#[default]
+	Newest,
+	Oldest,
+	Relevant,
+}
+impl SearchSort {
+	pub fn from_oldest(oldest: bool) -> Self {
+		if oldest { Self::Oldest } else { Self::Newest }
+	}
+	pub fn is_oldest(self) -> bool {
+		self == Self::Oldest
+	}
+	pub fn query_params(self) -> (&'static str, &'static str) {
+		match self {
+			Self::Newest => ("timestamp", "desc"),
+			Self::Oldest => ("timestamp", "asc"),
+			Self::Relevant => ("relevance", "desc"),
+		}
+	}
+}
+
 pub const SEARCH_PAGE_SIZE: usize = 25;
 /// Maximum offset accepted by the unofficial normal-client search route.
 pub const MAX_SEARCH_OFFSET: u32 = 9_975;
@@ -154,6 +178,24 @@ pub fn search_terms(query: &str) -> Result<SearchTerms, &'static str> {
 				}
 				"pinned"
 			}
+			"link_hostname" => {
+				if !valid_link_hostname(value) {
+					return Err("Enter a valid hostname (for example, example.com).");
+				}
+				"link_hostname"
+			}
+			"attachment_extension" => {
+				if !valid_attachment_extension(value) {
+					return Err("Enter a valid file extension (for example, png or pdf).");
+				}
+				"attachment_extension"
+			}
+			"attachment_filename" => {
+				if !valid_attachment_filename_filter(value) {
+					return Err("Enter a valid attachment filename filter.");
+				}
+				"attachment_filename"
+			}
 			_ => {
 				content.push(token);
 				continue;
@@ -213,24 +255,33 @@ impl SearchPage {
 				})
 				.sum::<usize>()
 	}
-	/// `channel` is `None` for a server-wide search, whose hits may come from any channel.
-	/// Hits follow the requested order: newest first, or oldest first.
-	/// A `cursor` page continues past that message: older ones newest first, newer ones oldest
-	/// first.
+	/// `channel` is `None` for a server-wide or global DM search, whose hits may come from any channel.
+	/// Hits follow the requested order: newest first, oldest first, or relevance order.
 	pub fn valid(&self, channel: Option<Id>, cursor: Option<Id>, oldest: bool) -> bool {
-		self.valid_hits(channel)
-			&& self.pin_cursor.is_none()
-			&& self
-				.hits
-				.iter()
-				.all(|h| cursor.is_none_or(|c| if oldest { h.id > c } else { h.id < c }))
-			&& self.hits.windows(2).all(|w| {
-				if oldest {
-					w[0].id < w[1].id
-				} else {
-					w[0].id > w[1].id
-				}
-			})
+		self.valid_for_sort(channel, cursor, SearchSort::from_oldest(oldest))
+	}
+	/// Validates a page of search results for the requested [`SearchSort`].
+	/// Relevance-sorted pages are not ordered by message ID.
+	pub fn valid_for_sort(
+		&self,
+		channel: Option<Id>,
+		cursor: Option<Id>,
+		sort: SearchSort,
+	) -> bool {
+		if !self.valid_hits(channel) || self.pin_cursor.is_some() {
+			return false;
+		}
+		match sort {
+			SearchSort::Relevant => true,
+			SearchSort::Oldest => {
+				self.hits.iter().all(|h| cursor.is_none_or(|c| h.id > c))
+					&& self.hits.windows(2).all(|w| w[0].id < w[1].id)
+			}
+			SearchSort::Newest => {
+				self.hits.iter().all(|h| cursor.is_none_or(|c| h.id < c))
+					&& self.hits.windows(2).all(|w| w[0].id > w[1].id)
+			}
+		}
 	}
 	/// Pin order follows pin time, not message creation time.
 	pub fn valid_pins(&self, channel: Id) -> bool {
@@ -256,8 +307,52 @@ impl SearchPage {
 	}
 }
 
+fn valid_link_hostname(value: &str) -> bool {
+	!value.is_empty()
+		&& value.len() <= 253
+		&& !value.contains("://")
+		&& value
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+		&& value.contains('.')
+		&& !value.starts_with('.')
+		&& !value.ends_with('.')
+}
+
+fn valid_attachment_extension(value: &str) -> bool {
+	!value.is_empty() && value.len() <= 16 && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn valid_attachment_filename_filter(value: &str) -> bool {
+	!value.is_empty()
+		&& value.len() <= 128
+		&& !value
+			.chars()
+			.any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\'))
+}
+
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn link_and_attachment_filters_parse_into_wire_params() {
+		let (content, filters) = super::search_terms(
+			"docs link_hostname:rust-lang.org attachment_extension:pdf attachment_filename:report.pdf",
+		)
+		.unwrap();
+		assert_eq!(content, "docs");
+		assert_eq!(
+			filters,
+			[
+				("link_hostname", "rust-lang.org".to_owned()),
+				("attachment_extension", "pdf".to_owned()),
+				("attachment_filename", "report.pdf".to_owned()),
+			]
+		);
+		assert!(super::search_terms("link_hostname:https://evil.com").is_err());
+		assert!(super::search_terms("link_hostname:localhost").is_err());
+		assert!(super::search_terms("attachment_extension:pdf/exe").is_err());
+		assert!(super::search_terms("attachment_filename:../secret").is_err());
+	}
 	#[test]
 	fn forwards_polls_and_stickers_are_message_types() {
 		let (_, filters) = super::search_terms("has:forward has:poll has:sticker").unwrap();

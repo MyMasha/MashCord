@@ -448,6 +448,8 @@ mod tests {
 		Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: Id(id),
 			guild: Some(Id(100)),

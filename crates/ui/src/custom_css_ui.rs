@@ -64,7 +64,7 @@ const SNIPPET_RADII_AND_TYPE: &str = r#"/* Layout-safe geometry & typography ove
   --radius-sm: 8px;
   --radius-md: 12px;
   --radius-lg: 16px;
-  --font-size-base: 14px;
+  --font-size-body: 14px;
   --font-size-heading: 18px;
 }
 "#;

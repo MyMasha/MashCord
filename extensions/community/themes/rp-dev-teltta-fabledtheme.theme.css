@@ -1,0 +1,364 @@
+.theme-dark {
+  --mention-before-color: rgba(62, 101, 154, .733);
+  --mention-color: rgba(62, 101, 154, .314);
+  --mention-wrapper: var(--brand-experiment-30a);
+  --mention-wrapper-text: var(--brand-experiment-330);
+  --mention-wrapper-hover: 150%;
+  --scrollbar-track: #1d2229;
+  --scrollbar-thumb: #13181f;
+  --background-primary: #22272e !important;
+  --background-secondary: #1d2229 !important;
+  --background-secondary-alt: #181d24 !important;
+  --background-tertiary: #13181f !important;
+  --background-message-hover: #21252b !important;
+  --background-floating: #171a1f !important;
+  --channeltextarea-background: #2d333b !important;
+  --input-background: #10151c !important;
+  --modal-background: var(--background-secondary) !important;
+  --channels-default: #81a1c1 !important;
+  --focus-primary: #00b0f4 !important;
+  --primary-dark-630: var(--background-secondary-alt) !important;
+  --background-modifier-selected: #2b3d58 !important;
+  --background-modifier-hover: #202e42 !important;
+  --background-mentioned: #1c2e46 !important;
+  --background-mentioned-hover: #1a2a3f !important;
+  --info-warning-foreground: #3e659a !important;
+  --header-primary: #fff !important;
+  --header-secondary: #81a1c1 !important;
+  --text-normal: #dcddde !important;
+  --text-muted: #80848c !important;
+  --text-link: #00b0f4 !important;
+  --divider-color: var(--text-link) !important;
+}
+
+.theme-light {
+  --mention-before-color: rgba(193, 155, 101, .733);
+  --mention-color: rgba(193, 155, 101, .314);
+  --mention-wrapper: var(--brand-experiment-30a);
+  --mention-wrapper-text: var(--brand-experiment-600);
+  --mention-wrapper-hover: 50%;
+  --scrollbar-track: #e2ddd6;
+  --scrollbar-thumb: #d2ccc4;
+  --background-primary: #ddd8d1 !important;
+  --background-secondary: #e2ddd6 !important;
+  --background-secondary-alt: #e7e2db !important;
+  --background-tertiary: #ece7e0 !important;
+  --background-message-hover: #dedad4 !important;
+  --background-floating: #e8e5e0 !important;
+  --channeltextarea-background: #d2ccc4 !important;
+  --input-background: #efeae3 !important;
+  --modal-background: var(--background-secondary) !important;
+  --channels-default: #7e5e3e !important;
+  --focus-primary: #ff4f0b !important;
+  --primary-dark-630: var(--background-secondary-alt) !important;
+  --background-modifier-selected: #d4c2a7 !important;
+  --background-modifier-hover: #dfd1bd !important;
+  --background-mentioned: var(--brand-experiment-20a) !important;
+  --background-mentioned-hover: var(--brand-experiment-30a) !important;
+  --info-warning-foreground: #c19a65 !important;
+  --header-primary: #000 !important;
+  --header-secondary: #7e5e3e !important;
+  --text-normal: #232221 !important;
+  --text-muted: #7f7b73 !important;
+  --text-link: #00b0f4 !important;
+  --divider-color: var(--text-link) !important;
+}
+
+html {
+  --scrollbar-thin-thumb: var(--scrollbar-thumb) !important;
+  --scrollbar-auto-thumb: var(--scrollbar-thumb) !important;
+  --scrollbar-auto-scrollbar-color-thumb: var(--scrollbar-thumb) !important;
+  --scrollbar-auto-scrollbar-color-track: var(--scrollbar-track) !important;
+  --scrollbar-auto-track: var(--scrollbar-track) !important;
+}
+
+.selected-2TbFuo, .modeSelected-3DmyhH {
+  background-color: var(--background-modifier-selected) !important;
+}
+
+.containerDefault-YUSmu3:hover:not(:is(.selected-2TbFuo, :active)) {
+  background-color: var(--background-modifier-hover) !important;
+}
+
+.containerDefault-YUSmu3:active {
+  background-color: var(--background-modifier-active);
+}
+
+.link-1_kTxV {
+  background: none !important;
+}
+
+.containerDefault-YUSmu3 {
+  opacity: 1 !important;
+  border-radius: 0 !important;
+  margin: 0 !important;
+}
+
+.wrapper-NhbLHG:active > .content-1gYQeQ {
+  background-color: unset;
+}
+
+.container-3wLKDe {
+  background-color: var(--background-message-hover) !important;
+}
+
+.popoutBanner-16rVDY, .profileBanner-33-uE1, .settingsBanner-15-pZk, .userProfileInnerThemedNonPremium-1gT-zY .profileBanner-2zIsK7 {
+  background-color: var(--background-secondary-alt) !important;
+}
+
+.winButton-3SigSb > svg {
+  display: none;
+}
+
+.winButton-3SigSb:hover {
+  background-color: rgba(0, 0, 0, 0);
+}
+
+.winButton-3SigSb {
+  pointer-events: none;
+  margin-left: -3px;
+}
+
+.winButton-3SigSb:after {
+  content: "";
+  pointer-events: fill;
+  border-radius: 50px;
+  padding: 7px;
+}
+
+.winButtonClose-23zAIt {
+  margin-right: 3px;
+}
+
+.winButtonClose-23zAIt:after {
+  background-color: #ff605c;
+}
+
+.winButtonClose-23zAIt:hover:after {
+  opacity: .5;
+}
+
+[class^="winButtonMinMax-"]:after {
+  background-color: #ffbd44;
+}
+
+[class^="winButtonMinMax-"]:hover:after {
+  opacity: .5;
+}
+
+[class^="winButtonMinMax-"]:last-child:after {
+  background-color: #00ca4e;
+}
+
+[class^="winButtonMinMax-"]:last-child:hover:after {
+  opacity: .5;
+}
+
+.reaction-3vwAF2, .reaction-102jx9 {
+  border: none;
+  background-color: var(--background-secondary-alt) !important;
+  border-radius: 0 !important;
+}
+
+.reactionMe-1PwQAc, .reactionMe-2zhiyZ {
+  background-color: var(--brand-experiment-50a) !important;
+}
+
+.reaction-3vwAF2 .reactionInner-YJjOtT, .reaction-102jx9 .reactionInner-1po5__ {
+  padding: 0 .375rem;
+}
+
+.reaction-3vwAF2 .reactionCount-26U4As, .reaction-102jx9 .reactionCount-SWXh9W {
+  filter: brightness(var(--mention-wrapper-hover));
+}
+
+.searchBar-jGtisZ {
+  border-radius: 0;
+  width: 28px;
+  transition: width .3s ease-in-out;
+}
+
+.button-ejjZWC[aria-label="Send a gift"], .button-ejjZWC[aria-label="Open GIF picker"], .button-ejjZWC[aria-label="Open sticker picker"] {
+  display: none;
+}
+
+.form-3qe0Ni {
+  padding-left: 0;
+  padding-right: 0;
+  background-color: var(--channeltextarea-background) !important;
+}
+
+.form-3qe0Ni:before {
+  display: none !important;
+}
+
+.channelTextArea-1deLlK > .scrollableContainer-15eg7h, .channelTextArea-1deLlK > .attachedBars-2BCP3l {
+  padding-left: 16px !important;
+  padding-right: 18px !important;
+}
+
+.buttons-uaqb-5 {
+  opacity: 0;
+  transition: opacity .1s;
+}
+
+.channelTextArea-1deLlK:hover .buttons-uaqb-5 {
+  opacity: 1;
+}
+
+.channelTextAreaDisabled-1p2fQv {
+  background-color: var(--channeltextarea-background) !important;
+}
+
+.searchResultsWrap-5RVOkx {
+  width: 520px !important;
+}
+
+.searchOption-3u1gRt:after, .option-ayUoaq:after {
+  display: none !important;
+}
+
+.messagesPopoutWrap-3zryHW, .container-3s2w-i {
+  width: 40vw !important;
+}
+
+.container-1CH86i > .avatarWrapper-12uuu4 {
+  min-width: 15% !important;
+  height: 20px !important;
+  padding: 6px 7px 6px 4px !important;
+}
+
+.avatarWrapper-12uuu4 > .nameTag-2Q56-H {
+  display: none !important;
+}
+
+.container-1CH86i > .flex-2S1XBF > .button-12Fmur {
+  background-color: var(--input-background) !important;
+  min-width: 40% !important;
+  margin-left: 4px !important;
+  margin-right: 4px !important;
+}
+
+.container-1CH86i div:has(button) {
+  margin-left: 0 !important;
+}
+
+.buttons-3dF5Kd > .wrapper-2vIMkT, .menu-1QACrS, .labelContainer-2vJzYL, .embedFull-1HGV2S, .botTag-7aX5WZ, .button-2gNyE9, .select-1Ia3hD, .component-ifCTxY, .contentWrapper-3vHNP2, .userPopoutOuter-3AVBmJ, .attachedBars-2BCP3l, .mainCard-3KBsBI, .tag-19iIl1, .memberInner--L4X2b, .lookFilled-yCfaCM, .wrapper-3t3Yqv .controlButton-2PMNom, .channelMention {
+  border-radius: 0 !important;
+}
+
+.wrapper-3t3Yqv .staticButton-1oD4l7 {
+  position: relative;
+  border-radius: 0 !important;
+}
+
+.controlButton-2PMNom .contextMenuNub-NuTZ_U {
+  border-radius: 0;
+}
+
+.controlButton-2PMNom .contextMenuNub-NuTZ_U:hover {
+  background-color: var(--primary-dark-700) !important;
+}
+
+[class*="titleBar-"] > [class*="wordmark-"] {
+  padding-left: 50% !important;
+}
+
+[class*="iconWrapper-"][aria-label="Inbox"], [class*="iconWrapper-"][aria-label="Help"] {
+  display: none !important;
+}
+
+.messageListItem-ZZ7v6g > .mentioned-Tre-dv:before {
+  width: 3px;
+  background-color: var(--mention-before-color) !important;
+}
+
+.messageListItem-ZZ7v6g > .mentioned-Tre-dv {
+  background-color: var(--mention-color) !important;
+}
+
+[class*="messageContent-"] > [class^="mention"][class*="wrapper-"] {
+  color: var(--mention-wrapper-text) !important;
+  background: var(--mention-wrapper) !important;
+}
+
+[class*="messageContent-"] > [class^="mention"][class*="wrapper-"]:hover {
+  filter: brightness(var(--mention-wrapper-hover));
+}
+
+.imageWrapper-oMkQl4, .embedFull-1HGV2S, code {
+  box-shadow: 7px 5px 15px -5px rgba(0, 0, 0, .5);
+}
+
+.newMessagesBar-1hF-9G, .jumpToPresentBar-1cEnH0 {
+  opacity: .8 !important;
+  border-radius: 0 !important;
+}
+
+.footerSeparator-VzAYwb {
+  background-color: var(--background-secondary-alt) !important;
+}
+
+.title-5wgnIa > div > .children-3xh0VB {
+  background-color: var(--background-tertiary);
+  margin-right: 8px !important;
+  padding: 3px 0 3px 5px !important;
+}
+
+.toolbar-3_r2xA {
+  background-color: var(--background-tertiary);
+  padding: 3px 5px;
+}
+
+.toolbar-3_r2xA > .iconWrapper-2awDjA {
+  padding: 1px 10px 5px !important;
+}
+
+.toolbar-3_r2xA > .iconWrapper-2awDjA > .iconBadge-3Mmg92 {
+  margin-right: 22% !important;
+}
+
+[class^="container-"][aria-label*="Friends"] [class^="inviteToolbar-"] [class*="divider-"] {
+  display: none;
+}
+
+.reactors-1VXca7, .message-G6O-Wv, .pageWrapper-2PwDoS, .directoryModal-YJsOMv, .chat-9g_3Xj, .header-3xB4vB, .perksModal-CLcR1c, .uploadModal-2ie9O_, .modalSize-3WSXDU, .title-5wgnIa {
+  background-color: var(--background-primary) !important;
+}
+
+.list-2u03C-, .autocomplete-3NRXG8 {
+  background-color: var(--background-secondary-alt) !important;
+}
+
+.categoryHeader-OpJ1Ly {
+  background-color: var(--background-tertiary) !important;
+}
+
+.channelInfo-3jN1ay > .text-xs-semibold-3E_l31 {
+  color: var(--channels-default) !important;
+}
+
+.expandedFolderBackground-1kSAf6, .expandedFolderIconWrapper-3RwQpD {
+  background-color: var(--channeltextarea-background);
+}
+
+.listItem-3SmSlK > .pill-2RsI5Q > .item-2LIpTv, .unreadRelevant-2f-VSK {
+  background-color: var(--header-secondary) !important;
+}
+
+[class^="userPopoutInner-"] [class*="eyebrow-"], [class*="activity-"] > [class^="headerContainer-"], [class*="activity-"] > [class^="platformIcon-"] {
+  display: none !important;
+}
+
+[class*="textarea-"][aria-label="Note"]:focus {
+  height: 90px !important;
+}
+
+[class*="lastSection-"] > [class*="messageInputContainer-"] {
+  display: none !important;
+}
+
+.role-2TIOKu {
+  border: none !important;
+}
+

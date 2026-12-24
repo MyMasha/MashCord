@@ -86,6 +86,50 @@ impl DiscordApi {
 			.into_page(parent, guild)
 			.map_err(|_| Failure::Protocol)
 	}
+
+	/// Server-side forum thread search (`GET /channels/{id}/threads/search?name=...`).
+	pub(super) async fn forum_search(
+		&self,
+		parent: Id,
+		guild: Id,
+		query: &str,
+		archived: Option<bool>,
+		offset: usize,
+	) -> Result<Page, Failure> {
+		let trimmed = query.trim();
+		if parent.0 == 0
+			|| guild.0 == 0
+			|| trimmed.is_empty()
+			|| trimmed.len() > 400
+			|| trimmed.chars().any(char::is_control)
+			|| offset > model::forum::MAX_POSTS
+		{
+			return Err(Failure::Protocol);
+		}
+		let mut encoded = String::with_capacity(trimmed.len());
+		for byte in trimmed.bytes() {
+			if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+				encoded.push(byte as char);
+			} else {
+				encoded.push_str(&format!("%{byte:02X}"));
+			}
+		}
+		let mut path = format!(
+			"/channels/{parent}/threads/search?name={encoded}&sort_by=last_message_time&sort_order=desc&limit={}&offset={offset}",
+			model::forum::PAGE_SIZE
+		);
+		if let Some(archived) = archived {
+			path.push_str(&format!("&archived={archived}"));
+		}
+		let bytes = self
+			.request_limited(Method::GET, &path, None, discord_protocol::forum::MAX_WIRE)
+			.await?;
+		let reply = discord_protocol::decode::<discord_protocol::forum::Reply>(&bytes)
+			.map_err(|_| Failure::Protocol)?;
+		reply
+			.into_search_page(parent, guild)
+			.map_err(|_| Failure::Protocol)
+	}
 }
 
 #[cfg(test)]
@@ -315,5 +359,45 @@ mod tests {
 				.await,
 			Err(Failure::Protocol)
 		));
+	}
+
+	#[tokio::test]
+	async fn forum_search_encodes_query_and_allows_archived() {
+		tokio::time::timeout(Duration::from_secs(10), async {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let api = create_api(&listener).await;
+			let body = r#"{"threads":[{"id":"9","guild_id":"1","parent_id":"2","type":11,"name":"Bug report","thread_metadata":{"archived":true}}],"members":[],"has_more":false}"#;
+			let server = tokio::spawn(async move {
+				respond(
+					&listener,
+					"/channels/2/threads/search?name=bug%20report&sort_by=last_message_time&sort_order=desc&limit=25&offset=0&archived=true",
+					"200 OK",
+					body,
+				)
+				.await;
+			});
+			let Event::ForumSearch {
+				parent: Id(2),
+				request: 5,
+				result: Ok(page),
+			} = api
+				.execute(Command::ForumSearch {
+					parent: Id(2),
+					guild: Id(1),
+					query: "bug report".into(),
+					archived: Some(true),
+					offset: 0,
+					request: 5,
+				})
+				.await
+			else {
+				panic!("expected forum search event");
+			};
+			assert_eq!(page.threads.len(), 1);
+			assert_eq!(page.threads[0].id, Id(9));
+			server.await.unwrap();
+		})
+		.await
+		.unwrap();
 	}
 }

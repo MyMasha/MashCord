@@ -16,6 +16,7 @@ pub enum Command {
 		message: Id,
 		emoji: ReactionEmoji,
 		add: bool,
+		burst: bool,
 		request: u64,
 	},
 	Users {
@@ -23,6 +24,24 @@ pub enum Command {
 		message: Id,
 		emoji: ReactionEmoji,
 		after: Option<Id>,
+		request: u64,
+	},
+	RemoveAll {
+		channel: Id,
+		message: Id,
+		request: u64,
+	},
+	RemoveEmoji {
+		channel: Id,
+		message: Id,
+		emoji: ReactionEmoji,
+		request: u64,
+	},
+	RemoveUser {
+		channel: Id,
+		message: Id,
+		emoji: ReactionEmoji,
+		user: Id,
 		request: u64,
 	},
 }
@@ -194,6 +213,134 @@ impl State {
 	pub fn close_reaction_users(&mut self) {
 		self.reactions.users = None;
 	}
+	/// Whether the signed-in account can moderate (clear/remove) reactions on this message.
+	pub fn can_manage_reactions(&self, channel: Id, message: Id) -> bool {
+		if (!self.demo
+			&& (self.auth != AuthState::Authenticated
+				|| !self.gateway_connected
+				|| self.freshness != Freshness::Fresh))
+			|| self.reactions.writing.is_some()
+			|| self.reactions.preview.is_some()
+			|| self.selected != Some(channel)
+			|| self.timeline.is_deleted(message)
+		{
+			return false;
+		}
+		let Some(target) = self
+			.channel(channel)
+			.filter(|c| c.guild.is_some() && c.supports_text())
+		else {
+			return false;
+		};
+		let Some(msg) = self.timeline.get(message) else {
+			return false;
+		};
+		if msg.channel != target.id {
+			return false;
+		}
+		self.demo || self.permission(channel, model::permissions::MANAGE_MESSAGES) == Some(true)
+	}
+	/// Clears every reaction on `message` (`DELETE /channels/{c}/messages/{m}/reactions`).
+	pub fn remove_all_reactions(&mut self, channel: Id, message: Id) -> Option<crate::Command> {
+		if !self.can_manage_reactions(channel, message) {
+			return None;
+		}
+		let before = self
+			.timeline
+			.get(message)?
+			.reactions
+			.clone()
+			.unwrap_or_default();
+		self.reactions.cancel_read();
+		self.reactions.preview = Some((message, before, Vec::new()));
+		self.revision += 1;
+		self.bump_timeline_revision();
+		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
+		let request = self.reactions.sequence;
+		self.reactions.writing = Some((message, request));
+		Some(crate::Command::Reactions(Command::RemoveAll {
+			channel,
+			message,
+			request,
+		}))
+	}
+	/// Clears all instances of `emoji` on `message` (`DELETE /channels/{c}/messages/{m}/reactions/{emoji}`).
+	pub fn remove_emoji_reactions(
+		&mut self,
+		channel: Id,
+		message: Id,
+		emoji: ReactionEmoji,
+	) -> Option<crate::Command> {
+		if !emoji.valid() || emoji.name.is_none() || !self.can_manage_reactions(channel, message) {
+			return None;
+		}
+		let before = self
+			.timeline
+			.get(message)?
+			.reactions
+			.clone()
+			.unwrap_or_default();
+		let mut after = before.clone();
+		after.retain(|r| !r.emoji.same(&emoji));
+		self.reactions.cancel_read();
+		self.reactions.preview = Some((message, before, after));
+		self.revision += 1;
+		self.bump_timeline_revision();
+		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
+		let request = self.reactions.sequence;
+		self.reactions.writing = Some((message, request));
+		Some(crate::Command::Reactions(Command::RemoveEmoji {
+			channel,
+			message,
+			emoji,
+			request,
+		}))
+	}
+	/// Removes one user's reaction (`DELETE /channels/{c}/messages/{m}/reactions/{emoji}/{user}`).
+	pub fn remove_user_reaction(
+		&mut self,
+		channel: Id,
+		message: Id,
+		emoji: ReactionEmoji,
+		user: Id,
+	) -> Option<crate::Command> {
+		if user.0 == 0
+			|| !emoji.valid()
+			|| emoji.name.is_none()
+			|| !self.can_manage_reactions(channel, message)
+		{
+			return None;
+		}
+		let before = self
+			.timeline
+			.get(message)?
+			.reactions
+			.clone()
+			.unwrap_or_default();
+		let mut after = before.clone();
+		let own = self.user.as_ref().is_some_and(|me| me.id == user);
+		if let Some(reaction) = after.iter_mut().find(|r| r.emoji.same(&emoji)) {
+			reaction.count = reaction.count.saturating_sub(1);
+			if own {
+				reaction.me = false;
+			}
+		}
+		after.retain(|r| r.count > 0);
+		self.reactions.cancel_read();
+		self.reactions.preview = Some((message, before, after));
+		self.revision += 1;
+		self.bump_timeline_revision();
+		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
+		let request = self.reactions.sequence;
+		self.reactions.writing = Some((message, request));
+		Some(crate::Command::Reactions(Command::RemoveUser {
+			channel,
+			message,
+			emoji,
+			user,
+			request,
+		}))
+	}
 	fn update_reactions(
 		&mut self,
 		channel: Id,
@@ -339,6 +486,72 @@ impl State {
 			.map(Some)
 			.ok_or(UNAVAILABLE)
 	}
+	/// Adds or removes a Super Reaction (burst reaction, `?type=1`).
+	pub fn prepare_burst_reaction(
+		&mut self,
+		message: Id,
+		emoji: ReactionEmoji,
+		add: bool,
+	) -> Option<crate::Command> {
+		if self.auth != AuthState::Authenticated
+			|| !self.gateway_connected
+			|| self.freshness != Freshness::Fresh
+			|| self.reactions.writing.is_some()
+			|| self.reactions.preview.is_some()
+			|| !emoji.valid()
+			|| emoji.name.is_none()
+		{
+			return None;
+		}
+		let channel = self.selected?;
+		if self.timeline.is_deleted(message) || !self.can_react(message, Some(&emoji), add) {
+			return None;
+		}
+		let reactions = self.timeline.get(message)?.reactions.as_ref()?;
+		let existing = reactions.iter().find(|r| r.emoji.same(&emoji));
+		if add && existing.is_none() && reactions.len() >= model::MAX_REACTIONS {
+			self.status = "Reaction limit reached";
+			return None;
+		}
+		let before = reactions.clone();
+		let mut after = before.clone();
+		if let Some(reaction) = after.iter_mut().find(|r| r.emoji.same(&emoji)) {
+			if reaction.me_burst == add {
+				return None;
+			}
+			reaction.count = if add {
+				reaction.count.checked_add(1)?
+			} else {
+				reaction.count.saturating_sub(1)
+			};
+			reaction.me_burst = add;
+		} else if add {
+			after.push(Reaction {
+				emoji: emoji.clone(),
+				count: 1,
+				me: false,
+				me_burst: true,
+			});
+		} else {
+			return None;
+		}
+		after.retain(|r| r.count > 0);
+		self.reactions.cancel_read();
+		self.reactions.preview = Some((message, before, after));
+		self.revision += 1;
+		self.bump_timeline_revision();
+		self.reactions.sequence = self.reactions.sequence.wrapping_add(1);
+		let request = self.reactions.sequence;
+		self.reactions.writing = Some((message, request));
+		Some(crate::Command::Reactions(Command::Set {
+			channel,
+			message,
+			emoji,
+			add,
+			burst: true,
+			request,
+		}))
+	}
 	pub fn prepare_reaction(
 		&mut self,
 		message: Id,
@@ -398,6 +611,7 @@ impl State {
 			message,
 			emoji,
 			add,
+			burst: false,
 			request,
 		}))
 	}
@@ -669,6 +883,8 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: channel,
 				guild: None,
@@ -759,6 +975,8 @@ mod tests {
 				channels: vec![Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: channel,
 					guild: None,
@@ -1027,6 +1245,8 @@ mod tests {
 				channels: vec![Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: channel,
 					guild: None,
@@ -1320,6 +1540,8 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(10),
 				guild: Some(Id(1)),
@@ -1400,6 +1622,8 @@ mod tests {
 					application_id: None,
 					flags: 0,
 					ephemeral: false,
+					loading: false,
+					tts: false,
 					extra_content: Default::default(),
 					embeds: vec![],
 					embeds_suppressed: false,

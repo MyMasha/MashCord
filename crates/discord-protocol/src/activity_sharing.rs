@@ -19,8 +19,11 @@ pub struct Settings {
 	/// Account inactivity timeout in seconds. Duplicates and malformed wire fail the read like
 	/// the neighbouring fields; a well-formed value outside `IDLE_TIMEOUT_SECS` is ignored.
 	pub afk_timeout: Option<u32>,
+	/// Account localization tag (`localization.locale`, field 12.1), when present and valid.
+	pub locale: Option<String>,
 	status_wire: Vec<u8>,
 	voice_wire: Vec<u8>,
+	localization_wire: Vec<u8>,
 }
 
 pub fn decode_response(bytes: &[u8]) -> Result<Settings, DecodeError> {
@@ -37,12 +40,20 @@ pub fn decode_response(bytes: &[u8]) -> Result<Settings, DecodeError> {
 	if response.out_of_date {
 		return Err(DecodeError);
 	}
-	let wire = STANDARD
-		.decode(response.settings)
-		.map_err(|_| DecodeError)?;
+	decode_proto_base64(&response.settings)
+}
+
+/// Decodes a raw base64 `PreloadedUserSettings` protobuf payload (such as Gateway
+/// `READY.user_settings_proto` or the `settings` field of `GET /users/@me/settings-proto/1`).
+pub fn decode_proto_base64(encoded: &str) -> Result<Settings, DecodeError> {
+	if encoded.len() > MAX_SETTINGS_RESPONSE {
+		return Err(DecodeError);
+	}
+	let wire = STANDARD.decode(encoded).map_err(|_| DecodeError)?;
 	let mut version = None;
 	let mut status = None;
 	let mut voice = None;
+	let mut localization = None;
 	for field in fields(&wire)? {
 		match field.number {
 			1 => {
@@ -81,6 +92,16 @@ pub fn decode_response(bytes: &[u8]) -> Result<Settings, DecodeError> {
 				}
 				status = Some(value);
 			}
+			12 => {
+				if localization.is_some() {
+					return Err(DecodeError);
+				}
+				let value = field.message()?;
+				if value.len() > MAX_STATUS_BYTES {
+					return Err(DecodeError);
+				}
+				localization = Some(value);
+			}
 			_ => {}
 		}
 	}
@@ -107,13 +128,53 @@ pub fn decode_response(bytes: &[u8]) -> Result<Settings, DecodeError> {
 			enabled = Some(value.unwrap_or(false));
 		}
 	}
+	let localization = localization.unwrap_or_default();
 	Ok(Settings {
 		version: version.ok_or(DecodeError)?,
 		enabled: enabled.unwrap_or(true),
 		afk_timeout: afk_timeout(voice.unwrap_or_default())?,
+		locale: locale_value(localization)?,
 		status_wire: status.into(),
 		voice_wire: voice.unwrap_or_default().into(),
+		localization_wire: localization.into(),
 	})
+}
+
+fn locale_value(localization: &[u8]) -> Result<Option<String>, DecodeError> {
+	let mut seen = false;
+	let mut locale = None;
+	for field in fields(localization)? {
+		if field.number == 1 {
+			if seen {
+				return Err(DecodeError);
+			}
+			seen = true;
+			let value = string_value(field.message()?)?;
+			locale = (!value.is_empty() && model::user_settings::valid_locale_tag(&value))
+				.then_some(value);
+		}
+	}
+	Ok(locale)
+}
+
+/// Replace only `localization.locale` (field 12.1); timezone offset/name and unknown fields stay.
+pub fn encode_locale(current: &Settings, locale: &str) -> Result<String, DecodeError> {
+	if !model::user_settings::valid_locale_tag(locale) {
+		return Err(DecodeError);
+	}
+	let mut localization = Vec::new();
+	for field in fields(&current.localization_wire)? {
+		if field.number != 1 {
+			localization.extend_from_slice(field.raw);
+		}
+	}
+	string_field(1, locale, &mut localization);
+	if localization.len() > MAX_STATUS_BYTES {
+		return Err(DecodeError);
+	}
+	let mut patch = Vec::new();
+	message(12, &localization, &mut patch);
+	Ok(STANDARD.encode(patch))
 }
 
 fn afk_timeout(voice: &[u8]) -> Result<Option<u32>, DecodeError> {
@@ -201,16 +262,17 @@ pub fn account_presence(settings: &Settings) -> Result<model::OwnPresence, Decod
 			_ => {}
 		}
 	}
-	let (custom_status, mut expires_at_ms) = custom.unwrap_or_default();
-	if custom_status.is_empty() {
-		expires_at_ms = None;
-	}
+	let parsed = custom.unwrap_or_default();
+	let has_custom =
+		!parsed.text.is_empty() || parsed.emoji_id.is_some() || parsed.emoji_name.is_some();
 	let presence = model::OwnPresence {
 		status: status.unwrap_or_default(),
-		custom_status,
-		expires_at_ms,
+		custom_status: parsed.text,
+		emoji_id: parsed.emoji_id,
+		emoji_name: parsed.emoji_name,
+		expires_at_ms: if has_custom { parsed.expires } else { None },
 	};
-	if !presence.custom_status.is_empty() && !presence.valid() {
+	if has_custom && !presence.valid() {
 		return Err(DecodeError);
 	}
 	Ok(presence)
@@ -226,8 +288,7 @@ pub fn encode_account_presence(
 	}
 	let mut status = Vec::new();
 	let mut previous_custom: Option<Vec<u8>> = None;
-	let mut previous_text = String::new();
-	let mut previous_expires = None;
+	let mut previous = CustomStatusFields::default();
 	let mut previous_status = String::new();
 	let mut status_expiry: Option<Vec<u8>> = None;
 	for field in fields(&current.status_wire)? {
@@ -243,9 +304,7 @@ pub fn encode_account_presence(
 				if previous_custom.is_some() {
 					return Err(DecodeError);
 				}
-				let (text, expires) = custom_status(field.message()?)?;
-				previous_text = text;
-				previous_expires = expires;
+				previous = custom_status(field.message()?)?;
 				previous_custom = Some(field.raw.to_vec());
 			}
 			_ => status.extend_from_slice(field.raw),
@@ -257,24 +316,32 @@ pub fn encode_account_presence(
 	{
 		status.extend_from_slice(&raw);
 	}
-	let text_same = previous_text == presence.custom_status;
-	let expires_same = previous_expires == presence.expires_at_ms;
-	if (text_same && expires_same)
-		|| (presence.custom_status.is_empty() && previous_text.is_empty())
-	{
+	let same = previous.text == presence.custom_status
+		&& previous.emoji_id == presence.emoji_id
+		&& previous.emoji_name == presence.emoji_name
+		&& previous.expires == presence.expires_at_ms;
+	if same {
 		if let Some(raw) = previous_custom {
 			status.extend_from_slice(&raw);
 		}
-	} else if !presence.custom_status.is_empty() {
+	} else if presence.has_custom_status() {
 		let mut custom = Vec::new();
 		if let Some(raw) = &previous_custom {
 			for field in fields(message_body(raw)?)? {
-				if field.number != 1 && field.number != 4 {
+				if !matches!(field.number, 1..=4) {
 					custom.extend_from_slice(field.raw);
 				}
 			}
 		}
-		message(1, presence.custom_status.as_bytes(), &mut custom);
+		if !presence.custom_status.is_empty() {
+			message(1, presence.custom_status.as_bytes(), &mut custom);
+		}
+		if let Some(emoji_id) = presence.emoji_id {
+			fixed64_field(2, emoji_id.0, &mut custom);
+		}
+		if let Some(emoji_name) = &presence.emoji_name {
+			message(3, emoji_name.as_bytes(), &mut custom);
+		}
 		if let Some(expires) = presence.expires_at_ms {
 			fixed64_field(4, expires, &mut custom);
 		}
@@ -286,6 +353,14 @@ pub fn encode_account_presence(
 	let mut patch = Vec::new();
 	message(11, &status, &mut patch);
 	Ok(STANDARD.encode(patch))
+}
+
+#[derive(Default)]
+struct CustomStatusFields {
+	text: String,
+	emoji_id: Option<model::Id>,
+	emoji_name: Option<String>,
+	expires: Option<u64>,
 }
 
 fn string_value(bytes: &[u8]) -> Result<String, DecodeError> {
@@ -305,8 +380,10 @@ fn string_value(bytes: &[u8]) -> Result<String, DecodeError> {
 	Ok(text.unwrap_or_default())
 }
 
-fn custom_status(bytes: &[u8]) -> Result<(String, Option<u64>), DecodeError> {
+fn custom_status(bytes: &[u8]) -> Result<CustomStatusFields, DecodeError> {
 	let mut text = None;
+	let mut emoji_id = None;
+	let mut emoji_name = None;
 	let mut expires = None;
 	for field in fields(bytes)? {
 		match field.number {
@@ -320,6 +397,23 @@ fn custom_status(bytes: &[u8]) -> Result<(String, Option<u64>), DecodeError> {
 				}
 				text = Some(value.to_owned());
 			}
+			2 => {
+				if emoji_id.is_some() {
+					return Err(DecodeError);
+				}
+				let value = field.fixed64()?;
+				emoji_id = Some(value).filter(|value| *value != 0).map(model::Id);
+			}
+			3 => {
+				if emoji_name.is_some() {
+					return Err(DecodeError);
+				}
+				let value = std::str::from_utf8(field.message()?).map_err(|_| DecodeError)?;
+				if value.len() > 128 {
+					return Err(DecodeError);
+				}
+				emoji_name = (!value.is_empty()).then(|| value.to_owned());
+			}
 			4 => {
 				if expires.is_some() {
 					return Err(DecodeError);
@@ -330,7 +424,12 @@ fn custom_status(bytes: &[u8]) -> Result<(String, Option<u64>), DecodeError> {
 			_ => {}
 		}
 	}
-	Ok((text.unwrap_or_default(), expires))
+	Ok(CustomStatusFields {
+		text: text.unwrap_or_default(),
+		emoji_id,
+		emoji_name,
+		expires,
+	})
 }
 
 fn string_field(number: u64, text: &str, output: &mut Vec<u8>) {
@@ -374,6 +473,8 @@ mod tests {
 		let edited = model::OwnPresence {
 			status: model::PresenceStatus::Idle,
 			custom_status: "Away".into(),
+			emoji_id: None,
+			emoji_name: None,
 			expires_at_ms: Some(1_700_000_000_000),
 		};
 		let patch = STANDARD
@@ -479,5 +580,109 @@ mod tests {
 		message(11, &vec![0; MAX_STATUS_BYTES + 1], &mut oversized);
 		assert!(decode_response(&response(&oversized)).is_err());
 		assert!(decode_response(br#"{"settings":"CgA=","out_of_date":true}"#).is_err());
+
+		// Localization field 12.1 round-trip preserving timezone/unknown subfields.
+		let mut loc = Vec::new();
+		string_field(1, "en-US", &mut loc);
+		integer_wrapper(2, 60, &mut loc);
+		message(9, b"unknown-loc", &mut loc);
+		let mut with_loc = vec![10, 2, 24, 12];
+		message(12, &loc, &mut with_loc);
+		let current_loc = decode_response(&response(&with_loc)).unwrap();
+		assert_eq!(current_loc.locale.as_deref(), Some("en-US"));
+		let loc_patch = STANDARD
+			.decode(encode_locale(&current_loc, "fr").unwrap())
+			.unwrap();
+		let mut saved_loc = vec![10, 2, 24, 13];
+		saved_loc.extend_from_slice(&loc_patch);
+		let decoded_loc = decode_response(&response(&saved_loc)).unwrap();
+		assert_eq!(decoded_loc.locale.as_deref(), Some("fr"));
+		let loc_fields = fields(&decoded_loc.localization_wire).unwrap();
+		assert!(loc_fields.iter().any(|f| f.number == 2));
+		assert!(
+			loc_fields
+				.iter()
+				.any(|f| f.number == 9 && f.message().unwrap() == b"unknown-loc")
+		);
+		assert!(encode_locale(&current_loc, "").is_err());
+		assert!(encode_locale(&current_loc, "bad_locale").is_err());
+	}
+
+	#[test]
+	fn custom_status_emoji_fields_1_2_3_4_round_trip() {
+		// Seed with status=online + unknown subfield 9 inside custom_status (field 2).
+		let mut custom = Vec::new();
+		message(1, b"Old", &mut custom);
+		fixed64_field(2, 1234567890, &mut custom);
+		message(3, b"wave", &mut custom);
+		fixed64_field(4, 1_700_000_000_000, &mut custom);
+		message(9, b"keep-me", &mut custom);
+		let mut status = Vec::new();
+		string_field(1, "online", &mut status);
+		message(2, &custom, &mut status);
+		let mut wire = vec![10, 2, 24, 1];
+		message(11, &status, &mut wire);
+		let settings = decode_response(&response(&wire)).unwrap();
+		let parsed = account_presence(&settings).unwrap();
+		assert_eq!(parsed.custom_status, "Old");
+		assert_eq!(parsed.emoji_id, Some(model::Id(1234567890)));
+		assert_eq!(parsed.emoji_name.as_deref(), Some("wave"));
+		assert_eq!(parsed.expires_at_ms, Some(1_700_000_000_000));
+
+		// Emoji-only custom status with empty text preserves unknown field 9.
+		let emoji_only = model::OwnPresence {
+			status: model::PresenceStatus::Idle,
+			custom_status: String::new(),
+			emoji_id: None,
+			emoji_name: Some("\u{1f525}".into()),
+			expires_at_ms: Some(1_800_000_000_000),
+		};
+		let patch = STANDARD
+			.decode(encode_account_presence(&settings, &emoji_only).unwrap())
+			.unwrap();
+		let mut saved_wire = vec![10, 2, 24, 2];
+		saved_wire.extend_from_slice(&patch);
+		let saved = decode_response(&response(&saved_wire)).unwrap();
+		let roundtrip = account_presence(&saved).unwrap();
+		assert_eq!(roundtrip, emoji_only);
+		let status_fields = fields(&saved.status_wire).unwrap();
+		let custom_raw = status_fields
+			.iter()
+			.find(|f| f.number == 2)
+			.unwrap()
+			.message()
+			.unwrap();
+		let subfields = fields(custom_raw).unwrap();
+		assert!(!subfields.iter().any(|f| f.number == 1));
+		assert!(!subfields.iter().any(|f| f.number == 2));
+		assert!(subfields.iter().any(|f| f.number == 3));
+		assert!(subfields.iter().any(|f| f.number == 4));
+		assert!(
+			subfields
+				.iter()
+				.any(|f| f.number == 9 && f.message().unwrap() == b"keep-me")
+		);
+
+		// Clearing text AND emoji drops field 2 completely.
+		let cleared = model::OwnPresence {
+			status: model::PresenceStatus::Online,
+			custom_status: String::new(),
+			emoji_id: None,
+			emoji_name: None,
+			expires_at_ms: None,
+		};
+		let clear_patch = STANDARD
+			.decode(encode_account_presence(&saved, &cleared).unwrap())
+			.unwrap();
+		let mut cleared_wire = vec![10, 2, 24, 3];
+		cleared_wire.extend_from_slice(&clear_patch);
+		let cleared_saved = decode_response(&response(&cleared_wire)).unwrap();
+		assert_eq!(account_presence(&cleared_saved).unwrap(), cleared);
+		assert!(
+			!fields(&cleared_saved.status_wire)
+				.unwrap()
+				.iter()
+				.any(|f| f.number == 2)
+		);
 	}
 }

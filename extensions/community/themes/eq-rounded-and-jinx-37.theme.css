@@ -1,0 +1,455 @@
+/**
+ * @name Rounded & Jinx
+ * @description Rounded discord theme with Jinx home logo.
+ * @author _SR_Off_ ポケモン
+ * @version 2.3.75
+ * @website https://github.com/SROff2371/Rounded-And-Jinx
+ * @source https://github.com/SROff2371/Rounded-And-Jinx/blob/main/Rounded-And-Jinx.theme.css
+ * @authorId 1318162462771646506
+*/
+
+/* IMPORTANT: make sure to enable dark mode in discord settings for the theme to apply properly!!! */
+
+/* [mashcord-sync] skipped untrusted remote import: https://sroff2371.github.io/midnight.css */
+/* [mashcord-sync] skipped untrusted remote import: https://sroff2371.github.io/Samsung.css */
+/* [mashcord-sync] skipped untrusted remote import: https://sroff2371.github.io/main.min.css */
+/* [mashcord-sync] begin inlined import: https://raw.githubusercontent.com/ColynOrg/CSS-Snippets/main/UsernameSymbol.css */
+/* Add "@" before Usernames */
+/* User Panel Area */
+[class^=avatarWrapper_] [class^=nameTag_] [class^=hovered_]::before,
+/* Switch Accounts */
+[class^=submenu_] [class^=userMenuUsername] [class^=defaultColor_]::before,
+[class^=accountCard_] [class^=userDetails_] [class^=username_]::before,
+/* Content & Social in Settings */
+[class^=settingsPage_] [class^=usersList_] [class^=row_] [class^=userInfo_] [class="text-sm/medium_cf4812"]::before,
+/* Profiles */
+:where([class^=inner_]):not(:has([class^=userTagDiscriminator_])) :where([class^=userTag])::before,
+/* ReviewDB Plugin */
+.vc-rdb-review:not(:has([class*=botTag_])) [class*=username_]::before,
+/* Mod View (Impossible to ignore Bots - would require a Plugin) */
+[class^=sidebarContainer__] [class^=memberNameContainer_] [class="text-md/medium_cf4812"]::before,
+[class^=guildSidebar_] [class^=memberNameContainer_] [class="text-md/medium_cf4812"]::before,
+/* Start of DMs (Impossible to ignore Bots - would require a Plugin) */
+[class^=chatContent_] [class^=messagesWrapper_] [class^=container_] [class*=marginBottom20_]::before,
+/* Application User Interaction Information */
+[id="message-view-interaction-info--interaction-user"] [class^=label_]::before,
+/* Report User Profile */
+[class^=slideContainer_] [class^=content_] [class^=userContainer_]:has([class*=userIcon_]) [class="text-sm/normal_cf4812"]::before,
+/* Quick Switcher Search Results / Server Search Results (Impossible to ignore Bots - would require a Plugin) */
+[class^=quickswitcher_] [class^=username_]::before,
+[class^=resultsGroup_] [class^=displayUsername_]::before,
+/* Message Box Auto Complete */
+[class*=autocompleteRow_]:has([class^=autocompleteRowIcon_] [class^=pointerEvents_]) [class^="text-xs/normal_cf4812"]:not(:has([class^=descriptionDiscriminator_]))::before,
+/* Forward To */
+:has([class^=forwardPreviewWrapper_]) [class^=identity_]:has([class^=pointerEvents_]) [class^="text-xs/normal_cf4812"]::before,
+/* Polls */
+[class^=votersListContainer_] [class^=voters_] [class^=username_]::before,
+/* View Reactions */
+[class^=reactorsContainer_] [class*=reactor_]:not(:has([class^=discriminator_])) [class^=username_]::before,
+/* Members List (Impossible to ignore Bots - would require a Plugin) */
+[class^=roundedRow_] [class="text-xs/normal_cf4812"]::before,
+/* Roles/Add Member */
+[class^=addMemberRow_]:not(:has([class^=botTagRegular_])) [class*=rowLabelSubText_]::before,
+/* Roles/Members */
+[class^=memberRow_]:not(:has([class^=botTag_])) [class*=userTag_]::before,
+/* Emoji */
+[class^=emojiRow_] [class^=colorStandard_]::before,
+/* Stickers */
+[class^=tiers_] [class^=user_] [class="text-xs/normal_dc00ef"]::before,
+/* Soundboard */
+[class^=soundTable_] [class^=uploader_] [class^=defaultColor_]::before,
+/* Audit Log (Impossible to ignore Bots - would require a Plugin) */
+[class^=auditLog_] [class^=title_]:not(:has([class*=discrim_])) [class^=defaultColor_]::before,
+/* Audit Log Filter By User */
+[class^=combobox_] [class^=item_]:not(:has([class*=discriminator_])) [class^=defaultColor_]::before,
+/* Ban List */
+[class^=bannedUser_]:not(:has([class*=discrim_])) [class^=username_]::before,
+/* Friends List */
+[class^=peopleListItem_] [class^=infoSpacing_]::before,
+/* Select Friends / Create DM */
+[class^=friendWrapper_] [class*=discordTag_]::before,
+/* Settings/My Account */
+[class^=accountProfileCard_] [class^=field_]:nth-last-child(3) [class^=usernameInnerRow_]::before {
+    color: var(--text-muted);
+    content: "@";
+}
+
+/* [mashcord-sync] end inlined import: https://raw.githubusercontent.com/ColynOrg/CSS-Snippets/main/UsernameSymbol.css */
+/* [mashcord-sync] skipped untrusted remote import: https://dablulite.github.io/css-snippets/AccountSettingsRefresh/import.css */
+/* [mashcord-sync] begin inlined import: https://raw.githubusercontent.com/Andrew6rant/Discord-plugins-and-themes/refs/heads/main/BetterMessageButtons.theme.css */
+/**
+ * @name Better Message Buttons
+ * @description Organizes the message buttons in a grid, with Reply and Edit buttons separated
+ * @author Andrew Grant
+ * @version 2.1
+*/
+
+:root {
+  --msg-solo-button-width: 36px;
+  --msg-grid-button-padding: 32px;
+  --msg-grid-columns: 2;
+  --msg-button-height: 64px;
+  --msg-button-border-radius: 8px;
+  --msg-section-spacing: 12px;
+  --msg-offset-Y: 0px;
+}
+
+div[class^="buttonsInner_"] {
+  grid: repeat(var(--msg-grid-columns), var(--msg-grid-button-padding)) / auto-flow var(--msg-grid-button-padding);
+  grid-auto-flow: column;
+  transform: translateX(calc(((var(--msg-section-spacing) / 2) + var(--msg-solo-button-width)) * -1)) translateY(calc(var(--msg-offset-Y) * -1));
+  border-radius: var(--msg-button-border-radius);
+}
+
+/* don't make disconnected buttons have hover styling  */
+div[class^="buttonsInner_"]:has(div[aria-label="Reply"]:hover),
+div[class^="buttonsInner_"]:has(div[aria-label="Edit"]:hover) {
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--elevation-stroke);
+}
+
+div[aria-label="Reply"], div[aria-label="Edit"] {
+  order: 1;
+  grid-row: span 2;
+  height: var(--msg-button-height);
+  width: var(--msg-solo-button-width);
+  border: 1px solid var(--border-faint);
+  border-radius: var(--msg-button-border-radius);
+  position: absolute;
+  box-shadow: var(--shadow-low);
+  background: var(--background-nested-floating);
+  right: calc((var(--msg-section-spacing) + var(--msg-solo-button-width)) * -1);
+}
+
+/* for use with ShowAllMessageButtons plugin */
+div[class^="buttonsInner_"]:has(div[aria-label="Edit"]):has(div[aria-label="Reply"]) {
+  transform: translateX(calc(((var(--msg-section-spacing) * 2) + (var(--msg-solo-button-width) * 2)) * -1));
+}
+
+/* for use with ShowAllMessageButtons plugin */
+div[class^="buttonsInner_"]:has(div[aria-label="Edit"]) div[aria-label="Reply"] {
+  right: calc(((var(--msg-section-spacing) * 2) + (var(--msg-solo-button-width) * 2)) * -1);
+}
+
+div[aria-label="Reply"]:hover, div[aria-label="Edit"]:hover {
+  background: var(--background-nested-floating);
+  box-shadow: var(--elevation-stroke), var(--elevation-medium);
+  border: 1px solid var(--border-subtle);
+  opacity: 1;
+}
+
+div[class*="popoverReactionHoverBar_"] > div[class^="separator_"] {
+  display: none;
+}
+/* [mashcord-sync] end inlined import: https://raw.githubusercontent.com/Andrew6rant/Discord-plugins-and-themes/refs/heads/main/BetterMessageButtons.theme.css */
+/* [mashcord-sync] skipped untrusted remote import: https://aushevahmad.github.io/awesome-css/modules/channeltweaks.css */
+/* [mashcord-sync] skipped untrusted remote import: https://dablulite.github.io/css-snippets/DeclutterBar/import.css */
+/* [mashcord-sync] skipped untrusted remote import: https://minidiscordthemes.github.io/FluentStatusIcons/FluentStatusIcons.theme.css */
+/* [mashcord-sync] skipped untrusted remote import: https://minidiscordthemes.github.io/MinimalAddonCards/MinimalAddonCards.theme.css */
+/* [mashcord-sync] skipped untrusted remote import: https://minidiscordthemes.github.io/Snippets/RoleTint/main.css */
+
+/* customize things here */
+:root {
+	/* font, change to 'gg sans' for default discord font*/
+	--font: 'figtree';
+
+	--settingsicons: show;
+    --si-size: 18px;
+    --si-gap: 14px;
+	/* top left corner text */
+	--corner-text: '_SR_Off_ ポケモン';
+
+	/* color of status indicators and window controls */
+	--online-indicator: #23a55a; /* change to #23a55a for default green */
+	--dnd-indicator: #f13f43; /* change to #f13f43 for default red */
+	--idle-indicator: #f0b232; /* change to #f0b232 for default yellow */
+	--streaming-indicator: #593695; /* change to #593695 for default purple */
+
+	/* accent colors */
+	--accent-1: hsl(204, 81%, 58%); /* links */
+	--accent-2: hsl(0, 0%, 29%); /* general unread/mention elements */
+	--accent-3: hsl(0, 0%, 22%); /* accent buttons */
+	--accent-4: hsl(0, 0%, 27%); /* accent buttons when hovered */
+	--accent-5: hsl(0, 0%, 64%); /* accent buttons when clicked */
+	--mention: hsla(190, 80%, 52%, 0.1); /* mentions & mention messages */
+	--mention-hover: hsla(190, 80%, 52%, 0.05); /* mentions & mention messages when hovered */
+
+	/* text colors */
+	--text-0: white; /* text on colored elements */
+	--text-1: var(--text-2); /* other normally white text */
+	--text-2: hsl(220, 25%, 70%); /* headings and important text */
+	--text-3: hsl(220, 15%, 60%); /* normal text */
+	--text-4: hsl(220, 15%, 40%); /* icon buttons and channels */
+	--text-5: hsl(220, 15%, 25%); /* muted channels/chats and timestamps */
+	--mention: hsl(220, 15%, 10%); /* mentions & mention messages */
+	--mention-hover: hsl(222, 14%, 18%); /* mentions & mention messages when hovered */
+
+	/* background and dark colors */
+	--bg-1: hsl(220, 15%, 20%); /* dark buttons when clicked */
+	--bg-2: hsl(220, 15%, 16%); /* dark buttons */
+	--bg-3: hsl(225, 12%, 13%); /* spacing, secondary elements */
+	--bg-4: hsl(220, 15%, 10%); /* main background color */
+	--hover: hsla(230, 20%, 40%, 0.1); /* channels and buttons when hovered */
+	--active: hsla(220, 20%, 40%, 0.2); /* channels and buttons when clicked or selected */
+	--message-hover: hsla(220, 0%, 0%, 0.1); /* messages when hovered */
+
+	/* amount of spacing and padding */
+	--spacing: 12px;
+
+	/* animations */
+	/* ALL ANIMATIONS CAN BE DISABLED WITH REDUCED MOTION IN DISCORD SETTINGS */
+	--list-item-transition: 0.2s ease; /* channels/members/settings hover transition */
+	--unread-bar-transition: 0.2s ease; /* unread bar moving into view transition */
+	--moon-spin-transition: 0.4s ease; /* moon icon spin */
+	--icon-spin-transition: 1s ease; /* round icon button spin (settings, emoji, etc.) */
+
+	/* corner roundness (border-radius) */
+	--roundness-xl: 22px; /* roundness of big panel outer corners */
+	--roundness-l: 20px; /* popout panels */
+	--roundness-m: 16px; /* smaller panels, images, embeds */
+	--roundness-s: 12px; /* members, settings inputs */
+	--roundness-xs: 10px; /* channels, buttons */
+	--roundness-xxs: 8px; /* searchbar, small elements */
+
+	/* direct messages moon icon */
+	/* change to block to show, none to hide */
+	--discord-icon: none; /* discord icon */
+	--moon-icon: none; /* moon icon */
+	--moon-icon-url: none /* [offline-url] */; /* custom icon url */
+	--moon-icon-size: auto;
+
+	/* filter uncolorable elements to fit theme */
+	/* (just set to none, they're too much work to configure) */
+	--login-bg-filter: saturate(0.3) hue-rotate(-15deg) brightness(0.4); /* login background artwork */
+	--green-to-accent-3-filter: hue-rotate(56deg) saturate(1.43); /* add friend page explore icon */
+	--blurple-to-accent-3-filter: hue-rotate(304deg) saturate(0.84) brightness(1.2); /* add friend page school icon */
+
+	/* nav buttons */
+	--windows-nav: none;
+	--custom-nav: block;-home-image: none /* [offline-url] */;
+	--home-image: none /* [offline-url] */;
+}
+
+div[data-list-item-id="guildsnav___home"] {
+    background: var(--home-image) center/250% no-repeat;
+}
+
+
+#app-mount [data-list-item-id="guildsnav___home"]>div {
+	color: transparent;
+	background-color: transparent;
+}
+
+[class^='wordmarkWindows']::after {
+    content: var(--corner-text);
+    display: inline-block;
+    position: relative;
+    height: 16px;
+    line-height: 16px;
+    font-family: var(--font);
+    font-size: 13px;
+    font-weight: 900;
+    color: rgb(255, 255, 255);
+    transform: scaleX(1.2);
+    margin-left: 15px;
+    text-shadow: 0 0 2px rgba(255, 255, 255, 0.5), 0 0 4px rgba(255, 255, 255, 0.3);
+}
+
+/* App launcher reposition */
+.channelTextArea_a7d72e {
+    position: relative;
+}
+
+.channelAppLauncher_df39bd {
+    position: absolute;
+    top: -50px;
+    right: 16px;;
+}
+/*Shake animation hover to the text area when you don't have permission !*/
+
+
+/* Reactions Hover */
+[class^=reaction_]:not(:has([class^=burstGlow_])) .emoji {
+	transition: transform 0.5s ease;
+  }
+  [class^=reaction_]:not(:has([class^=burstGlow_])):hover .emoji {
+	transform: translateY(-10px) scale(1.5);
+  }
+
+  /* no line clamp on new profiles */
+
+[class*=descriptionClamp] {
+	-webkit-line-clamp: 9999999;
+  }
+  
+  [class*=viewFullBio] {
+	display: none;
+  }
+
+
+  [class^="sidebar_"] [class^="panels_"] {
+	margin-right: 5px;
+	margin-bottom: 5px;
+	margin-left: 5px;
+	border: 1px solid var(--background-modifier-accent);
+	border-radius: 20px;
+	box-shadow: 0 0 3px 1px rgba(0, 0, 0, 0.45);
+  }
+  
+  [class^="sidebar_"] [class^="panels_"] [class^="container_"],
+  [class^="sidebar_"] [class^="panels_"] [class^="panel_"] {
+	background: transparent !important;
+  }
+  
+  [class^="sidebar_"] [class^="panels_"] [class^="container_"] [class^="avatarWrapper_"] + [class^="flex_"] {
+	margin-left: -10px;
+  }
+  
+  #vc-spotify-player {
+	border-top-left-radius: 20px;
+	border-top-right-radius: 20px;
+  }
+  
+  /* Nitro Theme Shit */
+  html.custom-theme-background [class^="sidebar_"] {
+	  background: var(--bg-overlay-3);
+  }
+  html.custom-theme-background [class^="sidebar_"] [class^="panels_"] {
+	  background: var(--bg-overlay-1);
+  }[class^="sidebar_"] [class^="panels_"] {
+	margin-right: 5px;
+	margin-bottom: 5px;
+	margin-left: 5px;
+	border: 1px solid var(--background-modifier-accent);
+	border-radius: 20px;
+	box-shadow: 0 0 3px 1px rgba(0, 0, 0, 0.45);
+  }
+  
+  [class^="sidebar_"] [class^="panels_"] [class^="container_"],
+  [class^="sidebar_"] [class^="panels_"] [class^="panel_"] {
+	background: transparent !important;
+  }
+  
+  [class^="sidebar_"] [class^="panels_"] [class^="container_"] [class^="avatarWrapper_"] + [class^="flex_"] {
+	margin-left: -10px;
+  }
+  
+  #vc-spotify-player {
+	border-top-left-radius: 20px;
+	border-top-right-radius: 20px;
+  }
+  
+  /* Nitro Theme Shit */
+  html.custom-theme-background [class^="sidebar_"] {
+	  background: var(--bg-overlay-3);
+  }
+  html.custom-theme-background [class^="sidebar_"] [class^="panels_"] {
+	  background: var(--bg-overlay-1);
+  }
+
+
+
+
+
+/* Jump To Present Bar Revamp */
+[class*="jumpToPresentBar"] {
+    display: contents;
+}
+
+[class*="jumpToPresentBar"] > button:first-child {
+    display: none;
+}
+
+[class*="jumpToPresentBar"] > button:last-child {
+    position: absolute;
+    z-index: 1;
+    bottom: 24px;
+    right: 22px;
+    padding: 8px !important;
+    height: auto;
+    background-color: #2e353b20;
+    box-shadow: var(--elevation-high);
+    border-radius: 100px;
+    display: flex;
+    font-size: 0px;
+    color: transparent;
+    transition: font-size .2s .1s, color .2s, padding .4s .1s;
+}
+
+[class*="jumpToPresentBar"] > button svg {
+    order: -1;
+    margin: 0px;
+    height: 24px;
+    width: 24px;
+    top: auto;
+    margin-right: 0px;
+    margin-left: 0px;
+    color: #FFFFFF;
+    transition: margin .6s;
+}
+
+[class*="jumpToPresentBar"]:hover > button {
+    padding: 8px 18px !important;
+    font-size: 14px;
+    color: #FFFFFF;
+    transition: font-size .2s, color .2s .1s, padding .4s;
+}
+
+[class*="jumpToPresentBar"]:hover > button svg {
+    margin-right: 2px;
+    margin-left: -6px;
+}
+
+
+/* Sélectionne l'élément avec les classes correspondantes */
+div.circleIconButton__5bc7e.discoveryIcon_ef3116 {
+  background-image: none /* [offline-url] */; /* Ton image animée */
+  background-size: cover;
+  background-position: center;
+  border: none;
+  cursor: pointer;
+}
+
+
+div.circleIconButton__5bc7e.discoveryIcon_ef3116:hover {
+  opacity: 0.8; 
+}
+
+div.circleIconButton__5bc7e  {
+    background-image: none /* [offline-url] */;
+    background-size: cover;
+    background-position: center;
+}
+svg.circleIcon__5bc7e {
+    display: none;
+}
+
+/* Cacher l'icône SVG actuelle */
+div.vc-toolbox-btn.iconWrapper__9293f.clickable__9293f svg {
+  display: none;
+}
+
+/* Remplacer l'icône SVG par une image personnalisée */
+div.vc-toolbox-btn.iconWrapper__9293f.clickable__9293f {
+  background-image: none /* [offline-url] */; /* Lien vers ton image personnalisée */
+  background-size: 30px; /* Assure-toi que l'image couvre tout le bouton */
+  background-position: center; /* Centrer l'image */
+  width: 26px; /* Ajuste la largeur du bouton selon l'image */
+  height: 26px; /* Ajuste la hauteur du bouton selon l'image */
+  border-radius: 50%; /* Pour un bouton circulaire */
+  border: ; /* Si tu veux retirer la bordure */
+  cursor: pointer; /* Pour avoir un curseur de type main au survol */
+}
+
+div.vc-toolbox-btn.iconWrapper__9293f.clickable__9293f.selected__9293f {
+  background-image: none /* [offline-url] */; /* Lien vers ton image personnalisée */
+  background-size: 30px; /* Assure-toi que l'image couvre tout le bouton */
+  background-position: center; /* Centrer l'image */
+  width: 26px; /* Ajuste la largeur du bouton selon l'image */
+  height: 26px; /* Ajuste la hauteur du bouton selon l'image */
+  border-radius: 50%; /* Pour un bouton circulaire */
+  border: ; /* Si tu veux retirer la bordure */
+  cursor: pointer; /* Pour avoir un curseur de type main au survol */
+}
+
+/* [mashcord-sync] neutralized 7 remote url() reference(s) for offline loading */

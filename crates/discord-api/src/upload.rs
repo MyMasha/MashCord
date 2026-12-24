@@ -107,6 +107,7 @@ pub struct Source {
 	modified: SystemTime,
 	spoiler: bool,
 	description: String,
+	voice_message: Option<(f64, String)>,
 }
 impl Source {
 	pub async fn inspect(path: PathBuf) -> Result<Self, &'static str> {
@@ -145,7 +146,38 @@ impl Source {
 				.map_err(|_| "File modification time is unavailable")?,
 			spoiler: false,
 			description: String::new(),
+			voice_message: None,
 		})
+	}
+	/// In-memory Ogg/Opus voice message payload (`IS_VOICE_MESSAGE = 1 << 13`).
+	pub fn voice_message(
+		ogg_bytes: Vec<u8>,
+		duration_secs: f64,
+		waveform_b64: String,
+	) -> Result<Self, &'static str> {
+		const MAX_VOICE_BYTES: usize = 20 * 1024 * 1024;
+		if ogg_bytes.is_empty() || ogg_bytes.len() > MAX_VOICE_BYTES {
+			return Err("Voice message must be nonempty and at most 20 MiB");
+		}
+		if !duration_secs.is_finite() || !(0.05..=1200.0).contains(&duration_secs) {
+			return Err("Voice message duration is out of range");
+		}
+		if waveform_b64.is_empty() || waveform_b64.len() > 344 {
+			return Err("Voice message waveform is invalid");
+		}
+		Ok(Self {
+			path: PathBuf::new(),
+			filename: "voice-message.ogg".into(),
+			size: ogg_bytes.len() as u64,
+			modified: SystemTime::UNIX_EPOCH,
+			bytes: Some(ogg_bytes.into()),
+			spoiler: false,
+			description: String::new(),
+			voice_message: Some((duration_secs, waveform_b64)),
+		})
+	}
+	pub fn is_voice_message(&self) -> bool {
+		self.voice_message.is_some()
 	}
 	/// A pasted PNG stays in bounded session memory, never in a temporary file.
 	pub fn pasted_png(bytes: Vec<u8>) -> Result<Self, &'static str> {
@@ -160,6 +192,7 @@ impl Source {
 			bytes: Some(bytes.into()),
 			spoiler: false,
 			description: String::new(),
+			voice_message: None,
 		})
 	}
 	/// Pasted text too long for one message becomes an in-memory `message.txt`, like Discord.
@@ -175,6 +208,7 @@ impl Source {
 			bytes: Some(text.into_bytes().into()),
 			spoiler: false,
 			description: String::new(),
+			voice_message: None,
 		})
 	}
 	/// Public artwork already decoded and validated by the host image worker.
@@ -199,6 +233,7 @@ impl Source {
 			bytes: Some(bytes.into()),
 			spoiler: false,
 			description: String::new(),
+			voice_message: None,
 		})
 	}
 	pub fn filename(&self) -> &str {
@@ -331,6 +366,7 @@ enum Destination {
 	Send {
 		nonce: String,
 		reply: Option<client_core::Reply>,
+		tts: bool,
 	},
 	Post {
 		guild: model::Id,
@@ -420,14 +456,18 @@ impl DiscordApi {
 				if !request.valid()
 					|| !crate::interactions::valid_uploads(&request, sources.len())
 					|| !crate::interactions::valid_file_types(&request, &sources)
-					|| !matches!(&request.data, client_core::interactions::Data::Modal { .. })
-				{
-					progress
-						.send_replace(Status::Failed("Invalid modal upload; reselect the files"));
+					|| !matches!(
+						&request.data,
+						client_core::interactions::Data::Modal { .. }
+							| client_core::interactions::Data::ApplicationCommand { .. }
+					) {
+					progress.send_replace(Status::Failed(
+						"Invalid interaction upload; reselect the files",
+					));
 					return Event::Interaction(client_core::interactions::Event::Submitted {
 						nonce: request.nonce,
 						result: Err(Failure::ProtocolAt(
-							"Invalid modal upload; reselect the files",
+							"Invalid interaction upload; reselect the files",
 						)),
 					});
 				}
@@ -442,8 +482,9 @@ impl DiscordApi {
 				content,
 				nonce,
 				reply,
+				tts,
 				sticker: None,
-			} => (channel, content, Destination::Send { nonce, reply }),
+			} => (channel, content, Destination::Send { nonce, reply, tts }),
 			// A forum post is one request: its files are staged before the thread exists.
 			Command::CreatePost {
 				parent,
@@ -487,7 +528,7 @@ impl DiscordApi {
 		// Only a message has a pending row the user can verify; a modal or forum post that
 		// Discord challenges still fails with the existing "use the official client" reason.
 		let verifier = match (&target, challenged) {
-			(Destination::Send { nonce, reply }, Some(challenged)) => Some(Verifier {
+			(Destination::Send { nonce, reply, .. }, Some(challenged)) => Some(Verifier {
 				api: self,
 				channel,
 				nonce,
@@ -535,12 +576,12 @@ impl DiscordApi {
 			return target.failed(channel, failure);
 		};
 		progress.send_replace(Status::Sending);
-		if let (Destination::Send { nonce, reply }, Some(verifier)) = (&target, verifier) {
+		if let (Destination::Send { nonce, reply, tts }, Some(verifier)) = (&target, verifier) {
 			let mut challenge = None;
 			let mut result = tokio::select! {
 				biased;
 				_ = cancelled(&mut cancel) => Err(Failure::Ambiguous),
-				result = self.send_message_with_captcha(channel, &content, nonce, (*reply, Some(attachment.clone()), None), None, Some(&mut challenge)) => result,
+				result = self.send_message_with_captcha(channel, &content, nonce, (*reply, Some(attachment.clone()), None, *tts), None, Some(&mut challenge)) => result,
 			};
 			if let Some(challenge) = challenge {
 				// Discord refused the challenged POST, so no message exists while the user
@@ -557,7 +598,7 @@ impl DiscordApi {
 						tokio::select! {
 							biased;
 							_ = cancelled(&mut cancel) => Err(Failure::Ambiguous),
-							result = self.send_message_with_captcha(channel, &content, nonce, (*reply, Some(attachment), None), Some(&retry), None) => result,
+							result = self.send_message_with_captcha(channel, &content, nonce, (*reply, Some(attachment), None, *tts), Some(&retry), None) => result,
 						}
 					}
 					Err(failure) => Err(failure),
@@ -582,11 +623,11 @@ impl DiscordApi {
 					result,
 				})
 			}
-			Destination::Send { nonce, reply } => {
+			Destination::Send { nonce, reply, tts } => {
 				let result = tokio::select! {
 					biased;
 					_ = cancelled(&mut cancel) => Err(Failure::Ambiguous),
-					result = self.send_message(channel, &content, &nonce, reply, Some(attachment), None) => result,
+					result = self.send_message_with_captcha(channel, &content, &nonce, (reply, Some(attachment), None, tts), None, None) => result,
 				};
 				progress.send_replace(status(&result));
 				Event::SendResult { nonce, result }
@@ -839,6 +880,10 @@ fn attachment_metadata(id: usize, source: &Source, uploaded_filename: &str) -> s
 	if !description.is_empty() {
 		entry["description"] = serde_json::Value::String(description);
 	}
+	if let Some((duration_secs, waveform)) = &source.voice_message {
+		entry["duration_secs"] = serde_json::json!(duration_secs);
+		entry["waveform"] = serde_json::Value::String(waveform.clone());
+	}
 	entry
 }
 
@@ -959,6 +1004,7 @@ mod tests {
 			content: String::new(),
 			nonce: "synthetic-upload".into(),
 			reply: Some(Reply::to(model::Id(2))),
+			tts: false,
 		}
 	}
 	async fn request(socket: &mut TcpStream) -> (String, Vec<u8>) {
@@ -1031,7 +1077,7 @@ mod tests {
 	                assert!(head.starts_with("POST /channels/1/attachments HTTP/1.1"));
 	                assert!(head.contains("SYNTHETIC_UPLOAD_TOKEN"));
 	                assert!(head.to_ascii_lowercase().contains("x-super-properties: "));
-	                assert!(head.contains(&format!("user-agent: {}", client_core::fingerprint::user_agent())));
+	                assert!(head.to_ascii_lowercase().contains(&format!("user-agent: {}", client_core::fingerprint::user_agent().to_ascii_lowercase())));
 	                assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), serde_json::json!({"files":[{"id":id.to_string(),"filename":filename,"file_size":CHUNK_BYTES*2+9,"is_clip":false,"original_content_type":"text/plain"}]}));
 	                respond(&mut socket, "200 OK", &serde_json::json!({"attachments":[{"id":id,"upload_url":upload_url,"upload_filename":format!("synthetic-upload/{id}/file.txt")}]}).to_string()).await;
 	                let (mut socket, _) = storage.accept().await.unwrap();
@@ -1184,7 +1230,7 @@ mod tests {
 						message_count: None,
 						user_limit: None,
 						slowmode: 0,
-						nsfw: false,
+						topic: None, owner_id: None, nsfw: false,
 					}],
 					selected: Some(model::Id(1)),
 					auth: client_core::auth::AuthState::Authenticated,

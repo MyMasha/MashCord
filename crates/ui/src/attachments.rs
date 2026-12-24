@@ -618,13 +618,14 @@ fn file_card(
 	ui: &mut egui::Ui,
 	attachment: &Attachment,
 	download: &mut DownloadUi,
+	opening: &mut Option<String>,
 	demo: bool,
 	surface: &mut crate::select::Surface,
 	card_surface: design::MessageCardSurface,
 ) {
 	let colors = design::palette(ui);
 	let kind = file_kind(&attachment.filename, attachment.content_type.as_deref());
-	egui::Frame::new()
+	let frame = egui::Frame::new()
 		.fill(card_surface.fill(ui, colors.raised))
 		.stroke(Stroke::new(1.0, colors.border))
 		.corner_radius(8)
@@ -664,6 +665,42 @@ fn file_card(
 				});
 			});
 		});
+	let card_response = ui.interact(
+		frame.response.rect,
+		ui.scope_id().with(("file-card-menu", attachment.id)),
+		design::menu_anchor_sense(),
+	);
+	let url = attachment.media.url.as_deref();
+	let can_save = !demo && url.is_some() && !download.active;
+	card_response.context_menu(|ui| {
+		ui.set_min_width(168.0);
+		if ui
+			.add_enabled(
+				can_save,
+				egui::Button::new(crate::i18n::translate("file-card-save-as")),
+			)
+			.clicked()
+		{
+			download.request = Some(attachment.clone());
+			ui.close();
+		}
+		if let Some(link) = url {
+			if ui
+				.button(crate::i18n::translate("file-card-copy-link"))
+				.clicked()
+			{
+				ui.ctx().copy_text(link.to_owned());
+				ui.close();
+			}
+			if ui
+				.button(crate::i18n::translate("file-card-open-original"))
+				.clicked()
+			{
+				*opening = Some(link.to_owned());
+				ui.close();
+			}
+		}
+	});
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -712,8 +749,9 @@ pub(crate) fn show_subset(
 	card_surface: design::MessageCardSurface,
 ) {
 	let no_mosaic = crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::NoMosaic);
+	let show_inline = crate::privacy_tools::chat_extras(ui.ctx()).show_inline_attachments;
 	for group in attachments.chunk_by(|a, b| a.is_image() == b.is_image()) {
-		if group[0].is_image() {
+		if group[0].is_image() && show_inline {
 			let (columns, size) = image_layout_for(group.len(), ui.available_width(), no_mosaic);
 			ui.scope(|ui| {
 				ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
@@ -792,7 +830,7 @@ pub(crate) fn show_subset(
 		} else {
 			for attachment in group {
 				ui.push_id(("attachment", attachment.id), |ui| {
-					if attachment.is_video() {
+					if attachment.is_video() && show_inline {
 						let response = video.show(ui, message, attachment, download, opening, demo);
 						surface.keep(&response);
 						media_context_menu(&response, attachment, download, opening, demo);
@@ -815,7 +853,15 @@ pub(crate) fn show_subset(
 							});
 						}
 					} else {
-						file_card(ui, attachment, download, demo, surface, card_surface);
+						file_card(
+							ui,
+							attachment,
+							download,
+							opening,
+							demo,
+							surface,
+							card_surface,
+						);
 					}
 					ui.add_space(6.0);
 				});
@@ -2508,6 +2554,7 @@ mod tests {
 		};
 		let message = Message {
 			poll: None,
+			tts: false,
 			sticker_items: vec![],
 			id: Id(1),
 			channel: Id(2),
@@ -2542,6 +2589,7 @@ mod tests {
 			components: vec![],
 			application_id: None,
 			ephemeral: false,
+			loading: false,
 			flags: 0,
 			embeds: vec![],
 			embeds_suppressed: false,

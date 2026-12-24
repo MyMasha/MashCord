@@ -2,7 +2,9 @@
 use client_core::{
 	Event, State,
 	auth::Failure,
-	channel_actions::{Action, Edit, ForumEdit, Mute, Outcome, PostDetails, VoiceEdit},
+	channel_actions::{
+		Action, Edit, ForumEdit, InviteAction, Mute, Outcome, PostDetails, VoiceEdit,
+	},
 };
 use model::{Channel, Id};
 
@@ -24,13 +26,16 @@ fn forum_settings(source: &Channel) -> Option<Box<ForumEdit>> {
 	}))
 }
 
-/// The voice channel settings a fixture voice channel carries, as the service would report them.
-fn voice_settings(source: &Channel) -> Option<Box<VoiceEdit>> {
-	if source.kind != 2 {
+/// The voice/stage channel settings a fixture channel carries, as the service would report them.
+fn voice_settings(state: &State, source: &Channel) -> Option<Box<VoiceEdit>> {
+	if !matches!(source.kind, 2 | 13) {
 		return None;
 	}
 	Some(Box::new(VoiceEdit {
 		user_limit: source.user_limit.unwrap_or(0),
+		voice_status: (source.kind == 2)
+			.then(|| state.voice_status(source.id).map(str::to_owned))
+			.flatten(),
 		..VoiceEdit::default()
 	}))
 }
@@ -52,6 +57,8 @@ pub fn execute(
 				Outcome::Details(state.channel_details(channel).cloned().unwrap_or_else(|| {
 					Edit {
 						name: source.name.clone(),
+						kind: Some(source.kind),
+						default_auto_archive_duration: matches!(source.kind, 0 | 5).then_some(4320),
 						overwrites: state
 							.permissions
 							.channels
@@ -59,11 +66,27 @@ pub fn execute(
 							.and_then(|p| p.overwrites.clone())
 							.unwrap_or_default(),
 						forum: forum_settings(source),
-						voice: voice_settings(source),
+						voice: voice_settings(state, source),
 						..Edit::default()
 					}
 				}))
 			}
+			Action::SyncPermissions => {
+				let overwrites = source
+					.parent_id
+					.and_then(|parent| state.permissions.channels.get(&parent))
+					.and_then(|p| p.overwrites.clone())
+					.unwrap_or_default();
+				Outcome::Channel {
+					channel: Box::new(source.clone()),
+					permissions: Some(model::permissions::Channel {
+						id: source.id,
+						guild,
+						overwrites: Some(overwrites),
+					}),
+				}
+			}
+			Action::SetVoiceStatus { status } => Outcome::VoiceStatus(status),
 			action @ (Action::PostLoad
 			| Action::PostFollow(_)
 			| Action::PostArchive(_)
@@ -71,7 +94,8 @@ pub fn execute(
 			| Action::PostRename(_)
 			| Action::PostPin(_)
 			| Action::PostMute(_)
-			| Action::PostNotifications(_)) => {
+			| Action::PostNotifications(_)
+			| Action::EditThread(_)) => {
 				let mut details = state.post_details(channel).copied().unwrap_or(PostDetails {
 					owner: state.user.as_ref().map(|u| u.id),
 					level: 3,
@@ -85,6 +109,17 @@ pub fn execute(
 					Action::PostRename(value) => updated.name = value,
 					Action::PostPin(value) => details.pinned = value,
 					Action::PostNotifications(value) => details.level = value,
+					Action::EditThread(edit) => {
+						if let Some(name) = edit.name {
+							updated.name = name;
+						}
+						if let Some(archived) = edit.archived {
+							details.archived = archived;
+						}
+						if let Some(locked) = edit.locked {
+							details.locked = locked;
+						}
+					}
 					Action::PostMute(value) => {
 						details.muted = value != Mute::Unmute;
 						details.mute_until = if let Mute::For(seconds) = value {
@@ -105,12 +140,16 @@ pub fn execute(
 					details,
 				}
 			}
+			Action::ThreadMemberAdd { user } => Outcome::ThreadMemberChanged { user, added: true },
+			Action::ThreadMemberRemove { user } => {
+				Outcome::ThreadMemberChanged { user, added: false }
+			}
 			Action::Delete => Outcome::Deleted,
-			Action::CreateThread { name, .. } => {
+			Action::CreateThread { name, private, .. } => {
 				*next_id += 1;
 				let mut thread = source.clone();
 				thread.id = Id(*next_id);
-				thread.kind = 11;
+				thread.kind = if private { 12 } else { 11 };
 				thread.parent_id = Some(source.id);
 				thread.name = name;
 				thread.last_message = None;
@@ -169,6 +208,9 @@ pub fn execute(
 				match action {
 					Action::Edit { after, .. } => {
 						updated.name = after.name;
+						if let Some(kind) = after.kind {
+							updated.kind = kind;
+						}
 						edited_overwrites = Some(after.overwrites);
 						if let Some(forum) = after.forum {
 							let mut tags = updated.tags.take().unwrap_or_default();
@@ -190,9 +232,20 @@ pub fn execute(
 							updated.user_limit = (voice.user_limit > 0).then_some(voice.user_limit);
 						}
 					}
-					Action::Duplicate { name }
-					| Action::Create { name, .. }
-					| Action::CreateCategory { name } => {
+					Action::Create {
+						name, overwrites, ..
+					} => {
+						*next_id += 1;
+						updated.id = Id(*next_id);
+						updated.name = name;
+						updated.last_message = None;
+						updated.message_count = None;
+						updated.icon = None;
+						if let Some(overwrites) = overwrites {
+							edited_overwrites = Some(overwrites);
+						}
+					}
+					Action::Duplicate { name } | Action::CreateCategory { name } => {
 						*next_id += 1;
 						updated.id = Id(*next_id);
 						updated.name = name;
@@ -223,6 +276,68 @@ pub fn execute(
 		request,
 		result,
 	})
+}
+
+pub fn execute_invites(
+	state: &State,
+	guild: Id,
+	channel: Id,
+	request: u64,
+	action: InviteAction,
+) -> Event {
+	use model::server_invites::Invite;
+	let now = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap_or_default()
+		.as_nanos() as i128;
+	let channel_name = state.channel(channel).map(|c| c.name.clone());
+	let mut items = state
+		.channel_invites
+		.items
+		.as_ref()
+		.filter(|_| state.channel_invites.channel == Some(channel))
+		.cloned()
+		.unwrap_or_else(|| {
+			vec![Invite {
+				code: format!("ch-demo-{}", channel.0),
+				inviter: state.user.clone(),
+				channel: Some(channel),
+				channel_name: channel_name.clone(),
+				uses: Some(2),
+				max_uses: Some(0),
+				max_age: Some(86_400),
+				created_at: Some(now - 3600 * 1_000_000_000),
+				expires_at: Some(now + 82_800 * 1_000_000_000),
+				temporary: Some(false),
+				roles: None,
+			}]
+		});
+	match action {
+		InviteAction::Load => {}
+		InviteAction::Create(options) => {
+			items.push(Invite {
+				code: format!("ch-synthetic-{request}"),
+				inviter: state.user.clone(),
+				channel: Some(channel),
+				channel_name,
+				uses: Some(0),
+				max_uses: Some(u64::from(options.max_uses)),
+				max_age: Some(u64::from(options.max_age)),
+				created_at: Some(now),
+				expires_at: (options.max_age != 0)
+					.then_some(now + i128::from(options.max_age) * 1_000_000_000),
+				temporary: Some(options.temporary),
+				roles: None,
+			});
+		}
+		InviteAction::Revoke { code } => items.retain(|invite| invite.code != code),
+	}
+	Event::ChannelInvites {
+		guild,
+		channel,
+		request,
+		result: Ok(items),
+	}
 }
 
 #[cfg(test)]
@@ -283,13 +398,20 @@ mod tests {
 		assert_eq!(state.channel(category).unwrap().kind, 4);
 		assert_eq!(state.channel(category).unwrap().parent_id, None);
 		use client_core::channel_actions::CreateKind;
-		for kind in [CreateKind::Text, CreateKind::Voice, CreateKind::Forum] {
+		for kind in [
+			CreateKind::Text,
+			CreateKind::Voice,
+			CreateKind::Stage,
+			CreateKind::Forum,
+			CreateKind::Media,
+		] {
 			run(
 				&mut state,
 				category,
 				Action::Create {
 					name: "new-channel".into(),
 					kind,
+					overwrites: None,
 				},
 				&mut next_id,
 			);

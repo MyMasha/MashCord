@@ -249,6 +249,117 @@ impl MessagingUi {
 					design::hint(ui, self.idle_timeout_status);
 				}
 			}
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"notification-extras-taskbar-flash",
+				Some("notification-extras-taskbar-flash-description"),
+				&mut self.notification_extras.taskbar_flash,
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"notification-extras-in-app-toasts",
+				Some("notification-extras-in-app-toasts-description"),
+				&mut self.notification_extras.in_app_toasts,
+			);
+			design::card_divider(ui);
+			design::row(
+				ui,
+				"notification-extras-tts",
+				Some("notification-extras-tts-description"),
+				|ui| {
+					let selected = match self.notification_extras.tts_notifications {
+						model::user_settings::TtsNotificationsMode::Never => {
+							"notification-extras-tts-never"
+						}
+						model::user_settings::TtsNotificationsMode::CurrentChannel => {
+							"notification-extras-tts-current"
+						}
+						model::user_settings::TtsNotificationsMode::AllChannels => {
+							"notification-extras-tts-all"
+						}
+					};
+					crate::design::Select::from_id_salt("notification-tts-mode")
+						.selected_text(crate::i18n::translate(selected))
+						.width(ui.available_width().min(180.0))
+						.show_ui(ui, |ui| {
+							for (mode, key) in [
+								(
+									model::user_settings::TtsNotificationsMode::Never,
+									"notification-extras-tts-never",
+								),
+								(
+									model::user_settings::TtsNotificationsMode::CurrentChannel,
+									"notification-extras-tts-current",
+								),
+								(
+									model::user_settings::TtsNotificationsMode::AllChannels,
+									"notification-extras-tts-all",
+								),
+							] {
+								ui.selectable_value(
+									&mut self.notification_extras.tts_notifications,
+									mode,
+									crate::i18n::translate(key),
+								);
+							}
+						});
+				},
+			);
+			design::card_divider(ui);
+			design::row(
+				ui,
+				"notification-extras-reactions",
+				Some("notification-extras-reactions-description"),
+				|ui| {
+					let selected = match self.notification_extras.reaction_notifications {
+						model::user_settings::ReactionNotificationsMode::All => {
+							"notification-extras-reactions-all"
+						}
+						model::user_settings::ReactionNotificationsMode::DmsOnly => {
+							"notification-extras-reactions-dms"
+						}
+						model::user_settings::ReactionNotificationsMode::Never => {
+							"notification-extras-reactions-never"
+						}
+					};
+					crate::design::Select::from_id_salt("notification-reactions-mode")
+						.selected_text(crate::i18n::translate(selected))
+						.width(ui.available_width().min(180.0))
+						.show_ui(ui, |ui| {
+							for (mode, key) in [
+								(
+									model::user_settings::ReactionNotificationsMode::All,
+									"notification-extras-reactions-all",
+								),
+								(
+									model::user_settings::ReactionNotificationsMode::DmsOnly,
+									"notification-extras-reactions-dms",
+								),
+								(
+									model::user_settings::ReactionNotificationsMode::Never,
+									"notification-extras-reactions-never",
+								),
+							] {
+								ui.selectable_value(
+									&mut self.notification_extras.reaction_notifications,
+									mode,
+									crate::i18n::translate(key),
+								);
+							}
+						});
+				},
+			);
+			design::card_divider(ui);
+			design::slider_row(
+				ui,
+				"notification-extras-push-timeout",
+				Some("notification-extras-push-timeout-description"),
+				&mut self.notification_extras.push_inactive_timeout_mins,
+				1..=10,
+				" min",
+			);
 		});
 		self.settings.notifications.heading(ui, Tab::Sounds);
 		design::card(ui, |ui| {

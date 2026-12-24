@@ -4,6 +4,66 @@ use model::{ChannelPatch, Patch};
 use wreq::Method;
 
 impl DiscordApi {
+	pub(super) async fn group_action_event(
+		&self,
+		action: Action,
+		request: u64,
+	) -> client_core::group_actions::Event {
+		let channel = action.channel();
+		if let Action::CreateInvite {
+			channel,
+			max_age,
+			max_uses,
+		} = action
+		{
+			let result = self.create_group_invite(channel, max_age, max_uses).await;
+			return client_core::group_actions::Event::InviteCreated {
+				channel,
+				request,
+				result,
+			};
+		}
+		client_core::group_actions::Event::Written {
+			channel,
+			request,
+			result: self.group_action(action).await,
+		}
+	}
+	async fn create_group_invite(
+		&self,
+		channel: model::Id,
+		max_age: u32,
+		max_uses: u16,
+	) -> Result<String, Failure> {
+		if channel.0 == 0 || max_age > 30 * 86_400 || max_uses > 100 {
+			return Err(Failure::Protocol);
+		}
+		#[derive(serde::Deserialize)]
+		struct InviteCode {
+			code: String,
+		}
+		let bytes = self
+			.request_limited(
+				Method::POST,
+				&format!("/channels/{channel}/invites"),
+				Some(serde_json::json!({ "max_age": max_age, "max_uses": max_uses })),
+				16 * 1024,
+			)
+			.await
+			.map_err(|f| {
+				if f == Failure::Capacity {
+					Failure::Ambiguous
+				} else {
+					f
+				}
+			})?;
+		let invite: InviteCode =
+			discord_protocol::decode(&bytes).map_err(|_| Failure::Ambiguous)?;
+		if !client_core::invites::valid_code(&invite.code) {
+			return Err(Failure::Ambiguous);
+		}
+		Ok(format!("https://discord.gg/{}", invite.code))
+	}
 	// Documented channel routes; ordinary-user session interoperability remains unverified.
 	pub(super) async fn group_action(
 		&self,
@@ -13,6 +73,86 @@ impl DiscordApi {
 			return Err(Failure::Protocol);
 		}
 		let channel = action.channel();
+		match action {
+			Action::AddRecipient { user, .. } => {
+				self.request_limited(
+					Method::PUT,
+					&format!("/channels/{channel}/recipients/{user}"),
+					None,
+					16 * 1024,
+				)
+				.await
+				.map_err(|f| {
+					if f == Failure::Capacity {
+						Failure::Ambiguous
+					} else {
+						f
+					}
+				})?;
+				return Ok(None);
+			}
+			Action::RemoveRecipient { user, .. } => {
+				self.request_limited(
+					Method::DELETE,
+					&format!("/channels/{channel}/recipients/{user}"),
+					None,
+					16 * 1024,
+				)
+				.await
+				.map_err(|f| {
+					if f == Failure::Capacity {
+						Failure::Ambiguous
+					} else {
+						f
+					}
+				})?;
+				return Ok(None);
+			}
+			Action::TransferOwner { owner, .. } => {
+				let bytes = self
+					.request_limited(
+						Method::PATCH,
+						&format!("/channels/{channel}"),
+						Some(serde_json::json!({ "owner_id": owner })),
+						64 * 1024,
+					)
+					.await
+					.map_err(|f| {
+						if f == Failure::Capacity {
+							Failure::Ambiguous
+						} else {
+							f
+						}
+					})?;
+				let dto: discord_protocol::ChannelDto =
+					discord_protocol::decode(&bytes).map_err(|_| Failure::Ambiguous)?;
+				if dto.id != channel
+					|| dto.guild_id.is_some()
+					|| dto.kind != 3
+					|| dto.owner_id != Some(owner)
+				{
+					return Err(Failure::Ambiguous);
+				}
+				return Ok(Some(ChannelPatch {
+					user_limit: Patch::Absent,
+					slowmode: Patch::Absent,
+					nsfw: Patch::Absent,
+					id: channel,
+					name: Patch::Absent,
+					topic: Patch::Absent,
+					owner_id: Patch::Value(owner),
+					icon: Patch::Absent,
+					last_message: Patch::Absent,
+					parent_id: Patch::Absent,
+					position: Patch::Absent,
+					kind: Patch::Absent,
+					message_count: Patch::Absent,
+					tags: Patch::Absent,
+				}));
+			}
+			Action::CreateInvite { .. } => return Err(Failure::Protocol),
+			Action::Leave(_) | Action::Edit { .. } => {}
+		}
 		let leaving = matches!(action, Action::Leave(_));
 		let renaming = matches!(&action, Action::Edit { name: Some(_), .. });
 		let payload = match action {
@@ -34,6 +174,7 @@ impl DiscordApi {
 				}
 				Some(body)
 			}
+			_ => unreachable!(),
 		};
 		let bytes = self
 			.request_limited(
@@ -87,6 +228,11 @@ impl DiscordApi {
 			nsfw: Patch::Absent,
 			id: channel,
 			name,
+			topic: Patch::Absent,
+			owner_id: dto
+				.owner_id
+				.filter(|id| id.0 != 0)
+				.map_or(Patch::Absent, Patch::Value),
 			icon,
 			last_message: Patch::Absent,
 			parent_id: Patch::Absent,
@@ -259,5 +405,101 @@ mod tests {
 				.await
 				.is_err()
 		);
+	}
+
+	#[tokio::test]
+	async fn group_recipient_owner_and_invite_routes() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_GROUP_MEMBER_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+
+		let cases = [
+			(
+				Action::AddRecipient {
+					channel: Id(10),
+					user: Id(42),
+				},
+				"PUT /channels/10/recipients/42 HTTP/1.1\r\n",
+				"204 No Content",
+				"",
+			),
+			(
+				Action::RemoveRecipient {
+					channel: Id(10),
+					user: Id(42),
+				},
+				"DELETE /channels/10/recipients/42 HTTP/1.1\r\n",
+				"204 No Content",
+				"",
+			),
+			(
+				Action::TransferOwner {
+					channel: Id(10),
+					owner: Id(42),
+				},
+				"PATCH /channels/10 HTTP/1.1\r\n",
+				"200 OK",
+				r#"{"id":"10","type":3,"owner_id":"42"}"#,
+			),
+			(
+				Action::CreateInvite {
+					channel: Id(10),
+					max_age: 3600,
+					max_uses: 5,
+				},
+				"POST /channels/10/invites HTTP/1.1\r\n",
+				"200 OK",
+				r#"{"code":"abcDEF12"}"#,
+			),
+		];
+		for (idx, (action, prefix, status, body)) in cases.into_iter().enumerate() {
+			let is_invite = matches!(action, Action::CreateInvite { .. });
+			let server = async {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut buf = [0u8; 2048];
+				let n = socket.read(&mut buf).await.unwrap();
+				let req = std::str::from_utf8(&buf[..n]).unwrap();
+				assert!(req.starts_with(prefix), "unexpected request: {req}");
+				socket
+					.write_all(
+						format!(
+							"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			};
+			let (event, ()) = tokio::join!(
+				api.execute(Command::GroupAction {
+					action,
+					request: idx as u64 + 1,
+				}),
+				server
+			);
+			if is_invite {
+				assert!(matches!(
+					event,
+					Event::GroupAction(client_core::group_actions::Event::InviteCreated {
+						channel: Id(10),
+						result: Ok(ref url),
+						..
+					}) if url == "https://discord.gg/abcDEF12"
+				));
+			} else {
+				assert!(matches!(
+					event,
+					Event::GroupAction(client_core::group_actions::Event::Written {
+						channel: Id(10),
+						result: Ok(_),
+						..
+					})
+				));
+			}
+		}
 	}
 }

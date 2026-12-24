@@ -57,6 +57,47 @@ pub fn discord_request(request: wreq::RequestBuilder, url: &str) -> wreq::Reques
 		.header(wreq::header::USER_AGENT, super::user_agent())
 }
 
+/// Header names, in order, as Chromium writes a same-origin `fetch()` request.
+const REST_HEADER_ORDER: [&str; 28] = [
+	"Host",
+	"Content-Length",
+	"Sec-Ch-Ua-Platform",
+	"Authorization",
+	"User-Agent",
+	"Sec-Ch-Ua",
+	"Sec-Ch-Ua-Mobile",
+	"X-Super-Properties",
+	"X-Discord-Locale",
+	"X-Discord-Timezone",
+	"X-Debug-Options",
+	"X-Installation-ID",
+	"X-Context-Properties",
+	"X-Audit-Log-Reason",
+	"X-Captcha-Key",
+	"X-Captcha-Rqtoken",
+	"X-Captcha-Session-Id",
+	"Content-Type",
+	"Accept",
+	"Origin",
+	"Sec-Fetch-Site",
+	"Sec-Fetch-Mode",
+	"Sec-Fetch-Dest",
+	"Referer",
+	"Accept-Encoding",
+	"Accept-Language",
+	"Priority",
+	"Cookie",
+];
+
+/// Deterministic Chromium REST header ordering and HTTP/1.1 casing for `wreq::ClientBuilder`.
+pub fn rest_header_order() -> wreq::header::OrigHeaderMap {
+	let mut order = wreq::header::OrigHeaderMap::new();
+	for name in REST_HEADER_ORDER {
+		order.insert(name);
+	}
+	order
+}
+
 /// Header names, in order, as a browser writes its HTTP/1.1 WebSocket upgrade. Cloudflare
 /// answers the Gateway upgrade with 403 when `Origin` arrives lowercased, as hyper sends it.
 const WEBSOCKET_HEADER_ORDER: [&str; 12] = [
@@ -131,5 +172,22 @@ mod tests {
 		] {
 			assert!(!discord_host(host), "{host}");
 		}
+	}
+
+	#[test]
+	fn rest_header_order_keeps_chromium_fetch_sequence() {
+		let order = rest_header_order();
+		let names: Vec<&str> = order.iter().map(|(name, _)| name.as_str()).collect();
+		let expected: Vec<String> = REST_HEADER_ORDER
+			.iter()
+			.map(|name| name.to_ascii_lowercase())
+			.collect();
+		assert_eq!(names, expected);
+		assert!(names.contains(&"authorization"));
+		assert!(names.contains(&"x-super-properties"));
+		assert!(names.contains(&"x-installation-id"));
+		assert!(names.contains(&"sec-fetch-site"));
+		assert!(names.contains(&"priority"));
+		assert!(names.contains(&"cookie"));
 	}
 }

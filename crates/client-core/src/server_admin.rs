@@ -58,7 +58,12 @@ impl View {
 		self.bans = None;
 		if matches!(
 			self.action,
-			Some(Action::LoadBans | Action::BanById { .. } | Action::Unban { .. })
+			Some(
+				Action::LoadBans
+					| Action::SearchBans { .. }
+					| Action::BanById { .. }
+					| Action::Unban { .. }
+			)
 		) {
 			self.reset();
 		}
@@ -506,7 +511,7 @@ impl State {
 			Action::Roles(action) => self.role_action_allowed(guild, action),
 			Action::Invites(action) => self.invite_action_allowed(guild, action),
 			Action::Integrations(action) => self.integration_action_allowed(guild, action),
-			Action::LoadBans => self.can_open_ban_settings(guild),
+			Action::LoadBans | Action::SearchBans { .. } => self.can_open_ban_settings(guild),
 			Action::LoadEmojis => self.can_open_emoji_settings(guild),
 			Action::CreateEmoji { .. } => self.can_create_guild_emoji(guild),
 			Action::RenameEmoji { id, .. } | Action::DeleteEmoji { id } => {
@@ -520,7 +525,11 @@ impl State {
 			Action::LoadMembers(_) => self.can_open_member_settings(guild),
 			Action::SetRole { user, role, .. } => self.can_edit_member_role(guild, *user, *role),
 			Action::SetNickname { user, .. } => self.can_edit_guild_nickname(guild, *user),
-			Action::Kick { user } => self.can_kick_guild_member(guild, *user),
+			Action::SetOwnNickname { user, .. } => {
+				self.user.as_ref().is_some_and(|own| own.id == *user)
+					&& self.can_edit_guild_nickname(guild, *user)
+			}
+			Action::Kick { user, .. } => self.can_kick_guild_member(guild, *user),
 			Action::Ban { user, .. } => self.can_moderate_member(guild, *user, p::BAN_MEMBERS),
 			Action::BanById { user, .. } => self.can_ban_by_id(guild, *user),
 			Action::Unban { user, .. } => self.can_unban_guild_member(guild, *user),
@@ -539,9 +548,18 @@ impl State {
 			Action::Roles(action) => action.normalize(),
 			Action::Invites(action) => action.normalize(),
 			Action::Integrations(action) => action.normalize(),
+			Action::SearchBans { query } => {
+				let trimmed = query.trim().to_owned();
+				*query = trimmed;
+				query.shrink_to_fit();
+			}
 			Action::LoadMembers(query) => query.search.shrink_to_fit(),
-			Action::SetNickname { nick, .. } => nick.shrink_to_fit(),
-			Action::Ban { reason, .. }
+			Action::SetNickname { nick, .. } | Action::SetOwnNickname { nick, .. } => {
+				nick.shrink_to_fit()
+			}
+			Action::Kick { reason, .. }
+			| Action::Timeout { reason, .. }
+			| Action::Ban { reason, .. }
 			| Action::BanById { reason, .. }
 			| Action::Unban { reason, .. } => {
 				if let Some(text) = reason {
@@ -865,17 +883,22 @@ impl State {
 				Some(
 					Action::SetRole { user, .. }
 					| Action::SetNickname { user, .. }
+					| Action::SetOwnNickname { user, .. }
 					| Action::Timeout { user, .. },
 				),
 				Outcome::Member(member),
 			) => *user == member.user.id,
 			(
 				Some(
-					Action::Kick { user } | Action::Ban { user, .. } | Action::BanById { user, .. },
+					Action::Kick { user, .. }
+					| Action::Ban { user, .. }
+					| Action::BanById { user, .. },
 				),
 				Outcome::Kicked(id),
 			) => user == id,
-			(Some(Action::LoadBans), Outcome::Bans(page)) => page.guild == event.guild,
+			(Some(Action::LoadBans | Action::SearchBans { .. }), Outcome::Bans(page)) => {
+				page.guild == event.guild
+			}
 			(Some(Action::Unban { user, .. }), Outcome::Unbanned(id)) => user == id,
 			(Some(action), Outcome::Stickers(page)) if action.sticker() => {
 				page.items
@@ -1099,6 +1122,7 @@ impl State {
 			action,
 			Some(
 				Action::LoadBans
+					| Action::SearchBans { .. }
 					| Action::LoadEmojis
 					| Action::LoadStickers
 					| Action::Invites(model::server_invites::Action::Load)
@@ -1119,9 +1143,11 @@ impl State {
 fn moderation_permission(action: &Action) -> Option<u128> {
 	match action {
 		Action::Kick { .. } => Some(p::KICK_MEMBERS),
-		Action::LoadBans | Action::Ban { .. } | Action::BanById { .. } | Action::Unban { .. } => {
-			Some(p::BAN_MEMBERS)
-		}
+		Action::LoadBans
+		| Action::SearchBans { .. }
+		| Action::Ban { .. }
+		| Action::BanById { .. }
+		| Action::Unban { .. } => Some(p::BAN_MEMBERS),
 		Action::Timeout { .. } => Some(p::MODERATE_MEMBERS),
 		_ => None,
 	}
@@ -1528,15 +1554,19 @@ mod moderation_tests {
 	fn allowed(state: &State, user: u64) -> [bool; 3] {
 		let user = Id(user);
 		[
-			Action::Kick { user },
+			Action::Kick {
+				user,
+				reason: Some("Rule violation".into()),
+			},
 			Action::Ban {
 				user,
-				delete_seconds: 0,
+				delete_seconds: 21_600,
 				reason: None,
 			},
 			Action::Timeout {
 				user,
-				seconds: Some(60),
+				seconds: Some(model::server_admin::MAX_TIMEOUT_SECONDS),
+				reason: Some("Cooldown".into()),
 			},
 		]
 		.map(|action| state.server_admin_action_allowed(Id(2), &action))
@@ -1574,10 +1604,21 @@ mod moderation_tests {
 			Action::Timeout {
 				user: Id(5),
 				seconds: Some(0),
+				reason: None,
 			},
 			Action::Timeout {
 				user: Id(5),
 				seconds: Some(model::server_admin::MAX_TIMEOUT_SECONDS + 1),
+				reason: None,
+			},
+			Action::Timeout {
+				user: Id(5),
+				seconds: Some(60),
+				reason: Some("x".repeat(model::server_admin::MAX_AUDIT_LOG_REASON_CHARS + 1)),
+			},
+			Action::Kick {
+				user: Id(5),
+				reason: Some("bad\nreason".into()),
 			},
 		] {
 			assert!(!state.server_admin_action_allowed(Id(2), &action));

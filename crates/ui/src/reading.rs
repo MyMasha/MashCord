@@ -147,26 +147,34 @@ impl MessagingUi {
 		});
 		design::group(ui, "Layout & Visual Modes", |ui| {
 			let was_minimal = self.minimal_mode;
-			design::switch(
+			if design::switch(
 				ui,
 				"Minimal Mode",
 				Some(
 					"Condense sidebars, headers, and message gutters, and hide the member list by default.",
 				),
 				&mut self.minimal_mode,
-			);
+			)
+			.changed()
+			{
+				power_next.set_enabled(model::PowerModuleId::MinimalMode, self.minimal_mode);
+			}
 			if was_minimal && !self.minimal_mode {
 				self.minimal_members_override = None;
 			}
 			design::card_divider(ui);
-			design::switch(
+			if design::switch(
 				ui,
 				"Voice Mode",
 				Some(
 					"Automatically collapse sidebars while in a call to maximize the voice and stream stage.",
 				),
 				&mut self.voice_mode,
-			);
+			)
+			.changed()
+			{
+				power_next.set_enabled(model::PowerModuleId::VoiceMode, self.voice_mode);
+			}
 			design::card_divider(ui);
 			design::row(
 				ui,
@@ -176,6 +184,11 @@ impl MessagingUi {
 					let selected = usize::from(self.effective_server_columns().saturating_sub(1));
 					if let Some(choice) = design::segmented(ui, &["1", "2", "3", "4"], selected) {
 						self.server_columns = model::clamp_server_columns((choice as u8) + 1);
+						power_next.server_columns = self.server_columns;
+						power_next.set_enabled(
+							model::PowerModuleId::ServerColumns,
+							self.server_columns > 1,
+						);
 					}
 				},
 			);
@@ -220,6 +233,10 @@ impl MessagingUi {
 			self.minimal_members_override = None;
 			self.voice_mode = false;
 			self.server_columns = model::DEFAULT_SERVER_COLUMNS;
+			power_next.set_enabled(model::PowerModuleId::MinimalMode, false);
+			power_next.set_enabled(model::PowerModuleId::VoiceMode, false);
+			power_next.set_enabled(model::PowerModuleId::ServerColumns, false);
+			power_next.server_columns = model::DEFAULT_SERVER_COLUMNS;
 			self.custom_folder_icons.clear();
 			self.reading_save_requested = true;
 		}
@@ -232,119 +249,6 @@ impl MessagingUi {
 		self.reading_save_notice(ui, demo);
 		if value != self.reading_preferences {
 			self.apply_reading_preferences(ui.ctx(), value);
-		}
-	}
-
-	/// Official Accessibility & Developer Mode controls shown in Settings > Appearance,
-	/// backed directly by [`model::PowerModulesConfig`].
-	pub fn accessibility_settings(&mut self, ui: &mut egui::Ui) {
-		use model::PowerModuleId;
-		let mut next = (*self.power_modules).clone();
-		let reset = Self::header_with_reset(ui, "Accessibility", "Reset accessibility");
-		design::card(ui, |ui| {
-			design::slider_row(
-				ui,
-				"Color saturation",
-				Some("Adjust chromatic intensity of accents, roles, links, and badges."),
-				&mut next.saturation_percent,
-				0..=model::power_modules::MAX_SATURATION_PERCENT,
-				"%",
-			);
-			design::card_divider(ui);
-			let mut reduced_motion = next.is_enabled(PowerModuleId::ReducedMotion);
-			if design::switch(
-				ui,
-				"Reduced motion",
-				Some(
-					"Freeze animated GIFs, avatars, cosmetics, typing dots, smooth scrolling, and UI transitions.",
-				),
-				&mut reduced_motion,
-			)
-			.changed()
-			{
-				next.set_enabled(PowerModuleId::ReducedMotion, reduced_motion);
-			}
-			design::card_divider(ui);
-			let colors = design::palette(ui);
-			ui.label(design::medium(ui, "Role color display", 16.0).color(colors.text_strong));
-			ui.label(
-				egui::RichText::new(
-					"Choose how member role colors appear in chat and member lists.",
-				)
-				.size(13.0)
-				.color(colors.muted),
-			);
-			ui.add_space(4.0);
-			let better_dot = next.is_enabled(PowerModuleId::BetterRoleDot);
-			let role_dot = next.is_enabled(PowerModuleId::RoleDot);
-			let color_name_selected = !role_dot && !better_dot;
-			let role_dot_selected = role_dot && !better_dot;
-			if design::radio_row(
-				ui,
-				color_name_selected,
-				"Color Name",
-				Some("Tint usernames directly using each member's top role color."),
-			)
-			.clicked()
-			{
-				next.set_enabled(PowerModuleId::RoleDot, false);
-				next.set_enabled(PowerModuleId::BetterRoleDot, false);
-			}
-			if design::radio_row(
-				ui,
-				role_dot_selected,
-				"Role Dot",
-				Some("Show a colored dot beside default-colored usernames for high legibility."),
-			)
-			.clicked()
-			{
-				next.set_enabled(PowerModuleId::RoleDot, true);
-				next.set_enabled(PowerModuleId::BetterRoleDot, false);
-			}
-			if design::radio_row(
-				ui,
-				better_dot,
-				"Better Role Dot (Dot + Color + Copy HEX)",
-				Some(
-					"Show both the colored dot and tinted username; click the dot to copy its #RRGGBB hex.",
-				),
-			)
-			.clicked()
-			{
-				next.set_enabled(PowerModuleId::RoleDot, false);
-				next.set_enabled(PowerModuleId::BetterRoleDot, true);
-			}
-			design::card_divider(ui);
-			let mut dev_mode = next.is_enabled(PowerModuleId::DeveloperMode);
-			if design::switch(
-				ui,
-				"Developer Mode",
-				Some(
-					"Show Copy ID actions in user, channel, server, thread, and message context menus.",
-				),
-				&mut dev_mode,
-			)
-			.changed()
-			{
-				next.set_enabled(PowerModuleId::DeveloperMode, dev_mode);
-			}
-		});
-		if reset {
-			next.saturation_percent = model::power_modules::MAX_SATURATION_PERCENT;
-			for id in [
-				PowerModuleId::ReducedMotion,
-				PowerModuleId::RoleDot,
-				PowerModuleId::BetterRoleDot,
-				PowerModuleId::DeveloperMode,
-			] {
-				next.set_enabled(id, id.default_enabled());
-			}
-		}
-		next.sanitize();
-		if next != *self.power_modules {
-			self.power_modules = std::sync::Arc::new(next);
-			self.power_modules_changed = true;
-			self.sync_power_modules_runtime(ui.ctx());
 		}
 	}
 
@@ -461,6 +365,79 @@ impl MessagingUi {
 				);
 			},
 		);
+		design::group(
+			ui,
+			&crate::i18n::translate("chat-extras-display-group"),
+			|ui| {
+				design::switch(
+					ui,
+					"chat-extras-inline-attachments",
+					Some("chat-extras-inline-attachments-description"),
+					&mut self.chat_extras.show_inline_attachments,
+				);
+				design::card_divider(ui);
+				design::switch(
+					ui,
+					"chat-extras-inline-embeds",
+					Some("chat-extras-inline-embeds-description"),
+					&mut self.chat_extras.show_inline_embeds,
+				);
+				design::card_divider(ui);
+				design::switch(
+					ui,
+					"chat-extras-render-embeds",
+					Some("chat-extras-render-embeds-description"),
+					&mut self.chat_extras.render_embeds,
+				);
+				design::card_divider(ui);
+				design::switch(
+					ui,
+					"chat-extras-show-reactions",
+					Some("chat-extras-show-reactions-description"),
+					&mut self.chat_extras.show_reactions,
+				);
+				design::card_divider(ui);
+				design::section(
+					ui,
+					&crate::i18n::translate("chat-extras-spoiler-mode"),
+					Some(&crate::i18n::translate(
+						"chat-extras-spoiler-mode-description",
+					)),
+				);
+				for (mode, key) in [
+					(
+						model::user_settings::SpoilerMode::OnClick,
+						"chat-extras-spoiler-on-click",
+					),
+					(
+						model::user_settings::SpoilerMode::Moderate,
+						"chat-extras-spoiler-moderate",
+					),
+					(
+						model::user_settings::SpoilerMode::Always,
+						"chat-extras-spoiler-always",
+					),
+				] {
+					if design::radio_row(
+						ui,
+						self.chat_extras.spoiler_mode == mode,
+						&crate::i18n::translate(key),
+						None,
+					)
+					.clicked()
+					{
+						self.chat_extras.spoiler_mode = mode;
+					}
+				}
+				design::card_divider(ui);
+				design::switch(
+					ui,
+					"chat-extras-expression-suggestions",
+					Some("chat-extras-expression-suggestions-description"),
+					&mut self.chat_extras.expression_suggestions,
+				);
+			},
+		);
 		if reset {
 			let defaults = ReadingPreferences::default();
 			value.animate_gifs = defaults.animate_gifs;
@@ -473,6 +450,7 @@ impl MessagingUi {
 			value.confirm_external_links = defaults.confirm_external_links;
 			value.smooth_scrolling = defaults.smooth_scrolling;
 			value.scroll_speed_percent = defaults.scroll_speed_percent;
+			self.chat_extras = model::user_settings::ChatExtrasPreferences::default();
 			self.reading_save_requested = true;
 		}
 		self.reading_save_notice(ui, demo);

@@ -39,6 +39,15 @@ pub struct TimelineView {
 	pub(super) component_action: Option<crate::components::Action>,
 	/// A private command response the reader dismissed this frame.
 	pub(super) dismiss_ephemeral: Option<Id>,
+	/// A message context-menu application command (`(command_id, message_id)`) triggered this frame.
+	pub(super) context_command_request: Option<(Id, Id)>,
+	/// Set when an open message context menu needs the channel's application command index.
+	pub(super) load_app_commands: bool,
+	pub(super) crosspost_request: Option<(Id, Id)>,
+	pub(super) remove_all_reactions_request: Option<(Id, Id)>,
+	pub(super) burst_reaction: Option<(Id, model::ReactionEmoji, bool)>,
+	pub(super) speak_message: Option<String>,
+	pub(super) notice_toast: Option<&'static str>,
 	pub(super) extension_actions: std::sync::Arc<Vec<crate::extensions_ui::MenuAction>>,
 	pub(super) extension_request: Option<(
 		crate::extensions_ui::MenuAction,
@@ -1578,6 +1587,76 @@ fn quick_mention_button(ui: &mut egui::Ui, author: &str) -> egui::Response {
 	crate::icons::immediate_tooltip(response, &label)
 }
 
+/// Animated pulsing indicator for deferred application responses (`message.loading` / `flags & 128`).
+fn thinking_indicator(ui: &mut egui::Ui, author_name: &str, colors: &crate::design::Palette) {
+	let reduced = ui.ctx().global_style().animation_time == 0.0;
+	let pulse = if reduced {
+		1.0
+	} else {
+		let t = ui.input(|i| i.time) as f32;
+		ui.ctx()
+			.request_repaint_after(std::time::Duration::from_millis(80));
+		0.45 + 0.55 * ((t * 3.2).sin() * 0.5 + 0.5)
+	};
+	ui.horizontal(|ui| {
+		ui.spacing_mut().item_spacing.x = 6.0;
+		let (icon_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+		crate::icons::paint(
+			ui.painter(),
+			crate::icons::Icon::Sparkle,
+			icon_rect,
+			colors.accent.gamma_multiply(pulse),
+		);
+		ui.label(
+			RichText::new(crate::i18n::translate_args(
+				"timeline-thinking-indicator",
+				&[("app", author_name)],
+			))
+			.size(13.5)
+			.italics()
+			.color(colors.muted.gamma_multiply(0.6 + 0.4 * pulse)),
+		);
+	});
+}
+
+/// Extracts up to 3 `(channel_id, message_id)` targets from Discord message URLs in `content`.
+fn discord_message_links(content: &str) -> Vec<(Id, Id)> {
+	let mut out = Vec::new();
+	for token in content.split_whitespace() {
+		let raw = token.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | '[' | ']'));
+		let Ok(url) = url::Url::parse(raw) else {
+			continue;
+		};
+		let Some(host) = url.host_str() else {
+			continue;
+		};
+		if !crate::privacy_tools::is_discord_url(url.as_str())
+			&& host != "ptb.discord.com"
+			&& host != "canary.discord.com"
+		{
+			continue;
+		}
+		let mut segs = url.path_segments().into_iter().flatten();
+		if segs.next() != Some("channels") {
+			continue;
+		}
+		let _guild = segs.next();
+		let (Some(ch), Some(msg)) = (segs.next(), segs.next()) else {
+			continue;
+		};
+		if let (Ok(ch_id), Ok(msg_id)) = (ch.parse::<u64>(), msg.parse::<u64>()) {
+			let pair = (Id(ch_id), Id(msg_id));
+			if !out.contains(&pair) {
+				out.push(pair);
+				if out.len() >= 3 {
+					break;
+				}
+			}
+		}
+	}
+	out
+}
+
 /// Whether Translate has text to send. The URL itself is built only when Translate is
 /// clicked, so hovering a message never serializes its text.
 fn translatable(message: &Message) -> bool {
@@ -1852,6 +1931,21 @@ fn insert_bounded_id(set: &mut BTreeSet<Id>, id: Id) {
 /// Fills a message's action menu, including plugin message actions, and records the chosen
 /// plugin action with the message it applies to.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+struct AppContextMenu<'a> {
+	state: &'a State,
+	request: &'a mut Option<(Id, Id)>,
+	load: &'a mut bool,
+	quick_emojis: &'a [&'static str; 3],
+	reaction_add: &'a mut Option<(Id, Option<model::ReactionEmoji>)>,
+	burst_reaction: &'a mut Option<(Id, model::ReactionEmoji, bool)>,
+	crosspost: &'a mut Option<(Id, Id)>,
+	remove_all_reactions: &'a mut Option<(Id, Id)>,
+	speak_message: &'a mut Option<String>,
+	notice: &'a mut Option<&'static str>,
+}
+
+/// Fills a message's action menu, including plugin message actions and Discord Apps context commands.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn message_actions(
 	popup: egui::Popup<'_>,
 	(message, guild, link, extension_actions, extension_request, hide_media): (
@@ -1866,6 +1960,7 @@ fn message_actions(
 		)>,
 		Option<(bool, &mut bool)>,
 	),
+	app_menu: Option<AppContextMenu<'_>>,
 	actions: (bool, bool, bool, bool),
 	selection: (
 		Option<&mut Option<Id>>,
@@ -1895,6 +1990,182 @@ fn message_actions(
 	let (can_thread, thread_request) = thread;
 	popup.show(|ui| {
 		ui.set_min_width(160.0);
+		let mut top_section = false;
+		if let Some(app_menu) = app_menu
+			&& !message.ephemeral
+		{
+			let can_react = app_menu.state.can_react(message.id, None, true);
+			let quick_emojis = app_menu.quick_emojis;
+			let reaction_add = &mut *app_menu.reaction_add;
+			let burst_reaction = &mut *app_menu.burst_reaction;
+			let crosspost = &mut *app_menu.crosspost;
+			let remove_all_reactions = &mut *app_menu.remove_all_reactions;
+			let speak_message = &mut *app_menu.speak_message;
+			let _notice = &mut *app_menu.notice;
+			let can_crosspost = app_menu.state.can_crosspost(message.channel, message.id);
+			let is_crossposted = message.is_crossposted();
+			let is_announcement = app_menu
+				.state
+				.channel(message.channel)
+				.is_some_and(model::Channel::is_announcement);
+			let can_manage_reactions = app_menu
+				.state
+				.can_manage_reactions(message.channel, message.id);
+			let has_reactions = message.reactions.as_ref().is_some_and(|r| !r.is_empty());
+			if can_react {
+				ui.menu_button(
+					crate::i18n::translate("timeline-message-actions-add-reaction"),
+					|ui| {
+						ui.horizontal(|ui| {
+							for &emoji in quick_emojis {
+								if ui.button(emoji).clicked() {
+									*reaction_add = Some((
+										message.id,
+										Some(model::ReactionEmoji {
+											id: None,
+											name: Some(emoji.to_owned()),
+										}),
+									));
+									ui.close();
+								}
+							}
+						});
+					},
+				);
+				ui.menu_button(
+					crate::i18n::translate("timeline-message-actions-add-super-reaction"),
+					|ui| {
+						ui.horizontal(|ui| {
+							for &emoji in quick_emojis {
+								if ui.button(emoji).clicked() {
+									*burst_reaction = Some((
+										message.id,
+										model::ReactionEmoji {
+											id: None,
+											name: Some(emoji.to_owned()),
+										},
+										true,
+									));
+									ui.close();
+								}
+							}
+						});
+					},
+				);
+				top_section = true;
+			}
+			if is_announcement && (can_crosspost || is_crossposted) {
+				if ui
+					.add_enabled(
+						can_crosspost && !app_menu.state.crosspost_pending(message.id),
+						egui::Button::new(crate::i18n::translate(if is_crossposted {
+							"timeline-message-actions-published"
+						} else {
+							"timeline-message-actions-publish"
+						})),
+					)
+					.clicked()
+				{
+					*crosspost = Some((message.channel, message.id));
+					ui.close();
+				}
+				top_section = true;
+			}
+			let spoken = crate::i18n::message_text(message);
+			if !spoken.trim().is_empty()
+				&& ui
+					.button(crate::i18n::translate("timeline-message-actions-speak"))
+					.clicked()
+			{
+				*speak_message = Some(spoken.into_owned());
+				ui.close();
+			}
+			if can_manage_reactions && has_reactions {
+				if ui
+					.button(
+						egui::RichText::new(crate::i18n::translate(
+							"timeline-message-actions-remove-all-reactions",
+						))
+						.color(crate::design::palette(ui).danger),
+					)
+					.clicked()
+				{
+					*remove_all_reactions = Some((message.channel, message.id));
+					ui.close();
+				}
+				top_section = true;
+			}
+			if app_menu
+				.state
+				.can_request_application_commands(message.channel)
+			{
+				let covered = app_menu.state.application_commands_cover(message.channel);
+				if !covered || app_menu.state.application_commands.stale {
+					*app_menu.load = true;
+				}
+				let commands = app_menu
+					.state
+					.context_commands(message.channel, model::application_commands::MESSAGE);
+				let loading = app_menu.state.application_commands.loading || !covered;
+				if !commands.is_empty() || loading {
+					let colors = crate::design::palette(ui);
+					let can_run = !app_menu.state.interactions.busy()
+						&& app_menu.state.interactions.modal.is_none();
+					ui.menu_button(crate::i18n::translate("context-menu-apps"), |ui| {
+						ui.set_min_width(180.0);
+						if loading {
+							ui.add_enabled(
+								false,
+								egui::Button::new(crate::i18n::translate(
+									"slash-commands-list-loading-application-commands",
+								)),
+							);
+						} else if commands.is_empty() {
+							ui.add_enabled(
+								false,
+								egui::Button::new(crate::i18n::translate(
+									"context-menu-apps-empty",
+								)),
+							);
+						} else {
+							egui::ScrollArea::vertical()
+								.max_height(280.0)
+								.show(ui, |ui| {
+									for command in &commands {
+										let mut job = egui::text::LayoutJob::default();
+										job.append(
+											&command.name,
+											0.0,
+											egui::TextFormat {
+												font_id: egui::FontId::proportional(14.0),
+												color: colors.text,
+												..Default::default()
+											},
+										);
+										if !command.application_name.is_empty() {
+											job.append(
+												&format!("  {}", command.application_name),
+												0.0,
+												egui::TextFormat {
+													font_id: egui::FontId::proportional(12.0),
+													color: colors.muted,
+													..Default::default()
+												},
+											);
+										}
+										if ui.add_enabled(can_run, egui::Button::new(job)).clicked()
+										{
+											*app_menu.request = Some((command.id, message.id));
+											ui.close();
+										}
+									}
+								});
+						}
+					});
+					top_section = true;
+				}
+			}
+		}
 		if !extension_actions.is_empty() {
 			ui.menu_button(
 				crate::i18n::translate("timeline-message-actions-extensions"),
@@ -1915,6 +2186,9 @@ fn message_actions(
 					}
 				},
 			);
+			top_section = true;
+		}
+		if top_section {
 			ui.separator();
 		}
 		if crate::select::has_selection(ui.ctx())
@@ -3460,6 +3734,15 @@ impl TimelineView {
 			power_cfg.is_enabled(model::PowerModuleId::ShowTimeoutDuration);
 		let hide_media_on = power_cfg.is_enabled(model::PowerModuleId::HideMedia);
 		let blur_nsfw_cfg = power_cfg.is_enabled(model::PowerModuleId::BlurNsfw);
+		let message_burst_on = power_cfg.is_enabled(model::PowerModuleId::MessageBurst);
+		let show_badges_in_chat_on = power_cfg.is_enabled(model::PowerModuleId::ShowBadgesInChat);
+		let message_link_embeds_on = power_cfg.is_enabled(model::PowerModuleId::MessageLinkEmbeds);
+		let translate_inline_on = power_cfg.is_enabled(model::PowerModuleId::TranslateInline);
+		let chat_extras = crate::privacy_tools::chat_extras(ui.ctx());
+		let auto_reveal_spoilers = matches!(
+			chat_extras.spoiler_mode,
+			model::user_settings::SpoilerMode::Always
+		);
 		let compact_base_column = if self.compact_messages {
 			match self.compact_clock_column {
 				Some((ts, fr, width)) if ts == text_size && fr == font_revision => width,
@@ -3690,6 +3973,8 @@ impl TimelineView {
 					let spacing_px = power_cfg.message_group_spacing_px;
 					let group_lift = if compact || new_day || unread_boundary {
 						0
+					} else if message_burst_on {
+						(group_gap_for(false, spacing_px) / 3).max(2)
 					} else if self.minimal_mode {
 						group_gap_for(false, spacing_px).min(6)
 					} else {
@@ -4431,6 +4716,34 @@ impl TimelineView {
 													);
 												}
 												if !message.author.webhook
+													&& show_badges_in_chat_on && let Some(cached) =
+													state.known_profile(message.author.id)
+												{
+													let badge_resp = ui
+														.horizontal(|ui| {
+															ui.spacing_mut().item_spacing.x = 2.0;
+															for badge in
+																cached.badges.iter().take(4)
+															{
+																let key = badge
+																	.icon
+																	.as_deref()
+																	.map(|u| {
+																		format!("badge-art:{u}")
+																	});
+																avatars.show_icon(
+																	ui,
+																	key,
+																	15.0,
+																	state.demo,
+																	&badge.description,
+																);
+															}
+														})
+														.response;
+													surface.exclude(badge_resp.rect);
+												}
+												if !message.author.webhook
 													&& user_messages_pronouns_on && let Some(
 													pronouns,
 												) =
@@ -4533,6 +4846,15 @@ impl TimelineView {
 									if message.flags & (1 << 12) != 0 {
 										crate::timestamp_picker::silent_indicator(ui);
 									}
+									if message.loading
+										|| (message.flags & model::MESSAGE_LOADING != 0)
+									{
+										thinking_indicator(
+											ui,
+											state.message_author_name(message),
+											&colors,
+										);
+									}
 									let body = egui::Frame::NONE
 										.inner_margin(egui::Margin {
 											left: if message.forwarded { 16 } else { 0 },
@@ -4566,15 +4888,20 @@ impl TimelineView {
 											let before = reveal.map_or((0, false), |reveal| {
 												(reveal.text, reveal.media)
 											});
-											let mut text =
-												if formatted.spoilers { before.0 } else { 0 };
+											let mut text = if auto_reveal_spoilers {
+												u32::MAX
+											} else if formatted.spoilers {
+												before.0
+											} else {
+												0
+											};
 											queue_missing_channel_reference(
 												&mut self.channel_reference_load,
 												formatted,
 												state,
 												text,
 											);
-											let mut media = before.1;
+											let mut media = auto_reveal_spoilers || before.1;
 											let content_shown =
 												system.as_ref().is_some_and(|s| s.content_shown);
 											if !content_shown
@@ -4691,7 +5018,9 @@ impl TimelineView {
 												let media_scope = ui.add_enabled_ui(
 													!blur_nsfw || nsfw_hovered_prev,
 													|ui| {
-														if !message.extra_content.components_v2 {
+														if !message.extra_content.components_v2
+															&& chat_extras.show_inline_attachments
+														{
 															let previous_view = self.viewing;
 															// Unmarked attachments stay visible; only spoilered ones wait for the reveal.
 															for run in message
@@ -4771,18 +5100,21 @@ impl TimelineView {
 															{
 																self.request_reply_target(poll);
 															}
-															if let Some(gif) = crate::embeds::show(
-																ui,
-																message,
-																&mut self.formatted,
-																avatars,
-																&mut self.opening,
-																&mut self.download,
-																profile,
-																state,
-																crate::design::MessageCardSurface::Conversation,
-																self.hide_media_links,
-															) {
+															if chat_extras.show_inline_embeds
+																&& chat_extras.render_embeds
+																&& let Some(gif) =
+																crate::embeds::show(
+																	ui,
+																	message,
+																	&mut self.formatted,
+																	avatars,
+																	&mut self.opening,
+																	&mut self.download,
+																	profile,
+																	state,
+																	crate::design::MessageCardSurface::Conversation,
+																	self.hide_media_links,
+																) {
 																self.gif_favorite = Some(gif);
 															}
 															surface.exclude(
@@ -5144,6 +5476,71 @@ impl TimelineView {
 												});
 											}
 
+											if message_link_embeds_on
+												&& chat_extras.show_inline_embeds
+											{
+												for (link_ch, link_msg) in
+													discord_message_links(&message.content)
+												{
+													if let Some(linked) =
+														state.timeline.iter().find(|m| {
+															m.channel == link_ch && m.id == link_msg
+														}) {
+														let card = egui::Frame::new()
+															.fill(crate::design::message_card_fill(
+																ui,
+																colors.raised,
+															))
+															.stroke(egui::Stroke::new(
+																1.0,
+																colors.border,
+															))
+															.corner_radius(6)
+															.inner_margin(egui::Margin::symmetric(
+																10, 6,
+															))
+															.show(ui, |ui| {
+																ui.horizontal(|ui| {
+																	ui.spacing_mut()
+																		.item_spacing
+																		.x = 6.0;
+																	avatars.show_plain(
+																		ui,
+																		&linked.author,
+																		18.0,
+																		state.demo,
+																	);
+																	ui.label(
+																		crate::design::semibold(
+																			ui,
+																			state
+																				.message_author_name(
+																					linked,
+																				),
+																			12.5,
+																		)
+																		.color(colors.text_strong),
+																	);
+																});
+																let snippet: String =
+																	crate::i18n::message_text(
+																		linked,
+																	)
+																	.chars()
+																	.take(180)
+																	.collect();
+																if !snippet.is_empty() {
+																	ui.label(
+																		RichText::new(snippet)
+																			.size(13.0)
+																			.color(colors.text),
+																	);
+																}
+															});
+														surface.exclude(card.response.rect);
+													}
+												}
+											}
 											for sticker in &message.sticker_items {
 												let response = ui
 													.push_id(sticker.id, |ui| {
@@ -5355,7 +5752,9 @@ impl TimelineView {
 										}
 									}
 									let reactions_top = ui.cursor().top();
-									if deleted {
+									if !chat_extras.show_reactions {
+										// Hidden by Chat & Media display settings.
+									} else if deleted {
 										crate::reactions::show_frozen(
 											ui,
 											state.reactions.display(message),
@@ -5381,6 +5780,15 @@ impl TimelineView {
 											}
 											crate::reactions::Action::Toggle(emoji) => {
 												self.reaction = Some((id, Some(emoji)));
+											}
+											crate::reactions::Action::ToggleBurst(emoji) => {
+												let add = !state
+													.reactions
+													.display(message)
+													.into_iter()
+													.flatten()
+													.any(|r| r.emoji.same(&emoji) && r.me_burst);
+												self.burst_reaction = Some((id, emoji, add));
 											}
 											crate::reactions::Action::Inspect(emoji, open) => {
 												reaction_menu |= open;
@@ -5660,6 +6068,7 @@ impl TimelineView {
 								.channel(message.channel)
 								.and_then(|channel| discord_url(channel, Some(id)));
 							let translate = translatable(message);
+							let _translate_inline_hint = translate_inline_on;
 							let dev_mode = crate::power_modules::developer_mode(ui.ctx());
 							let hide_media_action = crate::power_modules::enabled(
 								ui.ctx(),
@@ -6007,6 +6416,21 @@ impl TimelineView {
 									hide_media_action
 										.then_some((is_media_hidden, &mut toggle_hide_media)),
 								),
+								Some(AppContextMenu {
+									state,
+									request: &mut self.context_command_request,
+									load: &mut self.load_app_commands,
+									quick_emojis: self
+										.quick_reactions
+										.as_ref()
+										.unwrap_or(&crate::reactions::QUICK_DEFAULTS),
+									reaction_add: &mut self.reaction,
+									burst_reaction: &mut self.burst_reaction,
+									crosspost: &mut self.crosspost_request,
+									remove_all_reactions: &mut self.remove_all_reactions_request,
+									speak_message: &mut self.speak_message,
+									notice: &mut self.notice_toast,
+								}),
 								(own, can_reply, can_edit, can_delete),
 								(
 									can_mark_read.then_some(&mut self.mark_read),
@@ -7235,6 +7659,8 @@ mod tests {
 				recipients: vec![],
 				member_list_id: None,
 				tags: None,
+				topic: None,
+				owner_id: None,
 				message_count: None,
 				icon: None,
 				last_message: Some(Id(20)),
@@ -7507,6 +7933,8 @@ mod tests {
 				recipients: vec![],
 				member_list_id: None,
 				tags: None,
+				topic: None,
+				owner_id: None,
 				message_count: None,
 				icon: None,
 				// Empty/short history can retain stale service latest metadata.
@@ -7785,6 +8213,8 @@ mod tests {
 	fn text_message(id: u64) -> Message {
 		Message {
 			poll: None,
+			loading: false,
+			tts: false,
 			sticker_items: vec![],
 			id: Id(id),
 			channel: Id(20),
@@ -7866,6 +8296,7 @@ mod tests {
 						message_actions(
 							egui::Popup::menu(&menu),
 							(&message, None, None, &[], &mut None, None),
+							None,
 							(own, true, true, can_delete),
 							(None, None, &mut reply),
 							(&mut editing, &mut edit_started),
@@ -8556,7 +8987,7 @@ mod tests {
 			event: client_core::Event::ThreadPreview {
 				thread,
 				request,
-				result: Ok(client_core::thread_previews::Loaded {
+				result: Ok(Box::new(client_core::thread_previews::Loaded {
 					channel: Some(model::Channel {
 						user_limit: None,
 						slowmode: 0,
@@ -8571,11 +9002,13 @@ mod tests {
 						last_message: Some(reply.id),
 						member_list_id: None,
 						tags: None,
+						topic: None,
+						owner_id: None,
 						message_count: Some(3),
 						icon: None,
 					}),
 					last: Some(reply),
-				}),
+				})),
 			},
 		});
 		view.thread_preview_request = None;
@@ -9313,6 +9746,8 @@ mod tests {
 					recipients: vec![],
 					member_list_id: None,
 					tags: None,
+					topic: None,
+					owner_id: None,
 					message_count: None,
 					icon: None,
 					last_message: Some(Id(20)),
@@ -9449,6 +9884,8 @@ mod tests {
 				recipients: vec![],
 				member_list_id: None,
 				tags: None,
+				topic: None,
+				owner_id: None,
 				message_count: None,
 				icon: None,
 				last_message: None,
@@ -9730,6 +10167,8 @@ mod tests {
 					recipients: vec![],
 					member_list_id: None,
 					tags: None,
+					topic: None,
+					owner_id: None,
 					message_count: None,
 					icon: None,
 					last_message: Some(Id(20)),
@@ -9833,6 +10272,8 @@ mod tests {
 				recipients: vec![],
 				member_list_id: None,
 				tags: None,
+				topic: None,
+				owner_id: None,
 				message_count: None,
 				icon: None,
 				last_message: Some(Id(40)),
@@ -9940,6 +10381,8 @@ mod tests {
 				recipients: vec![],
 				member_list_id: None,
 				tags: None,
+				topic: None,
+				owner_id: None,
 				message_count: None,
 				icon: None,
 				last_message: Some(Id(40)),
@@ -10183,6 +10626,8 @@ mod tests {
 				recipients: vec![],
 				member_list_id: None,
 				tags: None,
+				topic: None,
+				owner_id: None,
 				message_count: None,
 				icon: None,
 				last_message: Some(Id(1)),
@@ -11347,6 +11792,8 @@ mod tests {
 	fn check_channel_rename_heights() {
 		let message = Message {
 			poll: None,
+			loading: false,
+			tts: false,
 			sticker_items: vec![],
 			id: Id(1),
 			channel: Id(2),
@@ -11410,6 +11857,8 @@ mod tests {
 			recipients: vec![],
 			member_list_id: None,
 			tags: None,
+			topic: None,
+			owner_id: None,
 			message_count: None,
 			icon: None,
 			last_message: None,
@@ -11503,6 +11952,8 @@ mod tests {
 				kind: model::Patch::Absent,
 				message_count: model::Patch::Absent,
 				tags: model::Patch::Absent,
+				topic: model::Patch::Absent,
+				owner_id: model::Patch::Absent,
 				icon: model::Patch::Absent,
 			}),
 		});
@@ -11529,6 +11980,8 @@ mod tests {
 	fn same_id_revision_reset_does_not_reuse_reveal_or_height() {
 		let mut message = Message {
 			poll: None,
+			loading: false,
+			tts: false,
 			sticker_items: vec![],
 			reactions: Some(vec![]),
 			id: Id(1),
@@ -11631,6 +12084,8 @@ mod tests {
 		}
 		let mut message = Message {
 			poll: None,
+			loading: false,
+			tts: false,
 			sticker_items: vec![],
 			reactions: Some(vec![]),
 			id: Id(1),
@@ -12116,6 +12571,8 @@ mod tests {
 				recipients: vec![],
 				member_list_id: None,
 				tags: None,
+				topic: None,
+				owner_id: None,
 				message_count: None,
 				icon: None,
 				last_message: (count > 0).then_some(Id(count)),

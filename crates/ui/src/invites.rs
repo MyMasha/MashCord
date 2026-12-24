@@ -154,7 +154,32 @@ pub fn show(
 	action: &mut Option<Action>,
 ) {
 	let demo = state.demo;
+	let hide_invites = crate::privacy_tools::streamer_hide_invites(ui.ctx());
 	for code in codes(message) {
+		if hide_invites {
+			let colors = crate::design::palette(ui);
+			egui::Frame::new()
+				.fill(colors.raised)
+				.stroke(egui::Stroke::new(1.0, colors.border))
+				.corner_radius(8)
+				.inner_margin(egui::Margin::symmetric(12, 8))
+				.show(ui, |ui| {
+					ui.horizontal(|ui| {
+						crate::icons::inline(
+							ui,
+							crate::icons::Icon::ShieldWarning,
+							16.0,
+							colors.muted,
+						);
+						ui.label(
+							egui::RichText::new("Invite hidden in Streamer Mode")
+								.size(13.0)
+								.color(colors.muted),
+						);
+					});
+				});
+			continue;
+		}
 		ui.push_id(("invite", &code), |ui| {
 			let colors = crate::design::palette(ui);
 			let width = ui.available_width().min(CARD_WIDTH);

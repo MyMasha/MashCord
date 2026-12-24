@@ -92,6 +92,8 @@ struct Request {
 	generation: u64,
 	url: Option<url::Url>,
 	expected: usize,
+	/// Whole-file bounded soundboard clip fetch (`https://cdn.discordapp.com/soundboard-sounds/{id}`).
+	whole_file: bool,
 	#[cfg(feature = "demo")]
 	voice_message: bool,
 	duration: Duration,
@@ -123,26 +125,63 @@ impl Audio {
 		}
 		result
 	}
-	/// Admit a nonempty attachment through the shared CDN validator and publish one request.
-	fn start_inner(
+	/// Preview a guild soundboard clip (`<= 512 KiB`) through the shared audio worker.
+	pub fn start_soundboard(
 		&mut self,
-		attachment: Attachment,
+		sound_id: model::Id,
+		volume: f32,
 		runtime: &tokio::runtime::Handle,
 		context: &eframe::egui::Context,
 		demo: bool,
 	) -> Result<(), &'static str> {
-		let expected = usize::try_from(attachment.size)
-			.ok()
-			.filter(|size| *size > 0)
-			.ok_or("Audio attachment size is invalid")?;
+		self.stop();
+		if sound_id.0 == 0 {
+			return Err("Soundboard clip unavailable");
+		}
 		let url = if demo {
 			None
 		} else {
 			Some(
-				crate::downloads::original_url(&attachment)
-					.ok_or("Audio attachment unavailable")?,
+				url::Url::parse(&format!(
+					"https://cdn.discordapp.com/soundboard-sounds/{sound_id}"
+				))
+				.map_err(|_| "Soundboard clip unavailable")?,
 			)
 		};
+		self.volume(volume);
+		self.playback_speed(1.0);
+		self.ensure_worker(runtime, context)?;
+		let generation = self.gate.generation.fetch_add(1, Ordering::AcqRel) + 1;
+		self.gate.clear_downloads();
+		self.gate.paused.store(false, Ordering::Release);
+		self.gate.seek_millis.store(NO_SEEK, Ordering::Release);
+		self.gate.sample_rate.store(0, Ordering::Release);
+		self.status = Status {
+			state: State::Loading,
+			..Default::default()
+		};
+		let worker = self.worker.as_ref().expect("worker created");
+		if worker.requests.is_closed() {
+			self.status.state = State::Failed("Audio worker stopped; restart MashCord");
+			return Err("Audio worker stopped; restart MashCord");
+		}
+		worker.requests.send_replace(Some(Request {
+			generation,
+			url,
+			expected: model::server_extras::MAX_SOUNDBOARD_AUDIO_BYTES,
+			whole_file: true,
+			#[cfg(feature = "demo")]
+			voice_message: false,
+			duration: Duration::ZERO,
+		}));
+		worker.wake.notify_waiters();
+		Ok(())
+	}
+	fn ensure_worker(
+		&mut self,
+		runtime: &tokio::runtime::Handle,
+		context: &eframe::egui::Context,
+	) -> Result<(), &'static str> {
 		if self.worker.is_none() {
 			let (requests, receiver) = watch::channel(None);
 			let (status, updates) = watch::channel((0, Status::default()));
@@ -163,6 +202,29 @@ impl Audio {
 				wake,
 			});
 		}
+		Ok(())
+	}
+	/// Admit a nonempty attachment through the shared CDN validator and publish one request.
+	fn start_inner(
+		&mut self,
+		attachment: Attachment,
+		runtime: &tokio::runtime::Handle,
+		context: &eframe::egui::Context,
+		demo: bool,
+	) -> Result<(), &'static str> {
+		let expected = usize::try_from(attachment.size)
+			.ok()
+			.filter(|size| *size > 0)
+			.ok_or("Audio attachment size is invalid")?;
+		let url = if demo {
+			None
+		} else {
+			Some(
+				crate::downloads::original_url(&attachment)
+					.ok_or("Audio attachment unavailable")?,
+			)
+		};
+		self.ensure_worker(runtime, context)?;
 		let generation = self.gate.generation.fetch_add(1, Ordering::AcqRel) + 1;
 		self.gate.clear_downloads();
 		self.gate.paused.store(false, Ordering::Release);
@@ -181,6 +243,7 @@ impl Audio {
 			generation,
 			url,
 			expected,
+			whole_file: false,
 			#[cfg(feature = "demo")]
 			voice_message: attachment.is_voice_message(),
 			duration: Duration::from_millis(u64::from(attachment.duration_ms.unwrap_or(0))),
@@ -952,6 +1015,7 @@ pub fn debug_voice_message_check() {
 			url: None,
 			expected: 1,
 			voice_message,
+			whole_file: false,
 			duration: Duration::ZERO,
 		};
 		let make_source = || {

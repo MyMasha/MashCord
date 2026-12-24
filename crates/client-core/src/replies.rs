@@ -584,6 +584,8 @@ mod tests {
 			application_id: None,
 			flags: 0,
 			ephemeral: false,
+			loading: false,
+			tts: false,
 			extra_content: Default::default(),
 			embeds: vec![],
 			attachments: vec![],
@@ -601,6 +603,8 @@ mod tests {
 				.map(|id| Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(id),
 					guild: None,
@@ -1164,6 +1168,7 @@ mod tests {
 						delivery: Delivery::Ambiguous,
 						confirmed: None,
 						reply: None,
+						tts: false,
 					});
 				}
 				let mut source = deleted_source(101, 50, 1);
@@ -1191,6 +1196,7 @@ mod tests {
 				delivery: Delivery::Ambiguous,
 				confirmed: None,
 				reply: None,
+				tts: false,
 			});
 			let mut source = deleted_source(101, 50, 1);
 			source.reply_deleted = false;
@@ -1220,6 +1226,7 @@ mod tests {
 				delivery: Delivery::Ambiguous,
 				confirmed: None,
 				reply: None,
+				tts: false,
 			});
 			apply(
 				&mut state,
@@ -1272,6 +1279,7 @@ mod tests {
 				delivery: Delivery::Ambiguous,
 				confirmed: None,
 				reply: None,
+				tts: false,
 			});
 			let request = state.request;
 			let revision = state.revision;
@@ -1636,9 +1644,11 @@ mod tests {
 				pins,
 				channel: Id(1),
 				guild: None,
+				global_dm: false,
 				query: "Synthetic".into(),
 				before: None,
 				oldest: false,
+				sort: model::SearchSort::Newest,
 				offset: 0,
 				total: None,
 				pin_before: None,

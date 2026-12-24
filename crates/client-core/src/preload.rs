@@ -382,6 +382,8 @@ mod tests {
 			application_id: None,
 			flags: 0,
 			ephemeral: false,
+			loading: false,
+			tts: false,
 			extra_content: Default::default(),
 			embeds: vec![],
 			attachments: vec![],
@@ -397,6 +399,8 @@ mod tests {
 				.map(|id| Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(id),
 					guild: None,

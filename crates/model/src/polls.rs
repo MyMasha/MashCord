@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_ANSWERS: usize = 10;
 pub const MAX_BYTES: usize = 8 * 1024;
+/// Standard 2-week maximum poll duration exposed in the composer UI (336 hours).
+pub const MAX_DURATION_HOURS: u16 = 336;
+/// Selectable poll duration presets in hours (up to 2 weeks).
+pub const DURATION_CHOICES: [u16; 7] = [1, 4, 8, 24, 72, 168, 336];
+/// Maximum voters loaded per answer breakdown page (`GET /channels/{c}/polls/{m}/answers/{a}`).
+pub const MAX_VOTERS_PAGE: usize = 100;
+/// Maximum retained voters per poll answer breakdown modal.
+pub const MAX_VOTERS: usize = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Media {

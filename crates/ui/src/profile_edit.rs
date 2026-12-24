@@ -1,7 +1,15 @@
-//! One bounded, session-only draft for the account's global profile.
-use crate::{avatars::Avatars, design, icons};
+//! Bounded, session-only drafts for the account's global and per-server profiles,
+//! including banner uploads, two-tone profile theme colors, and Server Tag (Clan) selection.
+use crate::{avatars::Avatars, design, i18n::translate as tr, icons};
 use client_core::{Command, State};
-use model::{Id, ProfileEdit, UserProfile};
+use model::{GuildMemberProfileEdit, Id, ProfileEdit, UserProfile, user_settings::ClanEdit};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ProfileTab {
+	#[default]
+	Global,
+	PerServer,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Draft {
@@ -11,6 +19,10 @@ struct Draft {
 	color: Option<u32>,
 	/// `Some(Some(uri))` uploads a new picture, `Some(None)` removes the current one.
 	avatar: Option<Option<String>>,
+	/// `Some(Some(uri))` uploads a new banner, `Some(None)` removes the current one.
+	banner: Option<Option<String>>,
+	/// Two-tone profile theme colors `[primary, accent]`.
+	theme_colors: Option<[u32; 2]>,
 }
 impl Draft {
 	fn from_profile(profile: &UserProfile) -> Self {
@@ -20,6 +32,8 @@ impl Draft {
 			pronouns: profile.pronouns.clone(),
 			color: profile.accent_color,
 			avatar: None,
+			banner: None,
+			theme_colors: profile.theme_colors,
 		}
 	}
 	fn changes(&self, profile: &UserProfile) -> ProfileEdit {
@@ -34,6 +48,11 @@ impl Draft {
 				Some(None) if profile.user.avatar.is_none() => None,
 				other => other.clone(),
 			},
+			banner: match &self.banner {
+				Some(None) if profile.banner.is_none() => None,
+				other => other.clone(),
+			},
+			theme_colors: (self.theme_colors != profile.theme_colors).then_some(self.theme_colors),
 		}
 	}
 	fn rebase(&mut self, before: &Self, fresh: &Self) {
@@ -48,6 +67,57 @@ impl Draft {
 		}
 		if self.color == before.color {
 			self.color = fresh.color;
+		}
+		if self.theme_colors == before.theme_colors {
+			self.theme_colors = fresh.theme_colors;
+		}
+	}
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GuildDraft {
+	nick: String,
+	bio: String,
+	pronouns: String,
+	avatar: Option<Option<String>>,
+	banner: Option<Option<String>>,
+	theme_colors: Option<[u32; 2]>,
+}
+impl GuildDraft {
+	fn from_profile(profile: &UserProfile) -> Self {
+		let gp = profile.guild.as_ref();
+		Self {
+			nick: gp.and_then(|g| g.nick.clone()).unwrap_or_default(),
+			bio: gp.map(|g| g.bio.clone()).unwrap_or_default(),
+			pronouns: gp.map(|g| g.pronouns.clone()).unwrap_or_default(),
+			avatar: None,
+			banner: None,
+			theme_colors: gp.and_then(|g| g.theme_colors),
+		}
+	}
+	fn changes(&self, profile: &UserProfile) -> GuildMemberProfileEdit {
+		let gp = profile.guild.as_ref();
+		let current_nick = gp.and_then(|g| g.nick.as_ref());
+		let current_bio = gp.map_or("", |g| g.bio.as_str());
+		let current_pronouns = gp.map_or("", |g| g.pronouns.as_str());
+		let current_avatar = gp.and_then(|g| g.avatar.as_ref());
+		let current_banner = gp.and_then(|g| g.banner.as_ref());
+		let current_theme = gp.and_then(|g| g.theme_colors);
+
+		let nick = (!self.nick.is_empty()).then(|| self.nick.clone());
+		GuildMemberProfileEdit {
+			nick: (nick.as_ref() != current_nick).then_some(nick),
+			bio: (self.bio != current_bio).then(|| self.bio.clone()),
+			pronouns: (self.pronouns != current_pronouns).then(|| self.pronouns.clone()),
+			avatar: match &self.avatar {
+				Some(None) if current_avatar.is_none() => None,
+				other => other.clone(),
+			},
+			banner: match &self.banner {
+				Some(None) if current_banner.is_none() => None,
+				other => other.clone(),
+			},
+			theme_colors: (self.theme_colors != current_theme).then_some(self.theme_colors),
 		}
 	}
 }
@@ -64,31 +134,66 @@ enum Picture<'a> {
 	Removed,
 }
 
+/// What the preview card paints inside the banner strip.
+enum BannerArt<'a> {
+	Remote,
+	Pending(&'a egui::TextureHandle),
+	Saved(&'a egui::TextureHandle),
+	Removed,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AvatarAction {
-	Pick,
-	Remove,
-	Undo,
+enum MediaAction {
+	PickAvatar,
+	RemoveAvatar,
+	UndoAvatar,
+	PickBanner,
+	RemoveBanner,
+	UndoBanner,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickScope {
+	Global,
+	Guild(Id),
 }
 
 #[derive(Default)]
 pub(super) struct Editor {
 	generation: Option<u64>,
+	tab: ProfileTab,
 	draft: Option<Draft>,
 	baseline: Option<Draft>,
 	submitted: Option<u64>,
 	saved: bool,
 	preview_link: Option<String>,
-	/// Set when the picture button is pressed; the desktop shell opens the native picker.
+	/// Set when the avatar button is pressed; the desktop shell opens the native picker.
 	pub avatar_request: Option<(u64, Id, u64)>,
+	/// Set when the banner button is pressed; the desktop shell opens the native banner picker.
+	pub banner_request: Option<(u64, Id, u64)>,
 	revision: u64,
+	banner_revision: u64,
 	choosing: bool,
+	choosing_banner: bool,
+	avatar_target: Option<PickScope>,
+	banner_target: Option<PickScope>,
 	pending_picture: Option<egui::TextureHandle>,
 	/// Local copy of the last saved picture, keyed by the avatar hash the service returned.
 	saved_picture: Option<(Option<String>, egui::TextureHandle)>,
+	pending_banner: Option<egui::TextureHandle>,
+	saved_banner: Option<(Option<String>, egui::TextureHandle)>,
+	// Per-server profile tab state.
+	selected_guild: Option<Id>,
+	guild_draft: Option<GuildDraft>,
+	guild_draft_guild: Option<Id>,
+	guild_saved: bool,
+	guild_saving_seen: bool,
+	guild_pending_picture: Option<egui::TextureHandle>,
+	guild_pending_banner: Option<egui::TextureHandle>,
 }
+
 impl Editor {
-	/// Result of the native picker. Errors are returned so the caller can toast them.
+	/// Result of the native avatar picker. Errors are returned so the caller can toast them.
 	pub fn accept_avatar(
 		&mut self,
 		ctx: &egui::Context,
@@ -105,6 +210,7 @@ impl Editor {
 			return Ok(());
 		}
 		self.choosing = false;
+		let target = self.avatar_target.take().unwrap_or(PickScope::Global);
 		match result {
 			Ok(Some((uri, image))) => {
 				if !model::valid_avatar_uri(&uri)
@@ -113,16 +219,88 @@ impl Editor {
 				{
 					return Err("That picture is too large; choose a simpler image");
 				}
-				let Some(draft) = self.draft.as_mut() else {
-					return Ok(());
-				};
-				draft.avatar = Some(Some(uri));
-				self.pending_picture = Some(ctx.load_texture(
+				let texture = ctx.load_texture(
 					"profile-avatar-preview",
 					image,
 					egui::TextureOptions::LINEAR,
-				));
-				self.saved = false;
+				);
+				match target {
+					PickScope::Global => {
+						let Some(draft) = self.draft.as_mut() else {
+							return Ok(());
+						};
+						draft.avatar = Some(Some(uri));
+						self.pending_picture = Some(texture);
+						self.saved = false;
+					}
+					PickScope::Guild(guild) => {
+						if self.guild_draft_guild != Some(guild) {
+							return Ok(());
+						}
+						let Some(draft) = self.guild_draft.as_mut() else {
+							return Ok(());
+						};
+						draft.avatar = Some(Some(uri));
+						self.guild_pending_picture = Some(texture);
+						self.guild_saved = false;
+					}
+				}
+				Ok(())
+			}
+			Ok(None) => Ok(()),
+			Err(error) => Err(error),
+		}
+	}
+
+	/// Result of the native banner picker. Errors are returned so the caller can toast them.
+	pub fn accept_banner(
+		&mut self,
+		ctx: &egui::Context,
+		request: (u64, Id, u64),
+		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
+	) -> Result<(), &'static str> {
+		if !self.choosing_banner
+			|| request
+				!= (
+					self.generation.unwrap_or_default(),
+					request.1,
+					self.banner_revision,
+				) {
+			return Ok(());
+		}
+		self.choosing_banner = false;
+		let target = self.banner_target.take().unwrap_or(PickScope::Global);
+		match result {
+			Ok(Some((uri, image))) => {
+				if !model::valid_banner_uri(&uri) {
+					return Err("That banner is too large or unsupported; choose a simpler image");
+				}
+				let texture = ctx.load_texture(
+					"profile-banner-preview",
+					image,
+					egui::TextureOptions::LINEAR,
+				);
+				match target {
+					PickScope::Global => {
+						let Some(draft) = self.draft.as_mut() else {
+							return Ok(());
+						};
+						draft.banner = Some(Some(uri));
+						self.pending_banner = Some(texture);
+						self.saved = false;
+					}
+					PickScope::Guild(guild) => {
+						if self.guild_draft_guild != Some(guild) {
+							return Ok(());
+						}
+						let Some(draft) = self.guild_draft.as_mut() else {
+							return Ok(());
+						};
+						draft.banner = Some(Some(uri));
+						self.guild_pending_banner = Some(texture);
+						self.guild_saved = false;
+					}
+				}
 				Ok(())
 			}
 			Ok(None) => Ok(()),
@@ -143,6 +321,38 @@ impl Editor {
 				..Self::default()
 			};
 		}
+
+		let tab_labels = [
+			tr("profile-edit-tab-user"),
+			tr("profile-edit-tab-per-server"),
+		];
+		let tab_refs = [tab_labels[0].as_str(), tab_labels[1].as_str()];
+		let current_tab = match self.tab {
+			ProfileTab::Global => 0,
+			ProfileTab::PerServer => 1,
+		};
+		if let Some(next) = design::segmented(ui, &tab_refs, current_tab) {
+			self.tab = match next {
+				1 => ProfileTab::PerServer,
+				_ => ProfileTab::Global,
+			};
+		}
+		ui.add_space(6.0);
+
+		match self.tab {
+			ProfileTab::Global => self.show_global(ui, state, avatars, commands),
+			ProfileTab::PerServer => self.show_per_server(ui, state, avatars, commands),
+		}
+		crate::markdown::confirm_external_link(ui.ctx(), &mut self.preview_link, true);
+	}
+
+	fn show_global(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		avatars: &mut Avatars,
+		commands: &mut Vec<Command>,
+	) {
 		if state.own_profile.data.is_none()
 			&& !state.own_profile.loading
 			&& state.own_profile.error.is_none()
@@ -155,12 +365,20 @@ impl Editor {
 			if state.own_profile.error.is_none()
 				&& let Some(profile) = &state.own_profile.data
 			{
-				let uploaded = self
+				let uploaded_avatar = self
 					.draft
 					.as_ref()
 					.is_some_and(|draft| matches!(draft.avatar, Some(Some(_))));
-				self.saved_picture = match (uploaded, self.pending_picture.take()) {
+				self.saved_picture = match (uploaded_avatar, self.pending_picture.take()) {
 					(true, Some(texture)) => Some((profile.user.avatar.clone(), texture)),
+					_ => None,
+				};
+				let uploaded_banner = self
+					.draft
+					.as_ref()
+					.is_some_and(|draft| matches!(draft.banner, Some(Some(_))));
+				self.saved_banner = match (uploaded_banner, self.pending_banner.take()) {
+					(true, Some(texture)) => Some((profile.banner.clone(), texture)),
 					_ => None,
 				};
 				self.draft = Some(Draft::from_profile(profile));
@@ -170,22 +388,17 @@ impl Editor {
 		let colors = design::palette(ui);
 		if state.own_profile.loading && state.own_profile.data.is_some() {
 			ui.label(
-				egui::RichText::new(crate::i18n::translate(
-					"profile-edit-show-loading-your-profile",
-				))
-				.size(13.0)
-				.color(colors.muted),
+				egui::RichText::new(tr("profile-edit-show-loading-your-profile"))
+					.size(13.0)
+					.color(colors.muted),
 			);
 		}
 		if let Some(error) = state.own_profile.error {
 			design::notice(ui, design::Level::Error, error);
 			if !state.own_profile.loading
 				&& !state.own_profile.saving
-				&& design::text_action(
-					ui,
-					&crate::i18n::translate("profile-edit-show-reload-profile"),
-				)
-				.clicked() && let Some(command) = state.load_own_profile()
+				&& design::text_action(ui, &tr("profile-edit-show-reload-profile")).clicked()
+				&& let Some(command) = state.load_own_profile()
 			{
 				commands.push(command);
 			}
@@ -219,6 +432,19 @@ impl Editor {
 				_ => Picture::Remote,
 			},
 		};
+		let banner_art = match &draft.banner {
+			Some(Some(_)) => self
+				.pending_banner
+				.as_ref()
+				.map_or(BannerArt::Remote, BannerArt::Pending),
+			Some(None) => BannerArt::Removed,
+			None => match &self.saved_banner {
+				Some((hash, texture)) if hash.is_some() && *hash == profile.banner => {
+					BannerArt::Saved(texture)
+				}
+				_ => BannerArt::Remote,
+			},
+		};
 		let mut action = None;
 		let width = ui.available_width();
 		if let Some(form_width) = columns(width) {
@@ -229,20 +455,28 @@ impl Editor {
 					egui::Layout::top_down(egui::Align::Min),
 					|ui| {
 						ui.add_enabled_ui(editable, |ui| {
-							action = form(ui, draft, profile, self.choosing);
+							action = form(ui, draft, profile, self.choosing, self.choosing_banner);
 						});
 					},
 				);
+				let preview_data = PreviewData {
+					display_name: &draft.name,
+					pronouns: &draft.pronouns,
+					bio: &draft.bio,
+					accent_color: draft.color,
+					theme_colors: draft.theme_colors,
+				};
 				ui.vertical(|ui| {
 					ui.set_width(PREVIEW_WIDTH);
 					if let Some(picked) = preview(
 						ui,
-						draft,
+						&preview_data,
 						profile,
 						avatars,
 						(state.demo, &state.guilds),
 						&mut self.preview_link,
 						picture,
+						banner_art,
 						editable && !self.choosing,
 					) {
 						action = Some(picked);
@@ -251,22 +485,38 @@ impl Editor {
 			});
 		} else {
 			ui.add_enabled_ui(editable, |ui| {
-				action = form(ui, draft, profile, self.choosing);
+				action = form(ui, draft, profile, self.choosing, self.choosing_banner);
 			});
 		}
 		match action {
-			Some(AvatarAction::Pick) if editable && !self.choosing => {
+			Some(MediaAction::PickAvatar) if editable && !self.choosing => {
 				self.revision = self.revision.wrapping_add(1);
 				self.choosing = true;
+				self.avatar_target = Some(PickScope::Global);
 				self.avatar_request = Some((state.generation, profile.user.id, self.revision));
 			}
-			Some(AvatarAction::Remove) => {
+			Some(MediaAction::RemoveAvatar) => {
 				draft.avatar = Some(None);
 				self.pending_picture = None;
 			}
-			Some(AvatarAction::Undo) => {
+			Some(MediaAction::UndoAvatar) => {
 				draft.avatar = None;
 				self.pending_picture = None;
+			}
+			Some(MediaAction::PickBanner) if editable && !self.choosing_banner => {
+				self.banner_revision = self.banner_revision.wrapping_add(1);
+				self.choosing_banner = true;
+				self.banner_target = Some(PickScope::Global);
+				self.banner_request =
+					Some((state.generation, profile.user.id, self.banner_revision));
+			}
+			Some(MediaAction::RemoveBanner) => {
+				draft.banner = Some(None);
+				self.pending_banner = None;
+			}
+			Some(MediaAction::UndoBanner) => {
+				draft.banner = None;
+				self.pending_banner = None;
 			}
 			_ => {}
 		}
@@ -279,12 +529,12 @@ impl Editor {
 			design::notice(
 				ui,
 				design::Level::Error,
-				&crate::i18n::translate(
+				&tr(
 					"profile-edit-show-check-character-limits-and-remove-control-characters-a-display-name",
 				),
 			);
 		}
-		ui.add_space(16.0);
+		ui.add_space(12.0);
 		egui::Frame::new()
 			.fill(colors.base)
 			.corner_radius(8)
@@ -295,11 +545,9 @@ impl Editor {
 					ui.spacing_mut().item_spacing.x = 12.0;
 					if state.own_profile.saving {
 						ui.label(
-							egui::RichText::new(crate::i18n::translate(
-								"profile-edit-show-saving-profile",
-							))
-							.size(13.0)
-							.color(colors.muted),
+							egui::RichText::new(tr("profile-edit-show-saving-profile"))
+								.size(13.0)
+								.color(colors.muted),
 						);
 					} else if self.saved {
 						ui.label(
@@ -313,11 +561,9 @@ impl Editor {
 						);
 					} else if changed {
 						ui.label(
-							egui::RichText::new(crate::i18n::translate(
-								"profile-edit-show-you-have-unsaved-changes",
-							))
-							.size(13.0)
-							.color(colors.text),
+							egui::RichText::new(tr("profile-edit-show-you-have-unsaved-changes"))
+								.size(13.0)
+								.color(colors.text),
 						);
 					}
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -326,7 +572,7 @@ impl Editor {
 							|ui| {
 								if design::button(
 									ui,
-									&crate::i18n::translate("profile-edit-show-save-changes"),
+									&tr("profile-edit-show-save-changes"),
 									design::ButtonKind::Primary,
 								)
 								.clicked() && let Some(command) = state.save_own_profile(changes)
@@ -340,7 +586,7 @@ impl Editor {
 						ui.add_enabled_ui(changed && editable, |ui| {
 							if design::button(
 								ui,
-								&crate::i18n::translate("profile-edit-show-cancel"),
+								&tr("profile-edit-show-cancel"),
 								design::ButtonKind::Neutral,
 							)
 							.clicked()
@@ -348,12 +594,18 @@ impl Editor {
 								self.draft =
 									state.own_profile.data.as_ref().map(Draft::from_profile);
 								self.pending_picture = None;
+								self.pending_banner = None;
 								self.saved = false;
 							}
 						});
 					});
 				});
 			});
+
+		// Server Tag (Clan) card sits cleanly below Save/Cancel since PUT /users/@me/clan saves independently.
+		ui.add_space(12.0);
+		self.show_clan_selector(ui, state, commands);
+
 		if columns(width).is_none()
 			&& let (Some(draft), Some(profile)) = (&self.draft, &state.own_profile.data)
 		{
@@ -366,25 +618,532 @@ impl Editor {
 				Some(None) => Picture::Removed,
 				None => Picture::Remote,
 			};
+			let banner_art = match &draft.banner {
+				Some(Some(_)) => self
+					.pending_banner
+					.as_ref()
+					.map_or(BannerArt::Remote, BannerArt::Pending),
+				Some(None) => BannerArt::Removed,
+				None => BannerArt::Remote,
+			};
+			let preview_data = PreviewData {
+				display_name: &draft.name,
+				pronouns: &draft.pronouns,
+				bio: &draft.bio,
+				accent_color: draft.color,
+				theme_colors: draft.theme_colors,
+			};
 			preview(
 				ui,
-				draft,
+				&preview_data,
 				profile,
 				avatars,
 				(state.demo, &state.guilds),
 				&mut self.preview_link,
 				picture,
+				banner_art,
 				false,
 			);
 		}
-		crate::markdown::confirm_external_link(ui.ctx(), &mut self.preview_link, true);
 		if !state.demo && !state.gateway_connected {
-			design::hint(
-				ui,
-				&crate::i18n::translate("profile-edit-show-reconnect-to-save-your-profile"),
-			);
+			design::hint(ui, &tr("profile-edit-show-reconnect-to-save-your-profile"));
 		}
 	}
+
+	fn show_clan_selector(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
+		let current_clan = state
+			.own_profile
+			.data
+			.as_ref()
+			.and_then(|p| p.clan.as_ref())
+			.or_else(|| state.user.as_ref().and_then(|u| u.primary_guild.as_deref()))
+			.cloned();
+		let current_guild = current_clan.as_ref().map(|c| c.guild);
+		let current_label = match (&current_clan, current_guild) {
+			(Some(clan), Some(guild_id)) => {
+				let gname = state.guild(guild_id).map_or("Server", |g| g.name.as_str());
+				format!("{} ({})", clan.tag, gname)
+			}
+			_ => tr("profile-edit-server-tag-none"),
+		};
+		let clan_saving = state.user_settings.clan.saving;
+		let mut selected_next: Option<Option<Id>> = None;
+
+		design::group(ui, &tr("profile-edit-server-tag-group"), |ui| {
+			design::row(
+				ui,
+				"profile-edit-server-tag-label",
+				Some("profile-edit-server-tag-description"),
+				|ui| {
+					ui.add_enabled_ui(!clan_saving, |ui| {
+						design::Select::from_id_salt("profile-server-tag")
+							.selected_text(&current_label)
+							.width(ui.available_width().min(220.0))
+							.show_ui(ui, |ui| {
+								if ui
+									.selectable_label(
+										current_guild.is_none(),
+										tr("profile-edit-server-tag-none"),
+									)
+									.clicked() && current_guild.is_some()
+								{
+									selected_next = Some(None);
+								}
+								for guild in &state.guilds {
+									let is_current = current_guild == Some(guild.id);
+									let label = match &current_clan {
+										Some(clan) if is_current => {
+											format!("{} ({})", clan.tag, guild.name)
+										}
+										_ => guild.name.clone(),
+									};
+									if ui.selectable_label(is_current, label).clicked()
+										&& !is_current
+									{
+										selected_next = Some(Some(guild.id));
+									}
+								}
+							});
+					});
+				},
+			);
+			if clan_saving {
+				design::hint(ui, &tr("profile-edit-server-tag-saving"));
+			}
+			if let Some(error) = state.user_settings.clan.error {
+				design::notice(ui, design::Level::Error, error);
+			}
+		});
+
+		if let Some(next_guild) = selected_next
+			&& let Some(cmd) = state.update_clan(ClanEdit {
+				identity_guild_id: next_guild,
+				identity_enabled: next_guild.is_some(),
+			}) {
+			commands.push(cmd);
+		}
+	}
+
+	fn show_per_server(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		avatars: &mut Avatars,
+		commands: &mut Vec<Command>,
+	) {
+		let colors = design::palette(ui);
+		if state.guilds.is_empty() {
+			design::empty_state(
+				ui,
+				icons::Icon::Servers,
+				&tr("profile-edit-tab-per-server"),
+				&tr("profile-edit-no-servers"),
+			);
+			return;
+		}
+		if self
+			.selected_guild
+			.is_none_or(|id| state.guild(id).is_none())
+		{
+			self.selected_guild = state.guilds.first().map(|g| g.id);
+			self.guild_draft = None;
+			self.guild_draft_guild = None;
+			self.guild_pending_picture = None;
+			self.guild_pending_banner = None;
+			self.guild_saved = false;
+		}
+		let Some(guild) = self.selected_guild else {
+			return;
+		};
+		let guild_name = state
+			.guild(guild)
+			.map_or_else(String::new, |g| g.name.clone());
+
+		let mut switched_guild = None;
+		design::card(ui, |ui| {
+			design::row(
+				ui,
+				"profile-edit-choose-server",
+				Some("profile-edit-choose-server-description"),
+				|ui| {
+					design::Select::from_id_salt("profile-per-server-select")
+						.selected_text(&guild_name)
+						.width(ui.available_width().min(260.0))
+						.show_ui(ui, |ui| {
+							for g in &state.guilds {
+								if ui.selectable_label(g.id == guild, &g.name).clicked()
+									&& g.id != guild
+								{
+									switched_guild = Some(g.id);
+								}
+							}
+						});
+				},
+			);
+		});
+		if let Some(next_guild) = switched_guild {
+			self.selected_guild = Some(next_guild);
+			self.guild_draft = None;
+			self.guild_draft_guild = None;
+			self.guild_pending_picture = None;
+			self.guild_pending_banner = None;
+			self.guild_saved = false;
+			self.guild_saving_seen = false;
+			state.clear_own_guild_profile();
+			if let Some(cmd) = state.load_own_guild_profile(next_guild) {
+				commands.push(cmd);
+			}
+			return;
+		}
+
+		// Lazy-load the selected server profile when missing.
+		let gp_state = &state.user_settings.guild_profile;
+		if gp_state.guild != Some(guild)
+			&& !gp_state.loading
+			&& !gp_state.saving
+			&& gp_state.error.is_none()
+			&& let Some(cmd) = state.load_own_guild_profile(guild)
+		{
+			commands.push(cmd);
+		}
+
+		if self.guild_saving_seen && !state.user_settings.guild_profile.saving {
+			self.guild_saving_seen = false;
+			if state.user_settings.guild_profile.error.is_none()
+				&& let Some(profile) = state.user_settings.guild_profile.data.as_ref()
+			{
+				self.guild_draft = Some(GuildDraft::from_profile(profile));
+				self.guild_draft_guild = Some(guild);
+				self.guild_pending_picture = None;
+				self.guild_pending_banner = None;
+				self.guild_saved = true;
+			}
+		}
+
+		if let Some(error) = state.user_settings.guild_profile.error {
+			design::notice(ui, design::Level::Error, error);
+			if !state.user_settings.guild_profile.loading
+				&& !state.user_settings.guild_profile.saving
+				&& design::text_action(ui, &tr("profile-edit-reload-server-profile")).clicked()
+				&& let Some(cmd) = state.load_own_guild_profile(guild)
+			{
+				commands.push(cmd);
+			}
+		}
+
+		let Some(profile) = state
+			.user_settings
+			.guild_profile
+			.data
+			.as_ref()
+			.filter(|p| p.guild.as_ref().is_some_and(|g| g.guild == guild))
+		else {
+			if state.user_settings.guild_profile.loading {
+				ui.label(
+					egui::RichText::new(tr("profile-edit-loading-server-profile"))
+						.size(13.0)
+						.color(colors.muted),
+				);
+			}
+			return;
+		};
+
+		if self.guild_draft_guild != Some(guild) || self.guild_draft.is_none() {
+			self.guild_draft = Some(GuildDraft::from_profile(profile));
+			self.guild_draft_guild = Some(guild);
+		}
+		let draft = self.guild_draft.as_mut().expect("guild draft initialized");
+		let before = draft.clone();
+		let editable =
+			!state.user_settings.guild_profile.loading && !state.user_settings.guild_profile.saving;
+		let picture = match &draft.avatar {
+			Some(Some(_)) => self
+				.guild_pending_picture
+				.as_ref()
+				.map_or(Picture::Remote, Picture::Pending),
+			Some(None) => Picture::Removed,
+			None => Picture::Remote,
+		};
+		let banner_art = match &draft.banner {
+			Some(Some(_)) => self
+				.guild_pending_banner
+				.as_ref()
+				.map_or(BannerArt::Remote, BannerArt::Pending),
+			Some(None) => BannerArt::Removed,
+			None => BannerArt::Remote,
+		};
+		let mut action = None;
+		let width = ui.available_width();
+		if let Some(form_width) = columns(width) {
+			ui.horizontal_top(|ui| {
+				ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+				ui.allocate_ui_with_layout(
+					egui::vec2(form_width, 0.0),
+					egui::Layout::top_down(egui::Align::Min),
+					|ui| {
+						ui.add_enabled_ui(editable, |ui| {
+							action =
+								guild_form(ui, draft, profile, self.choosing, self.choosing_banner);
+						});
+					},
+				);
+				let effective_name = if !draft.nick.is_empty() {
+					draft.nick.as_str()
+				} else {
+					profile.global_name.as_deref().unwrap_or("")
+				};
+				let effective_pronouns = if !draft.pronouns.is_empty() {
+					draft.pronouns.as_str()
+				} else {
+					profile.pronouns.as_str()
+				};
+				let effective_bio = if !draft.bio.is_empty() {
+					draft.bio.as_str()
+				} else {
+					profile.bio.as_str()
+				};
+				let preview_data = PreviewData {
+					display_name: effective_name,
+					pronouns: effective_pronouns,
+					bio: effective_bio,
+					accent_color: profile.accent_color,
+					theme_colors: draft.theme_colors.or(profile.theme_colors),
+				};
+				ui.vertical(|ui| {
+					ui.set_width(PREVIEW_WIDTH);
+					if let Some(picked) = preview(
+						ui,
+						&preview_data,
+						profile,
+						avatars,
+						(state.demo, &state.guilds),
+						&mut self.preview_link,
+						picture,
+						banner_art,
+						editable && !self.choosing,
+					) {
+						action = Some(picked);
+					}
+				});
+			});
+		} else {
+			ui.add_enabled_ui(editable, |ui| {
+				action = guild_form(ui, draft, profile, self.choosing, self.choosing_banner);
+			});
+		}
+
+		match action {
+			Some(MediaAction::PickAvatar) if editable && !self.choosing => {
+				self.revision = self.revision.wrapping_add(1);
+				self.choosing = true;
+				self.avatar_target = Some(PickScope::Guild(guild));
+				self.avatar_request = Some((state.generation, profile.user.id, self.revision));
+			}
+			Some(MediaAction::RemoveAvatar) => {
+				draft.avatar = Some(None);
+				self.guild_pending_picture = None;
+			}
+			Some(MediaAction::UndoAvatar) => {
+				draft.avatar = None;
+				self.guild_pending_picture = None;
+			}
+			Some(MediaAction::PickBanner) if editable && !self.choosing_banner => {
+				self.banner_revision = self.banner_revision.wrapping_add(1);
+				self.choosing_banner = true;
+				self.banner_target = Some(PickScope::Guild(guild));
+				self.banner_request =
+					Some((state.generation, profile.user.id, self.banner_revision));
+			}
+			Some(MediaAction::RemoveBanner) => {
+				draft.banner = Some(None);
+				self.guild_pending_banner = None;
+			}
+			Some(MediaAction::UndoBanner) => {
+				draft.banner = None;
+				self.guild_pending_banner = None;
+			}
+			_ => {}
+		}
+		if *draft != before {
+			self.guild_saved = false;
+		}
+		let changes = draft.changes(profile);
+		let changed = changes != GuildMemberProfileEdit::default();
+		if !changes.valid() {
+			design::notice(
+				ui,
+				design::Level::Error,
+				&tr(
+					"profile-edit-show-check-character-limits-and-remove-control-characters-a-display-name",
+				),
+			);
+		}
+		ui.add_space(12.0);
+		egui::Frame::new()
+			.fill(colors.base)
+			.corner_radius(8)
+			.inner_margin(egui::Margin::symmetric(12, 8))
+			.show(ui, |ui| {
+				ui.set_width(ui.available_width());
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing.x = 12.0;
+					if state.user_settings.guild_profile.saving {
+						ui.label(
+							egui::RichText::new(tr("profile-edit-saving-server-profile"))
+								.size(13.0)
+								.color(colors.muted),
+						);
+					} else if self.guild_saved {
+						ui.label(
+							egui::RichText::new(tr("profile-edit-server-profile-saved"))
+								.size(13.0)
+								.color(colors.positive),
+						);
+					} else if changed {
+						ui.label(
+							egui::RichText::new(tr("profile-edit-show-you-have-unsaved-changes"))
+								.size(13.0)
+								.color(colors.text),
+						);
+					}
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						ui.add_enabled_ui(
+							changed && changes.valid() && state.can_save_own_guild_profile(guild),
+							|ui| {
+								if design::button(
+									ui,
+									&tr("profile-edit-show-save-changes"),
+									design::ButtonKind::Primary,
+								)
+								.clicked() && let Some(command) =
+									state.save_own_guild_profile(guild, changes)
+								{
+									self.guild_saving_seen = true;
+									self.guild_saved = false;
+									commands.push(command);
+								}
+							},
+						);
+						ui.add_enabled_ui(changed && editable, |ui| {
+							if design::button(
+								ui,
+								&tr("profile-edit-show-cancel"),
+								design::ButtonKind::Neutral,
+							)
+							.clicked()
+							{
+								self.guild_draft = state
+									.user_settings
+									.guild_profile
+									.data
+									.as_ref()
+									.map(GuildDraft::from_profile);
+								self.guild_pending_picture = None;
+								self.guild_pending_banner = None;
+								self.guild_saved = false;
+							}
+						});
+					});
+				});
+			});
+	}
+}
+
+fn theme_colors_row(
+	ui: &mut egui::Ui,
+	theme_colors: &mut Option<[u32; 2]>,
+	fallback_primary: u32,
+	fallback_accent: u32,
+) {
+	let mut enabled = theme_colors.is_some();
+	design::row(
+		ui,
+		"profile-edit-theme-colors",
+		Some("profile-edit-theme-colors-description"),
+		|ui| {
+			if let Some(pair) = theme_colors.as_mut() {
+				for (slot, tooltip) in [
+					(0usize, "profile-edit-theme-primary"),
+					(1usize, "profile-edit-theme-accent"),
+				] {
+					let c = pair[slot];
+					let mut rgb = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+					if design::color_edit(ui, &mut rgb)
+						.on_hover_text(tr(tooltip))
+						.changed()
+					{
+						pair[slot] = (u32::from(rgb[0]) << 16)
+							| (u32::from(rgb[1]) << 8)
+							| u32::from(rgb[2]);
+					}
+				}
+				if design::text_action(ui, &tr("profile-edit-form-use-default")).clicked() {
+					enabled = false;
+				}
+			} else if design::text_action(ui, &tr("profile-edit-theme-customize")).clicked() {
+				enabled = true;
+			}
+		},
+	);
+	if enabled != theme_colors.is_some() {
+		*theme_colors = enabled.then_some([fallback_primary, fallback_accent]);
+	}
+}
+
+fn media_picker_row(
+	ui: &mut egui::Ui,
+	title: &str,
+	has_remote: bool,
+	draft_media: &Option<Option<String>>,
+	choosing: bool,
+	descriptions: (&str, &str, &str),
+	actions: (MediaAction, MediaAction, MediaAction),
+) -> Option<MediaAction> {
+	let mut picked = None;
+	let has_media = match draft_media {
+		Some(value) => value.is_some(),
+		None => has_remote,
+	};
+	design::row(
+		ui,
+		title,
+		Some(match draft_media {
+			Some(Some(_)) => descriptions.0,
+			Some(None) => descriptions.1,
+			None => descriptions.2,
+		}),
+		|ui| {
+			ui.add_enabled_ui(!choosing, |ui| {
+				if design::button(
+					ui,
+					&tr("profile-edit-form-change"),
+					design::ButtonKind::Outline,
+				)
+				.clicked()
+				{
+					picked = Some(actions.0);
+				}
+			});
+			if draft_media.is_some() {
+				if design::text_action(ui, &tr("profile-edit-form-undo")).clicked() {
+					picked = Some(actions.2);
+				}
+			} else if has_media
+				&& design::text_action(ui, &tr("profile-edit-form-remove")).clicked()
+			{
+				picked = Some(actions.1);
+			}
+			if choosing {
+				ui.weak(tr("theme-editor-toolbar-working"));
+			}
+		},
+	);
+	picked
 }
 
 fn form(
@@ -392,51 +1151,47 @@ fn form(
 	draft: &mut Draft,
 	profile: &UserProfile,
 	choosing: bool,
-) -> Option<AvatarAction> {
+	choosing_banner: bool,
+) -> Option<MediaAction> {
 	ui.spacing_mut().item_spacing.y = 6.0;
-	let mut action = None;
-	let has_picture = match &draft.avatar {
-		Some(value) => value.is_some(),
-		None => profile.user.avatar.is_some(),
-	};
-	design::row(
+	let mut action = media_picker_row(
 		ui,
 		"profile-edit-form-profile-picture",
-		Some(match &draft.avatar {
-			Some(Some(_)) => "profile-edit-form-new-picture-chosen-save-to-upload-it",
-			Some(None) => "profile-edit-form-your-picture-will-be-removed-when-you-save",
-			None => "profile-edit-form-png-jpeg-gif-or-webp-up-to-8-mb-cropped",
-		}),
-		|ui| {
-			ui.add_enabled_ui(!choosing, |ui| {
-				if design::button(
-					ui,
-					&crate::i18n::translate("profile-edit-form-change"),
-					design::ButtonKind::Outline,
-				)
-				.clicked()
-				{
-					action = Some(AvatarAction::Pick);
-				}
-			});
-			if draft.avatar.is_some() {
-				if design::text_action(ui, &crate::i18n::translate("profile-edit-form-undo"))
-					.clicked()
-				{
-					action = Some(AvatarAction::Undo);
-				}
-			} else if has_picture
-				&& design::text_action(ui, &crate::i18n::translate("profile-edit-form-remove"))
-					.clicked()
-			{
-				action = Some(AvatarAction::Remove);
-			}
-			if choosing {
-				ui.weak(crate::i18n::translate("theme-editor-toolbar-working"));
-			}
-		},
+		profile.user.avatar.is_some(),
+		&draft.avatar,
+		choosing,
+		(
+			"profile-edit-form-new-picture-chosen-save-to-upload-it",
+			"profile-edit-form-your-picture-will-be-removed-when-you-save",
+			"profile-edit-form-png-jpeg-gif-or-webp-up-to-8-mb-cropped",
+		),
+		(
+			MediaAction::PickAvatar,
+			MediaAction::RemoveAvatar,
+			MediaAction::UndoAvatar,
+		),
 	);
-	ui.add_space(10.0);
+	ui.add_space(6.0);
+	if let Some(banner_action) = media_picker_row(
+		ui,
+		"profile-edit-banner",
+		profile.banner.is_some(),
+		&draft.banner,
+		choosing_banner,
+		(
+			"profile-edit-banner-pending",
+			"profile-edit-banner-removed",
+			"profile-edit-banner-description",
+		),
+		(
+			MediaAction::PickBanner,
+			MediaAction::RemoveBanner,
+			MediaAction::UndoBanner,
+		),
+	) {
+		action = Some(banner_action);
+	}
+	ui.add_space(8.0);
 	field(
 		ui,
 		"profile-edit-form-display-name",
@@ -446,7 +1201,7 @@ fn form(
 		false,
 	);
 	name_hint(ui);
-	ui.add_space(8.0);
+	ui.add_space(6.0);
 	field(
 		ui,
 		"profile-edit-form-pronouns",
@@ -455,7 +1210,7 @@ fn form(
 		model::MAX_PROFILE_PRONOUNS_CHARS,
 		false,
 	);
-	ui.add_space(8.0);
+	ui.add_space(6.0);
 	field(
 		ui,
 		"profile-edit-form-about-me",
@@ -464,7 +1219,7 @@ fn form(
 		model::MAX_PROFILE_BIO_CHARS,
 		true,
 	);
-	ui.add_space(8.0);
+	ui.add_space(6.0);
 	let mut enabled = draft.color.is_some();
 	design::row(
 		ui,
@@ -474,31 +1229,21 @@ fn form(
 			if let Some(color) = &mut draft.color {
 				let mut rgb = [(*color >> 16) as u8, (*color >> 8) as u8, *color as u8];
 				if design::color_edit(ui, &mut rgb)
-					.on_hover_text(crate::i18n::translate(
-						"profile-edit-form-choose-profile-color",
-					))
+					.on_hover_text(tr("profile-edit-form-choose-profile-color"))
 					.changed()
 				{
 					*color =
 						(u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
 				}
-				if design::text_action(ui, &crate::i18n::translate("profile-edit-form-use-default"))
-					.clicked()
-				{
+				if design::text_action(ui, &tr("profile-edit-form-use-default")).clicked() {
 					enabled = false;
 				}
-			} else if design::text_action(
-				ui,
-				&crate::i18n::translate("profile-edit-form-custom-color"),
-			)
-			.clicked()
-			{
+			} else if design::text_action(ui, &tr("profile-edit-form-custom-color")).clicked() {
 				enabled = true;
 			}
 		},
 	);
 	if enabled != draft.color.is_some() {
-		// Start from the profile's own colors rather than the app accent.
 		draft.color = enabled.then(|| {
 			profile
 				.accent_color
@@ -506,6 +1251,106 @@ fn form(
 				.unwrap_or(design::DEFAULT_PRIMARY_RGB)
 		});
 	}
+	ui.add_space(4.0);
+	let fallback_primary = draft
+		.color
+		.or(profile.accent_color)
+		.unwrap_or(design::DEFAULT_PRIMARY_RGB);
+	let fallback_accent = profile.theme_colors.map_or(0x2B2D31, |[_, bottom]| bottom);
+	theme_colors_row(
+		ui,
+		&mut draft.theme_colors,
+		fallback_primary,
+		fallback_accent,
+	);
+	action
+}
+
+fn guild_form(
+	ui: &mut egui::Ui,
+	draft: &mut GuildDraft,
+	profile: &UserProfile,
+	choosing: bool,
+	choosing_banner: bool,
+) -> Option<MediaAction> {
+	ui.spacing_mut().item_spacing.y = 6.0;
+	let gp = profile.guild.as_ref();
+	let mut action = media_picker_row(
+		ui,
+		"profile-edit-server-avatar",
+		gp.and_then(|g| g.avatar.as_ref()).is_some(),
+		&draft.avatar,
+		choosing,
+		(
+			"profile-edit-form-new-picture-chosen-save-to-upload-it",
+			"profile-edit-form-your-picture-will-be-removed-when-you-save",
+			"profile-edit-form-png-jpeg-gif-or-webp-up-to-8-mb-cropped",
+		),
+		(
+			MediaAction::PickAvatar,
+			MediaAction::RemoveAvatar,
+			MediaAction::UndoAvatar,
+		),
+	);
+	ui.add_space(6.0);
+	if let Some(banner_action) = media_picker_row(
+		ui,
+		"profile-edit-server-banner",
+		gp.and_then(|g| g.banner.as_ref()).is_some(),
+		&draft.banner,
+		choosing_banner,
+		(
+			"profile-edit-banner-pending",
+			"profile-edit-banner-removed",
+			"profile-edit-banner-description",
+		),
+		(
+			MediaAction::PickBanner,
+			MediaAction::RemoveBanner,
+			MediaAction::UndoBanner,
+		),
+	) {
+		action = Some(banner_action);
+	}
+	ui.add_space(8.0);
+	field(
+		ui,
+		"profile-edit-server-nickname",
+		"profile-server-nickname",
+		&mut draft.nick,
+		model::MAX_PROFILE_NAME_CHARS,
+		false,
+	);
+	ui.add_space(6.0);
+	field(
+		ui,
+		"profile-edit-form-pronouns",
+		"profile-server-pronouns",
+		&mut draft.pronouns,
+		model::MAX_PROFILE_PRONOUNS_CHARS,
+		false,
+	);
+	ui.add_space(6.0);
+	field(
+		ui,
+		"profile-edit-form-about-me",
+		"profile-server-about-me",
+		&mut draft.bio,
+		model::MAX_PROFILE_BIO_CHARS,
+		true,
+	);
+	ui.add_space(6.0);
+	let fallback_primary = profile.theme_colors.map_or(
+		profile.accent_color.unwrap_or(design::DEFAULT_PRIMARY_RGB),
+		|[t, _]| t,
+	);
+	let fallback_accent = profile.theme_colors.map_or(0x2B2D31, |[_, b]| b);
+	theme_colors_row(
+		ui,
+		&mut draft.theme_colors,
+		fallback_primary,
+		fallback_accent,
+	);
 	action
 }
 
@@ -552,7 +1397,7 @@ const BANNER_CORNERS: egui::CornerRadius = egui::CornerRadius {
 };
 const PANEL_MIN_HEIGHT: f32 = 138.0;
 /// Text rows the About Me field shows.
-const BIO_ROWS: usize = 4;
+const BIO_ROWS: usize = 3;
 
 /// The form column's width when the preview fits beside it, or `None` when it stacks below.
 fn columns(width: f32) -> Option<f32> {
@@ -581,18 +1426,16 @@ fn field_label(ui: &mut egui::Ui, label: &str, counter: Option<String>) -> egui:
 
 fn name_hint(ui: &mut egui::Ui) {
 	ui.label(
-		egui::RichText::new(crate::i18n::translate(
-			"profile-edit-form-leave-blank-to-use-your-username",
-		))
-		.size(12.0)
-		.color(design::palette(ui).muted),
+		egui::RichText::new(tr("profile-edit-form-leave-blank-to-use-your-username"))
+			.size(12.0)
+			.color(design::palette(ui).muted),
 	);
 }
 
 fn preview_heading(ui: &mut egui::Ui) {
 	ui.label(design::eyebrow(
 		ui,
-		crate::i18n::translate("profile-edit-preview-preview"),
+		tr("profile-edit-preview-preview"),
 		design::palette(ui).muted,
 	));
 	ui.add_space(4.0);
@@ -601,31 +1444,37 @@ fn preview_heading(ui: &mut egui::Ui) {
 /// Calm status label while profile data loads (no grey skeleton form).
 fn pending_editor(ui: &mut egui::Ui) {
 	ui.label(
-		egui::RichText::new(crate::i18n::translate(
-			"profile-edit-show-loading-your-profile",
-		))
-		.size(13.0)
-		.color(design::palette(ui).muted),
+		egui::RichText::new(tr("profile-edit-show-loading-your-profile"))
+			.size(13.0)
+			.color(design::palette(ui).muted),
 	);
+}
+
+struct PreviewData<'a> {
+	display_name: &'a str,
+	pronouns: &'a str,
+	bio: &'a str,
+	accent_color: Option<u32>,
+	theme_colors: Option<[u32; 2]>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn preview(
 	ui: &mut egui::Ui,
-	draft: &Draft,
+	data: &PreviewData<'_>,
 	profile: &UserProfile,
 	avatars: &mut Avatars,
 	media: (bool, &[model::Guild]),
 	opening: &mut Option<String>,
 	picture: Picture<'_>,
+	banner_art: BannerArt<'_>,
 	clickable: bool,
-) -> Option<AvatarAction> {
+) -> Option<MediaAction> {
 	let (demo, guilds) = media;
 	let colors = design::palette(ui);
 	let mut action = None;
 	preview_heading(ui);
-	// Paint with the profile's own colors, as other people see the card, not the app theme.
-	let theme = crate::profiles::Theme::new(&colors, profile.theme_colors);
+	let theme = crate::profiles::Theme::new(&colors, data.theme_colors);
 	let rgb = |c: u32| egui::Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
 	ui.scope(|ui| {
 		let background = ui.painter().add(egui::Shape::Noop);
@@ -639,16 +1488,34 @@ fn preview(
 				egui::Sense::hover(),
 			);
 			let corner = BANNER_CORNERS;
-			if profile.banner.is_some() {
-				// The banner image covers its color, so the saved profile paints it as is.
-				avatars.paint_banner(ui, profile, banner, corner, demo);
-			} else {
-				let color = profile
+			let paint_banner_color = |ui: &egui::Ui| {
+				let color = data
 					.theme_colors
 					.map(crate::profiles::Theme::banner)
-					.or_else(|| draft.color.map(rgb))
+					.or_else(|| data.accent_color.map(rgb))
 					.unwrap_or(colors.raised);
 				ui.painter().rect_filled(banner, corner, color);
+			};
+			match banner_art {
+				BannerArt::Pending(texture) | BannerArt::Saved(texture) => {
+					let source = texture.resolution_vec2();
+					if source.x > 0.0 && source.y > 0.0 {
+						egui::Image::new(texture)
+							.uv(design::cover_uv(source, banner.size()))
+							.corner_radius(corner)
+							.paint_at(ui, banner);
+					} else {
+						paint_banner_color(ui);
+					}
+				}
+				BannerArt::Removed => paint_banner_color(ui),
+				BannerArt::Remote => {
+					if profile.banner_key().is_some() {
+						avatars.paint_banner(ui, profile, banner, corner, demo);
+					} else {
+						paint_banner_color(ui);
+					}
+				}
 			}
 			let avatar = egui::Rect::from_min_size(
 				banner.left_bottom() + egui::vec2(16.0, -AVATAR * 0.5),
@@ -677,9 +1544,7 @@ fn preview(
 					ui.scope_id().with("change-avatar"),
 					egui::Sense::click(),
 				);
-				let hit = hit.on_hover_text(crate::i18n::translate(
-					"profile-edit-preview-change-profile-picture",
-				));
+				let hit = hit.on_hover_text(tr("profile-edit-preview-change-profile-picture"));
 				if hit.hovered() || hit.has_focus() {
 					ui.painter().circle_filled(
 						avatar.center(),
@@ -694,7 +1559,7 @@ fn preview(
 					);
 				}
 				if hit.clicked() {
-					action = Some(AvatarAction::Pick);
+					action = Some(MediaAction::PickAvatar);
 				}
 			}
 			drop(response);
@@ -715,10 +1580,10 @@ fn preview(
 							ui.set_width(ui.available_width());
 							ui.set_min_height(PANEL_MIN_HEIGHT);
 							ui.spacing_mut().item_spacing.y = 4.0;
-							let name = if draft.name.is_empty() {
+							let name = if data.display_name.is_empty() {
 								&profile.username
 							} else {
-								&draft.name
+								data.display_name
 							};
 							ui.add(
 								egui::Label::new(
@@ -731,24 +1596,24 @@ fn preview(
 									.size(13.0)
 									.color(theme.text),
 							);
-							if !draft.pronouns.is_empty() {
+							if !data.pronouns.is_empty() {
 								ui.label(
-									egui::RichText::new(&draft.pronouns)
+									egui::RichText::new(data.pronouns)
 										.size(12.0)
 										.color(theme.muted),
 								);
 							}
-							if !draft.bio.is_empty() {
+							if !data.bio.is_empty() {
 								ui.add_space(8.0);
 								ui.separator();
 								ui.add_space(8.0);
 								ui.label(design::eyebrow(
 									ui,
-									crate::i18n::translate("profile-edit-preview-about-me"),
+									tr("profile-edit-preview-about-me"),
 									theme.text,
 								));
 								let mut mentions = crate::profiles::ProfileSession::default();
-								crate::markdown::Formatted::parse(&draft.bio).show_with_images(
+								crate::markdown::Formatted::parse(data.bio).show_with_images(
 									ui,
 									opening,
 									&[],

@@ -10,6 +10,23 @@ enum Page {
 	Choose,
 	Audience,
 	Customize,
+	Template,
+}
+
+fn template_input_code(raw: &str) -> Option<String> {
+	let trimmed = raw.trim();
+	let candidate = trimmed
+		.strip_prefix("https://discord.new/")
+		.or_else(|| trimmed.strip_prefix("http://discord.new/"))
+		.or_else(|| trimmed.strip_prefix("discord.new/"))
+		.or_else(|| trimmed.strip_prefix("https://discord.com/template/"))
+		.or_else(|| trimmed.strip_prefix("http://discord.com/template/"))
+		.or_else(|| trimmed.strip_prefix("discord.com/template/"))
+		.unwrap_or(trimmed)
+		.split(['?', '#', '/'])
+		.next()
+		.unwrap_or("");
+	model::server_extras::valid_template_code(candidate).then(|| candidate.to_owned())
 }
 
 fn invite_input(ui: &mut egui::Ui, text: &mut String, focus: bool) -> egui::Response {
@@ -103,6 +120,10 @@ pub(super) struct JoinDialog {
 	icon_pending: bool,
 	icon_error: Option<&'static str>,
 	submitted: bool,
+	template_input: String,
+	template_focus: bool,
+	template_previewed_code: Option<String>,
+	template_submitted: bool,
 }
 
 impl Default for JoinDialog {
@@ -123,6 +144,10 @@ impl Default for JoinDialog {
 			icon_pending: false,
 			icon_error: None,
 			submitted: false,
+			template_input: String::new(),
+			template_focus: false,
+			template_previewed_code: None,
+			template_submitted: false,
 		}
 	}
 }
@@ -287,6 +312,13 @@ impl JoinDialog {
 			*self = Self::default();
 			return;
 		}
+		if self.template_submitted
+			&& state.server_extras.templates.created_guild.is_some()
+			&& !state.server_extras.templates.saving
+		{
+			*self = Self::default();
+			return;
+		}
 		let (title, subtitle) = match self.page {
 			Page::Choose => (
 				"Create Your Server",
@@ -300,26 +332,37 @@ impl JoinDialog {
 				"Customize Your Server",
 				"Give your new server a name and icon. You can change them later.",
 			),
+			Page::Template => (
+				"join-server-template-title",
+				"join-server-template-subtitle",
+			),
 			Page::Join => unreachable!(),
 		};
-		let response = dialog::Dialog::new("add-server-dialog", title)
-			.subtitle(subtitle)
-			.width(460.0)
-			.show(ctx, |d| match self.page {
-				Page::Choose => self.choose(d, state),
-				Page::Audience => self.audience(d, state),
-				Page::Customize => self.customize(d, state, commands),
-				Page::Join => {}
-			});
+		let response =
+			dialog::Dialog::new("add-server-dialog", crate::i18n::translate_if_key(title))
+				.subtitle(crate::i18n::translate_if_key(subtitle))
+				.width(460.0)
+				.show(ctx, |d| match self.page {
+					Page::Choose => self.choose(d, state),
+					Page::Audience => self.audience(d, state),
+					Page::Customize => self.customize(d, state, commands),
+					Page::Template => self.template_page(d, state, commands),
+					Page::Join => {}
+				});
 		if response.close {
 			*self = Self::default();
 		}
 	}
 	fn choose(&mut self, d: &mut dialog::Body<'_>, state: &State) {
-		d.scroll(250.0, |ui| {
+		d.scroll(280.0, |ui| {
 			ui.spacing_mut().item_spacing.y = 10.0;
 			if option_row(ui, icons::Icon::Plus, "join-server-choose-create-my-own").clicked() {
 				self.page = Page::Audience;
+			}
+			if option_row(ui, icons::Icon::FileText, "join-server-choose-use-template").clicked() {
+				self.page = Page::Template;
+				self.template_focus = true;
+				self.status = "";
 			}
 			ui.add_space(8.0);
 			ui.label(design::eyebrow(
@@ -536,6 +579,162 @@ impl JoinDialog {
 			});
 			if dialog::action(ui, "join-server-customize-back", dialog::Action::Neutral).clicked() {
 				self.page = Page::Audience;
+			}
+		});
+	}
+
+	fn template_page(
+		&mut self,
+		d: &mut dialog::Body<'_>,
+		state: &mut State,
+		commands: &mut Vec<Command>,
+	) {
+		let parsed_code = template_input_code(&self.template_input);
+		let preview = state
+			.server_extras
+			.templates
+			.preview
+			.as_ref()
+			.filter(|t| parsed_code.as_deref() == Some(t.code.as_str()))
+			.cloned();
+		if let Some(tpl) = &preview
+			&& self.template_previewed_code.as_deref() != Some(tpl.code.as_str())
+		{
+			self.template_previewed_code = Some(tpl.code.clone());
+			if self.name.trim().is_empty() {
+				self.name = tpl.name.clone();
+			}
+		}
+		d.scroll(320.0, |ui| {
+			let colors = design::palette(ui);
+			let code_label = design::label(
+				ui,
+				&crate::i18n::translate("join-server-template-code-label"),
+			);
+			let input = design::input(
+				ui,
+				egui::TextEdit::singleline(&mut self.template_input)
+					.align(egui::Align2::LEFT_CENTER)
+					.hint_text("https://discord.new/hgM48av5Q69A")
+					.char_limit(128),
+			)
+			.labelled_by(code_label.id);
+			if std::mem::take(&mut self.template_focus) {
+				input.request_focus();
+			}
+			if input.changed() {
+				self.status = "";
+			}
+			ui.add_space(8.0);
+			let loading = state.server_extras.templates.loading;
+			let saving = state.server_extras.templates.saving;
+			ui.horizontal(|ui| {
+				ui.add_enabled_ui(!loading && !saving && parsed_code.is_some(), |ui| {
+					if design::button(
+						ui,
+						if loading {
+							"join-server-customize-please-wait"
+						} else {
+							"join-server-template-inspect"
+						},
+						design::ButtonKind::Outline,
+					)
+					.clicked() && let Some(code) = parsed_code.clone()
+						&& let Some(command) = state.preview_guild_template(code)
+					{
+						commands.push(command);
+					}
+				});
+			});
+			if let Some(tpl) = &preview {
+				ui.add_space(12.0);
+				egui::Frame::new()
+					.fill(colors.base)
+					.stroke(egui::Stroke::new(1.0, colors.border))
+					.corner_radius(10)
+					.inner_margin(12)
+					.show(ui, |ui| {
+						ui.set_width(ui.available_width());
+						ui.spacing_mut().item_spacing.y = 4.0;
+						ui.label(design::semibold(ui, &tpl.name, 15.0).color(colors.text_strong));
+						if let Some(desc) = tpl.description.as_deref().filter(|d| !d.is_empty()) {
+							ui.add(
+								egui::Label::new(
+									egui::RichText::new(desc).size(13.0).color(colors.text),
+								)
+								.wrap(),
+							);
+						}
+						ui.label(
+							egui::RichText::new(crate::i18n::translate_args(
+								"server-templates-usage-count",
+								&[("count", &tpl.usage_count.to_string())],
+							))
+							.size(12.0)
+							.color(colors.muted),
+						);
+					});
+				ui.add_space(12.0);
+				let name_label = design::label(
+					ui,
+					&crate::i18n::translate("join-server-customize-server-name"),
+				);
+				design::input(
+					ui,
+					egui::TextEdit::singleline(&mut self.name)
+						.align(egui::Align2::LEFT_CENTER)
+						.char_limit(100)
+						.hint_text(&tpl.name),
+				)
+				.labelled_by(name_label.id);
+			}
+			if let Some(error) = state.server_extras.templates.error {
+				ui.add_space(10.0);
+				design::notice(ui, design::Level::Error, error);
+			} else if !self.status.is_empty() {
+				ui.add_space(10.0);
+				design::notice(ui, design::Level::Error, self.status);
+			}
+		});
+		d.footer(|ui| {
+			let busy = self.icon_pending
+				|| state.server_extras.templates.loading
+				|| state.server_extras.templates.saving;
+			let trimmed_name = self.name.trim();
+			let name_ok = (2..=100).contains(&trimmed_name.chars().count())
+				&& !trimmed_name.chars().any(char::is_control);
+			let can_create = !busy && preview.is_some() && name_ok;
+			ui.add_enabled_ui(can_create, |ui| {
+				if dialog::action(
+					ui,
+					if busy {
+						"join-server-customize-please-wait"
+					} else {
+						"join-server-customize-create"
+					},
+					dialog::Action::Primary,
+				)
+				.clicked() && let Some(tpl) = &preview
+				{
+					let req = model::server_extras::CreateGuildFromTemplate {
+						code: tpl.code.clone(),
+						name: trimmed_name.to_owned(),
+						icon: self.icon.clone(),
+					};
+					match state.create_guild_from_template(req) {
+						Some(command) => {
+							commands.push(command);
+							self.template_submitted = true;
+							self.status = "";
+						}
+						None => {
+							self.status = "Unable to create a server from this template right now.";
+						}
+					}
+				}
+			});
+			if dialog::action(ui, "join-server-customize-back", dialog::Action::Neutral).clicked() {
+				self.page = Page::Choose;
 			}
 		});
 	}

@@ -1765,7 +1765,6 @@ fn detect_surface_selector(selector: &str) -> Option<SurfaceKind> {
 		("title-bar", SurfaceKind::TitleBar),
 		("modal", SurfaceKind::Modal),
 		("popout", SurfaceKind::Modal),
-		("root", SurfaceKind::Modal),
 	];
 
 	for (alias, kind) in CLASS_ALIASES {
@@ -3641,6 +3640,53 @@ mod tests {
 				.any(|d| d.message.contains("surface declaration limit")),
 			"expected surface declaration cap diagnostic, got: {:?}",
 			fanout_bundle.diagnostics
+		);
+	}
+
+	#[test]
+	fn root_selector_does_not_collide_with_modal_surface_and_theme_scopes_work() {
+		let css = r#"
+.root {
+  --background-primary: #112233;
+  background: #ff0000;
+  border-radius: 20px;
+}
+.theme-dark {
+  --brand-experiment: #3366ff;
+}
+.theme-light {
+  --brand-experiment: #ff6633;
+}
+.modal_abc123 {
+  border-radius: 12px;
+}
+"#;
+		let bundle = parse_css_theme(css);
+		assert_eq!(
+			bundle.overlay.effective_palette_overrides(true).chat,
+			Some(Color32::from_rgb(0x11, 0x22, 0x33)),
+			"custom properties inside .root must not be swallowed as a surface rule"
+		);
+		assert_eq!(
+			bundle.overlay.effective_palette_overrides(true).accent,
+			Some(Color32::from_rgb(0x33, 0x66, 0xff)),
+			".theme-dark scope should apply to dark palette"
+		);
+		assert_eq!(
+			bundle.overlay.effective_palette_overrides(false).accent,
+			Some(Color32::from_rgb(0xff, 0x66, 0x33)),
+			".theme-light scope should apply to light palette"
+		);
+		let modal = bundle.overlay.surface_override(SurfaceKind::Modal, true);
+		assert_eq!(
+			modal.and_then(|s| s.background),
+			None,
+			".root background must not leak into SurfaceKind::Modal"
+		);
+		assert_eq!(
+			modal.and_then(|s| s.border_radius),
+			Some(12),
+			"explicit .modal selector must still target SurfaceKind::Modal"
 		);
 	}
 }

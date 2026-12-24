@@ -1,0 +1,361 @@
+/**
+ * @name ServerColumns
+ * @description Changes the Server List to a grid-like Structure which allows any Amount of Columns
+ * @author DevilBro
+ * @version 1.0.6
+ * @authorId 278543574059057154
+ * @invite Jx3TjNS
+ * @donate https://www.paypal.me/MircoWittrien
+ * @patreon https://www.patreon.com/MircoWittrien
+ * @website https://mwittrien.github.io/
+ * @source https://github.com/mwittrien/BetterDiscordAddons/tree/master/Themes/ServerColumns/
+ * @updateUrl https://mwittrien.github.io/BetterDiscordAddons/Themes/ServerColumns/ServerColumns.theme.css
+ *
+ * @var range			columns_s			"Column Amount: [default] = 3"						[3, 1, 10, 1]
+ * @var range			guildsize_s			"Server Icon Size: [default] = 50px"					[50, 10, 200, 1]
+ * @var range			guildgap_s			"Server Icon Gap: [default] = 3px"					[3, 0, 25, 1]
+ * @var checkbox		aligndms_s			"DMs Align: should Direct Messages also get aligned in Columns"		1
+ */
+
+/* [mashcord-sync] begin inlined import: https://mwittrien.github.io/BetterDiscordAddons/Themes/ServerColumns/ServerColumns.css */
+/* [mashcord-sync] begin inlined import: https://mwittrien.github.io/BetterDiscordAddons/Themes/_res/ThemeDevBadge.css */
+.dev_e9c564.hasBadge_e9c564 {
+	overflow: visible;
+}
+.member_Iy0c7A .dev_e9c564.hasBadge_e9c564 {
+	position: relative;
+}
+.dev_e9c564::before {
+	display: none !important;
+}
+.dev_e9c564.hasBadge_e9c564 .mask_XpIUHy {
+	-webkit-mask: url('data:image/svg+xml; utf8, <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><path fill="white" d="m 0,0 v 0.588 c 0.04285503,0.002169 0.08764096,-2.7964e-4 0.127,0 0.1310673,9.3123e-4 0.16260999,0.0186869 0.163,0.15 2.5938e-4,0.0873322 0,0.262 0,0.262 H 1 V 0 Z"/></svg>') center/cover no-repeat;
+}
+.avatar_2i8Bfm.dev_e9c564.hasBadge_e9c564 > img {
+	-webkit-mask: url('data:image/svg+xml; utf8, <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><path fill="white" d="M 0 0 L 0 0.67578125 C 0.049283231 0.67827525 0.10122152 0.67545966 0.14648438 0.67578125 C 0.29721162 0.67685225 0.33353587 0.69859943 0.33398438 0.84960938 C 0.33413352 0.89982534 0.33402166 0.93722907 0.33398438 1 L 1 1 L 1 0 L 0 0 z"/></svg>') center/cover no-repeat;
+}
+.dev_e9c564.hasBadge_e9c564 .avatarDecoration_2i8Bfm,
+.dev_e9c564.hasBadge_e9c564 .avatarDecoration_XpIUHy {
+	-webkit-mask: url('data:image/svg+xml; utf8, <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><path fill="white" d="M 0 0 L 0 0.63578125 C 0.049283231 0.63827525 0.10122152 0.63545966 0.14648438 0.63578125 C 0.29721162 0.63685225 0.33353587 0.68859943 0.33398438 0.84960938 C 0.33413352 0.89982534 0.33402166 0.93722907 0.33398438 1 L 1 1 L 1 0 L 0 0 z"/></svg>') center/cover no-repeat;
+}
+.dev_e9c564.hasBadge_e9c564 .avatarDecoration_2i8Bfm {
+	top: 0;
+	left: 0;
+}
+.dev_e9c564.hasBadge_e9c564 .badge_e9c564 {
+	-webkit-mask: url('data:image/svg+xml; utf8, <svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M 4.5 0 C 3.672043 0 3 0.67204269 3 1.5 L 3 4.4160156 L 21 4.4160156 L 21 1.5 C 21 0.67204269 20.328003 0 19.5 0 L 4.5 0 z M 3 7.8027344 L 3 22.5 C 3 23.105995 3.3662743 23.655743 3.9257812 23.886719 C 4.1117802 23.963224 4.306496 24 4.5 24 C 4.889979 24 5.2740679 23.847026 5.5605469 23.560547 L 12 17.121094 L 18.439453 23.560547 C 18.725933 23.847026 19.11002 24 19.5 24 C 19.693503 24 19.887777 23.963177 20.072266 23.886719 C 20.633283 23.655743 21 23.105995 21 22.5 L 21 7.8027344 L 3 7.8027344 z"/></svg>') center/cover no-repeat !important;
+	background: var(--bdfdb-blurple, hsl(235, calc(var(--saturation-factor, 1)*85.6%), 64.7%)) !important;
+	position: absolute !important;
+	width: 30% !important;
+	height: 30% !important;
+	top: 74% !important;
+	left: 1.5% !important;
+}
+.dev_e9c564.hasBadge_e9c564 .mask_XpIUHy[width="32"][height="32"] ~ .badge_e9c564 {
+	margin-top: -8% !important;
+	margin-left: -6% !important;
+}
+.selected_J1Adu_ .dev_e9c564.hasBadge_e9c564 .badge_e9c564 {
+	filter: brightness(80%) !important;
+}
+
+/* [mashcord-sync] end inlined import: https://mwittrien.github.io/BetterDiscordAddons/Themes/_res/ThemeDevBadge.css */
+
+:root {
+	--columns: 		3;
+	--guildsize: 		50;
+	--guildgap: 		3;
+	--badgescale: 		1;
+	--aligndms: 		1;
+
+	--columns_v: 		var(--columns_s, var(--columns));
+	--guildsize_v: 		var(--guildsize_s, var(--guildsize));
+	--guildgap_v: 		var(--guildgap_s, var(--guildgap));
+	--badgescale_v: 	var(--badgescale_s, var(--badgescale));
+	--aligndms_v: 		var(--aligndms_s, var(--aligndms));
+}
+.visual-refresh .wrapper_5dqHTG .listItem_rwEpIL {
+	--guildgap_v: 		0;
+}
+.wrapper_5dqHTG #sort-button,
+.wrapper_5dqHTG .friendsOnlineWrap_aa9717,
+.wrapper_5dqHTG .serverCountWrap_1dcf05,
+.wrapper_5dqHTG .frame_aa90f4 {
+	--guildgap_v: 		var(--guildgap_s, var(--guildgap));
+}
+
+.titleBar_gnMEnp.typeMacOS_gnMEnp,
+.titleBar_gnMEnp.typeMacOS_gnMEnp .macButtons_gnMEnp,
+.wrapper_5dqHTG,
+.wrapper_5dqHTG .unreadMentionsIndicatorTop_5dqHTG,
+.wrapper_5dqHTG .unreadMentionsIndicatorBottom_5dqHTG {
+	width: calc(1px * (var(--guildsize_v) * var(--columns_v) + 20 * (var(--guildsize_v)/50) + 14 * (var(--guildsize_v)/50) * (var(--columns_v) - 1))) !important;
+}
+.wrapper_5dqHTG .scroller_5dqHTG > .stack_TWWX0S {
+	min-width: calc(1px * ((var(--guildsize_v) + 12 * var(--guildsize_v)/50)) * var(--columns_v)) !important;
+}
+.titleBar_gnMEnp.typeMacOS_gnMEnp .macButtons_gnMEnp {
+	padding-right: calc(1px * ((var(--guildsize_v) + 12 * var(--guildsize_v)/50) * var(--columns) - 50)) !important;
+}
+body.folderContentIsOpen_ac0584 .titleBar_gnMEnp.typeMacOS_gnMEnp,
+body.folderContentIsOpen_ac0584 .titleBar_gnMEnp.typeMacOS_gnMEnp .macButtons_gnMEnp {
+	width: calc(2px * ((var(--guildsize_v) + 12 * var(--guildsize_v)/50) * var(--columns_v) + 35 - 25)) !important;
+}
+body.folderContentIsOpen_ac0584 .titleBar_gnMEnp.typeMacOS_gnMEnp .macButtons_gnMEnp {
+	padding-right: calc(1px * ((var(--guildsize_v) + 12 * var(--guildsize_v)/50) * var(--columns_v) * 2 - 40)) !important;
+}
+.titleBar_gnMEnp.typeMacOS_gnMEnp.typeMacOSWithFrame_gnMEnp .macButtons_gnMEnp {
+	margin-top: 0 !important;
+	margin-right: 0 !important;
+}
+.wrapper_5dqHTG,
+.wrapper_5dqHTG .tree_5dqHTG {
+	padding: 0 !important;
+	border: 0 !important;
+}
+.wrapper_5dqHTG.hidden_5dqHTG,
+.wrapper_5dqHTG[style*="width: 0px"] {
+	width: 0 !important;
+}
+.wrapper_5dqHTG .scroller_5dqHTG {
+	padding: 0 0 0 calc(10px * var(--guildsize_v)/50) !important;
+	border: 0 !important;
+}
+.wrapper_5dqHTG .scroller_5dqHTG.none_tqapBM::-webkit-scrollbar {
+	width: 0 !important;
+}
+.wrapper_5dqHTG .scroller_5dqHTG,
+.wrapper_5dqHTG .scroller_5dqHTG > [role="tree"],
+.wrapper_5dqHTG .scroller_5dqHTG > .stack_TWWX0S,
+.wrapper_5dqHTG .listItem_rwEpIL + div[aria-label]:not([class]) {
+	margin: 0 !important;
+	display: flex !important;
+	flex-flow: row wrap !important;
+	align-content: flex-start !important;
+	gap: unset !important;
+}
+.wrapper_5dqHTG .scroller_5dqHTG > .stack_TWWX0S,
+.wrapper_5dqHTG .listItem_rwEpIL + div[aria-label]:not([class]) {
+	gap: unset !important;
+	padding: unset !important;
+}
+.wrapper_5dqHTG .listItem_rwEpIL {
+	margin: calc(1.5px* var(--guildgap_v)) calc(1px*(12* var(--guildsize_v) / 50)) calc(1.5px* var(--guildgap_v)) 0 !important;
+}
+.wrapper_5dqHTG #server-search {
+	margin: calc(1px * var(--guildgap_v)) calc(1px * (((var(--guildsize_v) + 12 * var(--guildsize_v)/50) * (var(--columns_v) - 1))/2)) !important;
+}
+.wrapper_5dqHTG #server-search .wrapper__o8_Xq {
+	display: none;
+}
+.wrapper_5dqHTG .listItem_rwEpIL:first-child .listItemWrapper_tQErD4,				/*	home		*/
+.wrapper_5dqHTG .listItem_rwEpIL:has(.favoriteIcon_850pDF),					/*	favorites	*/
+.wrapper_5dqHTG .listItem_rwEpIL .tutorialContainer_rwEpIL .listItemWrapper_tQErD4,		/*	add server	*/
+.wrapper_5dqHTG .tutorialContainer_rwEpIL + .listItem_rwEpIL {					/*	discovery	*/
+	margin: 0 calc(1px * (((var(--guildsize_v) + 12 * var(--guildsize_v)/50) * (var(--columns_v) - 1))/2)) calc(1px * var(--guildgap_v)) calc(1px * ((((var(--guildsize_v) + 12 * var(--guildsize_v)/50) * (var(--columns_v) - 1))/2))) !important;
+}
+.wrapper_5dqHTG .tutorialContainer_rwEpIL:nth-last-child(2) .listItem_rwEpIL {
+	margin-top: 8px !important;
+	margin-bottom: 8px !important;
+}
+#guild-list-unread-dms .listItemWrapper_tQErD4,
+#guild-list-unread-dms .wrapper__o8_Xq ~ span {
+	margin: 0 calc(1px * ((((var(--guildsize_v) + 12 * var(--guildsize_v)/50) * (var(--columns_v) - 1))/2) * (1 - var(--aligndms_v)))) 0 calc(1px * (((0 * var(--aligndms_v)) + ((((var(--guildsize_v) + 12 * var(--guildsize_v)/50) * (var(--columns_v) - 1))/2) * (1 - var(--aligndms_v)))))) !important;
+}
+.wrapper_5dqHTG .blobContainer_IaPwK5,
+.wrapper_5dqHTG .guildsError_cxjWKs {
+	margin: 0 !important;
+}
+.wrapper_5dqHTG .listItem_rwEpIL {
+	width: auto !important;
+}
+.wrapper_5dqHTG .placeholderMask_OkKLIP,
+.wrapper_5dqHTG .svg_hqZPsU,
+.wrapper_5dqHTG .wrapper_hqZPsU {
+	width: calc(1px * var(--guildsize_v)) !important;
+	height: calc(1px * var(--guildsize_v)) !important;
+}
+.wrapper_5dqHTG .wrapper_hqZPsU .svg_hqZPsU {
+	inset-inline-start: 0 !important;
+	top: 0 !important;
+	left: 0 !important;
+}
+.wrapper_5dqHTG .wrapper_hqZPsU .svg_hqZPsU .svg_hqZPsU {
+	inset-inline-start: -4px !important;
+	top: -4px !important;
+	width: calc(1px * var(--guildsize_v) * (48/var(--guildsize_v))) !important;
+	height: calc(1px * var(--guildsize_v) * (48/var(--guildsize_v))) !important;
+}
+.wrapper_5dqHTG .scroller_5dqHTG > div[style*="height"].pinned_c32045,
+.wrapper_5dqHTG .scroller_5dqHTG > div[style*="height"]:not([class]),
+.wrapper_5dqHTG .scroller_5dqHTG > .stack_TWWX0S > div[style*="height"].pinned_c32045,
+.wrapper_5dqHTG .scroller_5dqHTG > .stack_TWWX0S > div[style*="height"]:not([class]) {
+	height: calc(1px * var(--guildsize_v) * (54/50)) !important;
+}
+.wrapper_5dqHTG .upperBadge_hqZPsU .base_lMvXrQ {
+	transform: translate(calc(3px * ((38 - var(--guildsize_v))/10)), calc(-3px * ((38 - var(--guildsize_v))/10))) scale(calc(var(--guildsize_v)/50 * var(--badgescale_v))) !important;
+}
+.wrapper_5dqHTG .upperLeftBadge_820890 .base_lMvXrQ {
+	transform: translate(calc(-3px * ((38 - var(--guildsize_v))/10)), calc(-3px * ((38 - var(--guildsize_v))/10))) scale(calc(var(--guildsize_v)/50 * var(--badgescale_v))) !important;
+}
+.wrapper_5dqHTG .lowerBadge_hqZPsU .base_lMvXrQ {
+	transform: translate(calc(3px * ((38 - var(--guildsize_v))/10)), calc(3px * ((38 - var(--guildsize_v))/10))) scale(calc(var(--guildsize_v)/50 * var(--badgescale_v))) !important;
+}
+.wrapper_5dqHTG .lowerLeftBadge_820890 .base_lMvXrQ {
+	transform: translate(calc(-3px * ((38 - var(--guildsize_v))/10)), calc(3px * ((38 - var(--guildsize_v))/10))) scale(calc(var(--guildsize_v)/50 * var(--badgescale_v))) !important;
+}
+.wrapper_5dqHTG .wrapper__o8_Xq {								/* 	guild/button	*/
+	top: calc(-5px * var(--guildsize_v)/50) !important;
+	left: calc(-10px * var(--guildsize_v)/50) !important;
+	height: calc(1px * (var(--guildsize_v) + 10 * var(--guildsize_v)/50)) !important;
+	transform: scale(calc(var(--guildsize_v)/50)) !important;
+	transform-origin: 0 50% !important;
+}
+.wrapper_5dqHTG .tutorialContainer_1IyMuq .wrapper__o8_Xq {					/*	home		*/ 
+	left: calc(1px * ((((var(--guildsize_v) + 6 * var(--guildsize_v)/50) * (var(--columns_v) - 1))/2) - 4)) !important;
+}
+.wrapper_5dqHTG #guild-list-unread-dms .wrapper__o8_Xq {					/*	dm		*/ 
+	left: calc(1px * ((var(--aligndms_v) + ((((var(--guildsize_v) + 10 * var(--guildsize_v)/50) * (var(--columns_v) - 1))/2) * (1 - var(--aligndms_v)))) - 8)) !important;
+}
+.wrapper_5dqHTG .guildSeparator_3WHVfy {
+	width: calc(1px * ((var(--guildsize_v) + 12 * var(--guildsize_v)/50) * var(--columns_v) - (12 * var(--guildsize_v)/50))) !important;
+	margin: calc(1px * (var(--guildsize_v)/10)) 0 !important;
+	display: block !important;
+}
+.wrapper_5dqHTG .guildsError_cxjWKs {
+	width: calc(1px * var(--guildsize_v)) !important;
+	height: calc(1px * var(--guildsize_v)) !important;
+	font-size: calc(1px * (var(--guildsize_v)/4 + 7.5)) !important;
+	line-height: calc(1px * (var(--guildsize_v)/4 + 6.5)) !important;
+}
+.wrapper_5dqHTG #sort-button,
+.wrapper_5dqHTG .friendsOnlineWrap_aa9717,
+.wrapper_5dqHTG .serverCountWrap_1dcf05,
+.wrapper_5dqHTG .frame_aa90f4 {
+	width: calc(1px * ((var(--guildsize_v)*4/5) + 12 * var(--guildsize_v)/50)) !important;
+	text-align: center !important;
+	margin: calc(1px * var(--guildgap_v)) calc(1px * (((var(--guildsize_v) + 12 * var(--guildsize_v)/50) * (var(--columns_v) - 1) - ((var(--guildsize_v)*4/5) + 12 * var(--guildsize_v)/50) + var(--guildsize_v))/2)) calc(1px * var(--guildgap_v)) calc(1px * (((var(--guildsize_v) + 12 * var(--guildsize_v)/50) * (var(--columns_v) - 1) - ((var(--guildsize_v)*4/5) + 12 * var(--guildsize_v)/50) + var(--guildsize_v))/2)) !important;
+}
+.wrapper_5dqHTG #sort-button > div,
+.wrapper_5dqHTG .label_caf933,
+.wrapper_5dqHTG .frame_aa90f4 .innerFrame_aa90f4,
+.wrapper_5dqHTG .frame_aa90f4 .button_aa90f4 {
+	white-space: pre !important;
+	width: 100% !important;
+}
+.wrapper_5dqHTG .label_caf933 {
+	display: flex !important;
+	justify-content: center !important;
+	align-items: center !important;
+	height: calc(1px * ((var(--guildsize_v)/5) + 5)) !important;
+	font-size: calc(1px * ((var(--guildsize_v)/8) + 3)) !important;
+	margin: 0 !important;
+}
+.wrapper_5dqHTG #sort-button > div,
+.wrapper_5dqHTG .frame_aa90f4 .button_aa90f4 {
+	height: calc(1px * ((var(--guildsize_v)/5) + 10)) !important;
+	line-height: calc(1px * ((var(--guildsize_v)/5) + 10)) !important;
+	font-size: calc(1px * ((var(--guildsize_v)/8) + 6)) !important;
+}
+
+.wrapper_5dqHTG .folderGroup_RTMSuZ {
+	border-bottom: calc(1px * var(--guildgap_v)) solid transparent !important;
+	margin: calc(1px * var(--guildgap_v)) calc(1px * (12 * var(--guildsize_v)/50)) auto 0 !important;
+	width: calc(1px * var(--guildsize_v)) !important;
+}
+.wrapper_5dqHTG .folderGroup_RTMSuZ > .listItem_rwEpIL {
+	margin: 0 !important;
+}
+.wrapper_5dqHTG .folderGroup_RTMSuZ [role="group"] {
+	overflow: visible !important;
+	margin-left: -1px !important;
+	margin-bottom: 0 !important;
+	padding: 0 0 0 1px !important;
+	gap: unset !important;
+}
+.wrapper_5dqHTG .folderGroup_RTMSuZ:not(.isExpanded_RTMSuZ) .stack_TWWX0S {
+	display: none;
+}
+.wrapper_5dqHTG .folderGroup_RTMSuZ.isExpanded_RTMSuZ [role="group"] .listItem_rwEpIL {
+	margin-right: 0 !important;
+}
+.wrapper_5dqHTG .folderGroup_RTMSuZ.isExpanded_RTMSuZ [role="group"] .listItem_rwEpIL:last-child {
+	margin-bottom: 0 !important;
+}
+.wrapper_5dqHTG .folderGroupBackground_RTMSuZ {
+	width: calc(1px * var(--guildsize_v)) !important;
+	top: 0 !important;
+	bottom: 0 !important;
+	left: 0 !important;
+	margin-bottom: 0 !important;
+}
+.wrapper_5dqHTG .folderHeader_RTMSuZ,
+.wrapper_5dqHTG .folderButton_RTMSuZ {
+	width: calc(1px * var(--guildsize_v)) !important;
+	height: calc(1px * var(--guildsize_v)) !important;
+}
+.wrapper_5dqHTG .folderGroup_RTMSuZ .folderHeader_RTMSuZ .svg_hqZPsU svg {
+	width: 24px !important;
+	height: 24px !important;
+}
+
+/* SERVERFOLDERS */
+
+.wrapper_5dqHTG.content_ac0584 {
+	--columns_v: 		var(--SFcolumns, var(--columns));
+	--guildsize_v: 		var(--SFguildsize, var(--guildsize));
+	--guildgap_v: 		var(--SFguildgap, var(--guildgap));
+}
+.wrapper_5dqHTG.content_ac0584 .scroller_5dqHTG {
+	padding-left: 0 !important;
+}
+.wrapper_5dqHTG.content_ac0584 .folderGroup_RTMSuZ {
+	width: calc(1px * (var(--guildsize_v) * var(--columns_v) + 20 * (var(--guildsize_v)/50) + 14 * (var(--guildsize_v)/50) * (var(--columns_v) - 1))) !important;
+	margin-right: 0 !important;
+}
+.wrapper_5dqHTG.content_ac0584 .folderGroup_RTMSuZ > .listItem_rwEpIL {
+	margin: calc(1px * var(--guildgap_v)) calc(5px * var(--guildsize_v)/50) calc(1px * var(--guildgap_v)) 0 !important;
+}
+.wrapper_5dqHTG.content_ac0584 .folderHeader_RTMSuZ,
+.wrapper_5dqHTG.content_ac0584 .folderPreviewWrapper_RTMSuZ,
+.wrapper_5dqHTG.content_ac0584 .folderHeader_RTMSuZ {
+	width: calc(var(--guildsize_v) * (var(--guildbar-avatar-size, calc(1px * var(--guildsize_v)))/calc(var(--guildsize_v)))) !important;
+	height: calc(var(--guildsize_v) * (var(--guildbar-avatar-size, calc(1px * var(--guildsize_v)))/calc(var(--guildsize_v)))) !important;
+}
+.wrapper_5dqHTG.content_ac0584 .folderGroup_RTMSuZ .folderGroupBackground_RTMSuZ {
+	right: 0 !important;
+	width: calc(100% - calc(5px * var(--guildsize_v)/50)) !important;
+}
+.wrapper_5dqHTG.content_ac0584 .folderGroup_RTMSuZ [role="group"] {
+	width: auto !important;
+	margin: 0 !important;
+	padding: 0 0 0 calc(10px * var(--guildsize_v)/50) !important;
+	display: flex !important;
+	flex-flow: row wrap !important;
+	justify-content: space-between !important;
+}
+.wrapper_5dqHTG.content_ac0584 .folderGroup_RTMSuZ .folderGroupBackground_RTMSuZ ~ [role="group"] {
+	padding-bottom: calc(8px * var(--guildsize_v)/50) !important;
+}
+
+html .typingindicator-guild,
+html .typingindicator-dms,
+html .typingindicator-folder {
+	right: 3px !important;
+	top: calc(var(--guildsize_v) * 1px - 5px) !important;
+	bottom: unset !important;
+}
+
+.wrapper_5dqHTG .folderGroup_RTMSuZ [role="group"][style*="height:"] {
+	height: unset !important;
+}
+/* [mashcord-sync] end inlined import: https://mwittrien.github.io/BetterDiscordAddons/Themes/ServerColumns/ServerColumns.css */
+
+:root {
+	--columns:		3;				/* default: 3	(amount of servercolumns)						*/
+	
+	--guildsize:		50;				/* default: 50	(serversize in pixel)							*/
+	--guildgap:		3;				/* default: 3	(top/bottom gap between servers in pixel)				*/
+	
+	--aligndms:		1;				/* default: 0	(should DMs be aligned in columns: 0 = no, 1 = yes)			*/
+}

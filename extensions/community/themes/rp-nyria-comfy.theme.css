@@ -1,0 +1,69 @@
+/* [mashcord-sync] skipped untrusted remote import: https://comfy-themes.github.io/Discord/betterdiscord/main.css */
+/* [mashcord-sync] skipped untrusted remote import: https://comfy-themes.github.io/Discord/betterdiscord/no-scrollbar.css */
+/* [mashcord-sync] skipped untrusted remote import: https://comfy-themes.github.io/Discord/betterdiscord/better-spotify.css */
+/* [mashcord-sync] skipped untrusted remote import: https://comfy-themes.github.io/Discord/betterdiscord/vencord-spotify.css */
+:root {
+  --disable-animations: 2s channel-unread infinite;
+  --user-buttons-spacing: 8px;
+  --user-buttons-color: #096dc0;
+  --avatar-radius: 5px;
+  --status-radius: 3px;
+  --server-radius: 8px;
+  --colored-emoji: grayscale(0%);
+  --mention-color: #f04747;
+  --unread-color: #7289da;
+  --mention-color-bar: #c66262;
+  --mention-color-background: rgba(198, 98, 98, .12);
+  --mention-color-hover: rgba(198, 98, 98, .15);
+  --chat-buttons: #7289da;
+  --spotify-color: #1edc62;
+  --online: #43b581;
+  --iddle: #faa61a;
+  --dnd: #f04747;
+  --offline: #747f8d;
+  --streaming: #593695;
+  --playing: #7289da;
+  --listening: #1db653;
+  --role-circle: 5px;
+  --discord-logo: none;
+}
+
+.theme-dark {
+  --background-primary: #23283d;
+  --background-secondary: #1e2233;
+  --background-secondary-alt: #191f2e;
+  --background-tertiary: #101320;
+  --background-accent: #7289da;
+  --modal-background: #23283d;
+  --background-mobile-primary: #23283d;
+  --background-mobile-secondary: #1e2233;
+  --channeltextarea-background: #191f2e;
+  --background-message-hover: transparent;
+  --background-modifier-hover: rgba(0, 0, 0, .063);
+  --background-modifier-active: rgba(0, 0, 0, .1);
+  --background-modifier-selected: rgba(0, 0, 0, .12);
+  --deprecated-card-bg: rgba(18, 20, 31, .39);
+  --background-floating: #101320;
+  --deprecated-quickswitcher-input-background: #101320;
+  --elevation-low: none;
+  --scrollbar-auto-thumb: #121722;
+  --scrollbar-auto-track: #191f2e;
+  --scrollbar-thin-thumb: #141925;
+  --activity-card-background: #101320;
+  --input-background: #1e2233;
+}
+
+.theme-light {
+  --background-primary: #23283d;
+  --background-secondary: #1e2233;
+  --background-secondary-alt: #191f2e;
+  --background-tertiary: #101320;
+  --background-accent: #7289da;
+  --background-modifier-hover: #262b41;
+  --background-modifier-active: #262b41;
+  --modal-background: var(--background-primary);
+  --header-primary: #fff;
+  --header-secondary: #b1b5b9;
+  --text-normal: #8e9297;
+}
+

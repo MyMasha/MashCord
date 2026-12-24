@@ -4,7 +4,7 @@
 //! (the cool MashCord neutrals, deep black, blue-grey, or a gradient recolour). Gradient
 //! variants paint a backdrop under translucent surfaces; see [`paint_backdrop`].
 use egui::{Color32, FontFamily, FontId, RichText, Stroke, epaint::FontColorTransferFunction};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// Tooltip text that is only formatted while the tooltip is actually shown.
 ///
@@ -184,9 +184,31 @@ static VARIANT: AtomicU8 = AtomicU8::new(0);
 static PRIMARY_COLOR: AtomicU32 = AtomicU32::new(0);
 static UI_DENSITY: AtomicU8 = AtomicU8::new(UiDensity::Default as u8);
 static SATURATION_PERCENT: AtomicU8 = AtomicU8::new(model::power_modules::MAX_SATURATION_PERCENT);
+static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
+static ALWAYS_UNDERLINE_LINKS: AtomicBool = AtomicBool::new(false);
 static CUSTOM_GRADIENT: std::sync::OnceLock<std::sync::RwLock<CustomGradient>> =
 	std::sync::OnceLock::new();
 static CUSTOM_GRADIENT_REV: AtomicU64 = AtomicU64::new(0);
+
+/// Whether Accessibility High Contrast Mode is active globally.
+pub fn high_contrast() -> bool {
+	HIGH_CONTRAST.load(Ordering::Relaxed)
+}
+
+/// Updates Accessibility High Contrast Mode globally.
+pub fn set_high_contrast(enabled: bool) {
+	HIGH_CONTRAST.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether Accessibility Always Underline Links is active globally.
+pub fn always_underline_links() -> bool {
+	ALWAYS_UNDERLINE_LINKS.load(Ordering::Relaxed)
+}
+
+/// Updates Accessibility Always Underline Links globally.
+pub fn set_always_underline_links(enabled: bool) {
+	ALWAYS_UNDERLINE_LINKS.store(enabled, Ordering::Relaxed);
+}
 
 fn custom_gradient_lock() -> &'static std::sync::RwLock<CustomGradient> {
 	CUSTOM_GRADIENT.get_or_init(|| std::sync::RwLock::new(CustomGradient::default()))
@@ -709,6 +731,7 @@ struct PaletteCacheKey {
 	variant: Variant,
 	primary: u32,
 	saturation: u8,
+	high_contrast: bool,
 	custom_gradient_rev: u64,
 	extension_theme_rev: u64,
 	css_rev: u64,
@@ -1501,11 +1524,26 @@ pub(crate) fn apply_palette_saturation(mut palette: Palette, percent: u8) -> Pal
 	palette
 }
 
+/// Boosts text, muted, link, and border contrast when Accessibility High Contrast is enabled.
+pub(crate) fn apply_high_contrast(mut palette: Palette, dark: bool) -> Palette {
+	let strong = if dark { Color32::WHITE } else { Color32::BLACK };
+	palette.text_strong = strong;
+	palette.text = mix(palette.text, strong, 0.72);
+	palette.muted = mix(palette.muted, strong, 0.45);
+	palette.border = mix(palette.border.to_opaque(), strong, 0.55);
+	let surface = palette.chat.to_opaque();
+	palette.link = ensure_contrast(mix(palette.link, strong, 0.25), surface, strong);
+	palette.mention_text = ensure_contrast(palette.mention_text, surface, strong);
+	palette.accent_text = contrast_text(palette.accent);
+	palette
+}
+
 fn palette_cache_key(variant: Variant) -> PaletteCacheKey {
 	PaletteCacheKey {
 		variant,
 		primary: PRIMARY_COLOR.load(Ordering::Relaxed),
 		saturation: saturation_percent(),
+		high_contrast: high_contrast(),
 		custom_gradient_rev: CUSTOM_GRADIENT_REV.load(Ordering::Acquire),
 		extension_theme_rev: EXTENSION_THEME_REV.get(),
 		css_rev: crate::css_theme::active_css_revision(),
@@ -1525,7 +1563,11 @@ fn compute_resolved_colors(dark: bool, variant: Variant) -> Palette {
 		palette = customize(palette, primary_color());
 	}
 	crate::css_theme::apply_active_overlay(&mut palette, dark);
-	apply_palette_saturation(palette, saturation_percent())
+	palette = apply_palette_saturation(palette, saturation_percent());
+	if high_contrast() {
+		palette = apply_high_contrast(palette, dark);
+	}
+	palette
 }
 
 fn cached_palette(dark: bool, variant: Variant, control: bool) -> Palette {
@@ -1924,7 +1966,8 @@ pub fn apply(ctx: &egui::Context) {
 		style.visuals.window_fill = p.raised.to_opaque();
 		style.visuals.window_corner_radius = metrics.window_radius.unwrap_or(12).into();
 		style.visuals.menu_corner_radius = metrics.menu_radius.unwrap_or(12).into();
-		style.visuals.window_stroke = Stroke::new(1.0, p.border);
+		style.visuals.window_stroke =
+			Stroke::new(if high_contrast() { 1.5 } else { 1.0 }, p.border);
 		style.visuals.window_shadow = egui::epaint::Shadow {
 			offset: [0, 8],
 			blur: 24,

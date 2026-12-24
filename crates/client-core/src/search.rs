@@ -103,10 +103,14 @@ pub struct SearchView {
 	pub channel: Id,
 	/// Server-wide text searches keep their results while the selection stays in this server.
 	pub guild: Option<Id>,
+	/// True when searching across all DMs (`GET /users/@me/messages/search`).
+	pub global_dm: bool,
 	pub query: String,
 	pub before: Option<Id>,
 	/// Discord sorts the whole result set oldest first; later pages keep this order.
 	pub oldest: bool,
+	/// Sort mode (`Newest`, `Oldest`, or `Relevant`).
+	pub sort: model::SearchSort,
 	pub offset: u32,
 	/// Retained during navigation and failures without retaining previous result pages.
 	pub total: Option<u64>,
@@ -143,11 +147,75 @@ impl State {
 				.is_some_and(|c| c.supports_text() && self.can_read_history(c.id))
 	}
 	pub fn request_search(&mut self, query: String, before: Option<Id>) -> Option<Command> {
+		let sort = model::SearchSort::from_oldest(self.search_oldest);
+		self.request_search_with(query, before, sort, false)
+	}
+	pub fn request_search_sorted(
+		&mut self,
+		query: String,
+		before: Option<Id>,
+		sort: model::SearchSort,
+	) -> Option<Command> {
+		self.request_search_with(query, before, sort, false)
+	}
+	/// Searches across all DM/Group DM conversations (`GET /users/@me/messages/search`).
+	pub fn request_dm_search(&mut self, query: String, sort: model::SearchSort) -> Option<Command> {
+		if self.auth != AuthState::Authenticated
+			|| !self.gateway_connected
+			|| self.freshness == Freshness::Unavailable
+			|| !model::valid_search_query(&query)
+		{
+			return None;
+		}
+		let channel = self
+			.selected
+			.or_else(|| self.channels.first().map(|c| c.id))
+			.unwrap_or(Id(0));
+		self.search_request = self.search_request.wrapping_add(1);
+		self.archives = None;
+		let oldest = sort.is_oldest();
+		self.search = Some(SearchView {
+			pins: false,
+			channel,
+			guild: None,
+			global_dm: true,
+			query: query.clone(),
+			before: None,
+			oldest,
+			sort,
+			offset: 0,
+			total: None,
+			pin_before: None,
+			request: self.search_request,
+			loading: true,
+			error: None,
+			page: None,
+		});
+		Some(Command::Search {
+			channel,
+			guild: None,
+			global_dm: true,
+			query,
+			before: None,
+			offset: 0,
+			oldest,
+			sort,
+			request: self.search_request,
+		})
+	}
+	fn request_search_with(
+		&mut self,
+		query: String,
+		before: Option<Id>,
+		sort: model::SearchSort,
+		global_dm: bool,
+	) -> Option<Command> {
 		if !self.can_search() || !model::valid_search_query(&query) {
 			return None;
 		}
 		let channel = self.channel(self.selected?)?;
-		let (channel, guild) = (channel.id, channel.guild);
+		let (channel, guild) = (channel.id, if global_dm { None } else { channel.guild });
+		let oldest = sort.is_oldest();
 		if before.is_some()
 			&& !self.search.as_ref().is_some_and(|s| {
 				!s.pins
@@ -163,6 +231,7 @@ impl State {
 		let (retained_page, retained_total) = if before.is_none()
 			&& let Some(prev) = self.search.take()
 			&& !prev.pins
+			&& prev.global_dm == global_dm
 			&& (prev.channel == channel || (guild.is_some() && prev.guild == guild))
 		{
 			let total = (prev.query == query).then_some(prev.total).flatten();
@@ -174,9 +243,11 @@ impl State {
 			pins: false,
 			channel,
 			guild,
+			global_dm,
 			query: query.clone(),
 			before,
-			oldest: self.search_oldest,
+			oldest,
+			sort,
 			offset: 0,
 			total: retained_total,
 			pin_before: None,
@@ -188,10 +259,12 @@ impl State {
 		Some(Command::Search {
 			channel,
 			guild,
+			global_dm,
 			query,
 			before,
 			offset: 0,
-			oldest: self.search_oldest,
+			oldest,
+			sort,
 			request: self.search_request,
 		})
 	}
@@ -209,6 +282,8 @@ impl State {
 			return None;
 		}
 		let guild = view.guild;
+		let global_dm = view.global_dm;
+		let sort = view.sort;
 		self.search_request = self.search_request.wrapping_add(1);
 		self.archives = None;
 		let view = self.search.as_mut()?;
@@ -220,10 +295,12 @@ impl State {
 		Some(Command::Search {
 			channel: view.channel,
 			guild,
+			global_dm,
 			query: view.query.clone(),
 			before: view.before,
 			offset,
 			oldest: view.oldest,
+			sort,
 			request: view.request,
 		})
 	}
@@ -263,9 +340,11 @@ impl State {
 			pins: true,
 			channel,
 			guild: None,
+			global_dm: false,
 			query: String::new(),
 			before: None,
 			oldest: false,
+			sort: model::SearchSort::Newest,
 			offset: 0,
 			total: None,
 			pin_before: before,
@@ -294,11 +373,10 @@ impl State {
 			self.fail(*f);
 			return;
 		}
-		if !self.can_search()
-			|| !self
-				.search
-				.as_ref()
-				.is_some_and(|view| self.search_in_scope(view))
+		if !self
+			.search
+			.as_ref()
+			.is_some_and(|view| view.global_dm || (self.can_search() && self.search_in_scope(view)))
 		{
 			return;
 		}
@@ -310,10 +388,10 @@ impl State {
 			return;
 		};
 		view.loading = false;
-		let scope = view.guild.is_none().then_some(channel);
+		let scope = (view.guild.is_none() && !view.global_dm).then_some(channel);
 		match result {
 			Ok(Outcome::Page(page))
-				if !view.pins && page.valid(scope, view.before, view.oldest) =>
+				if !view.pins && page.valid_for_sort(scope, view.before, view.sort) =>
 			{
 				view.total = Some(page.total);
 				view.page = Some(page);
@@ -346,9 +424,10 @@ impl State {
 			Err(f) => view.error = Some(f.label()),
 		}
 	}
-	/// Server-wide results stay valid while the selection remains in the searched server.
+	/// Server-wide and global DM results stay valid across channel switches inside their scope.
 	fn search_in_scope(&self, view: &SearchView) -> bool {
-		Some(view.channel) == self.selected
+		view.global_dm
+			|| Some(view.channel) == self.selected
 			|| view.guild.is_some_and(|guild| {
 				!view.pins
 					&& self

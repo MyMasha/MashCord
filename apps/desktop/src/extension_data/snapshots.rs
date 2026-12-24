@@ -507,6 +507,7 @@ mod tests {
 					bio: "Server bio".into(),
 					pronouns: "they/them".into(),
 					joined_at: Some("2026-01-01T00:00:00Z".into()),
+					theme_colors: None,
 				}),
 				theme_colors: None,
 				clan: None,

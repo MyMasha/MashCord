@@ -36,6 +36,22 @@ pub fn icon_source(
 	}
 }
 
+/// Native file picker for a guild soundboard audio clip (MP3 or Ogg, <= 512 KiB).
+pub fn soundboard_source(
+	parent: Arc<winit::window::Window>,
+) -> impl std::future::Future<Output = Option<PathBuf>> + Send + 'static {
+	let dialog = rfd::AsyncFileDialog::new()
+		.set_parent(parent.as_ref())
+		.set_title("Choose soundboard audio")
+		.add_filter("Audio (MP3, Ogg)", &["mp3", "ogg"])
+		.pick_file();
+	async move {
+		let file = dialog.await?;
+		drop(parent);
+		Some(file.path().to_owned())
+	}
+}
+
 pub fn theme_background_source(
 	parent: Arc<winit::window::Window>,
 ) -> impl std::future::Future<Output = Option<PathBuf>> + Send + 'static {
@@ -180,6 +196,20 @@ pub fn attachment_source(
 				.map(|file| file.path().to_owned())
 				.collect(),
 		)
+	}
+}
+
+pub fn single_attachment_source(
+	parent: Arc<winit::window::Window>,
+) -> impl std::future::Future<Output = Option<Vec<PathBuf>>> + Send + 'static {
+	let dialog = rfd::AsyncFileDialog::new()
+		.set_parent(parent.as_ref())
+		.set_title("Choose attachment")
+		.pick_file();
+	async move {
+		let file = dialog.await?;
+		drop(parent);
+		Some(vec![file.path().to_owned()])
 	}
 }
 

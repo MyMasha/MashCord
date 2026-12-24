@@ -17,6 +17,7 @@ pub mod group_actions;
 pub mod guild_folders;
 pub mod invites;
 mod lossy;
+pub mod mentions_inbox;
 pub mod messaging_permissions;
 pub mod notifications;
 pub mod onboarding;
@@ -33,17 +34,20 @@ pub mod rpc;
 pub mod search;
 pub mod server_admin;
 pub mod server_audit_log;
+pub mod server_extras;
 pub mod server_integrations;
 pub mod server_invites;
 pub mod server_roles;
 pub mod server_settings;
 pub mod settings_update;
 pub mod spotify;
+pub mod stage_events;
 pub mod stickers;
 pub mod stream;
 pub mod thread_members;
 pub mod threads;
 pub mod typing;
+pub mod user_settings;
 use attachments::AttachmentList;
 use embeds::EmbedList;
 use model::{Channel, Guild, Id, Message, MessagePatch, Patch, User};
@@ -222,6 +226,10 @@ pub struct ChannelDto {
 	pub position: i32,
 	#[serde(default)]
 	pub name: Option<String>,
+	#[serde(default)]
+	pub topic: Option<String>,
+	#[serde(default)]
+	pub owner_id: Option<Id>,
 	#[serde(rename = "type")]
 	pub kind: u8,
 	/// An unreadable recipient is dropped without losing the conversation.
@@ -317,6 +325,8 @@ impl ChannelDto {
 					.collect::<Vec<_>>()
 					.join(", ")
 			}),
+			topic: self.topic.and_then(model::normalize_channel_topic),
+			owner_id: self.owner_id.filter(|id| id.0 != 0),
 			tags: forum::tags(
 				self.kind,
 				self.available_tags,
@@ -358,6 +368,10 @@ pub struct ChannelPatchDto {
 	pub id: Id,
 	#[serde(default)]
 	pub name: Patch<String>,
+	#[serde(default)]
+	pub topic: Patch<String>,
+	#[serde(default)]
+	pub owner_id: Patch<Id>,
 	#[serde(default)]
 	pub parent_id: Patch<Id>,
 	#[serde(default)]
@@ -462,6 +476,18 @@ impl ChannelPatchDto {
 			last_message: self.last_message_id,
 			id: self.id,
 			name: self.name,
+			topic: match self.topic {
+				Patch::Value(topic) => {
+					model::normalize_channel_topic(topic).map_or(Patch::Null, Patch::Value)
+				}
+				Patch::Null => Patch::Null,
+				Patch::Absent => Patch::Absent,
+			},
+			owner_id: match self.owner_id {
+				Patch::Value(id) if id.0 != 0 => Patch::Value(id),
+				Patch::Value(_) | Patch::Null => Patch::Null,
+				Patch::Absent => Patch::Absent,
+			},
 			parent_id: self.parent_id,
 			position: self.position,
 			tags: forum::patched_tags(
@@ -558,6 +584,40 @@ mod channel_tests {
 				Patch::Absent
 			);
 			assert!(decode::<ChannelDto>(br#"{"id":"3","type":0,"position":4294967296}"#).is_err());
+			let topic_channel = decode::<ChannelDto>(
+				br#"{"id":"4","guild_id":"1","type":15,"name":"help","topic":"  Read guidelines\nBe kind  "}"#,
+			)
+			.unwrap()
+			.into_model();
+			assert_eq!(
+				topic_channel.topic.as_deref(),
+				Some("Read guidelines\nBe kind")
+			);
+			assert!(topic_channel.is_forum_like());
+			assert!(topic_channel.supports_switcher());
+			assert!(!topic_channel.supports_text());
+			let blank_topic = decode::<ChannelDto>(
+				br#"{"id":"5","guild_id":"1","type":0,"name":"blank","topic":"   \n\t "}"#,
+			)
+			.unwrap()
+			.into_model();
+			assert_eq!(blank_topic.topic, None);
+			let group =
+				decode::<ChannelDto>(br#"{"id":"6","type":3,"name":"Squad","owner_id":"42"}"#)
+					.unwrap()
+					.into_model();
+			assert_eq!(group.owner_id, Some(Id(42)));
+			let topic_patch =
+				decode::<ChannelPatchDto>(br#"{"id":"4","topic":"New topic","owner_id":"9"}"#)
+					.unwrap()
+					.into_model();
+			assert_eq!(topic_patch.topic, Patch::Value("New topic".into()));
+			assert_eq!(topic_patch.owner_id, Patch::Value(Id(9)));
+			let clear_patch = decode::<ChannelPatchDto>(br#"{"id":"4","topic":"   "}"#)
+				.unwrap()
+				.into_model();
+			assert_eq!(clear_patch.topic, Patch::Null);
+			assert_eq!(clear_patch.owner_id, Patch::Absent);
 		}
 	}
 	#[test]
@@ -620,6 +680,10 @@ pub struct GuildDto {
 	pub roles: Vec<RoleDto>,
 	#[serde(default)]
 	pub voice_states: Vec<VoiceStateDto>,
+	#[serde(default)]
+	pub stage_instances: Vec<stage_events::StageInstanceWire>,
+	#[serde(default)]
+	pub guild_scheduled_events: Vec<stage_events::GuildScheduledEventWire>,
 	#[serde(default)]
 	pub members: Vec<VoiceMemberDto>,
 }
@@ -929,6 +993,8 @@ pub struct MessageDto {
 	pub embeds: EmbedList,
 	#[serde(default)]
 	pub flags: u64,
+	#[serde(default)]
+	pub tts: bool,
 	#[serde(rename = "type", default)]
 	pub kind: u8,
 }
@@ -1109,6 +1175,8 @@ impl MessageDto {
 			poll: self.poll.and_then(|poll| poll.0),
 			flags: self.flags,
 			ephemeral: self.flags & (1 << 6) != 0,
+			loading: self.flags & (1 << 7) != 0,
+			tts: self.tts,
 			extra_content: model::ExtraContent {
 				poll: has_poll,
 				sticker_items: matches!(&self.sticker_items, Patch::Value(a) if a.1),
@@ -1366,6 +1434,30 @@ mod tests {
 				decode(br#"{"id":"3","username":"Synthetic member","bot":true}"#).unwrap();
 			assert_eq!(user.into_model().account_label(), Some("BOT"));
 		}
+	}
+	#[test]
+	fn message_loading_flag_parses_bit_seven_independently_of_ephemeral() {
+		let decode_flags = |flags: u64| {
+			decode::<MessageDto>(
+				&serde_json::to_vec(&serde_json::json!({
+					"id": "100",
+					"channel_id": "20",
+					"type": 20,
+					"flags": flags,
+					"author": {"id": "3", "username": "App", "bot": true},
+					"content": ""
+				}))
+				.unwrap(),
+			)
+			.unwrap()
+			.into_model()
+		};
+		let plain = decode_flags(0);
+		assert!(!plain.loading && !plain.ephemeral);
+		let deferred = decode_flags(1 << 7);
+		assert!(deferred.loading && !deferred.ephemeral);
+		let deferred_ephemeral = decode_flags((1 << 7) | (1 << 6));
+		assert!(deferred_ephemeral.loading && deferred_ephemeral.ephemeral);
 	}
 	#[test]
 	fn message_nickname_is_bounded_and_keeps_global_identity() {
@@ -2294,6 +2386,8 @@ pub struct VoiceStateDto {
 	pub deaf: bool,
 	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub suppress: bool,
+	#[serde(default)]
+	pub request_to_speak_timestamp: Option<String>,
 	#[serde(default, deserialize_with = "lossy::null_default")]
 	pub self_video: bool,
 	#[serde(default, deserialize_with = "lossy::null_default")]
@@ -2364,4 +2458,23 @@ pub struct PassiveVoiceUpdate {
 	pub removed_voice_states: Vec<Id>,
 	#[serde(default)]
 	pub updated_members: Vec<VoiceMemberDto>,
+}
+
+#[cfg(test)]
+mod tts_tests {
+	use super::*;
+
+	#[test]
+	fn message_tts_defaults_false_and_parses_true() {
+		let plain: MessageDto = decode(
+			br#"{"id":"10","channel_id":"20","author":{"id":"1","username":"alice"},"content":"hi"}"#,
+		)
+		.unwrap();
+		assert!(!plain.into_model().tts);
+		let spoken: MessageDto = decode(
+			br#"{"id":"11","channel_id":"20","author":{"id":"1","username":"alice"},"content":"hi","tts":true}"#,
+		)
+		.unwrap();
+		assert!(spoken.into_model().tts);
+	}
 }

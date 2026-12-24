@@ -6,12 +6,17 @@ use crate::{
 use model::{
 	Id, Patch,
 	permissions::{
-		CREATE_PUBLIC_THREADS, MANAGE_CHANNELS, MANAGE_ROLES, MANAGE_THREADS, VIEW_CHANNEL,
+		CREATE_PRIVATE_THREADS, CREATE_PUBLIC_THREADS, MANAGE_CHANNELS, MANAGE_ROLES,
+		MANAGE_THREADS, SET_VOICE_CHANNEL_STATUS, VIEW_CHANNEL,
 	},
 };
 
 const MAX_CHANNEL_REFERENCE_NAMES: usize = 64;
 const MAX_CHANNEL_REFERENCE_NAME_BYTES: usize = 8 * 1024;
+/// Maximum number of voice channel statuses retained in session RAM.
+pub const MAX_VOICE_STATUSES: usize = 1024;
+/// Maximum total heap bytes retained for cached voice channel statuses.
+pub const MAX_VOICE_STATUS_CACHE_BYTES: usize = 256 * 1024;
 
 fn channel_overwrite_allows_manage_roles(
 	guild: &model::permissions::Guild,
@@ -54,23 +59,29 @@ pub struct Edit {
 	pub topic: String,
 	pub slowmode: u32,
 	pub nsfw: bool,
+	/// Loaded channel wire type (`0` text, `2` voice, `4` category, `5` announcement, `13` stage, `15` forum, `16` media); supports `0 <-> 5` conversion.
+	pub kind: Option<u8>,
+	/// Default thread auto-archive duration in minutes (`60 | 1440 | 4320 | 10080`) for text/announcement channels.
+	pub default_auto_archive_duration: Option<u32>,
 	pub overwrites: Vec<model::permissions::Overwrite>,
 	/// Forum and media channel settings; None for every other channel type.
 	pub forum: Option<Box<ForumEdit>>,
-	/// Voice channel settings (`kind == 2`); None for every other channel type.
+	/// Voice and stage channel settings (`kind == 2 | 13`); None for every other channel type.
 	pub voice: Option<Box<VoiceEdit>>,
 }
-/// Voice channel settings (`kind == 2`), loaded and saved with the rest of the channel.
+/// Voice and stage channel settings (`kind == 2 | 13`), loaded and saved with the rest of the channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VoiceEdit {
 	/// Audio bitrate in bits per second (`8_000..=384_000`).
 	pub bitrate: u32,
-	/// Maximum users allowed in the channel (`0` = unlimited, up to `99`).
+	/// Maximum users allowed in the channel (`0` = unlimited, up to `99` on voice or `10_000` on stage).
 	pub user_limit: u16,
 	/// RTC region override slug (`None` = Automatic).
 	pub rtc_region: Option<String>,
-	/// Camera video quality mode (`Auto` = 1, `Full` 720p = 2).
+	/// Camera video quality mode (`Auto` = 1, `Full` 720p = 2). Voice channels only.
 	pub video_quality_mode: model::voice_channel::VideoQualityMode,
+	/// Optional voice channel status (`PUT /channels/{id}/voice-status`, max 500 chars).
+	pub voice_status: Option<String>,
 }
 impl Default for VoiceEdit {
 	fn default() -> Self {
@@ -79,6 +90,7 @@ impl Default for VoiceEdit {
 			user_limit: 0,
 			rtc_region: None,
 			video_quality_mode: model::voice_channel::VideoQualityMode::Auto,
+			voice_status: None,
 		}
 	}
 }
@@ -86,14 +98,30 @@ impl VoiceEdit {
 	pub fn valid(&self) -> bool {
 		(model::voice_channel::MIN_BITRATE_BPS..=model::voice_channel::MAX_BITRATE_BPS)
 			.contains(&self.bitrate)
-			&& self.user_limit <= model::voice_channel::MAX_USER_LIMIT
+			&& self.user_limit <= model::voice_channel::MAX_STAGE_USER_LIMIT
 			&& self.rtc_region.as_deref().is_none_or(|region| {
 				model::voice_channel::valid_rtc_region(region)
 					&& self.rtc_region.as_ref().is_some_and(|s| s.capacity() <= 64)
-			})
+			}) && self.voice_status.as_deref().is_none_or(|status| {
+			model::voice_channel::valid_voice_status(status)
+				&& self
+					.voice_status
+					.as_ref()
+					.is_some_and(|s| s.capacity() <= 2048)
+		})
+	}
+	pub fn valid_for_kind(&self, kind: u8) -> bool {
+		self.valid()
+			&& match kind {
+				2 => self.user_limit <= model::voice_channel::MAX_USER_LIMIT,
+				13 => self.user_limit <= model::voice_channel::MAX_STAGE_USER_LIMIT,
+				_ => false,
+			}
 	}
 	pub fn bytes(&self) -> usize {
-		size_of::<Self>() + self.rtc_region.as_ref().map_or(0, String::capacity)
+		size_of::<Self>()
+			+ self.rtc_region.as_ref().map_or(0, String::capacity)
+			+ self.voice_status.as_ref().map_or(0, String::capacity)
 	}
 }
 /// Discord's forum tag name limit.
@@ -163,6 +191,12 @@ impl Edit {
 	pub fn valid(&self) -> bool {
 		self.forum.as_deref().is_none_or(ForumEdit::valid)
 			&& self.voice.as_deref().is_none_or(VoiceEdit::valid)
+			&& self
+				.kind
+				.is_none_or(|k| matches!(k, 0 | 2 | 4 | 5 | 13 | 15 | 16))
+			&& self
+				.default_auto_archive_duration
+				.is_none_or(|d| HIDE_AFTER.contains(&d))
 			&& valid_name(&self.name)
 			&& self.name.capacity() <= 400
 			&& self.topic.chars().count() <= 4096
@@ -215,7 +249,9 @@ pub enum CreateKind {
 	Text,
 	Voice,
 	Announcement,
+	Stage,
 	Forum,
+	Media,
 }
 impl CreateKind {
 	pub fn wire_kind(self) -> u8 {
@@ -223,10 +259,62 @@ impl CreateKind {
 			Self::Text => 0,
 			Self::Voice => 2,
 			Self::Announcement => 5,
+			Self::Stage => 13,
 			Self::Forum => 15,
+			Self::Media => 16,
 		}
 	}
 }
+/// Full thread metadata edit payload (`PATCH /channels/{id}`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadEdit {
+	pub name: Option<String>,
+	pub auto_archive_duration: Option<u32>,
+	pub rate_limit_per_user: Option<u32>,
+	pub applied_tags: Option<Vec<Id>>,
+	pub invitable: Option<bool>,
+	pub archived: Option<bool>,
+	pub locked: Option<bool>,
+}
+impl ThreadEdit {
+	pub fn is_empty(&self) -> bool {
+		self.name.is_none()
+			&& self.auto_archive_duration.is_none()
+			&& self.rate_limit_per_user.is_none()
+			&& self.applied_tags.is_none()
+			&& self.invitable.is_none()
+			&& self.archived.is_none()
+			&& self.locked.is_none()
+	}
+	pub fn valid(&self) -> bool {
+		!self.is_empty()
+			&& self
+				.name
+				.as_ref()
+				.is_none_or(|n| valid_name(n) && n.capacity() <= 400)
+			&& self
+				.auto_archive_duration
+				.is_none_or(|d| HIDE_AFTER.contains(&d))
+			&& self.rate_limit_per_user.is_none_or(|s| s <= 21600)
+			&& self.applied_tags.as_ref().is_none_or(|tags| {
+				tags.len() <= model::forum::MAX_APPLIED_TAGS
+					&& tags.capacity() <= model::forum::MAX_APPLIED_TAGS
+					&& tags
+						.iter()
+						.enumerate()
+						.all(|(i, id)| id.0 != 0 && !tags[..i].contains(id))
+			})
+	}
+	pub fn bytes(&self) -> usize {
+		size_of::<Self>()
+			+ self.name.as_ref().map_or(0, String::capacity)
+			+ self
+				.applied_tags
+				.as_ref()
+				.map_or(0, |t| t.capacity() * size_of::<Id>())
+	}
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
 	Reference,
@@ -239,9 +327,25 @@ pub enum Action {
 	PostPin(bool),
 	PostMute(Mute),
 	PostNotifications(u8),
+	/// Full thread edit (`PATCH /channels/{id}`).
+	EditThread(ThreadEdit),
+	/// Adds a member to a thread (`PUT /channels/{id}/thread-members/{u}`).
+	ThreadMemberAdd {
+		user: Id,
+	},
+	/// Removes a member from a thread (`DELETE /channels/{id}/thread-members/{u}`).
+	ThreadMemberRemove {
+		user: Id,
+	},
 	Edit {
 		before: Edit,
 		after: Edit,
+	},
+	/// Copies parent category `permission_overwrites` onto this channel via `PATCH /channels/{id}`.
+	SyncPermissions,
+	/// Sets or clears a voice channel's status via `PUT /channels/{id}/voice-status`.
+	SetVoiceStatus {
+		status: Option<String>,
 	},
 	Duplicate {
 		name: String,
@@ -249,11 +353,17 @@ pub enum Action {
 	Create {
 		name: String,
 		kind: CreateKind,
+		/// Optional initial overwrites for Private Channel creation (`None` inherits parent category).
+		overwrites: Option<Vec<model::permissions::Overwrite>>,
 	},
-	/// Start a thread in this channel, optionally from one of its messages.
+	/// Start a public or private thread in this channel, optionally from one of its messages.
 	CreateThread {
 		name: String,
 		message: Option<Id>,
+		private: bool,
+		invitable: bool,
+		auto_archive_duration: u32,
+		starter_content: Option<String>,
 	},
 	CreateCategory {
 		name: String,
@@ -273,6 +383,11 @@ impl Action {
 	pub fn valid(&self) -> bool {
 		match self {
 			Self::Edit { before, after } => before.valid() && after.valid(),
+			Self::SetVoiceStatus { status } => status.as_deref().is_none_or(|s| {
+				!s.trim().is_empty()
+					&& model::voice_channel::valid_voice_status(s)
+					&& status.as_ref().is_some_and(|st| st.capacity() <= 2048)
+			}),
 			Self::Move {
 				parent,
 				position,
@@ -285,12 +400,46 @@ impl Action {
 					&& shifts.capacity() <= 128
 					&& shifts.iter().all(|(id, pos)| id.0 != 0 && *pos >= 0)
 			}
-			Self::PostRename(name)
-			| Self::Duplicate { name }
-			| Self::Create { name, .. }
-			| Self::CreateCategory { name } => valid_name(name) && name.capacity() <= 400,
-			Self::CreateThread { name, message } => {
-				valid_name(name) && name.capacity() <= 400 && message.is_none_or(|id| id.0 != 0)
+			Self::Create {
+				name, overwrites, ..
+			} => {
+				valid_name(name)
+					&& name.capacity() <= 400
+					&& overwrites.as_ref().is_none_or(|rows| {
+						rows.len() <= model::permissions::MAX_OVERWRITES
+							&& rows.capacity() <= model::permissions::MAX_OVERWRITES
+							&& rows.iter().enumerate().all(|(index, row)| {
+								row.id.0 != 0
+									&& row.kind <= 1 && !rows[..index]
+									.iter()
+									.any(|other| other.id == row.id)
+							})
+					})
+			}
+			Self::PostRename(name) | Self::Duplicate { name } | Self::CreateCategory { name } => {
+				valid_name(name) && name.capacity() <= 400
+			}
+			Self::EditThread(edit) => edit.valid(),
+			Self::ThreadMemberAdd { user } | Self::ThreadMemberRemove { user } => user.0 != 0,
+			Self::CreateThread {
+				name,
+				message,
+				private,
+				auto_archive_duration,
+				starter_content,
+				..
+			} => {
+				valid_name(name)
+					&& name.capacity() <= 400
+					&& message.is_none_or(|id| id.0 != 0)
+					&& HIDE_AFTER.contains(auto_archive_duration)
+					&& !(*private && message.is_some())
+					&& starter_content.as_deref().is_none_or(|s| {
+						message.is_none()
+							&& !s.trim().is_empty()
+							&& s.chars().count() <= crate::MAX_CONTENT
+							&& s.len() <= 8192
+					})
 			}
 			Self::Mute(Mute::For(seconds)) | Self::PostMute(Mute::For(seconds)) => {
 				matches!(seconds, 900 | 3600 | 10800 | 28800 | 86400)
@@ -309,6 +458,11 @@ pub enum Outcome {
 	Channel {
 		channel: Box<model::Channel>,
 		permissions: Option<model::permissions::Channel>,
+	},
+	VoiceStatus(Option<String>),
+	ThreadMemberChanged {
+		user: Id,
+		added: bool,
 	},
 	Deleted,
 	Moved,
@@ -336,8 +490,59 @@ impl Outcome {
 							o.capacity() * size_of::<model::permissions::Overwrite>()
 						})
 			}
+			Self::VoiceStatus(status) => status.as_ref().map_or(0, String::capacity),
 			_ => 0,
 		}
+	}
+}
+
+/// Channel-scoped invite management action (`GET/POST /channels/{id}/invites`, `DELETE /invites/{code}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InviteAction {
+	Load,
+	Create(crate::server_actions::InviteOptions),
+	Revoke { code: String },
+}
+impl InviteAction {
+	pub fn is_write(&self) -> bool {
+		!matches!(self, Self::Load)
+	}
+	pub fn valid(&self) -> bool {
+		match self {
+			Self::Load => true,
+			Self::Create(options) => options.valid(),
+			Self::Revoke { code } => {
+				code.capacity() <= 100 && model::server_invites::valid_code(code)
+			}
+		}
+	}
+}
+
+/// Session-only state for the Channel Settings -> Invites tab (`GET /channels/{id}/invites`).
+#[derive(Default)]
+pub struct ChannelInvites {
+	pub guild: Option<Id>,
+	pub channel: Option<Id>,
+	pub items: Option<Vec<model::server_invites::Invite>>,
+	pub loading: bool,
+	pub saving: bool,
+	pub error: Option<&'static str>,
+	pub revision: u64,
+	pending_request: Option<u64>,
+	next_request: u64,
+}
+impl ChannelInvites {
+	fn alloc_request(&mut self) -> u64 {
+		self.next_request = self.next_request.wrapping_add(1).max(1);
+		self.next_request
+	}
+	pub(crate) fn reset(&mut self) {
+		let next = self.next_request;
+		*self = Self {
+			next_request: next,
+			revision: self.revision.wrapping_add(1),
+			..Self::default()
+		};
 	}
 }
 pub enum Event {
@@ -418,11 +623,22 @@ impl State {
 				})
 				.is_some_and(|owner| self.user.as_ref().is_some_and(|u| u.id == owner))
 	}
-	/// Whether a thread may be started in `channel`; the service stays authoritative.
+	/// Whether a public thread may be started in `channel`; the service stays authoritative.
 	pub fn can_create_thread(&self, channel: Id) -> bool {
 		self.channel(channel)
 			.is_some_and(|c| c.guild.is_some() && matches!(c.kind, 0 | 5))
 			&& self.permission(channel, VIEW_CHANNEL | CREATE_PUBLIC_THREADS) == Some(true)
+	}
+	/// Whether a private thread (`kind 12`) may be started in `channel`.
+	pub fn can_create_private_thread(&self, channel: Id) -> bool {
+		self.channel(channel)
+			.is_some_and(|c| c.guild.is_some() && c.kind == 0)
+			&& self.permission(channel, VIEW_CHANNEL | CREATE_PRIVATE_THREADS) == Some(true)
+	}
+	/// Whether the current user may add/remove other members on a thread.
+	pub fn can_manage_thread_members(&self, channel: Id) -> bool {
+		self.is_thread_channel(channel)
+			&& (self.can_manage_post(channel) || self.can_edit_post(channel))
 	}
 	pub fn can_manage_channel(&self, channel: Id) -> bool {
 		self.channel(channel)
@@ -572,31 +788,67 @@ impl State {
 		available & bits == bits
 	}
 	fn channel_edit_allowed(&self, channel: Id, before: &Edit, after: &Edit) -> bool {
+		let Some(source) = self.channel(channel) else {
+			return false;
+		};
+		let kind = source.kind;
+		let forum = matches!(kind, 15 | 16);
+		let text_or_news = matches!(kind, 0 | 5);
+		let voice_or_stage = matches!(kind, 2 | 13);
 		let overview = before.name != after.name
 			|| before.topic != after.topic
 			|| before.slowmode != after.slowmode
-			|| before.nsfw != after.nsfw;
-		if before.topic != after.topic && after.topic.chars().count() > 1024 {
-			return false;
-		}
+			|| before.nsfw != after.nsfw
+			|| before.kind != after.kind
+			|| before.default_auto_archive_duration != after.default_auto_archive_duration;
 		if overview && !self.can_manage_channel(channel) {
 			return false;
 		}
-		if (before.topic != after.topic
-			|| before.slowmode != after.slowmode
-			|| before.nsfw != after.nsfw)
-			&& !self
-				.channel(channel)
-				.is_some_and(|c| matches!(c.kind, 0 | 5))
+		if before.topic != after.topic {
+			if !matches!(kind, 0 | 5 | 13 | 15 | 16) {
+				return false;
+			}
+			let limit = if forum { 4096 } else { 1024 };
+			if after.topic.chars().count() > limit {
+				return false;
+			}
+		}
+		if (before.slowmode != after.slowmode || before.nsfw != after.nsfw)
+			&& !matches!(kind, 0 | 2 | 5 | 13 | 15 | 16)
 		{
 			return false;
 		}
-		if before.voice != after.voice
-			&& !(before.voice.is_some()
-				&& after.voice.is_some()
-				&& self.channel(channel).is_some_and(|c| c.kind == 2))
+		if before.kind != after.kind
+			&& !(text_or_news
+				&& matches!(
+					(before.kind, after.kind),
+					(Some(0), Some(5)) | (Some(5), Some(0))
+				)) {
+			return false;
+		}
+		if before.default_auto_archive_duration != after.default_auto_archive_duration
+			&& !(text_or_news
+				&& after
+					.default_auto_archive_duration
+					.is_some_and(|d| HIDE_AFTER.contains(&d)))
 		{
 			return false;
+		}
+		if before.forum != after.forum
+			&& !(before.forum.is_some() && after.forum.is_some() && forum)
+		{
+			return false;
+		}
+		if before.voice != after.voice {
+			let (Some(bv), Some(av)) = (&before.voice, &after.voice) else {
+				return false;
+			};
+			if !voice_or_stage || !av.valid_for_kind(kind) {
+				return false;
+			}
+			if kind == 13 && bv.video_quality_mode != av.video_quality_mode {
+				return false;
+			}
 		}
 		if before.overwrites != after.overwrites {
 			if !self.can_manage_channel_permissions(channel) {
@@ -619,6 +871,370 @@ impl State {
 			}
 		}
 		self.can_manage_channel(channel)
+	}
+	/// Whether the current user can sync `channel`'s overwrites with its parent category.
+	pub fn can_sync_channel_permissions(&self, channel: Id) -> bool {
+		let Some(source) = self.channel(channel) else {
+			return false;
+		};
+		let Some(guild) = source.guild else {
+			return false;
+		};
+		if source.kind == 4 {
+			return false;
+		}
+		let Some(parent_id) = source.parent_id else {
+			return false;
+		};
+		self.channel(parent_id)
+			.is_some_and(|p| p.kind == 4 && p.guild == Some(guild))
+			&& self.can_manage_channel_permissions(channel)
+	}
+	/// Compares `channel`'s permission overwrites with its parent category's overwrites, ignoring order.
+	/// Returns `None` when the channel has no category parent or either side's overwrites are unknown.
+	pub fn channel_permissions_synced(&self, channel: Id) -> Option<bool> {
+		let source = self.channel(channel)?;
+		let guild = source.guild?;
+		if source.kind == 4 {
+			return None;
+		}
+		let parent_id = source.parent_id?;
+		let parent = self
+			.channel(parent_id)
+			.filter(|p| p.kind == 4 && p.guild == Some(guild))?;
+		let child_rows = self.channel_permission_overwrites(guild, channel)?;
+		let parent_rows = self
+			.permissions
+			.channels
+			.get(&parent.id)
+			.filter(|c| c.guild == guild)
+			.and_then(|c| c.overwrites.as_deref())?;
+		if child_rows.len() != parent_rows.len() {
+			return Some(false);
+		}
+		Some(child_rows.iter().all(|row| parent_rows.contains(row)))
+	}
+	/// Convenience action to sync `channel`'s permissions with its parent category.
+	pub fn sync_channel_permissions(&mut self, channel: Id) -> Option<Command> {
+		self.request_channel_action(channel, Action::SyncPermissions)
+	}
+	/// Whether the current user can create a private channel (explicit initial `permission_overwrites`).
+	pub fn can_create_private_channel(&self, channel: Id) -> bool {
+		let Some(guild) = self.channel(channel).and_then(|c| c.guild) else {
+			return false;
+		};
+		self.can_manage_channel(channel)
+			&& (self.guild_permission(guild, MANAGE_ROLES)
+				|| self.can_manage_channel_permissions(channel))
+	}
+	/// Builds bounded initial `permission_overwrites` for a Private Channel:
+	/// denies `@everyone` `VIEW_CHANNEL`, allows each specified role/member `VIEW_CHANNEL`,
+	/// and includes the actor themselves when they are not owner/admin.
+	pub fn private_channel_overwrites(
+		&self,
+		guild: Id,
+		allowed_roles: &[Id],
+		allowed_members: &[Id],
+	) -> Vec<model::permissions::Overwrite> {
+		let mut rows = Vec::new();
+		if guild.0 == 0 {
+			return rows;
+		}
+		rows.push(model::permissions::Overwrite {
+			id: guild,
+			kind: 0,
+			allow: 0,
+			deny: VIEW_CHANNEL,
+		});
+		for &role in allowed_roles {
+			if role.0 != 0
+				&& role != guild
+				&& rows.len() < model::permissions::MAX_OVERWRITES
+				&& !rows.iter().any(|r| r.id == role)
+			{
+				rows.push(model::permissions::Overwrite {
+					id: role,
+					kind: 0,
+					allow: VIEW_CHANNEL,
+					deny: 0,
+				});
+			}
+		}
+		for &member in allowed_members {
+			if member.0 != 0
+				&& rows.len() < model::permissions::MAX_OVERWRITES
+				&& !rows.iter().any(|r| r.id == member)
+			{
+				rows.push(model::permissions::Overwrite {
+					id: member,
+					kind: 1,
+					allow: VIEW_CHANNEL,
+					deny: 0,
+				});
+			}
+		}
+		if let Some(own) = self.user.as_ref().map(|u| u.id)
+			&& !self.guild_permission(guild, model::permissions::ADMINISTRATOR)
+			&& rows.len() < model::permissions::MAX_OVERWRITES
+			&& !rows.iter().any(|r| r.id == own)
+		{
+			rows.push(model::permissions::Overwrite {
+				id: own,
+				kind: 1,
+				allow: VIEW_CHANNEL,
+				deny: 0,
+			});
+		}
+		rows
+	}
+	/// Cached voice channel status (`PUT /channels/{id}/voice-status` / `VOICE_CHANNEL_STATUS_UPDATE`).
+	pub fn voice_status(&self, channel: Id) -> Option<&str> {
+		self.voice_statuses.get(&channel).map(String::as_str)
+	}
+	pub(crate) fn apply_voice_channel_status(&mut self, channel: Id, status: Option<String>) {
+		if channel.0 == 0 {
+			return;
+		}
+		let normalized = status.and_then(|s| {
+			let trimmed = s.trim();
+			(!trimmed.is_empty() && model::voice_channel::valid_voice_status(trimmed))
+				.then(|| trimmed.to_owned())
+		});
+		match normalized {
+			Some(mut text) => {
+				text.shrink_to_fit();
+				let incoming = size_of::<Id>() + size_of::<String>() + text.capacity();
+				let mut total_bytes: usize = self
+					.voice_statuses
+					.iter()
+					.filter(|(id, _)| **id != channel)
+					.map(|(_, v)| size_of::<Id>() + size_of::<String>() + v.capacity())
+					.sum();
+				while !self.voice_statuses.contains_key(&channel)
+					&& (self.voice_statuses.len() >= MAX_VOICE_STATUSES
+						|| total_bytes + incoming > MAX_VOICE_STATUS_CACHE_BYTES)
+					&& let Some(first) = self.voice_statuses.keys().next().copied()
+				{
+					if let Some(removed) = self.voice_statuses.remove(&first) {
+						total_bytes = total_bytes.saturating_sub(
+							size_of::<Id>() + size_of::<String>() + removed.capacity(),
+						);
+					}
+				}
+				self.voice_statuses.insert(channel, text.clone());
+				if let Some((id, edit)) = &mut self.channel_actions.details
+					&& *id == channel
+					&& let Some(voice) = edit.voice.as_deref_mut()
+				{
+					voice.voice_status = Some(text);
+				}
+			}
+			None => {
+				self.voice_statuses.remove(&channel);
+				if let Some((id, edit)) = &mut self.channel_actions.details
+					&& *id == channel
+					&& let Some(voice) = edit.voice.as_deref_mut()
+				{
+					voice.voice_status = None;
+				}
+			}
+		}
+		self.invalidate_navigation();
+	}
+	/// Whether the current user can set or clear a voice channel's status.
+	pub fn can_set_voice_status(&self, channel: Id) -> bool {
+		self.channel(channel)
+			.is_some_and(|c| c.guild.is_some() && c.kind == 2)
+			&& self.can_view(channel)
+			&& (self.permission(channel, SET_VOICE_CHANNEL_STATUS) == Some(true)
+				|| self.permission(channel, MANAGE_CHANNELS) == Some(true))
+	}
+	/// Sets or clears a voice channel status via `PUT /channels/{id}/voice-status`.
+	pub fn set_voice_status(&mut self, channel: Id, status: Option<String>) -> Option<Command> {
+		let normalized = status
+			.map(|s| {
+				let mut t = s.trim().to_owned();
+				t.shrink_to_fit();
+				t
+			})
+			.filter(|s| !s.is_empty());
+		self.request_channel_action(channel, Action::SetVoiceStatus { status: normalized })
+	}
+
+	// ---- Channel Invites (GET/POST /channels/{id}/invites, DELETE /invites/{code}) ----
+
+	pub fn can_view_channel_invites(&self, channel: Id) -> bool {
+		self.channel(channel)
+			.is_some_and(|c| c.guild.is_some() && matches!(c.kind, 0 | 2 | 5 | 13 | 15 | 16))
+			&& self.can_manage_channel(channel)
+	}
+	pub fn can_create_channel_invite(&self, channel: Id) -> bool {
+		self.channel(channel)
+			.and_then(|c| c.guild)
+			.is_some_and(|guild| self.can_create_server_invite(guild, channel))
+	}
+	pub fn can_revoke_channel_invite(&self, channel: Id, code: &str) -> bool {
+		self.can_view_channel_invites(channel)
+			&& self.channel_invites.channel == Some(channel)
+			&& model::server_invites::valid_code(code)
+			&& self
+				.channel_invites
+				.items
+				.as_ref()
+				.is_some_and(|items| items.iter().any(|invite| invite.code == code))
+	}
+	pub fn load_channel_invites(&mut self, channel: Id) -> Option<Command> {
+		if self.channel_invites.loading || self.channel_invites.saving {
+			return None;
+		}
+		if !self.can_view_channel_invites(channel) {
+			self.channel_invites.error = Some("You need Manage Channel to view channel invites");
+			return None;
+		}
+		let guild = self.channel(channel)?.guild?;
+		if !self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected) {
+			self.channel_invites.error = Some("Reconnect to load channel invites");
+			return None;
+		}
+		if self.channel_invites.channel != Some(channel) {
+			self.channel_invites.reset();
+		}
+		let request = self.channel_invites.alloc_request();
+		self.channel_invites.guild = Some(guild);
+		self.channel_invites.channel = Some(channel);
+		self.channel_invites.loading = true;
+		self.channel_invites.error = None;
+		self.channel_invites.pending_request = Some(request);
+		Some(Command::ChannelInvites {
+			guild,
+			channel,
+			request,
+			action: InviteAction::Load,
+		})
+	}
+	pub fn create_channel_invite(
+		&mut self,
+		channel: Id,
+		options: crate::server_actions::InviteOptions,
+	) -> Option<Command> {
+		if self.channel_invites.loading || self.channel_invites.saving || !options.valid() {
+			return None;
+		}
+		if !self.can_create_channel_invite(channel) {
+			self.channel_invites.error = Some("You need Create Invite permission in this channel");
+			return None;
+		}
+		let guild = self.channel(channel)?.guild?;
+		if !self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected) {
+			self.channel_invites.error = Some("Reconnect to create a channel invite");
+			return None;
+		}
+		if self.channel_invites.channel != Some(channel) {
+			self.channel_invites.reset();
+		}
+		let request = self.channel_invites.alloc_request();
+		self.channel_invites.guild = Some(guild);
+		self.channel_invites.channel = Some(channel);
+		self.channel_invites.saving = true;
+		self.channel_invites.error = None;
+		self.channel_invites.pending_request = Some(request);
+		Some(Command::ChannelInvites {
+			guild,
+			channel,
+			request,
+			action: InviteAction::Create(options),
+		})
+	}
+	pub fn revoke_channel_invite(&mut self, channel: Id, mut code: String) -> Option<Command> {
+		code.shrink_to_fit();
+		if self.channel_invites.loading || self.channel_invites.saving {
+			return None;
+		}
+		if !self.can_revoke_channel_invite(channel, &code) {
+			self.channel_invites.error = Some("Invite cannot be revoked");
+			return None;
+		}
+		let guild = self.channel(channel)?.guild?;
+		if !self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected) {
+			self.channel_invites.error = Some("Reconnect to revoke a channel invite");
+			return None;
+		}
+		let request = self.channel_invites.alloc_request();
+		self.channel_invites.saving = true;
+		self.channel_invites.error = None;
+		self.channel_invites.pending_request = Some(request);
+		Some(Command::ChannelInvites {
+			guild,
+			channel,
+			request,
+			action: InviteAction::Revoke { code },
+		})
+	}
+	pub fn clear_channel_invites(&mut self) {
+		if !self.channel_invites.saving {
+			self.channel_invites.reset();
+		}
+	}
+	pub(crate) fn reject_channel_invites(&mut self, request: u64) {
+		if self.channel_invites.pending_request == Some(request) {
+			self.channel_invites.pending_request = None;
+			self.channel_invites.loading = false;
+			self.channel_invites.saving = false;
+			self.channel_invites.error = Some("Channel invite request was not queued; try again");
+		}
+	}
+	pub(crate) fn cancel_channel_invites(&mut self) {
+		if self.channel_invites.pending_request.take().is_some() {
+			self.channel_invites.error = Some(if self.channel_invites.saving {
+				Failure::Ambiguous.label()
+			} else {
+				"Channel invites interrupted; reload to continue"
+			});
+			self.channel_invites.loading = false;
+			self.channel_invites.saving = false;
+		}
+	}
+	pub(crate) fn apply_channel_invites(
+		&mut self,
+		guild: Id,
+		channel: Id,
+		request: u64,
+		result: Result<Vec<model::server_invites::Invite>, Failure>,
+	) {
+		if self.channel_invites.pending_request != Some(request)
+			|| self.channel_invites.guild != Some(guild)
+			|| self.channel_invites.channel != Some(channel)
+		{
+			return;
+		}
+		self.channel_invites.pending_request = None;
+		self.channel_invites.loading = false;
+		self.channel_invites.saving = false;
+		if !self.can_view_channel_invites(channel) && !self.can_create_channel_invite(channel) {
+			self.channel_invites.reset();
+			return;
+		}
+		match result {
+			Ok(items)
+				if items.len() <= model::server_invites::MAX_ITEMS
+					&& items
+						.iter()
+						.all(|i| i.valid() && i.channel.is_none_or(|c| c == channel)) =>
+			{
+				self.channel_invites.items = Some(items);
+				self.channel_invites.error = None;
+				self.channel_invites.revision = self.channel_invites.revision.wrapping_add(1);
+			}
+			Err(failure) => {
+				self.channel_invites.error = Some(failure.label());
+				if failure.ends_session() && failure != Failure::Capacity {
+					self.fail(failure);
+				}
+			}
+			Ok(_) => {
+				self.channel_invites.error = Some("Channel invites response exceeded safe bounds");
+			}
+		}
 	}
 	pub fn channel_action_pending(&self) -> bool {
 		self.channel_actions.pending.is_some()
@@ -677,9 +1293,19 @@ impl State {
 								*archived || !p.locked || self.can_manage_post(channel)
 							})
 					}
-					Action::PostRename(_) => self.can_edit_post(channel),
-					Action::CreateThread { message, .. } => {
-						self.can_create_thread(channel)
+					Action::PostRename(_) | Action::EditThread(_) => self.can_edit_post(channel),
+					Action::ThreadMemberAdd { .. } | Action::ThreadMemberRemove { .. } => {
+						self.can_manage_thread_members(channel)
+					}
+					Action::CreateThread {
+						message, private, ..
+					} => {
+						let permitted = if *private {
+							self.can_create_private_thread(channel)
+						} else {
+							self.can_create_thread(channel)
+						};
+						permitted
 							&& message.is_none_or(|id| {
 								self.timeline.get(id).is_some_and(|m| m.channel == channel)
 							})
@@ -693,6 +1319,15 @@ impl State {
 					}
 					Action::Edit { before, after } => {
 						self.channel_edit_allowed(channel, before, after)
+					}
+					Action::SyncPermissions => self.can_sync_channel_permissions(channel),
+					Action::SetVoiceStatus { .. } => self.can_set_voice_status(channel),
+					Action::Create { overwrites, .. } => {
+						if overwrites.is_some() {
+							self.can_create_private_channel(channel)
+						} else {
+							self.can_manage_channel(channel)
+						}
 					}
 					Action::Move {
 						parent,
@@ -946,7 +1581,8 @@ impl State {
 					| Action::PostRename(_)
 					| Action::PostPin(_)
 					| Action::PostMute(_)
-					| Action::PostNotifications(_),
+					| Action::PostNotifications(_)
+					| Action::EditThread(_),
 					Outcome::Post {
 						channel: target,
 						details,
@@ -969,13 +1605,34 @@ impl State {
 							Action::PostRename(value) => target.name == *value,
 							Action::PostMute(value) => details.muted == (*value != Mute::Unmute),
 							Action::PostNotifications(value) => details.level == *value,
+							Action::EditThread(edit) => {
+								edit.name.as_deref().is_none_or(|n| target.name == n)
+									&& edit.archived.is_none_or(|v| details.archived == v)
+									&& edit.locked.is_none_or(|v| details.locked == v)
+							}
 							_ => true,
 						}
 				}
+				(
+					Action::ThreadMemberAdd { user },
+					Outcome::ThreadMemberChanged {
+						user: actual,
+						added,
+					},
+				) => actual == user && *added,
+				(
+					Action::ThreadMemberRemove { user },
+					Outcome::ThreadMemberChanged {
+						user: actual,
+						added,
+					},
+				) => actual == user && !*added,
 				(Action::Load, Outcome::Details(edit)) => edit.valid(),
-				(Action::Edit { .. }, Outcome::Channel { channel: c, .. }) => {
-					c.id == channel && c.guild == Some(guild)
-				}
+				(
+					Action::Edit { .. } | Action::SyncPermissions,
+					Outcome::Channel { channel: c, .. },
+				) => c.id == channel && c.guild == Some(guild),
+				(Action::SetVoiceStatus { status }, Outcome::VoiceStatus(saved)) => saved == status,
 				(
 					Action::Duplicate { .. }
 					| Action::Create { .. }
@@ -988,8 +1645,14 @@ impl State {
 						&& match &action {
 							Action::Create { kind, .. } => c.kind == kind.wire_kind(),
 							Action::CreateCategory { .. } => c.kind == 4,
-							Action::CreateThread { name, message } => {
+							Action::CreateThread {
+								name,
+								message,
+								private,
+								..
+							} => {
 								matches!(c.kind, 10..=12)
+									&& (!*private || c.kind == 12)
 									&& c.parent_id == Some(channel)
 									&& (c.name.trim() == name.trim()
 										|| message.is_some_and(|m| c.id == m))
@@ -1060,6 +1723,8 @@ impl State {
 							event: crate::Event::ChannelChanged(model::ChannelPatch {
 								user_limit: Patch::Absent,
 								slowmode: Patch::Absent,
+								topic: Patch::Absent,
+								owner_id: Patch::Absent,
 								nsfw: Patch::Absent,
 								id: channel,
 								name: Patch::Value(updated.name.clone()),
@@ -1123,8 +1788,15 @@ impl State {
 				}
 				"Post updated"
 			}
-			Ok(Outcome::Details(edit)) => {
+			Ok(Outcome::Details(mut edit)) => {
 				if self.can_open_channel_settings(channel) && !observed {
+					if let Some(voice) = edit.voice.as_deref_mut() {
+						if let Some(status) = &voice.voice_status {
+							self.apply_voice_channel_status(channel, Some(status.clone()));
+						} else if let Some(cached) = self.voice_status(channel) {
+							voice.voice_status = Some(cached.to_owned());
+						}
+					}
 					self.channel_actions.details = Some((channel, edit));
 				} else {
 					self.channel_actions.status = Some((
@@ -1134,6 +1806,19 @@ impl State {
 					));
 				}
 				return Ok(());
+			}
+			Ok(Outcome::VoiceStatus(status)) => {
+				if self.channel(channel).is_some() {
+					self.apply_voice_channel_status(channel, status);
+				}
+				"Voice channel status updated"
+			}
+			Ok(Outcome::ThreadMemberChanged { added, .. }) => {
+				if added {
+					"Member added to thread"
+				} else {
+					"Member removed from thread"
+				}
 			}
 			Ok(Outcome::Channel {
 				channel: updated,
@@ -1150,8 +1835,12 @@ impl State {
 				if self.guild(guild).is_some()
 					&& (if reference {
 						true
-					} else if matches!(action, Action::CreateThread { .. }) {
-						self.can_create_thread(channel)
+					} else if let Action::CreateThread { private, .. } = &action {
+						if *private {
+							self.can_create_private_thread(channel)
+						} else {
+							self.can_create_thread(channel)
+						}
 					} else if creating {
 						self.can_manage_channel(channel)
 					} else {
@@ -1195,6 +1884,17 @@ impl State {
 						});
 					}
 				}
+				if let Action::SyncPermissions = &action
+					&& let Some((id, edit)) = &mut self.channel_actions.details
+					&& *id == channel
+					&& let Some(rows) = self
+						.permissions
+						.channels
+						.get(&channel)
+						.and_then(|p| p.overwrites.clone())
+				{
+					edit.overwrites = rows;
+				}
 				if self.demo
 					&& !observed && self.can_open_channel_settings(channel)
 					&& let Action::Edit { after, .. } = &action
@@ -1203,6 +1903,8 @@ impl State {
 				}
 				if reference {
 					"Thread loaded"
+				} else if matches!(action, Action::SyncPermissions) {
+					"Permissions synced with category"
 				} else if creating {
 					"Channel created"
 				} else {
@@ -1238,6 +1940,8 @@ impl State {
 						event: crate::Event::ChannelChanged(model::ChannelPatch {
 							user_limit: Patch::Absent,
 							slowmode: Patch::Absent,
+							topic: Patch::Absent,
+							owner_id: Patch::Absent,
 							nsfw: Patch::Absent,
 							id: channel,
 							name: Patch::Absent,
@@ -1256,6 +1960,8 @@ impl State {
 							event: crate::Event::ChannelChanged(model::ChannelPatch {
 								user_limit: Patch::Absent,
 								slowmode: Patch::Absent,
+								topic: Patch::Absent,
+								owner_id: Patch::Absent,
 								nsfw: Patch::Absent,
 								id: shift_id,
 								name: Patch::Absent,
@@ -1336,6 +2042,8 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(3),
 				guild: Some(Id(2)),
@@ -1393,7 +2101,14 @@ mod tests {
 	#[test]
 	fn creation_checks_kind_name_and_permissions() {
 		{
-			for kind in [CreateKind::Text, CreateKind::Voice, CreateKind::Forum] {
+			for kind in [
+				CreateKind::Text,
+				CreateKind::Voice,
+				CreateKind::Announcement,
+				CreateKind::Stage,
+				CreateKind::Forum,
+				CreateKind::Media,
+			] {
 				for response_kind in [kind.wire_kind(), 4] {
 					let mut state = state();
 					assert!(
@@ -1403,6 +2118,7 @@ mod tests {
 								Action::Create {
 									name: " ".into(),
 									kind,
+									overwrites: None,
 								}
 							)
 							.is_none()
@@ -1410,6 +2126,7 @@ mod tests {
 					let action = Action::Create {
 						name: "new".into(),
 						kind,
+						overwrites: None,
 					};
 					let command = state.request_channel_action(Id(3), action.clone()).unwrap();
 					let mut created = state.channels[0].clone();
@@ -1562,6 +2279,8 @@ mod tests {
 		let thread = model::Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: Id(4),
 			guild: Some(Id(2)),
@@ -1657,6 +2376,8 @@ mod tests {
 				patch: model::ChannelPatch {
 					user_limit: Patch::Absent,
 					slowmode: Patch::Absent,
+					topic: Patch::Absent,
+					owner_id: Patch::Absent,
 					nsfw: Patch::Absent,
 					id: Id(4),
 					name: Patch::Value(renamed.into()),
@@ -1720,6 +2441,8 @@ mod tests {
 			event: CoreEvent::ChannelChanged(model::ChannelPatch {
 				user_limit: Patch::Absent,
 				slowmode: Patch::Absent,
+				topic: Patch::Absent,
+				owner_id: Patch::Absent,
 				nsfw: Patch::Absent,
 				id: Id(4),
 				name: Patch::Value("Later edit".into()),
@@ -1766,6 +2489,8 @@ mod tests {
 				channel: Box::new(model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(4),
 					guild: Some(Id(2)),
@@ -1806,6 +2531,8 @@ mod tests {
 				channel: Box::new(model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(4),
 					guild: Some(Id(2)),
@@ -1939,6 +2666,8 @@ mod tests {
 			state.observe_channel_action(&CoreEvent::ChannelChanged(model::ChannelPatch {
 				user_limit: Patch::Absent,
 				slowmode: Patch::Absent,
+				topic: Patch::Absent,
+				owner_id: Patch::Absent,
 				nsfw: Patch::Absent,
 				id: Id(3),
 				name: Patch::Value("renamed".into()),
@@ -2312,6 +3041,10 @@ mod tests {
 		let action = Action::CreateThread {
 			name: "User Typed Name".into(),
 			message: Some(Id(42)),
+			private: false,
+			invitable: true,
+			auto_archive_duration: 4320,
+			starter_content: None,
 		};
 		let command = state.request_channel_action(Id(3), action).unwrap();
 		let mut existing = state.channels[0].clone();
@@ -2351,6 +3084,10 @@ mod tests {
 		let action = Action::CreateThread {
 			name: "Creation Time Name".into(),
 			message: Some(Id(42)),
+			private: false,
+			invitable: true,
+			auto_archive_duration: 4320,
+			starter_content: None,
 		};
 		let command = state.request_channel_action(Id(3), action).unwrap();
 
@@ -2369,5 +3106,211 @@ mod tests {
 		);
 		assert_eq!(state.channel(Id(42)).unwrap().name, "Renamed via Gateway");
 		assert!(state.channel_action_succeeded(Id(3)));
+	}
+
+	#[test]
+	fn wave3a_channel_invites_voice_status_sync_and_private_creation() {
+		let mut state = state();
+		// Add a category (Id(4)), a voice channel (Id(5)), and a stage channel (Id(6)) under category 4.
+		state.channels.push(model::Channel {
+			id: Id(4),
+			guild: Some(Id(2)),
+			name: "Category".into(),
+			kind: 4,
+			parent_id: None,
+			position: 0,
+			recipients: vec![],
+			last_message: None,
+			icon: None,
+			message_count: None,
+			tags: None,
+			user_limit: None,
+			slowmode: 0,
+			topic: None,
+			owner_id: None,
+			nsfw: false,
+			member_list_id: None,
+		});
+		state.channels.push(model::Channel {
+			id: Id(5),
+			guild: Some(Id(2)),
+			name: "Lounge".into(),
+			kind: 2,
+			parent_id: Some(Id(4)),
+			position: 1,
+			recipients: vec![],
+			last_message: None,
+			icon: None,
+			message_count: None,
+			tags: None,
+			user_limit: None,
+			slowmode: 0,
+			topic: None,
+			owner_id: None,
+			nsfw: false,
+			member_list_id: None,
+		});
+		state.channels.push(model::Channel {
+			id: Id(6),
+			guild: Some(Id(2)),
+			name: "Town Hall".into(),
+			kind: 13,
+			parent_id: Some(Id(4)),
+			position: 2,
+			recipients: vec![],
+			last_message: None,
+			icon: None,
+			message_count: None,
+			tags: None,
+			user_limit: None,
+			slowmode: 0,
+			topic: None,
+			owner_id: None,
+			nsfw: false,
+			member_list_id: None,
+		});
+		let cat_ow = vec![model::permissions::Overwrite {
+			id: Id(2),
+			kind: 0,
+			allow: 0,
+			deny: model::permissions::SEND_MESSAGES,
+		}];
+		state.permissions.channels.insert(
+			Id(4),
+			model::permissions::Channel {
+				id: Id(4),
+				guild: Id(2),
+				overwrites: Some(cat_ow.clone()),
+			},
+		);
+		state.permissions.channels.insert(
+			Id(5),
+			model::permissions::Channel {
+				id: Id(5),
+				guild: Id(2),
+				overwrites: Some(vec![]),
+			},
+		);
+		state.permissions.clear_cache();
+
+		// 1) Sync permissions with parent category
+		assert!(state.can_sync_channel_permissions(Id(5)));
+		assert_eq!(state.channel_permissions_synced(Id(5)), Some(false));
+		let sync_cmd = state.sync_channel_permissions(Id(5)).unwrap();
+		assert!(matches!(
+			sync_cmd,
+			Command::ChannelAction {
+				channel: Id(5),
+				action: Action::SyncPermissions,
+				..
+			}
+		));
+		let vc = state.channel(Id(5)).unwrap().clone();
+		finish(
+			&mut state,
+			sync_cmd,
+			Ok(Outcome::Channel {
+				channel: Box::new(vc),
+				permissions: Some(model::permissions::Channel {
+					id: Id(5),
+					guild: Id(2),
+					overwrites: Some(cat_ow),
+				}),
+			}),
+		);
+		assert_eq!(state.channel_permissions_synced(Id(5)), Some(true));
+
+		// 2) Voice status set + gateway update + clear
+		assert!(state.can_set_voice_status(Id(5)));
+		assert!(!state.can_set_voice_status(Id(3)));
+		let status_cmd = state
+			.set_voice_status(Id(5), Some("In queue".into()))
+			.unwrap();
+		finish(
+			&mut state,
+			status_cmd,
+			Ok(Outcome::VoiceStatus(Some("In queue".into()))),
+		);
+		assert_eq!(state.voice_status(Id(5)), Some("In queue"));
+		state.apply(crate::Envelope {
+			generation: state.generation,
+			event: crate::Event::VoiceChannelStatus {
+				guild: Some(Id(2)),
+				channel: Id(5),
+				status: Some("Updated via GW".into()),
+			},
+		});
+		assert_eq!(state.voice_status(Id(5)), Some("Updated via GW"));
+
+		// 3) Private channel helper + Stage/Media creation
+		assert!(state.can_create_private_channel(Id(4)));
+		let ow = state.private_channel_overwrites(Id(2), &[Id(10)], &[Id(20)]);
+		assert!(
+			ow.iter()
+				.any(|o| o.id == Id(2) && o.kind == 0 && o.deny == model::permissions::VIEW_CHANNEL)
+		);
+		assert!(
+			ow.iter()
+				.any(|o| o.id == Id(10)
+					&& o.kind == 0 && o.allow == model::permissions::VIEW_CHANNEL)
+		);
+		assert!(
+			ow.iter()
+				.any(|o| o.id == Id(20)
+					&& o.kind == 1 && o.allow == model::permissions::VIEW_CHANNEL)
+		);
+		for kind in [CreateKind::Stage, CreateKind::Media] {
+			let cmd = state
+				.request_channel_action(
+					Id(4),
+					Action::Create {
+						name: "private-room".into(),
+						kind,
+						overwrites: Some(ow.clone()),
+					},
+				)
+				.unwrap();
+			state.command_rejected(cmd);
+		}
+
+		// 4) Channel invites load / create / revoke + command_rejected
+		assert!(state.can_view_channel_invites(Id(3)));
+		let Command::ChannelInvites {
+			guild,
+			channel,
+			request,
+			..
+		} = state.load_channel_invites(Id(3)).unwrap()
+		else {
+			panic!()
+		};
+		let inv = model::server_invites::Invite {
+			code: "chInv9".into(),
+			inviter: None,
+			channel: Some(Id(3)),
+			channel_name: Some("general".into()),
+			uses: Some(0),
+			max_uses: Some(5),
+			max_age: Some(3600),
+			created_at: None,
+			expires_at: None,
+			temporary: Some(false),
+			roles: None,
+		};
+		state.apply(crate::Envelope {
+			generation: state.generation,
+			event: crate::Event::ChannelInvites {
+				guild,
+				channel,
+				request,
+				result: Ok(vec![inv]),
+			},
+		});
+		assert_eq!(state.channel_invites.items.as_ref().unwrap().len(), 1);
+		let reject_cmd = state.revoke_channel_invite(Id(3), "chInv9".into()).unwrap();
+		assert!(state.channel_invites.saving);
+		state.command_rejected(reject_cmd);
+		assert!(!state.channel_invites.saving);
+		assert!(state.channel_invites.error.is_some());
 	}
 }

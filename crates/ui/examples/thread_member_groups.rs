@@ -162,6 +162,7 @@ fn main() {
 		bio: String::new(),
 		pronouns: String::new(),
 		joined_at: None,
+		theme_colors: None,
 	};
 	profile.roles.clear();
 	assert_eq!(state.profile_role_ids(user.id, &profile), &[Id(999)]);

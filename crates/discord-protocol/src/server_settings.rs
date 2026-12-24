@@ -13,6 +13,12 @@ pub const MAX_SETTINGS_WIRE: usize = 1024 * 1024;
 #[derive(Deserialize)]
 struct Guild {
 	id: Id,
+	#[serde(default)]
+	owner_id: Option<Id>,
+	#[serde(default)]
+	banner: Option<String>,
+	#[serde(default)]
+	splash: Option<String>,
 	system_channel_id: Option<Id>,
 	system_channel_flags: u64,
 	features: Vec<String>,
@@ -23,6 +29,16 @@ struct Guild {
 	verification_level: u8,
 	#[serde(default)]
 	explicit_content_filter: u8,
+	#[serde(default)]
+	preferred_locale: Option<String>,
+	#[serde(default)]
+	premium_progress_bar_enabled: bool,
+	#[serde(default)]
+	mfa_level: u8,
+	#[serde(default)]
+	premium_tier: u8,
+	#[serde(default)]
+	premium_subscription_count: Option<u32>,
 }
 #[derive(Deserialize)]
 struct Profile {
@@ -89,8 +105,15 @@ pub fn decode_settings(
 	}
 	let settings = Settings {
 		guild,
+		owner_id: metadata.owner_id,
 		name: profile.name,
 		icon: profile.icon_hash,
+		banner: metadata
+			.banner
+			.filter(|hash| model::valid_avatar_hash(hash)),
+		splash: metadata
+			.splash
+			.filter(|hash| model::valid_avatar_hash(hash)),
 		banner_color,
 		traits: profile
 			.traits
@@ -117,6 +140,14 @@ pub fn decode_settings(
 		afk_timeout: metadata.afk_timeout,
 		verification_level: metadata.verification_level,
 		explicit_content_filter: metadata.explicit_content_filter,
+		preferred_locale: metadata
+			.preferred_locale
+			.filter(|locale| model::user_settings::valid_locale_tag(locale))
+			.unwrap_or_else(|| "en-US".into()),
+		premium_progress_bar_enabled: metadata.premium_progress_bar_enabled,
+		mfa_level: metadata.mfa_level,
+		premium_tier: metadata.premium_tier,
+		premium_subscription_count: metadata.premium_subscription_count.unwrap_or(0),
 		features: metadata.features,
 	};
 	if !settings.valid() {
@@ -177,6 +208,29 @@ pub fn encode_edit(edit: &Edit, latest: &Settings) -> Result<(Value, Value), Dec
 	if let Some(value) = edit.explicit_content_filter {
 		guild.insert("explicit_content_filter".into(), json!(value));
 	}
+	for (field, patch) in [("banner", &edit.banner), ("splash", &edit.splash)] {
+		match patch {
+			Patch::Null => {
+				guild.insert(field.into(), Value::Null);
+			}
+			Patch::Value(uri) => {
+				if !valid_guild_image_uri(uri) {
+					return Err(DecodeError);
+				}
+				guild.insert(field.into(), json!(uri));
+			}
+			Patch::Absent => {}
+		}
+	}
+	if let Some(locale) = &edit.preferred_locale {
+		guild.insert("preferred_locale".into(), json!(locale));
+	}
+	if let Some(value) = edit.premium_progress_bar_enabled {
+		guild.insert("premium_progress_bar_enabled".into(), json!(value));
+	}
+	if let Some(owner_id) = edit.owner_id {
+		guild.insert("owner_id".into(), json!(owner_id));
+	}
 	if let Some(value) = edit.activity_feed {
 		let mut features: Vec<&str> = latest
 			.features
@@ -216,6 +270,49 @@ pub fn confirm_guild(bytes: &[u8], guild: Id) -> Result<(), DecodeError> {
 	Ok(())
 }
 
+pub fn confirm_guild_owner(bytes: &[u8], guild: Id, expected_owner: Id) -> Result<(), DecodeError> {
+	#[derive(Deserialize)]
+	struct Identity {
+		id: Id,
+		owner_id: Id,
+	}
+	let response: Identity = crate::decode(bytes)?;
+	if response.id != guild || response.owner_id != expected_owner {
+		return Err(DecodeError);
+	}
+	Ok(())
+}
+
+/// Decodes the documented `POST /guilds/{guild}/mfa` response `{"level": 0 | 1}`.
+pub fn decode_mfa_level(bytes: &[u8]) -> Result<u8, DecodeError> {
+	#[derive(Deserialize)]
+	struct MfaResponse {
+		level: u8,
+	}
+	if bytes.len() > 4096 {
+		return Err(DecodeError);
+	}
+	let response: MfaResponse = crate::decode(bytes)?;
+	if response.level > model::server_settings::MAX_MFA_LEVEL {
+		return Err(DecodeError);
+	}
+	Ok(response.level)
+}
+
+fn valid_guild_image_uri(uri: &str) -> bool {
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	if !model::valid_banner_uri(uri) {
+		return false;
+	}
+	let Some((_, encoded)) = uri.split_once(";base64,") else {
+		return false;
+	};
+	let Ok(bytes) = STANDARD.decode(encoded) else {
+		return false;
+	};
+	!bytes.is_empty() && bytes.len() <= crate::user_settings::MAX_PROFILE_BANNER_RAW_BYTES
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -253,5 +350,50 @@ mod tests {
 		assert!(!Edit::between(&plain, &draft).valid());
 		let bad_color = br##"{"id":"10","name":"Synthetic","icon_hash":null,"description":null,"brand_color_primary":"#+12345","traits":[],"online_count":1,"member_count":2}"##;
 		assert!(decode_settings(Id(10), GUILD, bad_color).is_err());
+
+		let extended = br#"{"id":"10","owner_id":"77","banner":"0123456789abcdef0123456789abcdef","splash":"fedcba9876543210fedcba9876543210","preferred_locale":"fr","premium_progress_bar_enabled":true,"mfa_level":1,"premium_tier":2,"premium_subscription_count":8,"system_channel_id":null,"system_channel_flags":0,"features":["COMMUNITY"],"default_message_notifications":1,"afk_channel_id":null,"afk_timeout":300,"verification_level":2,"explicit_content_filter":2}"#;
+		let loaded = decode_settings(Id(10), extended, PROFILE).unwrap();
+		assert_eq!(loaded.owner_id, Some(Id(77)));
+		assert_eq!(
+			loaded.banner.as_deref(),
+			Some("0123456789abcdef0123456789abcdef")
+		);
+		assert_eq!(
+			loaded.splash.as_deref(),
+			Some("fedcba9876543210fedcba9876543210")
+		);
+		assert_eq!(loaded.preferred_locale, "fr");
+		assert!(loaded.premium_progress_bar_enabled);
+		assert_eq!(loaded.mfa_level, 1);
+		assert_eq!(loaded.premium_tier, 2);
+		assert_eq!(loaded.premium_subscription_count, 8);
+
+		let edit = Edit {
+			banner: Patch::Null,
+			splash: Patch::Value(
+				crate::user_settings::banner_data_uri(b"\x89PNG\r\n\x1a\n1234", "image/png")
+					.unwrap(),
+			),
+			preferred_locale: Some("ja".into()),
+			premium_progress_bar_enabled: Some(false),
+			owner_id: Some(Id(88)),
+			..Default::default()
+		};
+		let (_, patch) = encode_edit(&edit, &loaded).unwrap();
+		assert_eq!(patch["banner"], Value::Null);
+		assert!(
+			patch["splash"]
+				.as_str()
+				.unwrap()
+				.starts_with("data:image/png;base64,")
+		);
+		assert_eq!(patch["preferred_locale"], json!("ja"));
+		assert_eq!(patch["premium_progress_bar_enabled"], json!(false));
+		assert_eq!(patch["owner_id"], json!("88"));
+
+		assert_eq!(decode_mfa_level(br#"{"level":1}"#).unwrap(), 1);
+		assert!(decode_mfa_level(br#"{"level":2}"#).is_err());
+		assert!(confirm_guild_owner(br#"{"id":"10","owner_id":"88"}"#, Id(10), Id(88)).is_ok());
+		assert!(confirm_guild_owner(br#"{"id":"10","owner_id":"77"}"#, Id(10), Id(88)).is_err());
 	}
 }

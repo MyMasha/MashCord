@@ -51,6 +51,25 @@ fn platform_token() -> &'static str {
 	}
 }
 
+/// Baseline OS version for `X-Super-Properties`, matching the host OS family.
+fn os_version() -> &'static str {
+	match std::env::consts::OS {
+		"windows" => "10.0.22631",
+		"macos" => "14.5.0",
+		_ => "6.8.0",
+	}
+}
+
+/// Architecture token in Discord's desktop client format.
+fn arch_name() -> &'static str {
+	match std::env::consts::ARCH {
+		"x86_64" => "x64",
+		"aarch64" => "arm64",
+		"x86" => "ia32",
+		other => other,
+	}
+}
+
 /// Desktop application name used in super-properties (unofficial).
 pub fn browser() -> &'static str {
 	"Discord Client"
@@ -88,7 +107,7 @@ pub fn verification_user_agent() -> String {
 #[cfg(feature = "transport")]
 mod transport;
 #[cfg(feature = "transport")]
-pub use transport::{discord_request, emulation, websocket};
+pub use transport::{discord_request, emulation, rest_header_order, websocket};
 
 /// Chromium client hints paired with the desktop transport baseline.
 pub fn client_hints() -> Option<[(&'static str, String); 3]> {
@@ -118,18 +137,22 @@ pub fn properties() -> String {
 	// literal or a validated ASCII string (see `locale`), so no escaping is required.
 	format!(
 		concat!(
-			"{{\"os\":\"{os}\",\"browser\":\"{browser}\",\"device\":\"\",\"system_locale\":\"{locale}\",",
-			"\"browser_user_agent\":\"{ua}\",\"browser_version\":\"{version}\",\"os_version\":\"\",",
-			"\"referrer\":\"\",\"referring_domain\":\"\",\"referrer_current\":\"\",\"referring_domain_current\":\"\",",
-			"\"client_version\":\"{DESKTOP_VERSION}\",\"release_channel\":\"stable\",\"client_build_number\":{build},\"client_event_source\":null}}"
+			"{{\"os\":\"{os}\",\"browser\":\"{browser}\",\"system_locale\":\"{locale}\",",
+			"\"has_client_mods\":false,",
+			"\"browser_user_agent\":\"{ua}\",\"browser_version\":\"{version}\",",
+			"\"os_version\":\"{os_version}\",\"os_arch\":\"{arch}\",\"app_arch\":\"{arch}\",",
+			"\"client_version\":\"{desktop_version}\",\"release_channel\":\"stable\",",
+			"\"client_build_number\":{build},\"client_event_source\":null}}"
 		),
 		os = os_name(),
 		locale = system_locale(),
 		browser = browser(),
 		ua = user_agent(),
 		version = browser_version(),
+		os_version = os_version(),
+		arch = arch_name(),
 		build = CLIENT_BUILD_NUMBER,
-		DESKTOP_VERSION = desktop_version(),
+		desktop_version = desktop_version(),
 	)
 }
 
@@ -150,6 +173,13 @@ pub fn set_installation_id(id: &str) -> bool {
 		*slot = Some(id.to_owned());
 	}
 	valid
+}
+
+/// Forgets the cached installation ID (for example when clearing stale device cookies).
+pub fn clear_installation_id() {
+	if let Ok(mut slot) = INSTALLATION.write() {
+		*slot = None;
+	}
 }
 
 /// `X-Super-Properties` header value: standard base64 of [`properties`].
@@ -218,5 +248,29 @@ mod tests {
 			assert_eq!(base64(b"foo"), "Zm9v");
 			assert_eq!(base64(b"foobar"), "Zm9vYmFy");
 		}
+	}
+
+	#[test]
+	fn desktop_properties_omit_web_referrer_fields_and_populate_platform_metadata() {
+		let json = properties();
+		assert!(json.contains("\"browser\":\"Discord Client\""));
+		assert!(json.contains("\"has_client_mods\":false"));
+		assert!(json.contains(&format!("\"os_version\":\"{}\"", os_version())));
+		assert!(!os_version().is_empty());
+		assert!(json.contains(&format!("\"os_arch\":\"{}\"", arch_name())));
+		assert!(json.contains(&format!("\"app_arch\":\"{}\"", arch_name())));
+		for web_only in [
+			"\"device\":",
+			"\"referrer\":",
+			"\"referring_domain\":",
+			"\"referrer_current\":",
+			"\"referring_domain_current\":",
+		] {
+			assert!(!json.contains(web_only), "unexpected field {web_only}");
+		}
+		assert!(set_installation_id("synthetic-install-id"));
+		assert_eq!(installation_id().as_deref(), Some("synthetic-install-id"));
+		clear_installation_id();
+		assert_eq!(installation_id(), None);
 	}
 }

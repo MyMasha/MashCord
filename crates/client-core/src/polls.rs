@@ -10,6 +10,7 @@ pub enum Action {
 	Vote(Vec<u32>),
 	End,
 	Read,
+	Voters { answer: u32, after: Option<Id> },
 }
 pub struct Request {
 	pub channel: Id,
@@ -25,6 +26,13 @@ pub enum Event {
 		request: u64,
 		result: Result<Box<Message>, Failure>,
 	},
+	Voters {
+		channel: Id,
+		message: Id,
+		answer: u32,
+		request: u64,
+		result: Result<Vec<model::User>, Failure>,
+	},
 	Vote {
 		channel: Id,
 		message: Id,
@@ -33,9 +41,22 @@ pub enum Event {
 		add: bool,
 	},
 }
+/// Session-only voter breakdown state for one poll answer.
+pub struct PollVoters {
+	pub channel: Id,
+	pub message: Id,
+	pub answer: u32,
+	pub users: Vec<model::User>,
+	pub loading: bool,
+	pub exhausted: bool,
+	pub error: Option<&'static str>,
+	request: u64,
+	bytes: usize,
+}
 #[derive(Default)]
 pub struct Polls {
 	pub pending: Option<(Id, Option<Id>, u64)>,
+	pub voters: Option<PollVoters>,
 	pub created: u64,
 	pub error: Option<&'static str>,
 	sequence: u64,
@@ -44,6 +65,7 @@ pub struct Polls {
 impl Polls {
 	pub fn reset(&mut self) {
 		self.pending = None;
+		self.voters = None;
 		self.error = None;
 		self.sequence = self.sequence.wrapping_add(1);
 	}
@@ -69,6 +91,70 @@ impl State {
 			&& !message.ephemeral
 			&& !self.timeline.is_deleted(message.id)
 			&& message.poll.as_ref().is_some_and(|p| !p.ended(now_ms()))
+	}
+	pub fn close_poll_voters(&mut self) {
+		self.polls.voters = None;
+	}
+	pub fn request_poll_voters(
+		&mut self,
+		message: Id,
+		answer: u32,
+		after: Option<Id>,
+	) -> Option<crate::Command> {
+		if (!self.demo
+			&& (self.auth != AuthState::Authenticated
+				|| !self.gateway_connected
+				|| self.freshness != Freshness::Fresh))
+			|| answer == 0
+		{
+			return None;
+		}
+		let channel = self.selected?;
+		if !self.can_read_history(channel) {
+			return None;
+		}
+		let source = self.timeline.get(message)?;
+		let poll = source.poll.as_ref()?;
+		if source.channel != channel || !poll.answers.iter().any(|a| a.id == answer) {
+			return None;
+		}
+		if after.is_some()
+			&& self.polls.voters.as_ref().is_some_and(|v| {
+				v.channel == channel
+					&& v.message == message
+					&& v.answer == answer
+					&& (v.loading || v.exhausted || v.users.len() >= model::polls::MAX_VOTERS)
+			}) {
+			return None;
+		}
+		self.polls.sequence = self.polls.sequence.wrapping_add(1);
+		let request = self.polls.sequence;
+		if let Some(existing) = self.polls.voters.as_mut().filter(|v| {
+			after.is_some() && v.channel == channel && v.message == message && v.answer == answer
+		}) {
+			existing.loading = true;
+			existing.error = None;
+			existing.request = request;
+		} else {
+			self.polls.voters = Some(PollVoters {
+				channel,
+				message,
+				answer,
+				users: Vec::new(),
+				loading: true,
+				exhausted: false,
+				error: None,
+				request,
+				bytes: 0,
+			});
+		}
+		Some(crate::Command::Polls(Request {
+			channel,
+			message: Some(message),
+			request,
+			nonce: String::new(),
+			action: Action::Voters { answer, after },
+		}))
 	}
 	pub fn prepare_poll(&mut self, message: Option<Id>, action: Action) -> Option<crate::Command> {
 		let channel = self.selected?;
@@ -104,7 +190,7 @@ impl State {
 						self.can_vote_poll(source)
 							&& self.user.as_ref().is_some_and(|u| u.id == source.author.id)
 					}
-					Action::Read => {
+					Action::Read | Action::Voters { .. } => {
 						self.auth == AuthState::Authenticated
 							&& self.gateway_connected
 							&& self.can_read_history(channel)
@@ -193,6 +279,59 @@ impl State {
 							},
 						);
 						self.status = self.polls.error.unwrap();
+					}
+				}
+			}
+			Event::Voters {
+				channel,
+				message,
+				answer,
+				request,
+				result,
+			} => {
+				let Some(view) = self.polls.voters.as_mut() else {
+					return Ok(());
+				};
+				if view.channel != channel
+					|| view.message != message
+					|| view.answer != answer
+					|| view.request != request
+				{
+					return Ok(());
+				}
+				view.loading = false;
+				match result {
+					Ok(users) => {
+						if users.len() > model::polls::MAX_VOTERS_PAGE
+							|| users.iter().any(|u| u.id.0 == 0)
+						{
+							view.error = Some("Poll voters response was invalid");
+							return Ok(());
+						}
+						let full_page = users.len() == model::polls::MAX_VOTERS_PAGE;
+						for user in users {
+							if view.users.len() >= model::polls::MAX_VOTERS {
+								break;
+							}
+							if !view.users.iter().any(|known| known.id == user.id) {
+								let bytes = size_of::<model::User>() + user.heap_bytes();
+								if view.bytes.saturating_add(bytes) > 256 * 1024 {
+									view.exhausted = true;
+									break;
+								}
+								view.bytes += bytes;
+								view.users.push(user);
+							}
+						}
+						view.exhausted |=
+							!full_page || view.users.len() >= model::polls::MAX_VOTERS;
+						view.error = None;
+					}
+					Err(failure) => {
+						view.error = Some(failure.label());
+						if failure.ends_session() && failure != Failure::Capacity {
+							self.fail(failure);
+						}
 					}
 				}
 			}

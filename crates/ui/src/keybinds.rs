@@ -41,7 +41,10 @@ const VOICE: &[KeybindAction] = &[
 	KeybindAction::ToggleDeafen,
 	KeybindAction::PushToTalk,
 	KeybindAction::PushToMute,
+	KeybindAction::ToggleCamera,
+	KeybindAction::ToggleVoiceInputMode,
 ];
+const STREAMING: &[KeybindAction] = &[KeybindAction::ToggleStreamerMode];
 
 pub(super) fn show(
 	ui: &mut egui::Ui,
@@ -70,6 +73,14 @@ pub(super) fn show(
 		"Text Formatting",
 		"Apply or remove formatting in the composer.",
 		FORMATTING,
+		bindings,
+		capturing,
+	);
+	section(
+		ui,
+		&crate::i18n::translate("keybinds-section-streaming"),
+		&crate::i18n::translate("keybinds-section-streaming-description"),
+		STREAMING,
 		bindings,
 		capturing,
 	);
@@ -244,7 +255,7 @@ fn capture(ui: &mut egui::Ui, bindings: &mut Keybinds, capturing: &mut Option<Ca
 			ui.ctx().request_repaint();
 		} else {
 			match target {
-				CaptureTarget::BuiltIn(action) => *bindings.chord_mut(action) = chord,
+				CaptureTarget::BuiltIn(action) => bindings.rebind(action, chord),
 				CaptureTarget::Custom(index) => {
 					if let Some(binding) = bindings.custom.get_mut(index) {
 						binding.chord = chord;
@@ -293,7 +304,7 @@ fn row(
 	ui.horizontal(|ui| {
 		ui.set_min_height(46.0);
 		ui.allocate_ui_with_layout(
-			egui::vec2((ui.available_width() - 210.0).max(0.0), 46.0),
+			egui::vec2((ui.available_width() - 260.0).max(0.0), 46.0),
 			egui::Layout::left_to_right(egui::Align::Center),
 			|ui| {
 				ui.label(action.label());
@@ -308,13 +319,24 @@ fn row(
 		);
 		ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 			if design::text_action(ui, &crate::i18n::translate("keybinds-row-reset")).clicked() {
-				*bindings.chord_mut(action) = Keybinds::default().chord(action).clone();
+				bindings.reset(action);
 				if *capturing == Some(target) {
 					*capturing = None;
 				}
 				clear_conflict_notice(ui);
 			}
-			if shortcut_button(ui, bindings.chord(action), active, blink_factor).clicked() {
+			if !bindings.is_unbound(action)
+				&& design::text_action(ui, &crate::i18n::translate("keybinds-row-unbind")).clicked()
+			{
+				bindings.unbind(action);
+				if *capturing == Some(target) {
+					*capturing = None;
+				}
+				clear_conflict_notice(ui);
+			}
+			let empty = KeyChord::new("", 0);
+			let shown = bindings.effective_chord(action).unwrap_or(&empty);
+			if shortcut_button(ui, shown, active, blink_factor).clicked() {
 				begin_capture(ui, capturing, target);
 			}
 		});
@@ -590,6 +612,11 @@ pub(crate) fn down(input: &InputState, chord: &KeyChord) -> bool {
 	held && input
 		.modifiers
 		.matches_logically(egui_modifiers(chord.modifiers))
+}
+
+/// Human-readable single-line shortcut label (e.g. `Ctrl + Shift + S`).
+pub(crate) fn format_chord(chord: &KeyChord) -> String {
+	chord_parts(chord).join(" + ")
 }
 
 fn chord_parts(chord: &KeyChord) -> Vec<String> {

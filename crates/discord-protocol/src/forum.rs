@@ -232,13 +232,28 @@ struct Metadata {
 
 impl Reply {
 	pub fn into_page(self, parent: Id, guild: Id) -> Result<Page, &'static str> {
+		self.into_page_inner(parent, guild, false)
+	}
+
+	/// Decodes a server-side forum thread search response, permitting both active and archived posts.
+	pub fn into_search_page(self, parent: Id, guild: Id) -> Result<Page, &'static str> {
+		self.into_page_inner(parent, guild, true)
+	}
+
+	fn into_page_inner(
+		self,
+		parent: Id,
+		guild: Id,
+		allow_archived: bool,
+	) -> Result<Page, &'static str> {
 		let invalid = "Invalid forum post page";
 		let mut threads = Vec::with_capacity(self.threads.len());
 		for thread in self.threads {
-			// An archived row here would duplicate the archive page and mislead the post list.
-			if thread
-				.thread_metadata
-				.is_some_and(|metadata| metadata.archived)
+			// Active forum list rejects archived rows to avoid duplicating the archive page.
+			if !allow_archived
+				&& thread
+					.thread_metadata
+					.is_some_and(|metadata| metadata.archived)
 			{
 				return Err(invalid);
 			}
@@ -378,6 +393,13 @@ mod tests {
 				.unwrap()
 				.into_page(Id(2), Id(1))
 				.is_err()
+		);
+		// Server-side forum thread search allows archived rows.
+		assert!(
+			decode(vec![thread(3, 11, true)], false)
+				.unwrap()
+				.into_search_page(Id(2), Id(1))
+				.is_ok()
 		);
 		assert!(
 			decode(Vec::<serde_json::Value>::new(), true)

@@ -8,7 +8,7 @@ use model::{Channel, Id, Shortcut};
 
 enum Intent {
 	Read,
-	Write(Action),
+	Write(Box<Action>),
 	Edit,
 	Delete,
 }
@@ -16,6 +16,12 @@ enum Intent {
 struct Editor {
 	channel: Id,
 	name: String,
+	auto_archive_duration: u32,
+	slowmode: u32,
+	applied_tags: Vec<Id>,
+	invitable: bool,
+	is_private: bool,
+	member_id: String,
 	delete: bool,
 	submitted: bool,
 }
@@ -134,7 +140,7 @@ impl PostMenu {
 				)
 				.clicked()
 				{
-					intent = Some(Intent::Write(Action::PostFollow(!followed)));
+					intent = Some(Intent::Write(Box::new(Action::PostFollow(!followed))));
 				}
 				let archived = details.is_some_and(|d| d.archived);
 				let locked = details.is_some_and(|d| d.locked);
@@ -159,7 +165,7 @@ impl PostMenu {
 					)
 					.clicked()
 				{
-					intent = Some(Intent::Write(Action::PostArchive(!archived)));
+					intent = Some(Intent::Write(Box::new(Action::PostArchive(!archived))));
 				}
 				if state.can_manage_post(post.id)
 					&& row(
@@ -182,7 +188,7 @@ impl PostMenu {
 					)
 					.clicked()
 				{
-					intent = Some(Intent::Write(Action::PostLock(!locked)));
+					intent = Some(Intent::Write(Box::new(Action::PostLock(!locked))));
 				}
 				if state.can_edit_post(post.id)
 					&& row(
@@ -214,7 +220,7 @@ impl PostMenu {
 						"post-menu-context-unmute-thread",
 					);
 					if details.is_some_and(|d| d.muted) && row(ui, &unmute, true, false).clicked() {
-						intent = Some(Intent::Write(Action::PostMute(Mute::Unmute)));
+						intent = Some(Intent::Write(Box::new(Action::PostMute(Mute::Unmute))));
 					}
 					let mute = noun_action(
 						noun,
@@ -240,7 +246,7 @@ impl PostMenu {
 							),
 						] {
 							if row(ui, label, true, false).clicked() {
-								intent = Some(Intent::Write(Action::PostMute(mute)));
+								intent = Some(Intent::Write(Box::new(Action::PostMute(mute))));
 							}
 						}
 					});
@@ -260,7 +266,9 @@ impl PostMenu {
 									)
 									.clicked()
 								{
-									intent = Some(Intent::Write(Action::PostNotifications(level)));
+									intent = Some(Intent::Write(Box::new(
+										Action::PostNotifications(level),
+									)));
 								}
 							}
 						},
@@ -295,7 +303,7 @@ impl PostMenu {
 					)
 					.clicked()
 					{
-						intent = Some(Intent::Write(Action::PostPin(!pinned)));
+						intent = Some(Intent::Write(Box::new(Action::PostPin(!pinned))));
 					}
 					if row(
 						ui,
@@ -385,6 +393,7 @@ impl PostMenu {
 					}
 				}
 				Intent::Write(action) => {
+					let action = *action;
 					let on_fail =
 						matches!(action, Action::PostMute(_) | Action::PostNotifications(_));
 					if let Some(command) = state.request_channel_action(id, action) {
@@ -402,6 +411,12 @@ impl PostMenu {
 					self.editor = Some(Editor {
 						channel: id,
 						name: post.name.chars().take(100).collect(),
+						auto_archive_duration: 4320,
+						slowmode: 0,
+						applied_tags: Vec::new(),
+						invitable: true,
+						is_private: post.kind == 12,
+						member_id: String::new(),
 						delete: matches!(intent, Intent::Delete),
 						submitted: false,
 					});
@@ -528,6 +543,133 @@ impl PostMenu {
 					if input.changed() {
 						editor.name.shrink_to_fit();
 					}
+					ui.add_space(10.0);
+					let archive_label = dialog::label(ui, "thread-create-auto-archive");
+					let archive_text = |minutes: u32| match minutes {
+						60 => crate::i18n::translate("thread-create-archive-1h"),
+						1440 => crate::i18n::translate("thread-create-archive-24h"),
+						10080 => crate::i18n::translate("thread-create-archive-1w"),
+						_ => crate::i18n::translate("thread-create-archive-3d"),
+					};
+					crate::design::Select::from_id_salt(("post-edit-archive", editor.channel))
+						.width(ui.available_width())
+						.selected_text(archive_text(editor.auto_archive_duration))
+						.show_ui(ui, |ui| {
+							for minutes in client_core::channel_actions::HIDE_AFTER {
+								ui.selectable_value(
+									&mut editor.auto_archive_duration,
+									minutes,
+									archive_text(minutes),
+								);
+							}
+						})
+						.response
+						.labelled_by(archive_label.id);
+					ui.add_space(10.0);
+					let slow_label = dialog::label(ui, "post-menu-edit-slowmode");
+					let slow_text = |secs: u32| match secs {
+						0 => crate::i18n::translate("post-menu-edit-slowmode-off"),
+						s if s < 60 => format!("{s}s"),
+						s if s < 3600 => format!("{}m", s / 60),
+						s => format!("{}h", s / 3600),
+					};
+					crate::design::Select::from_id_salt(("post-edit-slowmode", editor.channel))
+						.width(ui.available_width())
+						.selected_text(slow_text(editor.slowmode))
+						.show_ui(ui, |ui| {
+							for secs in [
+								0u32, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200,
+								21600,
+							] {
+								ui.selectable_value(&mut editor.slowmode, secs, slow_text(secs));
+							}
+						})
+						.response
+						.labelled_by(slow_label.id);
+					if editor.is_private {
+						ui.add_space(8.0);
+						ui.checkbox(
+							&mut editor.invitable,
+							crate::i18n::translate("post-menu-edit-invitable"),
+						);
+					}
+					if let Some(parent_id) = state.channel(editor.channel).and_then(|c| c.parent_id)
+						&& state.is_forum(parent_id)
+					{
+						let offered = state.forum_tags(parent_id);
+						if !offered.is_empty() {
+							ui.add_space(10.0);
+							dialog::label(ui, "post-menu-edit-applied-tags");
+							ui.horizontal_wrapped(|ui| {
+								for tag in offered {
+									let active = editor.applied_tags.contains(&tag.id);
+									if ui.selectable_label(active, &tag.name).clicked() {
+										if active {
+											editor.applied_tags.retain(|id| *id != tag.id);
+										} else if editor.applied_tags.len()
+											< model::forum::MAX_APPLIED_TAGS
+										{
+											editor.applied_tags.push(tag.id);
+										}
+									}
+								}
+							});
+						}
+					}
+					if state.can_manage_thread_members(editor.channel) {
+						ui.add_space(10.0);
+						ui.separator();
+						dialog::label(ui, "post-menu-manage-members");
+						ui.horizontal(|ui| {
+							dialog::input(
+								ui,
+								egui::TextEdit::singleline(&mut editor.member_id)
+									.desired_width(170.0)
+									.hint_text(crate::i18n::translate("post-menu-member-id-hint"))
+									.char_limit(24),
+							);
+							let parsed_user = editor
+								.member_id
+								.trim()
+								.parse::<u64>()
+								.ok()
+								.filter(|id| *id != 0)
+								.map(Id);
+							let ready = !state.channel_action_pending()
+								&& (state.demo || state.gateway_connected)
+								&& parsed_user.is_some();
+							if ui
+								.add_enabled(
+									ready,
+									egui::Button::new(crate::i18n::translate(
+										"post-menu-member-add",
+									)),
+								)
+								.clicked() && let Some(user) = parsed_user
+								&& let Some(command) = state.request_channel_action(
+									editor.channel,
+									Action::ThreadMemberAdd { user },
+								) {
+								commands.push(command);
+								editor.member_id.clear();
+							}
+							if ui
+								.add_enabled(
+									ready,
+									egui::Button::new(crate::i18n::translate(
+										"post-menu-member-remove",
+									)),
+								)
+								.clicked() && let Some(user) = parsed_user
+								&& let Some(command) = state.request_channel_action(
+									editor.channel,
+									Action::ThreadMemberRemove { user },
+								) {
+								commands.push(command);
+								editor.member_id.clear();
+							}
+						});
+					}
 				}
 				if !allowed {
 					dialog::notice(
@@ -569,7 +711,20 @@ impl PostMenu {
 							let action = if editor.delete {
 								Action::Delete
 							} else {
-								Action::PostRename(editor.name.clone())
+								let tags_opt = state
+									.channel(editor.channel)
+									.and_then(|c| c.parent_id)
+									.is_some_and(|p| state.is_forum(p))
+									.then(|| editor.applied_tags.clone());
+								Action::EditThread(client_core::channel_actions::ThreadEdit {
+									name: Some(editor.name.trim().to_owned()),
+									auto_archive_duration: Some(editor.auto_archive_duration),
+									rate_limit_per_user: Some(editor.slowmode),
+									applied_tags: tags_opt,
+									invitable: editor.is_private.then_some(editor.invitable),
+									archived: None,
+									locked: None,
+								})
 							};
 							if let Some(command) =
 								state.request_channel_action(editor.channel, action)

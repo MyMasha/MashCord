@@ -141,10 +141,22 @@ impl Pending {
 			if let Some(spotify) = &self.spotify {
 				activities.push(serde_json::json!(spotify));
 			}
-			if !self.own_presence.custom_status.is_empty() {
-				activities.push(
-					serde_json::json!({"name":"Custom Status","type":4,"state":self.own_presence.custom_status}),
-				);
+			if self.own_presence.has_custom_status() {
+				let mut custom = serde_json::json!({"name":"Custom Status","type":4});
+				if !self.own_presence.custom_status.is_empty() {
+					custom["state"] = serde_json::json!(self.own_presence.custom_status);
+				}
+				if self.own_presence.emoji_id.is_some() || self.own_presence.emoji_name.is_some() {
+					let mut emoji = serde_json::Map::new();
+					if let Some(id) = self.own_presence.emoji_id {
+						emoji.insert("id".into(), serde_json::json!(id.to_string()));
+					}
+					if let Some(name) = &self.own_presence.emoji_name {
+						emoji.insert("name".into(), serde_json::json!(name));
+					}
+					custom["emoji"] = serde_json::Value::Object(emoji);
+				}
+				activities.push(custom);
 			}
 			payload["activities"] = serde_json::json!(activities);
 			// Keep the requested game/custom presence and status inside Discord's 4-KiB event
@@ -344,6 +356,8 @@ mod tests {
 		let mut own = OwnPresence {
 			status: PresenceStatus::Idle,
 			custom_status: "Taking a break".into(),
+			emoji_id: None,
+			emoji_name: None,
 			expires_at_ms: None,
 		};
 		pending.update_presence(&own).unwrap();
@@ -419,6 +433,24 @@ mod tests {
 		let dnd = packet(pending.packet(now + Duration::from_secs(55)).unwrap());
 		assert_eq!(dnd["d"]["status"], "dnd");
 		assert_eq!(dnd["d"]["afk"], true);
+		// Emoji-only custom status emits type 4 with emoji and no empty state.
+		let emoji_only = OwnPresence {
+			status: PresenceStatus::Online,
+			custom_status: String::new(),
+			emoji_id: Some(Id(777)),
+			emoji_name: Some("sparkle".into()),
+			expires_at_ms: None,
+		};
+		pending.update_afk(false);
+		pending.update_presence(&emoji_only).unwrap();
+		let emoji_pkt = packet(pending.packet(now + Duration::from_secs(60)).unwrap());
+		assert_eq!(
+			emoji_pkt["d"]["activities"],
+			serde_json::json!([
+				{"name":"osu!","type":0,"application_id":"42","details":"Ranked match","state":"Round 2","timestamps":{"start":1_700_000_000_000_u64},"assets":{"large_image":"123"}},
+				{"name":"Custom Status","type":4,"emoji":{"id":"777","name":"sparkle"}}
+			])
+		);
 	}
 
 	#[test]

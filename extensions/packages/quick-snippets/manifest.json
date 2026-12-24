@@ -1,0 +1,41 @@
+{
+  "api_version": 1,
+  "id": "quick-snippets",
+  "name": "Quick Snippets",
+  "version": "1.0.0",
+  "author": "MashCord contributors",
+  "license": "MIT OR Apache-2.0",
+  "source": "https://github.com/MyMasha/MashCord/tree/main/extensions/packages/quick-snippets",
+  "kind": "plugin",
+  "capabilities": [
+    "composer",
+    "storage"
+  ],
+  "actions": [
+    {
+      "id": "open",
+      "label": "Manage quick snippets",
+      "surface": "panel"
+    },
+    {
+      "id": "add-snippet",
+      "label": "Save snippet",
+      "surface": "panel"
+    },
+    {
+      "id": "load-snippet",
+      "label": "Load selected snippet",
+      "surface": "panel"
+    },
+    {
+      "id": "delete-snippet",
+      "label": "Delete selected snippet",
+      "surface": "panel"
+    },
+    {
+      "id": "insert-snippet",
+      "label": "Insert snippet",
+      "surface": "composer"
+    }
+  ]
+}

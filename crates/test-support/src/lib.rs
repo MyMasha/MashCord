@@ -94,6 +94,7 @@ pub fn message(id: u64, channel: Id) -> Message {
 	}
 	Message {
 		poll: None,
+		tts: false,
 		reactions: Some(if id == 500 {
 			vec![Reaction {
 				emoji: ReactionEmoji {
@@ -146,6 +147,7 @@ pub fn message(id: u64, channel: Id) -> Message {
 		application_id: None,
 		flags: 0,
 		ephemeral: false,
+		loading: false,
 		extra_content: Default::default(),
 		embeds: demo_embeds(id),
 		attachments: if id == 500 {
@@ -355,6 +357,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					last_message: None,
 					id: Id(20),
@@ -372,6 +376,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					last_message: None,
 					id: Id(21),
@@ -389,6 +395,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					last_message: None,
 					id: Id(22),
@@ -406,6 +414,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					last_message: None,
 					id: Id(23),
@@ -423,6 +433,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(40),
 					guild: None,
@@ -449,6 +461,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(43),
 					guild: None,
@@ -475,6 +489,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(29),
 					guild: None,
@@ -504,6 +520,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					last_message: None,
 					id: Id(24),
@@ -521,6 +539,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					last_message: None,
 					id: Id(25),
@@ -538,6 +558,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(26),
 					guild: Some(Id(10)),
@@ -555,6 +577,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(27),
 					guild: Some(Id(10)),
@@ -575,6 +599,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(41),
 					guild: Some(Id(10)),
@@ -595,6 +621,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(42),
 					guild: Some(Id(10)),
@@ -615,6 +643,8 @@ pub fn demo_state() -> State {
 				Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(28),
 					guild: Some(Id(10)),
@@ -671,6 +701,9 @@ pub fn demo_state() -> State {
 				level: Some(3),
 				suppress_everyone: Some(false),
 				suppress_roles: Some(false),
+				mute_scheduled_events: None,
+				mobile_push: None,
+				notify_highlights: None,
 				hide_muted_channels: None,
 				channels: vec![(Id(21), Some(true), Some(3))],
 				channel_mute_until: vec![],
@@ -806,6 +839,8 @@ pub fn voice_demo_state() -> State {
 	state.channels.push(Channel {
 		user_limit: Some(2),
 		slowmode: 0,
+		topic: None,
+		owner_id: None,
 		nsfw: false,
 		id: Id(26),
 		guild: Some(Id(10)),
@@ -1033,6 +1068,8 @@ pub fn seed_access_marks(state: &mut State) {
 	let channel = |id, kind, parent, position, name: &str| Channel {
 		user_limit: None,
 		slowmode: 0,
+		topic: None,
+		owner_id: None,
 		nsfw: false,
 		last_message: None,
 		id: Id(id),
@@ -1112,6 +1149,9 @@ pub fn seed_access_marks(state: &mut State) {
 				level: Some(3),
 				suppress_everyone: Some(false),
 				suppress_roles: Some(false),
+				mute_scheduled_events: None,
+				mobile_push: None,
+				notify_highlights: None,
 				hide_muted_channels: None,
 				channels: vec![(Id(21), Some(true), Some(3)), (Id(25), Some(true), Some(3))],
 				channel_mute_until: vec![],
@@ -1792,6 +1832,9 @@ mod tests {
 					muted: Some(false),
 					suppress_everyone: Some(false),
 					suppress_roles: Some(false),
+					mute_scheduled_events: None,
+					mobile_push: None,
+					notify_highlights: None,
 					hide_muted_channels: None,
 					level: Some(0),
 					channels: vec![],
@@ -1911,6 +1954,9 @@ mod tests {
 			muted: Some(false),
 			suppress_everyone: Some(false),
 			suppress_roles: Some(false),
+			mute_scheduled_events: None,
+			mobile_push: None,
+			notify_highlights: None,
 			hide_muted_channels: None,
 			level: Some(1),
 			channels: vec![],
@@ -1997,6 +2043,9 @@ mod tests {
 					muted: Some(false),
 					suppress_everyone: Some(false),
 					suppress_roles: Some(false),
+					mute_scheduled_events: None,
+					mobile_push: None,
+					notify_highlights: None,
 					hide_muted_channels: None,
 					level: Some(0),
 					channels: vec![],
@@ -2027,6 +2076,9 @@ mod tests {
 					muted: Some(false),
 					suppress_everyone: Some(false),
 					suppress_roles: Some(false),
+					mute_scheduled_events: None,
+					mobile_push: None,
+					notify_highlights: None,
 					hide_muted_channels: None,
 					level: Some(0),
 					channels: vec![(channel, Some(true), Some(0))],
@@ -2051,6 +2103,9 @@ mod tests {
 					muted: Some(false),
 					suppress_everyone: Some(false),
 					suppress_roles: Some(false),
+					mute_scheduled_events: None,
+					mobile_push: None,
+					notify_highlights: None,
 					hide_muted_channels: None,
 					level: Some(0),
 					channels: vec![],
@@ -2263,6 +2318,8 @@ mod tests {
 			before,
 			offset,
 			oldest: false,
+			global_dm: false,
+			sort: model::SearchSort::Newest,
 		} = state.request_search_page(2).unwrap()
 		else {
 			panic!()

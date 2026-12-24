@@ -636,10 +636,12 @@ pub fn apply_patch(message: &mut Message, patch: &MessagePatch) {
 		Patch::Value(flags) => {
 			message.flags = flags;
 			message.ephemeral = flags & 64 != 0;
+			message.loading = flags & model::MESSAGE_LOADING != 0;
 		}
 		Patch::Null => {
 			message.flags = 0;
 			message.ephemeral = false;
+			message.loading = false;
 		}
 		Patch::Absent => {}
 	}
@@ -1365,6 +1367,8 @@ mod tests {
 			components: vec![],
 			application_id: None,
 			ephemeral: false,
+			loading: false,
+			tts: false,
 			reactions: Some(vec![]),
 			id: Id(id),
 			channel: Id(1),
@@ -1791,5 +1795,32 @@ mod tests {
 			Some("before"),
 			"Rejected patch on hydrated message must preserve original row"
 		);
+	}
+
+	#[test]
+	fn patch_updates_loading_flag_when_deferred_response_finishes() {
+		let mut msg = message(42);
+		msg.flags = model::MESSAGE_LOADING;
+		msg.loading = true;
+		let patch = MessagePatch {
+			poll: Patch::Absent,
+			flags: Patch::Value(0),
+			sticker_items: Patch::Absent,
+			components: Patch::Absent,
+			application_id: Patch::Absent,
+			extra_content: Default::default(),
+			reactions: Patch::Absent,
+			id: Id(42),
+			channel: Id(1),
+			content: Patch::Value("Finished".into()),
+			edited: Patch::Absent,
+			embeds: Patch::Absent,
+			mentions: Patch::Absent,
+			embeds_suppressed: Patch::Absent,
+			attachments: Patch::Absent,
+		};
+		apply_patch(&mut msg, &patch);
+		assert!(!msg.loading);
+		assert_eq!(msg.content, "Finished");
 	}
 }

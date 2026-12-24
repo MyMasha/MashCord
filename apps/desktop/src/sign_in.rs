@@ -15,9 +15,13 @@ impl Desktop {
 		self.group_icon.cancel();
 		self.create_server_icon.cancel();
 		self.profile_avatar.cancel();
+		self.profile_banner.cancel();
 		self.server_icon.cancel();
+		self.server_banner.cancel();
+		self.server_splash.cancel();
 		self.emoji_upload.cancel();
 		self.sticker_upload.cancel();
+		self.soundboard_upload.cancel();
 		if let Some(store) = &mut self.store {
 			store.cancel_load();
 		}
@@ -100,9 +104,13 @@ impl Desktop {
 		self.group_icon.cancel();
 		self.create_server_icon.cancel();
 		self.profile_avatar.cancel();
+		self.profile_banner.cancel();
 		self.server_icon.cancel();
+		self.server_banner.cancel();
+		self.server_splash.cancel();
 		self.emoji_upload.cancel();
 		self.sticker_upload.cancel();
+		self.soundboard_upload.cancel();
 		self.notifications.clear();
 		self.uploads.cancel();
 		self.uploads.forget_parked();
@@ -797,31 +805,51 @@ impl Desktop {
 		ui.add_space(4.0);
 		let now = ui.input(|i| i.time);
 		let copied = self.sign_in_copied.is_some_and(|until| now < until);
-		if ui::design::button(
-			ui,
-			if copied {
-				"updates-update-settings-copied"
-			} else {
-				"main-sign-in-status-copy-failure-details"
-			},
-			ui::design::ButtonKind::Outline,
-		)
-		.clicked()
-		{
-			let report = format!(
-				"### Sign-in failure\n- **Reason:** {}\n- **Cause:** {}\n{}",
-				self.state.status,
-				self.state
-					.failure_detail
-					.as_deref()
-					.unwrap_or("No decode detail recorded"),
-				self.messaging.diagnostic_info(ui.ctx())
-			);
-			ui.ctx().copy_text(report);
-			self.sign_in_copied = Some(now + 2.5);
-			ui.ctx()
-				.request_repaint_after(std::time::Duration::from_secs(3));
-		}
+		let blocked = self.state.status == Failure::ServiceBlocked.label();
+		ui.horizontal_wrapped(|ui| {
+			ui.spacing_mut().item_spacing.x = 8.0;
+			if ui::design::button(
+				ui,
+				if copied {
+					"updates-update-settings-copied"
+				} else {
+					"main-sign-in-status-copy-failure-details"
+				},
+				ui::design::ButtonKind::Outline,
+			)
+			.clicked()
+			{
+				let report = format!(
+					"### Sign-in failure\n- **Reason:** {}\n- **Cause:** {}\n{}",
+					self.state.status,
+					self.state
+						.failure_detail
+						.as_deref()
+						.unwrap_or("No decode detail recorded"),
+					self.messaging.diagnostic_info(ui.ctx())
+				);
+				ui.ctx().copy_text(report);
+				self.sign_in_copied = Some(now + 2.5);
+				ui.ctx()
+					.request_repaint_after(std::time::Duration::from_secs(3));
+			}
+			if blocked
+				&& ui::design::button(
+					ui,
+					"main-sign-in-clear-device-and-retry",
+					ui::design::ButtonKind::Outline,
+				)
+				.clicked()
+			{
+				discord_api::device::clear();
+				discord_api::reset_installation_probe();
+				self.state.failure_detail = None;
+				self.state.status = "Disconnected";
+				self.state.auth = AuthState::Unauthenticated;
+				self.credential_status = "Device session cleared. Sign in again to retry.";
+				ui.ctx().request_repaint();
+			}
+		});
 	}
 	/// Fixture-only entry into the offline preview, kept visually secondary to signing in.
 	#[cfg(feature = "demo")]

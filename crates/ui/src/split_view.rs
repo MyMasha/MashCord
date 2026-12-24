@@ -784,6 +784,8 @@ mod tests {
 		state.channels.push(Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: thread,
 			guild: Some(Id(10)),

@@ -1,19 +1,50 @@
 //! Linked-account playback, independent of local game detection or Spotify IPC.
 use client_core::auth::Failure;
+use discord_api::spotify::PollOutcome;
 use discord_protocol::spotify::Activity;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextStep {
+	/// Active Spotify connection found: keep polling after this delay.
+	PollAfter(Duration),
+	/// No Spotify connection (or initial check failed): stop periodic polling until refreshed.
+	WaitForRefresh,
+	/// Connection ended.
+	Stop,
+}
+
+fn next_step(
+	has_connection: bool,
+	result: &Result<PollOutcome, Failure>,
+	stopped: bool,
+	delay: Duration,
+) -> (bool, NextStep) {
+	if stopped {
+		return (false, NextStep::Stop);
+	}
+	match result {
+		Ok(PollOutcome::Connected(_)) => (true, NextStep::PollAfter(delay)),
+		Ok(PollOutcome::NoConnection) => (false, NextStep::WaitForRefresh),
+		Err(failure) if failure.ends_session() => (false, NextStep::Stop),
+		Err(_) if has_connection => (true, NextStep::PollAfter(delay)),
+		Err(_) => (false, NextStep::WaitForRefresh),
+	}
+}
 
 pub async fn run(
 	api: Arc<discord_api::DiscordApi>,
 	user: model::Id,
 	mut presence: watch::Receiver<model::OwnPresence>,
 	activity: watch::Sender<Option<Activity>>,
+	refresh: Arc<Notify>,
 	ctx: eframe::egui::Context,
 ) {
 	let Ok(mut playback) = discord_api::spotify::Playback::new() else {
 		return;
 	};
+	let mut has_connection = false;
 	loop {
 		if api.stopped() {
 			publish(&activity, None, &ctx);
@@ -22,8 +53,13 @@ pub async fn run(
 		if presence.borrow_and_update().status == model::PresenceStatus::Invisible {
 			publish(&activity, None, &ctx);
 			playback.clear_token();
-			if presence.changed().await.is_err() {
-				return;
+			tokio::select! {
+				changed = presence.changed() => {
+					if changed.is_err() {
+						return;
+					}
+				}
+				() = refresh.notified() => {}
 			}
 			continue;
 		}
@@ -36,17 +72,41 @@ pub async fn run(
 				if changed.is_err() { publish(&activity, None, &ctx); return; }
 				continue;
 			}
-			result = tokio::time::timeout(deadline, playback.poll(&api, user)) => {
+			result = tokio::time::timeout(deadline, playback.poll_status(&api, user)) => {
 				result.unwrap_or(Err(Failure::Network))
 			}
 		};
-		publish(&activity, result.ok().flatten(), &ctx);
+		let next_activity = match &result {
+			Ok(PollOutcome::Connected(current)) => current.as_deref().cloned(),
+			_ => None,
+		};
+		publish(&activity, next_activity, &ctx);
 		let delay = remaining(&activity).clamp(Duration::from_secs(1), Duration::from_secs(15));
-		tokio::select! {
-			changed = presence.changed() => {
-				if changed.is_err() { publish(&activity, None, &ctx); return; }
+		let (connected, step) = next_step(has_connection, &result, api.stopped(), delay);
+		has_connection = connected;
+		match step {
+			NextStep::Stop => return,
+			NextStep::WaitForRefresh => loop {
+				// Stay quiet until the user refreshes/changes Connections (or signs out).
+				tokio::select! {
+					() = refresh.notified() => break,
+					changed = presence.changed() => {
+						if changed.is_err() { return; }
+						if presence.borrow_and_update().status == model::PresenceStatus::Invisible {
+							playback.clear_token();
+						}
+					}
+				}
+			},
+			NextStep::PollAfter(delay) => {
+				tokio::select! {
+					changed = presence.changed() => {
+						if changed.is_err() { publish(&activity, None, &ctx); return; }
+					}
+					() = refresh.notified() => {}
+					_ = tokio::time::sleep(delay) => {}
+				}
 			}
-			_ = tokio::time::sleep(delay) => {}
 		}
 	}
 }
@@ -98,4 +158,42 @@ pub fn debug_check() {
 		poll_timeout(Duration::from_secs(90)),
 		Duration::from_secs(30)
 	);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn stops_polling_when_no_spotify_connection_exists() {
+		let delay = Duration::from_secs(15);
+		assert_eq!(
+			next_step(false, &Ok(PollOutcome::NoConnection), false, delay),
+			(false, NextStep::WaitForRefresh)
+		);
+		assert_eq!(
+			next_step(true, &Ok(PollOutcome::NoConnection), false, delay),
+			(false, NextStep::WaitForRefresh)
+		);
+		assert_eq!(
+			next_step(false, &Ok(PollOutcome::Connected(None)), false, delay),
+			(true, NextStep::PollAfter(delay))
+		);
+		assert_eq!(
+			next_step(false, &Err(Failure::Network), false, delay),
+			(false, NextStep::WaitForRefresh)
+		);
+		assert_eq!(
+			next_step(true, &Err(Failure::Network), false, delay),
+			(true, NextStep::PollAfter(delay))
+		);
+		assert_eq!(
+			next_step(true, &Err(Failure::Expired), false, delay),
+			(false, NextStep::Stop)
+		);
+		assert_eq!(
+			next_step(true, &Ok(PollOutcome::Connected(None)), true, delay),
+			(false, NextStep::Stop)
+		);
+	}
 }

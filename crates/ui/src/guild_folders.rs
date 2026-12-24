@@ -798,9 +798,15 @@ impl MessagingUi {
 						self.server_menu.read_item(ui, state, id);
 						ui.separator();
 						let settings = self.server_menu.settings_item(ui, state, id);
+						let created = self.server_menu.create_items(ui, state, id);
+						self.server_menu.mute_item(ui, state, id);
 						let notifications = self.server_menu.notifications_item(ui, state, id);
+						self.server_menu.privacy_item(ui, id);
+						self.server_menu.nickname_item(ui, state, id);
+						self.server_menu.hide_muted_item(ui, state, id);
+						self.server_menu.channel_list_items(ui, state, id);
 						let leave = self.server_menu.leave_item(ui, state, id);
-						if settings || notifications || leave {
+						if settings || created || notifications || leave {
 							self.guild = Some(id);
 						}
 						self.server_menu.inspect_items(ui, state, id);
@@ -817,6 +823,16 @@ impl MessagingUi {
 							})
 							.map_or(&[][..], |folder| folder.guild_ids.as_slice());
 						self.server_menu.folder_read_item(ui, state, guilds);
+						if self.folder_ui.expanded.iter().any(|other| *other != id)
+							&& ui
+								.button(crate::i18n::translate("folder-close-other-folders"))
+								.clicked()
+						{
+							self.folder_ui.expanded.retain(|other| *other == id);
+							self.expanded_folders =
+								self.folder_ui.expanded.iter().copied().take(256).collect();
+							ui.close();
+						}
 						ui.separator();
 					}
 					if ui
@@ -1457,6 +1473,8 @@ mod tests {
 		state.channels.push(Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: Id(111),
 			guild: Some(Id(11)),

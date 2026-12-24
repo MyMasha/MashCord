@@ -1,0 +1,50 @@
+{
+  "api_version": 1,
+  "id": "chat-formatter",
+  "name": "Chat Formatter",
+  "version": "1.0.0",
+  "author": "MashCord contributors",
+  "license": "MIT OR Apache-2.0",
+  "source": "https://github.com/MyMasha/MashCord/tree/main/extensions/packages/chat-formatter",
+  "kind": "plugin",
+  "capabilities": [
+    "composer"
+  ],
+  "actions": [
+    {
+      "id": "mock",
+      "label": "Mocking case",
+      "surface": "composer"
+    },
+    {
+      "id": "smallcaps",
+      "label": "Small caps",
+      "surface": "composer"
+    },
+    {
+      "id": "clap",
+      "label": "Clap between words",
+      "surface": "composer"
+    },
+    {
+      "id": "spoiler-words",
+      "label": "Spoiler each word",
+      "surface": "composer"
+    },
+    {
+      "id": "codeblock",
+      "label": "Wrap in code block",
+      "surface": "composer"
+    },
+    {
+      "id": "shrug",
+      "label": "Append shrug",
+      "surface": "composer"
+    },
+    {
+      "id": "lenny",
+      "label": "Append lenny",
+      "surface": "composer"
+    }
+  ]
+}

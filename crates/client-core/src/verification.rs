@@ -157,6 +157,7 @@ impl State {
 			channel,
 			content: message.content.clone(),
 			reply: pending.reply,
+			tts: message.tts,
 			captcha,
 			nonce: pending.nonce,
 		})
@@ -190,6 +191,8 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: model::Id(1),
 				guild: None,
