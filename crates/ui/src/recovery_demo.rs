@@ -234,3 +234,71 @@ pub fn check(mut state: State) {
 fn disconnected_refresh_and_send_preserve_independent_rest_work() {
 	check(test_support::demo_state());
 }
+
+#[test]
+fn failed_post_ready_service_blocked_shows_banner_and_not_reconnecting() {
+	use client_core::auth::AuthState;
+	let mut state = test_support::demo_state();
+	state.demo = false;
+	state.auth = AuthState::Failed;
+	state.gateway_connected = false;
+	state.freshness = Freshness::Stale;
+	state.status = Failure::ServiceBlocked.label();
+	state.failure_detail = Some("REST HTTP 403 (cloudflare_code) code 40333 · after READY".into());
+	let ctx = egui::Context::default();
+	ctx.enable_accesskit();
+	let mut view = MessagingUi {
+		language: crate::i18n::Language::English,
+		hide_title_bar: false,
+		..Default::default()
+	};
+	let mut texts = Vec::new();
+	for _ in 0..3 {
+		let mut commands = vec![];
+		let mut output = ctx.run_ui(
+			egui::RawInput {
+				screen_rect: Some(egui::Rect::from_min_size(
+					Pos2::ZERO,
+					egui::vec2(1120.0, 800.0),
+				)),
+				focused: true,
+				..Default::default()
+			},
+			|ui| commands.extend(view.show(ui, &mut state)),
+		);
+		output.textures_delta.clear();
+		texts = output
+			.platform_output
+			.accesskit_update
+			.as_ref()
+			.unwrap()
+			.nodes
+			.iter()
+			.filter_map(|(_, node)| node.label().or_else(|| node.value()).map(str::to_owned))
+			.collect();
+	}
+	assert!(
+		!texts.iter().any(|text| text == "Reconnecting…"),
+		"bottom-left bar must not falsely show Reconnecting… when AuthState::Failed: {texts:?}"
+	);
+	assert!(
+		texts.iter().any(|text| text == "Disconnected"),
+		"expected Disconnected status label when AuthState::Failed: {texts:?}"
+	);
+	assert!(
+		texts
+			.iter()
+			.any(|text| text == Failure::ServiceBlocked.label()),
+		"expected ServiceBlocked status banner: {texts:?}"
+	);
+	assert!(
+		texts
+			.iter()
+			.any(|text| text == "Clear device session & retry"),
+		"expected Clear device session & retry button: {texts:?}"
+	);
+	let _ = click(&ctx, &mut view, &mut state, "Clear device session & retry");
+	assert!(view.retry_saved_session_requested);
+	assert!(!view.sign_in_again_requested);
+	assert!(!view.reconnect_requested);
+}

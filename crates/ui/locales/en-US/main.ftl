@@ -6016,3 +6016,5 @@ events-no-channel = No matching channel
 events-start-time-label = Start Time (ISO-8601 UTC)
 events-end-time-label = End Time (ISO-8601 UTC)
 events-description-label = Description
+status-disconnected = Disconnected
+connection-banner-retry = Retry connection

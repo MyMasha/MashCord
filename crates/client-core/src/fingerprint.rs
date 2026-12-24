@@ -13,16 +13,16 @@
 const CHROME_MAJOR: &str = "149";
 /// Safari version advertised on macOS and Linux, where verification runs in WebKit.
 const SAFARI_VERSION: &str = "26.4";
-/// Observed in the public `/app` bundle on 2026-11-12; see identity provenance in the
+/// Observed in the public `/app` bundle on 2026-12-24; see identity provenance in the
 /// compatibility notes. The remote web build is separate from the native host version.
-pub const CLIENT_BUILD_NUMBER: u64 = 670_026;
+pub const CLIENT_BUILD_NUMBER: u64 = 700_817;
 mod locale;
 pub use locale::{accept_language, discord_locale, system_locale, timezone};
-/// Stable host versions from Discord's platform update manifests on 2026-11-12.
+/// Stable host versions from Discord's platform update manifests.
 /// Keep the platform mapping explicit: a macOS host version is not a Linux/Windows one.
 fn desktop_version() -> &'static str {
 	match std::env::consts::OS {
-		"windows" => "1.0.9268",
+		"windows" => "1.0.9275",
 		"macos" => "0.0.422",
 		_ => "1.0.169",
 	}
@@ -272,5 +272,10 @@ mod tests {
 		assert_eq!(installation_id().as_deref(), Some("synthetic-install-id"));
 		clear_installation_id();
 		assert_eq!(installation_id(), None);
+		assert!(json.contains(&format!("\"client_build_number\":{CLIENT_BUILD_NUMBER}")));
+		assert_eq!(CLIENT_BUILD_NUMBER, 700_817);
+		if cfg!(windows) {
+			assert_eq!(desktop_version(), "1.0.9275");
+		}
 	}
 }

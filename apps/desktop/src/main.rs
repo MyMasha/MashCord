@@ -1182,6 +1182,8 @@ struct Desktop {
 	end_intent: SessionEnd,
 	/// Saved account whose token is being read for a switch.
 	switching: Option<model::Id>,
+	/// True while loading the saved token to retry after a non-expired disconnect.
+	retry_with_saved: bool,
 	/// A switcher-roster write is in flight; failures stop retrying for this session.
 	roster_pending: bool,
 	roster_failed: bool,
@@ -3238,6 +3240,7 @@ impl Desktop {
 			confirming_logout: false,
 			end_intent: SessionEnd::Logout,
 			switching: None,
+			retry_with_saved: false,
 			roster_pending: false,
 			roster_failed,
 			roster_generation: None,
@@ -6834,11 +6837,17 @@ impl Desktop {
 			match outcome {
 				credentials::Outcome::Loaded(result) => {
 					let switching = self.switching.take();
+					let retrying = std::mem::take(&mut self.retry_with_saved);
 					if let Ok(Some(secret)) = result {
 						// `connect()` already sets a "Connecting to Discord…" status; avoid
 						// stacking a second, near-duplicate line under the restore screen.
 						self.credential_status = "";
 						self.connect(secret, switching.is_some(), ctx);
+					} else if retrying {
+						self.state.auth = AuthState::Expired;
+						self.state.status = "No saved login found; sign in again";
+						self.state.failure_detail = None;
+						self.credential_status = credentials::loaded_status(&result);
 					} else {
 						if self.connection.is_none() {
 							self.clear_hydrated_snapshot(false);
@@ -7186,7 +7195,7 @@ impl Desktop {
 				let content = recovery_draft(&self.state, channel);
 				self.queue_cache(cache::Operation::SaveDraft { channel, content });
 			}
-			if ready && self.state.auth == AuthState::Authenticated {
+			if terminal.is_none() && ready && self.state.auth == AuthState::Authenticated {
 				self.hydrated_from_snapshot = false;
 				self.snapshot_dirty = true;
 				self.snapshot_dirty_since = None;
@@ -7241,7 +7250,8 @@ impl Desktop {
 					}
 				}
 			}
-			if (ready || resumed)
+			if terminal.is_none()
+				&& (ready || resumed)
 				&& self.state.auth == AuthState::Authenticated
 				&& self
 					.state
@@ -7283,20 +7293,27 @@ impl Desktop {
 			self.queue_cache(operation);
 		}
 		if let Some(failure) = terminal {
+			let cause = expiry.as_ref().and_then(|(cause, _)| cause.as_ref());
+			let gateway_code = stopped
+				.as_ref()
+				.and_then(|(_, report)| report.as_ref())
+				.and_then(|(report, _)| report.code);
 			diagnostics::record_fields(
 				diagnostics::Category::Session,
 				diagnostics::Level::Error,
 				"session stopped",
 				&[
 					("reason", failure.label().into()),
+					("source", cause.map_or("unrecorded", |c| c.source).into()),
+					("code", cause.and_then(|c| c.code).unwrap_or(0).into()),
 					(
-						"source",
-						expiry
-							.as_ref()
-							.and_then(|(cause, _)| cause.as_ref())
-							.map_or("unrecorded", |cause| cause.source)
+						"route",
+						cause
+							.and_then(|c| c.route.as_deref())
+							.map_or("none", client_core::auth::route_tag)
 							.into(),
 					),
+					("gateway_code", gateway_code.unwrap_or(0).into()),
 					("ready", stopped.is_some_and(|(ready, _)| ready).into()),
 				],
 			);
@@ -9397,23 +9414,32 @@ impl eframe::App for Desktop {
 			if let Some(at) = self.messaging.avatar_release_at() {
 				ctx.request_repaint_after(at.saturating_duration_since(std::time::Instant::now()));
 			}
-			if std::mem::take(&mut self.messaging.reconnect_requested) {
-				if self.state.auth == AuthState::Authenticated {
+			let retry_saved = std::mem::take(&mut self.messaging.retry_saved_session_requested);
+			let sign_in_again = std::mem::take(&mut self.messaging.sign_in_again_requested);
+			let reconnect = std::mem::take(&mut self.messaging.reconnect_requested);
+			if retry_saved || sign_in_again || reconnect {
+				let clear_device_after_block = self.state.status == Failure::ServiceBlocked.label()
+					|| self
+						.last_stop
+						.as_ref()
+						.is_some_and(|stop| stop.reason == Failure::ServiceBlocked.label());
+				if retry_saved {
+					if !self.retry_saved_session(true, &ctx) {
+						self.open_login_view(clear_device_after_block, &ctx);
+					}
+				} else if sign_in_again {
+					self.open_login_view(clear_device_after_block, &ctx);
+				} else if self.state.auth == AuthState::Authenticated {
 					if let Some(connection) = &self.connection {
 						connection.reconnect();
 						self.state.status = "Reconnecting to Discord…";
 					}
+				} else if !matches!(self.state.auth, AuthState::Expired | AuthState::Challenged)
+					&& self.retry_saved_session(clear_device_after_block, &ctx)
+				{
+					// Reconnecting directly with the saved token (no incognito login popup).
 				} else {
-					if let Some(store) = &mut self.store {
-						store.cancel_load();
-					}
-					let wake = ctx.clone();
-					match platform::LoginView::open(self.window.clone(), move || {
-						wake.request_repaint()
-					}) {
-						Ok(login) => self.login = Some(login),
-						Err(error) => self.state.status = error.label(),
-					}
+					self.open_login_view(clear_device_after_block, &ctx);
 				}
 			}
 			let draft_changes = std::mem::take(&mut self.messaging.draft_changes);

@@ -495,6 +495,10 @@ pub struct MessagingUi {
 	/// Drop one saved account: its token, cached history and drafts.
 	pub forget_account_requested: Option<Id>,
 	pub reconnect_requested: bool,
+	/// Retry connecting with the saved session after clearing stale Discord device state.
+	pub retry_saved_session_requested: bool,
+	/// Explicitly open the embedded login view to re-authenticate.
+	pub sign_in_again_requested: bool,
 	pub draft_changes: Vec<Id>,
 	pub draft_restore_pending: bool,
 	/// The reply target's author, kept while that message leaves the loaded window.
@@ -2215,12 +2219,28 @@ impl MessagingUi {
 								));
 						}
 						if !state.demo
-							&& state.auth != client_core::auth::AuthState::Authenticated
-							&& ui
-								.small_button(crate::i18n::translate("lib-title-bar-sign-in-again"))
-								.clicked()
-						{
-							self.reconnect_requested = true;
+							&& !matches!(
+								state.auth,
+								client_core::auth::AuthState::Authenticated
+									| client_core::auth::AuthState::Authenticating
+							) {
+							let expired = matches!(
+								state.auth,
+								client_core::auth::AuthState::Expired
+									| client_core::auth::AuthState::Challenged
+							);
+							let label = if expired {
+								crate::i18n::translate("lib-title-bar-sign-in-again")
+							} else {
+								crate::i18n::translate("reconnect-now")
+							};
+							if ui.small_button(label).clicked() {
+								if expired {
+									self.sign_in_again_requested = true;
+								} else {
+									self.reconnect_requested = true;
+								}
+							}
 						}
 					},
 				);
@@ -3598,8 +3618,10 @@ impl MessagingUi {
 																	language.text("offline-preview")
 																} else if state.gateway_connected {
 																	language.text(account_menu::presence_status_key(self.shown_presence_status()))
-																} else {
+																} else if state.auth == client_core::auth::AuthState::Authenticated {
 																	language.text("reconnecting")
+																} else {
+																	language.text("status-disconnected")
 																},
 															)
 															.size(12.0)
@@ -8081,6 +8103,7 @@ impl MessagingUi {
 					}
 					self.startup_warnings_toasted = (state.generation, warnings);
 				}
+				self.connection_error_banner(ui, state);
 				if state.selected.is_none() && self.guild.is_none() {
 					self.call_bar(ui, state, &mut commands, None);
 					self.timeline.download.show_status(ui);

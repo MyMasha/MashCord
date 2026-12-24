@@ -378,6 +378,9 @@ fn unix_now() -> u64 {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
@@ -524,6 +527,7 @@ mod tests {
 
 	#[test]
 	fn clear_removes_persisted_device_file_cookies_and_installation_id() {
+		let _guard = TEST_LOCK.blocking_lock();
 		let directory = std::env::temp_dir().join(format!(
 			"mashcord-device-clear-{}-{}",
 			std::process::id(),

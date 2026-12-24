@@ -1169,9 +1169,12 @@ async fn run_presence_sync(sync: PresenceSync) {
 			continue;
 		}
 		let (remote, remote_timeout) =
-			match tokio::time::timeout(Duration::from_secs(8), api.account_status()).await {
+			match tokio::time::timeout(Duration::from_secs(8), api.account_status_advisory()).await
+			{
 				Ok(Ok((remote, timeout))) if remote.valid() => (remote, timeout),
-				Ok(Err(failure)) if failure.ends_session() => return stop(failure),
+				Ok(Err(failure)) if background_stops_session(api.stopped(), failure) => {
+					return stop(failure);
+				}
 				// Keep the current status; the next change or reconnect reads again.
 				_ => continue,
 			};
@@ -1213,6 +1216,10 @@ async fn run_presence_sync(sync: PresenceSync) {
 	}
 }
 
+fn background_stops_session(api_stopped: bool, failure: Failure) -> bool {
+	failure.ends_session() && (api_stopped || failure != Failure::ServiceBlocked)
+}
+
 async fn run_activity_sharing(
 	api: Arc<DiscordApi>,
 	mut enabled: watch::Receiver<bool>,
@@ -1241,7 +1248,7 @@ async fn run_activity_sharing(
 				if enable {
 					api.set_activity_sharing(true).await
 				} else {
-					api.activity_sharing().await
+					api.activity_sharing_advisory().await
 				}
 			};
 			let result = tokio::select! {
@@ -1255,8 +1262,9 @@ async fn run_activity_sharing(
 			};
 			let _ = report.send_replace(result.map(Some));
 			wake.request_repaint();
+			let api_stopped = api.stopped();
 			if let Err(failure) = result
-				&& failure.ends_session()
+				&& background_stops_session(api_stopped, failure)
 			{
 				api.stop_with(failure);
 				publish_terminal(&finished, api.stop_reason().unwrap_or(failure));
@@ -3342,6 +3350,15 @@ mod tests {
 		assert_eq!(*terminal.borrow(), Some(Failure::Expired));
 		worker.await.unwrap();
 		assert_eq!(*report.borrow(), Err(Failure::Expired));
+	}
+
+	#[test]
+	fn advisory_40333_in_background_sync_keeps_session_alive() {
+		assert!(!background_stops_session(false, Failure::ServiceBlocked));
+		assert!(background_stops_session(true, Failure::ServiceBlocked));
+		assert!(background_stops_session(false, Failure::Expired));
+		assert!(background_stops_session(false, Failure::AccountRestricted));
+		assert!(!background_stops_session(false, Failure::Network));
 	}
 
 	fn queued_channel(id: u64) -> client_core::Envelope {

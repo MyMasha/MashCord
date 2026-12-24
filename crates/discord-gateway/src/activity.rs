@@ -93,6 +93,26 @@ impl Pending {
 		self.sent_afk = None;
 		self.observation = Observation::Unconfirmed;
 	}
+	/// Seeds sent state to match what `IDENTIFY.d.presence` already published (status and afk
+	/// with empty activities), avoiding a redundant `t = 0ms` post-READY `op 3` while still
+	/// publishing custom status, games or Spotify after `READY`.
+	pub fn mark_identified(&mut self) {
+		self.observation = Observation::Unconfirmed;
+		let has_activities = self.current.is_some()
+			|| self.spotify.is_some()
+			|| self.own_presence.has_custom_status();
+		if has_activities && self.own_presence.status != PresenceStatus::Invisible {
+			self.sent = None;
+			self.sent_spotify = None;
+			self.sent_presence = None;
+			self.sent_afk = None;
+		} else {
+			self.sent = Some(self.current.clone());
+			self.sent_spotify = Some(self.spotify.clone());
+			self.sent_presence = Some(self.own_presence.clone());
+			self.sent_afk = Some(self.afk);
+		}
+	}
 	pub fn update_spotify(
 		&mut self,
 		activity: &Option<discord_protocol::spotify::Activity>,
@@ -572,5 +592,56 @@ mod tests {
 			packet(pending.packet(now + Duration::from_secs(20)).unwrap())["d"]["activities"][0]["details"],
 			"Next match"
 		);
+	}
+
+	#[test]
+	fn mark_identified_skips_redundant_post_ready_op3_until_presence_diverges() {
+		let mut pending = Pending::default();
+		let now = Instant::now();
+		pending.mark_identified();
+		assert!(pending.deadline().is_none());
+		assert!(pending.packet(now).is_none());
+
+		// Cached status with no custom status or activities also matches IDENTIFY.
+		let mut idle = OwnPresence {
+			status: PresenceStatus::Idle,
+			..Default::default()
+		};
+		pending.update_presence(&idle).unwrap();
+		pending.mark_identified();
+		assert!(pending.deadline().is_none());
+		assert!(pending.packet(now).is_none());
+
+		// A later change from the user emits op 3 immediately.
+		idle.status = PresenceStatus::DoNotDisturb;
+		pending.update_presence(&idle).unwrap();
+		assert!(pending.deadline().is_some());
+		let sent: serde_json::Value =
+			serde_json::from_str(pending.packet(now).unwrap().to_text().unwrap()).unwrap();
+		assert_eq!(sent["op"], 3);
+		assert_eq!(sent["d"]["status"], "dnd");
+
+		// Custom status requires a post-READY op 3 when visible, but not when invisible.
+		let mut custom = OwnPresence {
+			status: PresenceStatus::Online,
+			custom_status: "Working".into(),
+			..Default::default()
+		};
+		pending.update_presence(&custom).unwrap();
+		pending.mark_identified();
+		assert!(pending.deadline().is_some());
+
+		custom.status = PresenceStatus::Invisible;
+		pending.update_presence(&custom).unwrap();
+		pending.mark_identified();
+		assert!(pending.deadline().is_none());
+
+		// A running game requires a post-READY op 3 when visible.
+		custom.status = PresenceStatus::Online;
+		custom.custom_status.clear();
+		pending.update_presence(&custom).unwrap();
+		pending.update(&Some(game("Celeste"))).unwrap();
+		pending.mark_identified();
+		assert!(pending.deadline().is_some());
 	}
 }

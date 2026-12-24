@@ -5784,3 +5784,5 @@ events-no-channel = Aucun salon correspondant
 events-start-time-label = Début (ISO-8601 UTC)
 events-end-time-label = Fin (ISO-8601 UTC)
 events-description-label = Description
+status-disconnected = Déconnecté
+connection-banner-retry = Réessayer la connexion

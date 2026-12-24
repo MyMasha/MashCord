@@ -22,7 +22,7 @@ use std::{
 };
 
 /// Fields one record may carry; a longer slice is truncated, never allocated past this.
-const MAX_FIELDS: usize = 4;
+const MAX_FIELDS: usize = 6;
 /// Lines waiting for the writer, and their formatted bytes.
 const MAX_QUEUE_LINES: usize = 256;
 const MAX_QUEUE_BYTES: usize = 64 * 1024;

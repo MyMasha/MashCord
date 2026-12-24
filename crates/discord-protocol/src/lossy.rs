@@ -36,6 +36,20 @@ pub(crate) fn recipients<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<crate::U
 	Lossy::<crate::UserDto, 64, true>::deserialize(d).map(|rows| rows.items)
 }
 
+pub(crate) fn stage_instances<'de, D: Deserializer<'de>>(
+	d: D,
+) -> Result<Vec<crate::stage_events::StageInstanceWire>, D::Error> {
+	Lossy::<crate::stage_events::StageInstanceWire, 512, true>::deserialize(d)
+		.map(|rows| rows.items)
+}
+
+pub(crate) fn guild_scheduled_events<'de, D: Deserializer<'de>>(
+	d: D,
+) -> Result<Vec<crate::stage_events::GuildScheduledEventWire>, D::Error> {
+	Lossy::<crate::stage_events::GuildScheduledEventWire, 256, true>::deserialize(d)
+		.map(|rows| rows.items)
+}
+
 /// Positions are kept: a malformed element becomes `None`, so index-aligned lists
 /// (`merged_members`) still line up. More than `N` elements is an error unless `TRUNCATE`.
 /// Elements are split as borrowed raw values, so only use it on borrowed JSON input.
@@ -157,5 +171,32 @@ mod tests {
 			serde_json::from_slice::<Rows>(br#"{"rows":[{"id":1},{"id":2},{"id":3},{"id":4}]}"#)
 				.is_err()
 		);
+	}
+
+	#[test]
+	fn guild_dto_tolerates_null_and_malformed_stage_and_scheduled_events() {
+		let null_lists: crate::GuildDto = serde_json::from_slice(
+			br#"{"id":"1","stage_instances":null,"guild_scheduled_events":null}"#,
+		)
+		.unwrap();
+		assert!(null_lists.stage_instances.is_empty());
+		assert!(null_lists.guild_scheduled_events.is_empty());
+
+		let mixed: crate::GuildDto = serde_json::from_slice(
+			br#"{
+				"id":"1",
+				"stage_instances":[
+					{"id":"10","guild_id":"1","channel_id":"20","topic":"Valid stage"},
+					{"id":"bad"}
+				],
+				"guild_scheduled_events":[
+					{"id":"bad"},
+					{"id":"30","guild_id":"1","name":"Valid event","scheduled_start_time":"2026-12-24T20:00:00+00:00","entity_type":3,"status":1}
+				]
+			}"#,
+		)
+		.unwrap();
+		assert_eq!(mixed.stage_instances.len(), 1);
+		assert_eq!(mixed.guild_scheduled_events.len(), 1);
 	}
 }

@@ -77,11 +77,15 @@ impl Playback {
 			return Err(Failure::Expired);
 		}
 		let bytes = Zeroizing::new(
-			api.request_limited(
+			api.request_with_content(
 				Method::GET,
 				"/users/@me/connections",
 				None,
 				MAX_CONNECTION_BYTES,
+				crate::Extras {
+					advisory: true,
+					..crate::Extras::default()
+				},
 			)
 			.await?,
 		);
@@ -108,11 +112,15 @@ impl Playback {
 		if self.token.is_none() {
 			let connection = &self.account.as_ref().ok_or(Failure::Protocol)?.1;
 			let bytes = Zeroizing::new(
-				api.request_limited(
+				api.request_with_content(
 					Method::GET,
 					&format!("/users/@me/connections/spotify/{connection}/access-token"),
 					None,
 					MAX_TOKEN_BYTES,
+					crate::Extras {
+						advisory: true,
+						..crate::Extras::default()
+					},
 				)
 				.await?,
 			);
@@ -265,5 +273,45 @@ pub fn debug_check() {
 		let bytes =
 			serde_json::json!([{"id":id,"type":"spotify","show_activity":true}]).to_string();
 		assert!(sharing_connection(bytes.as_bytes()).is_err());
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use client_core::auth::SessionSecret;
+	use std::sync::Arc;
+	use tokio::{
+		io::{AsyncReadExt, AsyncWriteExt},
+		net::TcpListener,
+	};
+
+	#[tokio::test]
+	async fn connections_40333_is_advisory_and_does_not_stop_session() {
+		let _guard = crate::device::TEST_LOCK.lock().await;
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_SPOTIFY_40333".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+		let server = tokio::spawn(async move {
+			let (mut socket, _) = listener.accept().await.unwrap();
+			let mut buf = [0; 4096];
+			let n = socket.read(&mut buf).await.unwrap();
+			assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /users/@me/connections "));
+			let body = r#"{"message":"internal network error","code":40333}"#;
+			let response = format!(
+				"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+				body.len()
+			);
+			let _ = socket.write_all(response.as_bytes()).await;
+		});
+		let mut playback = Playback::new().unwrap();
+		let result = playback.poll_status(&api, Id(1)).await;
+		assert_eq!(result, Err(Failure::ServiceBlocked));
+		assert_eq!(api.stop_reason(), None);
+		assert!(!api.stopped());
+		server.await.unwrap();
 	}
 }

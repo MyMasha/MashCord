@@ -27,6 +27,7 @@ fn next_step(
 	match result {
 		Ok(PollOutcome::Connected(_)) => (true, NextStep::PollAfter(delay)),
 		Ok(PollOutcome::NoConnection) => (false, NextStep::WaitForRefresh),
+		Err(Failure::ServiceBlocked) => (has_connection, NextStep::WaitForRefresh),
 		Err(failure) if failure.ends_session() => (false, NextStep::Stop),
 		Err(_) if has_connection => (true, NextStep::PollAfter(delay)),
 		Err(_) => (false, NextStep::WaitForRefresh),
@@ -186,6 +187,14 @@ mod tests {
 		assert_eq!(
 			next_step(true, &Err(Failure::Network), false, delay),
 			(true, NextStep::PollAfter(delay))
+		);
+		assert_eq!(
+			next_step(true, &Err(Failure::ServiceBlocked), false, delay),
+			(true, NextStep::WaitForRefresh)
+		);
+		assert_eq!(
+			next_step(false, &Err(Failure::ServiceBlocked), false, delay),
+			(false, NextStep::WaitForRefresh)
 		);
 		assert_eq!(
 			next_step(true, &Err(Failure::Expired), false, delay),

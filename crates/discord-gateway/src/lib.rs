@@ -1710,17 +1710,32 @@ async fn run_session(
 		site.set(Site::Local);
 		outgoing_activity.update_presence(&own_presence.borrow_and_update())?;
 		outgoing_activity.update_afk(*afk.borrow_and_update());
+		let resuming = state.session.is_some() && state.sequence.is_some();
 		let handshake = if let (Some(session), Some(sequence)) = (&state.session, state.sequence) {
 			serde_json::json!({"op":6,"d":{"token":secret.expose(),"session_id":session.as_str(),"seq":sequence}})
 		} else {
-			// Normal-user Identify with the same client properties as REST (unofficial). How
-			// the service weighs a mismatch between the two is unverified.
+			// Normal-user Identify with the same client properties as REST and standard v9
+			// client capabilities supported by MashCord's READY decoders (unofficial).
+			const IDENTIFY_CAPABILITIES: u64 =
+				(1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 9) | (1 << 10) | (1 << 13);
 			let mut properties: serde_json::Value =
 				serde_json::from_str(&client_core::fingerprint::properties()).unwrap_or_default();
 			if let Some(installation) = client_core::fingerprint::installation_id() {
 				properties["installation_id"] = installation.into();
 			}
-			serde_json::json!({"op":2,"d":{"token":secret.expose(),"compress":false,"properties":properties,"presence":outgoing_activity.identify_presence()}})
+			serde_json::json!({
+				"op": 2,
+				"d": {
+					"token": secret.expose(),
+					"capabilities": IDENTIFY_CAPABILITIES,
+					"compress": false,
+					"properties": properties,
+					"presence": outgoing_activity.identify_presence(),
+					"client_state": {
+						"guild_versions": {}
+					}
+				}
+			})
 		};
 		let encoded = Zeroizing::new(handshake.to_string());
 		drop(handshake);
@@ -1753,7 +1768,11 @@ async fn run_session(
 		let mut subscriptions_open = true;
 		let mut queries_open = true;
 		let mut queries = member_search::Search::default();
-		outgoing_activity.reconnect();
+		if resuming {
+			outgoing_activity.reconnect();
+		} else {
+			outgoing_activity.mark_identified();
+		}
 		loop {
 			site.set(Site::Local);
 			if activity_enabled && last_observation != Some(outgoing_activity.observation) {
@@ -3144,7 +3163,8 @@ mod tests {
 	                send(&mut socket, json!({"op":10,"d":{"heartbeat_interval":1000}})).await;
 	                let identify = packet(&mut socket).await;
 	                assert_eq!(identify["op"], 2);
-	                assert!(identify["d"].get("capabilities").is_none());
+	                assert_eq!(identify["d"]["capabilities"], 9743);
+	                assert_eq!(identify["d"]["client_state"], json!({"guild_versions": {}}));
 	                let mut initial = ready(1, "synthetic-legacy-presence");
 	                initial["d"]["private_channels"] = json!([{"id":"2","type":1,"recipients":[{"id":"3","username":"Synthetic player"}]}]);
 	                initial["d"]["presences"] = json!([{"user":{"id":"3"},"status":"online","activities":[{"type":0,"name":"Genshin Impact"}]}]);

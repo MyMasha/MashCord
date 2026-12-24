@@ -680,9 +680,9 @@ pub struct GuildDto {
 	pub roles: Vec<RoleDto>,
 	#[serde(default)]
 	pub voice_states: Vec<VoiceStateDto>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::stage_instances")]
 	pub stage_instances: Vec<stage_events::StageInstanceWire>,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "lossy::guild_scheduled_events")]
 	pub guild_scheduled_events: Vec<stage_events::GuildScheduledEventWire>,
 	#[serde(default)]
 	pub members: Vec<VoiceMemberDto>,

@@ -153,23 +153,18 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — Commandes d'Application, Connexion Fiabilisée & Parité Discord Complète
+          NOTES="## MashCord ${TAG} — Fix Reconnexion/Connexion & Parité Discord
 
-          ### Correctifs critiques : Commandes \`/\` & Connexion
-          - **Commandes d'application \`/\` (API v9)** : prise en charge des pièces jointes, de l'autocomplétion en direct, des menus contextuels \`Apps\` et des états \`LOADING\`.
-          - **Connexion & blocage \`ServiceBlocked\`** : correction du blocage d'authentification avec diagnostic détaillé et récupération automatique de session appareil.
+          ### Correctifs critiques : Connexion & Stabilité Gateway
+          - **Fin du spam de déconnexion/reconnexion (\`40333\`/\`4003\`) post-\`READY\`** : maintien stable de la session après authentification.
+          - **Bannière d'erreur & reconnexion directe** : réutilisation de la session sauvegardée sans popup WebView2 incognito intrusive.
+          - **Purge auto de \`discord-device.json\` périmé** : réinitialisation automatique des données d'appareil obsolètes avec logs enrichis (\`route\`/\`code\`).
+          - **Requêtes de fond \`advisory: true\`** : les erreurs non critiques ne tuent plus la connexion Gateway active.
 
-          ### Paramètres & Permissions (parité complète)
-          - **5 nouvelles pages User Settings** : Accessibilité, Applications autorisées, Connexions, Appareils et Mode Streamer.
-          - **Server & Channel Settings complets** : AutoMod, Communauté, Soundboard, Modèles (Templates), Vanity URL, Widget et prise en charge **52/52 permissions**.
-
-          ### Navigation, Messagerie & Médias
-          - **Inbox Mentions, Quick Switcher \`Ctrl+K\` & 11 menus contextuels** enrichis.
-          - **Threads privés, électeurs de sondages (Poll Voters), Super Reactions & Custom Status Emoji**.
-          - **TTS natif & Messages vocaux Ogg/Opus** intégrés.
-
-          ### Vocal, Scènes & Événements
-          - **Stage Channels**, **Soundboard** audio, **effets vocaux**, **Scheduled Events** et aperçu **Screen Share live popover**.
+          ### Handshake Gateway & Parité Discord
+          - **Fingerprint mis à jour** : \`build 700817\` / client \`1.0.9275\`.
+          - **Handshake Gateway \`v=9\`** : envoi d'\`IDENTIFY\` avec \`capabilities\` et suppression de l'\`op 3\` redondant à \`t=0ms\`.
+          - **Décodage \`GuildDto\` résilient** : tolérance accrue face aux variations de schéma Discord sans interrompre la synchronisation.
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
@@ -180,10 +175,10 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --title "MashCord ${TAG} — Commandes /, Connexion & Parité Discord" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --title "MashCord ${TAG} — Fix Reconnexion/Connexion & Parité Discord" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" release-assets/* \
-              --title "MashCord ${TAG} — Commandes /, Connexion & Parité Discord" \
+              --title "MashCord ${TAG} — Fix Reconnexion/Connexion & Parité Discord" \
               --notes "${NOTES}" \
               --latest
           fi

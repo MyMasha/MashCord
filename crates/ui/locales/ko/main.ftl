@@ -5984,3 +5984,5 @@ events-no-channel = 일치하는 채널 없음
 events-start-time-label = 시작 시간 (ISO-8601 UTC)
 events-end-time-label = 종료 시간 (ISO-8601 UTC)
 events-description-label = 설명
+status-disconnected = 연결 끊김
+connection-banner-retry = 다시 연결 시도

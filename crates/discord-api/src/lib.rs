@@ -312,6 +312,15 @@ fn cloudflare_block_reason(status: StatusCode, content_type: &str) -> &'static s
 	}
 }
 
+/// Returns true when a block response is a Cloudflare WAF / edge block whose stale device
+/// cookies and installation ID should be cleared before retrying.
+fn is_cloudflare_block(reason: &str, code: Option<u64>) -> bool {
+	code == Some(40333)
+		|| reason.contains("cloudflare_html")
+		|| reason.contains("cloudflare_text")
+		|| reason.contains("cloudflare_block")
+}
+
 /// Static redacted label for a JSON `40333` or unstructured `429` block.
 fn json_block_reason(status: StatusCode, code: Option<u64>, has_retry_after: bool) -> &'static str {
 	if code == Some(40333) {
@@ -566,6 +575,8 @@ impl DiscordApi {
 		retry_after: Option<f64>,
 		advisory: bool,
 	) -> Failure {
+		let route = route_label(method, path);
+		let route_tag = client_core::auth::route_tag(&route);
 		diagnostics::record_fields(
 			diagnostics::Category::Session,
 			diagnostics::Level::Warn,
@@ -574,10 +585,15 @@ impl DiscordApi {
 				("reason", reason.into()),
 				("status", status.as_u16().into()),
 				("code", code.unwrap_or(0).into()),
+				("route", route_tag.into()),
 				("advisory", advisory.into()),
 			],
 		);
-		// Optional pre-READY reads must never abort Gateway sign-in or lock out later calls.
+		if is_cloudflare_block(reason, code) {
+			crate::device::clear();
+			reset_installation_probe();
+		}
+		// Optional reads must never abort Gateway sign-in or lock out later calls.
 		if advisory {
 			return Failure::ServiceBlocked;
 		}
@@ -4897,6 +4913,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn ensure_installation_omits_referer_header() {
+		let _guard = device::TEST_LOCK.lock().await;
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let mut api = DiscordApi::new(Arc::new(
 			SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
@@ -4931,6 +4948,55 @@ mod tests {
 		);
 		client_core::fingerprint::clear_installation_id();
 		server.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn block_response_clears_device_state_and_logs_route() {
+		let _guard = device::TEST_LOCK.lock().await;
+		let previous_level = diagnostics::level();
+		diagnostics::set_level(diagnostics::Level::Warn);
+		for (reason, status, code) in [
+			(
+				"REST HTTP 403 (cloudflare_code)",
+				StatusCode::FORBIDDEN,
+				Some(40333),
+			),
+			(
+				"REST HTTP 403 (cloudflare_html)",
+				StatusCode::FORBIDDEN,
+				None,
+			),
+		] {
+			let api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_BLOCK_CLEAR".into()).unwrap(),
+			))
+			.unwrap();
+			assert!(client_core::fingerprint::set_installation_id(
+				"synthetic-stale-id"
+			));
+			INSTALLATION_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+			let failure = api
+				.block_response(
+					reason,
+					status,
+					code,
+					&Method::GET,
+					"/users/@me/connections",
+					None,
+					true,
+				)
+				.await;
+			assert_eq!(failure, Failure::ServiceBlocked);
+			assert_eq!(client_core::fingerprint::installation_id(), None);
+			assert!(!INSTALLATION_ASKED.load(std::sync::atomic::Ordering::Relaxed));
+			assert_eq!(api.stop_reason(), None);
+			let recent = diagnostics::recent(8);
+			assert!(
+				recent.contains(r#"route="GET /users/@me/connections""#),
+				"expected route in diagnostics, got: {recent}"
+			);
+		}
+		diagnostics::set_level(previous_level);
 	}
 
 	#[tokio::test]

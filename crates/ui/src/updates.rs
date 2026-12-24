@@ -207,6 +207,91 @@ impl MessagingUi {
 		}
 	}
 
+	/// Non-blocking top banner shown in the main workspace when a post-READY session stopped
+	/// (`Failed`, `Expired`, or `Challenged`), exposing saved-session recovery without forcing
+	/// an incognito login popup unless re-authentication is actually needed.
+	pub(super) fn connection_error_banner(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &client_core::State,
+	) {
+		use client_core::auth::{AuthState, Failure};
+		if state.demo
+			|| state.user.is_none()
+			|| !matches!(
+				state.auth,
+				AuthState::Failed | AuthState::Expired | AuthState::Challenged
+			) {
+			return;
+		}
+		let colors = design::palette(ui);
+		let blocked = state.status == Failure::ServiceBlocked.label();
+		let needs_login = matches!(state.auth, AuthState::Expired | AuthState::Challenged);
+		let tint = if needs_login || blocked {
+			colors.danger
+		} else {
+			colors.warning
+		};
+		egui::Frame::new()
+			.fill(tint.gamma_multiply(0.12))
+			.inner_margin(egui::Margin::symmetric(12, 8))
+			.show(ui, |ui| {
+				ui.set_width(ui.available_width());
+				ui.horizontal_wrapped(|ui| {
+					ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+					let (mark, _) =
+						ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+					icons::paint(ui.painter(), icons::Icon::ShieldWarning, mark, tint);
+					ui.vertical(|ui| {
+						ui.spacing_mut().item_spacing.y = 2.0;
+						ui.add(
+							egui::Label::new(
+								design::semibold(ui, state.status, 12.5).color(colors.text_strong),
+							)
+							.wrap(),
+						);
+						if let Some(detail) = &state.failure_detail {
+							ui.add(
+								egui::Label::new(
+									egui::RichText::new(&**detail)
+										.size(11.5)
+										.color(colors.muted),
+								)
+								.wrap()
+								.selectable(true),
+							);
+						}
+					});
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						ui.spacing_mut().item_spacing.x = 8.0;
+						let sign_in_kind = if needs_login {
+							design::ButtonKind::Primary
+						} else {
+							design::ButtonKind::Outline
+						};
+						if design::button(ui, "lib-title-bar-sign-in-again", sign_in_kind).clicked()
+						{
+							self.sign_in_again_requested = true;
+						}
+						if !needs_login {
+							let retry_key = if blocked {
+								"main-sign-in-clear-device-and-retry"
+							} else {
+								"connection-banner-retry"
+							};
+							if design::button(ui, retry_key, design::ButtonKind::Primary).clicked()
+							{
+								self.retry_saved_session_requested = true;
+							}
+						}
+					});
+				});
+			});
+		let (line, _) =
+			ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+		ui.painter().rect_filled(line, 0, tint.gamma_multiply(0.35));
+	}
+
 	/// Formats system and client environment details for GitHub issue reports.
 	pub fn diagnostic_info(&self, ctx: &egui::Context) -> String {
 		let os = std::env::consts::OS;

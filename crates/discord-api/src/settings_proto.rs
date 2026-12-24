@@ -61,6 +61,14 @@ impl DiscordApi {
 			.map(|settings| settings.enabled)
 	}
 
+	/// Advisory read for background post-READY sync so a transient Cloudflare block does not
+	/// terminate a healthy Gateway session.
+	pub async fn activity_sharing_advisory(&self) -> Result<bool, Failure> {
+		self.read_settings(true)
+			.await
+			.map(|settings| settings.enabled)
+	}
+
 	/// Explicit account preference update; never automatically called for a local preview.
 	pub async fn set_activity_sharing(&self, enabled: bool) -> Result<bool, Failure> {
 		let current = self.read_activity_sharing().await?;
@@ -92,6 +100,13 @@ impl DiscordApi {
 	/// Status plus the inactivity timeout (seconds) from one settings read.
 	pub async fn account_status(&self) -> Result<(model::OwnPresence, Option<u32>), Failure> {
 		status_from(self.read_activity_sharing().await?)
+	}
+
+	/// Advisory variant for background post-READY settings refreshes.
+	pub async fn account_status_advisory(
+		&self,
+	) -> Result<(model::OwnPresence, Option<u32>), Failure> {
+		status_from(self.read_settings(true).await?)
 	}
 
 	/// [`Self::account_status`] for the read before identify. Some accounts get HTTP 401 here

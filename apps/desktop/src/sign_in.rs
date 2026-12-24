@@ -45,6 +45,7 @@ impl Desktop {
 		self.state.interrupt_emoji_frecency();
 		self.state.interrupt_preloads();
 		self.connection = None;
+		self.retry_with_saved = false;
 		if let Some(worker) = self.avatars.take() {
 			self.avatar_cleanup = Some(worker.shutdown());
 		}
@@ -136,6 +137,7 @@ impl Desktop {
 		}
 		self.login = None;
 		self.connection = None;
+		self.retry_with_saved = false;
 		self.pending_save = None;
 		self.pending_account_save = None;
 		let old_account = self.state.user.as_ref().filter(|_| !was_demo).map(|u| u.id);
@@ -843,14 +845,64 @@ impl Desktop {
 			{
 				discord_api::device::clear();
 				discord_api::reset_installation_probe();
-				self.state.failure_detail = None;
-				self.state.status = "Disconnected";
-				self.state.auth = AuthState::Unauthenticated;
-				self.credential_status = "Device session cleared. Sign in again to retry.";
+				if self.state.user.is_some() && self.retry_saved_session(false, ui.ctx()) {
+					self.credential_status = "Device session cleared; retrying saved login…";
+				} else {
+					self.state.failure_detail = None;
+					self.state.status = "Disconnected";
+					self.state.auth = AuthState::Unauthenticated;
+					self.credential_status = "Device session cleared. Sign in again to retry.";
+				}
 				ui.ctx().request_repaint();
 			}
 		});
 	}
+	/// Attempts to reconnect using the saved session token without opening WebView2.
+	/// Returns `false` when no credential store is available or queuing the read failed.
+	pub(super) fn retry_saved_session(&mut self, clear_device: bool, ctx: &egui::Context) -> bool {
+		if clear_device {
+			discord_api::device::clear();
+			discord_api::reset_installation_probe();
+		}
+		let Some(store) = &mut self.store else {
+			return false;
+		};
+		store.cancel_load();
+		let now = std::time::Instant::now();
+		let queued = if let Some(account) = self.state.user.as_ref().map(|user| user.id) {
+			store.load_account(self.state.generation, account, now)
+		} else {
+			store.load(self.state.generation, now)
+		};
+		if !queued {
+			return false;
+		}
+		self.retry_with_saved = true;
+		self.state.auth = AuthState::Authenticating;
+		self.state.status = "Connecting to Discord…";
+		self.state.failure_detail = None;
+		self.credential_status = "Retrying saved login…";
+		ctx.request_repaint();
+		true
+	}
+
+	/// Opens the embedded login view, optionally clearing stale Discord device state first.
+	pub(super) fn open_login_view(&mut self, clear_device: bool, ctx: &egui::Context) {
+		if clear_device {
+			discord_api::device::clear();
+			discord_api::reset_installation_probe();
+		}
+		self.retry_with_saved = false;
+		if let Some(store) = &mut self.store {
+			store.cancel_load();
+		}
+		let wake = ctx.clone();
+		match platform::LoginView::open(self.window.clone(), move || wake.request_repaint()) {
+			Ok(login) => self.login = Some(login),
+			Err(error) => self.state.status = error.label(),
+		}
+	}
+
 	/// Fixture-only entry into the offline preview, kept visually secondary to signing in.
 	#[cfg(feature = "demo")]
 	fn sign_in_preview(&mut self, ui: &mut egui::Ui) {

@@ -108,6 +108,61 @@ impl fmt::Display for Expiry {
 		}
 	}
 }
+/// Maps a redacted route label to a compile-time constant for structured diagnostics logs,
+/// preserving the guarantee that arbitrary wire strings never enter log records.
+pub fn route_tag(route: &str) -> &'static str {
+	match route {
+		"GET /users/@me/settings-proto/1" => "GET /users/@me/settings-proto/1",
+		"PATCH /users/@me/settings-proto/1" => "PATCH /users/@me/settings-proto/1",
+		"GET /users/@me/settings-proto/2" => "GET /users/@me/settings-proto/2",
+		"GET /users/@me/connections" => "GET /users/@me/connections",
+		"GET /users/@me/connections/spotify/{}/access-token" => {
+			"GET /users/@me/connections/spotify/{}/access-token"
+		}
+		"GET /users/@me/mentions" => "GET /users/@me/mentions",
+		"GET /users/@me/relationships" => "GET /users/@me/relationships",
+		"GET /users/@me/affinities/guilds" => "GET /users/@me/affinities/guilds",
+		"GET /users/@me/guilds/{id}/settings" => "GET /users/@me/guilds/{id}/settings",
+		"GET /users/{id}/profile" => "GET /users/{id}/profile",
+		"GET /users/@me/notes/{id}" => "GET /users/@me/notes/{id}",
+		"GET /channels/{id}/messages" => "GET /channels/{id}/messages",
+		"POST /channels/{id}/messages" => "POST /channels/{id}/messages",
+		"POST /channels/{id}/typing" => "POST /channels/{id}/typing",
+		"GET /channels/{id}/pins" => "GET /channels/{id}/pins",
+		"GET /channels/{id}/messages/search" => "GET /channels/{id}/messages/search",
+		"GET /guilds/{id}/messages/search" => "GET /guilds/{id}/messages/search",
+		"GET /soundboard-default-sounds" => "GET /soundboard-default-sounds",
+		"GET /guilds/{id}/soundboard-sounds" => "GET /guilds/{id}/soundboard-sounds",
+		"GET /guilds/{id}/scheduled-events" => "GET /guilds/{id}/scheduled-events",
+		"GET /applications/detectable" => "GET /applications/detectable",
+		"GET /apex/experiments" => "GET /apex/experiments",
+		"POST /interactions" => "POST /interactions",
+		_ if route.starts_with("GET /users/@me/settings-proto/") => {
+			"GET /users/@me/settings-proto/*"
+		}
+		_ if route.starts_with("PATCH /users/@me/settings-proto/") => {
+			"PATCH /users/@me/settings-proto/*"
+		}
+		_ if route.starts_with("GET /users/@me/connections") => "GET /users/@me/connections*",
+		_ if route.starts_with("GET /users/") => "GET /users/*",
+		_ if route.starts_with("PATCH /users/") => "PATCH /users/*",
+		_ if route.starts_with("GET /channels/") => "GET /channels/*",
+		_ if route.starts_with("POST /channels/") => "POST /channels/*",
+		_ if route.starts_with("PATCH /channels/") => "PATCH /channels/*",
+		_ if route.starts_with("DELETE /channels/") => "DELETE /channels/*",
+		_ if route.starts_with("PUT /channels/") => "PUT /channels/*",
+		_ if route.starts_with("GET /guilds/") => "GET /guilds/*",
+		_ if route.starts_with("POST /guilds/") => "POST /guilds/*",
+		_ if route.starts_with("PATCH /guilds/") => "PATCH /guilds/*",
+		_ if route.starts_with("DELETE /guilds/") => "DELETE /guilds/*",
+		_ if route.starts_with("GET ") => "GET other",
+		_ if route.starts_with("POST ") => "POST other",
+		_ if route.starts_with("PATCH ") => "PATCH other",
+		_ if route.starts_with("PUT ") => "PUT other",
+		_ if route.starts_with("DELETE ") => "DELETE other",
+		_ => "other",
+	}
+}
 /// Shared between the transports and the app; the first recorded cause wins.
 pub type ExpirySlot = Arc<OnceLock<Expiry>>;
 /// Intentionally neither Clone nor Serialize. Exposure is limited to transport adapters.
