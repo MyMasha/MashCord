@@ -4,33 +4,21 @@
 //! user agent, locale and timezone on REST and the Gateway. How the service weighs any of
 //! them is unverified; an earlier MashCord identity without them coincided with account
 //! restrictions (spam flag, attachment limits), which is not proof of cause. Every transport
-//! uses the desktop metadata below. Embedded verification keeps its engine-specific identity.
-//! Locale and timezone come from the operating system. Host versions are observed
-//! platform metadata; the older paired engine/profile baseline remains
-//! an unofficial reference, not evidence of an Electron runtime.
+//! uses the Discord Web Chrome 131 identity matching `wreq-util`'s `Profile::Chrome131` TLS
+//! and HTTP/2 stack. Embedded verification keeps its engine-specific identity. Locale and
+//! timezone come from the operating system.
 
 /// Chrome version advertised on Windows, where verification runs in Chromium WebView2.
 const CHROME_MAJOR: &str = "149";
 /// Safari version advertised on macOS and Linux, where verification runs in WebKit.
 const SAFARI_VERSION: &str = "26.4";
 /// Observed in the public `/app` bundle on 2026-12-24; see identity provenance in the
-/// compatibility notes. The remote web build is separate from the native host version.
+/// compatibility notes.
 pub const CLIENT_BUILD_NUMBER: u64 = 700_817;
 mod locale;
 pub use locale::{accept_language, discord_locale, system_locale, timezone};
-/// Stable host versions from Discord's platform update manifests.
-/// Keep the platform mapping explicit: a macOS host version is not a Linux/Windows one.
-fn desktop_version() -> &'static str {
-	match std::env::consts::OS {
-		"windows" => "1.0.9275",
-		"macos" => "0.0.422",
-		_ => "1.0.169",
-	}
-}
-/// Retained paired engine baseline: the pinned wreq-util has no Chromium 152 profile.
-/// The downloaded Linux core declares Electron 44.9.3, so this is not a current runtime claim.
-const ELECTRON_VERSION: &str = "42.7.1";
-const DESKTOP_CHROMIUM_VERSION: &str = "148.0.7778.280";
+/// Full Chromium version paired with `wreq-util` `Profile::Chrome131` on every transport.
+const WEB_CHROMIUM_VERSION: &str = "131.0.0.0";
 const WEBKIT: bool = !cfg!(windows);
 
 /// Discord's spelling of the host operating system.
@@ -51,41 +39,30 @@ fn platform_token() -> &'static str {
 	}
 }
 
-/// Baseline OS version for `X-Super-Properties`, matching the host OS family.
+/// Discord Web OS version token for `X-Super-Properties`, matching the host OS family.
 fn os_version() -> &'static str {
 	match std::env::consts::OS {
-		"windows" => "10.0.22631",
-		"macos" => "14.5.0",
-		_ => "6.8.0",
+		"windows" => "10",
+		"macos" => "10.15.7",
+		_ => "",
 	}
 }
 
-/// Architecture token in Discord's desktop client format.
-fn arch_name() -> &'static str {
-	match std::env::consts::ARCH {
-		"x86_64" => "x64",
-		"aarch64" => "arm64",
-		"x86" => "ia32",
-		other => other,
-	}
-}
-
-/// Desktop application name used in super-properties (unofficial).
+/// Browser name used in Discord Web super-properties.
 pub fn browser() -> &'static str {
-	"Discord Client"
+	"Chrome"
 }
 
-/// Electron version paired with [`browser`].
+/// Chromium version paired with [`browser`].
 pub fn browser_version() -> String {
-	ELECTRON_VERSION.to_owned()
+	WEB_CHROMIUM_VERSION.to_owned()
 }
 
-/// Desktop transport identity; this does not change the native UI into Electron.
+/// Discord Web Chrome 131 transport identity matching `Profile::Chrome131`.
 pub fn user_agent() -> String {
 	format!(
-		"Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) discord/{} Chrome/{DESKTOP_CHROMIUM_VERSION} Electron/{ELECTRON_VERSION} Safari/537.36",
-		platform_token(),
-		desktop_version()
+		"Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{WEB_CHROMIUM_VERSION} Safari/537.36",
+		platform_token()
 	)
 }
 
@@ -109,7 +86,7 @@ mod transport;
 #[cfg(feature = "transport")]
 pub use transport::{discord_request, emulation, rest_header_order, websocket};
 
-/// Chromium client hints paired with the desktop transport baseline.
+/// Chromium client hints matching `wreq-util` `Profile::Chrome131`.
 pub fn client_hints() -> Option<[(&'static str, String); 3]> {
 	let platform = match std::env::consts::OS {
 		"macos" => "macOS",
@@ -119,40 +96,95 @@ pub fn client_hints() -> Option<[(&'static str, String); 3]> {
 	Some([
 		(
 			"sec-ch-ua",
-			r#""Not/A)Brand";v="99", "Chromium";v="148""#.to_owned(),
+			r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#.to_owned(),
 		),
 		("sec-ch-ua-mobile", "?0".to_owned()),
 		("sec-ch-ua-platform", format!("\"{platform}\"")),
 	])
 }
 
-/// Encodings supported by the desktop transport.
+/// Encodings supported by the Chrome 131 transport.
 pub fn accept_encoding() -> &'static str {
 	"gzip, deflate, br, zstd"
+}
+
+/// Generates an RFC 9562 UUIDv4 using stdlib OS-seeded hashing without extra crate dependencies.
+fn uuid_v4(salt: u64) -> String {
+	use std::collections::hash_map::RandomState;
+	use std::hash::{BuildHasher, Hasher};
+	let mut bytes = [0u8; 16];
+	let nanos = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map_or(0u128, |d| d.as_nanos());
+	let pid = u64::from(std::process::id());
+	for (idx, chunk) in bytes.chunks_exact_mut(8).enumerate() {
+		let mut hasher = RandomState::new().build_hasher();
+		hasher.write_u64(pid);
+		hasher.write_u128(nanos);
+		hasher.write_u64(salt);
+		hasher.write_usize(idx);
+		chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+	}
+	bytes[6] = (bytes[6] & 0x0f) | 0x40;
+	bytes[8] = (bytes[8] & 0x3f) | 0x80;
+	format!(
+		"{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+		bytes[0],
+		bytes[1],
+		bytes[2],
+		bytes[3],
+		bytes[4],
+		bytes[5],
+		bytes[6],
+		bytes[7],
+		bytes[8],
+		bytes[9],
+		bytes[10],
+		bytes[11],
+		bytes[12],
+		bytes[13],
+		bytes[14],
+		bytes[15]
+	)
+}
+
+/// Stable per-process UUIDv4 for Discord Web `client_launch_id`.
+fn client_launch_id() -> &'static str {
+	static LAUNCH_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+	LAUNCH_ID.get_or_init(|| uuid_v4(1))
+}
+
+/// Stable per-process UUIDv4 for Discord Web `client_heartbeat_session_id`.
+fn client_heartbeat_session_id() -> &'static str {
+	static HEARTBEAT_SESSION_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+	HEARTBEAT_SESSION_ID.get_or_init(|| uuid_v4(2))
 }
 
 /// Gateway `identify.d.properties` and the decoded `X-Super-Properties` payload.
 pub fn properties() -> String {
 	// Hand-built JSON keeps this crate free of a serde dependency; every value is a fixed
-	// literal or a validated ASCII string (see `locale`), so no escaping is required.
+	// literal, a validated ASCII string (see `locale`), an integer, or a lowercase UUIDv4,
+	// so no escaping is required.
 	format!(
 		concat!(
-			"{{\"os\":\"{os}\",\"browser\":\"{browser}\",\"system_locale\":\"{locale}\",",
-			"\"has_client_mods\":false,",
+			"{{\"os\":\"{os}\",\"browser\":\"{browser}\",\"device\":\"\",",
+			"\"system_locale\":\"{locale}\",\"has_client_mods\":false,",
 			"\"browser_user_agent\":\"{ua}\",\"browser_version\":\"{version}\",",
-			"\"os_version\":\"{os_version}\",\"os_arch\":\"{arch}\",\"app_arch\":\"{arch}\",",
-			"\"client_version\":\"{desktop_version}\",\"release_channel\":\"stable\",",
-			"\"client_build_number\":{build},\"client_event_source\":null}}"
+			"\"os_version\":\"{os_version}\",\"referrer\":\"\",\"referring_domain\":\"\",",
+			"\"referrer_current\":\"\",\"referring_domain_current\":\"\",",
+			"\"release_channel\":\"stable\",\"client_build_number\":{build},",
+			"\"client_event_source\":null,\"client_launch_id\":\"{launch_id}\",",
+			"\"client_heartbeat_session_id\":\"{heartbeat_id}\",\"client_app_state\":\"focused\"}}"
 		),
 		os = os_name(),
-		locale = system_locale(),
 		browser = browser(),
+		locale = system_locale(),
 		ua = user_agent(),
 		version = browser_version(),
 		os_version = os_version(),
-		arch = arch_name(),
 		build = CLIENT_BUILD_NUMBER,
-		desktop_version = desktop_version(),
+		launch_id = client_launch_id(),
+		heartbeat_id = client_heartbeat_session_id(),
 	)
 }
 
@@ -250,32 +282,98 @@ mod tests {
 		}
 	}
 
+	fn valid_uuid_v4(value: &str) -> bool {
+		let bytes = value.as_bytes();
+		bytes.len() == 36
+			&& [8, 13, 18, 23].iter().all(|&i| bytes[i] == b'-')
+			&& bytes[14] == b'4'
+			&& matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+			&& bytes.iter().enumerate().all(|(i, &b)| {
+				[8, 13, 18, 23].contains(&i) || b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+			})
+	}
+
 	#[test]
-	fn desktop_properties_omit_web_referrer_fields_and_populate_platform_metadata() {
+	fn web_chrome131_identity_and_properties_are_coherent() {
 		let json = properties();
-		assert!(json.contains("\"browser\":\"Discord Client\""));
-		assert!(json.contains("\"has_client_mods\":false"));
-		assert!(json.contains(&format!("\"os_version\":\"{}\"", os_version())));
-		assert!(!os_version().is_empty());
-		assert!(json.contains(&format!("\"os_arch\":\"{}\"", arch_name())));
-		assert!(json.contains(&format!("\"app_arch\":\"{}\"", arch_name())));
-		for web_only in [
-			"\"device\":",
-			"\"referrer\":",
-			"\"referring_domain\":",
-			"\"referrer_current\":",
-			"\"referring_domain_current\":",
-		] {
-			assert!(!json.contains(web_only), "unexpected field {web_only}");
+		let ua = user_agent();
+		assert_eq!(browser(), "Chrome");
+		assert_eq!(browser_version(), "131.0.0.0");
+		assert!(ua.contains("Chrome/131.0.0.0 Safari/537.36"));
+		assert!(!ua.contains("Electron/"));
+		assert!(!ua.contains("discord/"));
+		if cfg!(windows) {
+			assert_eq!(
+				ua,
+				"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+			);
+			assert!(json.contains("\"os_version\":\"10\""));
+		} else if cfg!(target_os = "macos") {
+			assert_eq!(
+				ua,
+				"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+			);
+			assert!(json.contains("\"os_version\":\"10.15.7\""));
+		} else {
+			assert_eq!(
+				ua,
+				"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+			);
+			assert!(json.contains("\"os_version\":\"\""));
 		}
+		let hints = client_hints().unwrap();
+		assert_eq!(hints[0].0, "sec-ch-ua");
+		assert_eq!(
+			hints[0].1,
+			r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#
+		);
+		for required in [
+			"\"browser\":\"Chrome\"",
+			"\"device\":\"\"",
+			"\"has_client_mods\":false",
+			"\"browser_version\":\"131.0.0.0\"",
+			"\"referrer\":\"\"",
+			"\"referring_domain\":\"\"",
+			"\"referrer_current\":\"\"",
+			"\"referring_domain_current\":\"\"",
+			"\"release_channel\":\"stable\"",
+			"\"client_event_source\":null",
+			"\"client_app_state\":\"focused\"",
+		] {
+			assert!(json.contains(required), "missing field {required}");
+		}
+		for desktop_only in [
+			"\"client_version\":",
+			"\"os_arch\":",
+			"\"app_arch\":",
+			"\"os_sdk_version\":",
+			"\"native_build_number\":",
+			"\"launch_signature\":",
+		] {
+			assert!(
+				!json.contains(desktop_only),
+				"unexpected desktop field {desktop_only}"
+			);
+		}
+		let launch_id = client_launch_id();
+		let heartbeat_id = client_heartbeat_session_id();
+		assert!(valid_uuid_v4(launch_id), "invalid launch_id: {launch_id}");
+		assert!(
+			valid_uuid_v4(heartbeat_id),
+			"invalid heartbeat_id: {heartbeat_id}"
+		);
+		assert_ne!(launch_id, heartbeat_id);
+		assert_eq!(launch_id, client_launch_id());
+		assert_eq!(heartbeat_id, client_heartbeat_session_id());
+		assert!(json.contains(&format!("\"client_launch_id\":\"{launch_id}\"")));
+		assert!(json.contains(&format!(
+			"\"client_heartbeat_session_id\":\"{heartbeat_id}\""
+		)));
 		assert!(set_installation_id("synthetic-install-id"));
 		assert_eq!(installation_id().as_deref(), Some("synthetic-install-id"));
 		clear_installation_id();
 		assert_eq!(installation_id(), None);
 		assert!(json.contains(&format!("\"client_build_number\":{CLIENT_BUILD_NUMBER}")));
 		assert_eq!(CLIENT_BUILD_NUMBER, 700_817);
-		if cfg!(windows) {
-			assert_eq!(desktop_version(), "1.0.9275");
-		}
 	}
 }

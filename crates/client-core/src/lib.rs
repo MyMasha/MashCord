@@ -523,6 +523,14 @@ pub struct Startup {
 	pub threads: Vec<model::threads::Change>,
 	/// Initial presence and idle timeout decoded from Gateway `READY.user_settings_proto`.
 	pub initial_status: Option<(model::OwnPresence, Option<u32>)>,
+	/// Initial server folders decoded from Gateway `READY.user_settings_proto`.
+	pub initial_guild_folders: Option<model::guild_folders::Settings>,
+	/// Initial activity sharing preference (`status.show_current_game`) from `READY.user_settings_proto`.
+	pub initial_activity_sharing: Option<bool>,
+	/// Initial messaging permissions decoded from Gateway `READY.user_settings_proto`.
+	pub initial_messaging_permissions: Option<model::messaging_permissions::Snapshot>,
+	/// Whether `READY.user_settings_proto` was present and decoded cleanly.
+	pub has_user_settings_proto: bool,
 }
 impl Startup {
 	/// Validate and build the permission mirror on the Gateway worker before enqueueing.
@@ -569,6 +577,14 @@ impl Startup {
 				.notifications
 				.as_ref()
 				.map_or(0, notifications::Event::bytes)
+			+ self
+				.initial_guild_folders
+				.as_ref()
+				.map_or(0, model::guild_folders::Settings::heap_bytes)
+			+ self.initial_messaging_permissions.as_ref().map_or(0, |s| {
+				s.bytes()
+					.saturating_sub(size_of::<model::messaging_permissions::Snapshot>())
+			})
 	}
 }
 pub struct PreparedStartup {
@@ -3489,7 +3505,10 @@ impl State {
 				request,
 				result: Err(auth::Failure::RateLimited),
 			});
-			self.read_state.status = Some((channel, "Work queue full; read marker was not sent"));
+			if self.auth == auth::AuthState::Authenticated {
+				self.read_state.status =
+					Some((channel, "Work queue full; read marker was not sent"));
+			}
 			return;
 		}
 		if let Command::MarkGuildRead { guild, request } = command {
@@ -3563,7 +3582,9 @@ impl State {
 				},
 			};
 			let _ = self.apply_reactions(event);
-			self.status = "Work queue full; reaction action was not sent";
+			if self.auth == auth::AuthState::Authenticated {
+				self.status = "Work queue full; reaction action was not sent";
+			}
 			return;
 		}
 		if let Command::JoinInvite { request, .. } = command {
@@ -3690,7 +3711,9 @@ impl State {
 				return;
 			}
 			self.cancel_history();
-			self.status = "Work queue full; action was not sent";
+			if self.auth == auth::AuthState::Authenticated {
+				self.status = "Work queue full; action was not sent";
+			}
 			self.freshness = Freshness::Stale;
 			return;
 		}
@@ -3710,7 +3733,9 @@ impl State {
 			});
 			return;
 		}
-		self.status = "Work queue full; action was not sent";
+		if self.auth == auth::AuthState::Authenticated {
+			self.status = "Work queue full; action was not sent";
+		}
 		self.freshness = Freshness::Stale;
 	}
 	/// Apply an incoming event envelope to update local state and reconciliation caches.
@@ -3754,6 +3779,10 @@ impl State {
 				mut warnings,
 				threads,
 				initial_status: _,
+				initial_guild_folders,
+				initial_activity_sharing: _,
+				initial_messaging_permissions,
+				has_user_settings_proto: _,
 			} = data;
 			self.apply_with_permissions(
 				Envelope {
@@ -3779,6 +3808,15 @@ impl State {
 			}
 			let _ =
 				self.apply_notification_preferences(notifications::Event::Presence(session_dnd));
+			if let Some(folders) = initial_guild_folders {
+				self.seed_guild_folders(folders);
+				self.account_settings_stale.folders = false;
+			}
+			if let Some(messaging) = initial_messaging_permissions {
+				self.seed_messaging_permissions(messaging);
+				self.account_settings_stale.text_and_images = false;
+				self.account_settings_stale.privacy = false;
+			}
 			self.apply(Envelope {
 				generation: envelope.generation,
 				event: Event::StartupWarnings(warnings),

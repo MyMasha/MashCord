@@ -76,8 +76,12 @@ fn route_label(method: &Method, path: &str) -> Box<str> {
 			previous,
 			"invites" | "templates" | "gift-codes" | "reactions"
 		) || before == "webhooks";
+		let settings_proto_version =
+			before == "@me" && previous == "settings-proto" && matches!(part, "1" | "2");
 		(before, previous) = (previous, part);
-		if part.bytes().all(|byte| byte.is_ascii_digit()) {
+		if settings_proto_version {
+			label.push_str(part);
+		} else if part.bytes().all(|byte| byte.is_ascii_digit()) {
 			label.push_str("{id}");
 		} else if !free_form
 			&& part.len() <= MAX_WORD
@@ -300,6 +304,17 @@ pub fn reset_installation_probe() {
 	INSTALLATION_ASKED.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Returns true when the Discord device cookie jar holds at least one cookie for `discord.com`.
+fn has_discord_cookies() -> bool {
+	let Ok(uri) = "https://discord.com/app".parse::<wreq::Uri>() else {
+		return false;
+	};
+	!matches!(
+		wreq::cookie::CookieStore::cookies(device::store().as_ref(), &uri, wreq::Version::HTTP_2),
+		wreq::cookie::Cookies::Empty
+	)
+}
+
 /// Static redacted label for a Cloudflare HTML/plain-text block page.
 fn cloudflare_block_reason(status: StatusCode, content_type: &str) -> &'static str {
 	let html = content_type.starts_with("text/html");
@@ -400,7 +415,6 @@ fn api_client(route: &proxy::ApiProxy) -> Result<Client, Failure> {
 		.timeout(Duration::from_secs(20))
 		.connect_timeout(Duration::from_secs(10))
 		.default_headers(fingerprint_headers()?)
-		.orig_headers(client_core::fingerprint::rest_header_order())
 		.cookie_provider(device::store().clone());
 	route
 		.client_builder(builder)
@@ -470,39 +484,122 @@ impl DiscordApi {
 			timeout_clock: std::sync::Mutex::new(None),
 		})
 	}
+	/// Warms Discord's cookie jar with one bounded HTML navigation request when no
+	/// `https://discord.com` cookies are stored yet, matching a real Chrome 131 load.
+	async fn warm_device_cookies(&self, app_url: &str) {
+		const MAX_WARMUP_BYTES: usize = 512 * 1024;
+		let warm = async {
+			let client = self.rest_client().await.ok()?;
+			let mut request = client
+				.get(app_url)
+				.default_headers(false)
+				.header(
+					wreq::header::USER_AGENT,
+					client_core::fingerprint::user_agent(),
+				)
+				.header(wreq::header::ACCEPT, "text/html,application/xhtml+xml")
+				.header(
+					wreq::header::ACCEPT_ENCODING,
+					client_core::fingerprint::accept_encoding(),
+				)
+				.header(
+					wreq::header::ACCEPT_LANGUAGE,
+					client_core::fingerprint::accept_language(),
+				)
+				.header("sec-fetch-site", "none")
+				.header("sec-fetch-mode", "navigate")
+				.header("sec-fetch-dest", "document");
+			if let Some(hints) = client_core::fingerprint::client_hints() {
+				for (name, value) in hints {
+					if let Ok(value) = HeaderValue::from_str(&value) {
+						request = request.header(name, value);
+					}
+				}
+			}
+			let response = request.send().await.ok()?;
+			let status = response.status();
+			if !status.is_success() {
+				diagnostics::record_fields(
+					diagnostics::Category::Session,
+					diagnostics::Level::Warn,
+					"device cookie warmup non-2xx",
+					&[("status", status.as_u16().into())],
+				);
+			}
+			// Drain at most 512 KiB so cookies are settled and the connection closes cleanly.
+			let mut drained = 0usize;
+			let mut body = std::pin::pin!(response.bytes_stream());
+			while let Some(Ok(chunk)) = futures_util::StreamExt::next(&mut body).await {
+				drained = drained.saturating_add(chunk.len());
+				if drained >= MAX_WARMUP_BYTES {
+					break;
+				}
+			}
+			Some(())
+		};
+		let _ = tokio::time::timeout(Duration::from_secs(5), warm).await;
+	}
 	/// Asks Discord once for this device's installation ID and keeps it, before the Gateway
-	/// identifies. Unofficial: SakuraCord's desktop sign-in reads it from an unauthenticated
-	/// `GET /apex/experiments?surface=2`. Best effort and bounded; MashCord works without it.
+	/// identifies. Unofficial: SakuraCord's sign-in reads it from an unauthenticated
+	/// `GET /apex/experiments?surface=2`. When no Discord cookies are present yet, warms the
+	/// device cookie jar with a bounded `GET /app` navigation request first. Best effort and
+	/// bounded; MashCord works without it.
 	pub async fn ensure_installation(&self) {
 		#[derive(serde::Deserialize)]
 		struct Apex {
 			installation: String,
 		}
+		let has_cookies = has_discord_cookies();
 		// One attempt per process: a reconnect must not wait on an endpoint that gave no ID.
 		// Without a route yet the request could only wait; a later connection asks instead.
-		if client_core::fingerprint::installation_id().is_some()
+		if (client_core::fingerprint::installation_id().is_some() && has_cookies)
 			|| self.proxy_receiver.borrow().is_none()
 			|| INSTALLATION_ASKED.swap(true, std::sync::atomic::Ordering::Relaxed)
 		{
 			return;
 		}
 		#[cfg(not(test))]
-		let base = API_ORIGIN;
+		let (base, app_url) = (API_ORIGIN, "https://discord.com/app".to_owned());
 		#[cfg(test)]
-		let base = self.base.as_str();
+		let (base, app_url) = (
+			self.base.as_str(),
+			self.base.strip_suffix("/api/v9").map_or_else(
+				|| format!("{}/app", self.base),
+				|origin| format!("{origin}/app"),
+			),
+		);
+		if !has_cookies {
+			self.warm_device_cookies(&app_url).await;
+		}
+		if client_core::fingerprint::installation_id().is_some() {
+			return;
+		}
 		let fetch = async {
 			let response = self
 				.rest_client()
 				.await
 				.ok()?
 				.get(format!("{base}/apex/experiments?surface=2"))
+				.header(wreq::header::REFERER, "https://discord.com/channels/@me")
 				.send()
 				.await
 				.ok()?;
-			if !response.status().is_success()
-				|| response
-					.content_length()
-					.is_some_and(|n| n > MAX_WIRE as u64)
+			let status = response.status();
+			if !status.is_success() {
+				diagnostics::record_fields(
+					diagnostics::Category::Session,
+					diagnostics::Level::Warn,
+					"installation probe non-2xx",
+					&[
+						("status", status.as_u16().into()),
+						("route", "GET /apex/experiments".into()),
+					],
+				);
+				return None;
+			}
+			if response
+				.content_length()
+				.is_some_and(|n| n > MAX_WIRE as u64)
 			{
 				return None;
 			}
@@ -589,13 +686,13 @@ impl DiscordApi {
 				("advisory", advisory.into()),
 			],
 		);
+		// Optional reads must never abort Gateway sign-in, wipe device cookies, or lock out later calls.
+		if advisory {
+			return Failure::ServiceBlocked;
+		}
 		if is_cloudflare_block(reason, code) {
 			crate::device::clear();
 			reset_installation_probe();
-		}
-		// Optional reads must never abort Gateway sign-in or lock out later calls.
-		if advisory {
-			return Failure::ServiceBlocked;
 		}
 		self.note_stop(reason, code, method, path);
 		let delay = safe_delay(retry_after)
@@ -4912,7 +5009,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn ensure_installation_omits_referer_header() {
+	async fn ensure_installation_sends_referer_and_warms_cookies() {
 		let _guard = device::TEST_LOCK.lock().await;
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let mut api = DiscordApi::new(Arc::new(
@@ -4920,28 +5017,49 @@ mod tests {
 		))
 		.unwrap();
 		api.base = format!("http://{}", listener.local_addr().unwrap());
-		client_core::fingerprint::clear_installation_id();
+		device::clear();
 		reset_installation_probe();
 		let (seen, rx) = tokio::sync::oneshot::channel();
 		let server = tokio::spawn(async move {
-			let (mut socket, _) = listener.accept().await.unwrap();
-			let mut request = [0; 4096];
-			let n = socket.read(&mut request).await.unwrap();
-			let text = String::from_utf8_lossy(&request[..n]).into_owned();
-			let body = r#"{"installation":"synthetic-probe-install"}"#;
-			let response = format!(
-				"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-				body.len()
-			);
-			let _ = socket.write_all(response.as_bytes()).await;
-			let _ = seen.send(text);
+			let mut requests = Vec::with_capacity(2);
+			for (content_type, body) in [
+				("text/html", "<html></html>"),
+				(
+					"application/json",
+					r#"{"installation":"synthetic-probe-install"}"#,
+				),
+			] {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut request = [0; 4096];
+				let n = socket.read(&mut request).await.unwrap();
+				requests.push(String::from_utf8_lossy(&request[..n]).into_owned());
+				let response = format!(
+					"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+					body.len()
+				);
+				let _ = socket.write_all(response.as_bytes()).await;
+			}
+			let _ = seen.send(requests);
 		});
 		api.ensure_installation().await;
-		let raw = rx.await.unwrap_or_default();
-		assert!(raw.starts_with("GET /apex/experiments?surface=2 HTTP/1.1\r\n"));
-		assert!(!raw.to_ascii_lowercase().contains("\r\nreferer:"));
-		assert!(raw.contains("\r\nUser-Agent: "));
-		assert!(raw.contains("\r\nX-Super-Properties: "));
+		let requests = rx.await.unwrap_or_default();
+		assert_eq!(requests.len(), 2);
+		let raw_app = &requests[0];
+		let lower_app = raw_app.to_ascii_lowercase();
+		assert!(raw_app.starts_with("GET /app HTTP/1.1\r\n"));
+		assert!(lower_app.contains("\r\nsec-fetch-mode: navigate\r\n"));
+		assert!(lower_app.contains("\r\nsec-fetch-dest: document\r\n"));
+		assert!(lower_app.contains("\r\nsec-fetch-site: none\r\n"));
+		assert!(lower_app.contains("\r\naccept: text/html,application/xhtml+xml\r\n"));
+		assert!(lower_app.contains("\r\nuser-agent: "));
+		assert!(!lower_app.contains("\r\nx-super-properties:"));
+		assert!(!lower_app.contains("\r\nreferer:"));
+		let raw_apex = &requests[1];
+		let lower_apex = raw_apex.to_ascii_lowercase();
+		assert!(raw_apex.starts_with("GET /apex/experiments?surface=2 HTTP/1.1\r\n"));
+		assert!(lower_apex.contains("\r\nreferer: https://discord.com/channels/@me\r\n"));
+		assert!(raw_apex.contains("\r\nUser-Agent: "));
+		assert!(raw_apex.contains("\r\nX-Super-Properties: "));
 		assert_eq!(
 			client_core::fingerprint::installation_id().as_deref(),
 			Some("synthetic-probe-install")
@@ -4951,20 +5069,28 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn block_response_clears_device_state_and_logs_route() {
+	async fn block_response_clears_device_only_on_terminal_block() {
 		let _guard = device::TEST_LOCK.lock().await;
 		let previous_level = diagnostics::level();
 		diagnostics::set_level(diagnostics::Level::Warn);
-		for (reason, status, code) in [
+		for (reason, status, code, advisory) in [
 			(
 				"REST HTTP 403 (cloudflare_code)",
 				StatusCode::FORBIDDEN,
 				Some(40333),
+				true,
+			),
+			(
+				"REST HTTP 403 (cloudflare_code)",
+				StatusCode::FORBIDDEN,
+				Some(40333),
+				false,
 			),
 			(
 				"REST HTTP 403 (cloudflare_html)",
 				StatusCode::FORBIDDEN,
 				None,
+				false,
 			),
 		] {
 			let api = DiscordApi::new(Arc::new(
@@ -4983,20 +5109,58 @@ mod tests {
 					&Method::GET,
 					"/users/@me/connections",
 					None,
-					true,
+					advisory,
 				)
 				.await;
 			assert_eq!(failure, Failure::ServiceBlocked);
-			assert_eq!(client_core::fingerprint::installation_id(), None);
-			assert!(!INSTALLATION_ASKED.load(std::sync::atomic::Ordering::Relaxed));
-			assert_eq!(api.stop_reason(), None);
+			if advisory {
+				assert_eq!(
+					client_core::fingerprint::installation_id().as_deref(),
+					Some("synthetic-stale-id")
+				);
+				assert!(INSTALLATION_ASKED.load(std::sync::atomic::Ordering::Relaxed));
+				assert_eq!(api.stop_reason(), None);
+			} else {
+				assert_eq!(client_core::fingerprint::installation_id(), None);
+				assert!(!INSTALLATION_ASKED.load(std::sync::atomic::Ordering::Relaxed));
+				assert_eq!(api.stop_reason(), Some(Failure::ServiceBlocked));
+			}
 			let recent = diagnostics::recent(8);
 			assert!(
 				recent.contains(r#"route="GET /users/@me/connections""#),
 				"expected route in diagnostics, got: {recent}"
 			);
 		}
+		client_core::fingerprint::clear_installation_id();
 		diagnostics::set_level(previous_level);
+	}
+
+	#[test]
+	fn route_label_preserves_settings_proto_versions() {
+		assert_eq!(
+			route_label(&Method::GET, "/users/@me/settings-proto/1").as_ref(),
+			"GET /users/@me/settings-proto/1"
+		);
+		assert_eq!(
+			route_label(&Method::PATCH, "/users/@me/settings-proto/1").as_ref(),
+			"PATCH /users/@me/settings-proto/1"
+		);
+		assert_eq!(
+			route_label(&Method::GET, "/users/@me/settings-proto/2").as_ref(),
+			"GET /users/@me/settings-proto/2"
+		);
+		assert_eq!(
+			route_label(&Method::PATCH, "/users/@me/settings-proto/2").as_ref(),
+			"PATCH /users/@me/settings-proto/2"
+		);
+		assert_eq!(
+			route_label(&Method::GET, "/users/@me/settings-proto/9").as_ref(),
+			"GET /users/@me/settings-proto/{id}"
+		);
+		assert_eq!(
+			route_label(&Method::GET, "/channels/12345/messages").as_ref(),
+			"GET /channels/{id}/messages"
+		);
 	}
 
 	#[tokio::test]

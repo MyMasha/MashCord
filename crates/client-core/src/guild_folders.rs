@@ -51,6 +51,16 @@ impl State {
 		Some(Command::GuildFolders(Some((base, settings))))
 	}
 
+	pub(crate) fn seed_guild_folders(&mut self, settings: Settings) {
+		if !settings.valid() {
+			return;
+		}
+		self.guild_folders = Some(settings);
+		self.folders_pending = false;
+		self.folders_stale = false;
+		self.folders_error = None;
+	}
+
 	pub fn apply_guild_folders(&mut self, result: Result<Settings, Failure>) {
 		if !self.folders_pending {
 			return;
@@ -110,5 +120,32 @@ mod tests {
 			event: Event::GuildFolders(Ok(changed)),
 		});
 		assert!(state.guild_folders.is_none());
+	}
+
+	#[test]
+	fn ready_seed_hydrates_folders_and_clears_stale_or_pending() {
+		let seeded = Settings {
+			version: 7,
+			..Settings::default()
+		};
+		let mut state = State {
+			auth: AuthState::Authenticated,
+			gateway_connected: true,
+			folders_pending: true,
+			folders_stale: true,
+			folders_error: Some("previous error"),
+			..State::default()
+		};
+		state.seed_guild_folders(seeded.clone());
+		assert_eq!(state.guild_folders.as_ref(), Some(&seeded));
+		assert!(!state.folders_pending);
+		assert!(!state.folders_stale);
+		assert!(state.folders_error.is_none());
+		// Invalid settings are ignored without clobbering the hydrated layout.
+		state.seed_guild_folders(Settings {
+			version: u64::MAX,
+			..Settings::default()
+		});
+		assert_eq!(state.guild_folders.as_ref(), Some(&seeded));
 	}
 }

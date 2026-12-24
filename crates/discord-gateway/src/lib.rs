@@ -116,17 +116,44 @@ impl Site {
 	}
 }
 
-/// The site of the step in progress. A mutex only so the session future stays `Send`.
+/// The site of the step in progress, plus close metadata when the step is a close frame.
+#[derive(Clone, Copy, Default)]
+struct SiteSnapshot {
+	site: Site,
+	last_op: Option<u8>,
+	elapsed_ms: Option<u64>,
+	reason: CloseReason,
+}
+/// A mutex only so the session future stays `Send`.
 #[derive(Default)]
-struct SiteCell(std::sync::Mutex<Site>);
+struct SiteCell(std::sync::Mutex<SiteSnapshot>);
 impl SiteCell {
 	fn set(&self, site: Site) {
 		if let Ok(mut current) = self.0.lock() {
-			*current = site;
+			*current = SiteSnapshot {
+				site,
+				..SiteSnapshot::default()
+			};
 		}
 	}
-	fn get(&self) -> Site {
-		self.0.lock().map_or(Site::Local, |site| *site)
+	fn set_close(
+		&self,
+		code: u16,
+		last_op: Option<u8>,
+		elapsed_ms: Option<u64>,
+		reason: CloseReason,
+	) {
+		if let Ok(mut current) = self.0.lock() {
+			*current = SiteSnapshot {
+				site: Site::Close(code),
+				last_op,
+				elapsed_ms,
+				reason,
+			};
+		}
+	}
+	fn snapshot(&self) -> SiteSnapshot {
+		self.0.lock().map_or_default(|snapshot| *snapshot)
 	}
 }
 
@@ -218,9 +245,63 @@ fn dispatch_label(name: &str) -> &'static str {
 		.unwrap_or("other")
 }
 
+/// Bounded, printable-ASCII WebSocket close reason (at most 96 bytes), `Copy` for reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseReason {
+	bytes: [u8; 96],
+	len: u8,
+}
+impl Default for CloseReason {
+	fn default() -> Self {
+		Self::EMPTY
+	}
+}
+impl CloseReason {
+	pub const EMPTY: Self = Self {
+		bytes: [0; 96],
+		len: 0,
+	};
+	pub fn from_wire(text: &str) -> Self {
+		let mut bytes = [0; 96];
+		let mut len = 0usize;
+		for ch in text.chars() {
+			if len == bytes.len() {
+				break;
+			}
+			let byte = if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u8)) {
+				ch as u8
+			} else if ch.is_whitespace() {
+				b' '
+			} else {
+				b'?'
+			};
+			bytes[len] = byte;
+			len += 1;
+		}
+		while len > 0 && bytes[len - 1] == b' ' {
+			len -= 1;
+		}
+		Self {
+			bytes,
+			len: len as u8,
+		}
+	}
+	pub fn is_empty(&self) -> bool {
+		self.len == 0
+	}
+	pub fn as_str(&self) -> &str {
+		std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+	}
+	pub fn as_str_or_none(&self) -> &str {
+		if self.len == 0 { "none" } else { self.as_str() }
+	}
+}
+
 /// What the Gateway did about a close or failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+	/// A lifecycle milestone (`READY` / `READY_SUPPLEMENTAL`) logged without replacing the last close report.
+	Milestone,
 	/// The socket closed and ordinary recovery continues.
 	Reconnecting,
 	/// A fresh session follows after this many seconds.
@@ -231,8 +312,7 @@ pub enum Action {
 	BudgetSpent,
 	Stopped,
 }
-/// One Gateway close, recovery or stop, for the diagnostics log and report. Fixed vocabulary
-/// only: no identifiers, credentials or remote text.
+/// One Gateway close, recovery, stop or milestone, for the diagnostics log and report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
 	pub cause: &'static str,
@@ -244,7 +324,46 @@ pub struct Report {
 	pub ready: bool,
 	/// Fresh-session recoveries charged in the current window.
 	pub recoveries: u8,
+	/// Most recent client Gateway opcode sent on this socket, if any.
+	pub last_op: Option<u8>,
+	/// Milliseconds elapsed since this socket connected, if known.
+	pub elapsed_ms: Option<u64>,
+	/// Sanitized printable-ASCII WebSocket close reason (at most 96 bytes).
+	pub reason: CloseReason,
 	pub action: Action,
+}
+
+fn frame_op(frame: &Frame) -> Option<u8> {
+	let Frame::Text(text) = frame else {
+		return None;
+	};
+	#[derive(serde::Deserialize)]
+	struct OpOnly {
+		op: u8,
+	}
+	serde_json::from_str::<OpOnly>(text).ok().map(|p| p.op)
+}
+async fn send_op<S>(socket: &mut S, frame: Frame, op: u8, last_sent_op: &mut Option<u8>) -> bool
+where
+	S: SinkExt<Frame> + Unpin,
+{
+	*last_sent_op = Some(op);
+	matches!(
+		timeout(Duration::from_secs(5), socket.send(frame)).await,
+		Ok(Ok(()))
+	)
+}
+async fn send_packet<S>(socket: &mut S, frame: Frame, last_sent_op: &mut Option<u8>) -> bool
+where
+	S: SinkExt<Frame> + Unpin,
+{
+	if let Some(op) = frame_op(&frame) {
+		*last_sent_op = Some(op);
+	}
+	matches!(
+		timeout(Duration::from_secs(5), socket.send(frame)).await,
+		Ok(Ok(()))
+	)
 }
 
 /// Fresh sessions allowed after unreadable traffic. A local limit, not a verified service
@@ -1460,6 +1579,7 @@ async fn run_recoverable(
 		emit(event).inspect_err(|_| sink_failed.store(true, std::sync::atomic::Ordering::Relaxed))
 	};
 	let mut established = false;
+	let mut retried_4003 = false;
 	let mut budget = RecoveryBudget::default();
 	loop {
 		let Err(failure) = run_session(
@@ -1471,6 +1591,7 @@ async fn run_recoverable(
 			activity_enabled,
 			reconnect,
 			&mut established,
+			&mut retried_4003,
 			&site,
 			report,
 			&emit,
@@ -1481,13 +1602,17 @@ async fn run_recoverable(
 		else {
 			return Ok(());
 		};
-		let site = site.get();
+		let snap = site.snapshot();
+		let site = snap.site;
 		let outcome = Report {
 			cause: site.cause(),
 			dispatch: site.dispatch(),
 			code: site.code(),
 			ready: established,
 			recoveries: 0,
+			last_op: snap.last_op,
+			elapsed_ms: snap.elapsed_ms,
+			reason: snap.reason,
 			action: Action::Stopped,
 		};
 		if !established
@@ -1539,6 +1664,7 @@ async fn run_session(
 	activity_enabled: bool,
 	reconnect: Option<&Notify>,
 	established: &mut bool,
+	retried_4003: &mut bool,
 	site: &SiteCell,
 	report: &(dyn Fn(Report) + Sync),
 	emit: &impl Fn(Event) -> Result<(), Failure>,
@@ -1661,6 +1787,8 @@ async fn run_session(
 			attempt = next_attempt(attempt, None);
 			continue;
 		};
+		let connected_at = Instant::now();
+		let mut last_sent_op: Option<u8> = None;
 		let mut compression = compression::Decoder::default();
 		site.set(Site::Frame);
 		let Some(hello) = recoverable_wait(
@@ -1689,8 +1817,30 @@ async fn run_session(
 			return Err(failure);
 		}
 		if let Ok(Ok(Frame::Close(Some(close)))) = &hello {
-			site.set(Site::Close(close.code.into()));
-			state.close(close.code.into())?;
+			let code = u16::from(close.code);
+			let reason = CloseReason::from_wire(&close.reason);
+			let elapsed_ms = Some(connected_at.elapsed().as_millis() as u64);
+			site.set_close(code, last_sent_op, elapsed_ms, reason);
+			if code == 4003 && was_ready && !*retried_4003 {
+				*retried_4003 = true;
+				report(Report {
+					cause: Site::Close(code).cause(),
+					dispatch: "",
+					code: Some(code),
+					ready: was_ready,
+					recoveries: 0,
+					last_op: last_sent_op,
+					elapsed_ms,
+					reason,
+					action: Action::Reconnecting,
+				});
+				state = ResumeState::default();
+				sleep(Duration::from_secs(2)).await;
+				backoff = Backoff::Skip;
+				attempt = next_attempt(attempt, None);
+				continue;
+			}
+			state.close(code)?;
 		}
 		let Ok(Ok(Frame::Text(text))) = hello else {
 			state.failed();
@@ -1739,14 +1889,14 @@ async fn run_session(
 		};
 		let encoded = Zeroizing::new(handshake.to_string());
 		drop(handshake);
-		if !matches!(
-			timeout(
-				Duration::from_secs(5),
-				socket.send(Frame::Text(encoded.as_str().to_owned().into())),
-			)
-			.await,
-			Ok(Ok(()))
-		) {
+		if !send_op(
+			&mut socket,
+			Frame::Text(encoded.as_str().to_owned().into()),
+			if resuming { 6 } else { 2 },
+			&mut last_sent_op,
+		)
+		.await
+		{
 			state.failed();
 			attempt = next_attempt(attempt, None);
 			continue;
@@ -1759,6 +1909,8 @@ async fn run_session(
 		);
 		timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 		let mut ready_at: Option<Instant> = None;
+		let mut supplemental_ready = false;
+		let mut supplemental_deadline: Option<Instant> = None;
 		let ready_deadline = Instant::now() + Duration::from_secs(30);
 		let mut probe_deadline: Option<Instant> = None;
 		let mut active_members: Option<ActiveMembers> = None;
@@ -1779,7 +1931,7 @@ async fn run_session(
 				observe(outgoing_activity.observation)?;
 				last_observation = Some(outgoing_activity.observation);
 			}
-			if ready_at.is_some() && !sent_members {
+			if ready_at.is_some() && supplemental_ready && !sent_members {
 				let subscription = subscriptions.borrow_and_update().clone();
 				if let Some(subscription) = subscription {
 					if subscription.list_id.len() > 32 {
@@ -1803,10 +1955,7 @@ async fn run_session(
 					});
 					if !guild_open {
 						let typing = subscription_packet(subscription.guild, true, None, false);
-						if !matches!(
-							timeout(Duration::from_secs(5), socket.send(typing)).await,
-							Ok(Ok(()))
-						) {
+						if !send_op(&mut socket, typing, 37, &mut last_sent_op).await {
 							break;
 						}
 					}
@@ -1825,17 +1974,11 @@ async fn run_session(
 							Some((subscription.channel, &away)),
 							false,
 						);
-						if !matches!(
-							timeout(Duration::from_secs(5), socket.send(away)).await,
-							Ok(Ok(()))
-						) {
+						if !send_op(&mut socket, away, 37, &mut last_sent_op).await {
 							break;
 						}
 					}
-					if !matches!(
-						timeout(Duration::from_secs(5), socket.send(ranges)).await,
-						Ok(Ok(()))
-					) {
+					if !send_op(&mut socket, ranges, 37, &mut last_sent_op).await {
 						break;
 					}
 					member_diagnostics.record("subscription sent: member ranges");
@@ -1886,7 +2029,8 @@ async fn run_session(
 			let presence_deadline = active_members
 				.as_ref()
 				.and_then(|active| active.presence_deadline);
-			let activity_deadline = if activity_enabled && ready_at.is_some() {
+			let activity_deadline = if activity_enabled && ready_at.is_some() && supplemental_ready
+			{
 				outgoing_activity.deadline()
 			} else {
 				None
@@ -1903,7 +2047,7 @@ async fn run_session(
 					// heartbeats. Confirm it now with a heartbeat; a healthy socket acknowledges it.
 					if probe_deadline.is_none() {
 						let packet = serde_json::json!({"op":1,"d":state.sequence}).to_string();
-						if !matches!(timeout(Duration::from_secs(5), socket.send(Frame::Text(packet.into()))).await, Ok(Ok(()))) { backoff = Backoff::Skip; break; }
+						if !send_op(&mut socket, Frame::Text(packet.into()), 1, &mut last_sent_op).await { backoff = Backoff::Skip; break; }
 						heartbeat.sent(Instant::now());
 						probe_deadline = Some(Instant::now() + PROBE_TIMEOUT);
 					}
@@ -1911,6 +2055,10 @@ async fn run_session(
 				_ = tokio::time::sleep_until(probe_deadline.unwrap_or(ready_deadline)), if probe_deadline.is_some() => {
 					backoff = Backoff::Skip;
 					break;
+				}
+				_ = tokio::time::sleep_until(supplemental_deadline.unwrap_or(ready_deadline)), if !supplemental_ready && supplemental_deadline.is_some() => {
+					supplemental_ready = true;
+					supplemental_deadline = None;
 				}
 				changed = own_presence.changed(), if presence_open => {
 					presence_open = changed.is_ok();
@@ -1935,7 +2083,7 @@ async fn run_session(
 					outgoing_activity.update_presence(&own_presence.borrow_and_update())?;
 					outgoing_activity.update_afk(*afk.borrow_and_update());
 					if let Some(packet) = outgoing_activity.packet(Instant::now())
-						&& !matches!(timeout(Duration::from_secs(5), socket.send(packet)).await, Ok(Ok(()))) { break; }
+						&& !send_op(&mut socket, packet, 3, &mut last_sent_op).await { break; }
 				}
 				_=tokio::time::sleep_until(direct_presence.deadline.into_iter().chain(shared_presence.deadline).min().unwrap_or(ready_deadline)), if (direct_presence.deadline.is_some() || shared_presence.deadline.is_some()) && ready_at.is_some() => {
 					if let Some(event)=direct_presence.take() { emit(event)?; }
@@ -1970,8 +2118,8 @@ async fn run_session(
 						emit(Event::Voice(client_core::voice::Event::Stream { channel, request, stream_request, event: client_core::screen::Event::Deleted { reason: None } }))?;
 					}
 					if let Some(channel)=connect && let Some(packet)=calls.packet(client_core::voice::Command::Sync { channel })?
-						&& !matches!(timeout(Duration::from_secs(5),socket.send(packet)).await,Ok(Ok(()))) {break;}
-					if let Some(packet)=packet && !matches!(timeout(Duration::from_secs(5),socket.send(packet)).await,Ok(Ok(()))) {
+						&& !send_packet(&mut socket,packet,&mut last_sent_op).await {break;}
+					if let Some(packet)=packet && !send_packet(&mut socket,packet,&mut last_sent_op).await {
 						if matches!(command,client_core::voice::Command::SetMute{..}|client_core::voice::Command::SetCamera{..}) {
 							calls.state_send_failed();
 						} else if stream {
@@ -1980,11 +2128,11 @@ async fn run_session(
 						break;
 					}
 					if let Some(channel)=connect && let Some(packet)=calls.channel_info_packet(channel)
-						&& !matches!(timeout(Duration::from_secs(5),socket.send(packet)).await,Ok(Ok(()))) {break;}
+						&& !send_packet(&mut socket,packet,&mut last_sent_op).await {break;}
 				}
 
 				_=tokio::time::sleep_until(calls.state_deadline.unwrap_or(ready_deadline)), if calls.state_deadline.is_some() && ready_at.is_some() => {
-					if let Some(packet)=calls.flush_state() && !matches!(timeout(Duration::from_secs(5),socket.send(packet)).await,Ok(Ok(()))) {
+					if let Some(packet)=calls.flush_state() && !send_packet(&mut socket,packet,&mut last_sent_op).await {
 						calls.state_send_failed();
 						break;
 					}
@@ -2001,9 +2149,9 @@ async fn run_session(
 				}
 				_ = tokio::time::sleep_until(queries.deadline().unwrap_or(ready_deadline)), if queries.deadline().is_some() && ready_at.is_some() => {
 					if let Some(packet) = queries.tick(&emit)?
-						&& !matches!(timeout(Duration::from_secs(5), socket.send(packet)).await, Ok(Ok(()))) { break; }
+						&& !send_op(&mut socket, packet, 8, &mut last_sent_op).await { break; }
 				}
-				changed=subscriptions.changed(), if subscriptions_open && ready_at.is_some() => {
+				changed=subscriptions.changed(), if subscriptions_open && ready_at.is_some() && supplemental_ready => {
 					subscriptions_open=changed.is_ok();
 					let next = subscriptions.borrow().clone();
 					let mut range_only = false;
@@ -2043,7 +2191,7 @@ async fn run_session(
 								if retired_lists.len() == RETIRED_LISTS { retired_lists.remove(0); }
 								retired_lists.push((old.subscription.guild, old.subscription.list_id.clone(), old.wire_list.clone()));
 							}
-							if !matches!(timeout(Duration::from_secs(5),socket.send(subscription_packet(old.subscription.guild,false,None,old.subscription.thread))).await,Ok(Ok(()))) {break;}
+							if !send_op(&mut socket,subscription_packet(old.subscription.guild,false,None,old.subscription.thread),37,&mut last_sent_op).await {break;}
 						}
 						members_deadline=None;
 					}
@@ -2058,7 +2206,7 @@ async fn run_session(
 					if let Some(active) = &active_members {
 						let away = if active.subscription.thread { None } else { Some(elsewhere(&active.subscription.ranges)) };
 						let packet = subscription_packet(active.subscription.guild, true, away.as_ref().map(|away| (active.subscription.channel, away.as_slice())), active.subscription.thread);
-						if !matches!(timeout(Duration::from_secs(5), socket.send(packet)).await, Ok(Ok(()))) { break; }
+						if !send_op(&mut socket, packet, 37, &mut last_sent_op).await { break; }
 					}
 					let delay = active_members.as_mut().map_or(Duration::from_secs(15), |active| {
 						active.awaiting_sync = true;
@@ -2078,7 +2226,7 @@ async fn run_session(
 				_ = timer.tick() => {
 					if heartbeat.tick(Instant::now(), interval).is_err() { break; }
 					let packet = serde_json::json!({"op":1,"d":state.sequence}).to_string();
-					if !matches!(timeout(Duration::from_secs(5), socket.send(Frame::Text(packet.into()))).await, Ok(Ok(()))) { break; }
+					if !send_op(&mut socket, Frame::Text(packet.into()), 1, &mut last_sent_op).await { break; }
 				}
 				frame = socket.next() => {
 					site.set(Site::Frame);
@@ -2110,7 +2258,7 @@ async fn run_session(
 								11 => { heartbeat.ack(); probe_deadline = None; }
 								1 => {
 									let packet = serde_json::json!({"op":1,"d":state.sequence}).to_string();
-									if !matches!(timeout(Duration::from_secs(5), socket.send(Frame::Text(packet.into()))).await, Ok(Ok(()))) { break; }
+									if !send_op(&mut socket, Frame::Text(packet.into()), 1, &mut last_sent_op).await { break; }
 									heartbeat.sent(Instant::now());
 								}
 								7 => break,
@@ -2132,7 +2280,7 @@ async fn run_session(
 										let permissions = envelope.permissions().map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid permission metadata"), ready::diagnose(packet.d.get().as_bytes())))?;
 										let gates = envelope.onboarding();
 										let guild_presences = envelope.guild_presences();
-										let initial_status = envelope.initial_status();
+										let initial_settings = envelope.initial_settings();
 										let (mut ready, mut warnings) = envelope.navigation().map_err(|_| diagnosed(emit, Failure::ProtocolAt("Gateway login: invalid READY guild or channel metadata"), ready::diagnose(packet.d.get().as_bytes())))?;
 										owner_id=Some(ready.user.id);
 										if ready.user.username.is_empty() || ready.user.username.len() > 128 || ready.user.username.chars().any(char::is_control) || ready.session_id.is_empty() || ready.session_id.chars().any(char::is_control) {
@@ -2216,24 +2364,43 @@ async fn run_session(
 											let (entries, replace) = snapshot.entries();
 											notification_preferences(entries, replace)
 										});
+										let has_user_settings_proto = initial_settings.has_proto;
+										let needs_status = !has_user_settings_proto
+											|| initial_settings.status.is_none()
+											|| initial_settings.activity_sharing.is_none();
+										let needs_voice = !has_user_settings_proto
+											|| initial_settings.status.is_none();
+										let needs_messaging = !has_user_settings_proto
+											|| initial_settings.messaging_permissions.is_none();
+										let needs_folders = !has_user_settings_proto
+											|| initial_settings.guild_folders.is_none();
 										emit(Event::Startup(Box::new(client_core::Startup {
 											premium_type: match ready.user.premium_type { model::Patch::Value(kind) => kind, _ => 0 },
 											user: ready.user.into_model(), guilds, channels, permissions,
 											read_state: client_core::read_state::Event::Snapshot {entries:read_entries,version:read_version,partial},
 											notifications, session_dnd: ready.sessions.as_ref().and_then(|s| s.dnd()), warnings,
 											threads: std::mem::take(&mut ready.thread_changes),
-											initial_status,
+											initial_status: initial_settings.status,
+											initial_guild_folders: initial_settings.guild_folders,
+											initial_activity_sharing: initial_settings.activity_sharing,
+											initial_messaging_permissions: initial_settings.messaging_permissions,
+											has_user_settings_proto,
 										}.prepare()?)))?;
 										// A new session does not replay settings changed while disconnected.
-										if was_ready {
+										if was_ready
+											&& (needs_voice
+												|| needs_messaging
+												|| needs_status
+												|| needs_folders)
+										{
 											emit(Event::AccountSettings {
-												voice_and_video: true,
-												text_and_images: true,
-												privacy: true,
-												appearance: true,
-												status: true,
-												localization: true,
-												folders: true,
+												voice_and_video: needs_voice,
+												text_and_images: needs_messaging,
+												privacy: needs_messaging,
+												appearance: !has_user_settings_proto,
+												status: needs_status,
+												localization: !has_user_settings_proto,
+												folders: needs_folders,
 											})?;
 										}
 										was_ready = true;
@@ -2263,7 +2430,21 @@ async fn run_session(
 										for (guild_id, instances) in stage_instances_init { emit(Event::StageEventsLive(model::stage_events::LiveEvent::StageInstancesSnapshot { guild_id, instances }))?; }
 										for (guild_id, events) in scheduled_events_init { emit(Event::StageEventsLive(model::stage_events::LiveEvent::GuildScheduledEventsSnapshot { guild_id, events }))?; }
 										state.failures = 0;
-										ready_at = Some(Instant::now());
+										let now = Instant::now();
+										ready_at = Some(now);
+										supplemental_ready = false;
+										supplemental_deadline = Some(now + Duration::from_millis(1500));
+										report(Report {
+											cause: "ready",
+											dispatch: "READY",
+											code: None,
+											ready: true,
+											recoveries: 0,
+											last_op: last_sent_op,
+											elapsed_ms: Some(connected_at.elapsed().as_millis() as u64),
+											reason: CloseReason::EMPTY,
+											action: Action::Milestone,
+										});
 									}
 									"GUILD_MEMBERS_CHUNK" => {
 										if let Some(event) = queries.chunk(packet.d.get().as_bytes()) { emit(event)?; }
@@ -2306,8 +2487,21 @@ async fn run_session(
 										if !participants.is_empty() { emit(Event::Voice(client_core::voice::Event::Snapshot { partial: true, guild: None, participants }))?; }
 										if !stage_voice_states.is_empty() { emit(Event::StageEventsLive(model::stage_events::LiveEvent::VoiceStatesSnapshot { guild_id: None, states: stage_voice_states }))?; }
 										calls.users.clear();
+										supplemental_ready = true;
+										supplemental_deadline = None;
+										report(Report {
+											cause: "ready supplemental",
+											dispatch: "READY_SUPPLEMENTAL",
+											code: None,
+											ready: true,
+											recoveries: 0,
+											last_op: last_sent_op,
+											elapsed_ms: Some(connected_at.elapsed().as_millis() as u64),
+											reason: CloseReason::EMPTY,
+											action: Action::Milestone,
+										});
 									}
-									"RESUMED" => { emit(Event::Interaction(client_core::interactions::Event::Session(state.session.clone().ok_or(Failure::Protocol)?)))?; emit(Event::Resumed)?; state.failures = 0; ready_at = Some(Instant::now()); },
+									"RESUMED" => { emit(Event::Interaction(client_core::interactions::Event::Session(state.session.clone().ok_or(Failure::Protocol)?)))?; emit(Event::Resumed)?; state.failures = 0; ready_at = Some(Instant::now()); supplemental_ready = true; supplemental_deadline = None; },
 									"CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" | "CHANNEL_INFO" | "VOICE_CHANNEL_START_TIME_UPDATE" | "VOICE_STATE_UPDATE" | "VOICE_SERVER_UPDATE" | "STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_UPDATE" | "STREAM_DELETE" => calls.dispatch(packet.t.as_deref().unwrap_or(""),packet.d.get().as_bytes(),owner_id,&emit)?,
 									"VOICE_CHANNEL_STATUS_UPDATE" => {
 										#[derive(serde::Deserialize)]
@@ -2666,10 +2860,42 @@ async fn run_session(
 							}
 						}
 						Some(Ok(Frame::Close(close))) => {
-							let code = close.map_or(1006, |f| u16::from(f.code));
-							site.set(Site::Close(code));
+							let code = close.as_ref().map_or(1006, |f| u16::from(f.code));
+							let reason = close
+								.as_ref()
+								.map_or(CloseReason::EMPTY, |f| CloseReason::from_wire(&f.reason));
+							let elapsed_ms = Some(connected_at.elapsed().as_millis() as u64);
+							site.set_close(code, last_sent_op, elapsed_ms, reason);
+							if code == 4003 && was_ready && !*retried_4003 {
+								*retried_4003 = true;
+								report(Report {
+									cause: Site::Close(code).cause(),
+									dispatch: "",
+									code: Some(code),
+									ready: was_ready,
+									recoveries: 0,
+									last_op: last_sent_op,
+									elapsed_ms,
+									reason,
+									action: Action::Reconnecting,
+								});
+								state = ResumeState::default();
+								sleep(Duration::from_secs(2)).await;
+								backoff = Backoff::Skip;
+								break;
+							}
 							state.close(code)?;
-							report(Report { cause: Site::Close(code).cause(), dispatch: "", code: Some(code), ready: was_ready, recoveries: 0, action: Action::Reconnecting });
+							report(Report {
+								cause: Site::Close(code).cause(),
+								dispatch: "",
+								code: Some(code),
+								ready: was_ready,
+								recoveries: 0,
+								last_op: last_sent_op,
+								elapsed_ms,
+								reason,
+								action: Action::Reconnecting,
+							});
 							break;
 						}
 						Some(Ok(Frame::Ping(data))) => { if !matches!(timeout(Duration::from_secs(5), socket.send(Frame::Pong(data))).await, Ok(Ok(()))) { break; } }

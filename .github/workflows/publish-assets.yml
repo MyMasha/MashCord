@@ -153,18 +153,19 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — Fix Reconnexion/Connexion & Parité Discord
+          NOTES="## MashCord ${TAG} — Fix Cloudflare 40333 (Chrome131) & Hydratation READY
 
-          ### Correctifs critiques : Connexion & Stabilité Gateway
-          - **Fin du spam de déconnexion/reconnexion (\`40333\`/\`4003\`) post-\`READY\`** : maintien stable de la session après authentification.
-          - **Bannière d'erreur & reconnexion directe** : réutilisation de la session sauvegardée sans popup WebView2 incognito intrusive.
-          - **Purge auto de \`discord-device.json\` périmé** : réinitialisation automatique des données d'appareil obsolètes avec logs enrichis (\`route\`/\`code\`).
-          - **Requêtes de fond \`advisory: true\`** : les erreurs non critiques ne tuent plus la connexion Gateway active.
+          ### Correctifs critiques : Cloudflare & Transport TLS
+          - **Fix définitif Cloudflare \`403\` / \`40333\`** : bascule vers \`Profile::Chrome131\` désactivant \`alps_use_new_codepoint(true)\` pour compatibilité ALPS stricte.
+          - **Retrait de \`.orig_headers(...)\` sur \`api_client()\`** : suppression des en-têtes d'origine redondants/incompatibles côté transport REST.
+          - **Pré-chauffe \`/app\`** : amorçage de la session HTTP/cookies avant les appels API authentifiés.
 
-          ### Handshake Gateway & Parité Discord
-          - **Fingerprint mis à jour** : \`build 700817\` / client \`1.0.9275\`.
-          - **Handshake Gateway \`v=9\`** : envoi d'\`IDENTIFY\` avec \`capabilities\` et suppression de l'\`op 3\` redondant à \`t=0ms\`.
-          - **Décodage \`GuildDto\` résilient** : tolérance accrue face aux variations de schéma Discord sans interrompre la synchronisation.
+          ### Hydratation READY, Gateway & Auth
+          - **Hydratation dès \`READY.user_settings_proto\`** : chargement immédiat de \`guild_folders\`, \`activity_sharing\` et \`messaging_permissions\` sans requêtes REST bloquantes redondantes.
+          - **Gating \`READY_SUPPLEMENTAL\` & retry unique \`4003\`** : séquencement propre du démarrage Gateway avec reprise unique sur \`4003\`.
+          - **Purge \`ForgetAccount(id)\` sur \`4004\`** : nettoyage propre du compte lorsque le token est définitivement invalide.
+          - **\`command_rejected\` fidèle** : préservation du message d'erreur réel renvoyé par le runtime/serveur.
+          - **Diagnostics enrichis** : contrôle de verbosité via \`MASHCORD_DIAGNOSTICS_LEVEL\`.
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
@@ -175,10 +176,10 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --title "MashCord ${TAG} — Fix Reconnexion/Connexion & Parité Discord" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --title "MashCord ${TAG} — Fix Cloudflare 40333 (Chrome131) & Hydratation READY" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" release-assets/* \
-              --title "MashCord ${TAG} — Fix Reconnexion/Connexion & Parité Discord" \
+              --title "MashCord ${TAG} — Fix Cloudflare 40333 (Chrome131) & Hydratation READY" \
               --notes "${NOTES}" \
               --latest
           fi

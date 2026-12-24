@@ -34,7 +34,7 @@ impl DiscordApi {
 	}
 
 	async fn read_activity_sharing(&self) -> Result<Settings, Failure> {
-		self.read_settings(false).await
+		self.read_settings(true).await
 	}
 
 	async fn read_settings(&self, advisory: bool) -> Result<Settings, Failure> {
@@ -99,7 +99,7 @@ impl DiscordApi {
 
 	/// Status plus the inactivity timeout (seconds) from one settings read.
 	pub async fn account_status(&self) -> Result<(model::OwnPresence, Option<u32>), Failure> {
-		status_from(self.read_activity_sharing().await?)
+		status_from(self.read_settings(false).await?)
 	}
 
 	/// Advisory variant for background post-READY settings refreshes.
@@ -201,11 +201,15 @@ impl DiscordApi {
 
 	async fn read_guild_folders(&self) -> Result<guild_folders::Decoded, Failure> {
 		let bytes = self
-			.request_limited(
+			.request_with_content(
 				Method::GET,
 				"/users/@me/settings-proto/1",
 				None,
 				guild_folders::MAX_SETTINGS_RESPONSE,
+				Extras {
+					advisory: true,
+					..Extras::default()
+				},
 			)
 			.await?;
 		guild_folders::decode_response(&bytes).map_err(|_| {
@@ -272,11 +276,15 @@ impl DiscordApi {
 		let unconfirmed =
 			Failure::ProtocolAt("Messaging permissions were not confirmed; reload before retrying");
 		let bytes = self
-			.request_limited(
+			.request_with_content(
 				Method::GET,
 				"/users/@me/settings-proto/1",
 				None,
 				MAX_MESSAGING_WIRE,
+				Extras {
+					advisory: true,
+					..Extras::default()
+				},
 			)
 			.await?;
 		let current = messaging_wire::decode_response(&bytes).map_err(|_| unavailable)?;

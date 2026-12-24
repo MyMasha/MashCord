@@ -512,8 +512,12 @@ fn main() -> eframe::Result {
 		}
 		discord_api::device::keep_in(root.join("discord-device.json"));
 	}
-	if !demo && let (Some(directory), Ok(saved)) = (&log_directory, &preferences) {
-		diagnostics::install(saved.diagnostics_log, directory.clone());
+	if !demo && let Some(directory) = &log_directory {
+		let level = env_diagnostics_level()
+			.or_else(|| preferences.as_ref().ok().map(|saved| saved.diagnostics_log));
+		if let Some(level) = level {
+			diagnostics::install(level, directory.clone());
+		}
 	}
 	diagnostics::record_fields(
 		diagnostics::Category::App,
@@ -1182,6 +1186,8 @@ struct Desktop {
 	end_intent: SessionEnd,
 	/// Saved account whose token is being read for a switch.
 	switching: Option<model::Id>,
+	/// Saved account bound to the active connection generation initiated by a switch.
+	switched_account: Option<(u64, model::Id)>,
 	/// True while loading the saved token to retry after a non-expired disconnect.
 	retry_with_saved: bool,
 	/// A switcher-roster write is in flight; failures stop retrying for this session.
@@ -1544,6 +1550,7 @@ fn describe_gateway_report(
 	use discord_gateway::Action;
 	use std::fmt::Write;
 	let mut line = match report.action {
+		Action::Milestone => "milestone".to_owned(),
 		Action::Reconnecting => "closed, reconnecting".to_owned(),
 		Action::Recovering { wait_secs } => {
 			format!("fresh session {} after {wait_secs} s", report.recoveries)
@@ -1557,6 +1564,15 @@ fn describe_gateway_report(
 	}
 	if !report.dispatch.is_empty() {
 		let _ = write!(line, " {}", report.dispatch);
+	}
+	if let Some(last_op) = report.last_op {
+		let _ = write!(line, " · last_op={last_op}");
+	}
+	if let Some(elapsed_ms) = report.elapsed_ms {
+		let _ = write!(line, " · elapsed_ms={elapsed_ms}");
+	}
+	if !report.reason.is_empty() {
+		let _ = write!(line, " · reason={}", report.reason.as_str());
 	}
 	let _ = write!(
 		line,
@@ -3240,6 +3256,7 @@ impl Desktop {
 			confirming_logout: false,
 			end_intent: SessionEnd::Logout,
 			switching: None,
+			switched_account: None,
 			retry_with_saved: false,
 			roster_pending: false,
 			roster_failed,
@@ -3254,6 +3271,21 @@ impl Desktop {
 			token_input: Zeroizing::new(String::new()),
 		})
 	}
+}
+
+fn env_diagnostics_level() -> Option<diagnostics::Level> {
+	static LEVEL: std::sync::OnceLock<Option<diagnostics::Level>> = std::sync::OnceLock::new();
+	*LEVEL.get_or_init(|| {
+		let value = std::env::var("MASHCORD_DIAGNOSTICS_LEVEL").ok()?;
+		match value.trim().to_ascii_lowercase().as_str() {
+			"off" => Some(diagnostics::Level::Off),
+			"error" => Some(diagnostics::Level::Error),
+			"warn" => Some(diagnostics::Level::Warn),
+			"info" => Some(diagnostics::Level::Info),
+			"debug" => Some(diagnostics::Level::Debug),
+			_ => None,
+		}
+	})
 }
 
 impl Desktop {
@@ -3303,7 +3335,7 @@ impl Desktop {
 			self.messaging.open_log_folder_requested = false;
 			return;
 		}
-		let level = self.messaging.diagnostics_log;
+		let level = env_diagnostics_level().unwrap_or(self.messaging.diagnostics_log);
 		if diagnostics::level() != level || !self.log_verified {
 			self.log_verified = true;
 			self.apply_diagnostics_log(level);
@@ -3325,7 +3357,7 @@ impl Desktop {
 			self.messaging.diagnostics_log_open_failed = false;
 			// A folder repaired outside the app starts working here instead of after a restart.
 			if self.messaging.diagnostics_log_failed {
-				self.apply_diagnostics_log(self.messaging.diagnostics_log);
+				self.apply_diagnostics_log(level);
 				ctx.request_repaint_after(Duration::from_millis(50));
 				return;
 			}
@@ -6843,6 +6875,8 @@ impl Desktop {
 						// stacking a second, near-duplicate line under the restore screen.
 						self.credential_status = "";
 						self.connect(secret, switching.is_some(), ctx);
+						self.switched_account =
+							switching.map(|account| (self.state.generation, account));
 					} else if retrying {
 						self.state.auth = AuthState::Expired;
 						self.state.status = "No saved login found; sign in again";
@@ -7210,44 +7244,47 @@ impl Desktop {
 				{
 					self.messaging.channel_preferences_reload = true;
 				}
-				if let Some(store) = &self.store {
-					// The active entry restores on launch; the per-account entry backs the switcher.
-					let mut queued = true;
-					// A token the owner just supplied replaces whatever was stored before.
-					let fresh_token = self.pending_save.is_some();
-					if let Some(secret) = self.pending_save.take() {
-						queued &= store
-							.send
-							.try_send((
-								self.state.generation,
-								credentials::Request::NONE,
-								credentials::Operation::Save(secret),
-							))
-							.is_ok();
-					}
-					// Writing an existing entry is an access-controlled keychain operation on
-					// macOS, so only write when the roster says none exists or the token is new.
-					if let Some(secret) = self.pending_account_save.take()
-						&& let Some(account) = self.state.user.as_ref().map(|user| user.id)
-						&& (fresh_token
-							|| !self
-								.messaging
-								.accounts
-								.iter()
-								.any(|saved| saved.id == account && saved.has_token))
-					{
-						queued &= store
-							.send
-							.try_send((
-								self.state.generation,
-								credentials::Request::NONE,
-								credentials::Operation::SaveAccount(account, secret),
-							))
-							.is_ok();
-					}
-					if !queued {
-						self.credential_status = "Could not queue saved login; session only";
-					}
+			}
+			if terminal != Some(Failure::Expired)
+				&& ready && self.state.auth == AuthState::Authenticated
+				&& let Some(store) = &self.store
+			{
+				// The active entry restores on launch; the per-account entry backs the switcher.
+				let mut queued = true;
+				// A token the owner just supplied replaces whatever was stored before.
+				let fresh_token = self.pending_save.is_some();
+				if let Some(secret) = self.pending_save.take() {
+					queued &= store
+						.send
+						.try_send((
+							self.state.generation,
+							credentials::Request::NONE,
+							credentials::Operation::Save(secret),
+						))
+						.is_ok();
+				}
+				// Writing an existing entry is an access-controlled keychain operation on
+				// macOS, so only write when the roster says none exists or the token is new.
+				if let Some(secret) = self.pending_account_save.take()
+					&& let Some(account) = self.state.user.as_ref().map(|user| user.id)
+					&& (fresh_token
+						|| !self
+							.messaging
+							.accounts
+							.iter()
+							.any(|saved| saved.id == account && saved.has_token))
+				{
+					queued &= store
+						.send
+						.try_send((
+							self.state.generation,
+							credentials::Request::NONE,
+							credentials::Operation::SaveAccount(account, secret),
+						))
+						.is_ok();
+				}
+				if !queued {
+					self.credential_status = "Could not queue saved login; session only";
 				}
 			}
 			if terminal.is_none()
@@ -7374,6 +7411,12 @@ impl Desktop {
 			if !matches!(self.state.auth, AuthState::Expired | AuthState::Challenged) {
 				self.state.auth = AuthState::Failed;
 			}
+			let expired_account = self.state.user.as_ref().map(|user| user.id).or_else(|| {
+				self.switched_account
+					.filter(|(generation, _)| *generation == self.state.generation)
+					.map(|(_, account)| account)
+			});
+			self.switched_account = None;
 			if self.hydrated_from_snapshot && !stopped.is_some_and(|(ready, _)| ready) {
 				self.clear_hydrated_snapshot(true);
 			}
@@ -7390,14 +7433,30 @@ impl Desktop {
 					pending.delivery = Delivery::Ambiguous;
 				}
 			}
-			if failure == Failure::Expired
-				&& let Some(store) = &self.store
-			{
-				let _ = store.send.try_send((
-					self.state.generation,
-					credentials::Request::NONE,
-					credentials::Operation::Forget,
-				));
+			if failure == Failure::Expired {
+				if let Some(store) = &self.store {
+					let _ = store.send.try_send((
+						self.state.generation,
+						credentials::Request::NONE,
+						credentials::Operation::Forget,
+					));
+					if let Some(account) = expired_account {
+						let _ = store.send.try_send((
+							self.state.generation,
+							credentials::Request::NONE,
+							credentials::Operation::ForgetAccount(account),
+						));
+					}
+				}
+				if let Some(account) = expired_account {
+					self.queue_cache_for(
+						model::Id(0),
+						cache::Operation::SetAccountToken {
+							account,
+							has_token: false,
+						},
+					);
+				}
 			}
 		}
 		if let Some(login) = &self.login {

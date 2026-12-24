@@ -1,7 +1,10 @@
 //! Browser TLS/HTTP2 handshake and WebSocket dialing for the advertised identity.
 //! Gated so offline consumers such as the fuzz targets do not build BoringSSL.
 
-/// Chromium profile paired with the desktop user agent baseline.
+/// Chromium profile paired with the Discord Web Chrome 131 user agent baseline.
+/// `wreq-util` `v132+` profiles enable `alps_use_new_codepoint(true)` on HTTP/2, which
+/// Cloudflare on `discord.com` rejects with 403 / code 40333; `Chrome131` keeps HTTP/2
+/// with the accepted `alps_use_new_codepoint(false)` handshake.
 fn profile() -> (wreq_util::Profile, wreq_util::Platform) {
 	use wreq_util::{Platform, Profile};
 	let platform = match std::env::consts::OS {
@@ -9,7 +12,7 @@ fn profile() -> (wreq_util::Profile, wreq_util::Platform) {
 		"windows" => Platform::Windows,
 		_ => Platform::Linux,
 	};
-	let profile = Profile::Chrome148;
+	let profile = Profile::Chrome131;
 	(profile, platform)
 }
 
@@ -66,16 +69,16 @@ const REST_HEADER_ORDER: [&str; 28] = [
 	"User-Agent",
 	"Sec-Ch-Ua",
 	"Sec-Ch-Ua-Mobile",
-	"X-Super-Properties",
-	"X-Discord-Locale",
-	"X-Discord-Timezone",
-	"X-Debug-Options",
-	"X-Installation-ID",
-	"X-Context-Properties",
 	"X-Audit-Log-Reason",
 	"X-Captcha-Key",
 	"X-Captcha-Rqtoken",
 	"X-Captcha-Session-Id",
+	"X-Context-Properties",
+	"X-Debug-Options",
+	"X-Discord-Locale",
+	"X-Discord-Timezone",
+	"X-Installation-ID",
+	"X-Super-Properties",
 	"Content-Type",
 	"Accept",
 	"Origin",
@@ -85,8 +88,8 @@ const REST_HEADER_ORDER: [&str; 28] = [
 	"Referer",
 	"Accept-Encoding",
 	"Accept-Language",
-	"Priority",
 	"Cookie",
+	"Priority",
 ];
 
 /// Deterministic Chromium REST header ordering and HTTP/1.1 casing for `wreq::ClientBuilder`.
@@ -189,5 +192,13 @@ mod tests {
 		assert!(names.contains(&"sec-fetch-site"));
 		assert!(names.contains(&"priority"));
 		assert!(names.contains(&"cookie"));
+		let x_headers: Vec<&&str> = names.iter().filter(|n| n.starts_with("x-")).collect();
+		assert!(
+			x_headers.windows(2).all(|pair| pair[0] < pair[1]),
+			"custom x-* headers must be sorted alphabetically: {x_headers:?}"
+		);
+		let cookie_idx = names.iter().position(|n| *n == "cookie").unwrap();
+		let priority_idx = names.iter().position(|n| *n == "priority").unwrap();
+		assert!(cookie_idx < priority_idx);
 	}
 }

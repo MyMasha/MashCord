@@ -88,6 +88,17 @@ impl State {
 		}
 	}
 
+	pub(crate) fn seed_messaging_permissions(&mut self, snapshot: Snapshot) {
+		if !snapshot.valid() {
+			return;
+		}
+		self.messaging_permissions.snapshot = Some(snapshot);
+		self.messaging_permissions.pending = false;
+		self.messaging_permissions.stale = false;
+		self.messaging_permissions.error = None;
+		self.messaging_permissions.request = self.messaging_permissions.request.wrapping_add(1);
+	}
+
 	pub(crate) fn invalidate_messaging_permissions(&mut self, failure: Option<Failure>) {
 		self.messaging_permissions.snapshot = None;
 		self.messaging_permissions.pending = false;
@@ -153,5 +164,34 @@ mod tests {
 				.unwrap()
 				.default_allow_dms
 		);
+	}
+
+	#[test]
+	fn ready_seed_hydrates_messaging_permissions_and_invalidates_stale_request() {
+		let mut state = State {
+			auth: AuthState::Authenticated,
+			gateway_connected: true,
+			..State::default()
+		};
+		let Command::MessagingPermissions { request, .. } =
+			state.request_messaging_permissions().unwrap()
+		else {
+			panic!()
+		};
+		state.messaging_permissions.stale = true;
+		state.messaging_permissions.error = Some(Failure::Network);
+		let seeded = Snapshot {
+			default_allow_dms: false,
+			spam_filter: 2,
+			..Snapshot::default()
+		};
+		state.seed_messaging_permissions(seeded.clone());
+		assert_eq!(state.messaging_permissions.snapshot.as_ref(), Some(&seeded));
+		assert!(!state.messaging_permissions.pending);
+		assert!(!state.messaging_permissions.stale);
+		assert!(state.messaging_permissions.error.is_none());
+		// Stale response from before READY seed is ignored.
+		state.apply_messaging_permissions(request, Ok(Snapshot::default()));
+		assert_eq!(state.messaging_permissions.snapshot.as_ref(), Some(&seeded));
 	}
 }

@@ -1,4 +1,4 @@
-use crate::{DiscordApi, Failure};
+use crate::{DiscordApi, Extras, Failure};
 use client_core::emoji_frecency::{EmojiUse, Ranking};
 use discord_protocol::{
 	emoji_frecency::{self, Kind, Use},
@@ -10,11 +10,15 @@ use wreq::Method;
 impl DiscordApi {
 	async fn read_gif_favorites(&self) -> Result<Decoded, Failure> {
 		let bytes = self
-			.request_limited(
+			.request_with_content(
 				Method::GET,
 				"/users/@me/settings-proto/2",
 				None,
 				MAX_RESPONSE,
+				Extras {
+					advisory: true,
+					..Extras::default()
+				},
 			)
 			.await?;
 		gif_favorites::decode_response(&bytes)

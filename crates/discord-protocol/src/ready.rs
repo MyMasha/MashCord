@@ -40,7 +40,69 @@ pub struct Envelope<'a> {
 	#[serde(default, borrow)]
 	user_settings_proto: Option<&'a RawValue>,
 }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InitialSettings {
+	pub has_proto: bool,
+	pub status: Option<(model::OwnPresence, Option<u32>)>,
+	pub guild_folders: Option<model::guild_folders::Settings>,
+	pub activity_sharing: Option<bool>,
+	pub messaging_permissions: Option<model::messaging_permissions::Snapshot>,
+}
+
 impl<'a> Envelope<'a> {
+	fn settings_proto_json(&self) -> Option<Vec<u8>> {
+		let raw = self.user_settings_proto?.get();
+		if !raw.starts_with('"')
+			|| raw.len().saturating_add(13) > crate::guild_folders::MAX_SETTINGS_RESPONSE
+		{
+			return None;
+		}
+		let mut json = Vec::with_capacity(raw.len() + 13);
+		json.extend_from_slice(br#"{"settings":"#);
+		json.extend_from_slice(raw.as_bytes());
+		json.push(b'}');
+		Some(json)
+	}
+
+	/// Initial `settings-proto/1` projections decoded directly from `READY.user_settings_proto`.
+	/// Each decoder runs independently with `.ok()` so a missing, null, unknown or malformed
+	/// sub-field never fails `READY` decoding or drops unrelated settings.
+	pub fn initial_settings(&self) -> InitialSettings {
+		let Some(raw) = self.user_settings_proto else {
+			return InitialSettings::default();
+		};
+		let activity = serde_json::from_str::<String>(raw.get())
+			.ok()
+			.and_then(|encoded| crate::activity_sharing::decode_proto_base64(&encoded).ok());
+		let activity_sharing = activity.as_ref().map(|settings| settings.enabled);
+		let status = activity.and_then(|settings| {
+			let presence = crate::activity_sharing::account_presence(&settings).ok()?;
+			presence.valid().then_some((presence, settings.afk_timeout))
+		});
+		let json = self.settings_proto_json();
+		let guild_folders = json.as_deref().and_then(|bytes| {
+			crate::guild_folders::decode_response(bytes)
+				.ok()
+				.map(|decoded| decoded.settings)
+		});
+		let messaging_permissions = json.as_deref().and_then(|bytes| {
+			crate::messaging_permissions::decode_response(bytes)
+				.ok()
+				.map(|settings| settings.snapshot)
+		});
+		let has_proto = status.is_some()
+			|| guild_folders.is_some()
+			|| activity_sharing.is_some()
+			|| messaging_permissions.is_some();
+		InitialSettings {
+			has_proto,
+			status,
+			guild_folders,
+			activity_sharing,
+			messaging_permissions,
+		}
+	}
+
 	/// Initial account presence and idle timeout decoded from `READY.user_settings_proto`,
 	/// when present and valid. Missing, null or malformed values simply return `None`.
 	pub fn initial_status(&self) -> Option<(model::OwnPresence, Option<u32>)> {
@@ -848,7 +910,82 @@ mod tests {
 				payload["user_settings_proto"] = value;
 			}
 			let bytes = serde_json::to_vec(&payload).unwrap();
-			assert!(decode(&bytes).unwrap().initial_status().is_none());
+			let envelope = decode(&bytes).unwrap();
+			assert!(envelope.initial_status().is_none());
+			assert_eq!(envelope.initial_settings(), InitialSettings::default());
 		}
+	}
+
+	#[test]
+	fn ready_user_settings_proto_hydrates_folders_activity_and_messaging_permissions() {
+		use base64::{Engine as _, engine::general_purpose::STANDARD};
+		let mut status = Vec::new();
+		crate::guild_folders::message(1, &[10, 3, b'd', b'n', b'd'], &mut status);
+		crate::guild_folders::message(2, &[10, 5, b'F', b'o', b'c', b'u', b's'], &mut status);
+		crate::guild_folders::integer_wrapper(3, 0, &mut status);
+
+		let mut voice = Vec::new();
+		crate::guild_folders::integer_wrapper(6, 900, &mut voice);
+
+		let mut text = Vec::new();
+		crate::guild_folders::write_varint(27 << 3, &mut text);
+		crate::guild_folders::write_varint(2, &mut text);
+
+		let mut privacy = Vec::new();
+		crate::guild_folders::write_varint(4 << 3, &mut privacy);
+		crate::guild_folders::write_varint(1, &mut privacy);
+
+		let mut folder = Vec::new();
+		crate::guild_folders::message(1, &99u64.to_le_bytes(), &mut folder);
+		crate::guild_folders::integer_wrapper(2, 42, &mut folder);
+		let mut name_wrap = Vec::new();
+		crate::guild_folders::message(1, b"Work", &mut name_wrap);
+		crate::guild_folders::message(3, &name_wrap, &mut folder);
+		let mut folders = Vec::new();
+		crate::guild_folders::message(1, &folder, &mut folders);
+
+		let mut wire = vec![10, 2, 24, 7];
+		crate::guild_folders::message(5, &voice, &mut wire);
+		crate::guild_folders::message(6, &text, &mut wire);
+		crate::guild_folders::message(8, &privacy, &mut wire);
+		crate::guild_folders::message(11, &status, &mut wire);
+		crate::guild_folders::message(14, &folders, &mut wire);
+
+		let mut payload = fixture();
+		payload["user_settings_proto"] = json!(STANDARD.encode(&wire));
+		let bytes = serde_json::to_vec(&payload).unwrap();
+		let initial = decode(&bytes).unwrap().initial_settings();
+		assert!(initial.has_proto);
+		assert_eq!(initial.activity_sharing, Some(false));
+		let (presence, timeout) = initial.status.unwrap();
+		assert_eq!(presence.status, model::PresenceStatus::DoNotDisturb);
+		assert_eq!(presence.custom_status, "Focus");
+		assert_eq!(timeout, Some(900));
+		let decoded_folders = initial.guild_folders.unwrap();
+		assert_eq!(decoded_folders.version, 7);
+		assert_eq!(decoded_folders.folders.len(), 1);
+		assert_eq!(decoded_folders.folders[0].id, Some(42));
+		assert_eq!(decoded_folders.folders[0].name.as_deref(), Some("Work"));
+		assert_eq!(decoded_folders.folders[0].guild_ids, vec![Id(99)]);
+		let messaging = initial.messaging_permissions.unwrap();
+		assert_eq!(messaging.spam_filter, 2);
+		assert!(!messaging.default_allow_dms);
+
+		// A malformed status subfield must not drop folders or messaging permissions.
+		let mut partial_wire = vec![10, 2, 24, 7];
+		crate::guild_folders::message(6, &text, &mut partial_wire);
+		crate::guild_folders::message(8, &privacy, &mut partial_wire);
+		crate::guild_folders::message(11, &[26, 2, 8, 2], &mut partial_wire);
+		crate::guild_folders::message(14, &folders, &mut partial_wire);
+		let mut partial_payload = fixture();
+		partial_payload["user_settings_proto"] = json!(STANDARD.encode(&partial_wire));
+		let partial = decode(&serde_json::to_vec(&partial_payload).unwrap())
+			.unwrap()
+			.initial_settings();
+		assert!(partial.has_proto);
+		assert!(partial.status.is_none());
+		assert!(partial.activity_sharing.is_none());
+		assert!(partial.guild_folders.is_some());
+		assert!(partial.messaging_permissions.is_some());
 	}
 }

@@ -115,6 +115,7 @@ pub fn route_tag(route: &str) -> &'static str {
 		"GET /users/@me/settings-proto/1" => "GET /users/@me/settings-proto/1",
 		"PATCH /users/@me/settings-proto/1" => "PATCH /users/@me/settings-proto/1",
 		"GET /users/@me/settings-proto/2" => "GET /users/@me/settings-proto/2",
+		"PATCH /users/@me/settings-proto/2" => "PATCH /users/@me/settings-proto/2",
 		"GET /users/@me/connections" => "GET /users/@me/connections",
 		"GET /users/@me/connections/spotify/{}/access-token" => {
 			"GET /users/@me/connections/spotify/{}/access-token"
@@ -229,6 +230,18 @@ mod tests {
 			"SYNTHETIC\r\nAuthorization: injected",
 		] {
 			assert!(SessionSecret::from_owner_input(value.into()).is_err());
+		}
+	}
+
+	#[test]
+	fn route_tag_preserves_settings_proto_versions() {
+		for route in [
+			"GET /users/@me/settings-proto/1",
+			"PATCH /users/@me/settings-proto/1",
+			"GET /users/@me/settings-proto/2",
+			"PATCH /users/@me/settings-proto/2",
+		] {
+			assert_eq!(route_tag(route), route);
 		}
 	}
 }

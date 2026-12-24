@@ -48,7 +48,11 @@ impl Gateway {
 					mpsc::channel(1).1,
 					None,
 					Some(&self.reconnect),
-					&|report| self.reports.lock().unwrap().push(report),
+					&|report| {
+						if !matches!(report.action, Action::Milestone) {
+							self.reports.lock().unwrap().push(report);
+						}
+					},
 					|event| {
 						if matches!(event, Event::Disconnected)
 							&& !self.manual.load(Ordering::Relaxed)
@@ -420,7 +424,11 @@ async fn resumed_session_preserves_shared_presence_for_dm_recipients() {
 				mpsc::channel(1).1,
 				None,
 				Some(&gateway.reconnect),
-				&|report| gateway.reports.lock().unwrap().push(report),
+				&|report| {
+					if !matches!(report.action, Action::Milestone) {
+						gateway.reports.lock().unwrap().push(report);
+					}
+				},
 				|event| {
 					match event {
 						Event::Disconnected => gateway.reconnect.notify_one(),
@@ -447,4 +455,64 @@ async fn resumed_session_preserves_shared_presence_for_dm_recipients() {
 	.await
 	.expect("resumed shared-presence check exceeded deadline");
 	assert_eq!(*delivered.lock().unwrap(), vec![Id(42)]);
+}
+
+#[test]
+fn close_reason_sanitizes_and_bounds_wire_text() {
+	assert_eq!(CloseReason::from_wire("").as_str_or_none(), "none");
+	assert_eq!(
+		CloseReason::from_wire("Not\tauthenticated.\né ").as_str(),
+		"Not authenticated. ?"
+	);
+	let long = "a".repeat(150);
+	assert_eq!(CloseReason::from_wire(&long).as_str().len(), 96);
+}
+
+#[tokio::test]
+async fn post_ready_4003_retries_fresh_identify_once_then_stops() {
+	let gateway = Gateway::new().await;
+	gateway.manual.store(true, Ordering::Relaxed);
+	gateway
+		.run_until(
+			async {
+				let mut first = gateway.identified().await;
+				first
+					.send(Frame::Close(Some(CloseFrame {
+						code: CloseCode::from(4003),
+						reason: "Not authenticated.".into(),
+					})))
+					.await
+					.unwrap();
+				// First post-READY 4003 must retry once with a fresh IDENTIFY after ~2s.
+				let mut second = gateway.identified().await;
+				second
+					.send(Frame::Close(Some(CloseFrame {
+						code: CloseCode::from(4003),
+						reason: "Not authenticated.".into(),
+					})))
+					.await
+					.unwrap();
+				tokio::select! {
+					() = gateway.finished.notified() => {},
+					_ = gateway.initial.accept() => panic!("second 4003 must stop"),
+					_ = gateway.resume.accept() => panic!("second 4003 must not resume"),
+				}
+			},
+			Failure::ProtocolAt(
+				"Gateway rejected the session or its traffic; reconnect explicitly",
+			),
+		)
+		.await;
+	let reports = gateway.reports.lock().unwrap();
+	assert_eq!(
+		reports
+			.iter()
+			.map(|r| (r.code, r.action, r.reason.as_str()))
+			.collect::<Vec<_>>(),
+		vec![
+			(Some(4003), Action::Reconnecting, "Not authenticated."),
+			(Some(4003), Action::Stopped, "Not authenticated."),
+		]
+	);
+	assert!(reports.iter().all(|r| r.ready && r.elapsed_ms.is_some()));
 }

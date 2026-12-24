@@ -488,7 +488,8 @@ impl Connection {
                             write_spotify_refresh.notify_one();
                         }
                         let failure=match &event {Event::TypingSent(Err(f)) if f.ends_session() && *f!=Failure::Capacity=>Some(*f),Event::Interaction(client_core::interactions::Event::Submitted{result:Err(f),..})=>Some(*f),Event::MessagingPermissions{result:Err(f),..}=>Some(*f),Event::UserSettings{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::ChannelAction(client_core::channel_actions::Event::Finished{result:Err(f),..})=>Some(*f),Event::ChannelInvites{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::ServerAdmin(client_core::server_admin::Event{result:Err(f),..})=>Some(*f),Event::ServerExtras{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::StageEvents{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::ServerSettings(client_core::server_settings::Event{result:Err(f),..})=>Some(*f),Event::Onboarding(client_core::onboarding::Event::Loaded{result:Err(f),..}|client_core::onboarding::Event::Submitted{result:Err(f),..})=>Some(*f),Event::Failure(f)=>Some(*f),Event::ProfileEdited{result:Err(f),..} if *f != Failure::Capacity =>Some(*f),Event::Edited{result:Err(f),..}|Event::Pinned{result:Err(f),..}|Event::Crossposted{result:Err(f),..}|Event::ChannelFollowed{result:Err(f),..}=>Some(*f),Event::GuildFolders(Err(f))=>Some(*f),Event::JoinInvite{result:Err(f),..}|Event::GuildCreated{result:Err(f),..}=>Some(*f),Event::SendResult{result:Err(f),..}=>Some(*f),Event::UserAction(client_core::user_actions::Event::Written{result:Err(f),..})=>Some(*f),Event::UserAction(client_core::user_actions::Event::DmOpened{result:Err(f),..})=>Some(*f),Event::ServerAction(client_core::server_actions::Event::Written{result:Err(f),..})=>Some(*f),Event::ServerAction(client_core::server_actions::Event::InviteSent{result:Err(f),..})=>Some(*f),Event::GroupAction(client_core::group_actions::Event::Written{result:Err(f),..}|client_core::group_actions::Event::InviteCreated{result:Err(f),..})=>Some(*f),Event::Mentions(client_core::mentions_inbox::Event::Dismissed{result:Err(f),..}|client_core::mentions_inbox::Event::Loaded{result:Err(f),..}) if *f != Failure::Capacity =>Some(*f),Event::Reactions(client_core::reactions::Event::Written{result:Err(f),..})=>Some(*f),Event::ReadState(client_core::read_state::Event::Result{result:Err(f),..})=>Some(*f),_=>None};
-                        let error=write_emit(event).err().or(failure.filter(|f|f.ends_session()));
+                        let advisory_settings_event=matches!(&event,Event::MessagingPermissions{result:Err(_),..}|Event::GuildFolders(Err(_)));
+                        let error=write_emit(event).err().or(failure.filter(|f|if advisory_settings_event {background_stops_session(write_api.stopped(), *f)} else {f.ends_session()}));
                         if let Some(error)=error {write_api.stop_with(error);publish_terminal(&write_finished, write_api.stop_reason().unwrap_or(error));write_wake.request_repaint();break;}
                     }
                 }));
@@ -613,7 +614,7 @@ impl Connection {
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
                                 gif_favorites=Some(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(command).await;
-                                    let failure=match &event {Event::GifFavorites{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
+                                    let failure=match &event {Event::GifFavorites{result:Err(f),..} if background_stops_session(api.stopped(), *f) && *f!=Failure::Capacity=>Some(*f),_=>None};
                                     let error=emit(event).err().or(failure);
                                     if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
                                     wake.request_repaint();
@@ -626,7 +627,7 @@ impl Connection {
                                 let api=api.clone();let emit=emit.clone();let finished=finished.clone();let wake=wake.clone();
                                 emoji_frecency=Some(AbortTask(tokio::spawn(async move {
                                     let event=api.execute(command).await;
-                                    let failure=match &event {Event::EmojiFrecency{result:Err(f),..} if f.ends_session() && *f!=Failure::Capacity=>Some(*f),_=>None};
+                                    let failure=match &event {Event::EmojiFrecency{result:Err(f),..} if background_stops_session(api.stopped(), *f) && *f!=Failure::Capacity=>Some(*f),_=>None};
                                     let error=emit(event).err().or(failure);
                                     if let Some(error)=error {api.stop_with(error);publish_terminal(&finished, api.stop_reason().unwrap_or(error));}
                                     wake.request_repaint();
@@ -1013,12 +1014,71 @@ impl Connection {
 /// The latest Gateway report and when it was made.
 pub type GatewayReportSlot = Arc<Mutex<Option<(discord_gateway::Report, Instant)>>>;
 
-/// Logs one Gateway close, recovery or stop and keeps it for the diagnostics report. Every
-/// value is a number or one of the Gateway's own constants.
+/// Maps a sanitized Discord close reason to a fixed diagnostics vocabulary tag.
+fn known_close_reason(reason: &str) -> &'static str {
+	if reason.is_empty() {
+		return "none";
+	}
+	let lower = reason.to_ascii_lowercase();
+	if lower.contains("not authenticated") {
+		"not_authenticated"
+	} else if lower.contains("already authenticated") {
+		"already_authenticated"
+	} else if lower.contains("authentication failed") {
+		"authentication_failed"
+	} else if lower.contains("decode error") {
+		"decode_error"
+	} else if lower.contains("invalid payload") {
+		"invalid_payload"
+	} else if lower.contains("invalid seq") {
+		"invalid_seq"
+	} else if lower.contains("rate limited") {
+		"rate_limited"
+	} else if lower.contains("session timed out") {
+		"session_timed_out"
+	} else if lower.contains("unknown error") {
+		"unknown_error"
+	} else if lower.contains("unknown opcode") {
+		"unknown_opcode"
+	} else if lower.contains("invalid shard") {
+		"invalid_shard"
+	} else if lower.contains("sharding required") {
+		"sharding_required"
+	} else if lower.contains("invalid api version") {
+		"invalid_api_version"
+	} else if lower.contains("invalid intent") {
+		"invalid_intent"
+	} else if lower.contains("disallowed intent") {
+		"disallowed_intent"
+	} else {
+		"custom"
+	}
+}
+
+/// Logs one Gateway close, recovery, stop or milestone and keeps non-milestone reports for the diagnostics report.
 fn record_gateway_report(slot: &GatewayReportSlot, report: discord_gateway::Report) {
 	use diagnostics::{Level, Value};
 	use discord_gateway::Action;
+	if matches!(report.action, Action::Milestone) {
+		let label = if report.dispatch == "READY" {
+			"gateway ready received"
+		} else if report.dispatch == "READY_SUPPLEMENTAL" {
+			"gateway ready supplemental received"
+		} else {
+			"gateway milestone"
+		};
+		let mut fields: Vec<(&'static str, Value)> = Vec::with_capacity(3);
+		if let Some(last_op) = report.last_op {
+			fields.push(("last_op", last_op.into()));
+		}
+		if let Some(elapsed_ms) = report.elapsed_ms {
+			fields.push(("elapsed_ms", elapsed_ms.into()));
+		}
+		diagnostics::record_fields(diagnostics::Category::Gateway, Level::Info, label, &fields);
+		return;
+	}
 	let (level, label) = match report.action {
+		Action::Milestone => unreachable!(),
 		Action::Reconnecting => (Level::Info, "gateway closed"),
 		Action::Recovering { .. } => (Level::Warn, "gateway recovering with a fresh session"),
 		Action::BudgetSpent => (Level::Error, "gateway recovery budget spent"),
@@ -1031,13 +1091,37 @@ fn record_gateway_report(slot: &GatewayReportSlot, report: discord_gateway::Repo
 	if !report.dispatch.is_empty() {
 		fields.push(("dispatch", report.dispatch.into()));
 	}
-	match report.action {
-		Action::Recovering { wait_secs } => {
-			fields.push(("recoveries", report.recoveries.into()));
-			fields.push(("wait_secs", wait_secs.into()));
+	if report.cause == "close code" {
+		if let Some(last_op) = report.last_op {
+			fields.push(("last_op", last_op.into()));
 		}
-		Action::BudgetSpent => fields.push(("recoveries", report.recoveries.into())),
-		Action::Reconnecting | Action::Stopped => fields.push(("ready", report.ready.into())),
+		fields.push(("ready", report.ready.into()));
+		if let Some(elapsed_ms) = report.elapsed_ms {
+			fields.push(("elapsed_ms", elapsed_ms.into()));
+		}
+		fields.push(("reason", known_close_reason(report.reason.as_str()).into()));
+		if diagnostics::is_enabled(level) {
+			eprintln!(
+				"[MashCord gateway] close code={} last_op={} ready={} elapsed_ms={} reason={}",
+				report.code.unwrap_or(0),
+				report
+					.last_op
+					.map_or_else(|| "none".to_owned(), |op| op.to_string()),
+				report.ready,
+				report.elapsed_ms.unwrap_or(0),
+				report.reason.as_str_or_none()
+			);
+		}
+	} else {
+		match report.action {
+			Action::Recovering { wait_secs } => {
+				fields.push(("recoveries", report.recoveries.into()));
+				fields.push(("wait_secs", wait_secs.into()));
+			}
+			Action::BudgetSpent => fields.push(("recoveries", report.recoveries.into())),
+			Action::Reconnecting | Action::Stopped => fields.push(("ready", report.ready.into())),
+			Action::Milestone => unreachable!(),
+		}
 	}
 	diagnostics::record_fields(diagnostics::Category::Gateway, level, label, &fields);
 	if let Ok(mut slot) = slot.lock() {
@@ -3418,6 +3502,10 @@ mod tests {
 			warnings,
 			threads: Vec::new(),
 			initial_status: None,
+			initial_guild_folders: None,
+			initial_activity_sharing: None,
+			initial_messaging_permissions: None,
+			has_user_settings_proto: false,
 		}
 	}
 

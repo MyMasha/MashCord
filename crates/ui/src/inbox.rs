@@ -1503,6 +1503,10 @@ mod tests {
 			warnings: Default::default(),
 			threads: Vec::new(),
 			initial_status: None,
+			initial_guild_folders: None,
+			initial_activity_sharing: None,
+			initial_messaging_permissions: None,
+			has_user_settings_proto: false,
 		};
 		let prepared = startup.prepare().expect("valid startup");
 		state.apply(client_core::Envelope {
