@@ -1,0 +1,1834 @@
+/**
+ * @name Tokyo Night
+ * @author Ashtrath
+ * @version 2.1.0
+ * @description A Discord port of the V.S. Code "Tokyo Night" theme.
+ * @source https://github.com/Dyzean/Tokyo-Night/
+ * @authorId 2354831939099688962
+ */
+
+/* DONT TOUCH THIS!!! */
+/* [mashcord-sync] begin inlined import: https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/main.css */
+/* ---- Discord Variables ---- */
+.theme-dark {
+  --header-primary: var(--text-normal);
+  --header-secondary: var(--text-muted);
+  --text-normal: #b1bae6;
+  --text-muted: #565f89;
+  --text-positive: hsl(89, calc(var(--saturation-factor, 1)*51%),61%) !important;
+  --text-warning: hsl(39, calc(var(--saturation-factor, 1)*66%), 64%) !important;
+  --text-danger: hsl(349, calc(var(--saturation-factor, 1)*89%), 72%) !important;
+  --text-link: hsl(217, calc(var(--saturation-factor, 1)*40%), 56%) !important;
+  --info-positive-background: hsla(89,calc(var(--saturation-factor, 1)*51%),61%,0.8) !important;
+  --info-positive-foreground: var(--text-positive);
+  --info-warning-background: hsla(39,calc(var(--saturation-factor, 1)*66%),64%,0.8) !important;
+  --info-warning-foreground: var(--text-warning);
+  --info-danger-background: hsla(349,calc(var(--saturation-factor, 1)*89%),72%,0.8) !important;
+  --info-danger-foreground: var(--text-danger);
+  --status-danger: var(--text-danger);
+  --status-warning: var(--text-warning);
+  --status-positive: var(--text-positive);
+  --status-positive-background: var(--info-positive-background);
+  --status-warning-background: var(--info-warning-background);
+  --status-danger-background: var(--info-danger-background);
+  --interactive-normal: #5f647e;
+  --interactive-hover: #a2a6c2;
+  --interactive-active: #b5bad1;
+  --interactive-muted: #55576b; 
+  --channels-default: var(--text-muted);
+  --background-primary: #1a1b26;
+  --background-secondary: #171722;
+  --background-secondary-alt: #13131a;
+  --background-tertiary: #16161e;
+  --background-accent: #434461;
+  --background-floating: #161620;
+  --background-modifier-hover: #212331c0;
+  --background-modifier-active: #282a3680;
+  --background-modifier-selected: #24263171;
+  --background-modifier-accent: #1e1e29;
+  --background-mentioned: #252836;
+  --border-mentioned: #474c64;
+  --background-mentioned-hover: #2f3344;
+  --accent-color: #7aa2f7;
+  --folder-color: #202332d0;
+  --folder-color-light: #2f3342d0;
+  --scrollbar-thin-thumb: transparent;
+  --scrollbar-thin-track: transparent;
+  --scrollbar-auto-thumb: #2b2b46af;
+  --scrollbar-auto-thumb-hover: #27273d85;
+  --scrollbar-auto-track: transparent;
+  --scrollbar-auto-scrollbar-color-thumb: var(--scrollbar-auto-thumb);
+  --scrollbar-auto-scrollbar-color-track: var(--scrollbar-auto-track);
+  --channeltextarea-background: var(--background-secondary);
+  --input-background: var(--background-secondary);
+}
+
+.theme-light {
+  --header-primary: var(--text-normal);
+  --header-secondary: var(--text-muted);
+  --text-normal: #2e3338;
+  --text-muted: #747f8d;
+  --text-positive: hsl(89, calc(var(--saturation-factor, 1)*32%), 28%);
+  --text-warning: hsl(36, calc(var(--saturation-factor, 1)*74%), 32%);
+  --text-danger: hsl(348, calc(var(--saturation-factor, 1)*35%), 31%);
+  --info-positive-background: hsla(89,calc(var(--saturation-factor, 1)*32%),28%,0.8) !important;
+  --info-positive-foreground: var(--text-positive);
+  --info-warning-background: hsla(36,calc(var(--saturation-factor, 1)*74%),32%,0.8) !important;
+  --info-warning-foreground: var(--text-warning);
+  --info-danger-background: hsla(349,calc(var(--saturation-factor, 1)*35%),31%,0.8) !important;
+  --info-danger-foreground: var(--text-danger);
+  --status-danger: var(--text-danger);
+  --status-warning: var(--text-warning);
+  --status-positive: var(--text-positive);
+  --status-positive-background: var(--info-positive-background);
+  --status-warning-background: var(--info-warning-background);
+  --status-danger-background: var(--info-danger-background);
+  --interactive-normal: #4c505e;
+  --interactive-hover: #404350;
+  --interactive-active: #373a44;
+  --interactive-muted: #77797c;
+  --background-primary: #d5d6db;
+  --background-secondary: #cecfd4;
+  --background-secondary-alt: #b6b7bd;
+  --background-tertiary: #c5c6cc;
+  --background-accent: #9ca3bb;
+  --background-floating: #c2c2c9;
+  --background-mentioned: #c4c7da;
+  --background-modifier-hover: #2c2a2a25;
+  --background-modifier-active: #5a525229;
+  --background-modifier-selected: #555e693d;
+  --background-modifier-accent: #06060714;
+  --border-mentioned: #a9afcf;
+  --background-mentioned-hover: #cfd2e9;
+  --accent-color: #34548a;
+  --folder-color: #a7a6a6d0;
+  --folder-color-light: #afafafd0;
+  --input-box-bg: #c2c2c7;
+  --input-box-border: #b3b4b8;
+  --input-box-border-focus: #959699;
+  --scrollbar-thin-thumb: transparent;
+  --scrollbar-thin-track: transparent;
+  --scrollbar-auto-thumb: #a0a0a0af;
+  --scrollbar-auto-thumb-hover: #77777785;
+  --scrollbar-auto-track: transparent;
+  --scrollbar-auto-scrollbar-color-thumb: var(--scrollbar-auto-thumb);
+  --scrollbar-auto-scrollbar-color-track: var(--scrollbar-auto-track);
+  --channeltextarea-background: var(--background-secondary);
+  --input-background: var(--background-secondary);
+}
+
+/* ~~~~		  		General							~~~~ */
+.theme-dark ::selection {
+  background-color: #515c7e40;
+  color: #a9b1d6;
+}
+.theme-light ::selection {
+  background-color: #fafbff55;
+  color: #4c505e;
+}
+
+/* Input Box Placeholder Text */
+::placeholder {
+  color: var(--text-muted) !important;
+}
+
+/* Scrollbar */
+.auto-2K3UW5::-webkit-scrollbar-thumb,
+.auto-2K3UW5::-webkit-scrollbar-track {
+  height: 100px;
+  border-right: 0px solid transparent;
+  border-left: 8px solid transparent;
+  border-radius: 0px;
+}
+.auto-2K3UW5::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-auto-thumb-hover);
+}
+
+/* Tooltips */
+.tooltipPrimary-3qLMbS,
+.toolbar_de3e42 {
+  background-color: var(--background-secondary-alt) !important;
+}
+.toolbar_de3e42:before {
+  border-top-color: var(--background-secondary-alt);
+}
+.tooltipPrimary-3qLMbS .tooltipPointer-3L49xb {
+  border-top-color: var(--background-secondary-alt) !important;
+}
+
+/* Friend list tab */
+.friendSelected_ebf869 {
+  background-color: var(--background-tertiary) !important;
+}
+.outer_c0f6a6.interactive_c0f6a6:hover {
+  background-color: var(--background-tertiary) !important;
+}
+.inset_c0f6a6,
+.separator_cd82a7 {
+  background-color: var(--background-secondary) !important;
+}
+.pageWrapper_a3a4ce,
+.container_c2739c {
+  background-color: var(--background-primary) !important;
+}
+
+/* Chat Box */
+.buttons_d0696b {
+  opacity: 0;
+  transition: opacity .15s;
+}
+.channelTextArea_a7d72e:hover .buttons_d0696b {
+  opacity: 1;
+}
+.placeholder_a552a6 {
+  color: var(--text-muted) !important;
+}
+.lookFilled-1GseHa.colorPrimary-2AuQVo {
+  color: var(--text-normal) !important;
+  background-color: var(--background-primary) !important;
+}
+.mentionButton_b11c5e {
+  color: var(--accent-color);
+}
+.scrollableContainer_d0696b {
+  border-radius: 5px;
+  border-bottom: 2px var(--background-tertiary) solid;
+  transition: border-color .15s ease;
+}
+.scrollableContainer_d0696b:hover,
+.scrollableContainer_d0696b:focus-within {
+  border-bottom-color: var(--accent-color);
+}
+.emptyChannelIcon_c2668b {
+  background-color: var(--background-tertiary);
+}
+.theme-dark .spriteContainer_af14ca:not(:hover) {
+  filter: none !important;
+  background: none /* [offline-url] */ center/contain no-repeat !important;
+}
+.theme-light .spriteContainer_af14ca:not(:hover) {
+  filter: none !important;
+  background: none /* [offline-url] */ center/contain no-repeat !important;
+}
+
+/* Home Channel */
+.background_c54132 {
+  background-color: var(--background-primary) !important;
+}
+.interactiveCard_d92364,
+.containerCard__95c7a {
+  background-color: var(--background-secondary);
+  border: 1px solid var(--background-tertiary);
+}
+.scrollIcon__0a383 {
+  background-color: var(--background-tertiary);
+}
+
+/* Forum Channel */
+.grid_a6d69a, .list_a6d69a, .auto_eed6a8 {
+  background-color: var(--background-primary) !important;
+}
+
+.container_d331f1 {
+  background-color: var(--background-tertiary) !important;
+}
+
+.mainCard_a6d69a {
+  background-color: var(--background-secondary) !important;
+}
+
+.forumOrHome_ff5f90 {
+    --__header-bar-background: var(--background-primary) !important;
+}
+
+/* Jump to present & New message bar */
+.newMessagesBar_cf58b5 {
+  background-color: var(--background-accent);
+  border-radius: 50px;
+  margin-top: 5px;
+}
+.jumpToPresentBar_cf58b5,
+.jumpToPresentBar_cf58b5:active {
+  margin-bottom: 13px;
+  border-radius: 20px;
+  padding: 0;
+}
+
+/* Top Bar */
+#app-mount .children_e44302 > .iconWrapper_e44302 svg,
+#app-mount .base-21yXnu {
+  color: var(--header-primary);
+}
+
+/* Voice Call Tab */
+.callContainer_d880dc  {
+  background-color: var(--background-floating) !important;
+}
+.tile_dc5fc4 {
+  background-color: var(--background-secondary);
+}
+.header_e5cc00 {
+  color: var(--text-normal)
+}
+.button_e5cc00 {
+  color: #fff;
+  background-color: var(--accent-color);
+}
+
+/* Thread Spine */
+.hasThread_ec86aa:after {
+  border-left: 2px solid var(--interactive-normal) !important;
+  border-bottom: 2px solid var(--interactive-normal) !important;
+}
+
+/* Fix some svg color */
+svg[fill="hsl(139, calc(var(--saturation-factor, 1) * 47.3%), 43.9%)"] {
+  fill: var(--text-positive);
+}
+svg[fill="hsl(38, calc(var(--saturation-factor, 1) * 95.7%), 54.1%)"] {
+  fill: var(--text-warning);
+}
+svg[fill="hsl(359, calc(var(--saturation-factor, 1) * 82.6%), 59.4%)"] {
+  fill: var(--text-danger);
+}
+
+/* Bot Tag */
+.botTagRegular_a02df3 {
+  background: var(--accent-color) !important;
+}
+
+/* ~~~~		  		Messages							~~~~ */
+
+/* Quotes */
+.blockquoteContainer_d6076c {
+  padding: 2px 0 2px 0;
+}
+.blockquoteContainer_d6076c blockquote {
+  background-color: var(--background-secondary);
+  border: 1px solid var(--background-secondary);
+  color: var(--text-normal);
+  border-radius: 0 4px 4px 0;
+  padding: 4px 11px 4px;
+}
+.blockquoteContainer_d6076c > .blockquoteDivider_d6076c {
+  background-color: var(--accent-color);
+  border-radius: 4px 0 0 4px;
+}
+.after_inlineCode-WydEur,
+.before_inlineCode-xn8Llh,
+.inlineCode-2auMQi {
+  background-color: var(--background-secondary-alt);
+}
+
+/* Reply text */
+.repliedMessage_ec86aa .repliedTextPreview_ec86aa {
+  color: var(--text-normal);
+  opacity: 0.64;
+}
+.repliedMessage_ec86aa .repliedTextPreview_ec86aa:hover {
+  opacity: 1;
+}
+
+/* Embeds */
+.wrapperAudio_f316dd {
+  width: auto !important;
+  min-width: 400px;
+}
+.embedWrapper_b558d0.embedFull_ad0b71 {
+  border-radius: 4px;
+  border-left: 4px solid var(--accent-color);
+  box-shadow: var(--elevation-high);
+}
+
+/* Nitro Gift */
+.tile_ab47a1 {
+  background-color: var(--background-secondary) !important;
+}
+.lookFilled-1GseHa.colorPrimary-2AuQVo:disabled {
+  background-color: var(--background-primary) !important;
+}
+
+/* Mentions */
+.replying_d5deea::before,
+.mentioned_d5deea::before {
+  background-color: var(--border-mentioned);
+}
+
+/* Quick Button */
+.wrapper_ef319f {
+  background-color: var(--background-secondary);
+}
+
+/* Polls */
+.pollContainer_b558d0 {
+  background-color: var(--background-secondary) !important;
+}
+
+.answerInner_cf2c85 {
+  background-color: var(--background-primary) !important;
+}
+
+/* ~~~~		  		Popouts							~~~~ */
+
+/* User Popouts */
+.userTagUsernameNoNickname-2e_xaO {
+  color: var(--text-normal);
+}
+.rolePill-2IJ1vo {
+  background-color: var(--profile-role-pill-background-color);
+  border: 0px solid; /* Remove role pill's border */
+  border-color: var(--profile-role-pill-border-color);
+}
+.messageInput-1KI8l8 {
+  background-color: var(--background-secondary-alt);
+}
+.messageInputContainer-2rGDH8 {
+  border: 1px solid var(--background-tertiary);
+}
+
+/* Add Role Popouts */
+.container-2O1UgZ {
+  background-color: var(--background-floating);
+  border-color: var(--background-secondary-alt);
+}
+
+/* Search Popouts */
+.container_eedf95 {
+  background-color: var(--background-floating) !important;
+  border-radius: 10px !important;
+  box-shadow: var(--elevation-high) !important;
+}
+.option_b0286e::after {
+  display: none !important;
+}
+.option_b0286e.selected-rZcOL-,
+.input_f4e139 {
+  background-color: var(--background-secondary-alt) !important;
+}
+.focused_eedf95 {
+  background-color: var(--background-secondary-alt) !important;
+}
+.searchAnswer_b0fa94,
+.searchFilter_b0fa94 {
+  background-color: var(--background-primary) !important;
+  color: var(--header-primary) !important;
+}
+.option-2KkUJO[aria-selected=true] {
+  background-color: var(--background-modifier-hover) !important;
+}
+.searchOption_b0286e .filter_b0286e,
+.option_b0286e:not([group="SEARCH_OPTIONS"]) .answer_b0286e,
+.option_b0286e .nonText_b0286e,
+.queryContainer_eedf95 strong,
+.option_b0286e strong {
+  color: var(--text-normal) !important;
+}
+.option_b0286e .filter_b0286e,
+.searchOption_b0286e .answer_b0286e {
+  color: var(--text-muted) !important;
+}
+.resultsGroup_b0286e .header_b0286e,
+.resultsGroup_b0286e .plusIcon_b0286e,
+.resultsGroup_b0286e .searchClearHistory_b0286e,
+.resultsGroup_b0286e .searchLearnMore-7__o_n a {
+  color: var(--channels-default) !important;
+}
+
+/* Calendar */
+.calendarPicker__47c85 .react-datepicker__navigation.react-datepicker__navigation--previous {
+  border: none !important;
+}
+.calendarPicker__47c85 .react-datepicker__current-month,
+.calendarPicker__47c85 .react-datepicker__day-name {
+  color: var(--text-normal) !important;
+}
+.calendarPicker__47c85 .react-datepicker__day {
+  border-top: 1px solid var(--background-modifier-accent) !important;
+  border-left: 1px solid var(--background-modifier-accent) !important;
+}
+.calendarPicker__47c85 .react-datepicker__day--disabled,
+.calendarPicker__47c85 .react-datepicker__day--outside-month,
+.calendarPicker__47c85 .react-datepicker__day.react-datepicker__day--disabled,
+.calendarPicker__47c85 .react-datepicker__day.react-datepicker__day--disabled:hover {
+  background-color: var(--background-secondary-alt) !important;
+  color: var(--text-muted) !important;
+}
+.calendarPicker__47c85 .react-datepicker__day.react-datepicker__day--keyboard-selected,
+.calendarPicker__47c85 .react-datepicker__day.react-datepicker__day--selected:hover,
+.calendarPicker__47c85 .react-datepicker__day:hover,
+.calendarPicker__47c85 .react-datepicker__day {
+  color: var(--text-normal) !important;
+}
+.calendarPicker__47c85 .react-datepicker__header,
+.calendarPicker__47c85 .react-datepicker {
+  background-color: var(--background-floating) !important;
+}
+
+/* Stream Preview Popouts */
+.protip-13raHg {
+  display: none;
+}
+.streamPreview-3qoMP4 {
+  background-color: var(--background-tertiary) !important;
+}
+.previewContainer-12U1H1 {
+  background-color: var(--background-secondary) !important;
+}
+
+/* Emoji Popouts */
+.autocompleteInner_f23da8, .autocompleteInner_bea0d0 {
+  background-color: var(--background-floating) !important;
+}
+.selected-3H3-RC {
+  background-color: var(--background-primary) !important;
+}
+
+/* Slash Command Popouts */
+.categoryHeader_fe2299 {
+  background-color: var(--background-floating) !important;
+}
+.option_bea3ee,
+.pill-1HLSrc {
+  background-color: var(--background-primary) !important;
+}
+
+/* ~~~~		  		Sidebar							~~~~ */
+
+/* Server List */
+.folder_bc7085,
+.expandedFolderBackground_bc7085,
+.folder_bc7085 > .folderIconWrapper_bc7085[style="background-color: rgba(88, 101, 242, 0.4);"] {
+  background-color: var(--folder-color) !important;
+}
+.folderIconWrapper_bc7085[style="background-color: rgba(88, 101, 242, 0.4);"]:hover,
+.folder_bc7085:hover {
+  background-color: var(--folder-color-light);
+}
+
+.folder_bc7085 > .folderIconWrapper_bc7085 > .expandedFolderIconWrapper_bc7085 > svg[style="color: rgb(88, 101, 242);"] {
+  color: var(--accent-color) !important;
+}
+
+.numberBadge_df8943 {
+  background-color: var(--accent-color) !important;
+}
+.item_fd07a3 {
+  background-color: var(--interactive-normal);
+}
+
+/* Add Server Button */
+.circleIconButton_db6521 {
+  color: var(--interactive-normal) !important;
+  background-color: transparent !important;
+}
+.circleIconButton_db6521:hover {
+  color: var(--interactive-hover) !important;
+  background-color: var(--background-primary) !important;
+}
+
+/* Channel List */
+.children_e44302:after {
+  background: linear-gradient(90deg, rgba(54, 57, 63, 0) 0, var(--background-tertiary)) !important;
+}
+.container_e44302.themed_e44302 {
+  background-color: var(--background-tertiary);
+}
+.container_ee69e0 {
+  background-color: var(--background-tertiary) !important;
+}
+.sidebar_a4d4d9 {
+  background: var(--background-tertiary) !important;
+}
+.unread_d8bfb3 {
+  top: 50%;
+  left: 0;
+  width: 6px;
+  height: 6px;
+  z-index: 1;
+  border-radius: 10px;
+	margin-top: 0px;
+  transform: translateY(-50%)
+}
+.wrapper_d8bfb3:hover .icon_d8bfb3,
+.modeSelected_d8bfb3 .icon_d8bfb3,
+.modeUnreadImportant_d8bfb3 .icon_d8bfb3 {
+  color: var(--interactive-active);
+}
+.wrapper_d8bfb3:not(.modeUnreadImportant_d8bfb3):not(:hover):not(.modeSelected_d8bfb3) .icon_d8bfb3 {
+  color: var(--channels-default);
+}
+.spine_e1e976 {
+  color: var(--channels-default);
+}
+.total_a5bc92 {
+  background-color: var(--background-secondary-alt);
+}
+.total_a5bc92:after {
+  border-right-color: var(--background-secondary-alt);
+}
+.subtitle_d8bfb3 {
+  color: var(--brand-experiment) !important;
+}
+
+/* New Mention bar*/
+.mention_c10249 {
+  background-color: var(--text-danger);
+  opacity: 1;
+}
+
+/* ~~~~		  		Settings Modal							~~~~ */
+
+.theme-light .closeButton_df5532 {
+  border-color: var(--background-secondary-alt);
+}
+.theme-light .closeButton_df5532:hover {
+  background-color: var(--background-secondary);
+}
+.theme-light .keybind_df5532 {
+  color: var(--background-secondary-alt);
+}
+.theme-light .gameName-Uw4dbt {
+  color: #4f545c !important;
+}
+.theme-light .lastPlayed-3aHvxk {
+  color: #72767d !important;
+}
+.accountProfileCard_b69b77 {
+  background-color: var(--background-secondary-alt);
+}
+.notDetected_fd966d {
+  background-color: var(--background-tertiary) !important;
+}
+.addGamePopout_fd966d {
+  background-color: var(--background-secondary) !important;
+  box-shadow: none !important;
+}
+.game_fd966d {
+  box-shadow: 0 1px 0 0 var(--background-tertiary) !important;
+}
+.cardPrimary-3qRT__ {
+  background: var(--background-secondary);
+}
+.gemIndicatorContainer_b03ca0 {
+  background-color: var(--background-primary) !important;
+}
+.cardWrapper-CyvwQv {
+  background: var(--background-secondary);
+}
+.card-2gdrYL:hover {
+  background: var(--background-floating);
+}
+.gameVerifiedIcon_fd966d .flowerStar_ff7d90 > path {
+  fill: var(--brand-experiment);
+}
+.markValue-2U_-UG {
+  color: var(--interactive-muted);
+}
+
+/* Buttons Color */
+.bar-1Bhnl9 {
+  background: var(--background-secondary) !important;
+}
+.userSettingsVoice-1_dzjw .previewOverlay-2reuWf {
+  background-color: var(--background-floating) !important;
+  border-color: var(--background-secondary-alt) !important;
+}
+.premiumTab_c10c74[aria-selected="true"] {
+  color: #fff !important;
+  background-color: #b466c2 !important;
+}
+.button_adcaac.buttonColor_adcaac.buttonActive_adcaac,
+.button_adcaac .buttonColor_adcaac.buttonActive_adcaac {
+  color: #fff !important;
+}
+.buttons-19uowm .lookFilled-1GseHa.colorPrimary-2AuQVo,
+.colorable_ef18ee.primaryDark_ef18ee.active_ef18ee,
+.colorable_ef18ee.primaryDark_ef18ee:hover {
+  background: var(--background-secondary) !important;
+}
+.colorable_ef18ee.primaryDark_ef18ee {
+  background: var(--background-primary);
+}
+.dim-2Uxgxb span,
+.keybindShortcut-3zF1P9 span {
+  background-color: var(--background-floating) !important;
+  box-shadow: inset 0 -4px 0 var(--background-secondary) !important;
+}
+.lookFilled-yCfaCM.colorYellow-Pgtmch {
+  color: #fff !important;
+  background-color: var(--text-warning) !important;
+}
+.lookFilled-yCfaCM.colorGreen-3y-Z79 {
+  color: #fff !important;
+  background-color: var(--text-positive) !important;
+}
+.lookFilled-yCfaCM.colorRed-rQXKgM {
+  color: #fff !important;
+  background-color: var(--text-danger) !important;
+}
+
+/* My Account Page */
+.lookFilled-yCfaCM.colorPrimary-2AuQVo {
+  background-color: var(--brand-experiment);
+}
+.lookFilled-yCfaCM.colorPrimary-2AuQVo:hover {
+  background-color: var(--brand-experiment-560);
+}
+.lookLink-15mFoz.colorPrimary-2AuQVo {
+  color: var(--interactive-normal) !important;
+}
+.lookLink-15mFoz.colorPrimary-2AuQVo:hover {
+  color: var(--interactive-hover) !important;
+}
+
+/* Dropdown */
+.lookFilled-1GseHa.select-1Ia3hD {
+  background-color: var(--background-secondary);
+  border-color: var(--background-tertiary);
+}
+.select-1Ia3hD {
+  color: var(--interactive-active);
+}
+
+/* Registered Game Page */
+.gameName_fd966d {
+	color: var(--header-primary) !important;
+}
+.lastPlayed_fd966d,
+.nowPlayingAdd_fd966d,
+.overlayStatusText__668e1 {
+	color: var(--header-secondary) !important;
+}
+.overlayToggleIconOff-ps4gGp .fill_fd966d ~ rect {
+	fill: var(--status-danger) !important;
+}
+.overlayToggleIconOn-21NN2N .fill_fd966d {
+  fill: var(--status-positive) !important;
+}
+
+/* Server Settings */
+.default_a467ac,
+.headerExpanded_eebd33,
+.divider-1pnAR2 {
+  background-color: var(--background-tertiary) !important;
+}
+.container__33507 {
+  background-color: var(--background-secondary);
+}
+.auditLog_eebd33 {
+  border-color: var(--background-tertiary) !important;
+}
+.card-o7rAq- {
+  background-color: var(--background-secondary) !important;
+  border-color: var(--background-secondary-alt) !important;
+}
+.cardPrimaryOutline-1ofwVz {
+  background-color: var(--background-secondary);
+  border-color: var(--background-secondary-alt);
+}
+.changeDetails_eebd33 {
+  background-color: var(--background-secondary) !important;
+}
+.headerDefault_eebd33,
+.headerClickable_eebd33 {
+  background-color: var(--background-secondary) !important;
+}
+.elevationHigh__08882 {
+  background-color: var(--background-floating) !important;
+}
+.css-gvi9bl-control,
+.css-6fzn47-control,
+.css-3vaxre-menu {
+  background-color: var(--background-secondary);
+  border-color: var(--background-secondary-alt);
+}
+.background_a4fd01 {
+  color: var(--background-secondary) !important;
+}
+.tierInProgress_a4fd01 {
+  background-color: var(--background-secondary) !important;
+}
+.tierBody_da77bd {
+  background-color: var(--background-secondary) !important;
+}
+.tierHeaderContent_da77bd {
+  background: var(--background-tertiary);
+}
+.cardPrimaryEditable-2mz_3i {
+  background: var(--background-secondary);
+}
+.editCircle-ityklj,
+.iconWrapper-lS1uig {
+  background-color: var(--background-primary);
+}
+.theme-light .card_ffe375:before {
+  background-color: var(--background-primary);
+}
+
+/* Server Boost Modal */
+.perksModal-CLcR1c {
+  background-color: var(--background-primary) !important;
+}
+.tierMarkerBackground-G8FoN4,
+.expandedInfo_a28a08,
+.tierBody-3ju-rc,
+.perk-19D_HN {
+  background-color: var(--background-tertiary) !important;
+}
+.roleIcon-286ZWG {
+  color: var(--background-accent);
+}
+
+/* Reaction Modal */
+.reactors_f2bfbb {
+  background-color: var(--background-primary) !important;
+}
+.reactorDefault_f2bfbb {
+  box-shadow: inset 0 -1px 0 var(--background-modifier-accent) !important;
+}
+.scroller_f2bfbb {
+  background: var(--background-secondary) !important;
+}
+.reactionSelected_f2bfbb {
+  background-color: var(--background-modifier-selected) !important;
+}
+
+/* Pin Message Modal */
+.message_ddcc45 {
+  background-color: var(--background-secondary) !important;
+  box-shadow: none !important;
+  border-radius: 10px;
+}
+
+/* Connections Modal */
+.focusLock-2tveLW[aria-label="Add Connection"] .root_f9a4c9 {
+  background-color: var(--background-secondary-alt) !important;
+  box-shadow: none !important;
+}
+.connectionsContainer-crWFPm .accountBtnInner-1DCgBm {
+  background-color: var(--background-primary);
+}
+
+/* Payment Modal */
+.root_f9a4c9 {
+  background-color: var(--background-primary) !important;
+  box-shadow: none;
+}
+.modalHeader-gQTY3L,
+.root-2s1-ri > * {
+  background-color: transparent !important;
+}
+.paymentPane_f66684 {
+  background-color: var(--background-secondary-alt) !important;
+}
+.bottomDivider_f66684 {
+  border-bottom-color: var(--background-secondary-alt) !important;
+}
+.expandedInfo_a28a08 {
+  background-color: var(--background-primary) !important;
+}
+.paginator_f66684,
+.payment_a28a08,
+.codeRedemptionRedirect_cb70f4 {
+  background-color: var(--background-secondary) !important;
+  border-color: var(--background-secondary-alt) !important;
+}
+.footerSeparator-VzAYwb {
+  -webkit-box-shadow: inset 0 1px 0 var(--background-secondary-alt) !important;
+  box-shadow: inset 0 1px 0 var(--background-secondary-alt) !important;
+}
+.footer-31IekZ,
+.footer_f82cc7 {
+  background-color: var(--background-tertiary) !important;
+}
+
+/* ~~~~		  		Watermark							~~~~ */
+
+.wordmarkWindows_a934d8 svg {
+  position: fixed;
+  top: 3px;
+  left: 50%;
+  transform: translate(-50%);
+}
+.typeWindows_a934d8 {
+  z-index: 1;
+  background-color: var(--background-secondary-alt);
+}
+
+/* ~~~~		  		     BD Support							~~~~ */
+#bd-editor-controls {
+  background: var(--background-secondary-alt);
+  color: var(--interactive-normal);
+}
+#floating-editor-window {
+  border-radius: 10px;
+}
+.floating-window-titlebar {
+  background-color: var(--background-secondary-alt);
+}
+.floating-window #bd-editor-controls {
+  background-color: var(--background-tertiary) !important;
+  border-bottom: 1px solid var(--background-tertiary);
+  box-shadow: none;
+}
+.monaco-editor,
+.monaco-editor-background,
+.monaco-editor .inputarea.ime-input,
+.monaco-editor .margin {
+  background-color: var(--background-secondary) !important;
+}
+.monaco-editor .minimap,
+.monaco-editor .decorationsOverviewRuler {
+  display: none !important;
+}
+.bd-tab-item.selected {
+  cursor: default;
+  background: var(--background-accent);
+}
+.bd-addon-error {
+  border-color: var(--background-tertiary) !important;
+  background: var(--background-secondary) !important;
+}
+.bd-addon-error-icon {
+  display: flex;
+  align-items: center;
+  background-color: var(--background-primary);
+}
+.bd-addon-modal-footer .bd-button {
+  background-color: var(--brand-experiment);
+}
+.bd-addon-modal-footer .bd-button:hover {
+  background-color: var(--brand-experiment-560) !important;
+}
+
+/* ~~~~		  		     Powercord Support							~~~~ */
+.powercord-toast-container {
+  --toast-background: var(--background-secondary);
+  --toast-header: var(--background-tertiary);
+  --toast-contents: var(--background-primary);
+  --toast-box-shadow: var(--elevation-stroke), var(--elevation-high);
+  --toast-border: transparent;
+}
+
+.modal_ec75c1 {
+	background-color: var(--background-primary) !important;
+}
+.powercord-product-footer .lookLink-15mFoz.colorTransparent-13Bvvi {
+  color: var(--text-link) !important;
+}
+
+/* ~~~~		  		 Plugin Support							~~~~ */
+
+/* Better Codeblocks */
+#app-mount .hljs {
+  background-color: var(--background-secondary) !important;
+  border: 1px solid var(--background-tertiary);
+  color: var(--text-normal);
+}
+.powercord-codeblock-lang {
+  font-size: 1em !important;
+  font-family: 'JetBrainsMono Nerd Font', 'Raleway', var(--font-code), monospace !important;
+}
+
+/* Channel Tabs */
+.channelTabs-tab.channelTabs-selected {
+  margin-top: 5px;
+}
+[class*="channelTabs-"] .channelTabs-closeTab {
+  color: var(--text-normal) !important;
+  background-color: transparent !important;
+}
+[class*="channelTabs-"] .channelTabs-closeTab:hover {
+  color: var(--text-danger) !important;
+}
+.channelTabs-tabContainer {
+  background-color: var(--background-secondary-alt);
+}
+.channelTabs-newTab {
+  bottom: calc(var(--channelTabs-tabHeight) / 2) !important;
+}
+#channelTabs-settingsMenu {
+  background: transparent !important;
+}
+
+/* Better Formatting Redux */
+.bf-toolbar::before {
+  background: var(--background-secondary) !important;
+}
+.tooltipBlack-vMYxvw {
+  background-color: var(--background-floating) !important;
+}
+.tooltipPointer-3L49xb {
+  border-top-color: var(--background-floating) !important;
+}
+
+/* Powercord Spotify Modal. */
+.fa-forward, .fa-backward{
+  transition-duration: 0.3s;
+}
+button:hover .fa-forward:hover{
+  transform: translate(2px);
+}
+button:hover .fa-backward:hover{
+  transform: translate(-2px);
+}
+
+/* ----------------------------- END OF THEME ----------------------------- */
+
+/* ~~~~		  		CSS Snippets							~~~~ */
+
+/* Better name colors in chat & list light mode */
+.theme-light .username_ec86aa.desaturateUserColors-1O-G89.clickable_ec86aa,
+.theme-light .roleColor-nA7BqX.desaturateUserColors-1O-G89 {
+  filter: contrast(50%);
+  transition: filter 0.25s;
+}
+.theme-light .username_ec86aa.desaturateUserColors-1O-G89.clickable_ec86aa:hover,
+.theme-light .roleColor-nA7BqX.desaturateUserColors-1O-G89:hover {
+  filter: contrast(100%);
+}
+
+/* Hide unused things */
+.banner_c3e427:hover .premiumIconWrapper_c3e427 .textBadge_f05120,
+.banner_c3e427:hover .bannerOverlay-1uIerX,
+.banner_c3e427:hover .pencilIcon_e00224,
+button[aria-label="Send a gift"],
+[href="/discovery"],
+.toolbar_e44302 a,
+.gifTag_c3e427 {
+  display: none;
+}
+
+/* Consistent Account and Server Join Date */
+.discordMemberCreatedAtIconContainer__09d4a {
+  padding: 0px;
+  background-color: var(--background-tertiary);
+}
+.discordMemberCreatedAtIcon__6a752 {
+  width: 24px;
+  height: 24px;
+}
+.discordMemberCreatedAtText_b9ff49 > div {
+  display: none;
+}
+.discordMemberCreatedAt_bd7014 > .discordMemberCreatedAtText_b9ff49 > h3 {
+  font-size: 16px;
+  font-family: inherit;
+  font-weight: 600;
+  user-select: text;
+}
+
+/* Replaces Message Links with "Jump to Message" */
+[title^="https://discord.com/channels/"],
+[title^="https://ptb.discord.com/channels/"],
+[title^="https://canary.discord.com/channels/"] {
+    line-height:0;
+    font-size:0;
+}
+[title^="https://discord.com/channels/"]::before,
+[title^="https://ptb.discord.com/channels/"]::before,
+[title^="https://canary.discord.com/channels/"]::before {
+  content: "Jump to Message";
+  font-size: 16px;
+  font-weight: 500;
+}
+
+/* [mashcord-sync] end inlined import: https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/main.css */
+
+/*  Read this before editing stuff!!!
+*
+*   > To comment or uncomment a line you need to put those "/" and "*" characters as you can see at the beginning and ending of my comments.
+*      (You don't need to put a * at each line like I do, it's just for readability). See more here : https://developer.mozilla.org/en-US/docs/Web/CSS/Comments
+*
+*   > You can play with the values and see how it goes, don't delete "px" after the value if you don't have knowledges in CSS.
+*
+*   > To change the colors, replace the HEX code with the one you picked here : https://htmlcolorcodes.com
+*/
+
+/* ====== Optional Addons ====== */
+/* [mashcord-sync] begin inlined import: https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/addons/revert-rebrand.css */
+/**
+  * Revert Rebrand by Ducko with some tweak from me.
+  **/
+
+/* Variables revert but without old red and green */
+body {
+  /* Revert to old font var */
+  --font-display: var(--font-primary);
+
+  /* Found in Discord's CSS file: oldBrand vs newBrand HTML class - here we force old brand vars via copying */
+  --brand-experiment-100: #f8f9fd;
+  --brand-experiment-130: #f2f4fc;
+  --brand-experiment-160: #ebeefa;
+  --brand-experiment-200: #e3e7f8;
+  --brand-experiment-230: #dae0f5;
+  --brand-experiment-260: #d1d9f3;
+  --brand-experiment-300: #c7d0f0;
+  --brand-experiment-330: #b5c1ec;
+  --brand-experiment-360: #a5b3e7;
+  --brand-experiment-400: #8ea1e1;
+  --brand-experiment-430: #869adf;
+  --brand-experiment-460: #7d92dd;
+
+  --brand-experiment: #7289da;
+
+  --brand-experiment-500: #7289da;
+  --brand-experiment-530: #687dc6;
+  --brand-experiment-560: #5c6fb1;
+  --brand-experiment-600: #4e5d94;
+  --brand-experiment-630: #435180;
+  --brand-experiment-660: #3b4770;
+  --brand-experiment-700: #2e3757;
+  --brand-experiment-730: #2b3352;
+  --brand-experiment-760: #272f4b;
+  --brand-experiment-800: #222941;
+  --brand-experiment-830: #1a2032;
+  --brand-experiment-860: #111521;
+  --brand-experiment-900: #06070b;
+
+  --brand-experiment-05a: rgba(114,137,218,0.05);
+  --brand-experiment-10a: rgba(114,137,218,0.1);
+  --brand-experiment-15a: rgba(114,137,218,0.15);
+  --brand-experiment-20a: rgba(114,137,218,0.2);
+  --brand-experiment-25a: rgba(114,137,218,0.25);
+  --brand-experiment-30a: rgba(114,137,218,0.3);
+  --brand-experiment-35a: rgba(114,137,218,0.35);
+  --brand-experiment-40a: rgba(114,137,218,0.4);
+  --brand-experiment-45a: rgba(114,137,218,0.45);
+  --brand-experiment-50a: rgba(114,137,218,0.5);
+  --brand-experiment-55a: rgba(114,137,218,0.55);
+  --brand-experiment-60a: rgba(114,137,218,0.6);
+  --brand-experiment-65a: rgba(114,137,218,0.65);
+  --brand-experiment-70a: rgba(114,137,218,0.7);
+  --brand-experiment-75a: rgba(114,137,218,0.75);
+  --brand-experiment-80a: rgba(114,137,218,0.8);
+  --brand-experiment-85a: rgba(114,137,218,0.85);
+  --brand-experiment-90a: rgba(114,137,218,0.9);
+  --brand-experiment-95a: rgba(114,137,218,0.95);
+}
+
+/* Change folder icons color */
+.expandedFolderIconWrapper-Huv7rA > svg[style="color: rgb(88, 101, 242);"] {
+  color: var(--brand-experiment) !important;
+}
+
+/* Color BD specific settings elements */
+#bd-pub-button, .bd-addon-views .bd-view-button.selected, .bd-button {
+  background-color: var(--brand-experiment);
+}
+.bd-button:hover {
+  background-color: var(--brand-experiment-560);
+}
+.bd-button:active {
+  background-color: var(--brand-experiment-600);
+}
+
+/* Verified check mark color */
+.verified-1eC5dy {
+  color: var(--old-green);
+}
+
+/* Revert new Nitro icon by setting item */
+.premiumTabItem-1QTfBr .icon-Zc-uZZ {
+  display: none;
+}
+
+/* Fix the color of the spotify play icon on the upload button when playing on spotify */
+.attachButtonPlay-3iJ0mf {
+  color: var(--old-green);
+}
+
+/* Revert the command names and 'dismiss message' button to blurple */
+.commandName-1klrjB.clickable-1bVtEA, .ephemeralMessage-1fEWtQ .anchor-3Z-8Bb.anchorUnderlineOnHover-2ESHQB[role=button] {
+  color: var(--brand-experiment);
+}
+
+/* Revert SVG path data */
+.wordmarkWindows_a934d8 path {
+  d: path("M3.57642276,0.141304348 L0,0.141304348 L0,4.22826087 L2.38069106,6.40217391 L2.38069106,2.43478261 L3.66260163,2.43478261 C4.47052846,2.43478261 4.86910569,2.83695652 4.86910569,3.4673913 L4.86910569,6.5 C4.86910569,7.13043478 4.49207317,7.55434783 3.66260163,7.55434783 L0,7.55434783 L0,9.85869565 L3.57642276,9.85869565 C5.49390244,9.86956522 7.29288618,8.90217391 7.29288618,6.66304348 L7.29288618,3.39130435 C7.29288618,1.13043478 5.49390244,0.141304348 3.57642276,0.141304348 Z M22.3310976,6.67391304 L22.3310976,3.32608696 C22.3310976,2.11956522 24.4640244,1.83695652 25.1103659,3.05434783 L27.0817073,2.23913043 C26.3168699,0.510869565 24.8949187,0 23.7207317,0 C21.803252,0 19.9073171,1.13043478 19.9073171,3.32608696 L19.9073171,6.67391304 C19.9073171,8.88043478 21.803252,10 23.6776423,10 C24.8841463,10 26.3276423,9.39130435 27.1247967,7.81521739 L25.0134146,6.82608696 C24.4963415,8.17391304 22.3310976,7.84782609 22.3310976,6.67391304 Z M15.8030488,3.7826087 C15.0597561,3.61956522 14.5642276,3.34782609 14.5319106,2.88043478 C14.575,1.75 16.2878049,1.7173913 17.2896341,2.79347826 L18.8731707,1.55434783 C17.8821138,0.326086957 16.7617886,0 15.598374,0 C13.8424797,0 12.1404472,1 12.1404472,2.91304348 C12.1404472,4.77173913 13.5408537,5.76086957 15.0813008,6 C15.8676829,6.10869565 16.7402439,6.42391304 16.7186992,6.97826087 C16.654065,8.02173913 14.5426829,7.9673913 13.5839431,6.7826087 L12.0650407,8.23913043 C12.9591463,9.40217391 14.1764228,10 15.3182927,10 C17.074187,10 19.0239837,8.9673913 19.0993902,7.08695652 C19.2071138,4.69565217 17.5050813,4.09782609 15.8030488,3.7826087 Z M8.59634146,9.85869565 L11.0093496,9.85869565 L11.0093496,0.141304348 L8.59634146,0.141304348 L8.59634146,9.85869565 Z M49.2835366,0.141304348 L45.7071138,0.141304348 L45.7071138,4.22826087 L48.0878049,6.40217391 L48.0878049,2.43478261 L49.3589431,2.43478261 C50.1668699,2.43478261 50.5654472,2.83695652 50.5654472,3.4673913 L50.5654472,6.5 C50.5654472,7.13043478 50.1884146,7.55434783 49.3589431,7.55434783 L45.6963415,7.55434783 L45.6963415,9.85869565 L49.2727642,9.85869565 C51.1902439,9.86956522 52.9892276,8.90217391 52.9892276,6.66304348 L52.9892276,3.39130435 C53,1.13043478 51.2010163,0.141304348 49.2835366,0.141304348 Z M31.7353659,0 C29.753252,0 27.7819106,1.09782609 27.7819106,3.33695652 L27.7819106,6.66304348 C27.7819106,8.89130435 29.7640244,10 31.7569106,10 C33.7390244,10 35.7103659,8.89130435 35.7103659,6.66304348 L35.7103659,3.33695652 C35.7103659,1.10869565 33.7174797,0 31.7353659,0 Z M33.2865854,6.66304348 C33.2865854,7.35869565 32.5109756,7.7173913 31.7461382,7.7173913 C30.9705285,7.7173913 30.1949187,7.36956522 30.1949187,6.66304348 L30.1949187,3.33695652 C30.1949187,2.61956522 30.9489837,2.23913043 31.7030488,2.23913043 C32.4894309,2.23913043 33.2865854,2.58695652 33.2865854,3.33695652 L33.2865854,6.66304348 Z M44.3605691,3.33695652 C44.3067073,1.05434783 42.7770325,0.141304348 40.8056911,0.141304348 L36.9815041,0.141304348 L36.9815041,9.86956522 L39.4268293,9.86956522 L39.4268293,6.77173913 L39.8577236,6.77173913 L42.0768293,9.85869565 L45.0930894,9.85869565 L42.4861789,6.52173913 C43.6495935,6.15217391 44.3605691,5.14130435 44.3605691,3.33695652 Z M40.8487805,4.65217391 L39.4268293,4.65217391 L39.4268293,2.43478261 L40.8487805,2.43478261 C42.3784553,2.43478261 42.3784553,4.65217391 40.8487805,4.65217391 Z");
+}
+.wordmarkWindows_a934d8 path:not(:first-child) {
+  display: none;
+}
+/* Tweak positioning */
+.wordmarkWindows_a934d8 g {
+  transform: translateY(3px);
+}
+
+/* On switches to old green */
+.container-2nx-BQ[style="opacity: 1; background-color: rgb(59, 165, 92);"] {
+  background-color: var(--text-positive) !important;
+}
+
+/* Text input focus border color is now focus / link, change back to original brand color */
+.input-2g-os5.focused-1AtTHC, .input-2g-os5:focus {
+  border-color: var(--accent-color);
+}
+
+/* Revert home icon */
+.homeIcon-FuNwkv > path {
+  d: path("M 20.6644 20 C 20.6644 20 19.8014 18.9762 19.0822 18.0714 C 22.2226 17.1905 23.4212 15.2381 23.4212 15.2381 C 22.4384 15.881 21.5034 16.3334 20.6644 16.6429 C 19.4658 17.1429 18.3151 17.4762 17.1884 17.6667 C 14.887 18.0953 12.7774 17.9762 10.9795 17.6429 C 9.61301 17.381 8.43836 17 7.45548 16.6191 C 6.90411 16.4048 6.30479 16.1429 5.70548 15.8096 C 5.63356 15.7619 5.56164 15.7381 5.48973 15.6905 C 5.44178 15.6667 5.41781 15.6429 5.39384 15.6191 C 4.96233 15.381 4.7226 15.2143 4.7226 15.2143 C 4.7226 15.2143 5.87329 17.1191 8.91781 18.0238 C 8.19863 18.9286 7.31164 20 7.31164 20 C 2.0137 19.8333 0 16.381 0 16.381 C 0 8.7144 3.45205 2.50017 3.45205 2.50017 C 6.90411 -0.07123 10.1884 0.000197861 10.1884 0.000197861 L 10.4281 0.285909 C 6.11301 1.52399 4.12329 3.40493 4.12329 3.40493 C 4.12329 3.40493 4.65068 3.11921 5.53767 2.71446 C 8.10274 1.59542 10.1404 1.2859 10.9795 1.21447 C 11.1233 1.19066 11.2432 1.16685 11.387 1.16685 C 12.8493 0.976379 14.5034 0.92876 16.2295 1.11923 C 18.5068 1.38114 20.9521 2.0478 23.4452 3.40493 C 23.4452 3.40493 21.5514 1.61923 17.476 0.381146 L 17.8116 0.000197861 C 17.8116 0.000197861 21.0959 -0.07123 24.5479 2.50017 C 24.5479 2.50017 28 8.7144 28 16.381 C 28 16.381 25.9623 19.8333 20.6644 20 Z M 9.51712 8.88106 C 8.15068 8.88106 7.07192 10.0715 7.07192 11.5239 C 7.07192 12.9763 8.17466 14.1667 9.51712 14.1667 C 10.8836 14.1667 11.9623 12.9763 11.9623 11.5239 C 11.9863 10.0715 10.8836 8.88106 9.51712 8.88106 Z M 18.2671 8.88106 C 16.9007 8.88106 15.8219 10.0715 15.8219 11.5239 C 15.8219 12.9763 16.9247 14.1667 18.2671 14.1667 C 19.6336 14.1667 20.7123 12.9763 20.7123 11.5239 C 20.7123 10.0715 19.6336 8.88106 18.2671 8.88106 Z");
+}
+
+/* Revert mentions and channel links */
+#app-mount .wrapper_d4fa29 {
+  color: var(--brand-experiment-460);
+  background: var(--brand-experiment-10a);
+
+  text-decoration: none !important;
+  padding: 0 1px;
+}
+
+#app-mount .wrapper_d4fa29:hover {
+  background: var(--brand-experiment);
+  color: var(--brand-experiment-100);
+}
+
+/* Read left padding for icons in mentions as our own padding removes it and breaks look */
+#app-mount .mention.iconMentionText-1_WCtN {
+  padding-left: 1.2rem;
+}
+
+#app-mount .mention.iconMention-3WxjBe {
+  padding-left: 1.3rem;
+}
+
+/* [mashcord-sync] end inlined import: https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/addons/revert-rebrand.css */
+/* [mashcord-sync] skipped untrusted remote import: https://nyri4.github.io/Discolored/main.css */
+
+/* VSCode User Area, get Visual Studio like user area (Enabled by default)
+  note: this addons doesn't works well with Compact Mode addon,
+  please disable this when using Compact Mode addon */
+/* [mashcord-sync] begin inlined import: https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/addons/vscode-user-area.css */
+/* === User Menu, Credit to Strencher#1044 for this === */
+/* === Disabled cuz broken with the new discord update === */
+
+/* .guilds-2JjMmN {
+  height: calc(100% - 128px);
+}
+.guilds-2JjMmN .scroller-3X7KbA {
+  background: var(--background-tertiary);
+} */
+
+/* added :not(.powercord-spotify) so it doesn't break powercord spotify panel plugin.
+  (make a issue or pr if you found a better way to do this.) */
+
+/* :not(.powercord-spotify) > .container-YkUktl {
+  position: absolute;
+  left: -62px;
+  bottom: 39px;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+}
+:not(.powercord-spotify) > .container-YkUktl::before {
+  content: "";
+  display: block;
+  position: fixed;
+  width: 72px;
+  height: 128px;
+  bottom: 0;
+  left: 0;
+  pointer-events: none;
+  z-index: 1;
+  background: var(--background-tertiary);
+}
+.button-12Fmur {
+  color: var(--interactive-normal) !important;
+  transition: color 150ms ease-in;
+}
+.button-12Fmur:hover {
+  color: var(--interactive-hover) !important;
+}
+.title-338goq {
+  color: var(--accent-color);
+  font-weight: 650;
+}
+.sidebar-1tnWFu {
+  overflow: visible !important;
+}
+.base-2jDfDU {
+  overflow: visible !important;
+  max-width: calc(100% - 72px);
+}
+.panels-3wFtMD {
+  background-color: var(--background-tertiary);
+  padding-bottom: 25px;
+}
+.panel-j1Uci_ .powercord-spotify {
+	padding-bottom: none;
+}
+:not(.powercord-spotify) > .container-YkUktl .nameTag-sc-gpq {
+  position: absolute;
+  bottom: -37px;
+  align-items: center;
+  display: flex;
+  left: 5px;
+  z-index: 2;
+}
+:not(.powercord-spotify) > .container-YkUktl .flex-2S1XBF {
+  left: 140px;
+  bottom: -64px;
+  position: relative;
+}
+:not(.powercord-spotify) > .container-YkUktl .flex-2S1XBF button:last-of-type {
+  position: fixed;
+  bottom: 38px;
+  transform: scale(1.7);
+  left: 21px;
+  z-index: 2;
+}
+:not(.powercord-spotify) > .container-YkUktl .flex-2S1XBF button:last-of-type:hover {
+  background: none;
+}
+:not(.powercord-spotify) > .container-YkUktl .flex-2S1XBF button:not(:last-of-type) {
+  background: none;
+  left: 60px;
+  transform: scale(0.7);
+}
+:not(.powercord-spotify) > .container-YkUktl .avatarWrapper-1B9FTW {
+  position: absolute;
+  left: 10px;
+  z-index: 2;
+  top: -25px;
+}
+:not(.powercord-spotify) > .container-YkUktl .subtext-2HDqJ7 {
+  font-size: 14px;
+  margin-left: 3px;
+}
+:not(.powercord-spotify) > .container-YkUktl .hoverRoll-2XwpoF {
+  width: 140px;
+}
+:not(.powercord-spotify) > .container-YkUktl .hovered-20u3oh {
+  text-overflow: unset;
+} */
+
+/* Fix Status picker position */
+/* #status-picker {
+  bottom: -8em;
+  left: 4.3em;
+} */
+
+/* [mashcord-sync] end inlined import: https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/addons/vscode-user-area.css */
+
+/* Syntax Highlight, get hljs styling with Tokyo Night scheme (Enabled by default) */
+/* [mashcord-sync] begin inlined import: https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/addons/syntax-highlight.css */
+/* stolen from https://github.com/x6r/dracula/blob/main/addons/hljs-styling.scss :D */
+:root {
+  /* ---- Default Colors -- */
+  --background: var(--background-secondary);
+  --text-default: #a9b1d6;
+  --color-1: #f7768e;
+  --color-2: #ff9e64;
+  --color-3: #e0af68;
+  --color-4: #9ece6a;
+  --color-5: #73daca;
+  --color-6: #b4f9f8;
+  --color-7: #2ac3de;
+  --color-8: #7dcfff;
+  --color-9: #7aa2f7;
+  --color-10: #bb9af7;
+  --color-11: #c0caf5;
+  /* ---- HLJS Default -- */
+  --hljs-attribute: var(--color-7);
+  --hljs-nomarkup: var(--color-8);
+  --hljs-variable: var(--color-11);
+  --hljs-meta: var(--color-8);
+  --hljs-meta-string: var(--color-4);
+  --hljs-meta-keyword: var(--hljs-meta);
+  --hljs-literal: var(--color-2);
+  --hljs-section: var(--color-9);
+  --hljs-number: var(--color-2);
+  --hljs-name: var(--color-4);
+  --hljs-selector-tag: var(--color-4);
+  --hljs-selector-class: var(--color-9);
+  --hljs-selector-attr: var(--color-7);
+  --hljs-selector-pseudo: var(--color-7);
+  --hljs-selector-id: var(--hljs-selector-class);
+  --hljs-keyword: var(--color-10);
+  --hljs-built_in: var(--color-3);
+  --hljs-title: var(--color-9);
+  --hljs-link: var(--color-5);
+  --hljs-bullet: var(--color-10);
+  --hljs-symbol: var(--color-1);
+  --hljs-addition: var(--color-1);
+  --hljs-deletion: var(--color-5);
+  --hljs-attr: var(--color-2);
+  --hljs-punctuation: var(--text-default);
+  --hljs-regexp: var(--color-6);
+  --hljs-type: var(--color-10);
+  --hljs-operator: var(--color-10);
+  --hljs-rest_arg: var(--text-default);
+  --hljs-template-variable: var(--color-11);
+  /* ---- HLJS Specific -- */
+  /* --> Params */
+  --hljs-params: var(--text-default);
+  --hljs-params-attr: var(--hljs-params);
+  /* --> Comment */
+  --hljs-comment: #565f89;
+  --hljs-comment-doctag: var(--hljs-comment);
+  /* --> String */
+  --hljs-string: var(--color-4);
+  --hljs-string-subst: var(--color-5);
+  --hljs-string-template-variable: var(--color-2);
+  /* --> Tag */
+  --hljs-tag: var(--color-7);
+  --hljs-tag-name: var(--color-10);
+  --hljs-tag-attr: var(--color-5);
+  /* --> Function */
+  --hljs-function: var(--text-default);
+  --hljs-function-keyword: var(--hljs-keyword);
+  --hljs-function-title: var(--hljs-title);
+  --hljs-function-params: var(--hljs-params);
+  --hljs-function-literal: var(--hljs-literal);
+  --hljs-function-operator: var(--hljs-operator);
+  /* --> Class */
+  --hljs-class: var(--text-default);
+  --hljs-class-keyword: var(--color-6);
+  --hljs-class-title: var(--color-7);
+}
+
+#app-mount .hljs {
+  font-family: 'JetBrainsMono Nerd Font', 'JetBrains Mono', var(--font-code), monospace;
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  padding: 15px 20px;
+  border-radius: 5px;
+}
+
+#app-mount .codeLine-3a3dbd {
+  color: var(--text-default);
+}
+
+#app-mount .hljs-comment {
+  color: var(--hljs-comment);
+}
+
+#app-mount .hljs-attribute {
+  color: var(--hljs-attribute);
+}
+
+#app-mount .hljs-nomarkup {
+  color: var(--hljs-nomarkup);
+}
+
+#app-mount .hljs-variable {
+  color: var(--hljs-variable);
+}
+
+#app-mount .hljs-meta {
+  color: var(--hljs-meta);
+}
+
+#app-mount .hljs-meta-string {
+  color: var(--hljs-meta-string);
+}
+
+#app-mount .hljs-meta-keyword {
+  color: var(--hljs-meta-keyword);
+}
+
+#app-mount .hljs-literal {
+  color: var(--hljs-literal);
+}
+
+#app-mount .hljs-string {
+  color: var(--hljs-string);
+}
+
+#app-mount .hljs-section {
+  color: var(--hljs-section);
+}
+
+#app-mount .hljs-number {
+  color: var(--hljs-number);
+}
+
+#app-mount .hljs-tag {
+  color: var(--hljs-tag);
+}
+
+#app-mount .hljs-name {
+  color: var(--hljs-name);
+}
+
+#app-mount .hljs-selector-tag {
+  color: var(--hljs-selector-tag);
+}
+
+#app-mount .hljs-selector-class {
+  color: var(--hljs-selector-class);
+}
+
+#app-mount .hljs-selector-attr {
+  color: var(--hljs-selector-attr);
+}
+
+#app-mount .hljs-selector-pseudo {
+  color: var(--hljs-selector-pseudo);
+}
+
+#app-mount :not(.hljs-function) > .hljs-keyword {
+  color: #9f81d6;
+  font-style: italic;
+}
+
+#app-mount .hljs-function {
+  color: var(--hljs-function);
+}
+
+#app-mount .hljs-built_in {
+  color: var(--hljsbuilt_in);
+}
+
+#app-mount .hljs-title {
+  color: var(--hljs-title);
+}
+
+#app-mount .hljs-link {
+  color: var(--hljs-link);
+}
+
+#app-mount .hljs-bullet {
+  color: var(--hljs-bullet);
+}
+
+#app-mount .hljs-symbol {
+  color: var(--hljs-symbol);
+}
+
+#app-mount .hljs-addition {
+  color: var(--hljs-addition);
+}
+
+#app-mount .hljs-deletion {
+  color: var(--hljs-deletion);
+}
+
+#app-mount .hljs-attr {
+  color: var(--hljs-attr);
+}
+
+#app-mount .hljs-punctuation {
+  color: var(--hljs-punctuation);
+}
+
+#app-mount .hljs-regexp {
+  color: var(--hljs-regexp);
+}
+
+#app-mount .hljs-type {
+  color: var(--hljs-type);
+}
+
+#app-mount .hljs-selector-id {
+  color: var(--hljs-selector-id);
+}
+
+#app-mount .hljs-params {
+  color: var(--hljs-params);
+}
+
+#app-mount .hljs-operator {
+  color: var(--hljs-operator);
+}
+
+#app-mount .hljs-rest_arg {
+  color: var(--hljs-rest_arg);
+}
+
+#app-mount .hljs-template-variable {
+  color: var(--hljs-template-variable);
+}
+
+#app-mount .hljs-comment .hljs-doctag {
+  color: var(--hljs-comment-doctag);
+}
+
+#app-mount .hljs-params .hljs-attr {
+  color: var(--hljs-params-attr);
+}
+
+#app-mount .hljs-string .hljs-subst {
+  color: var(--hljs-string-subst);
+}
+
+#app-mount .hljs-string .hljs-template-variable {
+  color: var(--hljs-string-template-variable);
+}
+
+#app-mount .hljs-tag .hljs-name {
+  color: var(--hljs-tag-name);
+}
+
+#app-mount .hljs-tag .hljs-attr {
+  color: var(--hljs-tag-attr);
+}
+
+#app-mount .hljs-function .hljs-keyword {
+  color: var(--hljs-function-keyword);
+}
+
+#app-mount .hljs-function .hljs-title {
+  color: var(--hljs-function-title);
+}
+
+#app-mount .hljs-function .hljs-literal {
+  color: var(--hljs-function-literal);
+}
+
+#app-mount .hljs-function .hljs-params {
+  color: var(--hljs-function-params);
+}
+
+#app-mount .hljs-function .hljs-operator {
+  color: var(--hljs-function-operator);
+}
+
+#app-mount .hljs-class .hljs-keyword {
+  color: var(--hljs-class-keyword);
+}
+
+#app-mount .hljs-class .hljs-title {
+  color: var(--hljs-class-title);
+}
+
+/* Haskell Specific Syntax */
+#app-mount .hs .hljs-type {
+  color: var(--color-7);
+}
+
+/* Lua Specific Syntax */
+#app-mount .lua .hljs-built_in {
+  color: var(--color-7);
+}
+
+/* Clang Specific Syntax */
+#app-mount .c .hljs-keyword {
+  color: var(--color-7);
+}
+#app-mount .c .hljs-built_in {
+  color: var(--color-9);
+}
+#app-mount .c > .hljs-keyword {
+  color: var(--color-10);
+}
+
+/* CSS Specific Syntax */
+#app-mount .css .hljs-built_in {
+  color: var(--color-5);
+}
+
+/* Rust Specific Syntax */
+#app-mount .rust .hljs-built_in {
+  color: var(--color-7);
+}
+
+/* PHP Specific Syntax */
+#app-mount .php .hljs-variable {
+  color: var(--color-10);
+}
+
+/* [mashcord-sync] end inlined import: https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/addons/syntax-highlight.css */
+
+/* Username Background, get colorful background behind username on chat, works best with Monospace addon. (Disabled by default) */
+/* @import url("https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/addons/username-background.css"); */
+
+/* Mac Like Titlebar (windows only), get mac style titlebar on windows client (Enabled by default) */
+/* [mashcord-sync] begin inlined import: https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/addons/mac-titlebar.css */
+/* Mac Like Titlebar */
+:root {
+  --close-button-color: #e92a2ade;
+  --minimize-button-color: #f7bc1bde;
+  --maximize-button-color: #12db33de;
+  --button-position: row;
+}
+
+.withFrame_a934d8 {
+  margin: 0;
+  height: 24px;
+}
+.typeWindows_a934d8 {
+  flex-direction: var(--button-position);
+  margin-left: 3px !important;
+}
+.withFrame_a934d8 .winButton_a934d8 > svg {
+  display: none;
+}
+.withFrame_a934d8 .winButton_a934d8:hover {
+  background-color: var(--background-teritary);
+}
+.withFrame_a934d8 .winButton_a934d8 {
+  pointer-events: none;
+  margin-left: -4px;
+  top: 0;
+}
+.withFrame_a934d8 .winButton_a934d8::after {
+  content: "";
+  padding: 7px;
+  border-radius: 50px;
+  pointer-events: fill;
+  transition-duration: 200ms;
+}
+.withFrame_a934d8 .winButtonClose_a934d8::after {
+  background-color: var(--close-button-color) !important;
+  margin-top: 0px;
+}
+.withFrame_a934d8 .winButtonMinMax_a934d8:nth-child(3)::after {
+  background-color: var(--maximize-button-color) !important;
+  margin-top: 0px;
+}
+.withFrame_a934d8 .winButtonMinMax_a934d8:nth-child(4):after {
+  background-color: var(--minimize-button-color) !important;
+  margin-top: 0px;
+}
+.typeWindows_a934d8 > div:hover::after {
+  transform: scale(1.1);
+}
+
+.withFrame_a934d8 .winButton_a934d8:nth-last-child(1) {
+  order: 2;
+}
+.withFrame_a934d8 .winButton_a934d8:nth-last-child(2) {
+  order: 3;
+}
+.withFrame_a934d8 .winButton_a934d8:nth-last-child(3) {
+  order: 1;
+}
+
+/* [mashcord-sync] end inlined import: https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/addons/mac-titlebar.css */
+
+/* Compact Mode, hide some UI part on specific windows size,
+  <920px Channel sidebar and member list get hidden, <600px Chat window only. (Disabled by default) */
+/* @import url("https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/addons/compact-mode.css"); */
+
+/* Monospace, use monospaced font (JetBrains Mono) instead the default one (Disabled by default) */
+/* @import url("https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/addons/monospace-fonts.css"); */
+
+/* Square Avatar, get square avatar on chat memberlist and user area (Disabled by default) */
+/* @import url("https://raw.githubusercontent.com/ashtrath/Tokyo-Night/refs/heads/main/src/addons/square-avatar.css"); */
+
+
+/* ==== Discord Variables ==== */
+.theme-dark { /* Dark Mode */
+
+  /*  Header Color  */
+  --header-primary: var(--text-normal);
+  --header-secondary: var(--text-muted);
+
+  /*  Text Color  */
+  --text-normal: #b1bae6;
+  --text-muted: #565f89;
+  --interactive-normal: #5f647e;
+  --interactive-hover: #a2a6c2;
+  --interactive-active: #b5bad1;
+  --interactive-muted: #55576b;
+
+  /* Background Color */
+  --background-primary: #1a1b26;
+  --background-secondary: #171722;
+  --background-secondary-alt: #13131a;
+  --background-tertiary: #16161e;
+  --background-tertiary-alt: var(--background-secondary-alt);
+  --background-accent: #434461;
+  --background-floating: #161620;
+  --background-modifier-hover: #212331c0;
+  --background-modifier-active: #282a3680;
+  --background-modifier-selected: #24263171;
+  --background-modifier-accent: #1e1e29;
+  --background-mentioned: #252836;
+  --border-mentioned: #474c64;
+  --background-mentioned-hover: #2f3344;
+  --accent-color: #7aa2f7;
+
+  /* Folder Color */
+  --folder-color: #202332d0;
+  --folder-color-light: #2f3342d0;
+
+  /* Scrollbars Color */
+  --scrollbar-thin-thumb: transparent;
+  --scrollbar-thin-track: transparent;
+  --scrollbar-auto-thumb: #2b2b46af;
+  --scrollbar-auto-thumb-hover: #27273d85;
+  --scrollbar-auto-track: transparent;
+  --scrollbar-auto-scrollbar-color-thumb: var(--scrollbar-auto-thumb);
+  --scrollbar-auto-scrollbar-color-track: var(--scrollbar-auto-track);
+
+  /* Chat Box Color */
+  --channeltextarea-background: var(--background-secondary);
+  --channeltextarea-background-hover: var(--background-tertiary);
+
+	/* Square avatar addons */
+	--avatar-roundess: 5px;
+
+  /* Mac Titlebar addons */
+  --close-button-color: #e92a2ade;
+  --maximize-button-color: #f7bc1bde;
+  --minimize-button-color: #12db33de;
+}
+
+.theme-light { /* Light Mode */
+
+  /*  Header Color  */
+  --header-primary: var(--text-normal);
+  --header-secondary: var(--text-muted);
+
+  /* Text Color */
+  --text-normal: #2e3338;
+  --text-muted: #747f8d;
+  --interactive-normal: #4c505e;
+  --interactive-hover: #404350;
+  --interactive-active: #373a44;
+  --interactive-muted: #77797c;
+
+  /* Background Color */
+  --background-primary: #d5d6db;
+  --background-secondary: #cecfd4;
+  --background-secondary-alt: #b6b7bd;
+  --background-tertiary: #c5c6cc;
+  --background-tertiary-alt: #bbbbc2;
+  --background-accent: #9ca3bb;
+  --background-floating: #c2c2c9;
+  --background-mentioned: #c4c7da;
+  --background-modifier-hover: #2c2a2a25;
+  --background-modifier-active: #5a525229;
+  --background-modifier-selected: #555e693d;
+  --background-modifier-accent: #06060714;
+  --border-mentioned: #a9afcf;
+  --background-mentioned-hover: #cfd2e9;
+  --accent-color: #365aaa;
+
+  /* Folder Color */
+  --folder-color: #a7a6a6d0;
+  --folder-color-light: #afafafd0;
+
+  /* Input Box Color */
+  --input-box-bg: #c2c2c7;
+  --input-box-border: #b3b4b8;
+  --input-box-border-focus: #959699;
+
+  /* Scrollbars Color */
+  --scrollbar-thin-thumb: transparent;
+  --scrollbar-thin-track: transparent;
+  --scrollbar-auto-thumb: #a0a0a0af;
+  --scrollbar-auto-thumb-hover: #77777785;
+  --scrollbar-auto-track: transparent;
+  --scrollbar-auto-scrollbar-color-thumb: var(--scrollbar-auto-thumb);
+  --scrollbar-auto-scrollbar-color-track: var(--scrollbar-auto-track);
+
+  /* Chat Box Color */
+  --channeltextarea-background: var(--background-secondary);
+  --channeltextarea-background-hover: var(--background-tertiary);
+
+  /* Square avatar addons */
+	--avatar-roundess: 5px;
+
+  /* Mac Titlebar addons */
+  --close-button-color: #e92a2ade;
+  --maximize-button-color: #f7bc1bde;
+  --minimize-button-color: #12db33de;
+  --button-position: row;
+
+}
+
+/* [mashcord-sync] neutralized 2 remote url() reference(s) for offline loading */

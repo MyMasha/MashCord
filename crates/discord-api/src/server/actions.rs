@@ -3,6 +3,23 @@ use client_core::server_actions::Action;
 use wreq::Method;
 
 impl DiscordApi {
+	pub(crate) async fn create_and_send_server_invite(
+		&self,
+		guild: model::Id,
+		channel: model::Id,
+		user: model::Id,
+		nonce: &str,
+	) -> Result<(model::Channel, model::Message), Failure> {
+		let code = self
+			.server_action(Action::CreateInvite {
+				guild,
+				channel,
+				options: client_core::server_actions::InviteOptions::default(),
+			})
+			.await?
+			.ok_or(Failure::Ambiguous)?;
+		self.send_server_invite(user, &code, nonce).await
+	}
 	pub(crate) async fn send_server_invite(
 		&self,
 		user: model::Id,
@@ -121,10 +138,15 @@ impl DiscordApi {
 					("muted", options.muted),
 					("suppress_everyone", options.suppress_everyone),
 					("suppress_roles", options.suppress_roles),
+					("mute_scheduled_events", options.mute_scheduled_events),
+					("mobile_push", options.mobile_push),
 				] {
 					if let Some(value) = value {
 						body.insert(name.into(), value.into());
 					}
+				}
+				if let Some(highlights) = options.notify_highlights {
+					body.insert("notify_highlights".into(), highlights.into());
 				}
 				let mut requested_until = None;
 				if let Some(muted) = options.muted {
@@ -173,6 +195,15 @@ impl DiscordApi {
 					|| options
 						.suppress_roles
 						.is_some_and(|value| setting.suppress_roles != Some(value))
+					|| options
+						.mute_scheduled_events
+						.is_some_and(|value| setting.mute_scheduled_events != Some(value))
+					|| options
+						.mobile_push
+						.is_some_and(|value| setting.mobile_push != Some(value))
+					|| options
+						.notify_highlights
+						.is_some_and(|value| setting.notify_highlights != Some(value))
 					|| (options.muted.is_some()
 						&& setting
 							.mute_config
@@ -676,5 +707,99 @@ mod tests {
 				.is_err(),
 			"writes must never retry automatically"
 		);
+	}
+
+	#[tokio::test]
+	async fn wave3a_server_notifications_mute_events_mobile_push_and_highlights() {
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut api = DiscordApi::new(Arc::new(
+			SessionSecret::from_owner_input("SYNTHETIC_SERVER_TOKEN".into()).unwrap(),
+		))
+		.unwrap();
+		api.base = format!("http://{}", listener.local_addr().unwrap());
+
+		let action = Action::Notifications {
+			guild: Id(2),
+			options: client_core::server_actions::NotificationOptions {
+				mute_scheduled_events: Some(true),
+				mobile_push: Some(false),
+				notify_highlights: Some(2),
+				..Default::default()
+			},
+		};
+		for (body, expected) in [
+			(
+				r#"{"guild_id":"2","mute_scheduled_events":true,"mobile_push":false,"notify_highlights":2}"#,
+				Ok(None),
+			),
+			(
+				r#"{"guild_id":"2","mute_scheduled_events":false,"mobile_push":false,"notify_highlights":2}"#,
+				Err(Failure::Ambiguous),
+			),
+			(
+				r#"{"guild_id":"2","mute_scheduled_events":true,"mobile_push":true,"notify_highlights":2}"#,
+				Err(Failure::Ambiguous),
+			),
+			(
+				r#"{"guild_id":"2","mute_scheduled_events":true,"mobile_push":false,"notify_highlights":1}"#,
+				Err(Failure::Ambiguous),
+			),
+		] {
+			let server = async {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut bytes = Vec::new();
+				loop {
+					let mut chunk = [0; 1024];
+					let n = socket.read(&mut chunk).await.unwrap();
+					assert!(n > 0);
+					bytes.extend_from_slice(&chunk[..n]);
+					if let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
+						let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+						let length: usize = headers
+							.lines()
+							.find_map(|h| {
+								h.to_ascii_lowercase()
+									.strip_prefix("content-length: ")
+									.map(str::to_owned)
+							})
+							.map_or(0, |n| n.parse().unwrap());
+						if bytes.len() < end + 4 + length {
+							continue;
+						}
+						assert!(headers.starts_with("PATCH /users/@me/guilds/2/settings HTTP/1.1"));
+						assert_eq!(
+							serde_json::from_slice::<serde_json::Value>(&bytes[end + 4..]).unwrap(),
+							serde_json::json!({
+								"mute_scheduled_events": true,
+								"mobile_push": false,
+								"notify_highlights": 2
+							})
+						);
+						break;
+					}
+				}
+				socket
+					.write_all(
+						format!(
+							"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			};
+			let (res, ()) = tokio::join!(api.server_action(action), server);
+			assert_eq!(res, expected);
+		}
+		// Invalid notify_highlights (> 2) is rejected locally before any network write.
+		let invalid = Action::Notifications {
+			guild: Id(2),
+			options: client_core::server_actions::NotificationOptions {
+				notify_highlights: Some(3),
+				..Default::default()
+			},
+		};
+		assert_eq!(api.server_action(invalid).await, Err(Failure::Protocol));
 	}
 }

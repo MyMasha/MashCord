@@ -81,16 +81,21 @@ impl Default for ScreenUi {
 	}
 }
 impl ScreenUi {
+	pub(crate) fn stop(&mut self) {
+		if self.busy {
+			self.request = Some(Request::Stop);
+		}
+	}
+
 	pub(crate) fn launch(&mut self, state: &State) {
 		let Some(call) = &state.voice.active else {
 			return;
 		};
-		if self.busy {
-			self.request = Some(Request::Stop);
-			return;
-		}
 		self.context = Some((state.generation, call.channel, call.request));
 		self.open = true;
+		if self.busy && !self.sources.is_empty() {
+			return;
+		}
 		self.selected = None;
 		self.quality_for = None;
 		self.sources.clear();

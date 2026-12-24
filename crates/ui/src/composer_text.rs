@@ -26,6 +26,8 @@ pub(crate) struct Layout {
 	inlines: Vec<Inline>,
 	cache: Option<(u64, Arc<egui::Galley>)>,
 	demo: bool,
+	/// When true, renders raw wire text instead of inline mention/emoji previews while typing.
+	pub disable_preview: bool,
 	bidi: Option<Bidi>,
 	/// The pointer gesture in progress over a right-to-left draft.
 	bidi_gesture: Option<Gesture>,
@@ -190,6 +192,7 @@ impl Layout {
 			}
 		}
 		mass_mentions.hash(&mut key);
+		self.disable_preview.hash(&mut key);
 		let key = key.finish();
 		if let Some((cached, galley)) = &self.cache
 			&& *cached == key
@@ -205,8 +208,10 @@ impl Layout {
 		job.wrap.max_width = width;
 		if text.is_empty() {
 			job.append("", 0.0, format.clone());
+		} else if self.disable_preview {
+			job.append(text, 0.0, format.clone());
 		}
-		let mut byte = 0;
+		let mut byte = if self.disable_preview { text.len() } else { 0 };
 		let mut source = 0;
 		let mut projected = 0;
 		while byte < text.len() {

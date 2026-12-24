@@ -122,6 +122,29 @@ impl DiscordApi {
 		}
 	}
 
+	/// Writes `localization.locale` (field 12.1) while preserving all unknown localization fields.
+	pub async fn set_locale(&self, locale: &str) -> Result<(), Failure> {
+		const UNCONFIRMED: Failure = Failure::ProtocolAt(
+			"Discord display language was not confirmed; refresh before retrying",
+		);
+		if !model::user_settings::valid_locale_tag(locale) {
+			return Err(Failure::Protocol);
+		}
+		let current = self.read_activity_sharing().await?;
+		if current.locale.as_deref() == Some(locale) {
+			return Ok(());
+		}
+		let patch =
+			activity_sharing::encode_locale(&current, locale).map_err(|_| Failure::Protocol)?;
+		let bytes = self
+			.patch_settings_proto(1, patch, current.version, MAX_SETTINGS_RESPONSE)
+			.await?;
+		match activity_sharing::decode_response(&bytes) {
+			Ok(saved) if saved.locale.as_deref() == Some(locale) => Ok(()),
+			_ => Err(UNCONFIRMED),
+		}
+	}
+
 	/// Writes the account status Discord restores on the next sign-in. Same value is not patched again.
 	pub async fn set_account_presence(&self, presence: &model::OwnPresence) -> Result<(), Failure> {
 		if !presence.valid() {
@@ -132,6 +155,8 @@ impl DiscordApi {
 			activity_sharing::account_presence(&current).map_err(|_| Failure::Protocol)?;
 		if existing.status == presence.status
 			&& existing.custom_status == presence.custom_status
+			&& existing.emoji_id == presence.emoji_id
+			&& existing.emoji_name == presence.emoji_name
 			&& existing.expires_at_ms == presence.expires_at_ms
 		{
 			return Ok(());
@@ -147,7 +172,10 @@ impl DiscordApi {
 		let confirmed = activity_sharing::account_presence(&saved).map_err(|_| {
 			Failure::ProtocolAt("Discord status was not confirmed; refresh before retrying")
 		})?;
-		if confirmed.status != presence.status || confirmed.custom_status != presence.custom_status
+		if confirmed.status != presence.status
+			|| confirmed.custom_status != presence.custom_status
+			|| confirmed.emoji_id != presence.emoji_id
+			|| confirmed.emoji_name != presence.emoji_name
 		{
 			return Err(Failure::ProtocolAt(
 				"Discord status was not confirmed; refresh before retrying",
@@ -363,6 +391,114 @@ mod tests {
 			assert!(api.set_activity_sharing(false).await.is_err());
 			assert!(api.set_activity_sharing(false).await.is_err());
 			assert!(api.activity_sharing().await.unwrap());
+			server.await.unwrap();
+		})
+		.await
+		.unwrap();
+	}
+
+	fn encode_b64(input: &[u8]) -> String {
+		const TABLE: &[u8; 64] =
+			b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+		let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+		for chunk in input.chunks(3) {
+			let b0 = u32::from(chunk[0]);
+			let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+			let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+			let n = (b0 << 16) | (b1 << 8) | b2;
+			out.push(TABLE[((n >> 18) & 63) as usize] as char);
+			out.push(TABLE[((n >> 12) & 63) as usize] as char);
+			out.push(if chunk.len() > 1 {
+				TABLE[((n >> 6) & 63) as usize] as char
+			} else {
+				'='
+			});
+			out.push(if chunk.len() > 2 {
+				TABLE[(n & 63) as usize] as char
+			} else {
+				'='
+			});
+		}
+		out
+	}
+
+	#[tokio::test]
+	async fn set_locale_patches_localization_field_and_preserves_unknown_bytes() {
+		tokio::time::timeout(Duration::from_secs(10), async {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_LOCALE_SETTINGS".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+
+			// Initial settings: version=4 (0a 02 18 04) + localization(12): locale="en-US" + unknown field 2=1.
+			let initial_proto = b"\x0a\x02\x18\x04\x62\x0b\x0a\x07\x0a\x05en-US\x10\x01";
+			let updated_proto = b"\x0a\x02\x18\x05\x62\x08\x10\x01\x0a\x04\x0a\x02fr";
+			let initial_b64 = encode_b64(initial_proto);
+			let updated_b64 = encode_b64(updated_proto);
+			let initial_body = format!(r#"{{"settings":"{initial_b64}"}}"#);
+			let updated_body = format!(r#"{{"settings":"{updated_b64}"}}"#);
+			let expected_patch = encode_b64(b"\x62\x08\x10\x01\x0a\x04\x0a\x02fr");
+
+			let server = tokio::spawn(async move {
+				for (method, expected, body) in [
+					("GET", None, initial_body),
+					("PATCH", Some((4u32, expected_patch)), updated_body),
+				] {
+					let (mut socket, _) = listener.accept().await.unwrap();
+					let mut request = Vec::new();
+					let header_end = loop {
+						let mut bytes = [0; 1024];
+						let count = socket.read(&mut bytes).await.unwrap();
+						assert!(count > 0);
+						request.extend_from_slice(&bytes[..count]);
+						if let Some(end) = request.windows(4).position(|v| v == b"\r\n\r\n") {
+							break end + 4;
+						}
+					};
+					let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+					assert!(headers.starts_with(&format!(
+						"{method} /users/@me/settings-proto/1 HTTP/1.1\r\n"
+					)));
+					let length: usize = headers
+						.lines()
+						.find_map(|line| {
+							line.to_ascii_lowercase()
+								.strip_prefix("content-length: ")
+								.and_then(|v| v.parse().ok())
+						})
+						.unwrap_or_default();
+					while request.len() < header_end + length {
+						let mut bytes = [0; 1024];
+						let count = socket.read(&mut bytes).await.unwrap();
+						assert!(count > 0);
+						request.extend_from_slice(&bytes[..count]);
+					}
+					if let Some((version, patch)) = expected {
+						let sent: serde_json::Value =
+							serde_json::from_slice(&request[header_end..header_end + length])
+								.unwrap();
+						assert_eq!(
+							sent,
+							serde_json::json!({"settings": patch, "required_data_version": version})
+						);
+					}
+					socket
+						.write_all(
+							format!(
+								"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+								body.len()
+							)
+							.as_bytes(),
+						)
+						.await
+						.unwrap();
+				}
+			});
+
+			api.set_locale("fr").await.unwrap();
+			assert!(api.set_locale("bad_locale!").await.is_err());
 			server.await.unwrap();
 		})
 		.await

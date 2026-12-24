@@ -12,9 +12,14 @@ pub mod keybinds;
 pub mod messaging_permissions;
 pub mod notification_preferences;
 pub mod onboarding;
+pub mod user_settings;
 pub mod voice_settings;
 pub use channel_preferences::{ChannelPreferences, PreferenceEdit, Shortcut};
 pub use keybinds::{CustomBinding, KeyChord, KeybindAction, Keybinds};
+pub use user_settings::{
+	AudioSubsystem, ReactionNotificationsMode, SpoilerMode, StickerAnimationMode,
+	TtsNotificationsMode,
+};
 pub mod forum;
 pub mod gifs;
 mod graphics;
@@ -41,10 +46,12 @@ pub use power_modules::{ModuleCategory, ModuleOrigin, PowerModuleId, PowerModule
 mod reading_preferences;
 pub mod server_admin;
 pub mod server_audit_log;
+pub mod server_extras;
 pub mod server_integrations;
 pub mod server_invites;
 pub mod server_roles;
 pub mod server_settings;
+pub mod stage_events;
 pub use reading_preferences::ReadingPreferences;
 mod cache_preferences;
 pub use cache_preferences::*;
@@ -383,6 +390,38 @@ pub struct GuildPatch {
 	pub icon: Patch<String>,
 	pub banner: Patch<String>,
 }
+/// Maximum Unicode scalar count for a channel topic or forum post guidelines string.
+pub const MAX_CHANNEL_TOPIC_CHARS: usize = 4096;
+/// Maximum UTF-8 byte length for a channel topic or forum post guidelines string.
+pub const MAX_CHANNEL_TOPIC_BYTES: usize = 4096 * 4;
+
+/// Normalizes a raw channel topic or forum guidelines string within safe bounds.
+/// Preserves newlines; returns `None` when empty or whitespace-only.
+pub fn normalize_channel_topic(raw: String) -> Option<String> {
+	let trimmed = raw.trim();
+	if trimmed.is_empty() {
+		return None;
+	}
+	let mut out = String::new();
+	for ch in trimmed.chars().take(MAX_CHANNEL_TOPIC_CHARS) {
+		if ch.is_control() && ch != '\n' && ch != '\t' {
+			continue;
+		}
+		if out.len() + ch.len_utf8() > MAX_CHANNEL_TOPIC_BYTES {
+			break;
+		}
+		out.push(ch);
+	}
+	let final_trimmed = out.trim();
+	if final_trimmed.is_empty() {
+		None
+	} else {
+		let mut result = final_trimmed.to_owned();
+		result.shrink_to_fit();
+		Some(result)
+	}
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Channel {
 	/// Group DM icon hash; absent for groups using the default icon.
@@ -393,6 +432,10 @@ pub struct Channel {
 	pub parent_id: Option<Id>,
 	pub position: i32,
 	pub name: String,
+	/// Channel topic (text/announcement/stage) or forum post guidelines; None when empty/absent.
+	pub topic: Option<String>,
+	/// Group DM owner user ID when reported by the service.
+	pub owner_id: Option<Id>,
 	pub kind: u8,
 	pub recipients: Vec<User>,
 	/// Unofficial service member-list identity; absent when permission metadata is missing.
@@ -412,6 +455,7 @@ impl Channel {
 	pub fn bytes(&self) -> usize {
 		size_of::<Self>()
 			+ self.name.capacity()
+			+ self.topic.as_ref().map_or(0, String::capacity)
 			+ self.tags.as_ref().map_or(0, |tags| tags.bytes())
 			+ self.icon.as_ref().map_or(0, String::capacity)
 			+ self.member_list_id.as_ref().map_or(0, String::capacity)
@@ -421,6 +465,18 @@ impl Channel {
 	pub fn supports_text(&self) -> bool {
 		matches!(self.kind, 0..=3 | 5 | 10..=12)
 	}
+	/// True for Announcement (`5`) guild channels supporting crossposting.
+	pub fn is_announcement(&self) -> bool {
+		self.kind == 5
+	}
+	/// True for Forum (`15`) and Media (`16`) containers that host thread posts.
+	pub fn is_forum_like(&self) -> bool {
+		matches!(self.kind, 15 | 16)
+	}
+	/// True for channels reachable from quick navigation (`Ctrl+K`).
+	pub fn supports_switcher(&self) -> bool {
+		self.supports_text() || self.kind == 2 || self.is_forum_like()
+	}
 }
 #[derive(Clone)]
 pub struct ChannelPatch {
@@ -428,6 +484,8 @@ pub struct ChannelPatch {
 	pub last_message: Patch<Id>,
 	pub id: Id,
 	pub name: Patch<String>,
+	pub topic: Patch<String>,
+	pub owner_id: Patch<Id>,
 	pub parent_id: Patch<Id>,
 	pub position: Patch<i32>,
 	pub kind: Patch<u8>,
@@ -453,8 +511,21 @@ pub mod voice_channel {
 	pub const MAX_BITRATE_BPS: u32 = 384_000;
 	/// Maximum voice channel user limit (`0` means unlimited).
 	pub const MAX_USER_LIMIT: u16 = 99;
+	/// Maximum stage channel user limit (`0` means unlimited).
+	pub const MAX_STAGE_USER_LIMIT: u16 = 10_000;
 	/// Maximum byte length of an RTC region identifier.
 	pub const MAX_RTC_REGION_BYTES: usize = 32;
+	/// Maximum Unicode scalar count for a voice channel status string.
+	pub const MAX_VOICE_STATUS_CHARS: usize = 500;
+	/// Maximum UTF-8 byte length for a voice channel status string.
+	pub const MAX_VOICE_STATUS_BYTES: usize = 2_000;
+
+	/// Validates a bounded voice channel status string (empty means cleared).
+	pub fn valid_voice_status(status: &str) -> bool {
+		status.len() <= MAX_VOICE_STATUS_BYTES
+			&& status.chars().count() <= MAX_VOICE_STATUS_CHARS
+			&& !status.chars().any(char::is_control)
+	}
 
 	/// Documented Discord voice RTC region override slugs and display names.
 	pub const RTC_REGIONS: [(&str, &str); 13] = [
@@ -537,9 +608,15 @@ impl Interaction {
 		size_of::<Self>() + self.user.heap_bytes() + self.command.capacity()
 	}
 }
+/// Message flag: this message has been published to subscribed announcement channels (`CROSSPOSTED`).
+pub const CROSSPOSTED: u64 = 1 << 0;
 /// Message flag: this message started a thread, whose thread channel shares its ID.
 /// [Documented message flags](https://docs.discord.com/developers/resources/message#message-object)
 pub const HAS_THREAD: u64 = 1 << 5;
+/// Message flag: this message is a deferred application command response (`LOADING`).
+pub const MESSAGE_LOADING: u64 = 1 << 7;
+/// Message flag: this message is a voice message (`IS_VOICE_MESSAGE`).
+pub const IS_VOICE_MESSAGE: u64 = 1 << 13;
 #[derive(Clone, PartialEq, Eq)]
 pub struct Message {
 	pub poll: Option<Box<polls::Poll>>,
@@ -547,6 +624,10 @@ pub struct Message {
 	/// Original outer message flags, retained for interaction submissions.
 	pub flags: u64,
 	pub ephemeral: bool,
+	/// Deferred application response still thinking (`flags & (1 << 7) != 0`).
+	pub loading: bool,
+	/// Whether this message requested text-to-speech playback (`tts`).
+	pub tts: bool,
 	pub components: Vec<Component>,
 	pub application_id: Option<Id>,
 	/// Last known counts. None means they have not been loaded yet.
@@ -585,6 +666,11 @@ pub struct Message {
 	pub attachments: Vec<Attachment>,
 }
 impl Message {
+	/// Whether this message has already been published (crossposted) from an announcement channel.
+	pub fn is_crossposted(&self) -> bool {
+		self.flags & CROSSPOSTED != 0
+	}
+
 	/// A plain-text description, separate from the original service content.
 	pub fn system_summary(&self) -> Option<String> {
 		self.system_message().map(|system| system.summary())
@@ -739,13 +825,29 @@ impl PresenceStatus {
 pub struct OwnPresence {
 	pub status: PresenceStatus,
 	pub custom_status: String,
+	/// Optional custom emoji snowflake for custom status (`settings-proto/1` status.custom_status.emoji_id, field 2).
+	pub emoji_id: Option<Id>,
+	/// Optional Unicode glyph or custom emoji name (`settings-proto/1` status.custom_status.emoji_name, field 3).
+	pub emoji_name: Option<String>,
 	/// Custom-status clear deadline, unix milliseconds. The gateway presence opcode does not carry it.
 	pub expires_at_ms: Option<u64>,
 }
 impl OwnPresence {
-	pub fn valid(&self) -> bool {
-		self.custom_status.is_empty() || valid_presence_text(&self.custom_status)
+	pub fn has_custom_status(&self) -> bool {
+		!self.custom_status.is_empty() || self.emoji_id.is_some() || self.emoji_name.is_some()
 	}
+	pub fn valid(&self) -> bool {
+		(self.custom_status.is_empty() || valid_presence_text(&self.custom_status))
+			&& self.emoji_id.is_none_or(|id| id.0 != 0)
+			&& self.emoji_name.as_deref().is_none_or(valid_emoji_name)
+	}
+}
+
+fn valid_emoji_name(name: &str) -> bool {
+	!name.is_empty()
+		&& name.len() <= 128
+		&& name.chars().count() <= 64
+		&& !name.chars().any(char::is_control)
 }
 
 /// A service image reference, never permission to fetch an arbitrary external URL.

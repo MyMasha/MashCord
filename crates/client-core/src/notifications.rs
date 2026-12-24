@@ -7,7 +7,48 @@ const MAX_OBSERVED: usize = 4096;
 const MAX_OBSERVED_BYTES: usize = 128 * 1024;
 const MAX_NOTIFICATIONS: usize = 32;
 const MAX_NOTIFICATION_BYTES: usize = 16 * 1024;
+const MAX_LOCAL_ALERTS: usize = 32;
+const MAX_LOCAL_ALERT_BYTES: usize = 16 * 1024;
 const MAX_SETTINGS_BYTES: usize = 32 * 1024 * 1024;
+
+/// Category of a locally synthesized notification emitted by client-side PowerModules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalAlertKind {
+	KeywordMatch,
+	FriendOnline,
+	StreamStarted,
+	FriendRemoved,
+	GuildRemoved,
+}
+
+/// Bounded local notification queued for desktop alert / in-app toast delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalAlert {
+	pub kind: LocalAlertKind,
+	pub channel: Option<Id>,
+	pub title: String,
+	pub body: String,
+	pub avatar_key: String,
+}
+
+impl LocalAlert {
+	fn bytes(&self) -> usize {
+		size_of::<Self>()
+			+ self.title.capacity()
+			+ self.body.capacity()
+			+ self.avatar_key.capacity()
+	}
+}
+
+/// Active PowerModule notification flags synchronized from device preferences into `State`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalNotificationConfig {
+	pub keyword_notify: bool,
+	pub keyword_patterns: Vec<String>,
+	pub friend_notifications: bool,
+	pub stream_notifications: bool,
+	pub relationship_notifier: bool,
+}
 
 pub struct Notification {
 	pub channel: Id,
@@ -59,10 +100,12 @@ pub(crate) struct Activity {
 	/// Channel, message, local mention, service coverage, and proven service contribution at creation.
 	observed: VecDeque<(Id, Id, bool, bool, bool)>,
 	notifications: VecDeque<Notification>,
+	local_alerts: VecDeque<LocalAlert>,
 }
 impl Activity {
 	pub(crate) fn clear_notifications(&mut self) {
 		self.notifications.clear();
+		self.local_alerts.clear();
 	}
 	pub(crate) fn forget(&mut self, channel: Id) {
 		self.high_water.remove(&channel);
@@ -273,6 +316,9 @@ pub struct Setting {
 	pub level: Option<u8>,
 	pub suppress_everyone: Option<bool>,
 	pub suppress_roles: Option<bool>,
+	pub mute_scheduled_events: Option<bool>,
+	pub mobile_push: Option<bool>,
+	pub notify_highlights: Option<u8>,
 	pub hide_muted_channels: Option<bool>,
 	pub channels: Vec<(Id, Option<bool>, Option<u8>)>,
 	pub channel_mute_until: Vec<(Id, i64)>,
@@ -365,6 +411,9 @@ impl Preferences {
 			mute_until: None,
 			suppress_everyone: Some(false),
 			suppress_roles: Some(false),
+			mute_scheduled_events: Some(false),
+			mobile_push: Some(true),
+			notify_highlights: Some(0),
 			hide_muted_channels: Some(false),
 			channels: Vec::new(),
 			channel_mute_until: Vec::new(),
@@ -390,6 +439,9 @@ impl State {
 			mute_duration: None,
 			suppress_everyone: setting.suppress_everyone,
 			suppress_roles: setting.suppress_roles,
+			mute_scheduled_events: setting.mute_scheduled_events,
+			mobile_push: setting.mobile_push,
+			notify_highlights: setting.notify_highlights.filter(|h| *h <= 2),
 		}
 	}
 	/// Active timed server mute expiration (Unix timestamp in seconds), when muted with an expiry.
@@ -436,6 +488,15 @@ impl State {
 		}
 		if let Some(suppress) = options.suppress_roles {
 			setting.suppress_roles = Some(suppress);
+		}
+		if let Some(mute_events) = options.mute_scheduled_events {
+			setting.mute_scheduled_events = Some(mute_events);
+		}
+		if let Some(mobile_push) = options.mobile_push {
+			setting.mobile_push = Some(mobile_push);
+		}
+		if let Some(highlights) = options.notify_highlights {
+			setting.notify_highlights = Some(highlights);
 		}
 		self.read_state.activity.clear_notifications();
 		self.check_notification_capacity()
@@ -750,10 +811,23 @@ impl State {
 			}
 		}
 	}
+	/// Active timed DM / Group DM mute expiration (Unix timestamp in seconds), if any.
+	pub fn dm_mute_until(&self, channel: Id) -> Option<i64> {
+		let setting = self.notification_preferences.settings.get(&None)?;
+		if self.dm_muted(channel) != Some(true) {
+			return None;
+		}
+		setting
+			.channel_mute_until
+			.iter()
+			.find(|(id, _)| *id == channel)
+			.map(|(_, until)| *until)
+	}
 	pub(crate) fn confirm_dm_muted(
 		&mut self,
 		channel: Id,
 		muted: bool,
+		duration: Option<u32>,
 	) -> Result<(), &'static str> {
 		let existing = self.notification_preferences.settings.get(&None);
 		if !existing.is_some_and(|s| s.channels.iter().any(|(id, ..)| *id == channel))
@@ -777,8 +851,18 @@ impl State {
 		} else {
 			setting.channels.push((channel, Some(muted), None));
 		}
-		// DM mute writes are untimed, so a stale expiry must not unmute them.
 		setting.channel_mute_until.retain(|(id, _)| *id != channel);
+		if muted && let Some(seconds) = duration {
+			if setting.channel_mute_until.len() >= MAX_NAV {
+				return Err("Mute timers exceed safe capacity");
+			}
+			let until = std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.unwrap_or_default()
+				.as_secs() as i64
+				+ i64::from(seconds);
+			setting.channel_mute_until.push((channel, until));
+		}
 		self.read_state.activity.clear_notifications();
 		self.check_notification_capacity()
 	}
@@ -854,6 +938,87 @@ impl State {
 			self.read_state.activity.revoke(channel);
 		}
 	}
+	pub fn local_notification_config(&self) -> &LocalNotificationConfig {
+		&self.local_notifications
+	}
+
+	pub fn set_local_notification_config(&mut self, config: LocalNotificationConfig) {
+		self.local_notifications = config;
+	}
+
+	pub fn take_local_alert(&mut self) -> Option<LocalAlert> {
+		self.read_state.activity.local_alerts.pop_front()
+	}
+
+	pub(crate) fn push_local_alert(
+		&mut self,
+		kind: LocalAlertKind,
+		channel: Option<Id>,
+		title: &str,
+		body: &str,
+		avatar_key: String,
+	) {
+		let title = alert_text(title, 80, 256);
+		let body = alert_text(body, 160, 512);
+		if title.is_empty() || body.is_empty() {
+			return;
+		}
+		let alert = LocalAlert {
+			kind,
+			channel,
+			title,
+			body,
+			avatar_key,
+		};
+		let alerts = &mut self.read_state.activity.local_alerts;
+		while alerts.len() >= MAX_LOCAL_ALERTS
+			|| alerts.iter().map(LocalAlert::bytes).sum::<usize>()
+				+ alert.bytes()
+				+ (MAX_LOCAL_ALERTS - alerts.len() - 1) * size_of::<LocalAlert>()
+				> MAX_LOCAL_ALERT_BYTES
+		{
+			alerts.pop_front();
+		}
+		alerts.push_back(alert);
+	}
+
+	/// Whether a channel is unmuted and eligible for a client-side `KeywordNotify` alert.
+	fn notification_unmuted_for_keyword(&self, channel: Id) -> bool {
+		if !self.gateway_connected
+			|| !self.can_view(channel)
+			|| self.notification_preferences.dnd == Some(true)
+		{
+			return false;
+		}
+		let Some(channel) = self.channel(channel).filter(|c| c.supports_text()) else {
+			return false;
+		};
+		if channel.guild.is_none() {
+			if channel
+				.recipients
+				.iter()
+				.any(|user| self.user_blocked(user.id) == Some(true))
+				|| self.message_request_pending(channel.id)
+				|| self.spam_direct(channel.id)
+				|| self.dm_muted(channel.id) == Some(true)
+			{
+				return false;
+			}
+			return true;
+		}
+		if self.muted_for_guild_rail(channel) {
+			return false;
+		}
+		if matches!(channel.kind, 10..=12)
+			&& self
+				.thread_member(channel.id)
+				.is_some_and(|member| member.muted_at(Self::permission_time().saturating_mul(1000)))
+		{
+			return false;
+		}
+		true
+	}
+
 	pub fn take_notification(&mut self) -> Option<Notification> {
 		while let Some(notification) = self.read_state.activity.notifications.pop_front() {
 			let mention = self.mention_matches(
@@ -1275,6 +1440,41 @@ impl State {
 			counts.1 += u32::from(mention);
 		}
 		if !allowed {
+			if self.local_notifications.keyword_notify
+				&& !self.local_notifications.keyword_patterns.is_empty()
+				&& !message.suppress_notifications
+				&& self.user_blocked(message.author.id) != Some(true)
+				&& self.user_ignored(message.author.id) != Some(true)
+				&& self.notification_unmuted_for_keyword(message.channel)
+			{
+				let display = message.display_text();
+				if let Some(matched) = model::power_modules::keyword_matches(
+					&display,
+					&self.local_notifications.keyword_patterns,
+				) {
+					let matched = matched.to_owned();
+					let sender = alert_text(self.message_author_name(message), 60, 180);
+					let sender = if sender.is_empty() {
+						"Unknown sender".to_owned()
+					} else {
+						sender
+					};
+					let preview = self.alert_preview(message, &display);
+					let body = if preview.is_empty() {
+						"Matched a keyword".to_owned()
+					} else {
+						preview
+					};
+					let title = format!("{sender} · \"{matched}\"");
+					self.push_local_alert(
+						LocalAlertKind::KeywordMatch,
+						Some(message.channel),
+						&title,
+						&body,
+						message.author.avatar_key(),
+					);
+				}
+			}
 			return;
 		}
 		let sender = alert_text(self.message_author_name(message), 80, 256);
@@ -1365,6 +1565,8 @@ mod tests {
 				.map(|id| Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(id),
 					guild: Some(Id(1)),
@@ -1455,6 +1657,9 @@ mod tests {
 					level: Some(0),
 					suppress_everyone: Some(false),
 					suppress_roles: Some(false),
+					mute_scheduled_events: None,
+					mobile_push: None,
+					notify_highlights: None,
 					hide_muted_channels: None,
 					channel_mute_until: vec![],
 					flags: Some(0),
@@ -1496,7 +1701,7 @@ mod tests {
 			state.command_rejected(mute);
 			assert_eq!(state.dm_muted(Id(20)), Some(false));
 			assert!(state.notification_allowed(Id(20)));
-			state.confirm_dm_muted(Id(20), true).unwrap();
+			state.confirm_dm_muted(Id(20), true, None).unwrap();
 			let unmute = state.set_dm_muted(Id(20), false).unwrap();
 			assert_eq!(state.dm_muted(Id(20)), Some(false));
 			assert!(state.notification_allowed(Id(20)));
@@ -1505,7 +1710,7 @@ mod tests {
 			incoming.id = Id(101);
 			state.observe_notification(&incoming);
 			assert!(state.take_notification().is_none());
-			state.confirm_dm_muted(Id(20), false).unwrap();
+			state.confirm_dm_muted(Id(20), false, None).unwrap();
 			incoming.id = Id(102);
 			state.observe_notification(&incoming);
 			assert!(state.take_notification().is_some());
@@ -1670,7 +1875,7 @@ mod tests {
 			})
 			.unwrap();
 		assert!(state.notification_allowed_for(Id(20), false));
-		state.confirm_dm_muted(Id(20), true).unwrap();
+		state.confirm_dm_muted(Id(20), true, None).unwrap();
 		assert!(!state.notification_allowed_for(Id(20), false));
 	}
 
@@ -1790,6 +1995,8 @@ mod tests {
 			application_id: None,
 			flags: 0,
 			ephemeral: false,
+			loading: false,
+			tts: false,
 			extra_content: Default::default(),
 			embeds: vec![],
 			embeds_suppressed: false,

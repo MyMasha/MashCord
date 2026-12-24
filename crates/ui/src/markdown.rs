@@ -1868,15 +1868,32 @@ impl Formatted {
 						let colors = crate::design::palette(ui);
 						let user = crate::mentions::find_user(id, render.users, render.source);
 						let label = crate::mentions::mention_label(id, render.users, render.source);
-						let response = crate::channel::pill::mention(
-							ui,
-							&label,
-							colors.mention_text,
-							colors.mention_bg,
-							egui::Sense::click(),
-							render.line,
-							Some(&mut *render.surface),
-						)
+						let show_avatar = crate::power_modules::enabled(
+							ui.ctx(),
+							model::PowerModuleId::MentionAvatars,
+						);
+						let response = if show_avatar && let Some(user) = user {
+							crate::channel::pill::mention_user_avatar(
+								ui,
+								&label,
+								colors.mention_text,
+								colors.mention_bg,
+								egui::Sense::click(),
+								render.line,
+								Some(&mut *render.surface),
+								(render.images, user, render.demo),
+							)
+						} else {
+							crate::channel::pill::mention(
+								ui,
+								&label,
+								colors.mention_text,
+								colors.mention_bg,
+								egui::Sense::click(),
+								render.line,
+								Some(&mut *render.surface),
+							)
+						}
 						.on_hover_text(crate::i18n::translate(
 							"markdown-show-run-open-user-profile",
 						));
@@ -2012,6 +2029,20 @@ impl Formatted {
 					reserve(ui);
 					if let Some(index) = target {
 						let url = &self.links[index];
+						let mask_discord_link =
+							(crate::privacy_tools::streamer_hide_links(ui.ctx())
+								&& crate::privacy_tools::is_discord_url(url))
+								|| (crate::privacy_tools::streamer_hide_invites(ui.ctx())
+									&& (url.contains("discord.gg/") || url.contains("/invite/")));
+						if mask_discord_link {
+							let colors = crate::design::palette(ui);
+							ui.label(
+								egui::RichText::new(crate::privacy_tools::mask_invite_link(url))
+									.color(colors.muted),
+							);
+							start += count;
+							continue;
+						}
 						let label: String = spans.iter().map(|(text, _)| text.as_str()).collect();
 						let message_link = native_message_link
 							.then(|| discord_chat_link(url))
@@ -3566,7 +3597,12 @@ impl Formatted {
 				Stroke::NONE
 			},
 			underline: if style.link.is_some() || style.underline {
-				Stroke::new(1.0, color)
+				let width = if style.link.is_some() && crate::design::always_underline_links() {
+					1.5
+				} else {
+					1.0
+				};
+				Stroke::new(width, color)
 			} else {
 				Stroke::NONE
 			},
@@ -4142,6 +4178,8 @@ mod tests {
 			let mut channel = model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(10),
 				guild: Some(Id(20)),
@@ -5093,6 +5131,8 @@ mod tests {
 		.map(|(id, kind, guild)| model::Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: Id(id),
 			kind,
@@ -6492,6 +6532,8 @@ mod tests {
 				let channels = [model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(2),
 					kind: 2,
@@ -6890,6 +6932,8 @@ mod tests {
 		let channels = [model::Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: Id(2),
 			kind: 0,

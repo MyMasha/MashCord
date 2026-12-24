@@ -9,21 +9,28 @@ pub(crate) enum Kind {
 	Ban,
 }
 
-/// Timeout lengths in seconds, the steps Discord offers; zero removes the timeout.
-const TIMEOUTS: [(u32, &str); 7] = [
+/// Timeout lengths in seconds, the steps Discord offers (60s..=28d); zero removes the timeout.
+const TIMEOUTS: [(u32, &str); 8] = [
 	(60, "moderation-duration-60-seconds"),
 	(300, "forum-settings-module-5-minutes"),
 	(600, "forum-settings-module-10-minutes"),
 	(3600, "polls-duration-1-hour"),
 	(86_400, "server-invite-expiry-label-1-day"),
 	(604_800, "polls-duration-1-week"),
+	(
+		model::server_admin::MAX_TIMEOUT_SECONDS,
+		"moderation-duration-28-days",
+	),
 	(0, "moderation-remove-timeout"),
 ];
-/// Seconds of the member's recent messages that a ban deletes.
-pub(crate) const HISTORY: [(u32, &str); 4] = [
+/// Seconds of the member's recent messages that a ban deletes (None, 1h, 6h, 12h, 24h, 3d, 7d).
+pub(crate) const HISTORY: [(u32, &str); 7] = [
 	(0, "moderation-delete-none"),
 	(3600, "moderation-delete-hour"),
+	(21_600, "moderation-delete-6-hours"),
+	(43_200, "moderation-delete-12-hours"),
 	(86_400, "moderation-delete-day"),
+	(259_200, "moderation-delete-3-days"),
 	(604_800, "moderation-delete-week"),
 ];
 /// Built-in `BetterBanReasons` presets shared by the ban confirmation dialog and Server Bans tab.
@@ -73,7 +80,7 @@ pub(crate) fn ban_reason_picker(ui: &mut egui::Ui, id_salt: &str, reason: &mut S
 			ui,
 			egui::TextEdit::singleline(reason)
 				.align(egui::Align2::LEFT_CENTER)
-				.hint_text("Custom ban reason (up to 512 characters)...")
+				.hint_text(crate::i18n::translate("moderation-reason-placeholder"))
 				.char_limit(model::server_admin::MAX_AUDIT_LOG_REASON_CHARS)
 				.desired_width(f32::INFINITY),
 		);
@@ -101,18 +108,20 @@ impl Kind {
 	/// The request for `user` with the option at `choice` selected.
 	pub(crate) fn action(self, user: Id, choice: usize, reason: Option<String>) -> Action {
 		let seconds = self.options().get(choice).map_or(0, |option| option.0);
+		let reason = reason
+			.map(|value| value.trim().to_owned())
+			.filter(|value| !value.is_empty());
 		match self {
 			Self::Timeout => Action::Timeout {
 				user,
 				seconds: (seconds != 0).then_some(seconds),
+				reason,
 			},
-			Self::Kick => Action::Kick { user },
+			Self::Kick => Action::Kick { user, reason },
 			Self::Ban => Action::Ban {
 				user,
 				delete_seconds: seconds,
-				reason: reason
-					.map(|value| value.trim().to_owned())
-					.filter(|value| !value.is_empty()),
+				reason,
 			},
 		}
 	}
@@ -146,18 +155,77 @@ pub(super) struct Moderation {
 	uncertain: bool,
 }
 
+/// Parses a `/timeout` duration token (`60s`, `5m`, `10m`, `1h`, `1d`, `1w`, `28d`, `0`/`off`) into a `TIMEOUTS` index.
+pub(crate) fn parse_timeout_choice(token: &str) -> Option<usize> {
+	let lower = token.trim().to_ascii_lowercase();
+	if matches!(lower.as_str(), "0" | "off" | "remove" | "clear" | "none") {
+		return Some(TIMEOUTS.len() - 1);
+	}
+	let (digits, multiplier) = if let Some(n) = lower.strip_suffix('s') {
+		(n, 1u64)
+	} else if let Some(n) = lower.strip_suffix('m') {
+		(n, 60u64)
+	} else if let Some(n) = lower.strip_suffix('h') {
+		(n, 3600u64)
+	} else if let Some(n) = lower.strip_suffix('d') {
+		(n, 86_400u64)
+	} else {
+		let n = lower.strip_suffix('w')?;
+		(n, 604_800u64)
+	};
+	let amount = digits.parse::<u64>().ok().filter(|n| *n > 0)?;
+	let seconds = amount.checked_mul(multiplier)?;
+	if seconds > u64::from(model::server_admin::MAX_TIMEOUT_SECONDS) {
+		return None;
+	}
+	let choice = if seconds <= 60 {
+		0
+	} else if seconds <= 300 {
+		1
+	} else if seconds <= 600 {
+		2
+	} else if seconds <= 3600 {
+		3
+	} else if seconds <= 86_400 {
+		4
+	} else if seconds <= 604_800 {
+		5
+	} else {
+		6
+	};
+	Some(choice)
+}
+
 impl Moderation {
 	pub fn open(&mut self, guild: Id, user: User, kind: Kind, state: &State) {
+		self.open_prefilled(guild, user, kind, 0, String::new(), state);
+	}
+	pub fn open_prefilled(
+		&mut self,
+		guild: Id,
+		user: User,
+		kind: Kind,
+		choice: usize,
+		mut reason: String,
+		state: &State,
+	) {
 		if self.submitted {
 			return;
 		}
+		sanitize_ban_reason(&mut reason);
+		let options = kind.options();
+		let bounded_choice = if options.is_empty() {
+			0
+		} else {
+			choice.min(options.len() - 1)
+		};
 		*self = Self {
 			target: Some(Target {
 				guild,
 				user,
 				kind,
-				choice: 0,
-				reason: String::new(),
+				choice: bounded_choice,
+				reason,
 				generation: state.generation,
 			}),
 			..Self::default()
@@ -241,9 +309,7 @@ impl Moderation {
 								}
 							});
 					}
-					if kind == Kind::Ban {
-						ban_reason_picker(ui, "member-moderation-ban-reason", reason);
-					}
+					ban_reason_picker(ui, "member-moderation-reason", reason);
 					if let Some(error) = error {
 						crate::dialog::notice(ui, crate::dialog::Level::Error, error);
 					}

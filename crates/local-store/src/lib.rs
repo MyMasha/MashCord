@@ -43,6 +43,18 @@ fn default_server_columns() -> u8 {
 	model::DEFAULT_SERVER_COLUMNS
 }
 
+const fn is_false(v: &bool) -> bool {
+	!*v
+}
+
+const fn is_zero_u8(v: &u8) -> bool {
+	*v == 0
+}
+
+const fn is_default_camera_rate(v: &u8) -> bool {
+	*v == 30
+}
+
 fn deserialize_server_columns<'de, D: serde::Deserializer<'de>>(
 	deserializer: D,
 ) -> std::result::Result<u8, D::Error> {
@@ -153,6 +165,38 @@ pub struct AppPreferences {
 	pub voice_open_streams_in_popout: bool,
 	pub voice_input: Option<String>,
 	pub voice_output: Option<String>,
+	/// Device-local camera selection; absent in older preferences.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub voice_camera_device: Option<String>,
+	/// Device-local camera frame rate (`15` or `30`); defaults to `30`.
+	#[serde(skip_serializing_if = "is_default_camera_rate")]
+	pub voice_camera_rate: u8,
+	/// Hide local self-view camera tile locally without turning off the camera.
+	#[serde(skip_serializing_if = "is_false")]
+	pub hide_self_camera_preview: bool,
+	/// Extra Voice & Video controls (camera mirror, PTT release delay, attenuation, audio subsystem, etc.).
+	#[serde(skip_serializing_if = "model::user_settings::VoiceExtrasPreferences::is_default")]
+	pub voice_extras: model::user_settings::VoiceExtrasPreferences,
+	/// Extra Accessibility controls (contrast, links, motion sync, sticker/emoji animation, TTS, composer).
+	#[serde(skip_serializing_if = "model::user_settings::AccessibilityPreferences::is_default")]
+	pub accessibility: model::user_settings::AccessibilityPreferences,
+	/// Extra Chat & Media display controls (inline attachments/embeds, reactions, spoilers, suggestions).
+	#[serde(skip_serializing_if = "model::user_settings::ChatExtrasPreferences::is_default")]
+	pub chat_extras: model::user_settings::ChatExtrasPreferences,
+	/// Extra Notification controls (taskbar flash, toasts, TTS/reaction scope, push timeout).
+	#[serde(
+		skip_serializing_if = "model::user_settings::NotificationExtrasPreferences::is_default"
+	)]
+	pub notification_extras: model::user_settings::NotificationExtrasPreferences,
+	/// Granular Streamer Mode privacy/suppression controls.
+	#[serde(skip_serializing_if = "model::user_settings::StreamerModePreferences::is_default")]
+	pub streamer_mode: model::user_settings::StreamerModePreferences,
+	/// Preferred Unicode emoji skin tone modifier (`0..=5`, default `0`).
+	#[serde(skip_serializing_if = "is_zero_u8")]
+	pub emoji_skin_tone: u8,
+	/// Opt-in synchronization of the chosen display language to Discord's `localization.locale`.
+	#[serde(skip_serializing_if = "is_false")]
+	pub sync_locale: bool,
 	pub input_percent: u16,
 	pub output_percent: u16,
 	/// Which GPU renders the window; applied on the next start.
@@ -223,6 +267,16 @@ impl Default for AppPreferences {
 			voice_open_streams_in_popout: false,
 			voice_input: None,
 			voice_output: None,
+			voice_camera_device: None,
+			voice_camera_rate: 30,
+			hide_self_camera_preview: false,
+			voice_extras: Default::default(),
+			accessibility: Default::default(),
+			chat_extras: Default::default(),
+			notification_extras: Default::default(),
+			streamer_mode: Default::default(),
+			emoji_skin_tone: 0,
+			sync_locale: false,
 			input_percent: 100,
 			output_percent: 100,
 			gpu_preference: Default::default(),
@@ -270,6 +324,17 @@ impl AppPreferences {
 			&& self.muted_users.len() <= 64
 			&& self.keybinds.is_valid()
 			&& self.image_cache.is_valid()
+			&& matches!(self.voice_camera_rate, 15 | 30)
+			&& self.voice_extras.is_valid()
+			&& self.accessibility.is_valid()
+			&& self.chat_extras.is_valid()
+			&& self.notification_extras.is_valid()
+			&& self.streamer_mode.is_valid()
+			&& self.emoji_skin_tone <= 5
+			&& self
+				.voice_camera_device
+				.as_ref()
+				.is_none_or(|value| value.len() <= 512)
 			&& [&self.voice_input, &self.voice_output]
 				.into_iter()
 				.all(|value| value.as_ref().is_none_or(|value| value.len() <= 1024))
@@ -588,7 +653,9 @@ impl LocalStore {
                 account TEXT PRIMARY KEY NOT NULL,
                 status TEXT NOT NULL CHECK(status IN ('online','idle','dnd','invisible')),
                 custom_status TEXT NOT NULL CHECK(typeof(custom_status)='text' AND length(CAST(custom_status AS BLOB))<=512),
-                expires INTEGER CHECK(expires IS NULL OR (typeof(expires)='integer' AND expires>=0))
+                expires INTEGER CHECK(expires IS NULL OR (typeof(expires)='integer' AND expires>=0)),
+                emoji_id TEXT CHECK(emoji_id IS NULL OR (typeof(emoji_id)='text' AND length(emoji_id) BETWEEN 1 AND 20)),
+                emoji_name TEXT CHECK(emoji_name IS NULL OR (typeof(emoji_name)='text' AND length(CAST(emoji_name AS BLOB)) BETWEEN 1 AND 128))
             );
             CREATE TABLE IF NOT EXISTS accounts(
                 account TEXT PRIMARY KEY NOT NULL,
@@ -696,6 +763,14 @@ impl LocalStore {
 			if !message_cols.contains(column) {
 				transaction.execute_batch(sql)?;
 			}
+		}
+
+		let presence_cols = table_columns(&transaction, "account_presence")?;
+		if !presence_cols.contains("emoji_id") {
+			transaction.execute_batch("ALTER TABLE account_presence ADD COLUMN emoji_id TEXT CHECK(emoji_id IS NULL OR (typeof(emoji_id)='text' AND length(emoji_id) BETWEEN 1 AND 20));")?;
+		}
+		if !presence_cols.contains("emoji_name") {
+			transaction.execute_batch("ALTER TABLE account_presence ADD COLUMN emoji_name TEXT CHECK(emoji_name IS NULL OR (typeof(emoji_name)='text' AND length(CAST(emoji_name AS BLOB)) BETWEEN 1 AND 128));")?;
 		}
 
 		let account_cols = table_columns(&transaction, "accounts")?;
@@ -2084,6 +2159,7 @@ impl LocalStore {
 				sticker_items,
 				flags,
 				ephemeral: false,
+				loading: flags & model::MESSAGE_LOADING != 0,
 				application_id: parse_opt_id_col(22)?,
 				components,
 				reactions,
@@ -2117,6 +2193,7 @@ impl LocalStore {
 				mention_roles: vec![],
 				mention_everyone: false,
 				suppress_notifications: false,
+				tts: false,
 				mentions,
 				embeds_suppressed: row.get(10)?,
 				attachments,
@@ -3234,6 +3311,205 @@ mod tests {
 			store.app_preferences().unwrap().custom_folder_icons.len(),
 			model::MAX_CUSTOM_FOLDER_ICONS
 		);
+	}
+
+	#[test]
+	fn user_settings_extras_preserve_legacy_defaults_round_trip_and_stay_under_16k_cap() {
+		let store = LocalStore::initialize(Connection::open_in_memory().unwrap()).unwrap();
+
+		// Legacy empty JSON must restore every `true` and non-zero default verbatim.
+		let legacy: AppPreferences = serde_json::from_str("{}").unwrap();
+		assert_eq!(legacy.voice_camera_device, None);
+		assert_eq!(legacy.voice_camera_rate, 30);
+		assert!(!legacy.hide_self_camera_preview);
+		assert!(legacy.voice_extras.camera_mirror);
+		assert_eq!(legacy.voice_extras.ptt_release_delay_ms, 20);
+		assert!(legacy.voice_extras.voice_auto_sensitivity);
+		assert_eq!(legacy.voice_extras.voice_attenuation_percent, 0);
+		assert_eq!(legacy.voice_extras.soundboard_volume, 100);
+		assert_eq!(
+			legacy.voice_extras.audio_subsystem,
+			model::AudioSubsystem::Standard
+		);
+		assert!(legacy.voice_extras.video_hw_accel);
+		assert!(legacy.accessibility.sync_reduced_motion);
+		assert!(legacy.accessibility.animate_emoji);
+		assert_eq!(
+			legacy.accessibility.sticker_animation_mode,
+			model::StickerAnimationMode::Always
+		);
+		assert!(legacy.accessibility.tts_enabled);
+		assert_eq!(legacy.accessibility.tts_rate_percent, 100);
+		assert!(legacy.accessibility.preview_markdown);
+		assert!(legacy.chat_extras.show_inline_attachments);
+		assert!(legacy.chat_extras.show_inline_embeds);
+		assert!(legacy.chat_extras.render_embeds);
+		assert!(legacy.chat_extras.show_reactions);
+		assert_eq!(legacy.chat_extras.spoiler_mode, model::SpoilerMode::OnClick);
+		assert!(legacy.chat_extras.expression_suggestions);
+		assert!(legacy.notification_extras.taskbar_flash);
+		assert!(legacy.notification_extras.in_app_toasts);
+		assert_eq!(
+			legacy.notification_extras.tts_notifications,
+			model::TtsNotificationsMode::Never
+		);
+		assert_eq!(
+			legacy.notification_extras.reaction_notifications,
+			model::ReactionNotificationsMode::All
+		);
+		assert_eq!(legacy.notification_extras.push_inactive_timeout_mins, 10);
+		assert!(legacy.streamer_mode.streamer_auto_detect);
+		assert!(legacy.streamer_mode.streamer_hide_personal);
+		assert!(legacy.streamer_mode.streamer_hide_invites);
+		assert!(legacy.streamer_mode.streamer_disable_sounds);
+		assert!(legacy.streamer_mode.streamer_disable_notifications);
+		assert!(!legacy.streamer_mode.streamer_hide_links);
+		assert_eq!(legacy.emoji_skin_tone, 0);
+		assert!(!legacy.sync_locale);
+
+		// Default preference groups serialize to empty `{}` so default AppPreferences stays compact.
+		assert_eq!(
+			serde_json::to_string(&model::user_settings::VoiceExtrasPreferences::default())
+				.unwrap(),
+			"{}"
+		);
+		assert_eq!(
+			serde_json::to_string(&model::user_settings::AccessibilityPreferences::default())
+				.unwrap(),
+			"{}"
+		);
+		assert_eq!(
+			serde_json::to_string(&model::user_settings::ChatExtrasPreferences::default()).unwrap(),
+			"{}"
+		);
+		assert_eq!(
+			serde_json::to_string(&model::user_settings::NotificationExtrasPreferences::default())
+				.unwrap(),
+			"{}"
+		);
+		assert_eq!(
+			serde_json::to_string(&model::user_settings::StreamerModePreferences::default())
+				.unwrap(),
+			"{}"
+		);
+
+		// All new fields set to non-default values round-trip cleanly and stay well below 16,384 B.
+		let mut populated = AppPreferences {
+			language: Some("fr".into()),
+			voice_camera_device: Some("dshow:USB-Camera-1080p".into()),
+			voice_camera_rate: 15,
+			hide_self_camera_preview: true,
+			voice_extras: model::user_settings::VoiceExtrasPreferences {
+				camera_mirror: false,
+				ptt_release_delay_ms: 2000,
+				voice_auto_sensitivity: false,
+				voice_attenuation_percent: 65,
+				voice_attenuation_self: true,
+				voice_attenuation_others: true,
+				soundboard_volume: 175,
+				audio_subsystem: model::AudioSubsystem::Experimental,
+				voice_qos: true,
+				video_hw_accel: false,
+			},
+			accessibility: model::user_settings::AccessibilityPreferences {
+				high_contrast: true,
+				always_underline_links: true,
+				sync_reduced_motion: false,
+				animate_emoji: false,
+				sticker_animation_mode: model::StickerAnimationMode::OnInteraction,
+				tts_enabled: false,
+				tts_rate_percent: 150,
+				show_send_button: true,
+				preview_markdown: false,
+			},
+			chat_extras: model::user_settings::ChatExtrasPreferences {
+				show_inline_attachments: false,
+				show_inline_embeds: false,
+				render_embeds: false,
+				show_reactions: false,
+				spoiler_mode: model::SpoilerMode::Moderate,
+				expression_suggestions: false,
+			},
+			notification_extras: model::user_settings::NotificationExtrasPreferences {
+				taskbar_flash: false,
+				in_app_toasts: false,
+				tts_notifications: model::TtsNotificationsMode::AllChannels,
+				reaction_notifications: model::ReactionNotificationsMode::DmsOnly,
+				push_inactive_timeout_mins: 3,
+			},
+			streamer_mode: model::user_settings::StreamerModePreferences {
+				streamer_auto_detect: false,
+				streamer_hide_personal: false,
+				streamer_hide_invites: false,
+				streamer_disable_sounds: false,
+				streamer_disable_notifications: false,
+				streamer_hide_links: true,
+			},
+			emoji_skin_tone: 5,
+			sync_locale: true,
+			voice_input: Some("a".repeat(256)),
+			voice_output: Some("b".repeat(256)),
+			expanded_folders: (1..=64).collect(),
+			user_volumes: (1..=32).map(|id| (id, 250)).collect(),
+			muted_users: (1..=32).collect(),
+			..Default::default()
+		};
+		populated.keybinds.unbind(model::KeybindAction::Bold);
+		populated.keybinds.rebind(
+			model::KeybindAction::ToggleStreamerMode,
+			model::KeyChord::new("S", model::keybinds::PRIMARY | model::keybinds::SHIFT),
+		);
+		let serialized = serde_json::to_vec(&populated).unwrap();
+		assert!(
+			serialized.len() < 8192,
+			"populated AppPreferences JSON should stay well below 16,384 B cap, got {} B",
+			serialized.len()
+		);
+		store.save_app_preferences(&populated).unwrap();
+		let reloaded = store.app_preferences().unwrap();
+		assert_eq!(reloaded, populated);
+		assert!(reloaded.keybinds.is_unbound(model::KeybindAction::Bold));
+		assert_eq!(
+			reloaded
+				.keybinds
+				.effective_chord(model::KeybindAction::ToggleStreamerMode),
+			Some(&model::KeyChord::new(
+				"S",
+				model::keybinds::PRIMARY | model::keybinds::SHIFT
+			))
+		);
+
+		// Invalid bounds are rejected.
+		let mut bad = AppPreferences {
+			voice_camera_rate: 60,
+			..Default::default()
+		};
+		assert!(!bad.is_valid());
+		bad.voice_camera_rate = 30;
+		bad.voice_extras.ptt_release_delay_ms = 2001;
+		assert!(!bad.is_valid());
+		bad.voice_extras.ptt_release_delay_ms = 20;
+		bad.voice_extras.voice_attenuation_percent = 101;
+		assert!(!bad.is_valid());
+		bad.voice_extras.voice_attenuation_percent = 0;
+		bad.voice_extras.soundboard_volume = 201;
+		assert!(!bad.is_valid());
+		bad.voice_extras.soundboard_volume = 100;
+		bad.accessibility.tts_rate_percent = 49;
+		assert!(!bad.is_valid());
+		bad.accessibility.tts_rate_percent = 201;
+		assert!(!bad.is_valid());
+		bad.accessibility.tts_rate_percent = 100;
+		bad.notification_extras.push_inactive_timeout_mins = 0;
+		assert!(!bad.is_valid());
+		bad.notification_extras.push_inactive_timeout_mins = 11;
+		assert!(!bad.is_valid());
+		bad.notification_extras.push_inactive_timeout_mins = 10;
+		bad.emoji_skin_tone = 6;
+		assert!(!bad.is_valid());
+		bad.emoji_skin_tone = 0;
+		bad.voice_camera_device = Some("c".repeat(513));
+		assert!(!bad.is_valid());
 	}
 	use super::*;
 	#[test]
@@ -4385,6 +4661,7 @@ mod tests {
 				components: vec![],
 				application_id: None,
 				ephemeral: false,
+				loading: false,
 				reactions: Some(vec![]),
 				id: Id(100),
 				channel: Id(channel),
@@ -4417,6 +4694,7 @@ mod tests {
 				mention_roles: vec![],
 				mention_everyone: false,
 				suppress_notifications: false,
+				tts: false,
 				mentions: Vec::new(),
 				embeds_suppressed: true,
 				attachments: Vec::new(),
@@ -4585,6 +4863,19 @@ mod component_storage_tests {
 			.text_replace_rules
 			.push(("shrug".into(), "¯\\_(ツ)_/¯".into()));
 		config.keyword_notify_patterns.push("release".into());
+		config.set_enabled(model::PowerModuleId::VoiceWatcher, true);
+		config.voice_watcher.add_target("123456789012345678");
+		config.voice_watcher.min_leaves = 4;
+		config.voice_watcher.window_secs = 8;
+		config.voice_watcher.cooldown_secs = 10;
+		config.voice_watcher.play_sound = false;
+		config.voice_watcher.os_notification = true;
+		config.voice_watcher.include_target_leave = true;
+		config.translate_inline.target_lang = "en".into();
+		config.translate_inline.endpoint_url = "https://translate.example/api".into();
+		config.custom_rpc_native.app_name = "MashCord".into();
+		config.custom_rpc_native.details = "Testing".into();
+		config.custom_rpc_native.state = "Active".into();
 
 		store.save_power_modules(&config).unwrap();
 		let loaded = store.load_power_modules().unwrap();
@@ -4603,7 +4894,8 @@ mod component_storage_tests {
 		);
 		assert_eq!(store.load_power_modules().unwrap(), config);
 
-		// Unknown module keys from a newer build are ignored while known toggles survive.
+		// Unknown module keys from a newer build are ignored while known toggles survive,
+		// and omitted newer config structs fall back to defaults.
 		store
 			.0
 			.execute(
@@ -4618,6 +4910,18 @@ mod component_storage_tests {
 		assert_eq!(
 			forward.server_columns,
 			model::power_modules::MAX_SERVER_COLUMNS
+		);
+		assert_eq!(
+			forward.voice_watcher,
+			model::power_modules::VoiceWatcherConfig::default()
+		);
+		assert_eq!(
+			forward.translate_inline,
+			model::power_modules::TranslateInlineConfig::default()
+		);
+		assert_eq!(
+			forward.custom_rpc_native,
+			model::power_modules::CustomRpcNativeConfig::default()
 		);
 
 		// Corrupt JSON gracefully falls back to defaults.
@@ -4933,6 +5237,8 @@ mod component_storage_tests {
 		let bad_presence = model::OwnPresence {
 			status: model::PresenceStatus::Online,
 			custom_status: "Busy".into(),
+			emoji_id: None,
+			emoji_name: None,
 			expires_at_ms: Some(0),
 		};
 		assert_eq!(
@@ -5000,6 +5306,8 @@ mod component_storage_tests {
 		let presence = model::OwnPresence {
 			status: model::PresenceStatus::DoNotDisturb,
 			custom_status: "Focusing".into(),
+			emoji_id: Some(Id(99)),
+			emoji_name: Some("focus".into()),
 			expires_at_ms: None,
 		};
 		store.save_account_presence(account.id, &presence).unwrap();

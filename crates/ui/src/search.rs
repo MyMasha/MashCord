@@ -37,6 +37,8 @@ pub struct SearchUi {
 	pending_submit: bool,
 	filters_open: bool,
 	hide_highlight: bool,
+	sort: model::SearchSort,
+	global_dm: bool,
 	filter_draft: Option<filters::Draft>,
 	/// Names behind the readable `from:`/`mentions:`/`in:` tokens in `query`.
 	labels: filters::Labels,
@@ -63,6 +65,10 @@ pub struct SearchUi {
 		String,
 		crate::extensions_ui::MessageTarget,
 	)>,
+	pub(crate) pin_unpin_request: Option<(Id, Id)>,
+	pub(crate) pin_reply_request: Option<(Id, Id)>,
+	pub(crate) pin_forward_request: Option<(Id, Id)>,
+	pub(crate) pin_bookmark_request: Option<(Id, Id, String, String, Option<Id>)>,
 }
 
 impl SearchUi {
@@ -400,7 +406,13 @@ impl SearchUi {
 	/// Searches for a wire `query`, as typed or as remembered in the history.
 	fn search(&mut self, state: &mut State, commands: &mut Vec<Command>, query: String) {
 		let trailing_separator = self.query.ends_with(char::is_whitespace);
-		if let Some(command) = state.request_search(query.clone(), None) {
+		let command = if self.global_dm {
+			state.request_dm_search(query.clone(), self.sort)
+		} else {
+			state.search_oldest = self.sort.is_oldest();
+			state.request_search_sorted(query.clone(), None, self.sort)
+		};
+		if let Some(command) = command {
 			commands.push(command);
 			self.query = filters::display(&query, state, &mut self.labels);
 			// IDs, not names: two people can share a display name.
@@ -1225,33 +1237,50 @@ impl SearchUi {
 							&mut self.hide_highlight,
 							crate::i18n::translate("search-pane-hide-matching-text-highlight"),
 						);
+						let prev_global = self.global_dm;
+						ui.checkbox(
+							&mut self.global_dm,
+							crate::i18n::translate("search-pane-global-dms"),
+						);
+						if self.global_dm != prev_global
+							&& let Some(query) = state
+								.search
+								.as_ref()
+								.filter(|view| !view.pins)
+								.map(|view| view.query.clone())
+						{
+							self.search(state, commands, query);
+						}
 					});
 					let sort_label = crate::i18n::translate("search-pane-sort");
 					let sort = chip(ui, Chip::new(icons::Icon::SortArrows, &sort_label));
 					egui::Popup::menu(&sort).show(|ui| {
-						// Discord sorts every match, so Oldest starts at the very first message and
-						// its last page holds the most recent one.
-						let mut oldest = state.search_oldest;
+						// Discord sorts every match: Newest, Oldest, or Relevant.
+						let prev_sort = self.sort;
 						ui.radio_value(
-							&mut oldest,
-							false,
+							&mut self.sort,
+							model::SearchSort::Newest,
 							crate::i18n::translate("search-pane-newest-first"),
 						);
 						ui.radio_value(
-							&mut oldest,
-							true,
+							&mut self.sort,
+							model::SearchSort::Oldest,
 							crate::i18n::translate("search-pane-oldest-first"),
 						);
-						if oldest != state.search_oldest {
-							state.search_oldest = oldest;
+						ui.radio_value(
+							&mut self.sort,
+							model::SearchSort::Relevant,
+							crate::i18n::translate("search-pane-relevant-first"),
+						);
+						if self.sort != prev_sort {
+							state.search_oldest = self.sort.is_oldest();
 							if let Some(query) = state
 								.search
 								.as_ref()
 								.filter(|view| !view.pins)
 								.map(|view| view.query.clone())
-								&& let Some(command) = state.request_search(query, None)
 							{
-								commands.push(command);
+								self.search(state, commands, query);
 							}
 						}
 					});
@@ -1640,6 +1669,8 @@ impl SearchUi {
 				sticker_items: Vec::new(),
 				flags: 0,
 				ephemeral: false,
+				loading: false,
+				tts: false,
 				components: vec![],
 				application_id: None,
 				reactions: None,
@@ -1762,6 +1793,51 @@ impl SearchUi {
 				ui.ctx().copy_text(hit.id.to_string());
 				ui.close();
 			}
+			if self.pins {
+				ui.separator();
+				if ui
+					.button(crate::i18n::translate("search-pins-reply"))
+					.clicked()
+				{
+					self.pin_reply_request = Some((hit.channel, hit.id));
+					ui.close();
+				}
+				if ui
+					.button(crate::i18n::translate("search-pins-forward"))
+					.clicked()
+				{
+					self.pin_forward_request = Some((hit.channel, hit.id));
+					ui.close();
+				}
+				if ui
+					.button(crate::i18n::translate("search-pins-bookmark"))
+					.clicked()
+				{
+					let guild_id = state.channel(hit.channel).and_then(|c| c.guild);
+					self.pin_bookmark_request = Some((
+						hit.channel,
+						hit.id,
+						state.user_display_name(&hit.author).to_owned(),
+						text.clone(),
+						guild_id,
+					));
+					ui.close();
+				}
+				if state.channel(hit.channel).is_some_and(|c| {
+					c.guild.is_none()
+						|| state.permission(hit.channel, model::permissions::MANAGE_MESSAGES)
+							== Some(true)
+				}) && ui
+					.button(
+						egui::RichText::new(crate::i18n::translate("search-pins-unpin"))
+							.color(design::palette(ui).danger),
+					)
+					.clicked()
+				{
+					self.pin_unpin_request = Some((hit.channel, hit.id));
+					ui.close();
+				}
+			}
 		});
 	}
 	/// Render an individual search hit card with excerpt, author, attachments, and embeds.
@@ -1876,14 +1952,34 @@ impl SearchUi {
 										);
 									}
 								}
-								if hot && jumpable {
+								if (hot && jumpable) || self.pins {
 									ui.with_layout(
 										egui::Layout::right_to_left(egui::Align::Center),
 										|ui| {
-											let mut jump = Chip::text("Jump");
-											jump.height = 24.0;
-											if chip(ui, jump).clicked() {
-												*target = Some(hit.id);
+											ui.spacing_mut().item_spacing.x = 4.0;
+											if hot && jumpable {
+												let mut jump = Chip::text("Jump");
+												jump.height = 24.0;
+												if chip(ui, jump).clicked() {
+													*target = Some(hit.id);
+												}
+											}
+											if self.pins
+												&& state.channel(hit.channel).is_some_and(|c| {
+													c.guild.is_none()
+														|| state.permission(
+															hit.channel,
+															model::permissions::MANAGE_MESSAGES,
+														) == Some(true)
+												}) {
+												let unpin_label =
+													crate::i18n::translate("search-pins-unpin");
+												let mut unpin = Chip::text(&unpin_label);
+												unpin.height = 24.0;
+												if chip(ui, unpin).clicked() {
+													self.pin_unpin_request =
+														Some((hit.channel, hit.id));
+												}
 											}
 										},
 									);
@@ -2510,6 +2606,8 @@ mod tests {
 				channels: vec![model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(1),
 					guild: None,
@@ -2818,6 +2916,8 @@ mod tests {
 			state.channels.push(model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(1),
 				guild: None,
@@ -2892,6 +2992,8 @@ mod tests {
 		let channel = model::Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: Id(1),
 			guild: Some(Id(10)),

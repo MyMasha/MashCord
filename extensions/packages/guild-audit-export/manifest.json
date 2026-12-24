@@ -1,0 +1,40 @@
+{
+  "api_version": 1,
+  "id": "guild-audit-export",
+  "name": "Guild Audit Export",
+  "version": "1.0.0",
+  "author": "MashCord contributors",
+  "license": "MIT OR Apache-2.0",
+  "source": "https://github.com/MyMasha/MashCord/tree/main/extensions/packages/guild-audit-export",
+  "kind": "plugin",
+  "capabilities": [
+    "app_context",
+    "guild_directory",
+    "channel_directory",
+    "member_details",
+    "channel_metadata",
+    "clipboard_write"
+  ],
+  "actions": [
+    {
+      "id": "open",
+      "label": "Server audit summary",
+      "surface": "panel"
+    },
+    {
+      "id": "export-markdown",
+      "label": "Preview Markdown export",
+      "surface": "panel"
+    },
+    {
+      "id": "export-json",
+      "label": "Preview JSON export",
+      "surface": "panel"
+    },
+    {
+      "id": "copy-export",
+      "label": "Copy report to clipboard",
+      "surface": "panel"
+    }
+  ]
+}

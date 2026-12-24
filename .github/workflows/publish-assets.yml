@@ -153,17 +153,23 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — Zéro GPU au Repos, Empreinte Minimale en Appel & Chargement Instantané
+          NOTES="## MashCord ${TAG} — Commandes d'Application, Connexion Fiabilisée & Parité Discord Complète
 
-          ### Élimination des pics GPU (61,5 % → 0,0 % au repos) & empreinte minimale en appel
-          - **Fin des re-créations de textures DX12 à chaque frame** : mises à jour en place via \`set_partial([0, 0])\` sur thèmes animés, avatars, GIFs/WebP/APNG et vidéo ; pause automatique des animations et ticks d'extensions WASM hors-focus/minimisé/occlus ; grille unique de réveil \`33 ms\`.
-          - **Windows DWM Acrylique, G-SYNC & détection derrière les jeux** : suspension automatique du flou Acrylique pendant les thèmes animés, \`steady_refresh_rate\`, les appels vocaux actifs, la vidéo live ou en arrière-plan ; extinction du spin G-SYNC après \`1,5 s\` d'inactivité ; détection Win32 d'occlusion plein écran basculant \`eframe\` en mode zéro-GPU derrière un jeu.
-          - **Appel vocal ultra-léger** : veille zéro-inférence sur silence numérique (\`<= -80 dB\`) dans le débruitage IA et l'AEC3, fin du spin \`voice-audio\` 250 Hz, skip du bookkeeping vidéo en appel audio seul, raccourcis souris (PTT/Mute) passés en Win32 Raw Input événementiel (0 % CPU au repos), et fin des repaints vocaux hors-focus.
-          - **Optimisations modules UI** : watcher \`.theme.css\` déplacé hors thread UI, \`timeline_revision\` / \`favorites_revision\` dédiés, cache thread-local \`power_modules\`, et vérifications O(1) sur le cache d'avatars/médias.
+          ### Correctifs critiques : Commandes \`/\` & Connexion
+          - **Commandes d'application \`/\` (API v9)** : prise en charge des pièces jointes, de l'autocomplétion en direct, des menus contextuels \`Apps\` et des états \`LOADING\`.
+          - **Connexion & blocage \`ServiceBlocked\`** : correction du blocage d'authentification avec diagnostic détaillé et récupération automatique de session appareil.
 
-          ### Suppression des écrans de chargement (démarrage & navigation instantanés)
-          - **Démarrage Frame 1 sans splash** : snapshot borné de l'espace de travail (\`workspace_snapshot\`, schéma v30, \`<= 2 MiB\`, zéro secret) chargé en une seule transaction SQLite avant la Frame 0, suppression de l'écran de restauration, et décodage asynchrone hors thread UI de l'atlas \`twemoji/atlas.png\` (5,1 Mo).
-          - **Zéro spinner & zéro skeleton** : suppression de \`skeleton.rs\` et des 22 widgets \`egui::Spinner\`, conservation des timelines dormantes (\`needs_refresh\` silencieux), caches LRU bornés pour les listes de membres, forums, pins et archives, et conservation des résultats de recherche pendant les rafraîchissements.
+          ### Paramètres & Permissions (parité complète)
+          - **5 nouvelles pages User Settings** : Accessibilité, Applications autorisées, Connexions, Appareils et Mode Streamer.
+          - **Server & Channel Settings complets** : AutoMod, Communauté, Soundboard, Modèles (Templates), Vanity URL, Widget et prise en charge **52/52 permissions**.
+
+          ### Navigation, Messagerie & Médias
+          - **Inbox Mentions, Quick Switcher \`Ctrl+K\` & 11 menus contextuels** enrichis.
+          - **Threads privés, électeurs de sondages (Poll Voters), Super Reactions & Custom Status Emoji**.
+          - **TTS natif & Messages vocaux Ogg/Opus** intégrés.
+
+          ### Vocal, Scènes & Événements
+          - **Stage Channels**, **Soundboard** audio, **effets vocaux**, **Scheduled Events** et aperçu **Screen Share live popover**.
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
@@ -174,10 +180,10 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --title "MashCord ${TAG} — Zéro GPU au Repos & Chargement Instantané" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --title "MashCord ${TAG} — Commandes /, Connexion & Parité Discord" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" release-assets/* \
-              --title "MashCord ${TAG} — Zéro GPU au Repos & Chargement Instantané" \
+              --title "MashCord ${TAG} — Commandes /, Connexion & Parité Discord" \
               --notes "${NOTES}" \
               --latest
           fi

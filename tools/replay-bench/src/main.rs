@@ -105,6 +105,8 @@ fn navigation() {
 			tags: None,
 			message_count: None,
 			icon: None,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 		})
 		.collect();
@@ -208,6 +210,8 @@ fn hover_navigation() {
 			tags: None,
 			message_count: None,
 			icon: None,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 		})
 		.collect();

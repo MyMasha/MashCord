@@ -91,14 +91,21 @@ pub enum Event {
 		nonce: String,
 		result: Result<(), Failure>,
 	},
-	Success {
+	Created {
 		nonce: String,
+		id: Id,
+	},
+	Success {
+		nonce: Option<String>,
+		id: Option<Id>,
 	},
 	Failed {
-		nonce: String,
+		nonce: Option<String>,
+		id: Option<Id>,
 	},
 	Modal {
-		nonce: String,
+		nonce: Option<String>,
+		id: Option<Id>,
 		modal: Box<Modal>,
 	},
 	Ephemeral(Box<Message>),
@@ -107,11 +114,12 @@ impl Event {
 	pub fn bytes(&self) -> usize {
 		match self {
 			Self::Session(s) => s.capacity(),
-			Self::Submitted { nonce, .. } | Self::Success { nonce } | Self::Failed { nonce } => {
-				nonce.capacity()
+			Self::Submitted { nonce, .. } | Self::Created { nonce, .. } => nonce.capacity(),
+			Self::Success { nonce, .. } | Self::Failed { nonce, .. } => {
+				nonce.as_ref().map_or(0, String::capacity)
 			}
-			Self::Modal { nonce, modal } => {
-				nonce.capacity()
+			Self::Modal { nonce, modal, .. } => {
+				nonce.as_ref().map_or(0, String::capacity)
 					+ modal.title.capacity()
 					+ modal.custom_id.capacity()
 					+ model::component_bytes(&modal.components)
@@ -122,11 +130,20 @@ impl Event {
 }
 pub struct Pending {
 	pub nonce: String,
+	pub interaction_id: Option<Id>,
 	pub channel: Id,
 	pub application: Id,
 	pub message: Option<Id>,
 	pub deadline: Instant,
 	modal: bool,
+}
+impl Pending {
+	fn matches(&self, nonce: Option<&str>, id: Option<Id>) -> bool {
+		match nonce {
+			Some(nonce) => self.nonce == nonce,
+			None => id.is_some() && self.interaction_id == id,
+		}
+	}
 }
 #[derive(Default)]
 pub struct Interactions {
@@ -276,13 +293,12 @@ impl State {
 		};
 		self.begin_interaction(application, Some(message), flags, data)
 	}
-	pub(crate) fn begin_interaction(
+	pub(crate) fn begin_pending_interaction(
 		&mut self,
 		application_id: Id,
 		message_id: Option<Id>,
-		message_flags: u64,
-		data: Data,
-	) -> Option<Command> {
+		modal: bool,
+	) -> Option<(u64, String, Id, Option<Id>)> {
 		let channel_id = self.selected?;
 		let guild_id = self.channel(channel_id)?.guild;
 		self.interactions.sequence = self.interactions.sequence.wrapping_add(1);
@@ -296,14 +312,27 @@ impl State {
 		);
 		self.interactions.pending = Some(Pending {
 			nonce: nonce.clone(),
+			interaction_id: None,
 			channel: channel_id,
 			application: application_id,
 			message: message_id,
 			deadline: Instant::now() + Duration::from_secs(30),
-			modal: matches!(data, Data::Modal { .. }),
+			modal,
 		});
 		self.interactions.completed = None;
 		self.interactions.error = None;
+		Some((request, nonce, channel_id, guild_id))
+	}
+	pub(crate) fn begin_interaction(
+		&mut self,
+		application_id: Id,
+		message_id: Option<Id>,
+		message_flags: u64,
+		data: Data,
+	) -> Option<Command> {
+		let modal = matches!(data, Data::Modal { .. });
+		let (request, nonce, channel_id, guild_id) =
+			self.begin_pending_interaction(application_id, message_id, modal)?;
 		Some(Command::Interaction(Request {
 			request,
 			nonce,
@@ -379,6 +408,20 @@ impl State {
 		}
 		match event {
 			Event::Session(_) => {}
+			Event::Created { nonce, id } => {
+				if id.0 != 0 {
+					if let Some(pending) = &mut self.interactions.pending
+						&& pending.nonce == nonce
+					{
+						pending.interaction_id = Some(id);
+						pending.deadline = Instant::now() + Duration::from_secs(30);
+					} else if let Some(completed) = &mut self.interactions.completed
+						&& completed.nonce == nonce
+					{
+						completed.interaction_id = Some(id);
+					}
+				}
+			}
 			Event::Ephemeral(message) => {
 				if !message.ephemeral
 					|| Some(message.channel) != self.selected
@@ -401,14 +444,15 @@ impl State {
 				}
 				self.interactions.ephemeral.push(*message);
 			}
-			Event::Modal { nonce, modal } => {
+			Event::Modal { nonce, id, modal } => {
 				let pending = self
 					.interactions
 					.pending
 					.as_ref()
 					.or(self.interactions.completed.as_ref());
+				let correlation_id = id.or(Some(modal.id));
 				if !pending.is_some_and(|p| {
-					p.nonce == nonce
+					p.matches(nonce.as_deref(), correlation_id)
 						&& p.application == modal.application_id
 						&& Some(p.channel) == self.selected
 						&& Instant::now() < p.deadline
@@ -426,14 +470,17 @@ impl State {
 				self.interactions.modal = Some(*modal);
 				self.interactions.error = None;
 			}
-			Event::Success { nonce } => {
+			Event::Success { nonce, id } => {
 				if self
 					.interactions
 					.pending
 					.as_ref()
-					.is_some_and(|p| p.nonce == nonce)
+					.is_some_and(|p| p.matches(nonce.as_deref(), id))
 				{
-					let p = self.interactions.pending.take().unwrap();
+					let mut p = self.interactions.pending.take().unwrap();
+					if p.interaction_id.is_none() {
+						p.interaction_id = id;
+					}
 					if p.modal {
 						self.interactions.modal = None;
 						self.interactions.modal_channel = None;
@@ -442,15 +489,16 @@ impl State {
 					self.interactions.error = None;
 				}
 			}
-			Event::Failed { nonce } => self.interaction_failed(
-				&nonce,
+			Event::Failed { nonce, id } => self.interaction_failed(
+				nonce.as_deref(),
+				id,
 				"The application could not complete this interaction",
 			),
 			Event::Submitted {
 				nonce,
 				result: Err(failure),
 			} => {
-				self.interaction_failed(&nonce, failure.label());
+				self.interaction_failed(Some(&nonce), None, failure.label());
 				if failure.ends_session() {
 					self.fail(failure);
 				}
@@ -469,12 +517,12 @@ impl State {
 		self.revision = self.revision.wrapping_add(1);
 		Ok(())
 	}
-	fn interaction_failed(&mut self, nonce: &str, error: &'static str) {
+	fn interaction_failed(&mut self, nonce: Option<&str>, id: Option<Id>, error: &'static str) {
 		if self
 			.interactions
 			.pending
 			.as_ref()
-			.is_some_and(|p| p.nonce == nonce)
+			.is_some_and(|p| p.matches(nonce, id))
 		{
 			self.interactions.pending = None;
 			self.interactions.error = Some(error);
@@ -533,5 +581,118 @@ impl State {
 			}
 			_ => false,
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use model::{AccountKind, Channel, User};
+
+	fn ready_state() -> State {
+		State {
+			auth: AuthState::Authenticated,
+			gateway_connected: true,
+			freshness: Freshness::Fresh,
+			selected: Some(Id(2)),
+			channels: vec![Channel {
+				user_limit: None,
+				slowmode: 0,
+				topic: None,
+				owner_id: None,
+				nsfw: false,
+				id: Id(2),
+				guild: None,
+				name: "DM".into(),
+				kind: 1,
+				recipients: vec![User {
+					id: Id(3),
+					name: "App".into(),
+					kind: AccountKind::Bot,
+					webhook: false,
+					avatar: None,
+					discriminator: 0,
+					primary_guild: None,
+					cosmetics: None,
+				}],
+				icon: None,
+				last_message: None,
+				parent_id: None,
+				position: 0,
+				member_list_id: None,
+				tags: None,
+				message_count: None,
+			}],
+			..State::default()
+		}
+	}
+
+	#[test]
+	fn interaction_events_correlate_via_interaction_id_when_nonce_is_absent() {
+		let mut state = ready_state();
+		let (_, nonce, _, _) = state.begin_pending_interaction(Id(3), None, false).unwrap();
+		assert!(state.interactions.busy());
+		state
+			.apply_interaction(Event::Created {
+				nonce: nonce.clone(),
+				id: Id(777),
+			})
+			.unwrap();
+		assert_eq!(
+			state.interactions.pending.as_ref().unwrap().interaction_id,
+			Some(Id(777))
+		);
+
+		// INTERACTION_SUCCESS without nonce correlates via interaction_id.
+		state
+			.apply_interaction(Event::Success {
+				nonce: None,
+				id: Some(Id(777)),
+			})
+			.unwrap();
+		assert!(!state.interactions.busy());
+		assert!(state.interactions.error.is_none());
+
+		// INTERACTION_MODAL_CREATE without nonce following Success correlates via interaction_id.
+		state
+			.apply_interaction(Event::Modal {
+				nonce: None,
+				id: Some(Id(777)),
+				modal: Box::new(Modal {
+					id: Id(777),
+					application_id: Id(3),
+					custom_id: "confirm".into(),
+					title: "Confirm".into(),
+					components: Vec::new(),
+				}),
+			})
+			.unwrap();
+		assert!(state.interactions.modal.is_some());
+		state.dismiss_interaction_modal();
+
+		// INTERACTION_FAILURE without nonce correlates via interaction_id.
+		let (_, nonce2, _, _) = state.begin_pending_interaction(Id(3), None, false).unwrap();
+		state
+			.apply_interaction(Event::Created {
+				nonce: nonce2,
+				id: Id(888),
+			})
+			.unwrap();
+		// Mismatched interaction_id must not affect pending.
+		state
+			.apply_interaction(Event::Failed {
+				nonce: None,
+				id: Some(Id(999)),
+			})
+			.unwrap();
+		assert!(state.interactions.busy());
+		state
+			.apply_interaction(Event::Failed {
+				nonce: None,
+				id: Some(Id(888)),
+			})
+			.unwrap();
+		assert!(!state.interactions.busy());
+		assert!(state.interactions.error.is_some());
 	}
 }

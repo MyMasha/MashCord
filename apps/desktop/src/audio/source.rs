@@ -69,28 +69,54 @@ pub(super) fn source(
 		if request.expected == 0 {
 			return Err(INVALID);
 		}
-		Raw {
-			input: Input::Http {
-				client: wreq::Client::builder()
-					.no_proxy()
-					.redirect(wreq::redirect::Policy::none())
-					.timeout(Duration::from_secs(15))
-					.build()
-					.map_err(|_| "Audio download unavailable")?,
-				url: url.clone(),
-				gate,
-				wake,
-				runtime,
-				generation: request.generation,
-				cache: Arc::from([]),
-				cache_start: 0,
-				block: CHUNK,
-				ahead: None,
-			},
-			position: 0,
-			len: request.expected,
-			#[cfg(debug_assertions)]
-			bytes_read: 0,
+		if request.whole_file {
+			let client = wreq::Client::builder()
+				.no_proxy()
+				.redirect(wreq::redirect::Policy::none())
+				.timeout(Duration::from_secs(15))
+				.build()
+				.map_err(|_| "Audio download unavailable")?;
+			let bytes = runtime
+				.block_on(fetch_whole(
+					client,
+					url.clone(),
+					gate,
+					wake,
+					request.generation,
+					request.expected,
+				))
+				.map_err(|err| {
+					if err.kind() == io::ErrorKind::ConnectionAborted {
+						"Cancelled"
+					} else {
+						INVALID
+					}
+				})?;
+			Raw::memory(bytes)
+		} else {
+			Raw {
+				input: Input::Http {
+					client: wreq::Client::builder()
+						.no_proxy()
+						.redirect(wreq::redirect::Policy::none())
+						.timeout(Duration::from_secs(15))
+						.build()
+						.map_err(|_| "Audio download unavailable")?,
+					url: url.clone(),
+					gate,
+					wake,
+					runtime,
+					generation: request.generation,
+					cache: Arc::from([]),
+					cache_start: 0,
+					block: CHUNK,
+					ahead: None,
+				},
+				position: 0,
+				len: request.expected,
+				#[cfg(debug_assertions)]
+				bytes_read: 0,
+			}
 		}
 	} else {
 		#[cfg(not(feature = "demo"))]
@@ -115,8 +141,69 @@ pub(super) fn source(
 		})
 }
 
+async fn fetch_whole(
+	client: wreq::Client,
+	url: url::Url,
+	gate: Arc<Gate>,
+	wake: Arc<Notify>,
+	generation: u64,
+	max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+	let cancelled = async {
+		while gate.current(generation) {
+			wake.notified().await;
+		}
+	};
+	let transfer = async {
+		let response =
+			client_core::fingerprint::discord_request(client.get(url.as_str()), url.as_str())
+				.header(wreq::header::ACCEPT_ENCODING, "identity")
+				.send()
+				.await
+				.map_err(|_| invalid())?;
+		if response.status() != wreq::StatusCode::OK {
+			return Err(invalid());
+		}
+		if response
+			.headers()
+			.get(wreq::header::CONTENT_ENCODING)
+			.is_some_and(|v| v != "identity")
+			|| response
+				.content_length()
+				.is_some_and(|size| size == 0 || size > max_bytes as u64)
+		{
+			return Err(invalid());
+		}
+		let mut bytes = Vec::new();
+		let mut stream = std::pin::pin!(response.bytes_stream());
+		while let Some(chunk) = futures_util::StreamExt::next(&mut stream)
+			.await
+			.transpose()
+			.map_err(|_| invalid())?
+		{
+			if !gate.current(generation) {
+				return Err(io::Error::new(
+					io::ErrorKind::ConnectionAborted,
+					"Cancelled",
+				));
+			}
+			if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
+				return Err(invalid());
+			}
+			bytes.extend_from_slice(&chunk);
+		}
+		if bytes.is_empty() {
+			return Err(invalid());
+		}
+		Ok(bytes)
+	};
+	tokio::select! { biased;
+		_ = cancelled => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Cancelled")),
+		result = transfer => result,
+	}
+}
+
 enum Input {
-	#[cfg(any(test, feature = "demo"))]
 	Memory(Vec<u8>),
 	Http {
 		client: wreq::Client,
@@ -243,7 +330,6 @@ fn invalid() -> io::Error {
 	io::Error::new(io::ErrorKind::InvalidData, INVALID)
 }
 impl Raw {
-	#[cfg(any(test, feature = "demo"))]
 	fn memory(bytes: Vec<u8>) -> Self {
 		Self {
 			len: bytes.len(),
@@ -268,7 +354,6 @@ impl Read for Raw {
 			return Ok(0);
 		}
 		match &mut self.input {
-			#[cfg(any(test, feature = "demo"))]
 			Input::Memory(bytes) => {
 				output[..count].copy_from_slice(&bytes[self.position..self.position + count])
 			}
@@ -979,6 +1064,7 @@ fn check_remote(len: usize) {
 		expected,
 		#[cfg(feature = "demo")]
 		voice_message: false,
+		whole_file: false,
 	};
 	let mut remote = self::source(
 		&request,

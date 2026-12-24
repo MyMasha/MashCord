@@ -92,6 +92,29 @@ pub fn snapshot(bytes: &[u8], guild: Id, features: Vec<String>) -> Result<Snapsh
 	}
 	Ok(value)
 }
+
+/// Decodes `GET /channels/{channel}/invites`, verifying every invite belongs to `(guild, channel)`.
+pub fn channel_invites(bytes: &[u8], guild: Id, channel: Id) -> Result<Vec<Invite>, DecodeError> {
+	if bytes.len() > MAX_WIRE || guild.0 == 0 || channel.0 == 0 {
+		return Err(DecodeError);
+	}
+	let invites: List<WireInvite, 1000> = crate::decode(bytes)?;
+	let mut items = Vec::with_capacity(invites.0.len());
+	let mut seen = std::collections::BTreeSet::new();
+	let mut total_bytes = 0usize;
+	for wire in invites.0 {
+		let invite = wire.checked(guild)?;
+		if invite.channel.is_some_and(|id| id != channel) || !seen.insert(invite.code.clone()) {
+			return Err(DecodeError);
+		}
+		total_bytes = total_bytes.saturating_add(invite.bytes());
+		if total_bytes > m::MAX_BYTES {
+			return Err(DecodeError);
+		}
+		items.push(invite);
+	}
+	Ok(items)
+}
 pub fn revoked(bytes: &[u8], guild: Id, code: &str) -> Result<(), DecodeError> {
 	if bytes.len() > 64 * 1024 {
 		return Err(DecodeError);
@@ -183,6 +206,22 @@ mod tests {
 			let body =
 				pause_body(vec!["FUTURE_FLAG".into(), "INVITES_DISABLED".into()], false).unwrap();
 			assert_eq!(body["features"], serde_json::json!(["FUTURE_FLAG"]));
+		}
+		{
+			let body = br#"[{"code":"ch_inv1","guild":{"id":"2"},"channel":{"id":"3","name":"general"},"uses":2,"max_uses":10}]"#;
+			let list = channel_invites(body, Id(2), Id(3)).unwrap();
+			assert_eq!(list.len(), 1);
+			assert_eq!(list[0].code, "ch_inv1");
+			assert!(channel_invites(body, Id(2), Id(99)).is_err());
+			assert!(channel_invites(body, Id(99), Id(3)).is_err());
+			assert!(
+				channel_invites(
+					br#"[{"code":"dup","guild":{"id":"2"},"channel":{"id":"3"}},{"code":"dup","guild":{"id":"2"},"channel":{"id":"3"}}]"#,
+					Id(2),
+					Id(3)
+				)
+				.is_err()
+			);
 		}
 	}
 }

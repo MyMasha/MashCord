@@ -8,9 +8,11 @@ pub const MAX_PROFILE_PRONOUNS_CHARS: usize = 40;
 pub const MAX_PROFILE_EDIT_BYTES: usize = 4096;
 /// Largest PNG data URI accepted for a new profile picture (256 KiB of PNG, base64 encoded).
 pub const MAX_PROFILE_AVATAR_URI: usize = crate::server_settings::MAX_ICON_DATA_URI;
+/// Largest image data URI accepted for a profile banner (1 MiB image, base64 encoded).
+pub const MAX_PROFILE_BANNER_URI: usize = 24 + 4 * (1024_usize * 1024).div_ceil(3);
 
 /// Only explicitly changed fields are sent. Nested `None` clears a nullable field.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProfileEdit {
 	pub global_name: Option<Option<String>>,
 	pub bio: Option<String>,
@@ -18,6 +20,10 @@ pub struct ProfileEdit {
 	pub accent_color: Option<Option<u32>>,
 	/// New picture as a PNG data URI; nested `None` removes the current picture.
 	pub avatar: Option<Option<String>>,
+	/// New profile banner as an image data URI; nested `None` removes the current banner.
+	pub banner: Option<Option<String>>,
+	/// Two profile theme colors `[top, bottom]`; nested `None` clears custom theme colors.
+	pub theme_colors: Option<Option<[u32; 2]>>,
 }
 impl ProfileEdit {
 	fn text_bytes(&self) -> usize {
@@ -27,38 +33,101 @@ impl ProfileEdit {
 			+ bytes(&self.pronouns)
 	}
 	pub fn bytes(&self) -> usize {
-		self.text_bytes() + self.avatar.as_ref().map_or(0, bytes)
+		self.text_bytes()
+			+ self.avatar.as_ref().map_or(0, bytes)
+			+ self.banner.as_ref().map_or(0, bytes)
 	}
 	pub fn valid(&self) -> bool {
-		fn text(value: &str, max: usize, multiline: bool) -> bool {
-			value.len() <= max * 4
-				&& value.chars().count() <= max
-				&& value
-					.chars()
-					.all(|c| !c.is_control() || (multiline && matches!(c, '\n' | '\r' | '\t')))
-		}
 		self.text_bytes() <= MAX_PROFILE_EDIT_BYTES
 			&& self
 				.avatar
 				.as_ref()
 				.is_none_or(|avatar| avatar.as_deref().is_none_or(valid_avatar_uri))
+			&& self
+				.banner
+				.as_ref()
+				.is_none_or(|banner| banner.as_deref().is_none_or(valid_banner_uri))
 			&& self.global_name.as_ref().is_none_or(|name| {
 				name.as_ref().is_none_or(|name| {
-					!name.trim().is_empty() && text(name, MAX_PROFILE_NAME_CHARS, false)
+					!name.trim().is_empty()
+						&& valid_profile_text(name, MAX_PROFILE_NAME_CHARS, false)
 				})
 			}) && self
 			.bio
 			.as_ref()
-			.is_none_or(|bio| text(bio, MAX_PROFILE_BIO_CHARS, true))
+			.is_none_or(|bio| valid_profile_text(bio, MAX_PROFILE_BIO_CHARS, true))
+			&& self.pronouns.as_ref().is_none_or(|pronouns| {
+				valid_profile_text(pronouns, MAX_PROFILE_PRONOUNS_CHARS, false)
+			}) && self
+			.accent_color
+			.flatten()
+			.is_none_or(|color| color <= 0xff_ffff)
 			&& self
-				.pronouns
-				.as_ref()
-				.is_none_or(|pronouns| text(pronouns, MAX_PROFILE_PRONOUNS_CHARS, false))
-			&& self
-				.accent_color
+				.theme_colors
 				.flatten()
-				.is_none_or(|color| color <= 0xff_ffff)
+				.is_none_or(|colors| colors.iter().all(|c| *c <= 0xff_ffff))
 	}
+}
+
+/// Only explicitly changed per-server profile fields are sent to `PATCH /guilds/{guild}/members/@me`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuildMemberProfileEdit {
+	pub nick: Option<Option<String>>,
+	pub bio: Option<String>,
+	pub pronouns: Option<String>,
+	/// Server-specific avatar as a PNG data URI; nested `None` clears the override.
+	pub avatar: Option<Option<String>>,
+	/// Server-specific banner as an image data URI; nested `None` clears the override.
+	pub banner: Option<Option<String>>,
+	/// Server-specific two-tone profile theme colors `[top, bottom]`; nested `None` clears them.
+	pub theme_colors: Option<Option<[u32; 2]>>,
+}
+impl GuildMemberProfileEdit {
+	fn text_bytes(&self) -> usize {
+		size_of::<Self>()
+			+ self.nick.as_ref().map_or(0, bytes)
+			+ bytes(&self.bio)
+			+ bytes(&self.pronouns)
+	}
+	pub fn bytes(&self) -> usize {
+		self.text_bytes()
+			+ self.avatar.as_ref().map_or(0, bytes)
+			+ self.banner.as_ref().map_or(0, bytes)
+	}
+	pub fn valid(&self) -> bool {
+		self.text_bytes() <= MAX_PROFILE_EDIT_BYTES
+			&& self
+				.avatar
+				.as_ref()
+				.is_none_or(|avatar| avatar.as_deref().is_none_or(valid_avatar_uri))
+			&& self
+				.banner
+				.as_ref()
+				.is_none_or(|banner| banner.as_deref().is_none_or(valid_banner_uri))
+			&& self.nick.as_ref().is_none_or(|nick| {
+				nick.as_ref().is_none_or(|nick| {
+					!nick.trim().is_empty()
+						&& valid_profile_text(nick, MAX_PROFILE_NAME_CHARS, false)
+				})
+			}) && self
+			.bio
+			.as_ref()
+			.is_none_or(|bio| valid_profile_text(bio, MAX_PROFILE_BIO_CHARS, true))
+			&& self.pronouns.as_ref().is_none_or(|pronouns| {
+				valid_profile_text(pronouns, MAX_PROFILE_PRONOUNS_CHARS, false)
+			}) && self
+			.theme_colors
+			.flatten()
+			.is_none_or(|colors| colors.iter().all(|c| *c <= 0xff_ffff))
+	}
+}
+
+fn valid_profile_text(value: &str, max: usize, multiline: bool) -> bool {
+	value.len() <= max * 4
+		&& value.chars().count() <= max
+		&& value
+			.chars()
+			.all(|c| !c.is_control() || (multiline && matches!(c, '\n' | '\r' | '\t')))
 }
 
 /// PNG data URI small enough to send as a profile picture.
@@ -74,6 +143,25 @@ pub fn valid_avatar_uri(uri: &str) -> bool {
 			})
 }
 
+/// Bounded image data URI (`png`, `jpeg`, `webp`, or `gif`) for profile banners.
+pub fn valid_banner_uri(uri: &str) -> bool {
+	uri.len() <= MAX_PROFILE_BANNER_URI
+		&& [
+			"data:image/png;base64,",
+			"data:image/jpeg;base64,",
+			"data:image/webp;base64,",
+			"data:image/gif;base64,",
+		]
+		.into_iter()
+		.find_map(|prefix| uri.strip_prefix(prefix))
+		.is_some_and(|data| {
+			!data.is_empty()
+				&& data
+					.bytes()
+					.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+		})
+}
+
 #[cfg(test)]
 mod edit_tests {
 	use super::*;
@@ -85,7 +173,16 @@ mod edit_tests {
 			pronouns: Some("🦀".repeat(MAX_PROFILE_PRONOUNS_CHARS)),
 			accent_color: Some(Some(0xff_ffff)),
 			avatar: Some(Some("data:image/png;base64,iVBORw0KGgo=".into())),
+			banner: Some(Some("data:image/webp;base64,UklGRg==".into())),
+			theme_colors: Some(Some([0x112233, 0x445566])),
 		};
+		assert!(edit.valid());
+		edit.theme_colors = Some(Some([0x100_0000, 0]));
+		assert!(!edit.valid());
+		edit.theme_colors = Some(None);
+		edit.banner = Some(Some("data:image/svg+xml;base64,PHN2Zz4=".into()));
+		assert!(!edit.valid());
+		edit.banner = Some(None);
 		assert!(edit.valid());
 		edit.avatar = Some(Some("data:image/jpeg;base64,/9j/".into()));
 		assert!(!edit.valid());
@@ -298,6 +395,8 @@ pub struct GuildProfile {
 	pub bio: String,
 	pub pronouns: String,
 	pub joined_at: Option<String>,
+	/// Server-specific two-tone profile theme colors `[top, bottom]`.
+	pub theme_colors: Option<[u32; 2]>,
 }
 fn bytes(value: &Option<String>) -> usize {
 	value.as_ref().map_or(0, String::capacity)
@@ -447,6 +546,8 @@ impl UserProfile {
 				&& g.bio.len() <= 4096
 				&& g.pronouns.len() <= 256
 				&& g.joined_at.as_ref().is_none_or(|s| s.len() <= 64)
+				&& g.theme_colors
+					.is_none_or(|colors| colors.iter().all(|c| *c <= 0xff_ffff))
 				&& [&g.avatar, &g.banner]
 					.into_iter()
 					.all(|h| h.as_deref().is_none_or(valid_avatar_hash))

@@ -94,6 +94,63 @@ pub(crate) fn show(
 			paste = true;
 			refocus(ui);
 		}
+		if item(ui, Icon::Paste, "text-menu-paste-plain", paste_enabled) {
+			paste = true;
+			refocus(ui);
+		}
+		ui.separator();
+		if item(ui, Icon::ArrowLeft, "text-menu-undo", true) {
+			ctx.input_mut(|input| {
+				input.events.push(egui::Event::Key {
+					key: egui::Key::Z,
+					physical_key: Some(egui::Key::Z),
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::COMMAND,
+				});
+			});
+			refocus(ui);
+		}
+		if item(ui, Icon::ArrowRight, "text-menu-redo", true) {
+			ctx.input_mut(|input| {
+				input.events.push(egui::Event::Key {
+					key: egui::Key::Y,
+					physical_key: Some(egui::Key::Y),
+					pressed: true,
+					repeat: false,
+					modifiers: egui::Modifiers::COMMAND,
+				});
+			});
+			refocus(ui);
+		}
+		if let Some(range) = selected.clone() {
+			ui.menu_button(crate::i18n::translate("text-menu-format"), |ui| {
+				for (label_key, prefix, suffix) in [
+					("text-menu-format-bold", "**", "**"),
+					("text-menu-format-italic", "*", "*"),
+					("text-menu-format-underline", "__", "__"),
+					("text-menu-format-strikethrough", "~~", "~~"),
+					("text-menu-format-code", "`", "`"),
+					("text-menu-format-spoiler", "||", "||"),
+					("text-menu-format-quote", "> ", ""),
+				] {
+					if ui.button(crate::i18n::translate(label_key)).clicked() {
+						let wrapped = format!("{prefix}{}{suffix}", &text[range.clone()]);
+						let start = text[..range.start].chars().count();
+						let end = start + wrapped.chars().count();
+						text.replace_range(range.clone(), &wrapped);
+						changed = true;
+						state.cursor.set_char_range(Some(CCursorRange::two(
+							CCursor::new(start),
+							CCursor::new(end),
+						)));
+						state.clone().store(&ctx, id);
+						refocus(ui);
+						break;
+					}
+				}
+			});
+		}
 		ui.separator();
 		if item(
 			ui,

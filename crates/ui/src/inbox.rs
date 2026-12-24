@@ -56,6 +56,7 @@ pub struct UnreadEntry {
 	pub guild_id: Option<Id>,
 	pub channel_name: String,
 	pub guild_name: Option<String>,
+	pub preview: Option<String>,
 	pub mention_count: u32,
 	pub unread_count: u32,
 	pub activity: Id,
@@ -125,11 +126,24 @@ pub fn collect_unreads(state: &State) -> Vec<UnreadEntry> {
 			.guild
 			.and_then(|gid| state.guild(gid))
 			.map(|g| g.name.clone());
+		let preview = state
+			.loaded_messages()
+			.filter(|m| m.channel == channel.id)
+			.max_by_key(|m| m.id)
+			.map(|m| {
+				let mut text = crate::i18n::message_text(m).into_owned();
+				if text.trim().is_empty() && !m.attachments.is_empty() {
+					text = format!("[{} attachment(s)]", m.attachments.len());
+				}
+				sanitize_utf8_in_place(&mut text, model::bookmarks::MAX_EXCERPT_BYTES);
+				format!("{}: {text}", state.message_author_name(m))
+			});
 		entries.push(UnreadEntry {
 			channel_id: channel.id,
 			guild_id: channel.guild,
 			channel_name: state.conversation_name(channel).to_owned(),
 			guild_name,
+			preview,
 			mention_count,
 			unread_count,
 			activity: state.channel_activity(channel),
@@ -146,8 +160,21 @@ pub fn collect_unreads(state: &State) -> Vec<UnreadEntry> {
 	entries
 }
 
-/// Collects loaded messages mentioning the current account (`mentions` contains `me.id` or `mention_everyone`).
+/// Collects mentions from the server inbox (`GET /users/@me/mentions`) when loaded,
+/// falling back to locally loaded messages when offline/demo before first fetch.
 pub fn collect_mentions(state: &State) -> Vec<MentionEntry> {
+	let inbox = state.mentions_state();
+	if inbox.fetched && !inbox.messages.is_empty() {
+		return inbox
+			.messages
+			.iter()
+			.take(MAX_MENTION_ITEMS)
+			.map(|message| format_mention_entry(state, message))
+			.collect();
+	}
+	if inbox.fetched {
+		return Vec::new();
+	}
 	let Some(me_id) = state.user.as_ref().map(|u| u.id) else {
 		return Vec::new();
 	};
@@ -158,39 +185,43 @@ pub fn collect_mentions(state: &State) -> Vec<MentionEntry> {
 		if !hits_me || !seen.insert(message.id) {
 			continue;
 		}
-		let channel = state.channel(message.channel);
-		let guild_id = channel.and_then(|c| c.guild);
-		let channel_label = match channel {
-			Some(c) if c.guild.is_some() => {
-				let guild_name = guild_id
-					.and_then(|gid| state.guild(gid))
-					.map(|g| g.name.as_str());
-				match guild_name {
-					Some(gname) => format!("#{} · {gname}", state.conversation_name(c)),
-					None => format!("#{}", state.conversation_name(c)),
-				}
-			}
-			Some(c) => format!("DM · {}", state.conversation_name(c)),
-			None => format!("#{}", message.channel),
-		};
-		let mut excerpt = crate::i18n::message_text(message).into_owned();
-		if excerpt.trim().is_empty() && !message.attachments.is_empty() {
-			excerpt = format!("[{} attachment(s)]", message.attachments.len());
-		}
-		sanitize_utf8_in_place(&mut excerpt, model::bookmarks::MAX_EXCERPT_BYTES);
-		mentions.push(MentionEntry {
-			message_id: message.id,
-			channel_id: message.channel,
-			guild_id,
-			author_name: state.message_author_name(message).to_owned(),
-			channel_label,
-			excerpt,
-			everyone: message.mention_everyone,
-		});
+		mentions.push(format_mention_entry(state, message));
 	}
 	mentions.sort_unstable_by_key(|a| std::cmp::Reverse(a.message_id));
 	mentions.truncate(MAX_MENTION_ITEMS);
 	mentions
+}
+
+fn format_mention_entry(state: &State, message: &model::Message) -> MentionEntry {
+	let channel = state.channel(message.channel);
+	let guild_id = channel.and_then(|c| c.guild);
+	let channel_label = match channel {
+		Some(c) if c.guild.is_some() => {
+			let guild_name = guild_id
+				.and_then(|gid| state.guild(gid))
+				.map(|g| g.name.as_str());
+			match guild_name {
+				Some(gname) => format!("#{} · {gname}", state.conversation_name(c)),
+				None => format!("#{}", state.conversation_name(c)),
+			}
+		}
+		Some(c) => format!("DM · {}", state.conversation_name(c)),
+		None => format!("#{}", message.channel),
+	};
+	let mut excerpt = crate::i18n::message_text(message).into_owned();
+	if excerpt.trim().is_empty() && !message.attachments.is_empty() {
+		excerpt = format!("[{} attachment(s)]", message.attachments.len());
+	}
+	sanitize_utf8_in_place(&mut excerpt, model::bookmarks::MAX_EXCERPT_BYTES);
+	MentionEntry {
+		message_id: message.id,
+		channel_id: message.channel,
+		guild_id,
+		author_name: state.message_author_name(message).to_owned(),
+		channel_label,
+		excerpt,
+		everyone: message.mention_everyone,
+	}
 }
 
 /// Navigates `state` to a specific message (or channel fallback) and records emitted commands.
@@ -219,11 +250,14 @@ pub fn jump_to_message(
 }
 
 /// Interactive state for the Global Inbox popout and account-scoped local bookmarks.
-#[derive(Default)]
 pub struct InboxPopout {
 	pub open: bool,
 	pub tab: InboxTab,
 	pub saved_query: String,
+	mention_this_server: bool,
+	mention_everyone: bool,
+	mention_roles: bool,
+	mention_query_dirty: bool,
 	bookmarks: Vec<MessageBookmark>,
 	bookmarked_ids: BTreeSet<Id>,
 	bookmarks_revision: u64,
@@ -231,6 +265,27 @@ pub struct InboxPopout {
 	pending_mutations: Vec<BookmarkMutation>,
 	unreads_cache: Option<(u64, u64, Vec<UnreadEntry>)>,
 	mentions_cache: Option<(u64, u64, Vec<MentionEntry>)>,
+}
+
+impl Default for InboxPopout {
+	fn default() -> Self {
+		Self {
+			open: false,
+			tab: InboxTab::default(),
+			saved_query: String::new(),
+			mention_this_server: false,
+			mention_everyone: true,
+			mention_roles: true,
+			mention_query_dirty: true,
+			bookmarks: Vec::new(),
+			bookmarked_ids: BTreeSet::new(),
+			bookmarks_revision: 0,
+			editing_note: None,
+			pending_mutations: Vec::new(),
+			unreads_cache: None,
+			mentions_cache: None,
+		}
+	}
 }
 
 impl InboxPopout {
@@ -449,9 +504,25 @@ impl InboxPopout {
 		let mut navigation = None;
 		let mut mark_read_channel: Option<Id> = None;
 		let mut mark_all_read = false;
+		let mut dismiss_mention_id: Option<Id> = None;
+		let mut load_more_mentions = false;
+		let mut refresh_mentions = false;
 		let mut remove_bookmark_id: Option<Id> = None;
 		let mut save_note: Option<(Id, String)> = None;
 		let mut close_requested = false;
+		let active_guild = state
+			.selected
+			.and_then(|id| state.channel(id))
+			.and_then(|c| c.guild);
+		let mentions_loading = state.mentions_state().loading;
+		let mentions_more = state.mentions_state().more;
+		let mentions_fetched = state.mentions_state().fetched;
+		let mentions_error = state.mentions_state().error;
+		let dismissing_ids: BTreeSet<Id> = mentions
+			.iter()
+			.filter(|m| state.mentions_state().dismissing(m.message_id))
+			.map(|m| m.message_id)
+			.collect();
 
 		let area = egui::Area::new(egui::Id::unique("inbox-popout"))
 			.kind(egui::UiKind::Popup)
@@ -633,34 +704,130 @@ impl InboxPopout {
 										}
 									}
 									InboxTab::Mentions => {
-										ui.label(
-											RichText::new(
-												"Loaded messages mentioning you across active channels",
-											)
-											.size(12.0)
-											.color(colors.muted),
-										);
-										ui.add_space(8.0);
-										if mentions.is_empty() {
+										ui.horizontal_wrapped(|ui| {
+											ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+											if active_guild.is_some()
+												&& ui
+													.selectable_label(
+														self.mention_this_server,
+														crate::i18n::translate(
+															"inbox-mentions-this-server",
+														),
+													)
+													.clicked()
+											{
+												self.mention_this_server =
+													!self.mention_this_server;
+												self.mention_query_dirty = true;
+											}
+											if ui
+												.selectable_label(
+													self.mention_everyone,
+													crate::i18n::translate(
+														"inbox-mentions-include-everyone",
+													),
+												)
+												.clicked()
+											{
+												self.mention_everyone = !self.mention_everyone;
+												self.mention_query_dirty = true;
+											}
+											if ui
+												.selectable_label(
+													self.mention_roles,
+													crate::i18n::translate(
+														"inbox-mentions-include-roles",
+													),
+												)
+												.clicked()
+											{
+												self.mention_roles = !self.mention_roles;
+												self.mention_query_dirty = true;
+											}
+											if ui
+												.add_enabled(
+													!mentions_loading,
+													egui::Button::new(
+														RichText::new(crate::i18n::translate(
+															"inbox-mentions-refresh",
+														))
+														.size(11.5),
+													)
+													.fill(colors.raised)
+													.corner_radius(5),
+												)
+												.clicked()
+											{
+												refresh_mentions = true;
+											}
+										});
+										ui.add_space(6.0);
+										if let Some(err) = mentions_error {
+											ui.label(
+												RichText::new(err).size(11.5).color(colors.danger),
+											);
+											ui.add_space(4.0);
+										}
+										if mentions_loading && mentions.is_empty() {
+											ui.label(
+												RichText::new(crate::i18n::translate(
+													"inbox-mentions-loading",
+												))
+												.size(12.5)
+												.color(colors.muted),
+											);
+										} else if mentions.is_empty() {
 											Self::empty_state(
 												ui,
 												icons::Icon::Bell,
-												"No recent mentions loaded",
-												"Messages mentioning you or @everyone in loaded channels appear here.",
+												&crate::i18n::translate("inbox-mentions-empty"),
+												&crate::i18n::translate(
+													"inbox-mentions-empty-hint",
+												),
 											);
 										} else {
 											egui::ScrollArea::vertical()
 												.id_salt("inbox-mentions-scroll")
-												.max_height((max_height - 140.0).max(120.0))
+												.max_height((max_height - 170.0).max(120.0))
 												.auto_shrink([false, true])
 												.show(ui, |ui| {
 													ui.spacing_mut().item_spacing.y = 8.0;
 													for entry in mentions {
+														let is_dismissing = dismissing_ids
+															.contains(&entry.message_id);
 														Self::mention_card(
 															ui,
 															entry,
+															mentions_fetched,
+															is_dismissing,
 															&mut navigation,
+															&mut dismiss_mention_id,
 														);
+													}
+													if mentions_more {
+														ui.add_space(4.0);
+														if ui
+															.add_enabled(
+																!mentions_loading,
+																egui::Button::new(
+																	RichText::new(
+																		crate::i18n::translate(
+																			if mentions_loading {
+																				"inbox-mentions-loading"
+																			} else {
+																				"inbox-mentions-load-more"
+																			},
+																		),
+																	)
+																	.size(12.0),
+																)
+																.fill(colors.raised)
+																.corner_radius(6),
+															)
+															.clicked()
+														{
+															load_more_mentions = true;
+														}
 													}
 												});
 										}
@@ -753,6 +920,31 @@ impl InboxPopout {
 					});
 			});
 
+		if self.tab == InboxTab::Mentions
+			&& (refresh_mentions
+				|| (self.mention_query_dirty && !mentions_loading)
+				|| (!mentions_fetched && !mentions_loading && !state.demo))
+		{
+			self.mention_query_dirty = false;
+			let query = client_core::mentions_inbox::Query {
+				guild_id: self.mention_this_server.then_some(active_guild).flatten(),
+				roles: self.mention_roles,
+				everyone: self.mention_everyone,
+				before: None,
+				limit: client_core::mentions_inbox::MAX_MENTIONS_PAGE as u8,
+			};
+			if let Some(command) = state.request_mentions(query) {
+				commands.push(command);
+			}
+		}
+		if load_more_mentions && let Some(command) = state.request_more_mentions() {
+			commands.push(command);
+		}
+		if let Some(message_id) = dismiss_mention_id
+			&& let Some(command) = state.dismiss_mention(message_id)
+		{
+			commands.push(command);
+		}
 		if let Some((message_id, note)) = save_note {
 			self.set_reminder_note(message_id, note);
 			self.editing_note = None;
@@ -906,6 +1098,13 @@ impl InboxPopout {
 							}
 						});
 					});
+					if let Some(preview) = &entry.preview {
+						ui.add_space(2.0);
+						ui.add(
+							egui::Label::new(RichText::new(preview).size(11.5).color(colors.muted))
+								.truncate(),
+						);
+					}
 				});
 		});
 	}
@@ -913,7 +1112,10 @@ impl InboxPopout {
 	fn mention_card(
 		ui: &mut egui::Ui,
 		entry: &MentionEntry,
+		can_dismiss: bool,
+		dismissing: bool,
 		navigation: &mut Option<InboxNavigation>,
+		dismiss_mention_id: &mut Option<Id>,
 	) {
 		let colors = design::palette(ui);
 		ui.push_id(("inbox-mention", entry.message_id), |ui| {
@@ -937,6 +1139,25 @@ impl InboxPopout {
 							colors.danger,
 						);
 						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+							ui.spacing_mut().item_spacing.x = 4.0;
+							if can_dismiss {
+								let dismiss_btn = ui.add_enabled(
+									!dismissing,
+									egui::Button::new(
+										RichText::new(crate::i18n::translate(
+											"inbox-mentions-dismiss",
+										))
+										.size(11.5)
+										.color(colors.muted),
+									)
+									.fill(colors.raised)
+									.corner_radius(5)
+									.min_size(egui::vec2(52.0, 24.0)),
+								);
+								if dismiss_btn.clicked() {
+									*dismiss_mention_id = Some(entry.message_id);
+								}
+							}
 							let jump_btn = ui.add(
 								egui::Button::new(
 									RichText::new("Jump").size(11.5).color(colors.text_strong),
@@ -1186,6 +1407,8 @@ mod tests {
 			message_count: None,
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			tags: None,
 		}
@@ -1201,9 +1424,11 @@ mod tests {
 	) -> Message {
 		Message {
 			poll: None,
+			tts: false,
 			sticker_items: Vec::new(),
 			flags: 0,
 			ephemeral: false,
+			loading: false,
 			components: Vec::new(),
 			application_id: None,
 			reactions: None,
@@ -1277,6 +1502,7 @@ mod tests {
 			session_dnd: None,
 			warnings: Default::default(),
 			threads: Vec::new(),
+			initial_status: None,
 		};
 		let prepared = startup.prepare().expect("valid startup");
 		state.apply(client_core::Envelope {

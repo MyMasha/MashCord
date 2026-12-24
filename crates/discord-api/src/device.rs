@@ -94,6 +94,28 @@ pub fn keep_in(file: PathBuf) {
 	state.file = Some(file);
 }
 
+/// Clears all in-memory and persisted Discord device cookies and the installation ID,
+/// removing `discord-device.json` from disk if present.
+pub fn clear() {
+	let device = store();
+	let Ok(_writing) = device.writing.lock() else {
+		return;
+	};
+	let file = {
+		let Ok(mut state) = device.state.lock() else {
+			return;
+		};
+		state.cookies.clear();
+		state.saved.clear();
+		state.file.clone()
+	};
+	client_core::fingerprint::clear_installation_id();
+	if let Some(file) = file {
+		let _ = std::fs::remove_file(file.with_extension("json.partial"));
+		let _ = std::fs::remove_file(&file);
+	}
+}
+
 /// Keeps the installation ID Discord issued and saves it with the device.
 pub(crate) fn set_installation(id: &str) {
 	if client_core::fingerprint::set_installation_id(id) {
@@ -497,6 +519,37 @@ mod tests {
 		set(&device, "/api", &["keep=1; Path=/; Max-Age=200000"]);
 		assert!(saved().cookies[0].expires.unwrap() > first + EXPIRY_SLACK);
 
+		std::fs::remove_dir_all(directory).unwrap();
+	}
+
+	#[test]
+	fn clear_removes_persisted_device_file_cookies_and_installation_id() {
+		let directory = std::env::temp_dir().join(format!(
+			"mashcord-device-clear-{}-{}",
+			std::process::id(),
+			unix_now()
+		));
+		std::fs::create_dir(&directory).unwrap();
+		let file = directory.join("discord-device.json");
+		let device = store();
+		let previous_file = device.state.lock().unwrap().file.clone();
+		keep_in(file.clone());
+		set_installation("synthetic-clear-install");
+		set(device, "/api", &["__cf_bm=stale; Path=/; Max-Age=3600"]);
+		assert!(file.exists());
+		assert_eq!(
+			client_core::fingerprint::installation_id().as_deref(),
+			Some("synthetic-clear-install")
+		);
+		assert!(!sent(device, "https://discord.com/api", Version::HTTP_2).is_empty());
+
+		clear();
+
+		assert!(!file.exists());
+		assert_eq!(client_core::fingerprint::installation_id(), None);
+		assert!(sent(device, "https://discord.com/api", Version::HTTP_2).is_empty());
+
+		device.state.lock().unwrap().file = previous_file;
 		std::fs::remove_dir_all(directory).unwrap();
 	}
 }

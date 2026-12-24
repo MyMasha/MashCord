@@ -5,6 +5,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const STREAMER_MODE_KEY: &str = "privacy-streamer-mode-active";
+const STREAMER_PREFS_KEY: &str = "privacy-streamer-mode-prefs";
+const CHAT_EXTRAS_KEY: &str = "chat-extras-prefs";
 
 /// Returns whether Streamer Mode should be active for the current frame's module config
 /// and screen-sharing state.
@@ -19,11 +21,73 @@ pub(crate) fn publish_streamer_mode(ctx: &egui::Context, active: bool) {
 	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(STREAMER_MODE_KEY), active));
 }
 
+/// Publishes granular Streamer Mode redaction preferences for this frame into `ctx`.
+pub(crate) fn publish_streamer_mode_prefs(
+	ctx: &egui::Context,
+	prefs: model::user_settings::StreamerModePreferences,
+) {
+	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(STREAMER_PREFS_KEY), prefs));
+}
+
 /// Fast per-frame read of whether Streamer Mode is currently active.
 pub fn is_streamer_mode_active(ctx: &egui::Context) -> bool {
 	ctx.data(|data| {
 		data.get_temp::<bool>(egui::Id::unique(STREAMER_MODE_KEY))
 			.unwrap_or(false)
+	})
+}
+
+/// Returns the published granular Streamer Mode preferences (defaults when unset).
+pub fn streamer_mode_prefs(ctx: &egui::Context) -> model::user_settings::StreamerModePreferences {
+	ctx.data(|data| {
+		data.get_temp::<model::user_settings::StreamerModePreferences>(egui::Id::unique(
+			STREAMER_PREFS_KEY,
+		))
+		.unwrap_or_default()
+	})
+}
+
+/// Whether Streamer Mode is active AND personal information should be hidden.
+pub fn streamer_hide_personal(ctx: &egui::Context) -> bool {
+	is_streamer_mode_active(ctx) && streamer_mode_prefs(ctx).streamer_hide_personal
+}
+
+/// Whether Streamer Mode is active AND invite links/codes should be masked.
+pub fn streamer_hide_invites(ctx: &egui::Context) -> bool {
+	is_streamer_mode_active(ctx) && streamer_mode_prefs(ctx).streamer_hide_invites
+}
+
+/// Whether Streamer Mode is active AND Discord links/content should be masked.
+pub fn streamer_hide_links(ctx: &egui::Context) -> bool {
+	is_streamer_mode_active(ctx) && streamer_mode_prefs(ctx).streamer_hide_links
+}
+
+/// Publishes the active Chat & Media display preferences for fast widget reads.
+pub(crate) fn publish_chat_extras(
+	ctx: &egui::Context,
+	prefs: model::user_settings::ChatExtrasPreferences,
+) {
+	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(CHAT_EXTRAS_KEY), prefs));
+}
+
+/// Returns the published Chat & Media display preferences (defaults when unset).
+pub fn chat_extras(ctx: &egui::Context) -> model::user_settings::ChatExtrasPreferences {
+	ctx.data(|data| {
+		data.get_temp::<model::user_settings::ChatExtrasPreferences>(egui::Id::unique(
+			CHAT_EXTRAS_KEY,
+		))
+		.unwrap_or_default()
+	})
+}
+
+/// Whether `url` points to a Discord domain (`discord.com`, `discordapp.com`, `discord.gg`).
+pub fn is_discord_url(url: &str) -> bool {
+	url::Url::parse(url).ok().is_some_and(|parsed| {
+		parsed.host_str().is_some_and(|host| {
+			host_matches(host, "discord.com")
+				|| host_matches(host, "discordapp.com")
+				|| host_matches(host, "discord.gg")
+		})
 	})
 }
 

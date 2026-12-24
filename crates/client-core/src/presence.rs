@@ -242,6 +242,15 @@ impl State {
 				},
 				|(_, bytes)| bytes,
 			);
+		let is_bootstrap = !shared
+			&& !self.presence_seeded
+			&& self
+				.ready_at
+				.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3));
+		if !shared {
+			self.presence_seeded = true;
+		}
+		let mut newly_online_friends: Vec<(Id, String, String)> = Vec::new();
 		for update in updates {
 			if !self.known_presence_user(update.user)
 				|| (shared && self.friend_presence_user(update.user))
@@ -273,8 +282,21 @@ impl State {
 			if index.is_some_and(|i| self.direct_presences[i] == resolved) {
 				continue;
 			}
-			membership_changed |=
-				index.is_some_and(|i| online(&self.direct_presences[i])) != online(&resolved);
+			let was_online = index.is_some_and(|i| online(&self.direct_presences[i]));
+			let now_online = online(&resolved);
+			membership_changed |= was_online != now_online;
+			if !shared
+				&& !is_bootstrap
+				&& !was_online
+				&& now_online
+				&& self.local_notifications.friend_notifications
+				&& self.friend_presence_user(update.user)
+				&& let Some(friend) = self.friend(update.user)
+			{
+				let name = self.user_display_name(friend).to_owned();
+				let avatar_key = friend.avatar_key();
+				newly_online_friends.push((update.user, name, avatar_key));
+			}
 			if let Some(index) = index {
 				retained_bytes -= self.direct_presences.remove(index).heap_bytes();
 			}
@@ -297,6 +319,20 @@ impl State {
 				self.shared_presence_users.insert(resolved.user);
 			}
 			self.direct_presences.push(resolved);
+		}
+		for (_, name, avatar_key) in newly_online_friends {
+			let shown = if name.is_empty() {
+				"A friend".to_owned()
+			} else {
+				name
+			};
+			self.push_local_alert(
+				crate::notifications::LocalAlertKind::FriendOnline,
+				None,
+				&format!("{shown} is now online"),
+				"Friend came online",
+				avatar_key,
+			);
 		}
 		if membership_changed {
 			self.direct_presence_epoch = self.direct_presence_epoch.wrapping_add(1);
@@ -528,6 +564,8 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(1),
 				guild: Some(Id(10)),

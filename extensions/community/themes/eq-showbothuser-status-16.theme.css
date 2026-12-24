@@ -1,0 +1,58 @@
+/**
+* @name ShowBothUser&Status
+* @author  krystalskullofficial
+* @version 6.0
+* @description Show both your status and username at the same time
+*/
+
+/*
+This is a custom variable that someone can use to give themself a custom 'discriminator' ~~ https://discord.fandom.com/wiki/Discriminator
+
+:root{
+  --Discriminator-ShowBoth: "#--!!Enter 4 custom numbers here!!--"
+}
+
+*/
+
+/* [mashcord-sync] begin inlined import: https://raw.githubusercontent.com/KrstlSkll69/vc-snippets/main/OtherStuff/ViewBoth.css */
+/**
+* @name ViewBoth@andStatus
+* @author krystalskullofficial, riddim_glitch
+* @description View both STATUS and USERNAME at the same time.
+* @version 7.0.0
+* @authorId 929208515883569182
+* @website https://krstlskll69.github.io/
+* @source https://github.com/KrstlSkll69/vc-snippets?tab=readme-ov-file#7th-showbothandstatus--this-snippet-shows-both-your-discord-username-and-status-at-the-same-time
+*/
+
+/*
+This is a custom variable that someone can use to give themself a custom 'discriminator' ~~ https://discord.fandom.com/wiki/Discriminator
+
+:root{
+  --Discriminator-ShowBoth: "#--!!Enter 4 custom numbers here!!--"
+}
+
+*/
+
+[class*=nameTag_] [class*=panelSubtextContainer_] [class*=hovered_]::before{
+  color: var(--text-muted);
+  content: "@";
+}
+
+[class*=nameTag_] [class*=panelSubtextContainer_] [class*=hovered_]::after{
+  color: var(--text-muted);
+  content: var(--Discriminator-ShowBoth);
+  font-family: var(--font-code);
+}
+
+
+.container_g6VwXp .hovered_Dq3ch1, .hoverRoll_Dq3ch1.forceHover_Dq3ch1:not(.disabled_Dq3ch1) .default_Dq3ch1{
+  opacity: 1!important;
+  transform: none;
+}
+
+[class*=hoverRoll] > [class*=default]{
+  margin-top: 15px;
+}
+
+/* [mashcord-sync] end inlined import: https://raw.githubusercontent.com/KrstlSkll69/vc-snippets/main/OtherStuff/ViewBoth.css */

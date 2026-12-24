@@ -78,6 +78,7 @@ impl DiscordApi {
 		let (profile, metadata) =
 			wire::encode_edit(edit, &latest).map_err(|_| Failure::Protocol)?;
 		let mut written = false;
+		let mut owner_confirmed = false;
 		for (suffix, body) in [("/profile", profile), ("", metadata)] {
 			if body.as_object().is_some_and(|object| object.is_empty()) {
 				continue;
@@ -104,12 +105,50 @@ impl DiscordApi {
 					}
 				})?;
 			written = true;
-			wire::confirm_guild(&bytes, guild).map_err(|_| Failure::Ambiguous)?;
+			if suffix.is_empty()
+				&& let Some(new_owner) = edit.owner_id
+			{
+				wire::confirm_guild_owner(&bytes, guild, new_owner)
+					.map_err(|_| Failure::Ambiguous)?;
+				owner_confirmed = true;
+			} else {
+				wire::confirm_guild(&bytes, guild).map_err(|_| Failure::Ambiguous)?;
+			}
 		}
-		let saved = self
-			.load_server_settings(guild)
-			.await
-			.map_err(reconcile_failure)?;
+		if let Some(level) = edit.mfa_level {
+			let bytes = self
+				.request_limited(
+					Method::POST,
+					&format!("/guilds/{guild}/mfa"),
+					Some(serde_json::json!({"level": level})),
+					4096,
+				)
+				.await
+				.map_err(|failure| {
+					if crate::ends_optional_session(failure) {
+						failure
+					} else if written {
+						Failure::ProtocolAt(
+							"Some settings may have saved; review the refreshed server before retrying",
+						)
+					} else {
+						write_failure(failure)
+					}
+				})?;
+			if wire::decode_mfa_level(&bytes).map_err(|_| Failure::Ambiguous)? != level {
+				return Err(Failure::Ambiguous);
+			}
+		}
+		let saved = match self.load_server_settings(guild).await {
+			Ok(saved) => saved,
+			Err(Failure::Forbidden) if owner_confirmed => {
+				// Ownership transfer may immediately revoke MANAGE_GUILD on the former owner.
+				let mut updated = latest;
+				edit.apply(&mut updated);
+				return Ok(updated);
+			}
+			Err(failure) => return Err(reconcile_failure(failure)),
+		};
 		if !matches_edit(edit, &saved) {
 			return Err(Failure::ProtocolAt(
 				"Server settings changed while saving; review the refreshed values",
@@ -126,9 +165,19 @@ fn matches_edit(edit: &Edit, saved: &Settings) -> bool {
 		Patch::Null => saved.icon.is_none(),
 		Patch::Value(_) => saved.icon.is_some(),
 	};
+	let banner_matches = match &edit.banner {
+		Patch::Absent => true,
+		Patch::Null => saved.banner.is_none(),
+		Patch::Value(_) => saved.banner.is_some(),
+	};
+	let splash_matches = match &edit.splash {
+		Patch::Absent => true,
+		Patch::Null => saved.splash.is_none(),
+		Patch::Value(_) => saved.splash.is_some(),
+	};
 	// Feature order is not meaningful; Edit::apply normalizes just the activity pair.
 	expected.features.clone_from(&saved.features);
-	icon_matches && expected == *saved
+	icon_matches && banner_matches && splash_matches && expected == *saved
 }
 
 #[cfg(test)]
@@ -228,6 +277,176 @@ mod tests {
 			assert_eq!(event.result.err(), Some(Failure::Ambiguous));
 			assert!(event.refreshed.is_some());
 			assert!(!api.stopped());
+		})
+		.await
+		.unwrap();
+	}
+
+	#[tokio::test]
+	async fn wave3a_banner_splash_locale_boost_bar_mfa_and_owner_transfer() {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_SETTINGS_TOKEN".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+
+			let base_guild = json!({
+				"id": "2",
+				"name": "Guild",
+				"owner_id": "10",
+				"description": null,
+				"icon": null,
+				"banner": null,
+				"splash": null,
+				"preferred_locale": "en-US",
+				"premium_progress_bar_enabled": false,
+				"mfa_level": 0,
+				"premium_tier": 2,
+				"premium_subscription_count": 7,
+				"default_message_notifications": 0,
+				"verification_level": 0,
+				"explicit_content_filter": 0,
+				"system_channel_id": null,
+				"system_channel_flags": 0,
+				"afk_channel_id": null,
+				"afk_timeout": 300,
+				"features": []
+			});
+			let mut updated_guild = base_guild.clone();
+			updated_guild["banner"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+			updated_guild["splash"] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+			updated_guild["preferred_locale"] = "fr".into();
+			updated_guild["premium_progress_bar_enabled"] = true.into();
+			updated_guild["mfa_level"] = 1.into();
+			let profile = json!({"id":"2","name":"Guild","description":null,"icon_hash":null,"tag":null,"traits":[],"brand_color_primary":null,"visibility":1,"game_application_ids":[]});
+
+			// 1x1 PNG minimal base64 URI accepted by valid_banner_uri + banner_data_uri.
+			let png_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+			let png_uri_expected = png_uri.to_owned();
+			let server = tokio::spawn(async move {
+				let read_req = async |listener: &TcpListener| {
+					let (mut stream, _) = listener.accept().await.unwrap();
+					let mut bytes = Vec::new();
+					let end = loop {
+						let mut chunk = [0; 4096];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+						if let Some(end) = bytes.windows(4).position(|p| p == b"\r\n\r\n") {
+							break end + 4;
+						}
+					};
+					let headers = std::str::from_utf8(&bytes[..end]).unwrap().to_owned();
+					let length = headers
+						.lines()
+						.find_map(|line| {
+							let (name, value) = line.split_once(':')?;
+							name.eq_ignore_ascii_case("content-length")
+								.then(|| value.trim().parse::<usize>().unwrap())
+						})
+						.unwrap_or(0);
+					while bytes.len() < end + length {
+						let mut chunk = [0; 4096];
+						let n = stream.read(&mut chunk).await.unwrap();
+						assert!(n > 0);
+						bytes.extend_from_slice(&chunk[..n]);
+					}
+					let body = bytes[end..end + length].to_vec();
+					(stream, headers, body)
+				};
+				let send_res = async |mut stream: tokio::net::TcpStream, status: u16, body: &str| {
+					let resp = format!(
+						"HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+						body.len()
+					);
+					stream.write_all(resp.as_bytes()).await.unwrap();
+				};
+
+				// Part A: banner + splash + preferred_locale + premium_progress_bar_enabled + mfa_level
+				let (s, h, _) = read_req(&listener).await;
+				assert!(h.starts_with("GET /guilds/2?with_counts=true HTTP/1.1"));
+				send_res(s, 200, &base_guild.to_string()).await;
+				let (s, h, _) = read_req(&listener).await;
+				assert!(h.starts_with("GET /guilds/2/profile HTTP/1.1"));
+				send_res(s, 200, &profile.to_string()).await;
+
+				let (s, h, b) = read_req(&listener).await;
+				assert!(h.starts_with("PATCH /guilds/2 HTTP/1.1"));
+				let patch_val: serde_json::Value = serde_json::from_slice(&b).unwrap();
+				assert_eq!(patch_val["banner"], png_uri_expected);
+				assert_eq!(patch_val["splash"], png_uri_expected);
+				assert_eq!(patch_val["preferred_locale"], "fr");
+				assert_eq!(patch_val["premium_progress_bar_enabled"], true);
+				send_res(s, 200, &updated_guild.to_string()).await;
+
+				let (s, h, b) = read_req(&listener).await;
+				assert!(h.starts_with("POST /guilds/2/mfa HTTP/1.1"));
+				assert_eq!(
+					serde_json::from_slice::<serde_json::Value>(&b).unwrap(),
+					json!({"level": 1})
+				);
+				send_res(s, 200, r#"{"level":1}"#).await;
+
+				let (s, h, _) = read_req(&listener).await;
+				assert!(h.starts_with("GET /guilds/2?with_counts=true HTTP/1.1"));
+				send_res(s, 200, &updated_guild.to_string()).await;
+				let (s, h, _) = read_req(&listener).await;
+				assert!(h.starts_with("GET /guilds/2/profile HTTP/1.1"));
+				send_res(s, 200, &profile.to_string()).await;
+
+				// Part B: Owner transfer PATCH /guilds/2 {"owner_id":"99"} -> post-reload 403 succeeds cleanly!
+				let (s, h, _) = read_req(&listener).await;
+				assert!(h.starts_with("GET /guilds/2?with_counts=true HTTP/1.1"));
+				send_res(s, 200, &updated_guild.to_string()).await;
+				let (s, h, _) = read_req(&listener).await;
+				assert!(h.starts_with("GET /guilds/2/profile HTTP/1.1"));
+				send_res(s, 200, &profile.to_string()).await;
+
+				let (s, h, b) = read_req(&listener).await;
+				assert!(h.starts_with("PATCH /guilds/2 HTTP/1.1"));
+				assert_eq!(
+					serde_json::from_slice::<serde_json::Value>(&b).unwrap(),
+					json!({"owner_id": "99"})
+				);
+				let mut transferred = updated_guild.clone();
+				transferred["owner_id"] = "99".into();
+				send_res(s, 200, &transferred.to_string()).await;
+
+				// Reload returns 403 because former owner lost MANAGE_GUILD.
+				let (s, h, _) = read_req(&listener).await;
+				assert!(h.starts_with("GET /guilds/2?with_counts=true HTTP/1.1"));
+				send_res(s, 403, r#"{"message":"Missing Permissions"}"#).await;
+			});
+
+			let edit = Edit {
+				banner: Patch::Value(png_uri.into()),
+				splash: Patch::Value(png_uri.into()),
+				preferred_locale: Some("fr".into()),
+				premium_progress_bar_enabled: Some(true),
+				mfa_level: Some(1),
+				..Default::default()
+			};
+			let event = api.server_settings(Id(2), 1, Some(Box::new(edit))).await;
+			let saved = event.result.expect("settings save should succeed");
+			assert_eq!(saved.banner.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+			assert_eq!(saved.splash.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+			assert_eq!(saved.preferred_locale, "fr");
+			assert!(saved.premium_progress_bar_enabled);
+			assert_eq!(saved.mfa_level, 1);
+
+			let transfer = Edit {
+				owner_id: Some(Id(99)),
+				..Default::default()
+			};
+			let event = api
+				.server_settings(Id(2), 2, Some(Box::new(transfer)))
+				.await;
+			let transferred = event.result.expect("owner transfer with 403 reload succeeds");
+			assert_eq!(transferred.owner_id, Some(Id(99)));
+
+			server.await.unwrap();
 		})
 		.await
 		.unwrap();

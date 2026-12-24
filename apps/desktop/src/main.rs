@@ -31,6 +31,7 @@ mod registered_games;
 mod round_corners;
 mod screen;
 mod sign_in;
+mod soundboard_audio;
 mod spotify;
 mod startup;
 mod toggle_setting;
@@ -39,6 +40,7 @@ mod updater;
 mod uploads;
 mod video;
 mod voice;
+mod voice_recorder;
 mod watch;
 use client_core::{
 	Command, Envelope, Event, State,
@@ -1037,15 +1039,22 @@ struct Desktop {
 	notifications: platform::notifications::Notifications,
 	notification_runtime: notification_runtime::Runtime,
 	uploads: uploads::Uploads,
+	voice_recorder: Option<voice_recorder::VoiceRecorder>,
+	soundboard_player: soundboard_audio::SoundboardPlayer,
 	interaction_files: interaction_uploads::Files,
 	group_icon: asset_pickers::IconPicker,
 	create_server_icon: asset_pickers::IconPicker,
 	profile_avatar: asset_pickers::IconPicker,
+	profile_banner: asset_pickers::BannerPicker,
+	last_native_rpc: Option<model::RichActivity>,
 	server_icon: asset_pickers::IconPicker,
+	server_banner: asset_pickers::BannerPicker,
+	server_splash: asset_pickers::BannerPicker,
 	role_icon: asset_pickers::IconPicker,
 	role_icon_scope: Option<(u64, model::Id, model::Id, u64)>,
 	emoji_upload: asset_pickers::EmojiUpload,
 	sticker_upload: asset_pickers::StickerUpload,
+	soundboard_upload: asset_pickers::SoundboardUpload,
 	clipboard: Option<clipboard::Paste>,
 	download_close_pending: bool,
 	window: Arc<winit::window::Window>,
@@ -1852,26 +1861,40 @@ fn demo_fetch(command: &Command) -> bool {
 				| channel_actions::Action::Load
 				| channel_actions::Action::PostLoad
 		),
+		Command::ChannelInvites { action, .. } => {
+			matches!(action, channel_actions::InviteAction::Load)
+		}
 		Command::ServerAdmin { action, .. } => !action.write(),
+		Command::ServerExtras { action, .. } => !action.is_write(),
+		Command::StageEvents { action, .. } => !action.is_write(),
 		Command::ServerSettings { edit, .. } => edit.is_none(),
 		Command::Onboarding { action, .. } => matches!(action, onboarding::Action::Load { .. }),
 		Command::GuildFolders(change) => change.is_none(),
 		Command::MessagingPermissions { change, .. } => change.is_none(),
+		Command::UserSettings { action, .. } => !action.is_write(),
 		Command::EditProfile { changes, .. } => changes.is_none(),
 		Command::GifFavorites { change, .. } => change.is_none(),
 		Command::UserAction { action, .. } => matches!(action, user_actions::Action::LoadNote(_)),
-		Command::Polls(request) => matches!(request.action, polls::Action::Read),
+		Command::Polls(request) => matches!(
+			request.action,
+			polls::Action::Read | polls::Action::Voters { .. }
+		),
 		Command::Reactions(command) => matches!(
 			command,
 			reactions::Command::Read { .. } | reactions::Command::Users { .. }
 		),
+		Command::Mentions(command) => {
+			matches!(command, client_core::mentions_inbox::Command::Load { .. })
+		}
 		Command::StickerPacks
 		| Command::Sticker(_)
 		| Command::ApplicationCommands { .. }
+		| Command::ApplicationCommandAutocomplete(_)
 		| Command::MemberSearch(_)
 		| Command::Invite { .. }
 		| Command::ForumSummaries { .. }
 		| Command::ForumPosts { .. }
+		| Command::ForumSearch { .. }
 		| Command::Archives { .. }
 		| Command::Pins { .. }
 		| Command::Search { .. }
@@ -2296,6 +2319,7 @@ impl Desktop {
 				messaging.apply_reading_preferences(&cc.egui_ctx, value);
 			}
 			if let Ok(config) = bundle.power_modules {
+				state.set_local_notification_config(local_notification_config(&config));
 				messaging.set_power_modules(config);
 			}
 			match bundle.custom_css {
@@ -3087,15 +3111,22 @@ impl Desktop {
 				)
 			},
 			uploads: uploads::Uploads::default(),
+			voice_recorder: None,
+			soundboard_player: soundboard_audio::SoundboardPlayer::default(),
 			interaction_files: Default::default(),
 			group_icon: asset_pickers::IconPicker::default(),
 			create_server_icon: asset_pickers::IconPicker::default(),
 			profile_avatar: asset_pickers::IconPicker::default(),
+			profile_banner: asset_pickers::BannerPicker::default(),
+			last_native_rpc: None,
 			server_icon: asset_pickers::IconPicker::default(),
+			server_banner: asset_pickers::BannerPicker::default(),
+			server_splash: asset_pickers::BannerPicker::default(),
 			role_icon: asset_pickers::IconPicker::default(),
 			role_icon_scope: None,
 			emoji_upload: asset_pickers::EmojiUpload::default(),
 			sticker_upload: asset_pickers::StickerUpload::default(),
+			soundboard_upload: asset_pickers::SoundboardUpload::default(),
 			clipboard: None,
 			download_close_pending: false,
 			window_blur: transparency_available
@@ -3813,11 +3844,36 @@ impl Desktop {
 		}
 		if let Some(config) = self.messaging.take_power_modules_changed() {
 			self.power_modules_changed_locally = true;
+			self.state
+				.set_local_notification_config(local_notification_config(&config));
 			let _ = self.queue_cache_for(
 				model::Id(0),
 				cache::Operation::SavePowerModules(Box::new(config)),
 			);
 		}
+	}
+	fn sync_local_notifications(&mut self) {
+		let cfg = self.messaging.power_modules();
+		let current = self.state.local_notification_config();
+		let kw_on = cfg.is_enabled(model::PowerModuleId::KeywordNotify);
+		let friend_on = cfg.is_enabled(model::PowerModuleId::FriendNotifications);
+		let stream_on = cfg.is_enabled(model::PowerModuleId::StreamNotifications);
+		let rel_on = cfg.is_enabled(model::PowerModuleId::RelationshipNotifier);
+		let patterns_match = if kw_on {
+			current.keyword_patterns == cfg.keyword_notify_patterns
+		} else {
+			current.keyword_patterns.is_empty()
+		};
+		if current.keyword_notify == kw_on
+			&& current.friend_notifications == friend_on
+			&& current.stream_notifications == stream_on
+			&& current.relationship_notifier == rel_on
+			&& patterns_match
+		{
+			return;
+		}
+		self.state
+			.set_local_notification_config(local_notification_config(cfg));
 	}
 	fn sync_message_logger(&mut self) {
 		let logger_on = self.state.user.is_some()
@@ -4325,15 +4381,39 @@ impl Desktop {
 			.toasts
 			.push(ui::design::Level::Info, "Custom status cleared");
 	}
+	fn native_custom_rpc_activity(cfg: &model::PowerModulesConfig) -> Option<model::RichActivity> {
+		if !cfg.is_enabled(model::PowerModuleId::CustomRpcNative) {
+			return None;
+		}
+		let name = cfg.custom_rpc_native.app_name.trim();
+		if name.is_empty() {
+			return None;
+		}
+		let details = cfg.custom_rpc_native.details.trim();
+		let state = cfg.custom_rpc_native.state.trim();
+		let activity = model::RichActivity {
+			kind: 0,
+			name: name.to_owned(),
+			details: (!details.is_empty()).then(|| details.to_owned()),
+			state: (!state.is_empty()).then(|| state.to_owned()),
+			image: None,
+			small_image: None,
+			started_at: None,
+			ends_at: None,
+		};
+		activity.valid().then_some(activity)
+	}
 	fn sync_game_activity(&mut self, ctx: &egui::Context) {
+		let native_rpc = Self::native_custom_rpc_activity(self.messaging.power_modules());
 		#[cfg(feature = "demo")]
 		if self.state.demo {
 			let previous_game = self.messaging.own_game.clone();
 			let previous_status = self.messaging.game_activity_status;
-			let activity = self
-				.messaging
-				.share_game_activity
-				.then(game_activity::demo_activity);
+			let activity = native_rpc.or_else(|| {
+				self.messaging
+					.share_game_activity
+					.then(game_activity::demo_activity)
+			});
 			self.messaging.own_game = activity.as_ref().map(model::RichActivity::summary);
 			self.messaging.running_game = self
 				.messaging
@@ -4412,8 +4492,10 @@ impl Desktop {
 			self.game_activity.enabled,
 			registered_len,
 		);
+		let native_rpc_changed = self.last_native_rpc != native_rpc;
 		let mut dirty = self.activity_sync_key != Some(sync_key)
 			|| custom_changed
+			|| native_rpc_changed
 			|| sharing_request.is_some()
 			|| self.game_activity.needs_attention()
 			|| self.messaging.game_activity_status != self.game_activity.status();
@@ -4468,6 +4550,7 @@ impl Desktop {
 			return;
 		}
 		self.activity_sync_key = Some(sync_key);
+		self.last_native_rpc = native_rpc.clone();
 		let previous_game = self.messaging.own_game.clone();
 		self.messaging.own_game = None;
 		self.messaging.discord_activity_sharing = None;
@@ -4569,7 +4652,13 @@ impl Desktop {
 			.as_millis()
 			.min(u128::from(u64::MAX)) as u64;
 		self.registered_games.record(&mut self.messaging, now_ms);
-		// Keep the existing game preview; Spotify fills the activity card while no game is active.
+		// Keep the existing game preview; CustomRpcNative and Spotify fill the activity card when no game is active.
+		if own_activity.is_none()
+			&& let Some(rpc) = native_rpc
+		{
+			self.messaging.own_game = Some(rpc.summary());
+			own_activity = Some(rpc);
+		}
 		if let Some(connection) = &mut self.connection {
 			let spotify = connection.spotify_activity.borrow_and_update();
 			if own_activity.is_none() && self.state.gateway_connected {
@@ -4694,8 +4783,20 @@ impl Desktop {
 		{
 			connection.recover_send();
 		}
-		if matches!(&command, Command::Interaction(client_core::interactions::Request {data:client_core::interactions::Data::Modal{components,..},..}) if interaction_uploads::has_files(components))
-		{
+		if !self.state.demo
+			&& (matches!(
+				&command,
+				Command::Interaction(client_core::interactions::Request {
+					data: client_core::interactions::Data::Modal { components, .. },
+					..
+				}) if interaction_uploads::has_files(components)
+			) || matches!(
+				&command,
+				Command::Interaction(client_core::interactions::Request {
+					data: client_core::interactions::Data::ApplicationCommand { invocation },
+					..
+				}) if invocation.has_attachments()
+			)) {
 			self.interaction_upload(command);
 			return;
 		}
@@ -4931,6 +5032,17 @@ impl Desktop {
 					request,
 					result: Ok(demo::slash::catalog(guild)),
 				},
+				Command::ApplicationCommandAutocomplete(request) => {
+					let choices = demo::slash::autocomplete(&request);
+					Event::ApplicationCommandAutocomplete {
+						nonce: request.nonce,
+						choices,
+					}
+				}
+				Command::InvokeContextCommand(request) => {
+					demo::slash::respond_context(&mut self.state, *request);
+					return;
+				}
 				Command::Interaction(request) => {
 					if matches!(
 						&request.data,
@@ -4998,11 +5110,32 @@ impl Desktop {
 					action,
 					&mut self.synthetic_id,
 				),
+				Command::ChannelInvites {
+					guild,
+					channel,
+					request,
+					action,
+				} => demo::channel::execute_invites(&self.state, guild, channel, request, action),
 				Command::ServerAdmin {
 					guild,
 					request,
 					action,
 				} => demo::server_settings::execute_admin(&self.state, guild, request, *action),
+				Command::ServerExtras {
+					guild,
+					request,
+					action,
+				} => demo::server_settings::execute_extras(
+					&self.state,
+					guild,
+					request,
+					*action,
+					&mut self.synthetic_id,
+				),
+				Command::StageEvents { request, .. } => Event::StageEvents {
+					request,
+					result: Err(Failure::ProtocolAt("Unavailable in offline demo mode")),
+				},
 				Command::ServerSettings {
 					guild,
 					request,
@@ -5088,39 +5221,137 @@ impl Desktop {
 					use client_core::group_actions::{Action, Event as GroupEvent};
 					use model::Patch;
 					let channel = action.channel();
-					let patch = match action {
-						Action::Leave(_) => None,
-						Action::Edit { name, icon, .. } => Some(model::ChannelPatch {
-							user_limit: Patch::Absent,
-							slowmode: Patch::Absent,
-							nsfw: Patch::Absent,
-							id: channel,
-							name: name.map_or(Patch::Absent, Patch::Value),
-							icon: match icon {
-								Patch::Absent => self
-									.state
-									.channel(channel)
-									.and_then(|c| c.icon.clone())
-									.map_or(Patch::Null, Patch::Value),
-								Patch::Null => Patch::Null,
-								Patch::Value(_) => {
-									Patch::Value("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())
-								}
-							},
-							last_message: Patch::Absent,
-							parent_id: Patch::Absent,
-							position: Patch::Absent,
-							kind: Patch::Absent,
-							message_count: Patch::Absent,
-							tags: Patch::Absent,
+					match action {
+						Action::CreateInvite { .. } => {
+							Event::GroupAction(GroupEvent::InviteCreated {
+								channel,
+								request,
+								result: Ok("https://discord.gg/demo-group".into()),
+							})
+						}
+						Action::Leave(_)
+						| Action::AddRecipient { .. }
+						| Action::RemoveRecipient { .. } => Event::GroupAction(GroupEvent::Written {
+							channel,
+							request,
+							result: Ok(None),
 						}),
-					};
-					Event::GroupAction(GroupEvent::Written {
-						channel,
-						request,
-						result: Ok(patch),
+						Action::TransferOwner { owner, .. } => {
+							Event::GroupAction(GroupEvent::Written {
+								channel,
+								request,
+								result: Ok(Some(model::ChannelPatch {
+									user_limit: Patch::Absent,
+									slowmode: Patch::Absent,
+									nsfw: Patch::Absent,
+									id: channel,
+									name: Patch::Absent,
+									topic: Patch::Absent,
+									owner_id: Patch::Value(owner),
+									icon: Patch::Absent,
+									last_message: Patch::Absent,
+									parent_id: Patch::Absent,
+									position: Patch::Absent,
+									kind: Patch::Absent,
+									message_count: Patch::Absent,
+									tags: Patch::Absent,
+								})),
+							})
+						}
+						Action::Edit { name, icon, .. } => {
+							Event::GroupAction(GroupEvent::Written {
+								channel,
+								request,
+								result: Ok(Some(model::ChannelPatch {
+									user_limit: Patch::Absent,
+									slowmode: Patch::Absent,
+									nsfw: Patch::Absent,
+									id: channel,
+									name: name.map_or(Patch::Absent, Patch::Value),
+									topic: Patch::Absent,
+									owner_id: Patch::Absent,
+									icon: match icon {
+										Patch::Absent => self
+											.state
+											.channel(channel)
+											.and_then(|c| c.icon.clone())
+											.map_or(Patch::Null, Patch::Value),
+										Patch::Null => Patch::Null,
+										Patch::Value(_) => {
+											Patch::Value("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())
+										}
+									},
+									last_message: Patch::Absent,
+									parent_id: Patch::Absent,
+									position: Patch::Absent,
+									kind: Patch::Absent,
+									message_count: Patch::Absent,
+									tags: Patch::Absent,
+								})),
+							})
+						}
+					}
+				}
+				Command::InviteToServer {
+					guild,
+					user,
+					request,
+					..
+				} => Event::ServerAction(client_core::server_actions::Event::InviteSent {
+					guild,
+					user,
+					request,
+					result: Err(client_core::auth::Failure::ProtocolAt(
+						"Inviting users is unavailable in the offline demo",
+					)),
+				}),
+				Command::Mentions(command) => {
+					use client_core::mentions_inbox::{Command as M, Event as E};
+					Event::Mentions(match command {
+						M::Load { query, request } => E::Loaded {
+							request,
+							query,
+							result: Ok(vec![]),
+						},
+						M::Dismiss { message, request } => E::Dismissed {
+							message,
+							request,
+							result: Ok(()),
+						},
 					})
 				}
+				Command::Crosspost {
+					channel,
+					message,
+					request,
+				} => {
+					let result = self
+						.state
+						.timeline
+						.get(message)
+						.cloned()
+						.map(|mut msg| {
+							msg.flags |= model::CROSSPOSTED;
+							Box::new(msg)
+						})
+						.ok_or(client_core::auth::Failure::Protocol);
+					Event::Crossposted {
+						channel,
+						message,
+						request,
+						result,
+					}
+				}
+				Command::FollowChannel {
+					source,
+					target,
+					request,
+				} => Event::ChannelFollowed {
+					source,
+					target,
+					request,
+					result: Ok(()),
+				},
 				Command::MarkRead {
 					channel,
 					message,
@@ -5167,6 +5398,7 @@ impl Desktop {
 							message,
 							emoji,
 							add,
+							burst: _,
 							request,
 						} => {
 							let mut reactions = self
@@ -5224,6 +5456,68 @@ impl Desktop {
 								result: Ok(users),
 							}
 						}
+						R::RemoveAll {
+							channel,
+							message,
+							request,
+						} => {
+							self.state.reactions.reset();
+							let _ = self.state.timeline.set_reactions(message, Some(vec![]));
+							E::Written {
+								channel,
+								message,
+								request,
+								result: Ok(()),
+							}
+						}
+						R::RemoveEmoji {
+							channel,
+							message,
+							emoji,
+							request,
+						} => {
+							let mut reactions = self
+								.state
+								.timeline
+								.get(message)
+								.and_then(|m| m.reactions.clone())
+								.unwrap_or_default();
+							reactions.retain(|r| !r.emoji.same(&emoji));
+							self.state.reactions.reset();
+							let _ = self.state.timeline.set_reactions(message, Some(reactions));
+							E::Written {
+								channel,
+								message,
+								request,
+								result: Ok(()),
+							}
+						}
+						R::RemoveUser {
+							channel,
+							message,
+							emoji,
+							request,
+							..
+						} => {
+							let mut reactions = self
+								.state
+								.timeline
+								.get(message)
+								.and_then(|m| m.reactions.clone())
+								.unwrap_or_default();
+							if let Some(r) = reactions.iter_mut().find(|r| r.emoji.same(&emoji)) {
+								r.count = r.count.saturating_sub(1);
+							}
+							reactions.retain(|r| r.count > 0);
+							self.state.reactions.reset();
+							let _ = self.state.timeline.set_reactions(message, Some(reactions));
+							E::Written {
+								channel,
+								message,
+								request,
+								result: Ok(()),
+							}
+						}
 					})
 				}
 				// The offline fixture has nothing to preload.
@@ -5257,10 +5551,10 @@ impl Desktop {
 					Event::ThreadPreview {
 						thread,
 						request,
-						result: Ok(client_core::thread_previews::Loaded {
+						result: Ok(Box::new(client_core::thread_previews::Loaded {
 							channel,
 							last: Some(message),
-						}),
+						})),
 					}
 				}
 				Command::CreatePost {
@@ -5278,6 +5572,8 @@ impl Desktop {
 						result: Ok(model::Channel {
 							user_limit: None,
 							slowmode: 0,
+							topic: None,
+							owner_id: None,
 							nsfw: false,
 							id: model::Id(self.synthetic_id),
 							guild: Some(guild),
@@ -5333,6 +5629,8 @@ impl Desktop {
 						.map(|id| model::Channel {
 							user_limit: None,
 							slowmode: 0,
+							topic: None,
+							owner_id: None,
 							nsfw: false,
 							id: model::Id(id),
 							guild: Some(guild),
@@ -5610,6 +5908,13 @@ impl Desktop {
 									profile.user.avatar = avatar
 										.map(|_| "0123456789abcdef0123456789abcdef".to_owned());
 								}
+								if let Some(banner) = changes.banner {
+									profile.banner = banner
+										.map(|_| "fedcba9876543210fedcba9876543210".to_owned());
+								}
+								if let Some(theme_colors) = changes.theme_colors {
+									profile.theme_colors = theme_colors;
+								}
 							}
 							Ok(Box::new(profile))
 						})
@@ -5619,6 +5924,189 @@ impl Desktop {
 						request,
 						result,
 					}
+				}
+				Command::UserSettings {
+					user,
+					request,
+					action,
+				} => {
+					use model::user_settings::{
+						Action, AuthSession, AuthorizedApp, Outcome, UserConnection,
+					};
+					let result = match *action {
+						Action::LoadConnections => Ok(Outcome::Connections(vec![
+							UserConnection {
+								id: "demo_spotify".into(),
+								kind: "spotify".into(),
+								name: "Demo Listener".into(),
+								verified: true,
+								visibility: 1,
+								show_activity: true,
+								friend_sync: false,
+								metadata_visibility: 1,
+							},
+							UserConnection {
+								id: "demo_github".into(),
+								kind: "github".into(),
+								name: "mashcord-demo".into(),
+								verified: true,
+								visibility: 1,
+								show_activity: false,
+								friend_sync: false,
+								metadata_visibility: 1,
+							},
+						])),
+						Action::UpdateConnection { kind, id, edit } => {
+							let mut updated = self
+								.state
+								.user_settings
+								.connections
+								.items
+								.as_ref()
+								.and_then(|items| {
+									items.iter().find(|c| c.kind == kind && c.id == id).cloned()
+								})
+								.unwrap_or(UserConnection {
+									id,
+									kind,
+									name: "Demo Connection".into(),
+									verified: true,
+									visibility: 1,
+									show_activity: true,
+									friend_sync: false,
+									metadata_visibility: 1,
+								});
+							if let Some(v) = edit.visibility {
+								updated.visibility = v;
+							}
+							if let Some(v) = edit.show_activity {
+								updated.show_activity = v;
+							}
+							if let Some(v) = edit.friend_sync {
+								updated.friend_sync = v;
+							}
+							if let Some(v) = edit.metadata_visibility {
+								updated.metadata_visibility = v;
+							}
+							Ok(Outcome::ConnectionUpdated(updated))
+						}
+						Action::DeleteConnection { kind, id } => {
+							Ok(Outcome::ConnectionDeleted { kind, id })
+						}
+						Action::LoadAuthorizedApps => {
+							Ok(Outcome::AuthorizedApps(vec![AuthorizedApp {
+								id: model::Id(900_001),
+								application_id: model::Id(900_002),
+								name: "MashCord Demo Companion".into(),
+								icon: None,
+								description: "Offline demo OAuth2 application entry.".into(),
+								scopes: vec!["identify".into(), "guilds".into()],
+							}]))
+						}
+						Action::DeauthorizeApp { id } => Ok(Outcome::AppDeauthorized { id }),
+						Action::LoadSessions => Ok(Outcome::Sessions(vec![
+							AuthSession {
+								id_hash: "demo_current_session".into(),
+								os: std::env::consts::OS.into(),
+								platform: "MashCord Desktop".into(),
+								location: "Offline Preview".into(),
+								approx_last_used_time: "2026-03-01T12:00:00Z".into(),
+								current: true,
+							},
+							AuthSession {
+								id_hash: "demo_mobile_session".into(),
+								os: "Android".into(),
+								platform: "MashCord Mobile".into(),
+								location: "Offline Preview".into(),
+								approx_last_used_time: "2026-02-28T18:30:00Z".into(),
+								current: false,
+							},
+						])),
+						Action::LogoutSessions { session_id_hashes } => {
+							Ok(Outcome::SessionsLoggedOut { session_id_hashes })
+						}
+						Action::UpdateClan(edit) => self
+							.state
+							.user
+							.clone()
+							.filter(|own| own.id == user)
+							.map(|mut own| {
+								own.primary_guild = if edit.identity_enabled {
+									edit.identity_guild_id.map(|guild| {
+										Box::new(model::ClanTag {
+											guild,
+											tag: "DEMO".into(),
+											badge: None,
+										})
+									})
+								} else {
+									None
+								};
+								Outcome::ClanUpdated(Box::new(own))
+							})
+							.ok_or(Failure::Protocol),
+						Action::LoadGuildProfile { guild } => self
+							.state
+							.user
+							.as_ref()
+							.filter(|own| own.id == user)
+							.map(|own| {
+								let profile = self
+									.state
+									.user_settings
+									.guild_profile
+									.data
+									.clone()
+									.filter(|p| p.guild.as_ref().is_some_and(|g| g.guild == guild))
+									.unwrap_or_else(|| ui::synthetic_own_guild_profile(own, guild));
+								Outcome::GuildProfile(Box::new(profile))
+							})
+							.ok_or(Failure::Protocol),
+						Action::UpdateGuildProfile { guild, changes } => self
+							.state
+							.user
+							.as_ref()
+							.filter(|own| own.id == user)
+							.map(|own| {
+								if !changes.valid() {
+									return Err(Failure::Capacity);
+								}
+								let mut profile = self
+									.state
+									.user_settings
+									.guild_profile
+									.data
+									.clone()
+									.filter(|p| p.guild.as_ref().is_some_and(|g| g.guild == guild))
+									.unwrap_or_else(|| ui::synthetic_own_guild_profile(own, guild));
+								if let Some(gp) = profile.guild.as_mut() {
+									if let Some(nick) = changes.nick {
+										gp.nick = nick;
+									}
+									if let Some(bio) = changes.bio {
+										gp.bio = bio;
+									}
+									if let Some(pronouns) = changes.pronouns {
+										gp.pronouns = pronouns;
+									}
+									if let Some(avatar) = changes.avatar {
+										gp.avatar = avatar
+											.map(|_| "0123456789abcdef0123456789abcdef".to_owned());
+									}
+									if let Some(banner) = changes.banner {
+										gp.banner = banner
+											.map(|_| "fedcba9876543210fedcba9876543210".to_owned());
+									}
+									if let Some(theme_colors) = changes.theme_colors {
+										gp.theme_colors = theme_colors;
+									}
+								}
+								Ok(Outcome::GuildProfile(Box::new(profile)))
+							})
+							.unwrap_or(Err(Failure::Protocol)),
+						Action::SetLocale { locale } => Ok(Outcome::LocaleUpdated(locale)),
+					};
+					Event::UserSettings { request, result }
 				}
 				Command::Members {
 					guild,
@@ -5631,7 +6119,9 @@ impl Desktop {
 					};
 					Event::Members(demo_members(&self.state, guild, channel, request))
 				}
-				Command::ForumPosts { .. } | Command::ForumSummaries { .. } => return,
+				Command::ForumPosts { .. }
+				| Command::ForumSearch { .. }
+				| Command::ForumSummaries { .. } => return,
 				Command::History {
 					channel,
 					request,
@@ -5713,6 +6203,7 @@ impl Desktop {
 					content,
 					nonce,
 					reply,
+					tts: _,
 				} => {
 					self.synthetic_id += 1;
 					let mut message = test_support::message(self.synthetic_id, channel);
@@ -6096,6 +6587,8 @@ impl Desktop {
 						&& !self.fixture_only
 						&& !self.power_modules_changed_locally
 					{
+						self.state
+							.set_local_notification_config(local_notification_config(&config));
 						self.messaging.set_power_modules(config);
 					}
 				}
@@ -6480,7 +6973,16 @@ impl Desktop {
 				let ready = connection.ready.load(std::sync::atomic::Ordering::Relaxed);
 				let gateway = connection.gateway_report.lock().ok().and_then(|slot| *slot);
 				stopped = Some((ready, gateway));
-				if terminal == Some(Failure::Expired) {
+				if connection.expiry.get().is_some()
+					|| matches!(
+						terminal,
+						Some(
+							Failure::Expired
+								| Failure::ServiceBlocked
+								| Failure::AccountRestricted
+								| Failure::Challenged
+						)
+					) {
 					expiry = Some((connection.expiry.get().cloned(), ready));
 				}
 			}
@@ -6560,6 +7062,26 @@ impl Desktop {
 					_ => full_window = true,
 				}
 			}
+			if let Event::Message(message) = &event.event
+				&& message.tts
+				&& !self
+					.state
+					.user
+					.as_ref()
+					.is_some_and(|u| u.id == message.author.id)
+				&& self.messaging.accessibility.tts_enabled
+				&& match self.messaging.notification_extras.tts_notifications {
+					model::user_settings::TtsNotificationsMode::Never => false,
+					model::user_settings::TtsNotificationsMode::CurrentChannel => {
+						self.state.selected == Some(message.channel)
+					}
+					model::user_settings::TtsNotificationsMode::AllChannels => true,
+				} {
+				platform::tts::speak(
+					&message.content,
+					self.messaging.accessibility.tts_rate_percent,
+				);
+			}
 			let guild_ack = match &event.event {
 				Event::ReadState(client_core::read_state::Event::GuildAck {
 					guild,
@@ -6608,6 +7130,13 @@ impl Desktop {
 			}
 			log_session_event(&event.event);
 			self.state.apply(event);
+			for cue in self.state.take_pending_soundboard_plays() {
+				self.soundboard_player.play(
+					cue.sound_id,
+					cue.sound_volume,
+					self.messaging.voice_extras.soundboard_volume,
+				);
+			}
 			if let Some(message) = takeover_notice {
 				self.messaging
 					.toasts
@@ -6806,10 +7335,14 @@ impl Desktop {
 				event: Event::Failure(failure),
 			});
 			if let Some((cause, ready)) = &expiry {
-				let cause = cause.as_ref().map_or_else(
-					|| "No expiry cause recorded".to_owned(),
-					ToString::to_string,
-				);
+				let fallback = if failure == Failure::Expired {
+					"No expiry cause recorded"
+				} else {
+					"No stop cause recorded"
+				};
+				let cause = cause
+					.as_ref()
+					.map_or_else(|| fallback.to_owned(), ToString::to_string);
 				let stage = if *ready {
 					"after READY"
 				} else {
@@ -7062,6 +7595,23 @@ fn audio_attachment_rendered(
 	state.timeline.get_display(id).is_some_and(|message| {
 		message.channel == channel && message.attachments.iter().any(|a| a == attachment)
 	})
+}
+
+fn local_notification_config(
+	cfg: &model::PowerModulesConfig,
+) -> client_core::notifications::LocalNotificationConfig {
+	let keyword_notify = cfg.is_enabled(model::PowerModuleId::KeywordNotify);
+	client_core::notifications::LocalNotificationConfig {
+		keyword_notify,
+		keyword_patterns: if keyword_notify {
+			cfg.keyword_notify_patterns.clone()
+		} else {
+			Vec::new()
+		},
+		friend_notifications: cfg.is_enabled(model::PowerModuleId::FriendNotifications),
+		stream_notifications: cfg.is_enabled(model::PowerModuleId::StreamNotifications),
+		relationship_notifier: cfg.is_enabled(model::PowerModuleId::RelationshipNotifier),
+	}
 }
 
 /// Whether the user's transparency settings, not just the rounded-corner mask, show through.
@@ -7610,6 +8160,10 @@ impl eframe::App for Desktop {
 			ctx,
 			self.fixture_only,
 		) {
+			if self.messaging.notification_extras.taskbar_flash && !self.window.has_focus() {
+				self.window
+					.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+			}
 			match alert {
 				notification_runtime::Alert::Message {
 					channel,
@@ -7626,11 +8180,41 @@ impl eframe::App for Desktop {
 						worker.request(avatar_key);
 					}
 				}
+				notification_runtime::Alert::Local {
+					channel,
+					title,
+					body,
+					avatar_key,
+					image_path,
+				} => {
+					let sent = match channel {
+						Some(channel) => self
+							.notifications
+							.notify_channel(channel, title, body, image_path),
+						None => self.notifications.notify_message(title, body, image_path),
+					};
+					if sent
+						&& !avatar_key.is_empty()
+						&& let Some(worker) = &self.avatars
+					{
+						worker.request(avatar_key);
+					}
+				}
 			}
 		}
 		self.messaging.voice_ptt_active = self.messaging.voice_push_to_talk
 			&& self.state.voice.active.is_some()
 			&& (self.messaging.push_to_talk_down(ctx) || self.hotkeys.push_to_talk_down());
+		let ptt_options = if self.messaging.streamer_mode_active()
+			&& self.messaging.streamer_mode.streamer_disable_sounds
+		{
+			model::notification_preferences::Device {
+				disable_sounds: true,
+				..self.messaging.notification_options
+			}
+		} else {
+			self.messaging.notification_options
+		};
 		self.notification_runtime.ptt(
 			self.messaging.voice_push_to_talk,
 			!self.fixture_only
@@ -7643,7 +8227,7 @@ impl eframe::App for Desktop {
 					)
 				}),
 			self.messaging.voice_ptt_active,
-			self.messaging.notification_options,
+			ptt_options,
 			ctx,
 		);
 		self.messaging.voice_ptm_active = self.state.voice.active.is_some()
@@ -7993,8 +8577,25 @@ impl eframe::App for Desktop {
 			}) {
 			self.messaging.accept_profile_picture(&ctx, scope, result);
 		}
+		if let Some((scope, result)) = self
+			.profile_banner
+			.poll_scoped(self.state.generation, |user| {
+				self.state.user.as_ref().is_some_and(|own| own.id == user)
+			}) {
+			self.messaging.accept_profile_banner(&ctx, scope, result);
+		}
 		if let Some((scope, result)) = self.server_icon.poll_server(&self.state) {
 			self.messaging.accept_server_icon(&ctx, scope, result);
+		}
+		if let Some((scope, result)) = self.server_banner.poll_scoped(self.state.generation, |id| {
+			self.state.server_settings.guild == Some(id) && self.state.can_manage_guild(id)
+		}) {
+			self.messaging.accept_server_banner(&ctx, scope, result);
+		}
+		if let Some((scope, result)) = self.server_splash.poll_scoped(self.state.generation, |id| {
+			self.state.server_settings.guild == Some(id) && self.state.can_manage_guild(id)
+		}) {
+			self.messaging.accept_server_splash(&ctx, scope, result);
 		}
 		if let Some((_, result)) = self.role_icon.poll_scoped(self.state.generation, |guild| {
 			self.role_icon_scope.is_some_and(|scope| {
@@ -8017,6 +8618,11 @@ impl eframe::App for Desktop {
 				&& self.state.can_create_guild_sticker(guild)
 		}) {
 			self.messaging.accept_server_sticker(&ctx, scope, result);
+		}
+		if let Some((scope, result)) = self.soundboard_upload.poll(self.state.generation, |guild| {
+			self.state.can_create_soundboard(guild)
+		}) {
+			self.messaging.accept_server_soundboard(scope, result);
 		}
 		self.messaging.voice_available = true;
 		if close_requested
@@ -8147,6 +8753,123 @@ impl eframe::App for Desktop {
 				self.messaging.notification_sound_status = "Could not save device notification settings. Changes apply only until restart.";
 			}
 			let mut commands = self.messaging.show(ui, &mut self.state);
+			if std::mem::take(&mut self.messaging.tts_stop_requested) {
+				platform::tts::stop();
+			}
+			for utterance in self.messaging.tts_speak_requests.drain(..) {
+				if self.messaging.accessibility.tts_enabled {
+					platform::tts::speak(&utterance, self.messaging.accessibility.tts_rate_percent);
+				}
+			}
+			if let Some(action) = self.messaging.voice_record_action.take() {
+				match action {
+					ui::VoiceRecordAction::Start => {
+						if self.voice_recorder.is_none() {
+							match voice_recorder::VoiceRecorder::start(
+								self.messaging.voice_input.as_deref(),
+							) {
+								Ok(recorder) => {
+									self.voice_recorder = Some(recorder);
+									self.messaging.voice_record_error = None;
+								}
+								Err(err) => {
+									self.messaging.voice_record_error = Some(err);
+									self.messaging.toasts.push(ui::design::Level::Error, err);
+								}
+							}
+						}
+					}
+					ui::VoiceRecordAction::Cancel => {
+						if let Some(recorder) = self.voice_recorder.take() {
+							recorder.cancel();
+						}
+						self.messaging.voice_record_snapshot = None;
+					}
+					ui::VoiceRecordAction::StopAndSend => {
+						self.messaging.voice_record_snapshot = None;
+						if let Some(recorder) = self.voice_recorder.take() {
+							match recorder.finish() {
+								Ok(recorded) => {
+									match discord_api::upload::Source::voice_message(
+										recorded.ogg_bytes,
+										recorded.duration_secs,
+										recorded.waveform_b64,
+									) {
+										Ok(source) => {
+											if let Some(channel) = self.state.selected
+												&& !self.state.demo && self.state.can_attach(channel)
+												&& self.connection.is_some() && let Some(command) =
+												self.state.prepare_send_with_attachments(&[
+													"voice-message.ogg",
+												]) {
+												let (progress, receive) =
+													tokio::sync::watch::channel(
+														discord_api::upload::Status::Preparing,
+													);
+												let (cancel, _) =
+													tokio::sync::watch::channel(false);
+												if self
+													.uploads
+													.begin_upload(receive, cancel.clone())
+													.is_ok()
+												{
+													if let Command::Send { nonce, .. } = &command {
+														self.uploads.sends(nonce);
+													}
+													let request = uploads::UploadRequest {
+														command,
+														source: vec![source],
+														progress,
+														cancel,
+													};
+													if let Err(err) = self
+														.connection
+														.as_ref()
+														.unwrap()
+														.uploads
+														.try_send(request)
+													{
+														let req = err.into_inner();
+														req.progress.send_replace(
+															discord_api::upload::Status::Failed(
+																"Upload queue full",
+															),
+														);
+														self.state.command_rejected(req.command);
+													}
+												}
+											}
+										}
+										Err(err) => {
+											self.messaging
+												.toasts
+												.push(ui::design::Level::Error, err);
+										}
+									}
+								}
+								Err(err) => {
+									self.messaging.toasts.push(ui::design::Level::Error, err);
+								}
+							}
+						}
+					}
+				}
+			}
+			if let Some(recorder) = &self.voice_recorder {
+				let snap = recorder.poll();
+				self.messaging.voice_record_snapshot = Some(ui::VoiceRecordSnapshot {
+					elapsed_secs: snap.elapsed_secs,
+					live_level: snap.live_level,
+					waveform_preview: snap.waveform_preview,
+					capped: snap.capped,
+				});
+				ctx.request_repaint_after(Duration::from_millis(80));
+				if snap.capped {
+					self.messaging.voice_record_action = Some(ui::VoiceRecordAction::StopAndSend);
+				}
+			} else {
+				self.messaging.voice_record_snapshot = None;
+			}
 			self.extensions.cancel_stale_message_events(&self.state);
 			self.choose_interaction_files(&ctx);
 			if let Some(command) = self.captcha.sync(
@@ -8456,6 +9179,29 @@ impl eframe::App for Desktop {
 						.accept_profile_picture(&ctx, scope, Err(error));
 				}
 			}
+			if let Some(scope) = self.messaging.take_profile_banner_request() {
+				let result = if scope.0 != self.state.generation
+					|| !self
+						.state
+						.user
+						.as_ref()
+						.is_some_and(|own| own.id == scope.1)
+				{
+					Err("Sign in before changing your profile banner")
+				} else {
+					self.profile_banner.start(
+						scope,
+						self.runtime.handle(),
+						&ctx,
+						self.window.clone(),
+						"Choose profile banner",
+					)
+				};
+				if let Err(error) = result {
+					self.messaging
+						.accept_profile_banner(&ctx, scope, Err(error));
+				}
+			}
 			if let Some(scope) = self.messaging.take_group_icon_request() {
 				let result = if scope.0 != self.state.generation || !self.state.is_group_dm(scope.1)
 				{
@@ -8532,6 +9278,40 @@ impl eframe::App for Desktop {
 					self.messaging.accept_server_icon(&ctx, scope, Err(error));
 				}
 			}
+			if let Some(scope) = self.messaging.take_server_banner_request() {
+				let result =
+					if scope.0 != self.state.generation || !self.state.can_manage_guild(scope.1) {
+						Err("You can no longer manage this server")
+					} else {
+						self.server_banner.start(
+							scope,
+							self.runtime.handle(),
+							&ctx,
+							self.window.clone(),
+							"Choose server banner",
+						)
+					};
+				if let Err(error) = result {
+					self.messaging.accept_server_banner(&ctx, scope, Err(error));
+				}
+			}
+			if let Some(scope) = self.messaging.take_server_splash_request() {
+				let result =
+					if scope.0 != self.state.generation || !self.state.can_manage_guild(scope.1) {
+						Err("You can no longer manage this server")
+					} else {
+						self.server_splash.start(
+							scope,
+							self.runtime.handle(),
+							&ctx,
+							self.window.clone(),
+							"Choose server invite background",
+						)
+					};
+				if let Err(error) = result {
+					self.messaging.accept_server_splash(&ctx, scope, Err(error));
+				}
+			}
 			if let Some((generation, guild, request, paths)) =
 				self.messaging.take_server_emoji_request()
 			{
@@ -8572,6 +9352,36 @@ impl eframe::App for Desktop {
 					self.messaging
 						.accept_server_sticker(&ctx, scope, Err(error));
 				}
+			}
+			if let Some((generation, guild, request)) =
+				self.messaging.take_server_soundboard_request()
+			{
+				let scope = (generation, guild, request);
+				let result = if generation != self.state.generation
+					|| !self.state.can_create_soundboard(guild)
+				{
+					Err("You can no longer upload soundboard sounds to this server")
+				} else {
+					self.soundboard_upload.start(
+						scope,
+						self.runtime.handle(),
+						&ctx,
+						self.window.clone(),
+					)
+				};
+				if let Err(error) = result {
+					self.messaging.accept_server_soundboard(scope, Err(error));
+				}
+			}
+			if let Some((sound_id, volume)) = self.messaging.take_soundboard_preview()
+				&& let Err(error) = self.audio.start_soundboard(
+					sound_id,
+					volume,
+					self.runtime.handle(),
+					&ctx,
+					self.state.demo,
+				) {
+				self.messaging.toasts.push(ui::design::Level::Error, error);
 			}
 			for key in self.messaging.take_avatar_requests() {
 				if !self
@@ -8684,6 +9494,7 @@ impl eframe::App for Desktop {
 		self.messaging.updates_save_failed = self.app_settings.state.failed;
 		self.save_reading_preferences(&ctx);
 		self.save_power_modules();
+		self.sync_local_notifications();
 		self.sync_message_logger();
 		self.sync_bookmarks();
 		self.sync_own_presence(&ctx);

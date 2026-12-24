@@ -19,24 +19,39 @@ pub(super) struct Settings {
 	query: String,
 	language_time_format: Option<(model::TimeFormat, Language)>,
 	pub(super) editor: crate::profile_edit::Editor,
+	pub(super) connections: crate::connections_settings::ConnectionsUi,
+	pub(super) authorized_apps: crate::authorized_apps::AuthorizedAppsUi,
+	pub(super) devices: crate::devices_settings::DevicesUi,
 	pub(super) notifications: crate::notification_settings::Navigation,
 	pub(super) messaging_permissions: crate::messaging_permissions::Navigation,
 	pub(super) games: crate::registered_games::Page,
 	pub(super) power_modules: crate::power_modules::PageState,
 }
 
+impl Settings {
+	pub(super) fn open_page(&mut self, page: Page) {
+		self.page = page;
+		self.open = true;
+	}
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Page {
+pub(super) enum Page {
 	Account,
 	Profile,
+	Connections,
+	AuthorizedApps,
+	Devices,
 	General,
 	#[default]
 	Appearance,
+	Accessibility,
 	Chat,
 	MessagingPermissions,
 	Notifications,
 	/// Discord's Registered Games: activity sharing, the current game and Added Games.
 	Activity,
+	StreamerMode,
 	Voice,
 	Keybinds,
 	/// Display language and clock style.
@@ -49,17 +64,22 @@ enum Page {
 }
 impl Page {
 	/// Every page in sidebar order; the narrow-window page picker lists them the same way.
-	const ALL: [Self; 16] = [
+	const ALL: [Self; 21] = [
 		Self::Account,
 		Self::Profile,
+		Self::Connections,
+		Self::AuthorizedApps,
+		Self::Devices,
 		Self::MessagingPermissions,
 		Self::Storage,
 		Self::Appearance,
+		Self::Accessibility,
 		Self::Chat,
 		Self::Notifications,
 		Self::Voice,
 		Self::Keybinds,
 		Self::Activity,
+		Self::StreamerMode,
 		Self::LanguageTime,
 		Self::General,
 		Self::Updates,
@@ -75,6 +95,9 @@ impl Page {
 			&[
 				Self::Account,
 				Self::Profile,
+				Self::Connections,
+				Self::AuthorizedApps,
+				Self::Devices,
 				Self::MessagingPermissions,
 				Self::Storage,
 			],
@@ -83,11 +106,13 @@ impl Page {
 			"section-app",
 			&[
 				Self::Appearance,
+				Self::Accessibility,
 				Self::Chat,
 				Self::Notifications,
 				Self::Voice,
 				Self::Keybinds,
 				Self::Activity,
+				Self::StreamerMode,
 				Self::LanguageTime,
 				Self::General,
 				Self::Updates,
@@ -102,13 +127,18 @@ impl Page {
 		match self {
 			Self::Account => "page-account",
 			Self::Profile => "page-profile",
+			Self::Connections => "page-connections",
+			Self::AuthorizedApps => "page-authorized-apps",
+			Self::Devices => "page-devices",
 			Self::General => "page-general",
 			Self::LanguageTime => "page-language-time",
 			Self::Appearance => "page-appearance",
+			Self::Accessibility => "page-accessibility",
 			Self::Chat => "page-chat",
 			Self::MessagingPermissions => "page-messaging-permissions",
 			Self::Notifications => "page-notifications",
 			Self::Activity => "page-registered-games",
+			Self::StreamerMode => "page-streamer-mode",
 			Self::Voice => "page-voice",
 			Self::Keybinds => "page-keybinds",
 			Self::Storage => "page-storage",
@@ -125,13 +155,18 @@ impl Page {
 		match self {
 			Self::Account => "description-account",
 			Self::Profile => "description-profile",
+			Self::Connections => "description-connections",
+			Self::AuthorizedApps => "description-authorized-apps",
+			Self::Devices => "description-devices",
 			Self::General => "description-general",
 			Self::LanguageTime => "description-language-time",
 			Self::Appearance => "description-appearance",
+			Self::Accessibility => "description-accessibility",
 			Self::Chat => "description-chat",
 			Self::MessagingPermissions => "description-messaging-permissions",
 			Self::Notifications => "description-notifications",
 			Self::Activity => "description-registered-games",
+			Self::StreamerMode => "description-streamer-mode",
 			Self::Voice => "description-voice",
 			Self::Keybinds => "description-keybinds",
 			Self::Storage => "description-storage",
@@ -155,37 +190,54 @@ impl Page {
 		}
 		let keywords = match self {
 			Self::Account => "my account profile logout",
-			Self::Profile => "profile edit display name about me bio pronouns color colour",
+			Self::Profile => {
+				"profile edit display name about me bio pronouns color colour banner theme colors server tag clan per server nickname"
+			}
+			Self::Connections => {
+				"connections linked accounts spotify github steam twitch youtube xbox playstation unlink verified friend sync metadata"
+			}
+			Self::AuthorizedApps => {
+				"authorized apps oauth2 third party tokens scopes permissions deauthorize revoke integrations"
+			}
+			Self::Devices => {
+				"devices sessions active logins current device log out known devices security platform location"
+			}
 			Self::General => {
 				"general windows macos linux login menu bar startup autostart automatically open minimized minimize close tray background title bar caption window buttons decorations borderless tiling graphics gpu adapter render discrete integrated hardware acceleration performance battery vrr variable refresh rate steady refresh rate g-sync gsync freesync adaptive sync flicker flickering steady frame rate fps vsync advanced developer mode copy id"
 			}
 			Self::Appearance => {
-				"appearance customization font typography import ttf otf primary accent hex window effects transparency blur gradient names cosmetics decorations theme dark light system mode zoom scale layout sidebar width people members member list reset colour color preset minimal mode voice mode server columns servercolumns custom folder icons grid accessibility saturation grayscale reduced motion role dot better role dot developer mode copy id"
+				"appearance customization font typography import ttf otf primary accent hex window effects transparency blur gradient names cosmetics decorations theme dark light system mode zoom scale layout sidebar width people members member list reset colour color preset minimal mode voice mode server columns servercolumns custom folder icons grid"
+			}
+			Self::Accessibility => {
+				"accessibility saturation grayscale high contrast underline links reduced motion sync os role dot better role dot animated emoji sticker animation tts text to speech rate send button preview markdown developer mode"
 			}
 			Self::Chat => {
-				"chat messages media reading animate animated gifs autoplay hide image links confirm confirmation external browser smooth scrolling scroll speed motion trackpad wheel hidden channels channel list reset emoji emojis nitro fake suggestions autocomplete locked emoticons chat box automatically convert"
+				"chat messages media reading animate animated gifs autoplay hide image links inline attachments embeds previews reactions spoilers spoiler content confirm confirmation external browser smooth scrolling scroll speed motion trackpad wheel hidden channels channel list reset emoji emojis nitro fake suggestions autocomplete expression locked emoticons chat box automatically convert"
 			}
 			Self::MessagingPermissions => {
-				"messaging permissions spam filters direct messages dm friend requests personalized connected games"
+				"messaging permissions spam filters direct messages dm friend requests personalized connected games content filters explicit gore nsfw age restricted private profile privacy"
 			}
 			Self::Notifications => {
-				"notifications desktop system alerts overview sounds badges message ring idle away afk timeout lock locked phone mobile push"
+				"notifications desktop system alerts overview sounds badges taskbar flash toast toasts tts text to speech reactions message ring idle away afk timeout lock locked phone mobile push inactive"
 			}
 			Self::Activity => {
-				"game activity playing osu status presence sharing registered games added current game detection detected process program executable rename wrong add hide last played"
+				"game activity playing osu status presence sharing registered games added current game detection detected process program executable rename wrong add hide last played custom rpc"
+			}
+			Self::StreamerMode => {
+				"streamer mode streaming obs broadcast hide personal information invite links disable sounds notifications discord links shortcut privacy"
 			}
 			Self::Voice => {
-				"voice video camera preview audio microphone speakers devices volume gain noise suppression push to talk"
+				"voice video camera preview mirror audio microphone speakers devices volume gain noise suppression push to talk release delay sensitivity attenuation ducking soundboard subsystem qos hardware acceleration reset"
 			}
 			Self::LanguageTime => {
-				"language time clock 12 hour 24 hour am pm format locale translation"
+				"language time clock 12 hour 24 hour am pm format locale translation sync discord"
 			}
 			Self::Storage => "data privacy local storage clear cache drafts credentials",
 			Self::Updates => {
 				"updates auto update release channel production stable nightly download restart version check diagnostics issue bug system info debug"
 			}
 			Self::Keybinds => {
-				"system keybinds keyboard shortcuts custom default formatting navigation"
+				"system keybinds keyboard shortcuts custom default formatting navigation unbind clear streamer mode camera voice input mode"
 			}
 			Self::PowerModules => {
 				"modules tweaks vencord betterdiscord equicord native plugins silent typing clear urls message logger volume booster channel tabs view raw"
@@ -275,6 +327,12 @@ impl MessagingUi {
 		self.settings.page = Page::Updates;
 		self.settings.query.clear();
 	}
+	pub fn open_privacy_settings(&mut self, guild: model::Id) {
+		self.settings.open = true;
+		self.settings.page = Page::MessagingPermissions;
+		self.settings.query.clear();
+		self.settings.messaging_permissions.scope_guild(guild);
+	}
 
 	pub(super) fn keybinds_shortcut(&mut self, ctx: &egui::Context) {
 		if !self.server_settings.is_open()
@@ -317,6 +375,12 @@ impl MessagingUi {
 	pub(super) fn open_voice_settings(&mut self) {
 		self.settings.open = true;
 		self.settings.page = Page::Voice;
+		self.settings.query.clear();
+	}
+
+	pub(super) fn open_keybinds_settings(&mut self) {
+		self.settings.open = true;
+		self.settings.page = Page::Keybinds;
 		self.settings.query.clear();
 	}
 
@@ -518,7 +582,9 @@ impl MessagingUi {
 								}
 								match self.settings.page {
 									Page::General => self.general_settings(ui, state.demo),
-									Page::LanguageTime => self.language_time_settings(ui),
+									Page::LanguageTime => {
+										self.language_time_settings(ui, state, commands)
+									}
 									Page::Account => self.account_page(ui, state),
 									Page::Profile => self.settings.editor.show(
 										ui,
@@ -526,7 +592,15 @@ impl MessagingUi {
 										&mut self.avatars,
 										commands,
 									),
+									Page::Connections => {
+										self.connections_settings(ui, state, commands)
+									}
+									Page::AuthorizedApps => {
+										self.authorized_apps_settings(ui, state, commands)
+									}
+									Page::Devices => self.devices_settings(ui, state, commands),
 									Page::Appearance => self.appearance_settings(ui, state.demo),
+									Page::Accessibility => self.accessibility_settings(ui),
 									Page::Chat => self.chat_settings(ui, state.demo),
 									Page::MessagingPermissions => {
 										self.messaging_permissions_settings(ui, state, commands)
@@ -535,6 +609,7 @@ impl MessagingUi {
 										self.notification_settings(ui, state.demo)
 									}
 									Page::Activity => self.activity_settings(ui, state),
+									Page::StreamerMode => self.streamer_mode_settings(ui),
 									Page::Voice => self.voice_settings_content(
 										ui,
 										state.demo,
@@ -550,7 +625,8 @@ impl MessagingUi {
 										self.global_keybind_status,
 									),
 									Page::PowerModules => {
-										let mut next = (*self.power_modules).clone();
+										let before = (*self.power_modules).clone();
+										let mut next = before.clone();
 										if crate::power_modules::show_settings_page(
 											ui,
 											&mut self.settings.power_modules,
@@ -558,9 +634,11 @@ impl MessagingUi {
 										) {
 											next.sanitize();
 											if *self.power_modules != next {
-												self.power_modules = std::sync::Arc::new(next);
-												self.power_modules_changed = true;
-												self.sync_power_modules_runtime(ui.ctx());
+												self.apply_power_modules_from_settings(
+													ui.ctx(),
+													&before,
+													next,
+												);
 											}
 										}
 										if std::mem::take(
@@ -611,6 +689,9 @@ impl MessagingUi {
 		}
 		if !self.settings.open {
 			self.settings.messaging_permissions.requested = false;
+			self.settings.connections.requested = false;
+			self.settings.authorized_apps.requested = false;
+			self.settings.devices.requested = false;
 			self.keybind_capture = None;
 		} else if !matches!(self.settings.page, Page::Keybinds | Page::Voice) {
 			self.keybind_capture = None;
@@ -647,8 +728,22 @@ impl MessagingUi {
 					for page in visible {
 						if nav_item(ui, &page.label(language), self.settings.page == page).clicked()
 						{
-							if page == Page::MessagingPermissions && self.settings.page != page {
-								self.settings.messaging_permissions.requested = false;
+							if self.settings.page != page {
+								match page {
+									Page::MessagingPermissions => {
+										self.settings.messaging_permissions.requested = false;
+									}
+									Page::Connections => {
+										self.settings.connections.requested = false;
+									}
+									Page::AuthorizedApps => {
+										self.settings.authorized_apps.requested = false;
+									}
+									Page::Devices => {
+										self.settings.devices.requested = false;
+									}
+									_ => {}
+								}
 							}
 							self.settings.page = page;
 						}
@@ -807,7 +902,7 @@ impl MessagingUi {
 					})
 					.show(ui, |ui| {
 						ui.set_width(ui.available_width());
-						let streamer_mode = crate::privacy_tools::is_streamer_mode_active(ui.ctx());
+						let streamer_mode = crate::privacy_tools::streamer_hide_personal(ui.ctx());
 						let shown_name = if streamer_mode {
 							crate::privacy_tools::mask_sensitive_hint(&name)
 						} else {
@@ -925,8 +1020,15 @@ impl MessagingUi {
 		);
 	}
 
-	fn language_time_settings(&mut self, ui: &mut egui::Ui) {
+	fn language_time_settings(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		commands: &mut Vec<client_core::Command>,
+	) {
 		let language = self.language;
+		let previous_language = self.language;
+		let previous_sync = self.sync_locale;
 		let title = language.text("language-group");
 		design::group(ui, &title, |ui| {
 			let label = language.text("language-label");
@@ -945,7 +1047,34 @@ impl MessagingUi {
 						}
 					});
 			});
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"language-sync-discord",
+				Some("language-sync-discord-description"),
+				&mut self.sync_locale,
+			);
+			if state.user_settings.locale.saving {
+				design::hint(ui, &language.text("language-sync-saving"));
+			} else if let Some(error) = state.user_settings.locale.error {
+				design::notice(ui, design::Level::Error, error);
+			} else if self.sync_locale
+				&& let Some(synced) = state.user_settings.locale.last_synced.as_deref()
+			{
+				design::hint(
+					ui,
+					&crate::i18n::translate_args("language-sync-synced", &[("locale", synced)]),
+				);
+			}
 		});
+		if self.sync_locale && (self.language != previous_language || !previous_sync) {
+			let tag = self.language.resolved().preference().unwrap_or("en-US");
+			if state.user_settings.locale.last_synced.as_deref() != Some(tag)
+				&& let Some(command) = state.sync_account_locale(tag.to_owned())
+			{
+				commands.push(command);
+			}
+		}
 		let title = language.text("time-format-group");
 		design::group(ui, &title, |ui| {
 			for (format, key) in [
@@ -1262,7 +1391,25 @@ impl MessagingUi {
 		);
 		self.cosmetic_settings(ui);
 		self.layout_settings(ui, demo);
-		self.accessibility_settings(ui);
+		design::group(ui, &self.language.text("page-accessibility"), |ui| {
+			if design::row(
+				ui,
+				"page-accessibility",
+				Some("accessibility-appearance-jump-description"),
+				|ui| {
+					design::button(
+						ui,
+						&self.language.text("accessibility-appearance-jump-open"),
+						design::ButtonKind::Outline,
+					)
+				},
+			)
+			.clicked()
+			{
+				self.settings.page = Page::Accessibility;
+				self.settings.query.clear();
+			}
+		});
 	}
 
 	/// Primary colour picker with its reset; shared by Settings > Appearance and setup.
@@ -2370,5 +2517,129 @@ mod keybind_tests {
 		view.settings.open = false;
 		run_frame(&mut view, &mut state, &mut commands);
 		assert_eq!(view.keybind_capture, None);
+	}
+
+	#[test]
+	fn wave2b_duplicate_power_modules_sync_bidirectionally() {
+		let ctx = egui::Context::default();
+		let mut view = MessagingUi::default();
+
+		// PowerModules -> dedicated UI fields
+		view.set_power_module_enabled(model::PowerModuleId::MinimalMode, true);
+		assert!(view.minimal_mode);
+		view.set_power_module_enabled(model::PowerModuleId::VoiceMode, true);
+		assert!(view.voice_mode);
+		view.set_power_module_enabled(model::PowerModuleId::ServerColumns, true);
+		assert_eq!(view.effective_server_columns(), 2);
+		view.set_power_module_enabled(model::PowerModuleId::OpenStreamsInPopout, true);
+		assert!(view.voice_open_streams_in_popout);
+		view.set_power_module_enabled(model::PowerModuleId::StreamerModeOnStream, true);
+		assert!(view.streamer_mode.streamer_auto_detect);
+
+		// PowerModules settings page batch apply -> dedicated UI fields
+		let before = (*view.power_modules()).clone();
+		let mut next = before.clone();
+		next.server_columns = 3;
+		next.set_enabled(model::PowerModuleId::MinimalMode, false);
+		view.apply_power_modules_from_settings(&ctx, &before, next);
+		assert!(!view.minimal_mode);
+		assert_eq!(view.effective_server_columns(), 3);
+		assert!(
+			view.power_modules()
+				.is_enabled(model::PowerModuleId::ServerColumns)
+		);
+
+		// Dedicated UI fields -> PowerModules via sync_power_modules_runtime
+		view.minimal_mode = true;
+		view.voice_mode = false;
+		view.server_columns = 4;
+		view.voice_open_streams_in_popout = false;
+		view.streamer_mode.streamer_auto_detect = false;
+		view.sync_power_modules_runtime(&ctx);
+		assert!(
+			view.power_modules()
+				.is_enabled(model::PowerModuleId::MinimalMode)
+		);
+		assert!(
+			!view
+				.power_modules()
+				.is_enabled(model::PowerModuleId::VoiceMode)
+		);
+		assert_eq!(view.power_modules().server_columns, 4);
+		assert!(
+			view.power_modules()
+				.is_enabled(model::PowerModuleId::ServerColumns)
+		);
+		assert!(
+			!view
+				.power_modules()
+				.is_enabled(model::PowerModuleId::OpenStreamsInPopout)
+		);
+		assert!(
+			!view
+				.power_modules()
+				.is_enabled(model::PowerModuleId::StreamerModeOnStream)
+		);
+	}
+
+	#[test]
+	fn wave2b_new_settings_pages_render_and_are_searchable() {
+		crate::i18n::set_current(crate::i18n::Language::English);
+		let ctx = egui::Context::default();
+		let mut state = State::default();
+		let mut commands = Vec::new();
+		let mut view = MessagingUi::default();
+		view.settings.open = true;
+
+		for (page, query) in [
+			(Page::Connections, "spotify"),
+			(Page::AuthorizedApps, "oauth"),
+			(Page::Devices, "sessions"),
+			(Page::StreamerMode, "obs"),
+			(Page::Accessibility, "contrast"),
+		] {
+			assert!(
+				page.matches(query, crate::i18n::Language::English),
+				"expected {} to match search query {query:?}",
+				page.label_key()
+			);
+			view.settings.page = page;
+			let mut output = ctx.run_ui(
+				egui::RawInput {
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(1280.0, 800.0),
+					)),
+					..Default::default()
+				},
+				|ui| view.show_settings(ui.ctx(), &mut state, &mut commands),
+			);
+			output.textures_delta.clear();
+		}
+	}
+
+	#[test]
+	fn wave2b_granular_streamer_flags_and_high_contrast_apply() {
+		let ctx = egui::Context::default();
+		let mut view = MessagingUi::default();
+		view.set_power_module_enabled(model::PowerModuleId::StreamerMode, true);
+		view.streamer_mode.streamer_hide_personal = true;
+		view.streamer_mode.streamer_hide_invites = false;
+		view.streamer_mode.streamer_hide_links = true;
+		view.sync_power_modules_runtime(&ctx);
+		crate::privacy_tools::publish_streamer_mode(&ctx, view.streamer_mode_active());
+		assert!(crate::privacy_tools::streamer_hide_personal(&ctx));
+		assert!(!crate::privacy_tools::streamer_hide_invites(&ctx));
+		assert!(crate::privacy_tools::streamer_hide_links(&ctx));
+
+		// High contrast modifies resolved palette cleanly and restores on disable.
+		let normal_border = crate::design::palette_for(&ctx).border;
+		view.accessibility.high_contrast = true;
+		view.sync_power_modules_runtime(&ctx);
+		let high_border = crate::design::palette_for(&ctx).border;
+		assert_ne!(normal_border, high_border);
+		view.accessibility.high_contrast = false;
+		view.sync_power_modules_runtime(&ctx);
+		assert_eq!(crate::design::palette_for(&ctx).border, normal_border);
 	}
 }

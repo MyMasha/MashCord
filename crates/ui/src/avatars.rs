@@ -87,6 +87,10 @@ struct AvatarKey {
 #[derive(Default)]
 pub(crate) struct Avatars {
 	pub animate_gifs: bool,
+	/// Accessibility toggle controlling animated custom emoji playback (`default = true` via `MessagingUi`).
+	pub disable_emoji_animation: bool,
+	/// Accessibility mode controlling sticker animation playback.
+	pub sticker_animation_mode: model::user_settings::StickerAnimationMode,
 	/// Hidden cosmetics are neither painted nor requested.
 	pub cosmetics: model::CosmeticPreferences,
 	avatar_animation: bool,
@@ -814,6 +818,7 @@ impl Avatars {
 			|| key.starts_with("gif:")
 			|| key.starts_with("spotify-")
 			|| key.starts_with("banner-")
+			|| key.starts_with("splash-")
 			|| key.starts_with("member-banner-")
 		{
 			EMBED_EDGE as usize
@@ -987,8 +992,10 @@ impl Avatars {
 		size: f32,
 		demo: bool,
 	) -> Option<egui::Image<'static>> {
-		if let Some(key) = animated_emoji_key(id, animated && self.animate_gifs && !demo)
-			&& !self.no_animations.contains(&key)
+		if let Some(key) = animated_emoji_key(
+			id,
+			animated && self.animate_gifs && !self.disable_emoji_animation && !demo,
+		) && !self.no_animations.contains(&key)
 		{
 			let frame = self.advance_animation(ctx, &key, false);
 			// Frames evicted from the shared pool come back while the emoji is visible.
@@ -1025,9 +1032,10 @@ impl Avatars {
 		_ctx: &egui::Context,
 		id: model::Id,
 		format_type: u8,
+		animate: bool,
 		_demo: bool,
 	) -> String {
-		let prefix = if self.animate_gifs && matches!(format_type, 2 | 4) {
+		let prefix = if self.animate_gifs && animate && matches!(format_type, 2 | 4) {
 			"anim"
 		} else {
 			"embed"
@@ -1077,7 +1085,11 @@ impl Avatars {
 				self.custom_emoji(ctx, id, animated, size, demo)
 			}
 			model::ImageShare::Sticker { id, format_type } => {
-				let key = self.sticker_key(ctx, id, format_type, demo);
+				let animate = matches!(
+					self.sticker_animation_mode,
+					model::user_settings::StickerAnimationMode::Always
+				);
+				let key = self.sticker_key(ctx, id, format_type, animate, demo);
 				let animated = self.advance_animation(ctx, &key, false);
 				let pass = self.current_paint_pass();
 				if let Some(entry) = self.textures.get_mut(&key) {
@@ -1115,7 +1127,11 @@ impl Avatars {
 				self.emoji_textures.get(format_emoji_key(&mut buf, id))
 			}
 			model::ImageShare::Sticker { id, format_type } => {
-				let key = self.sticker_key(ctx, id, format_type, false);
+				let animate = matches!(
+					self.sticker_animation_mode,
+					model::user_settings::StickerAnimationMode::Always
+				);
+				let key = self.sticker_key(ctx, id, format_type, animate, false);
 				self.textures.get(&key)
 			}
 		};
@@ -1134,7 +1150,14 @@ impl Avatars {
 		let (key, emoji) = match asset {
 			model::ImageShare::Emoji { id, .. } => (format!("emoji-{id}"), true),
 			model::ImageShare::Sticker { id, format_type } => {
-				(self.sticker_key(ctx, id, format_type, false), false)
+				let animate = matches!(
+					self.sticker_animation_mode,
+					model::user_settings::StickerAnimationMode::Always
+				);
+				(
+					self.sticker_key(ctx, id, format_type, animate, false),
+					false,
+				)
 			}
 		};
 		let pass = self.current_paint_pass();
@@ -1167,7 +1190,19 @@ impl Avatars {
 		if !ui.is_rect_visible(rect) {
 			return response;
 		}
-		let key = self.sticker_key(ui.ctx(), sticker.id, sticker.format_type, demo);
+		let hovered = ui.rect_contains_pointer(rect) || response.has_focus();
+		let animate_sticker = match self.sticker_animation_mode {
+			model::user_settings::StickerAnimationMode::Always => true,
+			model::user_settings::StickerAnimationMode::OnInteraction => hovered,
+			model::user_settings::StickerAnimationMode::Never => false,
+		};
+		let key = self.sticker_key(
+			ui.ctx(),
+			sticker.id,
+			sticker.format_type,
+			animate_sticker,
+			demo,
+		);
 		if !self.paint(ui, &key, rect, 0) {
 			let failed = self.attempts.get(&key).is_some_and(|(_, failed)| *failed);
 			let supported = sticker.id.0 != 0 && matches!(sticker.format_type, 1..=4);
@@ -1322,9 +1357,11 @@ impl Avatars {
 		#[cfg(not(any(test, feature = "demo")))]
 		let _ = color;
 		let is_animated = is_animated_profile_or_avatar_key(&key);
+		let always_animate =
+			crate::power_modules::enabled(ctx, model::PowerModuleId::AlwaysAnimate);
 		if self.animate_gifs
 			&& is_animated
-			&& (play || self.avatar_animation)
+			&& (play || self.avatar_animation || always_animate)
 			&& !self.animations.contains_key(&key)
 			&& !self.no_animations.contains(&key)
 			&& !self.released.contains(&key)
@@ -1332,7 +1369,7 @@ impl Avatars {
 		{
 			self.request(key.clone());
 		}
-		let animated_texture = self.advance_animation(ctx, &key, play);
+		let animated_texture = self.advance_animation(ctx, &key, play || always_animate);
 		#[cfg(any(test, feature = "demo"))]
 		if demo && !self.hold_demo_images && !self.textures.contains_key(&key) {
 			let mut image = ColorImage::filled([128, 48], color);
@@ -1536,10 +1573,15 @@ impl Avatars {
 		key: &str,
 		hovered: bool,
 	) -> Option<TextureHandle> {
+		let always_animate =
+			crate::power_modules::enabled(ctx, model::PowerModuleId::AlwaysAnimate);
 		if !self.animate_gifs
 			|| crate::power_modules::reduced_motion(ctx)
 			|| !crate::design::viewport_active(ctx)
-			|| !(hovered || self.avatar_animation || !is_animated_profile_or_avatar_key(key))
+			|| !(hovered
+				|| self.avatar_animation
+				|| always_animate
+				|| !is_animated_profile_or_avatar_key(key))
 		{
 			return None;
 		}
@@ -1627,10 +1669,12 @@ impl Avatars {
 		let mut animated_texture = None;
 		if ui.is_rect_visible(rect) {
 			let hovered = ui.rect_contains_pointer(rect);
+			let always_animate =
+				crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::AlwaysAnimate);
 			let profile_or_avatar = is_animated_profile_or_avatar_key(key);
 			let still_missing = !self.textures.contains_key(key);
 			let wants_animation = if profile_or_avatar {
-				still_missing || hovered || self.avatar_animation
+				still_missing || hovered || self.avatar_animation || always_animate
 			} else {
 				key.starts_with("anim:")
 			};

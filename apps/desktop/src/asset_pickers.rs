@@ -20,6 +20,8 @@ pub type EmojiPrepared = (String, String, bool, egui::ColorImage);
 pub type EmojiSelected = Result<Vec<EmojiPrepared>, &'static str>;
 pub type StickerPrepared = (String, String, Vec<u8>, egui::ColorImage);
 pub type StickerSelected = Result<Option<StickerPrepared>, &'static str>;
+pub type SoundboardPrepared = (String, String, usize);
+pub type SoundboardSelected = Result<Option<SoundboardPrepared>, &'static str>;
 
 const MAX_INPUT: usize = 8 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
@@ -214,6 +216,48 @@ impl IconPicker {
 	}
 }
 
+/// One explicit profile banner selection (PNG, JPEG, WebP, or GIF up to 8 MB input, <= 1 MiB encoded).
+#[derive(Default)]
+pub struct BannerPicker {
+	slot: PickerSlot<Option<(String, egui::ColorImage)>>,
+}
+
+impl BannerPicker {
+	const INTERRUPTED: &'static str = "Banner preparation interrupted; choose it again";
+
+	pub fn start(
+		&mut self,
+		scope: Scope,
+		runtime: &tokio::runtime::Handle,
+		context: &egui::Context,
+		parent: Arc<winit::window::Window>,
+		title: &'static str,
+	) -> Result<(), &'static str> {
+		self.slot.start_icon_dialog(
+			scope,
+			"Close the previous banner picker first",
+			Self::INTERRUPTED,
+			runtime,
+			context,
+			parent,
+			title,
+			read_banner,
+		)
+	}
+
+	pub fn cancel(&self) {
+		self.slot.cancel();
+	}
+
+	pub(crate) fn poll_scoped(
+		&mut self,
+		generation: u64,
+		valid: impl FnOnce(Id) -> bool,
+	) -> Option<(Scope, IconSelected)> {
+		self.slot.poll_scoped(generation, valid, Self::INTERRUPTED)
+	}
+}
+
 /// Bounded local emoji preparation (up to 10 static or animated images).
 #[derive(Default)]
 pub struct EmojiUpload {
@@ -327,6 +371,95 @@ impl StickerUpload {
 	}
 }
 
+/// One bounded local soundboard audio clip picker (MP3/Ogg <= 512 KiB).
+#[derive(Default)]
+pub struct SoundboardUpload {
+	slot: PickerSlot<Option<SoundboardPrepared>>,
+}
+
+impl SoundboardUpload {
+	const INTERRUPTED: &'static str = "Soundboard audio preparation interrupted; choose it again";
+
+	pub fn start(
+		&mut self,
+		scope: Scope,
+		runtime: &tokio::runtime::Handle,
+		context: &egui::Context,
+		parent: Arc<winit::window::Window>,
+	) -> Result<(), &'static str> {
+		self.slot.start(
+			scope,
+			"Close the previous audio picker first",
+			runtime,
+			context,
+			|| None,
+			move |flag| {
+				let dialog = platform::save::soundboard_source(parent);
+				async move {
+					match dialog.await {
+						Some(path) if !flag.load(Ordering::Acquire) => {
+							let decode_flag = flag.clone();
+							tokio::task::spawn_blocking(move || {
+								if decode_flag.load(Ordering::Acquire) {
+									Ok(None)
+								} else {
+									read_soundboard(&path).map(Some)
+								}
+							})
+							.await
+							.unwrap_or(Err(Self::INTERRUPTED))
+						}
+						_ => Ok(None),
+					}
+				}
+			},
+		)
+	}
+
+	pub fn cancel(&self) {
+		self.slot.cancel();
+	}
+
+	pub fn poll(
+		&mut self,
+		generation: u64,
+		valid: impl FnOnce(Id) -> bool,
+	) -> Option<(Scope, SoundboardSelected)> {
+		self.slot.poll_scoped(generation, valid, Self::INTERRUPTED)
+	}
+}
+
+fn read_soundboard(path: &Path) -> Result<SoundboardPrepared, &'static str> {
+	let bytes = read_bounded_file(
+		path,
+		false,
+		ReadErrors {
+			open: "Could not open the chosen audio file",
+			non_regular: "Choose a regular MP3 or Ogg audio file",
+			size: "Choose an audio file up to 512 KB",
+			read: "Could not read the chosen audio file",
+			oversized: "Choose an audio file up to 512 KB",
+		},
+	)?;
+	if bytes.len() > model::server_extras::MAX_SOUNDBOARD_AUDIO_BYTES {
+		return Err("Soundboard clips must be at most 512 KB");
+	}
+	let uri = discord_protocol::server_extras::soundboard_data_uri(&bytes)
+		.ok_or("Unsupported audio file; choose an MP3 or Ogg clip up to 512 KB")?;
+	let mut name: String = path
+		.file_stem()
+		.and_then(|stem| stem.to_str())
+		.unwrap_or("sound")
+		.chars()
+		.filter(|ch| !ch.is_control())
+		.take(32)
+		.collect();
+	if name.trim().chars().count() < 2 {
+		name = "sound".into();
+	}
+	Ok((name, uri, bytes.len()))
+}
+
 struct ReadErrors {
 	open: &'static str,
 	non_regular: &'static str,
@@ -392,6 +525,84 @@ fn read_icon(path: &Path, output_edge: u32) -> Result<(String, egui::ColorImage)
 		},
 	)?;
 	decode_image(&bytes, output_edge, true)
+}
+
+fn read_banner(
+	path: &Path,
+	cancelled: &AtomicBool,
+) -> Result<(String, egui::ColorImage), &'static str> {
+	let bytes = read_bounded_file(
+		path,
+		false,
+		ReadErrors {
+			open: "Could not open the chosen banner image",
+			non_regular: "Choose a regular image file",
+			size: "Choose an image up to 8 MB",
+			read: "Could not read the chosen banner image",
+			oversized: "Choose an image up to 8 MB",
+		},
+	)?;
+	if cancelled.load(Ordering::Acquire) {
+		return Err("Banner preparation cancelled");
+	}
+	decode_banner(&bytes)
+}
+
+fn decode_banner(bytes: &[u8]) -> Result<(String, egui::ColorImage), &'static str> {
+	const MAX_BANNER_RAW: usize = discord_protocol::user_settings::MAX_PROFILE_BANNER_RAW_BYTES;
+	if bytes.len() > MAX_INPUT {
+		return Err("Choose an image up to 8 MB");
+	}
+	let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
+	if is_gif && bytes.len() <= MAX_BANNER_RAW {
+		let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
+			.map_err(|_| "Invalid GIF banner image")?;
+		decoder
+			.set_limits(image_limits())
+			.map_err(|_| "GIF banner is too large")?;
+		let first = decoder
+			.into_frames()
+			.next()
+			.ok_or("GIF has no frames")?
+			.map_err(|_| "Invalid GIF animation")?
+			.into_buffer();
+		let thumb = image::imageops::thumbnail(&first, 680, 240);
+		let preview = rgba_preview(&thumb);
+		let uri = discord_protocol::user_settings::banner_data_uri(bytes, "image/gif")
+			.ok_or("Prepared banner exceeds 1 MB; choose a smaller image")?;
+		return Ok((uri, preview));
+	}
+	let mut reader = image::ImageReader::new(Cursor::new(bytes))
+		.with_guessed_format()
+		.map_err(|_| "Choose a PNG, JPEG, GIF or WebP image")?;
+	reader.limits(image_limits());
+	let decoded = reader
+		.decode()
+		.map_err(|_| "Image is unsupported or too large; use at most 4096 × 4096 pixels")?;
+	let resized = image::DynamicImage::ImageRgba8(image::imageops::thumbnail(
+		&decoded.to_rgba8(),
+		decoded.width().min(960),
+		decoded.height().min(384),
+	));
+	let preview_img = image::imageops::thumbnail(&resized.to_rgba8(), 680, 240);
+	let preview = rgba_preview(&preview_img);
+	let mut png = Cursor::new(Vec::new());
+	if resized.write_to(&mut png, image::ImageFormat::Png).is_ok()
+		&& png.get_ref().len() <= MAX_BANNER_RAW
+		&& let Some(uri) =
+			discord_protocol::user_settings::banner_data_uri(png.get_ref(), "image/png")
+	{
+		return Ok((uri, preview));
+	}
+	let rgb = resized.to_rgb8();
+	let mut jpeg = Vec::new();
+	let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85);
+	encoder
+		.encode_image(&rgb)
+		.map_err(|_| "Could not prepare the banner image")?;
+	let uri = discord_protocol::user_settings::banner_data_uri(&jpeg, "image/jpeg")
+		.ok_or("Prepared banner exceeds 1 MB; choose a simpler image")?;
+	Ok((uri, preview))
 }
 
 fn read_emoji(path: &Path, cancelled: &AtomicBool) -> Result<EmojiPrepared, &'static str> {

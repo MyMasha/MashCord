@@ -1,6 +1,6 @@
 use crate::{DiscordApi, Failure};
-use discord_protocol::{UserDto, profile};
-use model::{Id, ProfileEdit, UserProfile};
+use discord_protocol::{UserDto, profile, user_settings as user_settings_wire};
+use model::{GuildMemberProfileEdit, Id, ProfileEdit, UserProfile, user_settings::ClanEdit};
 use wreq::Method;
 
 impl DiscordApi {
@@ -97,13 +97,116 @@ impl DiscordApi {
 				|| changes
 					.avatar
 					.as_ref()
-					.is_some_and(|avatar| avatar.is_some() != saved.user.avatar.is_some()))
+					.is_some_and(|avatar| avatar.is_some() != saved.user.avatar.is_some())
+				|| changes
+					.banner
+					.as_ref()
+					.is_some_and(|banner| banner.is_some() != saved.banner.is_some())
+				|| changes
+					.theme_colors
+					.is_some_and(|colors| colors != saved.theme_colors))
 		{
 			return Err(Failure::ProtocolAt(
 				"Profile changes were not confirmed; reload before retrying",
 			));
 		}
 		Ok(Box::new(saved))
+	}
+
+	/// Loads or updates the current account's per-server profile (`PATCH /guilds/{guild}/members/@me`).
+	pub(super) async fn edit_guild_profile(
+		&self,
+		user: Id,
+		guild: Id,
+		changes: Option<&GuildMemberProfileEdit>,
+	) -> Result<Box<UserProfile>, Failure> {
+		if user.0 == 0 || guild.0 == 0 {
+			return Err(Failure::Protocol);
+		}
+		if let Some(changes) = changes {
+			let body = profile::encode_guild_edit(changes).map_err(|_| Failure::Protocol)?;
+			if changes != &GuildMemberProfileEdit::default() {
+				let _ = zeroize::Zeroizing::new(
+					self.request_limited(
+						Method::PATCH,
+						&format!("/guilds/{guild}/members/@me"),
+						Some(body),
+						profile::MAX_PROFILE_WIRE,
+					)
+					.await?,
+				);
+			}
+		}
+		let path = format!(
+			"/users/{user}/profile?with_mutual_guilds=false&with_mutual_friends=false&with_mutual_friends_count=false&guild_id={guild}"
+		);
+		let bytes = self
+			.request_limited(Method::GET, &path, None, profile::MAX_PROFILE_WIRE)
+			.await?;
+		let saved =
+			profile::decode_profile(&bytes, Some(guild), false).map_err(|_| Failure::Protocol)?;
+		let Some(gp) = saved.guild.as_ref().filter(|gp| gp.guild == guild) else {
+			return Err(Failure::ProtocolAt(
+				"Server profile is unavailable; reload before editing",
+			));
+		};
+		if saved.user.id != user || saved.limited {
+			return Err(Failure::ProtocolAt(
+				"Full server profile is unavailable; reload before editing",
+			));
+		}
+		if let Some(changes) = changes
+			&& (changes.nick.as_ref().is_some_and(|nick| *nick != gp.nick)
+				|| changes.bio.as_ref().is_some_and(|bio| *bio != gp.bio)
+				|| changes
+					.pronouns
+					.as_ref()
+					.is_some_and(|pronouns| *pronouns != gp.pronouns)
+				|| changes
+					.avatar
+					.as_ref()
+					.is_some_and(|avatar| avatar.is_some() != gp.avatar.is_some())
+				|| changes
+					.banner
+					.as_ref()
+					.is_some_and(|banner| banner.is_some() != gp.banner.is_some())
+				|| changes
+					.theme_colors
+					.is_some_and(|colors| colors != gp.theme_colors))
+		{
+			return Err(Failure::ProtocolAt(
+				"Server profile changes were not confirmed; reload before retrying",
+			));
+		}
+		Ok(Box::new(saved))
+	}
+
+	/// Updates the account's primary Server Tag / Clan (`PUT /users/@me/clan`).
+	pub(super) async fn update_clan(
+		&self,
+		user: Id,
+		edit: ClanEdit,
+	) -> Result<Box<model::User>, Failure> {
+		if user.0 == 0 || !edit.valid() {
+			return Err(Failure::Protocol);
+		}
+		let body = user_settings_wire::encode_clan_edit(&edit).map_err(|_| Failure::Protocol)?;
+		let bytes = zeroize::Zeroizing::new(
+			self.request_limited(
+				Method::PUT,
+				"/users/@me/clan",
+				Some(body),
+				profile::MAX_PROFILE_WIRE,
+			)
+			.await?,
+		);
+		let saved: UserDto = discord_protocol::decode(&bytes).map_err(|_| {
+			Failure::ProtocolAt("Server tag save could not be confirmed; reload before retrying")
+		})?;
+		if saved.id != user || saved.bot {
+			return Err(Failure::Protocol);
+		}
+		Ok(Box::new(saved.into_model()))
 	}
 }
 
@@ -204,6 +307,8 @@ mod tests {
 				pronouns: Some(String::new()),
 				accent_color: Some(None),
 				avatar: None,
+				banner: None,
+				theme_colors: None,
 			};
 			let server = async {
 				respond(
@@ -242,6 +347,8 @@ mod tests {
 				pronouns: Some("they/them".into()),
 				accent_color: Some(Some(0x123456)),
 				avatar: None,
+				banner: None,
+				theme_colors: None,
 			};
 			let server = async {
 				respond(&listener, PATCH, Some(json!({"global_name":"New name","bio":"","pronouns":"they/them","accent_color":0x123456})), 200, USER).await;

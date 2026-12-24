@@ -16,6 +16,7 @@ use ui::{ExtensionContext, ExtensionEntry, ExtensionRequest};
 
 struct Pending {
 	catalog: bool,
+	community_reload: bool,
 	theme_save: bool,
 	generation: u64,
 	cleanup: bool,
@@ -183,6 +184,9 @@ pub struct Bridge {
 	starters: BTreeMap<String, Starter>,
 	disabled: BTreeSet<String>,
 	catalog: BTreeMap<String, CatalogEntry>,
+	community: crate::extensions::CommunityCatalogState,
+	queued_community_reload: bool,
+	queued_community_themes: Vec<(String, String, Option<String>)>,
 	imported: Option<InstallSource>,
 	picker: Option<mpsc::Receiver<Option<PathBuf>>>,
 	theme_picker: Option<mpsc::Receiver<ThemePickerResult>>,
@@ -204,6 +208,34 @@ pub struct Bridge {
 	pushed_interface_tweaks: Option<Arc<BTreeSet<extensions::InterfaceTweak>>>,
 }
 impl Bridge {
+	// Community ecosystem catalog entry points wired by the upcoming catalog UI wave.
+	#[allow(dead_code)]
+	pub fn community_state(&self) -> &crate::extensions::CommunityCatalogState {
+		&self.community
+	}
+
+	#[allow(dead_code)]
+	pub fn reload_community(&mut self) {
+		self.community.loading = true;
+		self.community.error = None;
+		self.queued_community_reload = true;
+	}
+
+	#[allow(dead_code)]
+	pub fn apply_community_theme(
+		&mut self,
+		theme_rel_path: String,
+		display_name: String,
+		expected_sha256: Option<String>,
+	) {
+		const MAX_QUEUED_COMMUNITY_THEMES: usize = 8;
+		if self.queued_community_themes.len() >= MAX_QUEUED_COMMUNITY_THEMES {
+			self.queued_community_themes.remove(0);
+		}
+		self.queued_community_themes
+			.push((theme_rel_path, display_name, expected_sha256));
+	}
+
 	fn tick_pending(&self, generation: u64, id: &str) -> bool {
 		self.pending
 			.values()
@@ -568,6 +600,7 @@ impl Bridge {
 					token,
 					Pending {
 						catalog: false,
+						community_reload: false,
 						theme_save: false,
 						generation,
 						cleanup: true,
@@ -722,7 +755,13 @@ impl Bridge {
 						self.apply_theme(ctx);
 						self.entries(messaging);
 					}
-					if pending.as_ref().is_some_and(|pending| pending.catalog) {
+					if pending
+						.as_ref()
+						.is_some_and(|pending| pending.community_reload)
+					{
+						self.community.loading = false;
+						self.community.error = Some(error);
+					} else if pending.as_ref().is_some_and(|pending| pending.catalog) {
 						messaging.extensions.status =
 							format!("Catalog refresh failed; keeping saved packages. {error}");
 					} else {
@@ -744,7 +783,9 @@ impl Bridge {
 					catalog,
 					installed,
 					starters,
+					community,
 				}) => {
+					self.community = community;
 					if let Some(catalog) = catalog {
 						self.catalog = catalog
 							.entries
@@ -770,6 +811,9 @@ impl Bridge {
 					self.refresh_cached_plugin_state();
 					self.apply_theme(ctx);
 					self.entries(messaging);
+				}
+				Ok(Event::CommunityLoaded(community)) => {
+					self.community = community;
 				}
 				Ok(Event::Catalog(catalog)) => {
 					self.catalog = catalog
@@ -1332,6 +1376,24 @@ impl Bridge {
 				}
 			}
 		}
+		if std::mem::take(&mut self.queued_community_reload) {
+			self.submit(Job::ReloadCommunity, None, state.generation, ctx, messaging);
+		}
+		for (theme_rel_path, display_name, expected_sha256) in
+			std::mem::take(&mut self.queued_community_themes)
+		{
+			self.submit(
+				Job::ApplyCommunityTheme {
+					theme_rel_path,
+					display_name,
+					expected_sha256,
+				},
+				None,
+				state.generation,
+				ctx,
+				messaging,
+			);
+		}
 		state.set_preserve_deleted_messages(
 			account.is_some()
 				&& self.installed.iter().any(|entry| {
@@ -1365,6 +1427,7 @@ impl Bridge {
 			|| self.pending.values().any(|pending| {
 				pending.preview.is_none()
 					&& !pending.catalog
+					&& !pending.community_reload
 					&& !pending.reactive()
 					&& pending.tick.is_none()
 			});
@@ -1541,6 +1604,7 @@ impl Bridge {
 							token,
 							Pending {
 								catalog: false,
+								community_reload: false,
 								theme_save: false,
 								generation,
 								cleanup: false,
@@ -1618,14 +1682,20 @@ impl Bridge {
 		let cleanup = matches!(job, Job::Disable { .. } | Job::Logout);
 		let theme_save = matches!(job, Job::SaveTheme { .. });
 		let catalog = matches!(job, Job::RefreshCatalog);
-		let reconcile =
-			cleanup || theme_save || matches!(job, Job::Enable { .. } | Job::SelectTheme { .. });
+		let community_reload = matches!(job, Job::ReloadCommunity);
+		let reconcile = cleanup
+			|| theme_save
+			|| matches!(
+				job,
+				Job::Enable { .. } | Job::SelectTheme { .. } | Job::ApplyCommunityTheme { .. }
+			);
 		match self.host.as_mut().unwrap().submit(job, ctx) {
 			Ok(token) => {
 				self.pending.insert(
 					token,
 					Pending {
 						catalog,
+						community_reload,
 						theme_save,
 						cleanup,
 						reconcile,
@@ -1637,7 +1707,10 @@ impl Bridge {
 				);
 			}
 			Err(error) => {
-				if let Some((id, _)) = preview {
+				if community_reload {
+					self.community.loading = false;
+					self.community.error = Some(error);
+				} else if let Some((id, _)) = preview {
 					messaging.extensions.receive_preview(id, None);
 				} else {
 					messaging.extensions.report_error(error);
@@ -1648,12 +1721,25 @@ impl Bridge {
 	fn source_for(&self, id: &str, sha256: &str, reviewed: bool) -> Option<InstallSource> {
 		self.starters
 			.get(id)
-			.filter(|_| reviewed)
+			.filter(|entry| {
+				reviewed
+					&& match &entry.source {
+						InstallSource::Bundled {
+							bytes,
+							sha256: bundled_sha256,
+							..
+						} => {
+							bundled_sha256.eq_ignore_ascii_case(sha256)
+								&& crate::extensions::sha256_hex(bytes).eq_ignore_ascii_case(sha256)
+						}
+						_ => source_hash(&entry.source).eq_ignore_ascii_case(sha256),
+					}
+			})
 			.map(|entry| entry.source.clone())
 			.or_else(|| {
 				self.catalog
 					.get(id)
-					.filter(|entry| reviewed && entry.sha256 == sha256)
+					.filter(|entry| reviewed && entry.sha256.eq_ignore_ascii_case(sha256))
 					.cloned()
 					.map(InstallSource::Catalog)
 			})
@@ -1661,7 +1747,9 @@ impl Bridge {
 				self.imported
 					.as_ref()
 					.filter(|source| {
-						!reviewed && source_id(source) == id && source_hash(source) == sha256
+						!reviewed
+							&& source_id(source) == id
+							&& source_hash(source).eq_ignore_ascii_case(sha256)
 					})
 					.cloned()
 			})
@@ -1860,6 +1948,7 @@ mod tests {
 			1,
 			Pending {
 				catalog: false,
+				community_reload: false,
 				theme_save: false,
 				generation: 7,
 				cleanup: false,
@@ -2274,25 +2363,46 @@ mod tests {
 			download_bytes: 100,
 			release_url: "https://example.org/release.json".into(),
 		};
-		let starter = Starter {
+		let synthetic_hash = crate::extensions::sha256_hex(b"synthetic");
+		let mismatch_starter = Starter {
 			source: InstallSource::Bundled {
-				bytes: b"synthetic",
+				bytes: b"different-bytes",
 				sha256: catalog.sha256.clone(),
 				manifest: catalog.manifest.clone(),
 			},
 			theme: None,
 			cover_image: None,
-			description: "Synthetic fixture",
+			description: "Mismatched synthetic fixture",
 			download_bytes: 100,
 		};
 		let mut bridge = Bridge {
 			imported: Some(imported),
-			starters: BTreeMap::from([(id.clone(), starter)]),
-			catalog: BTreeMap::from([(id.clone(), catalog)]),
+			starters: BTreeMap::from([(id.clone(), mismatch_starter)]),
+			catalog: BTreeMap::from([(id.clone(), catalog.clone())]),
 			..Default::default()
 		};
+		// Mismatched bundled starter bytes must fall through to the catalog entry.
 		assert!(matches!(
 			bridge.source_for(&id, &"b".repeat(64), true),
+			Some(InstallSource::Catalog(_))
+		));
+		// Exact bundled bytes hash match reuses the bundled starter.
+		bridge.starters.insert(
+			id.clone(),
+			Starter {
+				source: InstallSource::Bundled {
+					bytes: b"synthetic",
+					sha256: synthetic_hash.clone(),
+					manifest: catalog.manifest.clone(),
+				},
+				theme: None,
+				cover_image: None,
+				description: "Matching synthetic fixture",
+				download_bytes: 9,
+			},
+		);
+		assert!(matches!(
+			bridge.source_for(&id, &synthetic_hash, true),
 			Some(InstallSource::Bundled { .. })
 		));
 		bridge.starters.clear();

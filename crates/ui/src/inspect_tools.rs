@@ -14,7 +14,6 @@ use egui::{Color32, RichText, Stroke};
 use model::{
 	Channel, Guild, Id, Message, User,
 	permissions::{self as p, Overwrite},
-	power_modules::{MAX_KEYWORD_PATTERN_BYTES, MAX_KEYWORD_PATTERNS},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -189,88 +188,9 @@ pub fn format_latency_pill(latency_ms: u64) -> String {
 }
 
 /// Pure-Rust case-insensitive substring and wildcard (`*`, `?`) matcher for `KeywordNotify`.
-/// Uses bounded iterative matching (no regex engine, no recursion, no backtracking blow-up).
+/// Delegates to [`model::power_modules::keyword_matches`] so timeline and desktop alerts share one matcher.
 pub fn keyword_matches<'a>(text: &str, patterns: &'a [String]) -> Option<&'a str> {
-	if text.is_empty() || patterns.is_empty() {
-		return None;
-	}
-	let text_lower: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
-	for pattern in patterns.iter().take(MAX_KEYWORD_PATTERNS) {
-		let trimmed = pattern.trim();
-		if trimmed.is_empty() || trimmed.len() > MAX_KEYWORD_PATTERN_BYTES {
-			continue;
-		}
-		let pat_lower: Vec<char> = trimmed.chars().flat_map(char::to_lowercase).collect();
-		if pat_lower.is_empty() {
-			continue;
-		}
-		let matched = if pat_lower.iter().any(|&c| c == '*' || c == '?') {
-			wildcard_contains(&text_lower, &pat_lower)
-		} else {
-			slice_contains(&text_lower, &pat_lower)
-		};
-		if matched {
-			return Some(pattern.as_str());
-		}
-	}
-	None
-}
-
-fn slice_contains(haystack: &[char], needle: &[char]) -> bool {
-	if needle.is_empty() || needle.len() > haystack.len() {
-		return false;
-	}
-	haystack
-		.windows(needle.len())
-		.any(|window| window == needle)
-}
-
-/// Iterative two-pointer wildcard matcher with implicit substring semantics (`*pattern*`).
-/// `*` matches zero or more characters; `?` matches any single character.
-fn wildcard_contains(text: &[char], pattern: &[char]) -> bool {
-	// Wrap pattern with leading and trailing `*` so `err*404` matches inside `"Got error 404!"`.
-	let mut full = Vec::with_capacity(pattern.len() + 2);
-	if pattern.first() != Some(&'*') {
-		full.push('*');
-	}
-	for &ch in pattern {
-		if ch == '*' && full.last() == Some(&'*') {
-			continue;
-		}
-		full.push(ch);
-	}
-	if full.last() != Some(&'*') {
-		full.push('*');
-	}
-	// A pattern of only `*` carries no literal/single-char constraint; ignore it.
-	if full.iter().all(|&c| c == '*') {
-		return false;
-	}
-
-	let (mut ti, mut pi) = (0usize, 0usize);
-	let mut star_pi: Option<usize> = None;
-	let mut star_ti = 0usize;
-
-	while ti < text.len() {
-		if pi < full.len() && (full[pi] == '?' || full[pi] == text[ti]) {
-			ti += 1;
-			pi += 1;
-		} else if pi < full.len() && full[pi] == '*' {
-			star_pi = Some(pi);
-			star_ti = ti;
-			pi += 1;
-		} else if let Some(sp) = star_pi {
-			star_ti += 1;
-			ti = star_ti;
-			pi = sp + 1;
-		} else {
-			return false;
-		}
-	}
-	while pi < full.len() && full[pi] == '*' {
-		pi += 1;
-	}
-	pi == full.len()
+	model::power_modules::keyword_matches(text, patterns)
 }
 
 /// Minimal pure-Rust JSON value for bounded `ViewRaw` inspection without adding crate dependencies.

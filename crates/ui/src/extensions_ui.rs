@@ -4409,6 +4409,7 @@ mod tests {
 			bio: String::new(),
 			pronouns: String::new(),
 			joined_at: None,
+			theme_colors: None,
 		};
 		ctx.enable_accesskit();
 		let mut shop = ExtensionUi::default();

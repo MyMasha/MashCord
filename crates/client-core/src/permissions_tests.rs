@@ -62,6 +62,7 @@ fn profile_roles_follow_hierarchy_when_the_gateway_list_does_not() {
 		bio: String::new(),
 		pronouns: String::new(),
 		joined_at: None,
+		theme_colors: None,
 	};
 	let names = |state: &State| -> Vec<String> {
 		state
@@ -179,6 +180,7 @@ fn large_startup() -> crate::Startup {
 		session_dnd: Some(false),
 		warnings: Default::default(),
 		threads: Vec::new(),
+		initial_status: None,
 	};
 	let mut reads = Vec::new();
 	let mut settings = Vec::new();
@@ -409,6 +411,8 @@ fn channel(id: u64, kind: u8, parent: Option<Id>) -> Channel {
 	Channel {
 		user_limit: None,
 		slowmode: 0,
+		topic: None,
+		owner_id: None,
 		nsfw: false,
 		id: Id(id),
 		guild: Some(Id(10)),
@@ -447,6 +451,8 @@ fn message(id: u64, channel: Id) -> Message {
 		application_id: None,
 		flags: 0,
 		ephemeral: false,
+		loading: false,
+		tts: false,
 		extra_content: Default::default(),
 		embeds: vec![],
 		attachments: vec![],
@@ -1349,6 +1355,8 @@ fn deleting_an_unassigned_role_prunes_its_overwrites_and_invalidates_cached_deci
 						patch: ChannelPatch {
 							user_limit: Patch::Absent,
 							slowmode: Patch::Absent,
+							topic: model::Patch::Absent,
+							owner_id: model::Patch::Absent,
 							nsfw: Patch::Absent,
 							icon: model::Patch::Absent,
 							id: Id(30),

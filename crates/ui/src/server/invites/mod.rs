@@ -342,7 +342,7 @@ impl InvitesUi {
 												},
 											);
 											let streamer_mode =
-												crate::privacy_tools::is_streamer_mode_active(
+												crate::privacy_tools::streamer_hide_invites(
 													ui.ctx(),
 												);
 											let shown_code = if copied {

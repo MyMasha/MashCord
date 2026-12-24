@@ -15,6 +15,14 @@ fn snapshot(state: &State, guild: Id) -> Settings {
 		guild,
 		name: server.name.clone(),
 		icon: server.icon.clone(),
+		owner_id: state.user.as_ref().map(|user| user.id),
+		banner: None,
+		splash: None,
+		preferred_locale: "en-US".into(),
+		premium_progress_bar_enabled: false,
+		mfa_level: 0,
+		premium_tier: 2,
+		premium_subscription_count: 7,
 		banner_color: Some(0x245ae8),
 		traits: vec![
 			Trait {
@@ -58,6 +66,12 @@ pub fn execute(state: &State, guild: Id, request: u64, edit: Option<Box<Edit>>) 
 		edit.apply(&mut value);
 		if matches!(edit.icon, model::Patch::Value(_)) {
 			value.icon = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+		}
+		if matches!(edit.banner, model::Patch::Value(_)) {
+			value.banner = Some("cccccccccccccccccccccccccccccccc".into());
+		}
+		if matches!(edit.splash, model::Patch::Value(_)) {
+			value.splash = Some("dddddddddddddddddddddddddddddddd".into());
 		}
 	}
 	assert!(value.valid(), "synthetic server settings remain valid");
@@ -308,8 +322,10 @@ pub fn execute_admin(
 		}
 		Action::SetRole { user, .. }
 		| Action::SetNickname { user, .. }
+		| Action::SetOwnNickname { user, .. }
 		| Action::Timeout { user, .. } => {
 			// Context menus act on live member rows without the settings member page.
+			let is_own = matches!(action, Action::SetOwnNickname { .. });
 			let Some(mut member) = state
 				.server_admin
 				.members
@@ -338,6 +354,25 @@ pub fn execute_admin(
 							_ => None,
 						})
 				})
+				.or_else(|| {
+					is_own.then(|| {
+						state
+							.user
+							.as_ref()
+							.filter(|own| own.id == user)
+							.map(|own| Member {
+								user: own.clone(),
+								nick: None,
+								roles: Vec::new(),
+								joined_at: None,
+								join_source: None,
+								invite_code: None,
+								flags: None,
+								unusual_dm_until: None,
+								timeout_until: None,
+							})
+					})?
+				})
 			else {
 				return Event::ServerAdmin(client_core::server_admin::Event {
 					guild,
@@ -352,7 +387,7 @@ pub fn execute_admin(
 						member.roles.push(role);
 					}
 				}
-				Action::SetNickname { nick, .. } => {
+				Action::SetNickname { nick, .. } | Action::SetOwnNickname { nick, .. } => {
 					member.nick = (!nick.is_empty()).then_some(nick)
 				}
 				Action::Timeout { seconds, .. } => {
@@ -381,8 +416,36 @@ pub fn execute_admin(
 				}],
 			}
 		})),
+		Action::SearchBans { query } => {
+			let needle = query.trim().to_lowercase();
+			let mut bans =
+				state
+					.server_admin
+					.bans
+					.clone()
+					.unwrap_or_else(|| model::server_admin::Bans {
+						guild,
+						items: vec![model::server_admin::Ban {
+							user: model::User {
+								primary_guild: None,
+								cosmetics: None,
+								id: Id(9501),
+								name: "synthetic-banned".into(),
+								avatar: None,
+								discriminator: 0,
+								kind: Default::default(),
+								webhook: false,
+							},
+							reason: Some("Spam / Scam".into()),
+						}],
+					});
+			bans.items.retain(|ban| {
+				ban.user.name.to_lowercase().contains(&needle) || ban.user.id.to_string() == needle
+			});
+			Outcome::Bans(bans)
+		}
 		Action::Voice { user, .. } => Outcome::VoiceUpdated(user),
-		Action::Kick { user } | Action::Ban { user, .. } | Action::BanById { user, .. } => {
+		Action::Kick { user, .. } | Action::Ban { user, .. } | Action::BanById { user, .. } => {
 			Outcome::Kicked(user)
 		}
 		Action::Unban { user, .. } => Outcome::Unbanned(user),
@@ -711,14 +774,25 @@ pub fn open(state: &mut State, messaging: &mut ui::MessagingUi) {
 	if let Some(page) =
 		std::env::args().find_map(|arg| arg.strip_prefix("--demo-server-page=").map(str::to_owned))
 	{
-		if let Some(Command::ServerAdmin {
-			guild,
-			request,
-			action,
-		}) = messaging.preview_server_admin(state, guild, &page)
+		if let Some(command) = messaging.preview_server_admin(state, guild, &page)
 			&& !loading
 		{
-			let event = execute_admin(state, guild, request, *action);
+			let event = match command {
+				Command::ServerAdmin {
+					guild,
+					request,
+					action,
+				} => execute_admin(state, guild, request, *action),
+				Command::ServerExtras {
+					guild,
+					request,
+					action,
+				} => {
+					let mut next_id = 9900;
+					execute_extras(state, guild, request, *action, &mut next_id)
+				}
+				_ => return,
+			};
 			state.apply(Envelope {
 				generation: state.generation,
 				event,
@@ -1022,4 +1096,349 @@ fn execute_audit_log(
 	};
 	assert!(page.valid_response());
 	model::server_admin::Result::AuditLog(page)
+}
+
+#[allow(dead_code)] // Called by the desktop binary; profile_preview shares this fixture module.
+pub fn execute_extras(
+	state: &State,
+	guild: Option<Id>,
+	request: u64,
+	action: model::server_extras::Action,
+	next_id: &mut u64,
+) -> Event {
+	use model::server_extras::{
+		Action, AdminOnboarding, AdminOnboardingOption, AdminOnboardingPrompt, AutoModAction,
+		AutoModRule, AutoModTriggerMetadata, GuildTemplate, GuildVanityUrl, GuildWidgetSettings,
+		Outcome, SoundboardSound, WelcomeScreen, WelcomeScreenChannel,
+	};
+	assert!(
+		action.valid(),
+		"synthetic server extras action must satisfy wire bounds"
+	);
+	let guild_id = guild.unwrap_or(Id(10));
+	let first_channel = state
+		.channels
+		.iter()
+		.find(|c| c.guild == Some(guild_id) && c.kind == 0)
+		.map(|c| c.id)
+		.unwrap_or(Id(20));
+	let outcome = match action {
+		Action::LoadAutoMod => {
+			let items = state
+				.server_extras
+				.automod
+				.items
+				.as_ref()
+				.filter(|_| state.server_extras.guild == Some(guild_id))
+				.cloned()
+				.unwrap_or_else(|| {
+					vec![AutoModRule {
+						id: Id(9601),
+						guild_id,
+						name: "Block Spam Links".into(),
+						creator_id: state.user.as_ref().map(|u| u.id),
+						event_type: 1,
+						trigger_type: 1,
+						trigger_metadata: AutoModTriggerMetadata {
+							keyword_filter: vec!["free-nitro*".into()],
+							regex_patterns: Vec::new(),
+							presets: Vec::new(),
+							allow_list: vec!["discord.com".into()],
+							mention_total_limit: None,
+							mention_raid_protection_enabled: false,
+						},
+						actions: vec![AutoModAction {
+							kind: 1,
+							channel_id: None,
+							duration_seconds: None,
+							custom_message: Some("Message blocked by AutoMod.".into()),
+						}],
+						enabled: true,
+						exempt_roles: Vec::new(),
+						exempt_channels: Vec::new(),
+					}]
+				});
+			Outcome::AutoModRules(items)
+		}
+		Action::CreateAutoMod(edit) => {
+			*next_id += 1;
+			Outcome::AutoModRuleSaved(Box::new(AutoModRule {
+				id: Id(*next_id),
+				guild_id,
+				name: edit.name,
+				creator_id: state.user.as_ref().map(|u| u.id),
+				event_type: edit.event_type,
+				trigger_type: edit.trigger_type,
+				trigger_metadata: edit.trigger_metadata,
+				actions: edit.actions,
+				enabled: edit.enabled,
+				exempt_roles: edit.exempt_roles,
+				exempt_channels: edit.exempt_channels,
+			}))
+		}
+		Action::UpdateAutoMod { rule_id, edit } => {
+			Outcome::AutoModRuleSaved(Box::new(AutoModRule {
+				id: rule_id,
+				guild_id,
+				name: edit.name,
+				creator_id: state.user.as_ref().map(|u| u.id),
+				event_type: edit.event_type,
+				trigger_type: edit.trigger_type,
+				trigger_metadata: edit.trigger_metadata,
+				actions: edit.actions,
+				enabled: edit.enabled,
+				exempt_roles: edit.exempt_roles,
+				exempt_channels: edit.exempt_channels,
+			}))
+		}
+		Action::DeleteAutoMod { rule_id } => Outcome::AutoModRuleDeleted { rule_id },
+		Action::LoadSoundboard => {
+			let items = state
+				.server_extras
+				.soundboard
+				.items
+				.as_ref()
+				.filter(|_| state.server_extras.guild == Some(guild_id))
+				.cloned()
+				.unwrap_or_else(|| {
+					vec![SoundboardSound {
+						sound_id: Id(9701),
+						name: "Airhorn".into(),
+						volume: 0.85,
+						emoji_id: None,
+						emoji_name: Some("🎺".into()),
+						guild_id: Some(guild_id),
+						available: true,
+						user: state.user.clone(),
+					}]
+				});
+			Outcome::SoundboardSounds(items)
+		}
+		Action::CreateSoundboard(create) => {
+			*next_id += 1;
+			Outcome::SoundboardSoundSaved(Box::new(SoundboardSound {
+				sound_id: Id(*next_id),
+				name: create.name,
+				volume: create.volume.unwrap_or(1.0),
+				emoji_id: create.emoji_id,
+				emoji_name: create.emoji_name,
+				guild_id: Some(guild_id),
+				available: true,
+				user: state.user.clone(),
+			}))
+		}
+		Action::UpdateSoundboard { sound_id, edit } => {
+			let mut existing = state
+				.server_extras
+				.soundboard
+				.items
+				.as_ref()
+				.and_then(|items| items.iter().find(|s| s.sound_id == sound_id))
+				.cloned()
+				.unwrap_or_else(|| SoundboardSound {
+					sound_id,
+					name: "Airhorn".into(),
+					volume: 1.0,
+					emoji_id: None,
+					emoji_name: None,
+					guild_id: Some(guild_id),
+					available: true,
+					user: state.user.clone(),
+				});
+			if let Some(name) = edit.name {
+				existing.name = name;
+			}
+			if let Some(volume) = edit.volume {
+				existing.volume = volume;
+			}
+			match edit.emoji_id {
+				model::Patch::Absent => {}
+				model::Patch::Null => existing.emoji_id = None,
+				model::Patch::Value(id) => existing.emoji_id = Some(id),
+			}
+			match edit.emoji_name {
+				model::Patch::Absent => {}
+				model::Patch::Null => existing.emoji_name = None,
+				model::Patch::Value(name) => existing.emoji_name = Some(name),
+			}
+			Outcome::SoundboardSoundSaved(Box::new(existing))
+		}
+		Action::DeleteSoundboard { sound_id } => Outcome::SoundboardSoundDeleted { sound_id },
+		Action::LoadWidget => {
+			let widget = state
+				.server_extras
+				.widget
+				.data
+				.filter(|_| state.server_extras.guild == Some(guild_id))
+				.unwrap_or(GuildWidgetSettings {
+					enabled: true,
+					channel_id: Some(first_channel),
+				});
+			Outcome::Widget(widget)
+		}
+		Action::UpdateWidget(settings) => Outcome::Widget(settings),
+		Action::LoadTemplates => {
+			let items = state
+				.server_extras
+				.templates
+				.items
+				.as_ref()
+				.filter(|_| state.server_extras.guild == Some(guild_id))
+				.cloned()
+				.unwrap_or_else(|| {
+					vec![GuildTemplate {
+						code: "demoTpl123".into(),
+						name: "Community Starter".into(),
+						description: Some("Default channels and roles.".into()),
+						usage_count: 3,
+						creator: state.user.clone(),
+						created_at: Some("2026-09-12T10:00:00+00:00".into()),
+						updated_at: Some("2026-09-12T10:00:00+00:00".into()),
+						source_guild_id: guild_id,
+						is_dirty: Some(false),
+					}]
+				});
+			Outcome::Templates(items)
+		}
+		Action::CreateTemplate(edit) => Outcome::TemplateSaved(Box::new(GuildTemplate {
+			code: format!("tpl{request}"),
+			name: edit.name,
+			description: edit.description,
+			usage_count: 0,
+			creator: state.user.clone(),
+			created_at: Some("2026-09-12T10:00:00+00:00".into()),
+			updated_at: Some("2026-09-12T10:00:00+00:00".into()),
+			source_guild_id: guild_id,
+			is_dirty: Some(false),
+		})),
+		Action::UpdateTemplate { code, edit } => Outcome::TemplateSaved(Box::new(GuildTemplate {
+			code,
+			name: edit.name,
+			description: edit.description,
+			usage_count: 0,
+			creator: state.user.clone(),
+			created_at: Some("2026-09-12T10:00:00+00:00".into()),
+			updated_at: Some("2026-09-12T10:05:00+00:00".into()),
+			source_guild_id: guild_id,
+			is_dirty: Some(false),
+		})),
+		Action::SyncTemplate { code } => {
+			let mut tpl = state
+				.server_extras
+				.templates
+				.items
+				.as_ref()
+				.and_then(|items| items.iter().find(|t| t.code == code))
+				.cloned()
+				.unwrap_or_else(|| GuildTemplate {
+					code,
+					name: "Community Starter".into(),
+					description: None,
+					usage_count: 0,
+					creator: state.user.clone(),
+					created_at: None,
+					updated_at: None,
+					source_guild_id: guild_id,
+					is_dirty: Some(false),
+				});
+			tpl.is_dirty = Some(false);
+			Outcome::TemplateSaved(Box::new(tpl))
+		}
+		Action::DeleteTemplate { code } => Outcome::TemplateDeleted { code },
+		Action::PreviewTemplate { code } => Outcome::TemplatePreview(Box::new(GuildTemplate {
+			code,
+			name: "Community Starter".into(),
+			description: Some("Previewed synthetic template.".into()),
+			usage_count: 12,
+			creator: state.user.clone(),
+			created_at: Some("2026-09-12T10:00:00+00:00".into()),
+			updated_at: Some("2026-09-12T10:00:00+00:00".into()),
+			source_guild_id: guild_id,
+			is_dirty: Some(false),
+		})),
+		Action::CreateGuildFromTemplate(_) => {
+			*next_id += 1;
+			Outcome::GuildCreatedFromTemplate(Id(*next_id))
+		}
+		Action::LoadVanityUrl => {
+			let vanity = state
+				.server_extras
+				.vanity
+				.data
+				.as_ref()
+				.filter(|_| state.server_extras.guild == Some(guild_id))
+				.cloned()
+				.unwrap_or_else(|| GuildVanityUrl {
+					code: Some("mashcord-demo".into()),
+					uses: 42,
+				});
+			Outcome::VanityUrl(vanity)
+		}
+		Action::UpdateVanityUrl { code } => Outcome::VanityUrl(GuildVanityUrl { code, uses: 0 }),
+		Action::LoadWelcomeScreen => {
+			let screen = state
+				.server_extras
+				.welcome_screen
+				.data
+				.as_ref()
+				.filter(|_| state.server_extras.guild == Some(guild_id))
+				.cloned()
+				.unwrap_or_else(|| WelcomeScreen {
+					enabled: true,
+					description: Some("Welcome to the synthetic workspace!".into()),
+					welcome_channels: vec![WelcomeScreenChannel {
+						channel_id: first_channel,
+						description: "Say hello to everyone".into(),
+						emoji_id: None,
+						emoji_name: Some("👋".into()),
+					}],
+				});
+			Outcome::WelcomeScreen(screen)
+		}
+		Action::UpdateWelcomeScreen(screen) => Outcome::WelcomeScreen(screen),
+		Action::LoadAdminOnboarding => {
+			let onboarding = state
+				.server_extras
+				.onboarding
+				.data
+				.as_ref()
+				.filter(|_| state.server_extras.guild == Some(guild_id))
+				.cloned()
+				.unwrap_or_else(|| AdminOnboarding {
+					guild_id,
+					prompts: vec![AdminOnboardingPrompt {
+						id: Id(9801),
+						kind: 0,
+						title: "What brings you here?".into(),
+						single_select: false,
+						required: false,
+						in_onboarding: true,
+						options: vec![AdminOnboardingOption {
+							id: Id(9802),
+							channel_ids: vec![first_channel],
+							role_ids: Vec::new(),
+							emoji_id: None,
+							emoji_name: Some("✨".into()),
+							emoji_animated: false,
+							title: "General chat".into(),
+							description: Some("Join the main lounge".into()),
+						}],
+					}],
+					default_channel_ids: vec![first_channel],
+					enabled: true,
+					mode: 0,
+				});
+			Outcome::AdminOnboarding(Box::new(onboarding))
+		}
+		Action::UpdateAdminOnboarding(onboarding) => Outcome::AdminOnboarding(onboarding),
+	};
+	assert!(
+		outcome.valid(),
+		"synthetic server extras outcome must stay bounded"
+	);
+	Event::ServerExtras {
+		guild,
+		request,
+		result: Ok(outcome),
+	}
 }

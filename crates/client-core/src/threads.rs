@@ -256,6 +256,8 @@ mod tests {
 		let channel = |id, guild, parent_id: Option<u64>, kind| Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: Id(id),
 			guild: Some(Id(guild)),
@@ -429,6 +431,8 @@ mod tests {
 			application_id: None,
 			flags: 0,
 			ephemeral: false,
+			loading: false,
+			tts: false,
 			extra_content: Default::default(),
 			embeds: vec![],
 			embeds_suppressed: false,
@@ -524,6 +528,8 @@ mod tests {
 		let channel = |id, guild, parent_id: Option<u64>, kind| Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: Id(id),
 			guild: Some(Id(guild)),

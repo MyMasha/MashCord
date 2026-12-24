@@ -1687,9 +1687,11 @@ mod tests {
 			pins: true,
 			channel,
 			guild: None,
+			global_dm: false,
 			query: String::new(),
 			before: None,
 			oldest: false,
+			sort: model::SearchSort::Newest,
 			offset: 0,
 			total: None,
 			pin_before: None,
@@ -1807,6 +1809,7 @@ mod tests {
 					overwrites: vec![],
 					forum: None,
 					voice: None,
+					..Edit::default()
 				})),
 			}),
 		});

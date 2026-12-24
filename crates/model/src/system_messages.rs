@@ -409,6 +409,8 @@ mod tests {
 			components: vec![],
 			application_id: None,
 			ephemeral: false,
+			loading: false,
+			tts: false,
 			kind,
 			author: User {
 				primary_guild: None,

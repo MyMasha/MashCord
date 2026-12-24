@@ -75,6 +75,8 @@ pub struct Menu {
 	follow: bool,
 	/// Leave custom emoji that need Nitro out of `:` suggestions.
 	pub hide_nitro_emojis: bool,
+	/// Suppress `:` emoji autocomplete suggestions when Chat expression suggestions are off.
+	pub hide_expression_suggestions: bool,
 	pub editing: bool,
 }
 pub struct Pick {
@@ -726,42 +728,44 @@ impl Menu {
 				.collect(),
 			Kind::Emoji => {
 				let mut out = Vec::with_capacity(EMOJI_LIMIT);
-				for guild in &state.guilds {
-					let source_match = rank(&query, &guild.name, Id(0)).map(|_| 2);
-					for emoji in guild.emojis.iter().flatten() {
-						if let Some(rank) = rank(&query, &emoji.name, Id(0)).or(source_match)
-							&& emoji.valid() && (state.can_send(channel)
-							|| state
-								.custom_emoji_unavailable_reason(channel, guild.id, emoji)
-								.is_none()) && !(self.hide_nitro_emojis
-							&& state.custom_emoji_requires_nitro(channel, guild.id, emoji))
-						{
-							push_emoji(&mut out, (rank, 0, emoji.id.0), || Candidate::Custom {
-								id: emoji.id,
-								name: emoji.name.clone(),
-								animated: emoji.animated,
-								image_fallback: !state
-									.can_send_custom_emoji(channel, guild.id, emoji),
-								server: guild.name.chars().take(120).collect(),
-							});
+				if !self.hide_expression_suggestions {
+					for guild in &state.guilds {
+						let source_match = rank(&query, &guild.name, Id(0)).map(|_| 2);
+						for emoji in guild.emojis.iter().flatten() {
+							if let Some(rank) = rank(&query, &emoji.name, Id(0)).or(source_match)
+								&& emoji.valid() && (state.can_send(channel)
+								|| state
+									.custom_emoji_unavailable_reason(channel, guild.id, emoji)
+									.is_none()) && !(self.hide_nitro_emojis
+								&& state.custom_emoji_requires_nitro(channel, guild.id, emoji))
+							{
+								push_emoji(&mut out, (rank, 0, emoji.id.0), || Candidate::Custom {
+									id: emoji.id,
+									name: emoji.name.clone(),
+									animated: emoji.animated,
+									image_fallback: !state
+										.can_send_custom_emoji(channel, guild.id, emoji),
+									server: guild.name.chars().take(120).collect(),
+								});
+							}
 						}
 					}
-				}
-				for (index, ((text, _), code)) in crate::emoji::picker::standard()
-					.iter()
-					.zip(crate::emoji::picker::shortcodes())
-					.enumerate()
-				{
-					let rank = crate::emoji::picker::discord_names()[index]
-						.2
-						.split(',')
-						.filter_map(|alias| rank(&query, alias, Id(0)))
-						.min();
-					if let Some(rank) = rank {
-						push_emoji(&mut out, (rank, 1, index as u64), || Candidate::Unicode {
-							text,
-							code,
-						});
+					for (index, ((text, _), code)) in crate::emoji::picker::standard()
+						.iter()
+						.zip(crate::emoji::picker::shortcodes())
+						.enumerate()
+					{
+						let rank = crate::emoji::picker::discord_names()[index]
+							.2
+							.split(',')
+							.filter_map(|alias| rank(&query, alias, Id(0)))
+							.min();
+						if let Some(rank) = rank {
+							push_emoji(&mut out, (rank, 1, index as u64), || Candidate::Unicode {
+								text,
+								code,
+							});
+						}
 					}
 				}
 				out
@@ -1728,6 +1732,8 @@ mod tests {
 			state.channels.push(model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				last_message: None,
 				id: Id(1),
@@ -2028,6 +2034,8 @@ mod tests {
 		Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: Id(id),
 			guild,
@@ -2383,6 +2391,7 @@ pub fn debug_role_mentions_check(state: &mut State) {
 		author.name = "Other".into();
 		let message = model::Message {
 			poll: None,
+			tts: false,
 			sticker_items: vec![],
 			id: Id(2),
 			channel,
@@ -2402,6 +2411,7 @@ pub fn debug_role_mentions_check(state: &mut State) {
 			components: vec![],
 			application_id: None,
 			ephemeral: false,
+			loading: false,
 			flags: 0,
 			embeds: vec![],
 			attachments: vec![],

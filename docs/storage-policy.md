@@ -1,5 +1,20 @@
 # Local storage policy and audit
 
+## Stage, soundboard, events & preference bounds (December 2026)
+
+- **Stage & Scheduled Events**: Held strictly in bounded session RAM (`stage_instances <= 512`,
+  `stage_voice_states <= 4096`, `scheduled_events <= 256`, `voice_effects <= 16/channel, 64 total`)
+  and cleared on logout/disconnect. Nothing is written to disk.
+- **Soundboard audio cache**: Remote CDN audio (`https://cdn.discordapp.com/soundboard-sounds/{id}`)
+  is downloaded with redirects disabled, capped at `1 MiB` per clip, and held only in an in-memory
+  8-entry LRU cache inside `SoundboardPlayer`. No soundboard audio files are persisted to disk.
+- **Per-stream volumes**: Stored in a session-only `BTreeMap<Id, u8>` (`0..=200`) and cleared on
+  leaving a call or stopping streams.
+- **Extended `AppPreferences` & `account_presence`**: Additional device-local voice/accessibility/
+  streamer preferences (including `soundboard_volume`) persist within the existing bounded
+  `app_preferences` row; custom status emoji metadata persists within the existing bounded
+  `account_presence` record. No new database files, cookies, or telemetry stores were added.
+
 ## Discord device state (November 13, 2026)
 
 REST now keeps the cookies Discord sets, as a browser profile does, so each launch is the same

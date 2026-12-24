@@ -313,6 +313,8 @@ mod tests {
 		Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id,
 			guild: Some(Id(1)),
@@ -334,6 +336,8 @@ mod tests {
 			sticker_items: Vec::new(),
 			flags: 0,
 			ephemeral: false,
+			loading: false,
+			tts: false,
 			components: vec![],
 			application_id: None,
 			reactions: None,

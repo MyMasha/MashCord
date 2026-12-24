@@ -43,6 +43,10 @@ pub struct NotificationOptions {
 	pub mute_duration: Option<u32>,
 	pub suppress_everyone: Option<bool>,
 	pub suppress_roles: Option<bool>,
+	pub mute_scheduled_events: Option<bool>,
+	pub mobile_push: Option<bool>,
+	/// `0` = Default, `1` = Disabled, `2` = Enabled.
+	pub notify_highlights: Option<u8>,
 }
 impl NotificationOptions {
 	pub fn valid(self) -> bool {
@@ -52,10 +56,14 @@ impl NotificationOptions {
 		};
 		duration_ok
 			&& self.level.is_none_or(|level| level <= 3)
+			&& self.notify_highlights.is_none_or(|h| h <= 2)
 			&& (self.level.is_some()
 				|| self.muted.is_some()
 				|| self.suppress_everyone.is_some()
-				|| self.suppress_roles.is_some())
+				|| self.suppress_roles.is_some()
+				|| self.mute_scheduled_events.is_some()
+				|| self.mobile_push.is_some()
+				|| self.notify_highlights.is_some())
 	}
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +110,7 @@ pub struct Actions {
 	status: Option<(Id, &'static str)>,
 	invite: Option<(Id, Id, String, Instant, InviteOptions)>,
 	sending: Option<(Id, Id, u64, String)>,
+	sending_direct: Option<u64>,
 	sent: std::collections::BTreeMap<Id, InviteStatus>,
 }
 impl Actions {
@@ -110,6 +119,13 @@ impl Actions {
 			sequence: self.sequence,
 			..Self::default()
 		};
+	}
+
+	pub(crate) fn is_self_leaving(&self, guild: Id) -> bool {
+		matches!(
+			self.pending,
+			Some((Action::Leave(id) | Action::Delete(id), _, _)) if id == guild
+		)
 	}
 }
 impl State {
@@ -157,6 +173,15 @@ impl State {
 						&& options
 							.suppress_roles
 							.is_none_or(|value| setting.suppress_roles == Some(value))
+						&& options
+							.mute_scheduled_events
+							.is_none_or(|value| setting.mute_scheduled_events == Some(value))
+						&& options
+							.mobile_push
+							.is_none_or(|value| setting.mobile_push == Some(value))
+						&& options
+							.notify_highlights
+							.is_none_or(|value| setting.notify_highlights == Some(value))
 				});
 		}
 	}
@@ -177,6 +202,55 @@ impl State {
 			.as_ref()
 			.filter(|i| i.0 == guild)?;
 		self.server_actions.sent.get(&user).copied()
+	}
+	/// Servers where the current account can create and send an invite (`guild_id`, `name`, `channel_id`).
+	pub fn invitable_servers(&self) -> Vec<(Id, &str, Id)> {
+		self.guilds
+			.iter()
+			.filter_map(|guild| {
+				self.invite_channel(guild.id)
+					.map(|channel| (guild.id, guild.name.as_str(), channel))
+			})
+			.collect()
+	}
+	/// One-click invite of a non-blocked user to a server: creates a fresh invite if needed,
+	/// opens the DM, and sends the invite link.
+	pub fn invite_user_to_server(&mut self, guild: Id, user: Id) -> Option<Command> {
+		if self.server_invite_pending()
+			|| self.server_action_pending()
+			|| (!self.demo && (self.auth != AuthState::Authenticated || !self.gateway_connected))
+			|| user.0 == 0
+			|| self.user.as_ref().is_some_and(|me| me.id == user)
+			|| self.user_blocked(user) != Some(false)
+			|| matches!(
+				self.server_invite_status(guild, user),
+				Some(InviteStatus::Sent | InviteStatus::Failed(Failure::Ambiguous))
+			) || self.server_actions.sent.len() >= crate::user_actions::MAX_RELATIONSHIPS
+		{
+			return None;
+		}
+		if self.created_invite(guild).is_some() && self.friends().any(|friend| friend.id == user) {
+			return self.send_server_invite(guild, user);
+		}
+		let channel = self.invite_channel(guild)?;
+		self.server_actions.sequence = self.server_actions.sequence.wrapping_add(1);
+		let request = self.server_actions.sequence;
+		self.send_sequence = self.send_sequence.wrapping_add(1);
+		let epoch = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap_or_default()
+			.as_millis();
+		let nonce = crate::fingerprint::nonce(epoch, self.send_sequence);
+		self.server_actions.sending = Some((guild, user, request, nonce.clone()));
+		self.server_actions.sending_direct = Some(request);
+		self.server_actions.status = None;
+		Some(Command::InviteToServer {
+			guild,
+			channel,
+			user,
+			nonce,
+			request,
+		})
 	}
 	pub fn send_server_invite(&mut self, guild: Id, user: Id) -> Option<Command> {
 		if self.server_invite_pending()
@@ -224,7 +298,19 @@ impl State {
 		if (*g, *u, *r) != (guild, user, request) {
 			return Ok(());
 		}
+		let direct = self.server_actions.sending_direct == Some(request);
 		let result = result.and_then(|(channel, message)| {
+			let invite_matches = if direct {
+				message
+					.content
+					.strip_prefix("https://discord.gg/")
+					.is_some_and(crate::invites::valid_code)
+			} else {
+				self.server_actions
+					.invite
+					.as_ref()
+					.is_some_and(|i| i.0 == guild && i.2 == message.content)
+			};
 			if channel.guild.is_some()
 				|| channel.kind != 1
 				|| channel.recipients.len() != 1
@@ -237,11 +323,7 @@ impl State {
 					.user
 					.as_ref()
 					.is_none_or(|owner| owner.id != message.author.id)
-				|| self
-					.server_actions
-					.invite
-					.as_ref()
-					.is_none_or(|i| i.0 != guild || i.2 != message.content)
+				|| !invite_matches
 			{
 				Err(Failure::Ambiguous)
 			} else {
@@ -249,6 +331,7 @@ impl State {
 			}
 		});
 		self.server_actions.sending = None;
+		self.server_actions.sending_direct = None;
 		match result {
 			Ok((channel, message)) => {
 				self.server_actions.sent.insert(user, InviteStatus::Sent);
@@ -615,6 +698,8 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(3),
 				guild: Some(Id(2)),
@@ -994,5 +1079,46 @@ mod tests {
 			}),
 		});
 		assert_eq!(state.created_invite(Id(2)), None);
+	}
+
+	#[test]
+	fn wave3a_server_notifications_update_events_mobile_push_and_highlights() {
+		let mut state = state();
+		state
+			.apply_notification_preferences(crate::notifications::Event::Settings {
+				entries: vec![],
+				replace: true,
+			})
+			.unwrap();
+		let initial = state.server_notification_settings(Id(2));
+		assert_eq!(initial.mute_scheduled_events, Some(false));
+		assert_eq!(initial.mobile_push, Some(true));
+		assert_eq!(initial.notify_highlights, Some(0));
+
+		let options = NotificationOptions {
+			mute_scheduled_events: Some(true),
+			mobile_push: Some(false),
+			notify_highlights: Some(2),
+			..Default::default()
+		};
+		let cmd = state.update_server_notifications(Id(2), options).unwrap();
+		finish(&mut state, cmd, Ok(None));
+		let updated = state.server_notification_settings(Id(2));
+		assert_eq!(updated.mute_scheduled_events, Some(true));
+		assert_eq!(updated.mobile_push, Some(false));
+		assert_eq!(updated.notify_highlights, Some(2));
+
+		// Invalid notify_highlights (> 2) is rejected locally.
+		assert!(
+			state
+				.update_server_notifications(
+					Id(2),
+					NotificationOptions {
+						notify_highlights: Some(3),
+						..Default::default()
+					}
+				)
+				.is_none()
+		);
 	}
 }

@@ -458,11 +458,152 @@ enum Used {
 	Custom(Id),
 }
 
+/// Standard Discord Unicode emoji categories matching `assets/twemoji/names.tsv` ordering.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UnicodeCategory {
+	People,
+	Nature,
+	Food,
+	Travel,
+	Activities,
+	Objects,
+	Symbols,
+	Flags,
+}
+
+impl UnicodeCategory {
+	const ALL: [Self; 8] = [
+		Self::People,
+		Self::Nature,
+		Self::Food,
+		Self::Travel,
+		Self::Activities,
+		Self::Objects,
+		Self::Symbols,
+		Self::Flags,
+	];
+
+	fn icon(self) -> crate::icons::Icon {
+		match self {
+			Self::People => crate::icons::Icon::Smile,
+			Self::Nature => crate::icons::Icon::Fire,
+			Self::Food => crate::icons::Icon::ShoppingCart,
+			Self::Travel => crate::icons::Icon::Globe,
+			Self::Activities => crate::icons::Icon::GameController,
+			Self::Objects => crate::icons::Icon::Attach,
+			Self::Symbols => crate::icons::Icon::Hash,
+			Self::Flags => crate::icons::Icon::Pin,
+		}
+	}
+
+	fn label_key(self) -> &'static str {
+		match self {
+			Self::People => "emoji-picker-cat-people",
+			Self::Nature => "emoji-picker-cat-nature",
+			Self::Food => "emoji-picker-cat-food",
+			Self::Travel => "emoji-picker-cat-travel",
+			Self::Activities => "emoji-picker-cat-activities",
+			Self::Objects => "emoji-picker-cat-objects",
+			Self::Symbols => "emoji-picker-cat-symbols",
+			Self::Flags => "emoji-picker-cat-flags",
+		}
+	}
+
+	fn range(self) -> std::ops::Range<usize> {
+		// Exact Unicode boundaries computed lazily from `standard()`.
+		static BOUNDS: OnceLock<[usize; 8]> = OnceLock::new();
+		let bounds = BOUNDS.get_or_init(|| {
+			let list = standard();
+			let find = |needle: &str| {
+				list.iter()
+					.position(|(_, name)| *name == needle)
+					.unwrap_or(list.len())
+			};
+			[
+				find("monkey face"),
+				find("grapes"),
+				find("globe showing europe-africa"),
+				find("jack-o-lantern"),
+				find("glasses"),
+				find("atm sign"),
+				find("chequered flag"),
+				list.len(),
+			]
+		});
+		match self {
+			Self::People => 0..bounds[0],
+			Self::Nature => bounds[0]..bounds[1],
+			Self::Food => bounds[1]..bounds[2],
+			Self::Travel => bounds[2]..bounds[3],
+			Self::Activities => bounds[3]..bounds[4],
+			Self::Objects => bounds[4]..bounds[5],
+			Self::Symbols => bounds[5]..bounds[6],
+			Self::Flags => bounds[6]..bounds[7],
+		}
+	}
+}
+
+/// Fitzpatrick skin-tone swatch metadata (`0` = default yellow, `1..=5` = `\u{1F3FB}..=\u{1F3FF}`).
+const SKIN_TONES: [(u8, &str, [u8; 3]); 6] = [
+	(0, "emoji-picker-skin-tone-default", [255, 204, 77]),
+	(1, "emoji-picker-skin-tone-light", [247, 222, 206]),
+	(2, "emoji-picker-skin-tone-medium-light", [224, 187, 149]),
+	(3, "emoji-picker-skin-tone-medium", [198, 134, 66]),
+	(4, "emoji-picker-skin-tone-medium-dark", [141, 85, 36]),
+	(5, "emoji-picker-skin-tone-dark", [92, 56, 54]),
+];
+
+fn is_skin_tone_mod(c: char) -> bool {
+	('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+}
+
+/// Returns the toned variant of `base` when that exact emoji exists in the bundled Twemoji catalog.
+pub(crate) fn apply_skin_tone(base: &str, tone: u8) -> String {
+	if !(1..=5).contains(&tone) {
+		return base.to_owned();
+	}
+	static INDEX: OnceLock<std::collections::HashMap<&'static str, usize>> = OnceLock::new();
+	let lookup = INDEX.get_or_init(|| {
+		standard()
+			.iter()
+			.enumerate()
+			.map(|(i, (text, _))| (*text, i))
+			.collect()
+	});
+	let modifier = char::from_u32(0x1F3FA + u32::from(tone)).unwrap_or('\u{1F3FB}');
+	// Strip existing skin tone modifiers if present, then try appending right after the first base char.
+	let stripped: String = base.chars().filter(|c| !is_skin_tone_mod(*c)).collect();
+	let mut chars = stripped.chars();
+	if let Some(first) = chars.next() {
+		let rest: String = chars.collect();
+		let rest_clean = rest.strip_prefix('\u{FE0F}').unwrap_or(&rest);
+		let mut candidate = String::with_capacity(stripped.len() + modifier.len_utf8());
+		candidate.push(first);
+		candidate.push(modifier);
+		candidate.push_str(rest_clean);
+		if lookup.contains_key(candidate.as_str()) {
+			return candidate;
+		}
+		// Fallback: append at end (covers trailing hand/keycap combos).
+		let mut trailing = String::with_capacity(stripped.len() + modifier.len_utf8());
+		trailing.push_str(stripped.trim_end_matches('\u{FE0F}'));
+		trailing.push(modifier);
+		if lookup.contains_key(trailing.as_str()) {
+			return trailing;
+		}
+	}
+	base.to_owned()
+}
+
 pub(crate) struct Picker {
 	/// Lock custom emoji that need Nitro instead of offering them through image sharing.
 	pub hide_nitro_emojis: bool,
+	/// Gate non-Nitro sticker/animated-emoji image-share link fallback on `FakeNitroExtended`.
+	pub fake_nitro_extended: bool,
 	/// Device preference: resting on the GIF button loads the picker home before it opens.
 	pub preload: bool,
+	/// Fitzpatrick skin tone index (`0` = default, `1..=5` = `\u{1F3FB}..=\u{1F3FF}`).
+	pub skin_tone: u8,
 	stickers: crate::stickers::Browser,
 	reaction: Option<(Target, egui::Rect, egui::Id)>,
 	// ponytail: session-only usage; persist if cross-launch favorites are needed.
@@ -473,6 +614,7 @@ pub(crate) struct Picker {
 	channel: Option<Id>,
 	generation: u64,
 	server: Option<Id>,
+	unicode_category: Option<UnicodeCategory>,
 	rail_guild: Option<Id>,
 	#[cfg(test)]
 	rail_scroll: Option<egui::Id>,
@@ -491,7 +633,9 @@ impl Default for Picker {
 		// Initialize the static catalog during application creation, outside rendering.
 		Self {
 			hide_nitro_emojis: false,
+			fake_nitro_extended: true,
 			preload: false,
+			skin_tone: 0,
 			stickers: crate::stickers::Browser::default(),
 			reaction: None,
 			frequent: Vec::with_capacity(32),
@@ -501,6 +645,7 @@ impl Default for Picker {
 			channel: None,
 			generation: 0,
 			server: None,
+			unicode_category: None,
 			rail_guild: None,
 			#[cfg(test)]
 			rail_scroll: None,
@@ -959,7 +1104,7 @@ impl Picker {
 	}
 
 	fn images(&self) -> bool {
-		self.reaction.is_none()
+		self.reaction.is_none() && self.fake_nitro_extended
 	}
 
 	fn shares_emoji(
@@ -1077,6 +1222,13 @@ impl Picker {
 			self.open && self.tab == Tab::Emoji,
 			&crate::i18n::translate("emoji-picker-show-insert-an-emoji"),
 		);
+		let sticker_trigger = crate::icons::toggle(
+			ui,
+			crate::icons::Icon::Sparkle,
+			28.0,
+			self.open && self.tab == Tab::Stickers,
+			&crate::i18n::translate("emoji-picker-show-send-a-sticker"),
+		);
 		let gif_trigger = crate::icons::toggle(
 			ui,
 			crate::icons::Icon::Gif,
@@ -1084,7 +1236,11 @@ impl Picker {
 			self.open && self.tab == Tab::Gifs,
 			&crate::i18n::translate("emoji-picker-show-send-a-gif"),
 		);
-		for (response, tab) in [(&trigger, Tab::Emoji), (&gif_trigger, Tab::Gifs)] {
+		for (response, tab) in [
+			(&trigger, Tab::Emoji),
+			(&sticker_trigger, Tab::Stickers),
+			(&gif_trigger, Tab::Gifs),
+		] {
 			if response.clicked() {
 				if self.open && self.tab == tab {
 					self.open = false;
@@ -1516,18 +1672,36 @@ impl Picker {
 									ui.spacing_mut().item_spacing.y = 6.0;
 									let unicode = crate::icons::toggle(
 										ui,
-										crate::icons::Icon::Smile,
+										crate::icons::Icon::Star,
 										32.0,
-										self.server.is_none(),
-										&crate::i18n::translate(
-											"emoji-picker-popup-standard-emoji",
-										),
+										self.server.is_none() && self.unicode_category.is_none(),
+										&crate::i18n::translate("emoji-picker-cat-frequent"),
 									);
 									if unicode.clicked() {
 										self.server = None;
+										self.unicode_category = None;
 										self.query.clear();
 										self.filter();
 									}
+									for category in UnicodeCategory::ALL {
+										let active = self.server.is_none()
+											&& self.unicode_category == Some(category);
+										if crate::icons::toggle(
+											ui,
+											category.icon(),
+											28.0,
+											active,
+											&crate::i18n::translate(category.label_key()),
+										)
+										.clicked()
+										{
+											self.server = None;
+											self.unicode_category = Some(category);
+											self.query.clear();
+											self.filter();
+										}
+									}
+									ui.separator();
 									let current_guild =
 										current_server.map(|index| state.guilds[index].id);
 									if self.rail_guild != current_guild {
@@ -1716,6 +1890,8 @@ impl Picker {
 										.and_then(|id| state.guilds.iter().find(|g| g.id == id));
 									let heading = if searching {
 										crate::i18n::translate("emoji-picker-popup-search-results")
+									} else if let Some(cat) = self.unicode_category {
+										crate::i18n::translate(cat.label_key())
 									} else {
 										guild.map_or_else(
 											|| crate::i18n::translate("emoji-picker-popup-emoji"),
@@ -1739,8 +1915,22 @@ impl Picker {
 										.clamp(1.0, 12.0) as usize;
 									self.custom.update(state, self.server, &self.query);
 									let custom = &self.custom;
-									let unicode = if searching || self.server.is_none() {
+									let filtered_cat: Vec<usize>;
+									let unicode: &[usize] = if searching {
 										self.matches.as_slice()
+									} else if self.server.is_none() {
+										if let Some(cat) = self.unicode_category {
+											let range = cat.range();
+											filtered_cat = self
+												.matches
+												.iter()
+												.copied()
+												.filter(|idx| range.contains(idx))
+												.collect();
+											&filtered_cat
+										} else {
+											self.matches.as_slice()
+										}
 									} else {
 										&[]
 									};
@@ -1821,23 +2011,27 @@ impl Picker {
 																else {
 																	continue;
 																};
-																let (text, _) =
+																let (raw_text, _) =
 																	standard()[standard_index];
+																let toned = apply_skin_tone(
+																	raw_text,
+																	self.skin_tone,
+																);
 																(
 																	crate::emoji::image(
 																		ui.ctx(),
-																		text,
+																		&toned,
 																		32.0,
 																	),
-																	text.to_owned(),
+																	toned.clone(),
 																	shortcodes()[standard_index]
 																		.clone(),
 																	None,
 																	model::ReactionEmoji {
 																		id: None,
-																		name: Some(text.into()),
+																		name: Some(toned.clone()),
 																	},
-																	text.to_owned(),
+																	toned,
 																)
 															};
 															let unavailable = custom_emoji
@@ -2058,6 +2252,69 @@ impl Picker {
 										);
 									}
 								}
+								ui.with_layout(
+									egui::Layout::right_to_left(egui::Align::Center),
+									|ui| {
+										let current = SKIN_TONES
+											.iter()
+											.find(|(idx, _, _)| *idx == self.skin_tone)
+											.copied()
+											.unwrap_or(SKIN_TONES[0]);
+										let swatch = egui::Color32::from_rgb(
+											current.2[0],
+											current.2[1],
+											current.2[2],
+										);
+										let (rect, resp) = ui.allocate_exact_size(
+											egui::Vec2::splat(24.0),
+											egui::Sense::click(),
+										);
+										ui.painter().circle_filled(rect.center(), 9.0, swatch);
+										ui.painter().circle_stroke(
+											rect.center(),
+											9.0,
+											egui::Stroke::new(1.5, colors.border),
+										);
+										let resp = resp.on_hover_text(crate::i18n::translate(
+											"emoji-picker-skin-tone",
+										));
+										egui::Popup::menu(&resp).show(|ui| {
+											ui.horizontal(|ui| {
+												ui.spacing_mut().item_spacing.x = 6.0;
+												for (idx, label_key, rgb) in SKIN_TONES {
+													let (r, btn) = ui.allocate_exact_size(
+														egui::Vec2::splat(24.0),
+														egui::Sense::click(),
+													);
+													let fill = egui::Color32::from_rgb(
+														rgb[0], rgb[1], rgb[2],
+													);
+													ui.painter().circle_filled(
+														r.center(),
+														9.0,
+														fill,
+													);
+													if idx == self.skin_tone {
+														ui.painter().circle_stroke(
+															r.center(),
+															11.0,
+															egui::Stroke::new(2.0, colors.accent),
+														);
+													}
+													if btn
+														.on_hover_text(crate::i18n::translate(
+															label_key,
+														))
+														.clicked()
+													{
+														self.skin_tone = idx;
+														ui.close();
+													}
+												}
+											});
+										});
+									},
+								);
 							},
 						);
 					});
@@ -3656,6 +3913,8 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(2),
 				guild: None,

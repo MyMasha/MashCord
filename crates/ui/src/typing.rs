@@ -343,6 +343,8 @@ mod tests {
 			channels: vec![Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(10),
 				guild: None,
@@ -618,6 +620,8 @@ mod tests {
 		state.channels.push(Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: channel,
 			guild: Some(Id(50)),

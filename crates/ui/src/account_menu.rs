@@ -11,6 +11,9 @@ pub(super) struct AccountMenu {
 	close: bool,
 	generation: u64,
 	draft: String,
+	draft_emoji_id: Option<model::Id>,
+	draft_emoji_name: Option<String>,
+	emoji_picker: crate::emoji::picker::Picker,
 	custom_open: bool,
 	/// Chosen while the editor is open; only Apply commits it to a deadline.
 	clear_after: ClearAfter,
@@ -124,17 +127,26 @@ impl AccountMenu {
 
 impl MessagingUi {
 	pub fn adopt_account_presence(&mut self, presence: model::OwnPresence) {
-		if !presence.custom_status.is_empty() && !presence.valid() {
+		if !presence.valid() {
 			return;
 		}
-		if self.account_menu.draft == self.own_presence.custom_status {
+		if self.account_menu.draft == self.own_presence.custom_status
+			&& self.account_menu.draft_emoji_id == self.own_presence.emoji_id
+			&& self.account_menu.draft_emoji_name == self.own_presence.emoji_name
+		{
 			self.account_menu.draft.clone_from(&presence.custom_status);
+			self.account_menu.draft_emoji_id = presence.emoji_id;
+			self.account_menu
+				.draft_emoji_name
+				.clone_from(&presence.emoji_name);
 			self.account_menu.clear_after = ClearAfter::nearest(presence.expires_at_ms);
 		}
 		self.own_presence_expires = presence.expires_at_ms;
 		self.own_presence.expires_at_ms = presence.expires_at_ms;
 		self.own_presence.status = presence.status;
 		self.own_presence.custom_status = presence.custom_status;
+		self.own_presence.emoji_id = presence.emoji_id;
+		self.own_presence.emoji_name = presence.emoji_name;
 	}
 
 	/// The status to show the owner: Do Not Disturb while AutoDndWhilePlaying is active,
@@ -165,6 +177,8 @@ impl MessagingUi {
 			self.account_menu.open = !self.account_menu.open;
 			if self.account_menu.open {
 				self.account_menu.draft = self.own_presence.custom_status.clone();
+				self.account_menu.draft_emoji_id = self.own_presence.emoji_id;
+				self.account_menu.draft_emoji_name = self.own_presence.emoji_name.clone();
 				self.profile.hide();
 				if state.own_profile.data.is_none()
 					&& !state.own_profile.loading
@@ -310,6 +324,85 @@ impl MessagingUi {
 				ui.spacing_mut().item_spacing.y = 2.0;
 				self.account_status_row(ui);
 				self.account_custom_status_row(ui);
+				ui.add_space(6.0);
+				let dev_mode = crate::power_modules::developer_mode(ui.ctx());
+				egui::Frame::new()
+					.fill(colors.base)
+					.corner_radius(8)
+					.inner_margin(4)
+					.show(ui, |ui| {
+						ui.set_width(ui.available_width());
+						ui.spacing_mut().item_spacing.y = 2.0;
+						if ui
+							.add_sized(
+								[ui.available_width(), 32.0],
+								egui::Button::new((
+									icons::atom(icons::Icon::Pencil, 16.0, colors.text_strong),
+									crate::i18n::translate("account-menu-edit-profile"),
+								))
+								.frame(false),
+							)
+							.clicked()
+						{
+							self.settings.open_page(crate::settings::Page::Profile);
+							self.account_menu.close = true;
+						}
+						if let Some(user) = state.user.clone() {
+							let handle = state
+								.own_profile
+								.data
+								.as_ref()
+								.map(|p| p.username.clone())
+								.unwrap_or_else(|| user.name.clone());
+							if ui
+								.add_sized(
+									[ui.available_width(), 32.0],
+									egui::Button::new((
+										icons::atom(icons::Icon::Copy, 16.0, colors.text_strong),
+										crate::i18n::translate("account-menu-copy-username"),
+									))
+									.frame(false),
+								)
+								.clicked()
+							{
+								ui.ctx().copy_text(handle);
+								self.account_menu.close = true;
+							}
+							if dev_mode
+								&& ui
+									.add_sized(
+										[ui.available_width(), 32.0],
+										egui::Button::new((
+											icons::atom(
+												icons::Icon::Hash,
+												16.0,
+												colors.text_strong,
+											),
+											crate::i18n::translate("account-menu-copy-user-id"),
+										))
+										.frame(false),
+									)
+									.clicked()
+							{
+								ui.ctx().copy_text(user.id.to_string());
+								self.account_menu.close = true;
+							}
+						}
+						if ui
+							.add_sized(
+								[ui.available_width(), 32.0],
+								egui::Button::new(
+									RichText::new(crate::i18n::translate("account-menu-log-out"))
+										.color(colors.danger),
+								)
+								.frame(false),
+							)
+							.clicked()
+						{
+							self.logout_requested = true;
+							self.account_menu.close = true;
+						}
+					});
 				self.account_switcher(ui, state);
 			});
 	}
@@ -730,17 +823,25 @@ impl MessagingUi {
 		self.account_menu
 			.draft
 			.clone_from(&self.own_presence.custom_status);
+		self.account_menu.draft_emoji_id = self.own_presence.emoji_id;
+		self.account_menu
+			.draft_emoji_name
+			.clone_from(&self.own_presence.emoji_name);
 		self.account_menu.clear_after = ClearAfter::nearest(self.own_presence_expires);
 		self.account_menu.custom_open = true;
 	}
-	/// Clears the custom status and its deadline; the presence update follows.
+	/// Clears the custom status, its emoji, and its deadline; the presence update follows.
 	pub(super) fn clear_custom_status(&mut self) {
 		self.account_menu.draft.clear();
+		self.account_menu.draft_emoji_id = None;
+		self.account_menu.draft_emoji_name = None;
 		self.account_menu.clear_after = ClearAfter::Never;
 		self.own_presence_expires = None;
 		self.own_presence.expires_at_ms = None;
-		if !self.own_presence.custom_status.is_empty() {
+		if self.own_presence.has_custom_status() {
 			self.own_presence.custom_status.clear();
+			self.own_presence.emoji_id = None;
+			self.own_presence.emoji_name = None;
 			self.own_presence_changed = true;
 		}
 	}
@@ -856,17 +957,66 @@ impl MessagingUi {
 			});
 		ui.add_space(16.0);
 		let label = dialog::label(ui, "account-menu-custom-status-editor-status-text");
-		dialog::input(
-			ui,
-			egui::TextEdit::singleline(&mut self.account_menu.draft)
-				.align(egui::Align2::LEFT_CENTER)
-				.id_salt(("account-custom-status", state.generation))
-				.hint_text(crate::i18n::translate(
-					"account-menu-custom-status-editor-what-s-on-your-mind",
-				))
-				.char_limit(128),
-		)
-		.labelled_by(label.id);
+		let mut picked_emoji = self.account_menu.draft_emoji_name.clone();
+		let has_emoji = self.account_menu.draft_emoji_id.is_some()
+			|| self
+				.account_menu
+				.draft_emoji_name
+				.as_deref()
+				.is_some_and(|s| !s.is_empty());
+		ui.horizontal(|ui| {
+			ui.spacing_mut().item_spacing.x = 6.0;
+			if let Some(id) = self.account_menu.draft_emoji_id
+				&& let Some(img) = self.avatars.custom_image(ui.ctx(), id, 22.0, state.demo)
+			{
+				let resp = ui
+					.add(
+						egui::Button::image(img)
+							.frame(false)
+							.min_size(egui::Vec2::splat(28.0)),
+					)
+					.on_hover_text(crate::i18n::translate(
+						"account-menu-custom-status-clear-emoji",
+					));
+				if resp.clicked() {
+					self.account_menu.draft_emoji_id = None;
+					self.account_menu.draft_emoji_name = None;
+				}
+			} else {
+				let prev = picked_emoji.clone();
+				self.account_menu
+					.emoji_picker
+					.unicode_button(ui, &mut picked_emoji);
+				if picked_emoji != prev {
+					self.account_menu.draft_emoji_id = None;
+					self.account_menu.draft_emoji_name = picked_emoji;
+				}
+			}
+			dialog::input(
+				ui,
+				egui::TextEdit::singleline(&mut self.account_menu.draft)
+					.align(egui::Align2::LEFT_CENTER)
+					.id_salt(("account-custom-status", state.generation))
+					.hint_text(crate::i18n::translate(
+						"account-menu-custom-status-editor-what-s-on-your-mind",
+					))
+					.char_limit(128)
+					.desired_width(ui.available_width() - if has_emoji { 32.0 } else { 0.0 }),
+			)
+			.labelled_by(label.id);
+			if has_emoji
+				&& icons::button(
+					ui,
+					icons::Icon::Close,
+					24.0,
+					&crate::i18n::translate("account-menu-custom-status-clear-emoji"),
+				)
+				.clicked()
+			{
+				self.account_menu.draft_emoji_id = None;
+				self.account_menu.draft_emoji_name = None;
+			}
+		});
 		let (_, valid, _) = self.custom_status_draft();
 		ui.add_space(4.0);
 		// A bounded row: a bare right-to-left layout here takes the dialog's whole remaining
@@ -916,14 +1066,25 @@ impl MessagingUi {
 	/// Trimmed draft, whether it is publishable, and whether it differs from what is live.
 	fn custom_status_draft(&self) -> (String, bool, bool) {
 		let draft = self.account_menu.draft.trim().to_owned();
+		let has_any = !draft.is_empty()
+			|| self.account_menu.draft_emoji_id.is_some()
+			|| self
+				.account_menu
+				.draft_emoji_name
+				.as_deref()
+				.is_some_and(|s| !s.is_empty());
 		let valid = model::OwnPresence {
 			status: self.own_presence.status,
 			custom_status: draft.clone(),
+			emoji_id: self.account_menu.draft_emoji_id,
+			emoji_name: self.account_menu.draft_emoji_name.clone(),
 			expires_at_ms: None,
 		}
 		.valid();
 		let changed = draft != self.own_presence.custom_status
-			|| (!draft.is_empty()
+			|| self.account_menu.draft_emoji_id != self.own_presence.emoji_id
+			|| self.account_menu.draft_emoji_name != self.own_presence.emoji_name
+			|| (has_any
 				&& ClearAfter::nearest(self.own_presence_expires) != self.account_menu.clear_after);
 		(draft, valid, changed)
 	}
@@ -931,6 +1092,13 @@ impl MessagingUi {
 	/// Footer actions: Apply publishes the draft, Clear removes the live status.
 	fn custom_status_actions(&mut self, ui: &mut egui::Ui) {
 		let (draft, valid, changed) = self.custom_status_draft();
+		let has_any = !draft.is_empty()
+			|| self.account_menu.draft_emoji_id.is_some()
+			|| self
+				.account_menu
+				.draft_emoji_name
+				.as_deref()
+				.is_some_and(|s| !s.is_empty());
 		if ui
 			.add_enabled_ui(valid && changed, |ui| {
 				dialog::action(
@@ -942,18 +1110,22 @@ impl MessagingUi {
 			.inner
 			.clicked()
 		{
-			self.own_presence.custom_status = draft.clone();
+			self.own_presence.custom_status = draft;
+			self.own_presence.emoji_id = self.account_menu.draft_emoji_id;
+			self.own_presence.emoji_name = self.account_menu.draft_emoji_name.clone();
 			self.account_menu
 				.draft
 				.clone_from(&self.own_presence.custom_status);
-			self.own_presence_expires = (!draft.is_empty())
+			self.own_presence_expires = has_any
 				.then(|| self.account_menu.clear_after.deadline())
 				.flatten();
 			self.own_presence.expires_at_ms = self.own_presence_expires;
 			self.own_presence_changed = true;
 		}
-		let clearable =
-			!self.own_presence.custom_status.is_empty() || !self.account_menu.draft.is_empty();
+		let clearable = self.own_presence.has_custom_status()
+			|| !self.account_menu.draft.is_empty()
+			|| self.account_menu.draft_emoji_id.is_some()
+			|| self.account_menu.draft_emoji_name.is_some();
 		if ui
 			.add_enabled_ui(clearable, |ui| {
 				dialog::action(

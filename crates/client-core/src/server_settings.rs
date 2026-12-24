@@ -129,6 +129,14 @@ impl State {
 		{
 			return false;
 		}
+		if (edit.owner_id.is_some() || edit.mfa_level.is_some()) && !self.can_delete_server(guild) {
+			return false;
+		}
+		if let Some(new_owner) = edit.owner_id
+			&& self.user.as_ref().is_none_or(|own| own.id == new_owner)
+		{
+			return false;
+		}
 		for (patch, voice) in [
 			(&edit.system_channel_id, false),
 			(&edit.afk_channel_id, true),
@@ -209,6 +217,7 @@ impl State {
 			{
 				guild.name.clone_from(&snapshot.name);
 				guild.icon.clone_from(&snapshot.icon);
+				guild.banner.clone_from(&snapshot.banner);
 				if !self.server_settings.notification_default_changed {
 					guild.default_message_notifications =
 						Some(snapshot.default_message_notifications);

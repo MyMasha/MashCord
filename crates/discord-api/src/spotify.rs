@@ -15,6 +15,15 @@ use zeroize::Zeroizing;
 const MAX_CONNECTION_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
 
+/// Result of one Spotify presence poll, distinguishing no linked connection from idle playback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PollOutcome {
+	/// No non-revoked Spotify connection with activity sharing enabled.
+	NoConnection,
+	/// An eligible Spotify connection is linked; `None` means nothing is playing right now.
+	Connected(Option<Box<Activity>>),
+}
+
 pub struct Playback {
 	client: Client,
 	account: Option<(Id, String)>,
@@ -47,9 +56,22 @@ impl Playback {
 		})
 	}
 
-	/// Caller polls every 15 seconds and clears published activity on any error.
+	/// Caller polls every 15 seconds while connected and clears published activity on any error.
 	/// The connection preference is re-read each time so disabling sharing stops publication.
 	pub async fn poll(&mut self, api: &DiscordApi, user: Id) -> Result<Option<Activity>, Failure> {
+		match self.poll_status(api, user).await? {
+			PollOutcome::NoConnection => Ok(None),
+			PollOutcome::Connected(activity) => Ok(activity.map(|activity| *activity)),
+		}
+	}
+
+	/// Like [`Self::poll`], but reports whether an active Spotify connection exists so callers
+	/// can stop polling `GET /users/@me/connections` when no Spotify account is linked.
+	pub async fn poll_status(
+		&mut self,
+		api: &DiscordApi,
+		user: Id,
+	) -> Result<PollOutcome, Failure> {
 		if api.stopped() || user.0 == 0 {
 			self.token = None;
 			return Err(Failure::Expired);
@@ -67,7 +89,7 @@ impl Playback {
 		let Some(connection) = connection else {
 			self.token = None;
 			self.account = None;
-			return Ok(None);
+			return Ok(PollOutcome::NoConnection);
 		};
 		if self
 			.account
@@ -122,7 +144,7 @@ impl Playback {
 			.await
 			.map_err(|_| Failure::Network)?;
 		match response.status() {
-			StatusCode::NO_CONTENT => return Ok(None),
+			StatusCode::NO_CONTENT => return Ok(PollOutcome::Connected(None)),
 			StatusCode::UNAUTHORIZED => {
 				self.token = None;
 				return Err(Failure::ProtocolAt(
@@ -178,6 +200,7 @@ impl Playback {
 			user,
 			u64::try_from(now_ms).map_err(|_| Failure::Protocol)?,
 		)
+		.map(|activity| PollOutcome::Connected(activity.map(Box::new)))
 		.map_err(|_| Failure::ProtocolAt("Spotify playback response is unsupported"))
 	}
 }

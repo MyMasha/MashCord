@@ -22,6 +22,7 @@ pub mod single_instance;
 pub mod startup;
 pub mod system_theme;
 pub mod tray;
+pub mod tts;
 pub mod video;
 pub mod wake_lock;
 pub mod window;

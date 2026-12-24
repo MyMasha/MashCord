@@ -89,12 +89,15 @@ pub struct Setting {
 	pub muted: Option<bool>,
 	pub suppress_everyone: Option<bool>,
 	pub suppress_roles: Option<bool>,
+	pub mute_scheduled_events: Option<bool>,
+	pub mobile_push: Option<bool>,
+	pub notify_highlights: Option<u8>,
 	pub hide_muted_channels: Option<bool>,
 	pub message_notifications: Option<u8>,
 	/// Guild settings flags; `OPT_IN_CHANNELS_ON` (1 << 14) hides channels not opted in to.
 	pub flags: Option<u32>,
 	pub channel_overrides: Option<Overrides>,
-	absent: u8,
+	absent: u16,
 }
 impl<'de> Deserialize<'de> for Setting {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -111,6 +114,12 @@ impl<'de> Deserialize<'de> for Setting {
 			#[serde(default)]
 			suppress_roles: model::Patch<bool>,
 			#[serde(default)]
+			mute_scheduled_events: model::Patch<bool>,
+			#[serde(default)]
+			mobile_push: model::Patch<bool>,
+			#[serde(default)]
+			notify_highlights: model::Patch<u8>,
+			#[serde(default)]
 			hide_muted_channels: model::Patch<bool>,
 			#[serde(default)]
 			message_notifications: model::Patch<u8>,
@@ -119,7 +128,7 @@ impl<'de> Deserialize<'de> for Setting {
 			#[serde(default, deserialize_with = "present_overrides")]
 			channel_overrides: Option<Overrides>,
 		}
-		fn value<T>(patch: model::Patch<T>, bit: u8, absent: &mut u8) -> Option<T> {
+		fn value<T>(patch: model::Patch<T>, bit: u16, absent: &mut u16) -> Option<T> {
 			match patch {
 				model::Patch::Absent => {
 					*absent |= bit;
@@ -130,7 +139,7 @@ impl<'de> Deserialize<'de> for Setting {
 			}
 		}
 		let wire = Wire::deserialize(deserializer)?;
-		let mut absent = 0;
+		let mut absent = 0u16;
 		Ok(Self {
 			guild_id: wire.guild_id,
 			mute_config: wire.mute_config,
@@ -140,6 +149,9 @@ impl<'de> Deserialize<'de> for Setting {
 			hide_muted_channels: value(wire.hide_muted_channels, 8, &mut absent),
 			message_notifications: value(wire.message_notifications, 16, &mut absent),
 			flags: value(wire.flags, 32, &mut absent),
+			mute_scheduled_events: value(wire.mute_scheduled_events, 64, &mut absent),
+			mobile_push: value(wire.mobile_push, 128, &mut absent),
+			notify_highlights: value(wire.notify_highlights, 256, &mut absent),
 			channel_overrides: wire.channel_overrides,
 			absent,
 		})
@@ -167,6 +179,15 @@ impl Setting {
 		}
 		if self.absent & 32 != 0 {
 			self.flags = Some(0);
+		}
+		if self.absent & 64 != 0 {
+			self.mute_scheduled_events = Some(false);
+		}
+		if self.absent & 128 != 0 {
+			self.mobile_push = Some(true);
+		}
+		if self.absent & 256 != 0 {
+			self.notify_highlights = Some(0);
 		}
 		if let Some(overrides) = &mut self.channel_overrides {
 			for row in &mut overrides.0 {
@@ -291,6 +312,57 @@ mod tests {
 		}
 		assert!(crate::decode::<Setting>(br#"{"guild_id":"1","suppress_roles":"false"}"#).is_err());
 		assert!(crate::decode::<Setting>(br#"{"guild_id":"1","suppress_everyone":0}"#).is_err());
+	}
+
+	#[test]
+	fn events_mobile_push_and_highlights_preserve_omitted_null_and_values() {
+		let omitted: Setting = crate::decode(br#"{"guild_id":"1"}"#).unwrap();
+		assert_eq!(
+			(
+				omitted.mute_scheduled_events,
+				omitted.mobile_push,
+				omitted.notify_highlights
+			),
+			(None, None, None)
+		);
+		let defaulted = omitted.with_defaults();
+		assert_eq!(
+			(
+				defaulted.mute_scheduled_events,
+				defaulted.mobile_push,
+				defaulted.notify_highlights
+			),
+			(Some(false), Some(true), Some(0))
+		);
+		let explicit_null: Setting = crate::decode::<Setting>(
+			br#"{"guild_id":"1","mute_scheduled_events":null,"mobile_push":null,"notify_highlights":null}"#,
+		)
+		.unwrap()
+		.with_defaults();
+		assert_eq!(
+			(
+				explicit_null.mute_scheduled_events,
+				explicit_null.mobile_push,
+				explicit_null.notify_highlights
+			),
+			(None, None, None)
+		);
+		let set: Setting = crate::decode(
+			br#"{"guild_id":"1","mute_scheduled_events":true,"mobile_push":false,"notify_highlights":2}"#,
+		)
+		.unwrap();
+		assert_eq!(
+			(
+				set.mute_scheduled_events,
+				set.mobile_push,
+				set.notify_highlights
+			),
+			(Some(true), Some(false), Some(2))
+		);
+		assert!(
+			crate::decode::<Setting>(br#"{"guild_id":"1","notify_highlights":"high"}"#).is_err()
+		);
+		assert!(crate::decode::<Setting>(br#"{"guild_id":"1","mobile_push":1}"#).is_err());
 	}
 	#[test]
 	fn bounded_preferences_and_unknown_presence_fail_closed() {

@@ -1,0 +1,81 @@
+/**
+    * @name Smol
+    * @author ayuxia
+    * @version 1.0.0
+    * @description Small theme that makes Discord actually usable on smaller window widths
+   */
+:root {
+  --collapsed-sidebar-width: 7vw;
+  --collapsed-member-list-width: 7vw;
+  --sidebar-width: 240px;
+  --ui-margin-value: 12px;
+  --ui-floating-radius: 8px;
+}
+
+[class^="base"] {
+
+  &,
+  >[class^=content_]>[class^=chat_] {
+    background-color: var(--bg-overlay-3, var(--background-tertiary));
+  }
+
+  >[class^=content_]>[class^=sidebar_] {
+    margin-right: var(--ui-margin-value);
+  }
+
+  >[class^=content_]>[class^=chat_],
+  >[class^=content_]>[class^=sidebar_],
+  >[class^=content_]>[class^=chat_]>[class^=content_] {
+    gap: var(--ui-margin-value);
+    border-radius: var(--ui-floating-radius);
+  }
+
+  [class^=members],
+  >[class^=content_]>[class^=container],
+  >[class^=content_]>[class^=chat_]>[class^=subtitleContainer_]>[class^=title_],
+  >[class^=content_]>[class^=chat_]>[class^=content_]>[class^=chatContent_],
+  [class^=container]:has([class^=membersWrap]) {
+    border-radius: var(--ui-floating-radius);
+  }
+
+  margin: var(--ui-margin-value);
+}
+
+[class^=base_]>[class^=content]>[class^=sidebar]:not([class^=hidden]) {
+  width: var(--collapsed-sidebar-width) !important;
+  border-bottom-right-radius: var(--ui-floating-radius);
+  border-top-right-radius: var(--ui-floating-radius);
+  transition: width ease 0.25s;
+
+  &:hover {
+    width: var(--sidebar-width) !important;
+  }
+
+  & [class^=spine_] {
+    left: 6px;
+  }
+
+  & [class^=linkTop] {
+    display: flex;
+    flex-direction: row-reverse;
+
+    [class^=base_]>[class^=content]>[class^=sidebar]:not(:hover) & [role=img] {
+      display: none
+    }
+  }
+}
+
+[class^=base_]>[class^=content_]>[class^=chat_]>[class^=content_]>[class^=container_]>[class^=membersWrap] {
+  min-width: 0;
+
+  &,
+  >[class^=members_] {
+    width: var(--collapsed-member-list-width);
+    transition: width ease 0.25s;
+  }
+
+  &:hover,
+  >[class^=members_]:hover {
+    width: var(--sidebar-width);
+  }
+}

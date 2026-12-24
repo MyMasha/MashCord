@@ -45,6 +45,7 @@ struct VoiceBulkDialog {
 enum Page {
 	Overview,
 	Permissions,
+	Invites,
 	Integrations,
 }
 
@@ -53,13 +54,24 @@ struct Dialog {
 	guild: Id,
 	kind: Kind,
 	create_kind: CreateKind,
+	create_private: bool,
+	create_roles: Vec<Id>,
+	create_members: Vec<Id>,
+	create_search: String,
+	create_member_id: String,
 	draft: Edit,
 	before: Edit,
+	voice_status_draft: String,
+	voice_status_submitted: bool,
+	sync_reloading: bool,
 	loaded: bool,
 	submitted: bool,
 	page: Page,
 	integrations: crate::server::integrations::IntegrationsUi,
 	integrations_opened: bool,
+	invite_options: client_core::server_actions::InviteOptions,
+	invite_revoke: Option<String>,
+	invite_copied: Option<(String, f64)>,
 	discard: bool,
 	permissions: crate::channel::permissions::PermissionsUi,
 	forum: crate::forum_settings::ForumSettingsUi,
@@ -75,6 +87,16 @@ pub(crate) struct ChannelMenu {
 	pub shortcut_requested: Option<crate::shortcuts::Intent>,
 	pub split_requested: Option<(Id, crate::split_view::SplitKind)>,
 	pub export_requested: Option<(Id, crate::export_chat::ExportFormat)>,
+	pub hide_muted_requested: Option<(Id, bool)>,
+	pub create_thread_requested: Option<Id>,
+	pub voice_join_requested: Option<Id>,
+	pub voice_disconnect_requested: bool,
+	pub voice_chat_requested: Option<Id>,
+	pub voice_status_dialog: Option<(Id, String)>,
+	pub hide_voice_names: bool,
+	pub collapse_category_requested: Option<Id>,
+	pub collapse_all_categories_requested: Option<Id>,
+	pub mark_category_read_requested: Option<Id>,
 	requested: Option<(Id, Intent)>,
 	dialog: Option<Dialog>,
 	voice_bulk: Option<VoiceBulkDialog>,
@@ -86,7 +108,27 @@ pub(crate) struct ChannelMenu {
 
 impl ChannelMenu {
 	pub fn is_open(&self) -> bool {
-		self.dialog.is_some() || self.voice_bulk.is_some()
+		self.dialog.is_some() || self.voice_bulk.is_some() || self.voice_status_dialog.is_some()
+	}
+
+	/// Opens the Create Channel or Create Category dialog for `guild` using the first manageable anchor.
+	pub fn open_create(&mut self, state: &State, guild: Id, category: bool) {
+		let Some(anchor) = state
+			.channels
+			.iter()
+			.find(|channel| channel.guild == Some(guild) && state.can_manage_channel(channel.id))
+		else {
+			return;
+		};
+		self.generation = state.generation;
+		self.requested = Some((
+			anchor.id,
+			Intent::Dialog(if category {
+				Kind::CreateCategory
+			} else {
+				Kind::Create
+			}),
+		));
 	}
 
 	/// Fixture-only: open the settings dialog for `channel`, as its context menu would.
@@ -143,12 +185,13 @@ impl ChannelMenu {
 		.frame(
 			egui::Frame::popup(&response.ctx.style_of(response.ctx.theme()))
 				.fill(colors.chat)
-				.inner_margin(8)
+				.inner_margin(6)
 				.corner_radius(8),
 		)
 		.show(|ui| {
 			ui.set_width(232.0);
-			ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
+			ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
+			ui.spacing_mut().item_spacing.y = 2.0;
 			let available = (state.demo || state.gateway_connected)
 				&& !state.channel_action_pending()
 				&& state.can_view(channel.id);
@@ -169,6 +212,85 @@ impl ChannelMenu {
 			.clicked()
 			{
 				intent = Some(Intent::Read);
+			}
+			if channel.kind == 4 {
+				if row(ui, "category-menu-collapse", true, false).clicked() {
+					self.collapse_category_requested = Some(channel.id);
+					self.generation = state.generation;
+					ui.close();
+				}
+				if row(ui, "category-menu-collapse-all", true, false).clicked() {
+					self.collapse_all_categories_requested = Some(guild);
+					self.generation = state.generation;
+					ui.close();
+				}
+				if row(ui, "category-menu-mark-read", true, false).clicked() {
+					self.mark_category_read_requested = Some(channel.id);
+					self.generation = state.generation;
+					ui.close();
+				}
+			}
+			if matches!(channel.kind, 0 | 5)
+				&& state.can_create_thread(channel.id)
+				&& row(ui, "channel-menu-create-thread", available, false).clicked()
+			{
+				self.create_thread_requested = Some(channel.id);
+				self.generation = state.generation;
+				ui.close();
+			}
+			if channel.kind == 2 {
+				let in_this_voice = state
+					.voice
+					.active
+					.as_ref()
+					.is_some_and(|call| call.channel == channel.id);
+				if in_this_voice {
+					if row(ui, "channel-menu-disconnect-voice", true, true).clicked() {
+						self.voice_disconnect_requested = true;
+						self.generation = state.generation;
+						ui.close();
+					}
+				} else if row(
+					ui,
+					"channel-menu-join-voice",
+					state.permission(channel.id, model::permissions::CONNECT) == Some(true),
+					false,
+				)
+				.clicked()
+				{
+					self.voice_join_requested = Some(channel.id);
+					self.generation = state.generation;
+					ui.close();
+				}
+				if row(
+					ui,
+					"channel-menu-open-chat",
+					state.can_view(channel.id),
+					false,
+				)
+				.clicked()
+				{
+					self.voice_chat_requested = Some(channel.id);
+					self.generation = state.generation;
+					ui.close();
+				}
+				if state.can_set_voice_status(channel.id)
+					&& row(ui, "channel-menu-set-status", available, false).clicked()
+				{
+					let current = state.voice_status(channel.id).unwrap_or("").to_owned();
+					self.voice_status_dialog = Some((channel.id, current));
+					self.generation = state.generation;
+					ui.close();
+				}
+				let names_label = if self.hide_voice_names {
+					"channel-menu-show-names"
+				} else {
+					"channel-menu-hide-names"
+				};
+				if row(ui, names_label, true, false).clicked() {
+					self.hide_voice_names = !self.hide_voice_names;
+					ui.close();
+				}
 			}
 			if channel.supports_text()
 				&& crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::DualChat)
@@ -343,6 +465,7 @@ impl ChannelMenu {
 						Kind::Duplicate,
 					),
 					("channel-menu-report-capacity-create-channel", Kind::Create),
+					("channel-menu-context-create-category", Kind::CreateCategory),
 					(
 						if channel.kind == 4 {
 							"channel-menu-report-capacity-delete-category"
@@ -356,6 +479,18 @@ impl ChannelMenu {
 						intent = Some(Intent::Dialog(kind));
 					}
 				}
+			}
+			let mut hide_muted = state.hides_muted_channels(guild) == Some(true);
+			if toggle_row(
+				ui,
+				"channel-menu-sidebar-context-hide-muted-channels",
+				&mut hide_muted,
+			)
+			.changed()
+			{
+				self.hide_muted_requested = Some((guild, hide_muted));
+				self.generation = state.generation;
+				ui.close();
 			}
 			if channel.kind == 2
 				&& state.permission(channel.id, model::permissions::MOVE_MEMBERS) == Some(true)
@@ -454,12 +589,13 @@ impl ChannelMenu {
 		.frame(
 			egui::Frame::popup(&response.ctx.style_of(response.ctx.theme()))
 				.fill(colors.chat)
-				.inner_margin(8)
+				.inner_margin(6)
 				.corner_radius(8),
 		)
 		.show(|ui| {
 			ui.set_width(232.0);
-			ui.spacing_mut().button_padding = egui::vec2(12.0, 8.0);
+			ui.spacing_mut().button_padding = egui::vec2(12.0, 4.0);
+			ui.spacing_mut().item_spacing.y = 2.0;
 			crate::extensions_ui::context_menu_items(
 				ui,
 				extensions::MenuTarget::Server {
@@ -541,6 +677,46 @@ impl ChannelMenu {
 			*self = Self::default();
 			return;
 		}
+		if let Some((channel, mut draft)) = self.voice_status_dialog.take() {
+			let mut save = false;
+			let mut close = false;
+			let response = dialog::Dialog::new(
+				"voice-channel-status",
+				crate::i18n::translate("channel-menu-set-status"),
+			)
+			.width(420.0)
+			.show(ctx, |d| {
+				d.content(|ui| {
+					dialog::input(
+						ui,
+						egui::TextEdit::singleline(&mut draft)
+							.char_limit(model::voice_channel::MAX_VOICE_STATUS_CHARS)
+							.hint_text(crate::i18n::translate("channel-menu-set-status")),
+					);
+				});
+				d.footer(|ui| {
+					save = dialog::action(
+						ui,
+						"user-menu-change-nickname-save",
+						dialog::Action::Primary,
+					)
+					.clicked();
+					close |= dialog::action(
+						ui,
+						"user-menu-change-nickname-cancel",
+						dialog::Action::Neutral,
+					)
+					.clicked();
+				});
+			});
+			if save {
+				if let Some(command) = state.set_voice_status(channel, Some(draft)) {
+					commands.push(command);
+				}
+			} else if !close && !response.close {
+				self.voice_status_dialog = Some((channel, draft));
+			}
+		}
 		self.posts.show(ctx, state, active, commands);
 		if let Some((guild, change)) = self.list_requested.take()
 			&& Some(guild) == active
@@ -588,30 +764,37 @@ impl ChannelMenu {
 						guild,
 						kind,
 						create_kind: CreateKind::Text,
+						create_private: false,
+						create_roles: Vec::new(),
+						create_members: Vec::new(),
+						create_search: String::new(),
+						create_member_id: String::new(),
 						draft: Edit {
 							name: if matches!(kind, Kind::Create | Kind::CreateCategory) {
 								String::new()
 							} else {
 								channel.name.chars().take(100).collect()
 							},
-							topic: String::new(),
-							slowmode: 0,
-							nsfw: false,
-							overwrites: vec![],
-							forum: None,
-							voice: None,
+							..Edit::default()
 						},
+						voice_status_draft: state.voice_status(id).unwrap_or_default().to_owned(),
+						voice_status_submitted: false,
+						sync_reloading: false,
 						loaded: kind != Kind::Edit,
 						before: Edit::default(),
 						submitted: false,
 						page: Page::Overview,
 						integrations: crate::server::integrations::IntegrationsUi::for_channel(id),
 						integrations_opened: false,
+						invite_options: client_core::server_actions::InviteOptions::default(),
+						invite_revoke: None,
+						invite_copied: None,
 						discard: false,
 						permissions: Default::default(),
 						forum: Default::default(),
 					});
 					state.clear_channel_action_result(id);
+					state.clear_channel_invites();
 					if kind == Kind::Edit
 						&& let Some(command) = state.request_channel_action(id, Action::Load)
 					{
@@ -653,8 +836,26 @@ impl ChannelMenu {
 		if dialog.kind == Kind::Edit && dialog.submitted {
 			if state.channel_action_succeeded(dialog.channel) {
 				dialog.submitted = false;
+				let was_sync = std::mem::take(&mut dialog.sync_reloading);
+				let was_voice_status = std::mem::take(&mut dialog.voice_status_submitted);
 				state.clear_channel_action_result(dialog.channel);
-				if let Some(details) = state.channel_details(dialog.channel) {
+				if was_voice_status {
+					let updated = state.voice_status(dialog.channel).map(str::to_owned);
+					dialog.voice_status_draft = updated.clone().unwrap_or_default();
+					if let Some(v) = dialog.before.voice.as_deref_mut() {
+						v.voice_status.clone_from(&updated);
+					}
+					if let Some(v) = dialog.draft.voice.as_deref_mut() {
+						v.voice_status = updated;
+					}
+				} else if was_sync {
+					if let Some(command) =
+						state.request_channel_action(dialog.channel, Action::Load)
+					{
+						commands.push(command);
+						dialog.loaded = false;
+					}
+				} else if let Some(details) = state.channel_details(dialog.channel) {
 					dialog.before = details.clone();
 				} else if let Some(command) =
 					state.request_channel_action(dialog.channel, Action::Load)
@@ -667,6 +868,8 @@ impl ChannelMenu {
 				}
 			} else if !state.channel_action_pending() {
 				dialog.submitted = false;
+				dialog.sync_reloading = false;
+				dialog.voice_status_submitted = false;
 			}
 		}
 		if active != Some(dialog.guild)
@@ -676,6 +879,7 @@ impl ChannelMenu {
 			if dialog.integrations_opened {
 				state.close_server_admin();
 			}
+			state.clear_channel_invites();
 			self.dialog = None;
 			return;
 		}
@@ -689,6 +893,17 @@ impl ChannelMenu {
 				commands.push(command);
 			}
 		}
+		if dialog.page == Page::Invites
+			&& !state.channel_invites.loading
+			&& !state.channel_invites.saving
+			&& state.channel_invites.error.is_none()
+			&& (state.channel_invites.channel != Some(dialog.channel)
+				|| state.channel_invites.items.is_none())
+			&& state.can_view_channel_invites(dialog.channel)
+			&& let Some(command) = state.load_channel_invites(dialog.channel)
+		{
+			commands.push(command);
+		}
 		let pending = state.channel_action_pending();
 		if !dialog.loaded
 			&& !pending
@@ -697,6 +912,12 @@ impl ChannelMenu {
 		{
 			dialog.draft = details.clone();
 			dialog.before = details.clone();
+			dialog.voice_status_draft = details
+				.voice
+				.as_deref()
+				.and_then(|v| v.voice_status.clone())
+				.or_else(|| state.voice_status(dialog.channel).map(str::to_owned))
+				.unwrap_or_default();
 			dialog.loaded = true;
 		}
 		let pending_now = pending;
@@ -759,7 +980,7 @@ impl ChannelMenu {
 			let mut builder = dialog::Dialog::new(("channel-dialog", self.generation), title)
 				.subtitle(subtitle)
 				.width(if dialog.kind == Kind::Create {
-					480.0
+					500.0
 				} else {
 					420.0
 				});
@@ -770,7 +991,7 @@ impl ChannelMenu {
 				d.scroll(220.0, |ui| {
 					ui.spacing_mut().item_spacing.y = 10.0;
 					let gate = (allowed, pending_now, current);
-					dialog.guarded(ui, state, commands, gate, |dialog, ui, state, _| {
+					dialog.guarded(ui, state, commands, gate, |dialog, ui, state, commands| {
 						if dialog.kind == Kind::Delete {
 							let colors = design::palette(ui);
 							let key = if category {
@@ -789,13 +1010,13 @@ impl ChannelMenu {
 								)
 								.wrap(),
 							);
-						} else if let Some(channel) = state.channel(dialog.channel) {
+						} else if let Some(channel) = state.channel(dialog.channel).cloned() {
 							ui.add_enabled_ui(allowed && !pending_now, |ui| {
-								dialog.overview(ui, channel)
+								dialog.overview(ui, state, &channel, commands);
 							});
 							if dialog.kind == Kind::Create {
 								let parent = if channel.kind == 4 {
-									Some(channel)
+									Some(&channel)
 								} else {
 									channel.parent_id.and_then(|id| state.channel(id))
 								};
@@ -878,6 +1099,13 @@ impl ChannelMenu {
 										Kind::Create => Action::Create {
 											name: dialog.draft.name.clone(),
 											kind: dialog.create_kind,
+											overwrites: dialog.create_private.then(|| {
+												state.private_channel_overwrites(
+													dialog.guild,
+													&dialog.create_roles,
+													&dialog.create_members,
+												)
+											}),
 										},
 										Kind::CreateCategory => Action::CreateCategory {
 											name: dialog.draft.name.clone(),
@@ -963,11 +1191,13 @@ impl ChannelMenu {
 			if dialog.integrations_opened {
 				state.close_server_admin();
 			}
+			state.clear_channel_invites();
 			self.dialog = None;
 		} else if dismiss {
 			if dialog.integrations_opened {
 				state.close_server_admin();
 			}
+			state.clear_channel_invites();
 			if pending {
 				self.feedback = Some(dialog.channel);
 			}
@@ -1151,7 +1381,13 @@ impl ChannelMenu {
 }
 
 impl Dialog {
-	fn overview(&mut self, ui: &mut egui::Ui, channel: &Channel) {
+	fn overview(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		channel: &Channel,
+		commands: &mut Vec<Command>,
+	) {
 		if self.kind == Kind::Create {
 			dialog::label(ui, "channel-menu-overview-channel-type");
 			design::card(ui, |ui| {
@@ -1159,19 +1395,33 @@ impl Dialog {
 				for (kind, label, description) in [
 					(
 						CreateKind::Text,
-						"Text",
-						"Send messages, images, and files.",
+						"channel-create-type-text",
+						"channel-create-type-text-desc",
 					),
-					(CreateKind::Voice, "Voice", "Hang out and talk together."),
+					(
+						CreateKind::Voice,
+						"channel-create-type-voice",
+						"channel-create-type-voice-desc",
+					),
 					(
 						CreateKind::Announcement,
-						"Announcement",
-						"Share updates. Requires a Community server.",
+						"channel-create-type-announcement",
+						"channel-create-type-announcement-desc",
+					),
+					(
+						CreateKind::Stage,
+						"channel-create-type-stage",
+						"channel-create-type-stage-desc",
 					),
 					(
 						CreateKind::Forum,
-						"Forum",
-						"Organize discussions into separate posts.",
+						"channel-create-type-forum",
+						"channel-create-type-forum-desc",
+					),
+					(
+						CreateKind::Media,
+						"channel-create-type-media",
+						"channel-create-type-media-desc",
 					),
 				] {
 					if design::radio_row(ui, self.create_kind == kind, label, Some(description))
@@ -1209,6 +1459,21 @@ impl Dialog {
 		if name.changed() {
 			self.draft.name.shrink_to_fit();
 		}
+		if self.kind == Kind::Create && state.can_create_private_channel(channel.id) {
+			ui.add_space(10.0);
+			design::card(ui, |ui| {
+				design::switch(
+					ui,
+					"channel-permissions-show-private-channel",
+					Some("channel-create-private-desc"),
+					&mut self.create_private,
+				);
+				if self.create_private {
+					design::card_divider(ui);
+					self.private_channel_targets(ui, state);
+				}
+			});
+		}
 		if self.kind == Kind::Edit && matches!(channel.kind, 0 | 5) {
 			ui.add_space(14.0);
 			let label = dialog::label(ui, "channel-menu-overview-topic");
@@ -1232,6 +1497,189 @@ impl Dialog {
 				ui,
 				"channel-menu-overview-members-will-be-restricted-to-one-message-in-this-interval",
 			);
+			ui.add_space(10.0);
+			dialog::label(ui, "channel-overview-auto-archive-label");
+			let current_archive = self.draft.default_auto_archive_duration.unwrap_or(1440);
+			let archive_label = auto_archive_label(current_archive);
+			design::Select::from_id_salt("channel-default-auto-archive")
+				.width(ui.available_width().min(320.0))
+				.selected_text(crate::i18n::translate(archive_label))
+				.show_ui(ui, |ui| {
+					for minutes in client_core::channel_actions::HIDE_AFTER {
+						let chosen = current_archive == minutes;
+						if ui
+							.selectable_label(
+								chosen,
+								crate::i18n::translate(auto_archive_label(minutes)),
+							)
+							.clicked()
+						{
+							self.draft.default_auto_archive_duration = Some(minutes);
+						}
+					}
+				});
+			dialog::hint(ui, "channel-overview-auto-archive-help");
+			ui.add_space(10.0);
+			design::switch(
+				ui,
+				"channel-menu-overview-age-restricted-channel",
+				Some("channel-menu-overview-members-must-confirm-they-are-of-age-before-viewing"),
+				&mut self.draft.nsfw,
+			);
+			let known_non_community = state
+				.server_settings
+				.snapshot
+				.as_ref()
+				.filter(|s| s.guild == self.guild)
+				.is_some_and(|s| !s.community());
+			let can_toggle_announcement = !known_non_community || channel.kind == 5;
+			let mut is_announcement = self.draft.kind.unwrap_or(channel.kind) == 5;
+			ui.add_space(6.0);
+			ui.add_enabled_ui(can_toggle_announcement, |ui| {
+				if design::switch(
+					ui,
+					"channel-overview-announcement-toggle",
+					Some("channel-overview-announcement-help"),
+					&mut is_announcement,
+				)
+				.changed()
+				{
+					self.draft.kind = Some(if is_announcement { 5 } else { 0 });
+				}
+			});
+		} else if self.kind == Kind::Edit && channel.kind == 2 {
+			let colors = design::palette(ui);
+			if let Some(voice) = self.draft.voice.as_deref_mut() {
+				ui.add_space(14.0);
+				let mut kbps = (voice.bitrate / 1000).clamp(
+					model::voice_channel::MIN_BITRATE_BPS / 1000,
+					model::voice_channel::MAX_BITRATE_BPS / 1000,
+				);
+				ui.horizontal(|ui| {
+					dialog::label(ui, "Bitrate");
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						ui.label(
+							egui::RichText::new(format!("{kbps} kbps"))
+								.size(13.0)
+								.color(colors.text_strong),
+						);
+					});
+				});
+				let bitrate_slider = ui.add(
+					egui::Slider::new(
+						&mut kbps,
+						(model::voice_channel::MIN_BITRATE_BPS / 1000)
+							..=(model::voice_channel::MAX_BITRATE_BPS / 1000),
+					)
+					.show_value(false)
+					.step_by(1.0),
+				);
+				if bitrate_slider.changed() {
+					voice.bitrate = kbps * 1000;
+				}
+				dialog::hint(
+					ui,
+					"Standard servers support 8–96 kbps; boosted servers allow up to 384 kbps.",
+				);
+
+				ui.add_space(14.0);
+				let mut limit = voice.user_limit.min(model::voice_channel::MAX_USER_LIMIT);
+				let limit_text = if limit == 0 {
+					"Unlimited".to_owned()
+				} else if limit == 1 {
+					"1 user".to_owned()
+				} else {
+					format!("{limit} users")
+				};
+				ui.horizontal(|ui| {
+					dialog::label(ui, "User Limit");
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						ui.label(
+							egui::RichText::new(&limit_text)
+								.size(13.0)
+								.color(colors.text_strong),
+						);
+					});
+				});
+				let limit_slider = ui.add(
+					egui::Slider::new(&mut limit, 0..=model::voice_channel::MAX_USER_LIMIT)
+						.show_value(false)
+						.step_by(1.0),
+				);
+				if limit_slider.changed() {
+					voice.user_limit = limit;
+				}
+				dialog::hint(
+					ui,
+					"Limit the number of users that can connect to this voice channel (0 for unlimited).",
+				);
+
+				ui.add_space(14.0);
+				dialog::label(ui, "Region Override");
+				let selected_region = voice
+					.rtc_region
+					.as_deref()
+					.map_or("Automatic", model::voice_channel::region_label);
+				design::Select::from_id_salt("voice-rtc-region")
+					.width(ui.available_width().min(560.0))
+					.selected_text(selected_region)
+					.show_ui(ui, |ui| {
+						ui.selectable_value(&mut voice.rtc_region, None, "Automatic");
+						for (slug, label) in model::voice_channel::RTC_REGIONS {
+							let chosen = voice.rtc_region.as_deref() == Some(slug);
+							if ui.selectable_label(chosen, label).clicked() {
+								voice.rtc_region = Some(slug.to_owned());
+							}
+						}
+						if let Some(custom) = voice.rtc_region.as_deref()
+							&& !model::voice_channel::RTC_REGIONS
+								.iter()
+								.any(|(slug, _)| *slug == custom)
+						{
+							let _ = ui.selectable_label(true, custom);
+						}
+					});
+				dialog::hint(
+					ui,
+					"Automatic picks the closest voice server region for participants.",
+				);
+
+				ui.add_space(14.0);
+				dialog::label(ui, "Video Quality");
+				design::card(ui, |ui| {
+					ui.spacing_mut().item_spacing.y = 2.0;
+					for (mode, label, description) in [
+						(
+							model::voice_channel::VideoQualityMode::Auto,
+							"Auto",
+							"Discord chooses camera quality for optimal performance.",
+						),
+						(
+							model::voice_channel::VideoQualityMode::Full,
+							"720p Full",
+							"Prioritize crisp 720p camera video quality.",
+						),
+					] {
+						if design::radio_row(
+							ui,
+							voice.video_quality_mode == mode,
+							label,
+							Some(description),
+						)
+						.clicked()
+						{
+							voice.video_quality_mode = mode;
+						}
+					}
+				});
+			}
+			ui.add_space(14.0);
+			dialog::label(ui, "channel-menu-overview-slowmode");
+			crate::forum_settings::slowmode(ui, "voice-slowmode", &mut self.draft.slowmode);
+			dialog::hint(
+				ui,
+				"channel-menu-overview-members-will-be-restricted-to-one-message-in-this-interval",
+			);
 			ui.add_space(6.0);
 			design::switch(
 				ui,
@@ -1239,133 +1687,566 @@ impl Dialog {
 				Some("channel-menu-overview-members-must-confirm-they-are-of-age-before-viewing"),
 				&mut self.draft.nsfw,
 			);
-		} else if self.kind == Kind::Edit
-			&& channel.kind == 2
-			&& let Some(voice) = self.draft.voice.as_deref_mut()
-		{
-			let colors = design::palette(ui);
-			ui.add_space(14.0);
-			let mut kbps = (voice.bitrate / 1000).clamp(
-				model::voice_channel::MIN_BITRATE_BPS / 1000,
-				model::voice_channel::MAX_BITRATE_BPS / 1000,
-			);
-			ui.horizontal(|ui| {
-				dialog::label(ui, "Bitrate");
-				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-					ui.label(
-						egui::RichText::new(format!("{kbps} kbps"))
-							.size(13.0)
-							.color(colors.text_strong),
+			if state.can_set_voice_status(channel.id) {
+				ui.add_space(14.0);
+				design::group(ui, "channel-overview-voice-status-label", |ui| {
+					let status_input = dialog::input(
+						ui,
+						egui::TextEdit::singleline(&mut self.voice_status_draft)
+							.align(egui::Align2::LEFT_CENTER)
+							.hint_text(crate::i18n::translate(
+								"channel-overview-voice-status-placeholder",
+							))
+							.char_limit(model::voice_channel::MAX_VOICE_STATUS_CHARS),
 					);
-				});
-			});
-			let bitrate_slider = ui.add(
-				egui::Slider::new(
-					&mut kbps,
-					(model::voice_channel::MIN_BITRATE_BPS / 1000)
-						..=(model::voice_channel::MAX_BITRATE_BPS / 1000),
-				)
-				.show_value(false)
-				.step_by(1.0),
-			);
-			if bitrate_slider.changed() {
-				voice.bitrate = kbps * 1000;
-			}
-			dialog::hint(
-				ui,
-				"Standard servers support 8–96 kbps; boosted servers allow up to 384 kbps.",
-			);
-
-			ui.add_space(14.0);
-			let mut limit = voice.user_limit.min(model::voice_channel::MAX_USER_LIMIT);
-			let limit_text = if limit == 0 {
-				"Unlimited".to_owned()
-			} else if limit == 1 {
-				"1 user".to_owned()
-			} else {
-				format!("{limit} users")
-			};
-			ui.horizontal(|ui| {
-				dialog::label(ui, "User Limit");
-				ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-					ui.label(
-						egui::RichText::new(&limit_text)
-							.size(13.0)
-							.color(colors.text_strong),
-					);
-				});
-			});
-			let limit_slider = ui.add(
-				egui::Slider::new(&mut limit, 0..=model::voice_channel::MAX_USER_LIMIT)
-					.show_value(false)
-					.step_by(1.0),
-			);
-			if limit_slider.changed() {
-				voice.user_limit = limit;
-			}
-			dialog::hint(
-				ui,
-				"Limit the number of users that can connect to this voice channel (0 for unlimited).",
-			);
-
-			ui.add_space(14.0);
-			dialog::label(ui, "Region Override");
-			let selected_region = voice
-				.rtc_region
-				.as_deref()
-				.map_or("Automatic", model::voice_channel::region_label);
-			design::Select::from_id_salt("voice-rtc-region")
-				.width(ui.available_width().min(560.0))
-				.selected_text(selected_region)
-				.show_ui(ui, |ui| {
-					ui.selectable_value(&mut voice.rtc_region, None, "Automatic");
-					for (slug, label) in model::voice_channel::RTC_REGIONS {
-						let chosen = voice.rtc_region.as_deref() == Some(slug);
-						if ui.selectable_label(chosen, label).clicked() {
-							voice.rtc_region = Some(slug.to_owned());
+					if status_input.changed() {
+						self.voice_status_draft.retain(|c| !c.is_control());
+					}
+					let current_status = state.voice_status(channel.id).unwrap_or("");
+					let has_current = !current_status.is_empty();
+					let trimmed = self.voice_status_draft.trim().to_owned();
+					let status_valid =
+						trimmed.is_empty() || model::voice_channel::valid_voice_status(&trimmed);
+					let status_changed = trimmed != current_status;
+					let busy = state.channel_action_pending();
+					let (save_clicked, clear_clicked) = ui
+						.horizontal(|ui| {
+							let save = ui
+								.add_enabled_ui(!busy && status_valid && status_changed, |ui| {
+									design::button(
+										ui,
+										"channel-overview-voice-status-save",
+										design::ButtonKind::Primary,
+									)
+								})
+								.inner
+								.clicked();
+							let clear = has_current
+								&& ui
+									.add_enabled_ui(!busy, |ui| {
+										design::button(
+											ui,
+											"channel-overview-voice-status-clear",
+											design::ButtonKind::Outline,
+										)
+									})
+									.inner
+									.clicked();
+							(save, clear)
+						})
+						.inner;
+					if save_clicked {
+						let value = (!trimmed.is_empty()).then_some(trimmed);
+						if let Some(command) = state.set_voice_status(channel.id, value) {
+							commands.push(command);
+							self.submitted = true;
+							self.voice_status_submitted = true;
+						}
+					} else if clear_clicked {
+						self.voice_status_draft.clear();
+						if let Some(command) = state.set_voice_status(channel.id, None) {
+							commands.push(command);
+							self.submitted = true;
+							self.voice_status_submitted = true;
 						}
 					}
-					if let Some(custom) = voice.rtc_region.as_deref()
-						&& !model::voice_channel::RTC_REGIONS
-							.iter()
-							.any(|(slug, _)| *slug == custom)
-					{
-						let _ = ui.selectable_label(true, custom);
-					}
 				});
-			dialog::hint(
-				ui,
-				"Automatic picks the closest voice server region for participants.",
-			);
-
+			}
+		} else if self.kind == Kind::Edit && channel.kind == 13 {
+			let colors = design::palette(ui);
 			ui.add_space(14.0);
-			dialog::label(ui, "Video Quality");
-			design::card(ui, |ui| {
-				ui.spacing_mut().item_spacing.y = 2.0;
-				for (mode, label, description) in [
-					(
-						model::voice_channel::VideoQualityMode::Auto,
-						"Auto",
-						"Discord chooses camera quality for optimal performance.",
-					),
-					(
-						model::voice_channel::VideoQualityMode::Full,
-						"720p Full",
-						"Prioritize crisp 720p camera video quality.",
-					),
-				] {
-					if design::radio_row(
-						ui,
-						voice.video_quality_mode == mode,
-						label,
-						Some(description),
+			let label = dialog::label(ui, "channel-menu-overview-topic");
+			let topic = dialog::input(
+				ui,
+				egui::TextEdit::multiline(&mut self.draft.topic)
+					.hint_text(crate::i18n::translate(
+						"channel-menu-overview-let-everyone-know-how-to-use-this-channel",
+					))
+					.char_limit(1024)
+					.desired_rows(TOPIC_ROWS),
+			)
+			.labelled_by(label.id);
+			if topic.changed() {
+				self.draft.topic.shrink_to_fit();
+			}
+			if let Some(voice) = self.draft.voice.as_deref_mut() {
+				ui.add_space(14.0);
+				let mut kbps = (voice.bitrate / 1000).clamp(
+					model::voice_channel::MIN_BITRATE_BPS / 1000,
+					model::voice_channel::MAX_BITRATE_BPS / 1000,
+				);
+				ui.horizontal(|ui| {
+					dialog::label(ui, "Bitrate");
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						ui.label(
+							egui::RichText::new(format!("{kbps} kbps"))
+								.size(13.0)
+								.color(colors.text_strong),
+						);
+					});
+				});
+				if ui
+					.add(
+						egui::Slider::new(
+							&mut kbps,
+							(model::voice_channel::MIN_BITRATE_BPS / 1000)
+								..=(model::voice_channel::MAX_BITRATE_BPS / 1000),
+						)
+						.show_value(false)
+						.step_by(1.0),
 					)
-					.clicked()
+					.changed()
+				{
+					voice.bitrate = kbps * 1000;
+				}
+				ui.add_space(14.0);
+				let mut limit = voice
+					.user_limit
+					.min(model::voice_channel::MAX_STAGE_USER_LIMIT);
+				let limit_text = if limit == 0 {
+					"Unlimited".to_owned()
+				} else {
+					format!("{limit}")
+				};
+				ui.horizontal(|ui| {
+					dialog::label(ui, "User Limit");
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+						ui.label(
+							egui::RichText::new(&limit_text)
+								.size(13.0)
+								.color(colors.text_strong),
+						);
+					});
+				});
+				if ui
+					.add(
+						egui::Slider::new(
+							&mut limit,
+							0..=model::voice_channel::MAX_STAGE_USER_LIMIT,
+						)
+						.show_value(false)
+						.step_by(1.0),
+					)
+					.changed()
+				{
+					voice.user_limit = limit;
+				}
+				dialog::hint(ui, "channel-overview-stage-user-limit-help");
+				ui.add_space(14.0);
+				dialog::label(ui, "Region Override");
+				let selected_region = voice
+					.rtc_region
+					.as_deref()
+					.map_or("Automatic", model::voice_channel::region_label);
+				design::Select::from_id_salt("stage-rtc-region")
+					.width(ui.available_width().min(560.0))
+					.selected_text(selected_region)
+					.show_ui(ui, |ui| {
+						ui.selectable_value(&mut voice.rtc_region, None, "Automatic");
+						for (slug, label) in model::voice_channel::RTC_REGIONS {
+							let chosen = voice.rtc_region.as_deref() == Some(slug);
+							if ui.selectable_label(chosen, label).clicked() {
+								voice.rtc_region = Some(slug.to_owned());
+							}
+						}
+					});
+			}
+			ui.add_space(14.0);
+			dialog::label(ui, "channel-menu-overview-slowmode");
+			crate::forum_settings::slowmode(ui, "stage-slowmode", &mut self.draft.slowmode);
+			ui.add_space(6.0);
+			design::switch(
+				ui,
+				"channel-menu-overview-age-restricted-channel",
+				Some("channel-menu-overview-members-must-confirm-they-are-of-age-before-viewing"),
+				&mut self.draft.nsfw,
+			);
+		}
+	}
+
+	fn private_channel_targets(&mut self, ui: &mut egui::Ui, state: &State) {
+		let colors = design::palette(ui);
+		dialog::label(ui, "channel-create-private-access-label");
+		ui.add(
+			egui::TextEdit::singleline(&mut self.create_search)
+				.align(egui::Align2::LEFT_CENTER)
+				.hint_text(crate::i18n::translate(
+					"channel-permissions-targets-search-roles-or-loaded-members",
+				))
+				.char_limit(64)
+				.desired_width(f32::INFINITY),
+		);
+		let query = self.create_search.trim().to_lowercase();
+		let roles = state
+			.permissions
+			.guilds
+			.get(&self.guild)
+			.and_then(|g| g.roles.as_deref())
+			.unwrap_or_default();
+		let mut members: Vec<(Id, String)> = Vec::new();
+		for user in state
+			.members
+			.iter()
+			.filter(|m| m.guild == Some(self.guild))
+			.flat_map(|m| {
+				m.slots.iter().flatten().filter_map(|slot| match slot {
+					model::MemberSlot::Person(m) => Some(&m.user),
+					_ => None,
+				})
+			}) {
+			if !members.iter().any(|(id, _)| *id == user.id) {
+				members.push((user.id, user.name.clone()));
+			}
+		}
+		egui::ScrollArea::vertical()
+			.id_salt("create-private-targets")
+			.max_height(140.0)
+			.show(ui, |ui| {
+				for role in roles.iter().filter(|r| {
+					r.id != self.guild
+						&& (query.is_empty() || r.name.to_lowercase().contains(&query))
+				}) {
+					let mut selected = self.create_roles.contains(&role.id);
+					if ui
+						.checkbox(
+							&mut selected,
+							format!(
+								"{}: {}",
+								crate::i18n::translate("channel-permissions-targets-role"),
+								role.name
+							),
+						)
+						.changed()
 					{
-						voice.video_quality_mode = mode;
+						if selected {
+							self.create_roles.push(role.id);
+						} else {
+							self.create_roles.retain(|id| *id != role.id);
+						}
+					}
+				}
+				for (uid, uname) in members
+					.iter()
+					.filter(|(_, name)| query.is_empty() || name.to_lowercase().contains(&query))
+				{
+					let mut selected = self.create_members.contains(uid);
+					if ui
+						.checkbox(
+							&mut selected,
+							format!(
+								"{}: {uname}",
+								crate::i18n::translate("channel-permissions-targets-member")
+							),
+						)
+						.changed()
+					{
+						if selected {
+							self.create_members.push(*uid);
+						} else {
+							self.create_members.retain(|id| id != uid);
+						}
 					}
 				}
 			});
+		ui.horizontal(|ui| {
+			ui.add(
+				egui::TextEdit::singleline(&mut self.create_member_id)
+					.align(egui::Align2::LEFT_CENTER)
+					.hint_text(crate::i18n::translate(
+						"channel-permissions-targets-member-id",
+					))
+					.char_limit(20)
+					.desired_width(180.0),
+			);
+			let parsed = self
+				.create_member_id
+				.trim()
+				.parse::<u64>()
+				.ok()
+				.filter(|&id| id != 0 && Id(id) != self.guild)
+				.map(Id);
+			if ui
+				.add_enabled(
+					parsed.is_some(),
+					egui::Button::new(crate::i18n::translate(
+						"channel-permissions-targets-add-member",
+					)),
+				)
+				.clicked() && let Some(id) = parsed
+			{
+				if !self.create_members.contains(&id) {
+					self.create_members.push(id);
+				}
+				self.create_member_id.clear();
+			}
+		});
+		if !self.create_roles.is_empty() || !self.create_members.is_empty() {
+			ui.label(
+				egui::RichText::new(crate::i18n::translate_args(
+					"channel-create-private-selected-count",
+					&[
+						("roles", &self.create_roles.len().to_string()),
+						("members", &self.create_members.len().to_string()),
+					],
+				))
+				.size(12.0)
+				.color(colors.muted),
+			);
+		}
+	}
+
+	fn invites_page(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		channel: &Channel,
+		avatars: &mut crate::avatars::Avatars,
+		commands: &mut Vec<Command>,
+	) {
+		let colors = design::palette(ui);
+		let busy = state.channel_invites.loading || state.channel_invites.saving;
+		let online = state.demo || state.gateway_connected;
+		design::page_header(
+			ui,
+			"server-settings-page-invites",
+			Some("channel-invites-subtitle"),
+			|ui| {
+				if state.can_view_channel_invites(channel.id)
+					&& ui
+						.add_enabled_ui(!busy && online, |ui| {
+							design::button(
+								ui,
+								"server-invites-show-reload",
+								design::ButtonKind::Outline,
+							)
+						})
+						.inner
+						.clicked() && let Some(command) = state.load_channel_invites(channel.id)
+				{
+					commands.push(command);
+				}
+			},
+		);
+		if let Some(error) = state.channel_invites.error {
+			dialog::notice(ui, dialog::Level::Error, error);
+		}
+		if state.can_create_channel_invite(channel.id) {
+			design::group(ui, "server-invites-show-create-invite-link", |ui| {
+				ui.horizontal_wrapped(|ui| {
+					let age_label = invite_age_label(self.invite_options.max_age);
+					design::Select::from_id_salt("channel-invite-age")
+						.width(150.0)
+						.selected_text(crate::i18n::translate_if_key(age_label))
+						.show_ui(ui, |ui| {
+							for &(secs, key) in &[
+								(1800u32, "server-invite-expiry-label-30-minutes"),
+								(3600, "server-invite-expiry-label-1-hour"),
+								(21_600, "server-invite-expiry-label-6-hours"),
+								(43_200, "server-invite-expiry-label-12-hours"),
+								(86_400, "server-invite-expiry-label-1-day"),
+								(604_800, "server-invite-expiry-label-7-days"),
+								(30 * 86_400, "server-invite-expiry-label-30-days"),
+								(0, "server-invite-expiry-label-never"),
+							] {
+								ui.selectable_value(
+									&mut self.invite_options.max_age,
+									secs,
+									crate::i18n::translate_if_key(key),
+								);
+							}
+						});
+					let uses_label = if self.invite_options.max_uses == 0 {
+						crate::i18n::translate("channel-invites-uses-unlimited")
+					} else {
+						self.invite_options.max_uses.to_string()
+					};
+					design::Select::from_id_salt("channel-invite-uses")
+						.width(130.0)
+						.selected_text(uses_label)
+						.show_ui(ui, |ui| {
+							for uses in [0u16, 1, 5, 10, 25, 50, 100] {
+								let label = if uses == 0 {
+									crate::i18n::translate("channel-invites-uses-unlimited")
+								} else {
+									uses.to_string()
+								};
+								ui.selectable_value(&mut self.invite_options.max_uses, uses, label);
+							}
+						});
+					ui.checkbox(
+						&mut self.invite_options.temporary,
+						crate::i18n::translate("channel-invites-temporary"),
+					);
+					if ui
+						.add_enabled_ui(!busy && online, |ui| {
+							design::button(
+								ui,
+								"server-menu-header-create-invite",
+								design::ButtonKind::Primary,
+							)
+						})
+						.inner
+						.clicked() && let Some(command) =
+						state.create_channel_invite(channel.id, self.invite_options)
+					{
+						commands.push(command);
+					}
+				});
+			});
+			ui.add_space(12.0);
+		}
+		if state.channel_invites.loading {
+			ui.weak(crate::i18n::translate(
+				"server-invites-show-loading-invites",
+			));
+			return;
+		}
+		let Some(items) = state.channel_invites.items.clone() else {
+			return;
+		};
+		if items.is_empty() {
+			design::card(ui, |ui| {
+				design::empty_state(
+					ui,
+					icons::Icon::Link,
+					"server-invites-show-no-active-invite-links",
+					"channel-invites-empty-detail",
+				);
+			});
+			return;
+		}
+		let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+		design::card(ui, |ui| {
+			for (index, invite) in items.iter().enumerate() {
+				if index > 0 {
+					design::card_divider(ui);
+				}
+				ui.push_id(&invite.code, |ui| {
+					ui.horizontal(|ui| {
+						if let Some(user) = &invite.inviter {
+							avatars.show(ui, user, 28.0, state.demo);
+						} else {
+							icons::inline(ui, icons::Icon::Link, 20.0, colors.muted);
+						}
+						let streamer = crate::privacy_tools::streamer_hide_invites(ui.ctx());
+						let copied = self.invite_copied.as_ref().is_some_and(|(code, until)| {
+							code == &invite.code && ui.input(|i| i.time) < *until
+						});
+						let shown = if streamer {
+							crate::privacy_tools::mask_invite_code(&invite.code)
+						} else {
+							invite.code.clone()
+						};
+						ui.vertical(|ui| {
+							ui.spacing_mut().item_spacing.y = 2.0;
+							ui.horizontal(|ui| {
+								ui.label(
+									egui::RichText::new(&shown)
+										.monospace()
+										.size(13.0)
+										.color(colors.text_strong),
+								);
+								let uses_text = match (invite.uses, invite.max_uses) {
+									(Some(u), Some(m)) if m > 0 => format!("{u}/{m}"),
+									(Some(u), _) => u.to_string(),
+									_ => "—".into(),
+								};
+								ui.label(
+									egui::RichText::new(format!("({uses_text})"))
+										.monospace()
+										.size(12.0)
+										.color(colors.muted),
+								);
+							});
+							let inviter_name =
+								invite.inviter.as_ref().map_or("—", |u| u.name.as_str());
+							let exp = invite.expires_at.map_or_else(
+								|| {
+									if invite.max_age == Some(0) {
+										"∞".into()
+									} else {
+										"—".into()
+									}
+								},
+								|expires| {
+									let secs = expires.saturating_sub(now).max(0) / 1_000_000_000;
+									if secs == 0 {
+										"Expired".into()
+									} else if secs >= 86_400 {
+										format!("{}d", secs / 86_400)
+									} else if secs >= 3600 {
+										format!("{}h", secs / 3600)
+									} else {
+										format!("{}m", (secs / 60).max(1))
+									}
+								},
+							);
+							ui.label(
+								egui::RichText::new(format!("{inviter_name} · {exp}"))
+									.size(12.0)
+									.color(colors.muted),
+							);
+						});
+						ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+							if state.can_revoke_channel_invite(channel.id, &invite.code)
+								&& ui
+									.add_enabled_ui(!busy && online, |ui| {
+										design::button(
+											ui,
+											"server-invites-show-revoke-invite",
+											design::ButtonKind::Danger,
+										)
+									})
+									.inner
+									.clicked()
+							{
+								self.invite_revoke = Some(invite.code.clone());
+							}
+							if design::button(
+								ui,
+								if copied {
+									"server-invites-show-copied"
+								} else {
+									"server-settings-profile-copy-id"
+								},
+								design::ButtonKind::Outline,
+							)
+							.clicked()
+							{
+								ui.ctx()
+									.copy_text(format!("https://discord.gg/{}", invite.code));
+								self.invite_copied =
+									Some((invite.code.clone(), ui.input(|i| i.time) + 2.0));
+								ui.ctx()
+									.request_repaint_after(std::time::Duration::from_secs(2));
+							}
+						});
+					});
+				});
+			}
+		});
+		if let Some(code) = self.invite_revoke.clone() {
+			match dialog::Confirm::new(
+				"revoke-channel-invite",
+				"server-invites-revoke-title",
+				crate::i18n::translate_args("server-invites-revoke-message", &[("code", &code)]),
+			)
+			.danger()
+			.confirm_label("server-invites-show-revoke-invite")
+			.enabled(!busy && online)
+			.show(ui.ctx())
+			{
+				Some(dialog::Choice::Confirmed) => {
+					self.invite_revoke = None;
+					if let Some(command) = state.revoke_channel_invite(channel.id, code) {
+						commands.push(command);
+					}
+				}
+				Some(dialog::Choice::Cancelled) => {
+					self.invite_revoke = None;
+				}
+				None => {}
+			}
 		}
 	}
 	/// Sidebar of settings pages, or inline tabs when `compact`. Returns whether the
@@ -1375,16 +2256,21 @@ impl Dialog {
 		ui: &mut egui::Ui,
 		channel: &Channel,
 		can_delete: bool,
+		can_invites: bool,
 		can_integrate: bool,
 		compact: bool,
 	) -> bool {
 		let pages: Vec<(Page, &str)> = [
 			(Page::Overview, "channel-menu-editor-overview"),
 			(Page::Permissions, "server-roles-editor-permissions"),
+			(Page::Invites, "server-settings-page-invites"),
 			(Page::Integrations, "server-settings-page-integrations"),
 		]
 		.into_iter()
-		.filter(|(page, _)| *page != Page::Integrations || can_integrate)
+		.filter(|(page, _)| {
+			(*page != Page::Integrations || can_integrate)
+				&& (*page != Page::Invites || can_invites)
+		})
 		.collect();
 		if compact {
 			let labels: Vec<&str> = pages.iter().map(|(_, label)| *label).collect();
@@ -1537,6 +2423,16 @@ impl Dialog {
 					.color(colors.muted),
 				);
 			}
+			Page::Invites => {
+				design::page_title(ui, "server-settings-page-invites");
+				ui.label(
+					egui::RichText::new(crate::i18n::translate(
+						"server-invites-show-loading-invites",
+					))
+					.size(13.0)
+					.color(colors.muted),
+				);
+			}
 			Page::Integrations => {
 				ui.set_max_width(ui.available_width().min(720.0));
 				design::page_header(
@@ -1577,7 +2473,12 @@ impl Dialog {
 			&& !pending
 			&& !(self.integrations_opened && state.server_admin.saving);
 		let can_integrate = state.can_manage_webhook_channel(self.guild, channel.id);
+		let can_invites = state.can_view_channel_invites(channel.id)
+			|| state.can_create_channel_invite(channel.id);
 		if self.page == Page::Integrations && !can_integrate {
+			self.page = Page::Overview;
+		}
+		if self.page == Page::Invites && !can_invites {
 			self.page = Page::Overview;
 		}
 		let unsaved = self.loaded && self.draft != self.before;
@@ -1586,7 +2487,14 @@ impl Dialog {
 			.save_bar(unsaved || self.submitted && pending)
 			.show(ctx, |ui, region| match region {
 				dialog::ShellRegion::Navigation { compact } => {
-					delete |= self.navigation(ui, &channel, can_delete, can_integrate, compact);
+					delete |= self.navigation(
+						ui,
+						&channel,
+						can_delete,
+						can_invites,
+						can_integrate,
+						compact,
+					);
 				}
 				dialog::ShellRegion::SaveBar => {
 					dialog::save_bar_frame(ctx).show(ui, |ui| {
@@ -1669,8 +2577,16 @@ impl Dialog {
 		match self.page {
 			Page::Permissions => {
 				design::page_title(ui, "server-roles-editor-permissions");
-				self.permissions
-					.show(ui, state, channel, &mut self.draft.overwrites);
+				if self
+					.permissions
+					.show(ui, state, channel, &mut self.draft.overwrites, commands)
+				{
+					self.submitted = true;
+					self.sync_reloading = true;
+				}
+			}
+			Page::Invites => {
+				self.invites_page(ui, state, channel, avatars, commands);
 			}
 			Page::Integrations => {
 				self.integrations
@@ -1679,7 +2595,7 @@ impl Dialog {
 			Page::Overview => {
 				design::page_title(ui, "channel-menu-editor-overview");
 				ui.add_enabled_ui(can_delete, |ui| {
-					self.overview(ui, channel);
+					self.overview(ui, state, channel, commands);
 					if matches!(channel.kind, 15 | 16) {
 						self.forum
 							.show(ui, state, self.guild, &mut self.draft, avatars);
@@ -1687,6 +2603,28 @@ impl Dialog {
 				});
 			}
 		}
+	}
+}
+
+fn auto_archive_label(minutes: u32) -> &'static str {
+	match minutes {
+		60 => "polls-duration-1-hour",
+		4320 => "polls-duration-3-days",
+		10080 => "polls-duration-1-week",
+		_ => "polls-duration-24-hours",
+	}
+}
+
+fn invite_age_label(seconds: u32) -> &'static str {
+	match seconds {
+		0 => "server-invite-expiry-label-never",
+		1800 => "server-invite-expiry-label-30-minutes",
+		3600 => "server-invite-expiry-label-1-hour",
+		21_600 => "server-invite-expiry-label-6-hours",
+		43_200 => "server-invite-expiry-label-12-hours",
+		86_400 => "server-invite-expiry-label-1-day",
+		604_800 => "server-invite-expiry-label-7-days",
+		_ => "server-invite-expiry-label-30-days",
 	}
 }
 
@@ -1847,6 +2785,7 @@ pub(crate) fn debug_creation(mut state: State) {
 				Action::Create {
 					name: "announcements".into(),
 					kind: CreateKind::Announcement,
+					overwrites: None,
 				}
 			)
 			.is_none()
@@ -1876,7 +2815,7 @@ pub(crate) fn debug_creation(mut state: State) {
 	}
 	assert!(menu.dialog.as_ref().unwrap().submitted);
 	assert!(matches!(commands.as_slice(), [Command::ChannelAction {
-		action: Action::Create { name, kind: CreateKind::Announcement }, ..
+		action: Action::Create { name, kind: CreateKind::Announcement, .. }, ..
 	}] if name == "announcements"));
 }
 
@@ -2424,7 +3363,7 @@ mod tests {
 			assert!(viewport.contains_rect(submit));
 			h.click(&ctx, submit.center(), PointerButton::Primary);
 			assert!(matches!(h.commands.as_slice(), [Command::ChannelAction {
-				action: Action::Create { name, kind: sent }, ..
+				action: Action::Create { name, kind: sent, .. }, ..
 			}] if name == "new-space" && *sent == kind));
 		}
 	}
@@ -2913,9 +3852,17 @@ mod tests {
 				channel: Id(20),
 				kind: Kind::Delete,
 				create_kind: CreateKind::Text,
+				create_private: false,
+				create_roles: Vec::new(),
+				create_members: Vec::new(),
+				create_search: String::new(),
+				create_member_id: String::new(),
 				page: Page::Overview,
 				draft: Edit::default(),
 				before: Edit::default(),
+				voice_status_draft: String::new(),
+				voice_status_submitted: false,
+				sync_reloading: false,
 				loaded: true,
 				submitted: false,
 				discard: false,
@@ -2923,6 +3870,9 @@ mod tests {
 				forum: Default::default(),
 				integrations: Default::default(),
 				integrations_opened: false,
+				invite_options: Default::default(),
+				invite_revoke: None,
+				invite_copied: None,
 			}),
 			..Default::default()
 		};

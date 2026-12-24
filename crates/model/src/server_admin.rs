@@ -11,6 +11,27 @@ pub const MEMBER_CHANNEL_FEATURE: &str = "ENABLED_MODERATION_EXPERIENCE_FOR_NON_
 pub const MAX_TIMEOUT_SECONDS: u32 = 28 * 86_400;
 /// A ban deletes at most the member's last seven days of messages.
 pub const MAX_BAN_DELETE_SECONDS: u32 = 7 * 86_400;
+/// Documented timeout presets up to Discord's 28-day ceiling (60s..=28d).
+pub const TIMEOUT_PRESETS_SECONDS: [u32; 8] = [
+	60,
+	300,
+	600,
+	3_600,
+	86_400,
+	604_800,
+	1_209_600,
+	MAX_TIMEOUT_SECONDS,
+];
+/// Documented ban message-history deletion presets (None, 1h, 6h, 12h, 24h, 3d, 7d).
+pub const BAN_DELETE_PRESETS_SECONDS: [u32; 7] = [
+	0,
+	3_600,
+	21_600,
+	43_200,
+	86_400,
+	259_200,
+	MAX_BAN_DELETE_SECONDS,
+];
 /// Bounded maximum bans accepted per guild bans response page.
 pub const MAX_BANS_PAGE: usize = 200;
 /// Documented Discord `X-Audit-Log-Reason` character limit.
@@ -125,6 +146,10 @@ pub enum Action {
 	Invites(crate::server_invites::Action),
 	Roles(crate::server_roles::Action),
 	LoadBans,
+	/// Searches server bans by username/global name (`GET /guilds/{guild}/bans/search?query=...&limit=100`).
+	SearchBans {
+		query: String,
+	},
 	LoadEmojis,
 	CreateEmoji {
 		name: String,
@@ -165,8 +190,14 @@ pub enum Action {
 		user: Id,
 		nick: String,
 	},
+	/// Changes the current account's own server nickname via `PATCH /guilds/{guild}/members/@me`.
+	SetOwnNickname {
+		user: Id,
+		nick: String,
+	},
 	Kick {
 		user: Id,
+		reason: Option<String>,
 	},
 	/// Also deletes the member's messages from the last `delete_seconds`.
 	Ban {
@@ -189,6 +220,7 @@ pub enum Action {
 	Timeout {
 		user: Id,
 		seconds: Option<u32>,
+		reason: Option<String>,
 	},
 	Prune {
 		days: u8,
@@ -213,6 +245,7 @@ impl Action {
 			self,
 			Self::AuditLog(_)
 				| Self::LoadBans
+				| Self::SearchBans { .. }
 				| Self::LoadEmojis
 				| Self::LoadStickers
 				| Self::LoadMembers(_)
@@ -302,15 +335,23 @@ impl Action {
 					&& valid_sticker_fields(name, description, tags)
 			}
 			Self::DeleteSticker { id } => id.0 != 0,
+			Self::SearchBans { query } => {
+				query.capacity() <= 400
+					&& !query.trim().is_empty()
+					&& query.chars().count() <= 100
+					&& !query.chars().any(char::is_control)
+			}
 			Self::LoadMembers(query) => query.valid(),
 			Self::SetRole { user, role, .. } => user.0 != 0 && role.0 != 0,
-			Self::SetNickname { user, nick } => {
+			Self::SetNickname { user, nick } | Self::SetOwnNickname { user, nick } => {
 				user.0 != 0
 					&& nick.capacity() <= 128
 					&& nick.chars().count() <= 32
 					&& !nick.chars().any(char::is_control)
 			}
-			Self::Kick { user } => user.0 != 0,
+			Self::Kick { user, reason } => {
+				user.0 != 0 && reason.as_deref().is_none_or(valid_audit_reason)
+			}
 			Self::Ban {
 				user,
 				delete_seconds,
@@ -328,9 +369,14 @@ impl Action {
 			Self::Unban { user, reason } => {
 				user.0 != 0 && reason.as_deref().is_none_or(valid_audit_reason)
 			}
-			Self::Timeout { user, seconds } => {
+			Self::Timeout {
+				user,
+				seconds,
+				reason,
+			} => {
 				user.0 != 0
 					&& seconds.is_none_or(|seconds| (1..=MAX_TIMEOUT_SECONDS).contains(&seconds))
+					&& reason.as_deref().is_none_or(valid_audit_reason)
 			}
 			Self::Prune { days, .. } => (1..=30).contains(days),
 			_ => true,

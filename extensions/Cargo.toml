@@ -10,6 +10,10 @@ members = [
 	"plugins/text-commands",
 	"plugins/view-raw-message",
 	"plugins/external-search-tools",
+	"packages/chat-formatter",
+	"packages/quick-snippets",
+	"packages/channel-stats",
+	"packages/guild-audit-export",
 ]
 resolver = "3"
 

@@ -1206,6 +1206,7 @@ fn more_menu(
 			action = Some(Action::Menu(crate::user_menu::Action::Mute {
 				channel,
 				muted: !muted,
+				duration: None,
 			}));
 			ui.close();
 		}
@@ -1904,6 +1905,53 @@ pub(crate) fn mutual_group_dms(state: &State, user_id: Id) -> Vec<&model::Channe
 		.collect()
 }
 
+/// Latest observed message ID authored by `user_id` in the active timeline or a 1:1 DM channel.
+pub(crate) fn last_message_id_for_user(state: &State, user_id: Id) -> Option<Id> {
+	if user_id.0 == 0 {
+		return None;
+	}
+	let mut latest = state
+		.timeline
+		.iter()
+		.filter(|msg| msg.author.id == user_id && msg.id.0 != 0)
+		.map(|msg| msg.id)
+		.max();
+	for channel in &state.channels {
+		if channel.guild.is_none()
+			&& channel.kind == 1
+			&& channel.recipients.iter().any(|r| r.id == user_id)
+			&& let Some(id) = channel.last_message.filter(|id| id.0 != 0)
+		{
+			latest = Some(latest.map_or(id, |cur| cur.max(id)));
+		}
+	}
+	latest
+}
+
+/// Compact tooltip listing shared server names for `PowerModuleId::MutualServersInTooltip`.
+pub(crate) fn mutual_servers_tooltip_text(state: &State, user_id: Id) -> Option<String> {
+	let profile = state.known_profile(user_id)?;
+	if profile.mutual_guilds.is_empty() {
+		return None;
+	}
+	let total = profile.mutual_guilds.len();
+	let mut names = Vec::with_capacity(total.min(6));
+	for mutual in profile.mutual_guilds.iter().take(6) {
+		let name = state
+			.guilds
+			.iter()
+			.find(|g| g.id == mutual.id)
+			.map(|g| g.name.as_str())
+			.unwrap_or("Server");
+		names.push(name);
+	}
+	let mut out = format!("Mutual servers ({total}): {}", names.join(", "));
+	if total > 6 {
+		out.push_str(&format!(" (+{} more)", total - 6));
+	}
+	Some(out)
+}
+
 /// Which mutual list the side panel beside the card shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mutuals {
@@ -2488,6 +2536,37 @@ pub(crate) fn role_chips(
 				theme.text,
 			);
 			let response = response.on_hover_text(&role.name);
+			let can_remove = !state.server_admin.pending
+				&& (state.demo || state.gateway_connected)
+				&& state
+					.member_menu_roles(guild.guild, user)
+					.iter()
+					.any(|(r, assigned)| r.id == role.id && *assigned);
+			if can_remove {
+				let (x_rect, x_resp) =
+					ui.allocate_exact_size(vec2(16.0, size.y), egui::Sense::click());
+				icons::paint(
+					ui.painter(),
+					Icon::Close,
+					egui::Rect::from_center_size(x_rect.center(), egui::Vec2::splat(10.0)),
+					if x_resp.hovered() {
+						crate::design::palette(ui).danger
+					} else {
+						theme.muted
+					},
+				);
+				if x_resp
+					.on_hover_text(crate::i18n::translate("post-menu-member-remove"))
+					.clicked()
+				{
+					ui.ctx().data_mut(|d| {
+						d.insert_temp(
+							egui::Id::unique("profile-role-toggle-req"),
+							(guild.guild, user, role.id, false),
+						);
+					});
+				}
+			}
 			if menu {
 				let mut popup = crate::user_menu::popup(&response, id.with("menu"));
 				if response.clicked() {
@@ -2536,6 +2615,38 @@ pub(crate) fn role_chips(
 			{
 				ui.data_mut(|data| data.insert_temp(expanded_id, true));
 			}
+		}
+		// Interactive + / x role editor chips when the viewer can manage roles in this server.
+		let manageable = state.member_menu_roles(guild.guild, user);
+		if !manageable.is_empty()
+			&& !state.server_admin.pending
+			&& (state.demo || state.gateway_connected)
+		{
+			let add_id = egui::Id::unique(("profile-role-add", guild.guild, user));
+			let (add_rect, add_resp) =
+				ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::click());
+			ui.painter().rect_filled(add_rect, 6, theme.chip);
+			icons::paint(ui.painter(), Icon::Plus, add_rect.shrink(5.0), theme.muted);
+			let add_resp = add_resp.on_hover_text(crate::i18n::translate("profiles-role-add"));
+			egui::Popup::menu(&add_resp).id(add_id).show(|ui| {
+				ui.set_min_width(170.0);
+				egui::ScrollArea::vertical()
+					.max_height(240.0)
+					.show(ui, |ui| {
+						for (role, assigned) in &manageable {
+							let mut checked = *assigned;
+							if ui.checkbox(&mut checked, &role.name).changed() {
+								ui.ctx().data_mut(|d| {
+									d.insert_temp(
+										egui::Id::unique("profile-role-toggle-req"),
+										(guild.guild, user, role.id, checked),
+									);
+								});
+								ui.close();
+							}
+						}
+					});
+			});
 		}
 	});
 }
@@ -4354,6 +4465,18 @@ fn card_view(
 										icon,
 										format!("{count} {}", crate::i18n::translate_if_key(key)),
 									);
+									let link = if kind == Mutuals::Servers
+										&& crate::power_modules::enabled(
+											ui.ctx(),
+											model::PowerModuleId::MutualServersInTooltip,
+										) {
+										crate::design::LazyHover::on_hover_text_with(link, || {
+											mutual_servers_tooltip_text(state, user.id)
+												.unwrap_or_default()
+										})
+									} else {
+										link
+									};
 									if link.clicked() {
 										mutuals = (mutuals != Some(kind)).then_some(kind);
 									}
@@ -4585,6 +4708,38 @@ fn card_view(
 													.size(body),
 												);
 											}
+										});
+									}
+									if crate::power_modules::enabled(
+										ui.ctx(),
+										model::PowerModuleId::LastMessageDate,
+									) && let Some(last_msg) =
+										last_message_id_for_user(state, user.id)
+									{
+										section(
+											ui,
+											&theme,
+											&mut sections,
+											"profiles-show-last-message",
+											full,
+										);
+										ui.horizontal(|ui| {
+											ui.spacing_mut().item_spacing.x = 6.0;
+											icons::inline(ui, Icon::Forum, 16.0, theme.muted);
+											let rel = crate::inspect_tools::format_relative_age(
+												crate::inspect_tools::snowflake_timestamp_ms(
+													last_msg.0,
+												),
+												crate::inspect_tools::current_unix_ms(),
+											);
+											crate::design::LazyHover::on_hover_text_with(
+												ui.label(RichText::new(rel).size(body)),
+												|| {
+													crate::inspect_tools::format_snowflake_utc(
+														last_msg.0,
+													)
+												},
+											);
 										});
 									}
 									if let Some(since) =
@@ -5179,6 +5334,7 @@ pub fn synthetic(user: &User, guild: Option<Id>) -> model::UserProfile {
 			bio: String::new(),
 			pronouns: String::new(),
 			joined_at: Some("2026-01-01T00:00:00Z".into()),
+			theme_colors: None,
 		}),
         theme_colors: Some([0x1f3a4d, 0x3b2a5e]),
         clan: Some(model::ClanTag {
@@ -5338,6 +5494,7 @@ mod tests {
 			bio: String::new(),
 			pronouns: String::new(),
 			joined_at: None,
+			theme_colors: None,
 		};
 		let drawn = |on: &[extensions::InterfaceTweak]| {
 			let ctx = egui::Context::default();

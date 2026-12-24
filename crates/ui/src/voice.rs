@@ -312,6 +312,8 @@ pub struct StageViewState {
 	pub hide_non_video: bool,
 	/// Hide the local user's self-view camera tile locally without turning off the camera.
 	pub hide_self_camera_preview: bool,
+	/// Participants whose incoming video feed is disabled locally on this device.
+	pub disabled_video_users: std::collections::BTreeSet<Id>,
 	/// Explicitly pinned / spotlighted participant or video tile kept in the main focus slot.
 	pub pinned_tile: Option<StageFocus>,
 	/// Framing / zoom mode applied to the focused video or screen-share tile.
@@ -384,6 +386,7 @@ impl MessagingUi {
 				self.voice_pip_dismissed_call = None;
 				self.voice_pip_drag_pos = None;
 				self.voice_stream_muted_ids.clear();
+				self.voice_stream_volumes.clear();
 				self.voice_stage.clear_call_ephemeral();
 			}
 		}
@@ -1559,6 +1562,27 @@ impl MessagingUi {
 		}
 	}
 
+	/// Per-stream playback volume (`0..=200`), returning `0` when globally or individually muted.
+	pub fn voice_stream_volume_for(&self, streamer: Id) -> u8 {
+		if self.voice_stream_muted || self.voice_stream_muted_ids.contains(&streamer) {
+			0
+		} else {
+			self.voice_stream_volumes
+				.get(&streamer)
+				.copied()
+				.unwrap_or(100)
+				.min(200)
+		}
+	}
+
+	/// Playback volume for the active call's primary watched stream, falling back to the global level.
+	pub fn voice_stream_volume_for_call(&self, call: &client_core::voice::Call) -> u16 {
+		call.primary_watched().map_or_else(
+			|| self.voice_stream_volume(),
+			|streamer| u16::from(self.voice_stream_volume_for(streamer)),
+		)
+	}
+
 	/// Effective per-user volume ceiling: up to `config.volume_booster_max_percent` (200..=500%)
 	/// when `PowerModuleId::VolumeBooster` is enabled, or Discord's standard 200% when disabled.
 	pub(crate) fn user_volume_max_percent(&self) -> u16 {
@@ -1729,6 +1753,30 @@ impl MessagingUi {
 						.clicked()
 					{
 						self.voice_stage.hide_self_camera_preview = !hidden;
+						ui.close();
+					}
+				} else if !is_own {
+					let video_disabled = self
+						.voice_stage
+						.disabled_video_users
+						.contains(&entry.participant.user);
+					if ui
+						.button(crate::i18n::translate(if video_disabled {
+							"voice-enable-video"
+						} else {
+							"voice-disable-video"
+						}))
+						.clicked()
+					{
+						if video_disabled {
+							self.voice_stage
+								.disabled_video_users
+								.remove(&entry.participant.user);
+						} else {
+							self.voice_stage
+								.disabled_video_users
+								.insert(entry.participant.user);
+						}
 						ui.close();
 					}
 				}
@@ -2016,6 +2064,9 @@ impl MessagingUi {
 		let badge_width = if count > 0 { 34.0 } else { 0.0 };
 		let name_width =
 			(row.width() - 40.0 - limit_width - elapsed_width - badge_width - marks).max(10.0);
+		let voice_status = state
+			.voice_status(channel.id)
+			.filter(|s| !s.trim().is_empty());
 		let mut name_job = egui::text::LayoutJob::simple_singleline(
 			channel.name.clone(),
 			egui::FontId::new(15.0, design::medium_family(ui.ctx())),
@@ -2025,13 +2076,41 @@ impl MessagingUi {
 		name_job.wrap.max_rows = 1;
 		name_job.wrap.break_anywhere = true;
 		let name = ui.painter().layout_job(name_job);
+		let name_y = if voice_status.is_some() {
+			row.top() + 2.0
+		} else {
+			row.center().y - name.size().y * 0.5
+		};
 		let name_rect = egui::Rect::from_min_size(
-			egui::pos2(row.left() + 34.0, row.center().y - name.size().y * 0.5),
+			egui::pos2(row.left() + 34.0, name_y),
 			egui::vec2(name_width, name.size().y),
 		);
 		ui.painter()
 			.with_clip_rect(name_rect)
 			.galley(name_rect.min, name, text_color);
+		if let Some(status) = voice_status {
+			let mut status_job = egui::text::LayoutJob::simple_singleline(
+				status.to_owned(),
+				egui::FontId::proportional(11.0),
+				colors.muted,
+			);
+			status_job.wrap.max_width = name_width;
+			status_job.wrap.max_rows = 1;
+			status_job.wrap.break_anywhere = true;
+			let status_galley = ui.painter().layout_job(status_job);
+			let status_rect = egui::Rect::from_min_size(
+				egui::pos2(
+					row.left() + 34.0,
+					(row.bottom() - status_galley.size().y - 1.0).max(name_rect.bottom() - 2.0),
+				),
+				egui::vec2(name_width, status_galley.size().y),
+			);
+			ui.painter().with_clip_rect(status_rect).galley(
+				status_rect.min,
+				status_galley,
+				colors.muted,
+			);
+		}
 		if let Some((people, limit)) = occupancy {
 			user_limit_pill(
 				ui,
@@ -2747,6 +2826,7 @@ impl MessagingUi {
 		}
 
 		self.apply_watch_request(state);
+		crate::stage::paint_voice_effects(ui, state, channel, rect, &mut self.avatars);
 		let bar = egui::Rect::from_min_max(
 			egui::pos2(rect.left(), rect.bottom() - bottom),
 			rect.right_bottom(),
@@ -2840,6 +2920,12 @@ impl MessagingUi {
 					.is_some_and(|user| user.id == entry.participant.user);
 				if own {
 					self.own_camera_active(state, channel)
+				} else if self
+					.voice_stage
+					.disabled_video_users
+					.contains(&entry.participant.user)
+				{
+					false
 				} else {
 					entry.participant.video || self.remote_texture(entry.participant.user).is_some()
 				}
@@ -3342,7 +3428,7 @@ impl MessagingUi {
 				if own && self.own_camera_active(state, channel) {
 					self.voice_camera_preview
 						.as_ref()
-						.map(|texture| (texture.resolution_vec2(), true))
+						.map(|texture| (texture.resolution_vec2(), self.voice_extras.camera_mirror))
 				} else if entry.participant.video {
 					self.remote_texture(entry.participant.user)
 						.map(|texture| (texture.size, false))
@@ -3801,7 +3887,7 @@ impl MessagingUi {
 								self.voice_stream_muted_ids.remove(streamer);
 							}
 						}
-						self.stream_audio_controls(ui);
+						self.stream_audio_controls(ui, Some(state), Some(*streamer));
 						ui.separator();
 						if ui
 							.button(format!("Stop watching {streamer_name}"))
@@ -4068,8 +4154,7 @@ impl MessagingUi {
 			egui::Vec2::splat(height),
 		);
 		let danger = design::palette(ui).danger;
-		let muted =
-			self.voice_stream_volume() == 0 || self.voice_stream_muted_ids.contains(&streamer);
+		let muted = self.voice_stream_volume_for(streamer) == 0;
 		let response = ui.allocate_rect(audio, egui::Sense::click());
 		ui.painter().rect_filled(
 			audio,
@@ -4095,7 +4180,7 @@ impl MessagingUi {
 						self.voice_stream_muted_ids.remove(&streamer);
 					}
 				}
-				self.stream_audio_controls(ui);
+				self.stream_audio_controls(ui, None, Some(streamer));
 			});
 		let response = ui.allocate_rect(stop, egui::Sense::click());
 		ui.painter().rect_filled(
@@ -4227,17 +4312,57 @@ impl MessagingUi {
 		);
 	}
 
-	fn stream_audio_controls(&mut self, ui: &mut egui::Ui) {
-		ui.set_width(220.0);
+	fn stream_audio_controls(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: Option<&State>,
+		streamer: Option<Id>,
+	) {
+		ui.set_width(240.0);
+		if let Some(id) = streamer {
+			let mut vol = u16::from(self.voice_stream_volumes.get(&id).copied().unwrap_or(100));
+			if gain_slider(ui, &mut vol, "voice-stream-audio-controls-stream-volume").changed() {
+				self.voice_stream_volumes.insert(id, vol.min(200) as u8);
+			}
+			return;
+		}
 		ui.checkbox(
 			&mut self.voice_stream_muted,
 			crate::i18n::translate("voice-stream-audio-controls-mute-stream-audio"),
 		);
-		gain_slider(
-			ui,
-			self.voice_stream_volume.get_or_insert(100),
-			"voice-stream-audio-controls-stream-volume",
-		);
+		let watched: Vec<Id> = state
+			.and_then(|s| s.voice.active.as_ref())
+			.map(|call| call.watching.clone())
+			.unwrap_or_default();
+		if watched.is_empty() {
+			gain_slider(
+				ui,
+				self.voice_stream_volume.get_or_insert(100),
+				"voice-stream-audio-controls-stream-volume",
+			);
+			return;
+		}
+		let channel = state
+			.and_then(|s| s.voice.active.as_ref())
+			.map(|call| call.channel);
+		for id in watched {
+			let name = state
+				.zip(channel)
+				.and_then(|(s, c)| participant_user(s, c, id))
+				.map_or_else(|| format!("User {id}"), |u| u.name.clone());
+			let mut muted = self.voice_stream_muted_ids.contains(&id);
+			if ui.checkbox(&mut muted, &name).changed() {
+				if muted {
+					self.voice_stream_muted_ids.insert(id);
+				} else {
+					self.voice_stream_muted_ids.remove(&id);
+				}
+			}
+			let mut vol = u16::from(self.voice_stream_volumes.get(&id).copied().unwrap_or(100));
+			if gain_slider(ui, &mut vol, "voice-stream-audio-controls-stream-volume").changed() {
+				self.voice_stream_volumes.insert(id, vol.min(200) as u8);
+			}
+		}
 	}
 
 	/// Apply a tile's watch click once the stage has mutable state again.
@@ -4271,6 +4396,7 @@ impl MessagingUi {
 			Some(WatchRequest::Stop(user)) => {
 				state.stop_watching_stream(user);
 				self.voice_stream_muted_ids.remove(&user);
+				self.voice_stream_volumes.remove(&user);
 				if self.voice_focus == Some(StageFocus::Stream(user)) {
 					self.voice_focus = None;
 				}
@@ -4281,6 +4407,7 @@ impl MessagingUi {
 			Some(WatchRequest::StopAll) => {
 				state.stop_watching();
 				self.voice_stream_muted_ids.clear();
+				self.voice_stream_volumes.clear();
 				if matches!(self.voice_focus, Some(StageFocus::Stream(_))) {
 					self.voice_focus = None;
 				}
@@ -4327,18 +4454,27 @@ impl MessagingUi {
 		let cameras_disabled = self
 			.power_modules
 			.is_enabled(model::PowerModuleId::DisableCameras);
-		let camera_suppressed = cameras_disabled
+		let user_video_disabled = !own
+			&& self
+				.voice_stage
+				.disabled_video_users
+				.contains(&entry.participant.user);
+		let camera_suppressed = (cameras_disabled || user_video_disabled)
 			&& ((!own && entry.participant.video) || (own && call.is_some_and(|call| call.camera)));
 		// The local preview is mirrored like a webcam; remote cameras fill the tile edge to edge.
-		let video = if cameras_disabled {
+		let video = if cameras_disabled || user_video_disabled {
 			None
 		} else if own
 			&& call.is_some_and(|call| call.camera)
 			&& !self.voice_stage.hide_self_camera_preview
 		{
-			self.voice_camera_preview
-				.as_ref()
-				.map(|texture| (texture.id(), texture.resolution_vec2(), true))
+			self.voice_camera_preview.as_ref().map(|texture| {
+				(
+					texture.id(),
+					texture.resolution_vec2(),
+					self.voice_extras.camera_mirror,
+				)
+			})
 		} else if entry.participant.video {
 			self.remote_texture(entry.participant.user)
 				.map(|texture| (texture.id, texture.size, false))
@@ -5226,21 +5362,75 @@ impl MessagingUi {
 			});
 			if input {
 				ui.separator();
-				let mut suppression =
-					self.voice_processing.effective().suppression != NoiseSuppression::Off;
+				let choices = [
+					(NoiseSuppression::Off, "voice-voice-processing-controls-off"),
+					(NoiseSuppression::RnNoise, "voice-popup-ns-rnnoise"),
+					(NoiseSuppression::DeepFilter, "voice-popup-ns-deepfilter"),
+					(NoiseSuppression::Studio, "voice-popup-ns-studio"),
+					(NoiseSuppression::WebRtc, "voice-popup-ns-webrtc"),
+				];
+				let current_ns = self.voice_processing.effective().suppression;
+				ui.label(design::medium(
+					ui,
+					crate::i18n::translate("voice-voice-processing-controls-noise-suppression"),
+					14.0,
+				));
+				crate::design::Select::from_id_salt("quick-popup-noise-suppression")
+					.selected_text(crate::i18n::translate_if_key(
+						choices
+							.iter()
+							.find(|(v, _)| *v == current_ns)
+							.map_or("voice-voice-processing-controls-off", |(_, k)| *k),
+					))
+					.width(ui.available_width())
+					.show_ui(ui, |ui| {
+						for (value, label_key) in choices {
+							if ui
+								.selectable_label(
+									current_ns == value,
+									crate::i18n::translate(label_key),
+								)
+								.clicked()
+							{
+								self.voice_processing.edit().suppression = value;
+							}
+						}
+					});
+				let mut echo = self.voice_processing.effective().echo_cancellation;
 				if design::switch(
 					ui,
-					"voice-voice-popup-content-noise-suppression",
+					"voice-voice-processing-controls-echo-cancellation",
 					None,
-					&mut suppression,
+					&mut echo,
 				)
 				.changed()
 				{
-					self.voice_processing.edit().suppression = if suppression {
-						NoiseSuppression::default()
-					} else {
-						NoiseSuppression::Off
-					};
+					self.voice_processing.edit().echo_cancellation = echo;
+				}
+				let mut agc = self.voice_processing.effective().automatic_gain;
+				if design::switch(ui, "voice-popup-auto-gain", None, &mut agc).changed() {
+					self.voice_processing.edit().automatic_gain = agc;
+				}
+				let mut sensitivity = self.voice_processing.effective().sensitivity_db.is_some();
+				if design::switch(
+					ui,
+					"voice-voice-processing-controls-input-threshold",
+					None,
+					&mut sensitivity,
+				)
+				.changed()
+				{
+					self.voice_processing.edit().sensitivity_db = sensitivity.then_some(-55);
+				}
+				if sensitivity {
+					let mut db = self
+						.voice_processing
+						.effective()
+						.sensitivity_db
+						.unwrap_or(-55);
+					if design::slider(ui, &mut db, -80..=0, " dBFS").changed() {
+						self.voice_processing.edit().sensitivity_db = Some(db);
+					}
 				}
 				design::switch(
 					ui,
@@ -5249,6 +5439,15 @@ impl MessagingUi {
 					&mut self.voice_push_to_talk,
 				);
 			}
+			ui.separator();
+			design::slider_row(
+				ui,
+				"voice-extras-soundboard-volume",
+				None,
+				&mut self.voice_extras.soundboard_volume,
+				0..=200,
+				"%",
+			);
 		});
 		if self.voice_microphone_unavailable {
 			ui.label(
@@ -5495,14 +5694,138 @@ impl MessagingUi {
 		);
 		if !compact {
 			design::group(ui, "Pop-out & Streams", |ui| {
-				design::switch(
+				if design::switch(
 					ui,
 					"Open watched streams in pop-out window automatically",
 					Some(
 						"Automatically detach the voice stage into a separate OS window when you start watching a screen share so you can keep messages on another monitor.",
 					),
 					&mut self.voice_open_streams_in_popout,
-				);
+				)
+				.changed()
+				{
+					self.set_power_module_enabled(
+						model::PowerModuleId::OpenStreamsInPopout,
+						self.voice_open_streams_in_popout,
+					);
+					self.sync_power_modules_runtime(ui.ctx());
+				}
+			});
+			design::group(
+				ui,
+				&crate::i18n::translate("voice-extras-attenuation-group"),
+				|ui| {
+					design::slider_row(
+						ui,
+						"voice-extras-attenuation",
+						Some("voice-extras-attenuation-description"),
+						&mut self.voice_extras.voice_attenuation_percent,
+						0..=100,
+						"%",
+					);
+					design::card_divider(ui);
+					design::switch(
+						ui,
+						"voice-extras-attenuation-self",
+						None,
+						&mut self.voice_extras.voice_attenuation_self,
+					);
+					design::card_divider(ui);
+					design::switch(
+						ui,
+						"voice-extras-attenuation-others",
+						None,
+						&mut self.voice_extras.voice_attenuation_others,
+					);
+				},
+			);
+			design::group(
+				ui,
+				&crate::i18n::translate("voice-extras-advanced-group"),
+				|ui| {
+					design::slider_row(
+						ui,
+						"voice-extras-soundboard-volume",
+						Some("voice-extras-soundboard-volume-description"),
+						&mut self.voice_extras.soundboard_volume,
+						0..=200,
+						"%",
+					);
+					design::card_divider(ui);
+					design::row(
+						ui,
+						"voice-extras-audio-subsystem",
+						Some("voice-extras-audio-subsystem-description"),
+						|ui| {
+							let subsystem_key =
+								|sub: model::user_settings::AudioSubsystem| match sub {
+									model::user_settings::AudioSubsystem::Standard => {
+										"voice-extras-subsystem-standard"
+									}
+									model::user_settings::AudioSubsystem::Legacy => {
+										"voice-extras-subsystem-legacy"
+									}
+									model::user_settings::AudioSubsystem::Experimental => {
+										"voice-extras-subsystem-experimental"
+									}
+								};
+							crate::design::Select::from_id_salt("voice-audio-subsystem")
+								.selected_text(crate::i18n::translate(subsystem_key(
+									self.voice_extras.audio_subsystem,
+								)))
+								.width(ui.available_width().min(180.0))
+								.show_ui(ui, |ui| {
+									for sub in model::user_settings::AudioSubsystem::ALL {
+										ui.selectable_value(
+											&mut self.voice_extras.audio_subsystem,
+											sub,
+											crate::i18n::translate(subsystem_key(sub)),
+										);
+									}
+								});
+						},
+					);
+					design::card_divider(ui);
+					design::switch(
+						ui,
+						"voice-extras-qos",
+						Some("voice-extras-qos-description"),
+						&mut self.voice_extras.voice_qos,
+					);
+					design::card_divider(ui);
+					design::switch(
+						ui,
+						"voice-extras-video-hw-accel",
+						Some("voice-extras-video-hw-accel-description"),
+						&mut self.voice_extras.video_hw_accel,
+					);
+				},
+			);
+			design::card(ui, |ui| {
+				if design::row(
+					ui,
+					"voice-extras-reset",
+					Some("voice-extras-reset-description"),
+					|ui| {
+						design::button(
+							ui,
+							&crate::i18n::translate("voice-extras-reset-action"),
+							design::ButtonKind::Outline,
+						)
+					},
+				)
+				.clicked()
+				{
+					self.voice_gain = crate::VoiceGain::default();
+					self.voice_processing = model::voice_settings::VoiceProcessing::default();
+					self.voice_push_to_talk = false;
+					self.voice_open_streams_in_popout = false;
+					self.voice_camera_rate = CameraFrameRate::default();
+					self.voice_stage.hide_self_camera_preview = false;
+					self.voice_extras = model::user_settings::VoiceExtrasPreferences::default();
+					self.set_power_module_enabled(model::PowerModuleId::OpenStreamsInPopout, false);
+					self.sync_power_modules_runtime(ui.ctx());
+				}
 			});
 		}
 		if active && let Some(code) = &self.voice_privacy_code {
@@ -5629,11 +5952,13 @@ impl MessagingUi {
 			if let Some(texture) = texture {
 				let size = texture.resolution_vec2();
 				if size.x > 0.0 && size.y > 0.0 {
+					let uv = if self.voice_extras.camera_mirror {
+						egui::Rect::from_min_max(egui::pos2(1.0, 0.0), egui::pos2(0.0, 1.0))
+					} else {
+						egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+					};
 					egui::Image::new(texture)
-						.uv(egui::Rect::from_min_max(
-							egui::pos2(1.0, 0.0),
-							egui::pos2(0.0, 1.0),
-						))
+						.uv(uv)
 						.corner_radius(12)
 						.paint_at(ui, design::fit_rect(rect, size));
 				}
@@ -5674,6 +5999,13 @@ impl MessagingUi {
 			"Hide my camera preview locally",
 			Some("Hides your self-view camera tile without turning off your camera for others."),
 			&mut self.voice_stage.hide_self_camera_preview,
+		);
+		design::card_divider(ui);
+		design::switch(
+			ui,
+			"voice-extras-camera-mirror",
+			Some("voice-extras-camera-mirror-description"),
+			&mut self.voice_extras.camera_mirror,
 		);
 	}
 
@@ -6054,6 +6386,13 @@ impl MessagingUi {
 		design::card_divider(ui);
 		design::switch(
 			ui,
+			"voice-extras-auto-sensitivity",
+			Some("voice-extras-auto-sensitivity-description"),
+			&mut self.voice_extras.voice_auto_sensitivity,
+		);
+		design::card_divider(ui);
+		design::switch(
+			ui,
 			"voice-voice-processing-controls-push-to-talk",
 			Some(
 				"voice-voice-processing-controls-hold-your-configured-shortcut-when-you-want-to-speak",
@@ -6063,6 +6402,17 @@ impl MessagingUi {
 		.on_hover_text(crate::i18n::translate(
 			"voice-voice-processing-controls-mute-and-deafen-always-take-priority",
 		));
+		ui.add_enabled_ui(self.voice_push_to_talk, |ui| {
+			ui.add_space(6.0);
+			design::slider_row(
+				ui,
+				"voice-extras-ptt-release-delay",
+				Some("voice-extras-ptt-release-delay-description"),
+				&mut self.voice_extras.ptt_release_delay_ms,
+				0..=2000,
+				" ms",
+			);
+		});
 	}
 
 	/// Whether the local mute/deafen controls may emit commands for the active call.
@@ -6278,7 +6628,8 @@ impl MessagingUi {
 		let show_popout = !in_popout && phase != Phase::Failed;
 		let show_voice_mode = !in_popout && phase != Phase::Failed;
 		let show_hide_non_video = phase != Phase::Failed;
-		let actions = 2.0 * 48.0;
+		let extras_shown = !in_popout && phase != Phase::Failed;
+		let actions = if extras_shown { 4.0 * 48.0 } else { 2.0 * 48.0 };
 		let essential = 2.0 * 48.0 + BAR_GAP + HANG_UP;
 		let side = [
 			watching_any,
@@ -6415,6 +6766,10 @@ impl MessagingUi {
 		if actions_shown {
 			pill(&mut row, actions, |ui| {
 				self.screen_share_control(ui, state);
+				if !in_popout && phase != Phase::Failed {
+					self.soundboard_popover_button(ui, state, channel, commands, true);
+					self.voice_effects_popover_button(ui, state, channel, commands, true);
+				}
 				if in_popout {
 					let deafen = control(
 						ui,
@@ -6655,7 +7010,7 @@ impl MessagingUi {
 			);
 			egui::Popup::menu(&volume)
 				.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-				.show(|ui| self.stream_audio_controls(ui));
+				.show(|ui| self.stream_audio_controls(ui, Some(state), None));
 		}
 		if popout_toggled {
 			if self.voice_popout_open {
@@ -6746,8 +7101,263 @@ impl MessagingUi {
 				egui::Shape::rect_filled(response.rect.shrink(4.0), 8, fill),
 			);
 		}
-		if response.clicked() {
+		if self.screen.busy {
+			egui::Popup::menu(&response)
+				.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+				.show(|ui| {
+					if ui
+						.button(crate::i18n::translate("screen-live-change-source"))
+						.clicked()
+					{
+						self.screen.launch(state);
+						ui.close();
+					}
+					if ui
+						.button(crate::i18n::translate("screen-live-change-quality"))
+						.clicked()
+					{
+						self.screen.launch(state);
+						ui.close();
+					}
+					ui.separator();
+					if ui
+						.button(crate::i18n::translate("screen-live-stop"))
+						.clicked()
+					{
+						self.screen.stop();
+						ui.close();
+					}
+				});
+		} else if response.clicked() {
 			self.screen.launch(state);
+		}
+	}
+
+	/// Soundboard popover trigger shared by the Voice control bar and Stage channel view.
+	pub(super) fn soundboard_popover_button(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		channel: Id,
+		commands: &mut Vec<Command>,
+		compact_bar: bool,
+	) {
+		let can_use = state.can_use_soundboard(channel) || state.demo;
+		let label = crate::i18n::translate("soundboard-button");
+		let response = if compact_bar {
+			control(
+				ui,
+				crate::icons::Icon::Soundboard,
+				48.0,
+				can_use,
+				STAGE_TEXT,
+				&label,
+				&label,
+			)
+		} else {
+			ui.add_enabled_ui(can_use, |ui| {
+				design::button(ui, "soundboard-button", design::ButtonKind::Outline)
+			})
+			.inner
+		};
+		let open_id = response.id.with("soundboard-popover-open");
+		let mut open = response
+			.ctx
+			.data_mut(|data| *data.get_temp_mut_or_default::<bool>(open_id));
+		if response.clicked() && can_use {
+			open = !open;
+			if open {
+				if state.stage_events.default_soundboard.is_none()
+					&& !state.stage_events.default_soundboard_loading
+					&& let Some(cmd) = state.load_default_soundboard()
+				{
+					commands.push(cmd);
+				}
+				if let Some(guild) = state.channel(channel).and_then(|c| c.guild)
+					&& (state.server_extras.guild != Some(guild)
+						|| state.server_extras.soundboard.items.is_none())
+					&& let Some(cmd) = state.load_soundboard_sounds(guild)
+				{
+					commands.push(cmd);
+				}
+			}
+		}
+		let guild_id = state.channel(channel).and_then(|c| c.guild);
+		let mut play_sound: Option<(Id, Option<Id>)> = None;
+		egui::Popup::menu(&response)
+			.open_bool(&mut open)
+			.width(300.0)
+			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+			.show(|ui| {
+				ui.set_width(276.0);
+				let colors = design::palette(ui);
+				ui.label(
+					design::semibold(ui, crate::i18n::translate("soundboard-title"), 15.0)
+						.color(colors.text_strong),
+				);
+				egui::ScrollArea::vertical()
+					.max_height(260.0)
+					.show(ui, |ui| {
+						let server_items: Vec<_> = if state.server_extras.guild == guild_id {
+							state
+								.server_extras
+								.soundboard
+								.items
+								.as_deref()
+								.unwrap_or(&[])
+								.to_vec()
+						} else {
+							Vec::new()
+						};
+						if !server_items.is_empty() {
+							ui.label(design::eyebrow(
+								ui,
+								crate::i18n::translate("soundboard-server-heading"),
+								colors.muted,
+							));
+							ui.horizontal_wrapped(|ui| {
+								ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+								for s in &server_items {
+									if ui
+										.add_enabled(
+											s.available,
+											egui::Button::new(format!(
+												"{}{}",
+												s.emoji_name.as_deref().map_or("", |e| e),
+												s.name
+											)),
+										)
+										.clicked()
+									{
+										play_sound = Some((s.sound_id, s.guild_id));
+									}
+								}
+							});
+							ui.add_space(8.0);
+						}
+						let defaults = state.default_soundboard();
+						ui.label(design::eyebrow(
+							ui,
+							crate::i18n::translate("soundboard-default-heading"),
+							colors.muted,
+						));
+						if state.stage_events.default_soundboard_loading && defaults.is_empty() {
+							ui.label(
+								RichText::new(crate::i18n::translate("soundboard-loading"))
+									.size(12.0)
+									.color(colors.muted),
+							);
+						} else if defaults.is_empty() {
+							ui.label(
+								RichText::new(crate::i18n::translate("soundboard-empty"))
+									.size(12.0)
+									.color(colors.muted),
+							);
+						} else {
+							ui.horizontal_wrapped(|ui| {
+								ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+								for s in defaults {
+									if ui
+										.add_enabled(
+											s.available,
+											egui::Button::new(format!(
+												"{}{}",
+												s.emoji_name.as_deref().map_or("", |e| e),
+												s.name
+											)),
+										)
+										.clicked()
+									{
+										play_sound = Some((s.sound_id, None));
+									}
+								}
+							});
+						}
+					});
+				ui.separator();
+				design::slider_row(
+					ui,
+					"voice-extras-soundboard-volume",
+					None,
+					&mut self.voice_extras.soundboard_volume,
+					0..=200,
+					"%",
+				);
+			});
+		if let Some((sound_id, source_guild_id)) = play_sound
+			&& let Some(cmd) = state.send_soundboard_sound(channel, sound_id, source_guild_id)
+		{
+			commands.push(cmd);
+		}
+		response
+			.ctx
+			.data_mut(|data| data.insert_temp(open_id, open));
+	}
+
+	/// Voice emoji effects picker shared by the Voice control bar and Stage channel view.
+	pub(super) fn voice_effects_popover_button(
+		&mut self,
+		ui: &mut egui::Ui,
+		state: &mut State,
+		channel: Id,
+		commands: &mut Vec<Command>,
+		compact_bar: bool,
+	) {
+		const QUICK_EFFECTS: [&str; 16] = [
+			"🎉", "🔥", "😂", "👏", "❤", "👍", "😮", "😢", "💯", "🙌", "✨", "💀", "🥳", "🚀",
+			"😎", "🎵",
+		];
+		let label = crate::i18n::translate("voice-effects-button");
+		let response = if compact_bar {
+			control(
+				ui,
+				crate::icons::Icon::Smile,
+				48.0,
+				true,
+				STAGE_TEXT,
+				&label,
+				&label,
+			)
+		} else {
+			design::button(ui, "voice-effects-button", design::ButtonKind::Outline)
+		};
+		let mut picked: Option<&'static str> = None;
+		egui::Popup::menu(&response)
+			.width(220.0)
+			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+			.show(|ui| {
+				ui.label(design::semibold(
+					ui,
+					crate::i18n::translate("voice-effects-title"),
+					14.0,
+				));
+				ui.add_space(4.0);
+				ui.horizontal_wrapped(|ui| {
+					ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+					for emoji in QUICK_EFFECTS {
+						if ui
+							.add(
+								egui::Button::new(RichText::new(emoji).size(20.0))
+									.min_size(egui::vec2(42.0, 38.0)),
+							)
+							.clicked()
+						{
+							picked = Some(emoji);
+							ui.close();
+						}
+					}
+				});
+			});
+		if let Some(emoji) = picked {
+			let effect = model::stage_events::VoiceChannelEffectSend {
+				emoji_id: None,
+				emoji_name: Some(emoji.to_owned()),
+				animation_type: Some(1),
+				animation_id: Some(0),
+			};
+			if let Some(cmd) = state.send_voice_channel_effect(channel, effect) {
+				commands.push(cmd);
+			}
 		}
 	}
 
@@ -7194,7 +7804,7 @@ impl MessagingUi {
 				});
 			});
 		if stop {
-			self.screen.launch(state);
+			self.screen.stop();
 		}
 		true
 	}
@@ -7689,7 +8299,6 @@ impl MessagingUi {
 				}
 			}
 		}
-		drop(check);
 		if !seen_own
 			&& let Some(call) = call
 			&& let Some(own) = own_id
@@ -10602,6 +11211,8 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				last_message: None,
 				id: Id(1),

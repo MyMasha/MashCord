@@ -688,6 +688,26 @@ impl Uploads {
 		self.start_selection(generation, channel, runtime, context, 0, dialog);
 		Ok(())
 	}
+	pub fn start_choose_single(
+		&mut self,
+		generation: u64,
+		channel: Id,
+		runtime: &tokio::runtime::Handle,
+		context: &egui::Context,
+		parent: Arc<winit::window::Window>,
+	) -> Result<(), &'static str> {
+		if !self.accepting()
+			|| self
+				.choosing
+				.iter()
+				.any(|choosing| choosing.files.load(Ordering::Acquire) == 0)
+		{
+			return Err("Wait for the current attachment operation to finish");
+		}
+		let dialog = platform::save::single_attachment_source(parent);
+		self.start_selection(generation, channel, runtime, context, 0, dialog);
+		Ok(())
+	}
 	pub fn start_drop(
 		&mut self,
 		generation: u64,

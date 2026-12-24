@@ -68,6 +68,14 @@ impl Reply {
 		cursor: Option<Id>,
 		oldest: bool,
 	) -> Result<SearchPage, &'static str> {
+		self.into_page_sorted(channel, cursor, model::SearchSort::from_oldest(oldest))
+	}
+	pub fn into_page_sorted(
+		self,
+		channel: Option<Id>,
+		cursor: Option<Id>,
+		sort: model::SearchSort,
+	) -> Result<SearchPage, &'static str> {
 		let total = self.total_results.ok_or("Search result unavailable")?;
 		let mut hits = Vec::new();
 		for Group(group) in self.messages.ok_or("Missing search messages")?.0 {
@@ -81,12 +89,10 @@ impl Reply {
 			}
 			hits.push(hit.into_hit());
 		}
-		// Keep the order Discord sorted the whole result set in: the first match leads an
-		// oldest-first page, the latest a newest-first one.
-		if oldest {
-			hits.sort_unstable_by_key(|h| h.id);
-		} else {
-			hits.sort_unstable_by_key(|h| std::cmp::Reverse(h.id));
+		match sort {
+			model::SearchSort::Oldest => hits.sort_unstable_by_key(|h| h.id),
+			model::SearchSort::Newest => hits.sort_unstable_by_key(|h| std::cmp::Reverse(h.id)),
+			model::SearchSort::Relevant => {}
 		}
 		let page = SearchPage {
 			hits,
@@ -94,7 +100,7 @@ impl Reply {
 			partial: self.doing_deep_historical_index,
 			pin_cursor: None,
 		};
-		if !page.valid(channel, cursor, oldest) {
+		if !page.valid_for_sort(channel, cursor, sort) {
 			return Err("Invalid search results");
 		}
 		Ok(page)

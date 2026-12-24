@@ -17,7 +17,90 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent
 REPOSITORY = "MyMasha/MashCord"
 PACKAGE_DIRS = ("themes", "plugins/packages")
-CAPABILITIES = {"selected_message", "composer", "storage", "deleted_messages", "image_sharing", "appearance", "rich_presence", "api_proxy", "external_navigation"}
+CAPABILITIES = {
+    "account_control",
+    "account_profile",
+    "action_feedback",
+    "api_proxy",
+    "app_context",
+    "app_events",
+    "appearance",
+    "audio_settings",
+    "camera_control",
+    "channel_control",
+    "channel_details",
+    "channel_directory",
+    "channel_metadata",
+    "clipboard_write",
+    "composer",
+    "context_menus",
+    "conversation_activity",
+    "data_events",
+    "data_queries",
+    "deleted_messages",
+    "external_navigation",
+    "forum_data",
+    "guild_directory",
+    "guild_folders",
+    "image_sharing",
+    "interface_tweaks",
+    "local_notices",
+    "local_settings",
+    "media_control",
+    "member_details",
+    "members",
+    "message_content",
+    "message_details",
+    "message_events",
+    "message_manage",
+    "message_send",
+    "messaging_settings",
+    "moderation_control",
+    "navigation",
+    "notification_settings",
+    "presence",
+    "reactions_control",
+    "read_state",
+    "read_state_control",
+    "relationship_control",
+    "relationships",
+    "rich_presence",
+    "role_control",
+    "selected_message",
+    "server_control",
+    "storage",
+    "threads_control",
+    "timeline",
+    "voice_connect",
+    "voice_control",
+    "voice_state",
+}
+MAX_CAPABILITIES = 64
+SINGLETON_SURFACES = ("activation", "message_event", "app_event", "tick")
+SURFACES = (
+    "message",
+    "composer",
+    "panel",
+    "activation",
+    "message_event",
+    "app_event",
+    "tick",
+    "user",
+    "channel",
+    "server",
+    "role",
+)
+SURFACE_CAPABILITY = {
+    "message": "selected_message",
+    "composer": "composer",
+    "message_event": "message_events",
+    "app_event": "app_events",
+    "tick": "appearance",
+    "user": "context_menus",
+    "channel": "context_menus",
+    "server": "context_menus",
+    "role": "context_menus",
+}
 RESERVED = {"con", "prn", "aux", "nul"} | {f"{prefix}{n}" for prefix in ("com", "lpt") for n in range(1, 10)}
 MAX_PREVIEW = 256 * 1024
 
@@ -57,16 +140,23 @@ def validate(data):
     require(valid_https_url(manifest["source"]), "credential-free HTTPS source on the default port required")
     capabilities = manifest.get("capabilities", [])
     actions = manifest.get("actions", [])
-    require(isinstance(capabilities, list) and len(capabilities) <= 4 and len(set(capabilities)) == len(capabilities) and set(capabilities) <= CAPABILITIES, "invalid capabilities")
+    require(isinstance(capabilities, list) and len(capabilities) <= MAX_CAPABILITIES and len(set(capabilities)) == len(capabilities) and set(capabilities) <= CAPABILITIES, "invalid capabilities")
     require(isinstance(actions, list) and len(actions) <= 16 and len({a["id"] for a in actions}) == len(actions), "invalid action list")
-    require(sum(a["surface"] == "activation" for a in actions) <= 1, "multiple activation actions")
+    for surface in SINGLETON_SURFACES:
+        require(sum(a["surface"] == surface for a in actions) <= 1, f"multiple {surface} actions")
     if "api_proxy" in capabilities:
         require(set(capabilities) <= {"api_proxy", "storage"} and all(a["surface"] in ("panel", "activation") for a in actions), "API proxy requires connection-only actions and capabilities")
+    if "data_events" in capabilities:
+        require("app_events" in capabilities, "data_events requires app_events")
+    if "action_feedback" in capabilities:
+        require("app_events" in capabilities and any(a["surface"] == "app_event" for a in actions), "action_feedback requires app_events and an app_event action")
+    if "data_queries" in capabilities:
+        require("app_events" in capabilities and any(a["surface"] == "app_event" for a in actions), "data_queries requires app_events and an app_event action")
     for action in actions:
-        require(valid_id(action["id"]) and action["surface"] in ("message", "composer", "panel", "activation"), "invalid action")
+        require(valid_id(action["id"]) and action["surface"] in SURFACES, "invalid action")
         label = action["label"]
         require(isinstance(label, str) and 0 < len(label.encode()) <= 128 and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in label), "invalid action label")
-        capability = {"message": "selected_message", "composer": "composer"}.get(action["surface"])
+        capability = SURFACE_CAPABILITY.get(action["surface"])
         require(capability is None or capability in capabilities, "action lacks required capability")
     for field, limit in (("wasm", 4 * 1024 * 1024), ("background_image", 2 * 1024 * 1024), ("cover_image", 2 * 1024 * 1024)):
         values = package.get(field, [])

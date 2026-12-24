@@ -13,12 +13,19 @@ enum Page {
 	Profile,
 	Engagement,
 	Safety,
+	Widget,
+	Templates,
+	VanityUrl,
 	Emoji,
 	Stickers,
+	Soundboard,
 	Members,
 	Roles,
 	Invites,
+	WelcomeScreen,
+	Onboarding,
 	Integrations,
+	AutoMod,
 	Bans,
 	AuditLog,
 }
@@ -43,9 +50,21 @@ impl Page {
 	}
 	fn allowed(self, state: &State, guild: Id) -> bool {
 		match self {
-			Self::Profile | Self::Engagement | Self::Safety => state.can_manage_guild(guild),
+			Self::Profile
+			| Self::Engagement
+			| Self::Safety
+			| Self::Widget
+			| Self::Templates
+			| Self::VanityUrl
+			| Self::WelcomeScreen
+			| Self::Onboarding => state.can_manage_guild(guild),
+			Self::AutoMod => state.can_manage_automod(guild),
 			Self::Emoji => state.can_open_emoji_settings(guild),
 			Self::Stickers => state.can_open_sticker_settings(guild),
+			Self::Soundboard => {
+				state.can_view_soundboard(guild)
+					&& (state.can_create_soundboard(guild) || state.can_manage_guild(guild))
+			}
 			Self::Members => state.can_open_member_settings(guild),
 			Self::Roles => state.can_open_role_settings(guild),
 			Self::Invites => state.can_open_invite_settings(guild),
@@ -59,12 +78,19 @@ impl Page {
 			Self::Profile => "server-settings-page-profile",
 			Self::Engagement => "server-settings-page-engagement",
 			Self::Safety => "server-settings-page-safety",
+			Self::Widget => "server-settings-page-widget",
+			Self::Templates => "server-settings-page-templates",
+			Self::VanityUrl => "server-settings-page-vanity",
 			Self::Emoji => "server-settings-page-emoji",
 			Self::Stickers => "server-settings-page-stickers",
+			Self::Soundboard => "server-settings-page-soundboard",
 			Self::Members => "server-settings-page-members",
 			Self::Roles => "server-settings-page-roles",
 			Self::Invites => "server-settings-page-invites",
+			Self::WelcomeScreen => "server-settings-page-welcome-screen",
+			Self::Onboarding => "server-settings-page-onboarding",
 			Self::Integrations => "server-settings-page-integrations",
+			Self::AutoMod => "server-settings-page-automod",
 			Self::Bans => "Bans",
 			Self::AuditLog => "server-settings-page-audit-log",
 		}
@@ -86,12 +112,36 @@ pub(crate) struct Editor {
 	icon_requested: bool,
 	icon_pending: bool,
 	icon_error: Option<&'static str>,
+	banner: Patch<String>,
+	banner_preview: Option<egui::TextureHandle>,
+	banner_request: u64,
+	banner_requested: bool,
+	banner_pending: bool,
+	banner_error: Option<&'static str>,
+	splash: Patch<String>,
+	splash_preview: Option<egui::TextureHandle>,
+	splash_request: u64,
+	splash_requested: bool,
+	splash_pending: bool,
+	splash_error: Option<&'static str>,
 	form_error: Option<&'static str>,
 	delete: bool,
 	delete_name: String,
+	transfer: bool,
+	transfer_target: Option<Id>,
+	transfer_user_id: String,
+	transfer_confirm_name: String,
+	transfer_search: String,
 	emoji_picker: crate::emoji::picker::Picker,
 	pub(crate) admin: crate::server::admin::Admin,
 	stickers: crate::server::stickers::StickersUi,
+	soundboard: crate::server::soundboard::SoundboardUi,
+	automod: crate::server::automod::AutoModUi,
+	widget: crate::server::widget::WidgetUi,
+	templates: crate::server::templates::TemplatesUi,
+	vanity: crate::server::vanity::VanityUrlUi,
+	welcome_screen: crate::server::community::WelcomeScreenUi,
+	onboarding: crate::server::community::AdminOnboardingUi,
 	roles: crate::server::roles::RolesUi,
 	invites: crate::server::invites::InvitesUi,
 	integrations: crate::server::integrations::IntegrationsUi,
@@ -163,6 +213,20 @@ impl MessagingUi {
 		let expand_audit = page == "audit-log-expanded";
 		let page = if matches!(page, "audit-log" | "audit-log-expanded") {
 			Page::AuditLog
+		} else if page == "automod" {
+			Page::AutoMod
+		} else if page == "soundboard" {
+			Page::Soundboard
+		} else if page == "widget" {
+			Page::Widget
+		} else if page == "templates" {
+			Page::Templates
+		} else if page == "vanity" {
+			Page::VanityUrl
+		} else if page == "welcome-screen" {
+			Page::WelcomeScreen
+		} else if page == "onboarding" {
+			Page::Onboarding
 		} else if page == "bans" {
 			Page::Bans
 		} else if matches!(page, "integrations" | "webhooks") {
@@ -188,6 +252,20 @@ impl MessagingUi {
 		if page == Page::AuditLog {
 			self.server_settings.audit_log.preview(expand_audit);
 			self.server_settings.audit_log.load(state, guild)
+		} else if page == Page::AutoMod {
+			self.server_settings.automod.load(state, guild)
+		} else if page == Page::Soundboard {
+			self.server_settings.soundboard.load(state, guild)
+		} else if page == Page::Widget {
+			self.server_settings.widget.load(state, guild)
+		} else if page == Page::Templates {
+			self.server_settings.templates.load(state, guild)
+		} else if page == Page::VanityUrl {
+			self.server_settings.vanity.load(state, guild)
+		} else if page == Page::WelcomeScreen {
+			self.server_settings.welcome_screen.load(state, guild)
+		} else if page == Page::Onboarding {
+			self.server_settings.onboarding.load(state, guild)
 		} else if page == Page::Integrations {
 			self.server_settings.integrations.preview(webhooks);
 			self.server_settings.integrations.load(state, guild)
@@ -257,8 +335,17 @@ impl MessagingUi {
 			&& (self.server_settings.dirty()
 				|| self.server_settings.submitted
 				|| self.server_settings.icon_pending
+				|| self.server_settings.banner_pending
+				|| self.server_settings.splash_pending
 				|| self.server_settings.admin.has_changes()
 				|| self.server_settings.stickers.has_changes()
+				|| self.server_settings.soundboard.has_changes()
+				|| self.server_settings.automod.has_changes()
+				|| self.server_settings.widget.has_changes()
+				|| self.server_settings.templates.has_changes()
+				|| self.server_settings.vanity.has_changes()
+				|| self.server_settings.welcome_screen.has_changes()
+				|| self.server_settings.onboarding.has_changes()
 				|| self.server_settings.roles.has_changes()
 				|| self.server_settings.invites.busy()
 				|| self.server_settings.integrations.has_changes())
@@ -274,6 +361,9 @@ impl MessagingUi {
 			}
 			if state.can_open_sticker_settings(guild) {
 				return self.preview_server_admin(state, guild, "stickers");
+			}
+			if state.can_create_soundboard(guild) {
+				return self.preview_server_admin(state, guild, "soundboard");
 			}
 			if state.can_open_integration_settings(guild) {
 				return self.preview_server_admin(state, guild, "integrations");
@@ -343,6 +433,118 @@ impl MessagingUi {
 			Err(error) => editor.icon_error = Some(error),
 		}
 	}
+
+	pub fn take_server_banner_request(&mut self) -> Option<(u64, Id, u64)> {
+		let editor = &mut self.server_settings;
+		if !std::mem::take(&mut editor.banner_requested) {
+			return None;
+		}
+		self.server_banner_sequence = self.server_banner_sequence.wrapping_add(1);
+		editor.banner_request = self.server_banner_sequence;
+		editor
+			.scope
+			.map(|(generation, guild)| (generation, guild, editor.banner_request))
+	}
+
+	pub fn accept_server_banner(
+		&mut self,
+		ctx: &egui::Context,
+		scope: (u64, Id, u64),
+		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
+	) {
+		let editor = &mut self.server_settings;
+		if editor.scope != Some((scope.0, scope.1))
+			|| editor.banner_request != scope.2
+			|| !editor.banner_pending
+		{
+			return;
+		}
+		editor.banner_pending = false;
+		match result {
+			Ok(Some((data, image))) if model::valid_banner_uri(&data) => {
+				editor.banner = Patch::Value(data);
+				editor.banner_preview = Some(ctx.load_texture(
+					"server-banner-draft",
+					image,
+					egui::TextureOptions::LINEAR,
+				));
+				editor.banner_error = None;
+			}
+			Ok(Some(_)) => editor.banner_error = Some("The prepared banner is too large."),
+			Ok(None) => {}
+			Err(error) => editor.banner_error = Some(error),
+		}
+	}
+
+	pub fn take_server_splash_request(&mut self) -> Option<(u64, Id, u64)> {
+		let editor = &mut self.server_settings;
+		if !std::mem::take(&mut editor.splash_requested) {
+			return None;
+		}
+		self.server_splash_sequence = self.server_splash_sequence.wrapping_add(1);
+		editor.splash_request = self.server_splash_sequence;
+		editor
+			.scope
+			.map(|(generation, guild)| (generation, guild, editor.splash_request))
+	}
+
+	pub fn accept_server_splash(
+		&mut self,
+		ctx: &egui::Context,
+		scope: (u64, Id, u64),
+		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
+	) {
+		let editor = &mut self.server_settings;
+		if editor.scope != Some((scope.0, scope.1))
+			|| editor.splash_request != scope.2
+			|| !editor.splash_pending
+		{
+			return;
+		}
+		editor.splash_pending = false;
+		match result {
+			Ok(Some((data, image))) if model::valid_banner_uri(&data) => {
+				editor.splash = Patch::Value(data);
+				editor.splash_preview = Some(ctx.load_texture(
+					"server-splash-draft",
+					image,
+					egui::TextureOptions::LINEAR,
+				));
+				editor.splash_error = None;
+			}
+			Ok(Some(_)) => {
+				editor.splash_error = Some("The prepared invite background is too large.")
+			}
+			Ok(None) => {}
+			Err(error) => editor.splash_error = Some(error),
+		}
+	}
+
+	pub fn take_server_soundboard_request(&mut self) -> Option<(u64, Id, u64)> {
+		let (generation, guild) = self.server_settings.scope?;
+		if !self.server_settings.soundboard.take_request() {
+			return None;
+		}
+		self.server_soundboard_sequence = self.server_soundboard_sequence.wrapping_add(1);
+		self.server_settings.soundboard.request = self.server_soundboard_sequence;
+		Some((generation, guild, self.server_soundboard_sequence))
+	}
+
+	pub fn accept_server_soundboard(
+		&mut self,
+		scope: (u64, Id, u64),
+		result: Result<Option<(String, String, usize)>, &'static str>,
+	) {
+		if self.server_settings.scope == Some((scope.0, scope.1))
+			&& self.server_settings.soundboard.request == scope.2
+		{
+			self.server_settings.soundboard.accept(result);
+		}
+	}
+
+	pub fn take_soundboard_preview(&mut self) -> Option<(Id, f32)> {
+		self.server_settings.soundboard.preview_requested.take()
+	}
 }
 
 impl Editor {
@@ -359,9 +561,18 @@ impl Editor {
 		if self.integrations.has_changes()
 			|| self.roles.has_changes()
 			|| self.stickers.has_changes()
+			|| self.soundboard.has_changes()
+			|| self.automod.has_changes()
+			|| self.widget.has_changes()
+			|| self.templates.has_changes()
+			|| self.vanity.has_changes()
+			|| self.welcome_screen.has_changes()
+			|| self.onboarding.has_changes()
 			|| self.invites.busy()
 			|| self.dirty()
 			|| self.icon_pending
+			|| self.banner_pending
+			|| self.splash_pending
 			|| self.admin.has_changes()
 			|| state.server_admin.saving
 			|| state.server_settings.saving
@@ -372,19 +583,33 @@ impl Editor {
 		*self = Self::default();
 		state.close_server_settings();
 		state.close_server_admin();
+		state.clear_server_extras();
 		true
 	}
 	pub fn is_open(&self) -> bool {
 		self.scope.is_some()
 	}
 	fn dirty(&self) -> bool {
-		self.draft != self.baseline || !matches!(self.icon, Patch::Absent)
+		self.draft != self.baseline
+			|| !matches!(self.icon, Patch::Absent)
+			|| !matches!(self.banner, Patch::Absent)
+			|| !matches!(self.splash, Patch::Absent)
 	}
 	fn reset(&mut self) {
 		self.draft.clone_from(&self.baseline);
 		self.icon = Patch::Absent;
 		self.icon_preview = None;
 		self.icon_error = None;
+		self.banner = Patch::Absent;
+		self.banner_preview = None;
+		self.banner_error = None;
+		self.banner_requested = false;
+		self.banner_pending = false;
+		self.splash = Patch::Absent;
+		self.splash_preview = None;
+		self.splash_error = None;
+		self.splash_requested = false;
+		self.splash_pending = false;
 		self.form_error = None;
 		self.icon_requested = false;
 		self.icon_pending = false;
@@ -404,6 +629,7 @@ impl Editor {
 			|| !(state.can_manage_guild(guild)
 				|| state.can_open_emoji_settings(guild)
 				|| state.can_open_sticker_settings(guild)
+				|| state.can_create_soundboard(guild)
 				|| state.can_open_member_settings(guild)
 				|| state.can_open_role_settings(guild)
 				|| state.can_open_integration_settings(guild)
@@ -414,6 +640,7 @@ impl Editor {
 			*self = Self::default();
 			state.close_server_settings();
 			state.close_server_admin();
+			state.clear_server_extras();
 			return;
 		}
 		if !self.page.allowed(state, guild) {
@@ -424,6 +651,14 @@ impl Editor {
 				self.icon_preview = None;
 				self.icon_pending = false;
 				self.icon_requested = false;
+				self.banner = Patch::Absent;
+				self.banner_preview = None;
+				self.banner_pending = false;
+				self.banner_requested = false;
+				self.splash = Patch::Absent;
+				self.splash_preview = None;
+				self.splash_pending = false;
+				self.splash_requested = false;
 			}
 			self.page = if state.can_manage_guild(guild) {
 				Page::Profile
@@ -433,6 +668,8 @@ impl Editor {
 				Page::Emoji
 			} else if state.can_open_sticker_settings(guild) {
 				Page::Stickers
+			} else if state.can_create_soundboard(guild) {
+				Page::Soundboard
 			} else if state.can_open_member_settings(guild) {
 				Page::Members
 			} else if state.can_open_integration_settings(guild) {
@@ -444,15 +681,58 @@ impl Editor {
 			};
 			self.admin = crate::server::admin::Admin::default();
 			self.stickers = crate::server::stickers::StickersUi::default();
+			self.soundboard = crate::server::soundboard::SoundboardUi::default();
+			self.automod = crate::server::automod::AutoModUi::default();
+			self.widget = crate::server::widget::WidgetUi::default();
+			self.templates = crate::server::templates::TemplatesUi::default();
+			self.vanity = crate::server::vanity::VanityUrlUi::default();
+			self.welcome_screen = crate::server::community::WelcomeScreenUi::default();
+			self.onboarding = crate::server::community::AdminOnboardingUi::default();
 			self.roles = crate::server::roles::RolesUi::default();
 			self.invites = crate::server::invites::InvitesUi::default();
 			self.integrations = crate::server::integrations::IntegrationsUi::default();
 			self.audit_log = crate::server::audit_log::AuditLogUi::default();
 			state.close_server_admin();
+			state.clear_server_extras();
 		}
 		self.invites.sync(state, guild);
 		if self.page == Page::AuditLog
 			&& let Some(command) = self.audit_log.load(state, guild)
+		{
+			commands.push(command);
+		}
+		if self.page == Page::AutoMod
+			&& let Some(command) = self.automod.load(state, guild)
+		{
+			commands.push(command);
+		}
+		if self.page == Page::Soundboard
+			&& let Some(command) = self.soundboard.load(state, guild)
+		{
+			commands.push(command);
+		}
+		if self.page == Page::Widget
+			&& let Some(command) = self.widget.load(state, guild)
+		{
+			commands.push(command);
+		}
+		if self.page == Page::Templates
+			&& let Some(command) = self.templates.load(state, guild)
+		{
+			commands.push(command);
+		}
+		if self.page == Page::VanityUrl
+			&& let Some(command) = self.vanity.load(state, guild)
+		{
+			commands.push(command);
+		}
+		if self.page == Page::WelcomeScreen
+			&& let Some(command) = self.welcome_screen.load(state, guild)
+		{
+			commands.push(command);
+		}
+		if self.page == Page::Onboarding
+			&& let Some(command) = self.onboarding.load(state, guild)
 		{
 			commands.push(command);
 		}
@@ -557,9 +837,18 @@ impl Editor {
 		if !invite_overlay && close {
 			if self.dirty()
 				|| self.icon_pending
+				|| self.banner_pending
+				|| self.splash_pending
 				|| state.server_settings.saving
 				|| self.admin.has_changes()
 				|| self.stickers.has_changes()
+				|| self.soundboard.has_changes()
+				|| self.automod.has_changes()
+				|| self.widget.has_changes()
+				|| self.templates.has_changes()
+				|| self.vanity.has_changes()
+				|| self.welcome_screen.has_changes()
+				|| self.onboarding.has_changes()
 				|| self.roles.has_changes()
 				|| self.integrations.has_changes()
 				|| self.invites.busy()
@@ -570,6 +859,7 @@ impl Editor {
 				*self = Self::default();
 				state.close_server_settings();
 				state.close_server_admin();
+				state.clear_server_extras();
 			}
 		}
 		if self.discard {
@@ -595,10 +885,14 @@ impl Editor {
 					*self = Self::default();
 					state.close_server_settings();
 					state.close_server_admin();
+					state.clear_server_extras();
 				}
 				Some(dialog::Choice::Cancelled) => self.discard = false,
 				None => {}
 			}
+		}
+		if self.transfer {
+			self.transfer_dialog(ctx, state, guild, commands);
 		}
 		if self.delete {
 			self.delete_dialog(ctx, state, guild, commands);
@@ -615,29 +909,48 @@ impl Editor {
 		avatars: &mut Avatars,
 		commands: &mut Vec<Command>,
 	) {
-		const PAGES: [Page; 11] = [
-			Page::Profile,
-			Page::Engagement,
-			Page::Safety,
-			Page::Emoji,
-			Page::Stickers,
-			Page::Members,
-			Page::Roles,
-			Page::Invites,
-			Page::Integrations,
-			Page::Bans,
-			Page::AuditLog,
+		const SECTIONS: &[(Option<&str>, &[Page])] = &[
+			(
+				None,
+				&[
+					Page::Profile,
+					Page::Engagement,
+					Page::Safety,
+					Page::Widget,
+					Page::Templates,
+					Page::VanityUrl,
+				],
+			),
+			(
+				Some("server-settings-show-expression"),
+				&[Page::Emoji, Page::Stickers, Page::Soundboard],
+			),
+			(
+				Some("server-settings-show-people"),
+				&[Page::Members, Page::Roles, Page::Invites],
+			),
+			(
+				Some("server-settings-show-community"),
+				&[Page::WelcomeScreen, Page::Onboarding],
+			),
+			(Some("server-settings-show-apps"), &[Page::Integrations]),
+			(
+				Some("server-settings-show-moderation"),
+				&[Page::AutoMod, Page::Bans, Page::AuditLog],
+			),
 		];
 		let colors = design::palette(ui);
 		if compact {
 			ui.horizontal_wrapped(|ui| {
-				for page in PAGES {
-					if page.allowed(state, guild) {
-						ui.selectable_value(
-							&mut self.page,
-							page,
-							crate::i18n::translate_if_key(page.label()),
-						);
+				for (_, pages) in SECTIONS {
+					for &page in *pages {
+						if page.allowed(state, guild) {
+							ui.selectable_value(
+								&mut self.page,
+								page,
+								crate::i18n::translate_if_key(page.label()),
+							);
+						}
 					}
 				}
 			});
@@ -648,38 +961,34 @@ impl Editor {
 			}
 			self.navigation_header(ui, state, guild, avatars);
 			ui.add_space(12.0);
-			for page in PAGES {
-				if !page.allowed(state, guild) {
+			let mut any_before = false;
+			for (eyebrow, pages) in SECTIONS {
+				let visible: Vec<Page> = pages
+					.iter()
+					.copied()
+					.filter(|p| p.allowed(state, guild))
+					.collect();
+				if visible.is_empty() {
 					continue;
 				}
-				if page == Page::Emoji
-					|| (page == Page::Stickers && !Page::Emoji.allowed(state, guild))
-					|| matches!(page, Page::Members | Page::Integrations | Page::Bans)
-					|| (page == Page::Roles && !Page::Members.allowed(state, guild))
-					|| (page == Page::AuditLog && !Page::Bans.allowed(state, guild))
-				{
-					ui.add_space(10.0);
-					ui.separator();
-					ui.add_space(8.0);
+				if let Some(label) = eyebrow {
+					if any_before {
+						ui.add_space(10.0);
+						ui.separator();
+						ui.add_space(8.0);
+					}
 					ui.label(design::eyebrow(
 						ui,
-						crate::i18n::translate_if_key(
-							if matches!(page, Page::Bans | Page::AuditLog) {
-								"server-settings-show-moderation"
-							} else if page == Page::Integrations {
-								"server-settings-show-apps"
-							} else if matches!(page, Page::Emoji | Page::Stickers) {
-								"server-settings-show-expression"
-							} else {
-								"server-settings-show-people"
-							},
-						),
+						crate::i18n::translate_if_key(label),
 						colors.muted,
 					));
 				}
-				if crate::settings::nav_item(ui, page.label(), self.page == page).clicked() {
-					self.page = page;
+				for page in visible {
+					if crate::settings::nav_item(ui, page.label(), self.page == page).clicked() {
+						self.page = page;
+					}
 				}
+				any_before = true;
 			}
 		}
 		if state.can_delete_server(guild) {
@@ -687,6 +996,13 @@ impl Editor {
 				ui.add_space(10.0);
 				ui.separator();
 				ui.add_space(8.0);
+			}
+			if dialog::danger_nav_item(ui, "server-settings-transfer-ownership").clicked() {
+				self.transfer = true;
+				self.transfer_target = None;
+				self.transfer_user_id.clear();
+				self.transfer_confirm_name.clear();
+				self.transfer_search.clear();
 			}
 			if dialog::danger_nav_item(ui, "server-settings-delete-server-button-delete-server")
 				.clicked()
@@ -845,6 +1161,164 @@ impl Editor {
 		}
 	}
 
+	fn transfer_dialog(
+		&mut self,
+		ctx: &egui::Context,
+		state: &mut State,
+		guild: Id,
+		commands: &mut Vec<Command>,
+	) {
+		let Some(name) = state.guild(guild).map(|g| g.name.clone()) else {
+			self.transfer = false;
+			return;
+		};
+		if !state.can_delete_server(guild) {
+			self.transfer = false;
+			return;
+		}
+		let own_id = state.user.as_ref().map(|u| u.id);
+		let pending = state.server_settings.pending;
+		let mut members: Vec<(Id, String)> = Vec::new();
+		for user in state
+			.members
+			.iter()
+			.filter(|m| m.guild == Some(guild))
+			.flat_map(|m| {
+				m.slots.iter().flatten().filter_map(|slot| match slot {
+					model::MemberSlot::Person(m) => Some(&m.user),
+					_ => None,
+				})
+			}) {
+			if Some(user.id) != own_id && !members.iter().any(|(id, _)| *id == user.id) {
+				members.push((user.id, user.name.clone()));
+			}
+		}
+		if let Some(admin_members) = &state.server_admin.members {
+			for m in &admin_members.items {
+				if Some(m.user.id) != own_id && !members.iter().any(|(id, _)| *id == m.user.id) {
+					members.push((m.user.id, m.user.name.clone()));
+				}
+			}
+		}
+		let mut confirm = false;
+		let mut close = false;
+		let response = dialog::Dialog::new(
+			"transfer-server-ownership",
+			crate::i18n::translate("server-settings-transfer-ownership"),
+		)
+		.subtitle(crate::i18n::translate(
+			"server-settings-transfer-ownership-subtitle",
+		))
+		.danger()
+		.width(500.0)
+		.show(ctx, |d| {
+			d.scroll(320.0, |ui| {
+				ui.spacing_mut().item_spacing.y = 8.0;
+				dialog::label(ui, "server-settings-transfer-select-member");
+				dialog::input(
+					ui,
+					egui::TextEdit::singleline(&mut self.transfer_search)
+						.align(egui::Align2::LEFT_CENTER)
+						.char_limit(64)
+						.hint_text(crate::i18n::translate(
+							"channel-permissions-targets-search-roles-or-loaded-members",
+						)),
+				);
+				let q = self.transfer_search.trim().to_lowercase();
+				egui::ScrollArea::vertical()
+					.id_salt("transfer-owner-members")
+					.max_height(130.0)
+					.show(ui, |ui| {
+						for (uid, uname) in &members {
+							if !q.is_empty() && !uname.to_lowercase().contains(&q) {
+								continue;
+							}
+							if ui
+								.selectable_label(
+									self.transfer_target == Some(*uid),
+									format!("{uname} ({uid})"),
+								)
+								.clicked()
+							{
+								self.transfer_target = Some(*uid);
+								self.transfer_user_id = uid.to_string();
+							}
+						}
+					});
+				let id_label = dialog::label(ui, "channel-permissions-targets-member-id");
+				if dialog::input(
+					ui,
+					egui::TextEdit::singleline(&mut self.transfer_user_id)
+						.align(egui::Align2::LEFT_CENTER)
+						.char_limit(24)
+						.hint_text("123456789012345678"),
+				)
+				.labelled_by(id_label.id)
+				.changed()
+				{
+					self.transfer_target = self
+						.transfer_user_id
+						.trim()
+						.parse::<u64>()
+						.ok()
+						.filter(|&id| id != 0 && Some(Id(id)) != own_id)
+						.map(Id);
+				}
+				let confirm_label =
+					dialog::label(ui, "server-settings-delete-dialog-enter-server-name");
+				dialog::input(
+					ui,
+					egui::TextEdit::singleline(&mut self.transfer_confirm_name)
+						.align(egui::Align2::LEFT_CENTER)
+						.char_limit(100),
+				)
+				.labelled_by(confirm_label.id);
+				if let Some(error) = state.server_settings.error {
+					dialog::notice(ui, dialog::Level::Error, error);
+				}
+			});
+			d.footer(|ui| {
+				let ready = !pending
+					&& self.transfer_target.is_some()
+					&& self.transfer_confirm_name == name
+					&& (state.demo || state.gateway_connected);
+				ui.add_enabled_ui(ready, |ui| {
+					confirm = dialog::action(
+						ui,
+						if pending {
+							"server-settings-save-bar-saving-changes"
+						} else {
+							"server-settings-transfer-ownership"
+						},
+						dialog::Action::Danger,
+					)
+					.clicked();
+				});
+				close |= dialog::action(
+					ui,
+					"server-settings-delete-dialog-cancel",
+					dialog::Action::Neutral,
+				)
+				.clicked();
+			});
+		});
+		if confirm
+			&& let Some(new_owner) = self.transfer_target
+			&& let Some(command) = state.save_server_settings(Edit {
+				owner_id: Some(new_owner),
+				..Edit::default()
+			}) {
+			commands.push(command);
+			self.submitted = true;
+			self.transfer = false;
+			self.transfer_confirm_name.clear();
+		}
+		if (close || response.close) && !pending {
+			self.transfer = false;
+			self.transfer_confirm_name.clear();
+		}
+	}
+
 	/// Pages whose own virtualized list scrolls; they must not sit inside a second scroll area.
 	fn scrolling_page(&self) -> bool {
 		match self.page {
@@ -867,6 +1341,34 @@ impl Editor {
 		match self.page {
 			Page::AuditLog => {
 				self.audit_log.show(ui, state, guild, avatars, commands);
+				return;
+			}
+			Page::AutoMod => {
+				self.automod.show(ui, state, guild, commands);
+				return;
+			}
+			Page::Soundboard => {
+				self.soundboard.show(ui, state, guild, avatars, commands);
+				return;
+			}
+			Page::Widget => {
+				self.widget.show(ui, state, guild, commands);
+				return;
+			}
+			Page::Templates => {
+				self.templates.show(ui, state, guild, commands);
+				return;
+			}
+			Page::VanityUrl => {
+				self.vanity.show(ui, state, guild, commands);
+				return;
+			}
+			Page::WelcomeScreen => {
+				self.welcome_screen.show(ui, state, guild, commands);
+				return;
+			}
+			Page::Onboarding => {
+				self.onboarding.show(ui, state, guild, commands);
 				return;
 			}
 			Page::Integrations => {
@@ -931,7 +1433,7 @@ impl Editor {
 				self.profile(ui, state, avatars);
 			} else if let Some(draft) = &mut self.draft {
 				if self.page == Page::Safety {
-					safety(ui, draft);
+					safety(ui, state, draft);
 				} else {
 					engagement(ui, state, draft);
 				}
@@ -940,7 +1442,10 @@ impl Editor {
 	}
 
 	fn save_bar(&mut self, ui: &mut egui::Ui, state: &mut State, commands: &mut Vec<Command>) {
-		let available = !state.server_settings.pending && !self.icon_pending;
+		let available = !state.server_settings.pending
+			&& !self.icon_pending
+			&& !self.banner_pending
+			&& !self.splash_pending;
 		let (save, reset) = design::save_bar(
 			ui,
 			state
@@ -961,6 +1466,12 @@ impl Editor {
 				traits.retain(|entry| !entry.label.is_empty());
 			}
 			edit.icon = self.icon.clone();
+			if !matches!(self.banner, Patch::Absent) {
+				edit.banner = self.banner.clone();
+			}
+			if !matches!(self.splash, Patch::Absent) {
+				edit.splash = self.splash.clone();
+			}
 			if !edit.valid() {
 				self.form_error = Some(
 					"Use a server name of 2–100 characters, a description of up to 300 characters, and valid traits without control characters.",
@@ -1002,11 +1513,11 @@ impl Editor {
 	fn profile(&mut self, ui: &mut egui::Ui, state: &State, avatars: &mut Avatars) {
 		page_heading(ui, Page::Profile);
 		profile_layout(ui, |ui, column| match column {
-			Column::Form => self.profile_form(ui),
+			Column::Form => self.profile_form(ui, state, avatars),
 			Column::Preview => self.preview(ui, state, avatars),
 		});
 	}
-	fn profile_form(&mut self, ui: &mut egui::Ui) {
+	fn profile_form(&mut self, ui: &mut egui::Ui, state: &State, avatars: &mut Avatars) {
 		let Some(draft) = &mut self.draft else {
 			return;
 		};
@@ -1143,7 +1654,218 @@ impl Editor {
 			});
 		});
 		ui.add_space(16.0);
+		let banner_pending = self.banner_pending;
+		let banner_removable = (draft.banner.is_some() && !matches!(self.banner, Patch::Null))
+			|| matches!(self.banner, Patch::Value(_));
+		let (banner_change, banner_remove) =
+			design::group(ui, "server-settings-profile-banner-image", |ui| {
+				design::hint(ui, "server-settings-profile-banner-image-help");
+				if let Some(tex) = &self.banner_preview {
+					ui.add_space(6.0);
+					let (rect, _) = ui.allocate_exact_size(
+						egui::vec2(ui.available_width().min(320.0), 112.0),
+						egui::Sense::hover(),
+					);
+					egui::Image::from_texture(tex)
+						.uv(design::cover_uv(tex.resolution_vec2(), rect.size()))
+						.corner_radius(8)
+						.paint_at(ui, rect);
+				} else if !matches!(self.banner, Patch::Null)
+					&& let Some(key) = draft.banner_key()
+					&& let Ok(tex) =
+						avatars.guild_banner(ui.ctx(), key, false, colors.base, state.demo)
+				{
+					ui.add_space(6.0);
+					let (rect, _) = ui.allocate_exact_size(
+						egui::vec2(ui.available_width().min(320.0), 112.0),
+						egui::Sense::hover(),
+					);
+					egui::Image::new(&tex)
+						.uv(design::cover_uv(tex.resolution_vec2(), rect.size()))
+						.corner_radius(8)
+						.paint_at(ui, rect);
+				}
+				ui.add_space(6.0);
+				ui.horizontal_wrapped(|ui| {
+					let change = ui
+						.add_enabled_ui(!banner_pending, |ui| {
+							design::button(
+								ui,
+								if banner_pending {
+									"theme-editor-toolbar-working"
+								} else {
+									"server-settings-profile-upload-banner"
+								},
+								design::ButtonKind::Primary,
+							)
+						})
+						.inner
+						.clicked();
+					let remove = ui
+						.add_enabled_ui(banner_removable, |ui| {
+							design::button(
+								ui,
+								"server-settings-profile-remove-banner",
+								design::ButtonKind::Outline,
+							)
+						})
+						.inner
+						.clicked();
+					(change, remove)
+				})
+				.inner
+			});
+		if banner_change {
+			self.banner_requested = true;
+			self.banner_pending = true;
+			self.banner_error = None;
+		}
+		if banner_remove {
+			self.banner = Patch::Null;
+			self.banner_preview = None;
+			self.banner_pending = false;
+			self.banner_requested = false;
+		}
+		if let Some(error) = self.banner_error {
+			ui.add_space(8.0);
+			design::notice(ui, design::Level::Error, error);
+		}
+		ui.add_space(16.0);
+		let splash_pending = self.splash_pending;
+		let splash_removable = (draft.splash.is_some() && !matches!(self.splash, Patch::Null))
+			|| matches!(self.splash, Patch::Value(_));
+		let (splash_change, splash_remove) =
+			design::group(ui, "server-settings-profile-splash-image", |ui| {
+				design::hint(ui, "server-settings-profile-splash-image-help");
+				if let Some(tex) = &self.splash_preview {
+					ui.add_space(6.0);
+					let (rect, _) = ui.allocate_exact_size(
+						egui::vec2(ui.available_width().min(320.0), 112.0),
+						egui::Sense::hover(),
+					);
+					egui::Image::from_texture(tex)
+						.uv(design::cover_uv(tex.resolution_vec2(), rect.size()))
+						.corner_radius(8)
+						.paint_at(ui, rect);
+				} else if !matches!(self.splash, Patch::Null)
+					&& let Some(key) = draft.splash_key()
+					&& let Ok(tex) =
+						avatars.guild_banner(ui.ctx(), key, false, colors.base, state.demo)
+				{
+					ui.add_space(6.0);
+					let (rect, _) = ui.allocate_exact_size(
+						egui::vec2(ui.available_width().min(320.0), 112.0),
+						egui::Sense::hover(),
+					);
+					egui::Image::new(&tex)
+						.uv(design::cover_uv(tex.resolution_vec2(), rect.size()))
+						.corner_radius(8)
+						.paint_at(ui, rect);
+				}
+				ui.add_space(6.0);
+				ui.horizontal_wrapped(|ui| {
+					let change = ui
+						.add_enabled_ui(!splash_pending, |ui| {
+							design::button(
+								ui,
+								if splash_pending {
+									"theme-editor-toolbar-working"
+								} else {
+									"server-settings-profile-upload-splash"
+								},
+								design::ButtonKind::Primary,
+							)
+						})
+						.inner
+						.clicked();
+					let remove = ui
+						.add_enabled_ui(splash_removable, |ui| {
+							design::button(
+								ui,
+								"server-settings-profile-remove-splash",
+								design::ButtonKind::Outline,
+							)
+						})
+						.inner
+						.clicked();
+					(change, remove)
+				})
+				.inner
+			});
+		if splash_change {
+			self.splash_requested = true;
+			self.splash_pending = true;
+			self.splash_error = None;
+		}
+		if splash_remove {
+			self.splash = Patch::Null;
+			self.splash_preview = None;
+			self.splash_pending = false;
+			self.splash_requested = false;
+		}
+		if let Some(error) = self.splash_error {
+			ui.add_space(8.0);
+			design::notice(ui, design::Level::Error, error);
+		}
+		ui.add_space(16.0);
+		design::group(ui, "server-settings-profile-locale-and-boosts", |ui| {
+			let current_locale = model::server_settings::PREFERRED_LOCALES
+				.iter()
+				.find(|(code, _)| *code == draft.preferred_locale.as_str())
+				.map_or_else(
+					|| draft.preferred_locale.clone(),
+					|(_, label)| (*label).to_owned(),
+				);
+			design::row(
+				ui,
+				"server-settings-profile-preferred-locale",
+				Some("server-settings-profile-preferred-locale-help"),
+				|ui| {
+					design::Select::from_id_salt("server-preferred-locale")
+						.width(PICKER_WIDTH.min(ui.available_width()))
+						.selected_text(current_locale)
+						.show_ui(ui, |ui| {
+							for (code, label) in model::server_settings::PREFERRED_LOCALES {
+								if ui
+									.selectable_label(draft.preferred_locale == code, label)
+									.clicked()
+								{
+									draft.preferred_locale = code.to_owned();
+								}
+							}
+						});
+				},
+			);
+			design::card_divider(ui);
+			design::switch(
+				ui,
+				"server-settings-profile-boost-bar",
+				Some("server-settings-profile-boost-bar-help"),
+				&mut draft.premium_progress_bar_enabled,
+			);
+		});
+		ui.add_space(16.0);
 		server_id_group(ui, draft.guild);
+		if state.can_delete_server(draft.guild) {
+			ui.add_space(16.0);
+			design::group(ui, "server-settings-transfer-ownership", |ui| {
+				design::hint(ui, "server-settings-transfer-ownership-subtitle");
+				ui.add_space(4.0);
+				if design::button(
+					ui,
+					"server-settings-transfer-ownership",
+					design::ButtonKind::Danger,
+				)
+				.clicked()
+				{
+					self.transfer = true;
+					self.transfer_target = None;
+					self.transfer_user_id.clear();
+					self.transfer_confirm_name.clear();
+					self.transfer_search.clear();
+				}
+			});
+		}
 	}
 	fn preview(&self, ui: &mut egui::Ui, state: &State, avatars: &mut Avatars) {
 		let Some(draft) = &self.draft else {
@@ -1162,6 +1884,27 @@ impl Editor {
 				let (banner, _) =
 					ui.allocate_exact_size(egui::vec2(width, PREVIEW_BANNER), egui::Sense::hover());
 				gradient(ui, banner, draft.banner_color.unwrap_or(0x2153dc), 16);
+				let banner_corner = egui::CornerRadius {
+					nw: 16,
+					ne: 16,
+					sw: 0,
+					se: 0,
+				};
+				if let Some(tex) = &self.banner_preview {
+					egui::Image::from_texture(tex)
+						.uv(design::cover_uv(tex.resolution_vec2(), banner.size()))
+						.corner_radius(banner_corner)
+						.paint_at(ui, banner);
+				} else if !matches!(self.banner, Patch::Null)
+					&& let Some(key) = draft.banner_key()
+					&& let Ok(tex) =
+						avatars.guild_banner(ui.ctx(), key, false, colors.base, state.demo)
+				{
+					egui::Image::new(&tex)
+						.uv(design::cover_uv(tex.resolution_vec2(), banner.size()))
+						.corner_radius(banner_corner)
+						.paint_at(ui, banner);
+				}
 				egui::Frame::new().inner_margin(16).show(ui, |ui| {
 					ui.set_width(width - 32.0);
 					let icon_rect = egui::Rect::from_min_size(
@@ -1335,6 +2078,13 @@ fn pending_page(ui: &mut egui::Ui, page: Page, guild: Id) {
 		}
 		Page::Emoji
 		| Page::Stickers
+		| Page::Soundboard
+		| Page::Widget
+		| Page::Templates
+		| Page::VanityUrl
+		| Page::WelcomeScreen
+		| Page::Onboarding
+		| Page::AutoMod
 		| Page::Members
 		| Page::Roles
 		| Page::Invites
@@ -1684,7 +2434,7 @@ const CONTENT_FILTERS: [&str; 3] = [
 	"server-settings-safety-filter-all",
 ];
 
-fn safety(ui: &mut egui::Ui, draft: &mut Settings) {
+fn safety(ui: &mut egui::Ui, state: &State, draft: &mut Settings) {
 	ui.set_max_width(ui.available_width().min(850.0));
 	page_heading(ui, Page::Safety);
 	let community = draft.community();
@@ -1734,6 +2484,32 @@ fn safety(ui: &mut egui::Ui, draft: &mut Settings) {
 				draft.explicit_content_filter = level;
 			}
 		}
+	});
+	ui.add_space(24.0);
+	design::section(
+		ui,
+		"server-settings-safety-mfa",
+		Some("server-settings-safety-mfa-help"),
+	);
+	let is_owner = state.can_delete_server(draft.guild);
+	design::card(ui, |ui| {
+		let mut require_mfa = draft.mfa_level >= 1;
+		ui.add_enabled_ui(is_owner, |ui| {
+			if design::switch(
+				ui,
+				"server-settings-safety-mfa-toggle",
+				Some(if is_owner {
+					"server-settings-safety-mfa-toggle-help"
+				} else {
+					"server-settings-safety-mfa-owner-only"
+				}),
+				&mut require_mfa,
+			)
+			.changed()
+			{
+				draft.mfa_level = u8::from(require_mfa);
+			}
+		});
 	});
 }
 

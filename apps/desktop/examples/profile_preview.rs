@@ -1296,6 +1296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 					bio: String::new(),
 					pronouns: String::new(),
 					joined_at: Some("2026-01-01T00:00:00Z".into()),
+					theme_colors: None,
 				});
 				state.profile = Some(client_core::profile::ProfileView {
 					user: user.id,
@@ -1377,21 +1378,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 				} else if page == "server-safety" {
 					messaging.preview_server_safety();
 				} else if page != "server"
-					&& let Some(client_core::Command::ServerAdmin {
-						guild,
-						request,
-						action,
-					}) = messaging.preview_server_admin(
+					&& let Some(command) = messaging.preview_server_admin(
 						&mut state,
 						model::Id(10),
 						page.trim_start_matches("server-"),
 					) {
-					let event =
-						server_settings_demo::execute_admin(&state, guild, request, *action);
-					state.apply(client_core::Envelope {
-						generation: state.generation,
-						event,
-					});
+					let event = match command {
+						client_core::Command::ServerAdmin {
+							guild,
+							request,
+							action,
+						} => Some(server_settings_demo::execute_admin(
+							&state, guild, request, *action,
+						)),
+						client_core::Command::ServerExtras {
+							guild,
+							request,
+							action,
+						} => {
+							let mut next_id = 9900;
+							Some(server_settings_demo::execute_extras(
+								&state,
+								guild,
+								request,
+								*action,
+								&mut next_id,
+							))
+						}
+						_ => None,
+					};
+					if let Some(event) = event {
+						state.apply(client_core::Envelope {
+							generation: state.generation,
+							event,
+						});
+					}
 				}
 			} else {
 				messaging.preview_settings(

@@ -35,6 +35,13 @@ pub(crate) struct ServerMenu {
 	pub view_icon_requested: Option<Id>,
 	/// "View Server Banner HD" was chosen from a server menu (`PowerModuleId::ViewIcons`).
 	pub view_banner_requested: Option<Id>,
+	pub hide_muted_requested: Option<(Id, bool)>,
+	pub create_channel_requested: Option<Id>,
+	pub create_category_requested: Option<Id>,
+	pub create_event_requested: Option<Id>,
+	pub privacy_settings_requested: Option<Id>,
+	pub edit_nickname_requested: Option<Id>,
+	pub mute_server_requested: Option<(Id, bool, Option<u32>)>,
 	dialog: Option<Dialog>,
 	generation: u64,
 	/// Where the header's invite shortcut creates its invite, found once per state revision.
@@ -64,6 +71,182 @@ impl ServerMenu {
 			return true;
 		}
 		false
+	}
+	/// Quick timed Mute / Unmute submenu for a guild.
+	pub fn mute_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) {
+		let colors = design::palette(ui);
+		let available = state.can_update_server_notifications(guild);
+		let muted = state.server_notification_settings(guild).muted == Some(true);
+		ui.add_enabled_ui(available, |ui| {
+			if muted
+				&& menu_row(
+					ui,
+					icons::Icon::Bell,
+					"server-menu-unmute-server",
+					colors.text,
+				)
+				.clicked()
+			{
+				self.mute_server_requested = Some((guild, false, None));
+				ui.close();
+			}
+			ui.menu_button(crate::i18n::translate("server-menu-mute-server"), |ui| {
+				for (key, seconds) in [
+					("user-menu-mute-for-15m", Some(900)),
+					("user-menu-mute-for-1h", Some(3600)),
+					("user-menu-mute-for-3h", Some(10800)),
+					("user-menu-mute-for-8h", Some(28800)),
+					("user-menu-mute-for-24h", Some(86400)),
+					("user-menu-mute-indefinite", None),
+				] {
+					if ui.button(crate::i18n::translate(key)).clicked() {
+						self.mute_server_requested = Some((guild, true, seconds));
+						ui.close();
+					}
+				}
+			});
+		});
+	}
+	/// Hide Muted Channels checkbox toggle shared by header dropdown and rail right-click.
+	pub fn hide_muted_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) {
+		let colors = design::palette(ui);
+		let hide_muted = state.hides_muted_channels(guild) == Some(true);
+		let enabled = (state.demo || state.gateway_connected)
+			&& !state.channel_action_pending()
+			&& state
+				.channels
+				.iter()
+				.any(|c| c.guild == Some(guild) && state.can_view(c.id));
+		let response = ui
+			.add_enabled_ui(enabled, |ui| {
+				menu_row(
+					ui,
+					icons::Icon::EyeSlash,
+					"channel-menu-sidebar-context-hide-muted-channels",
+					colors.text,
+				)
+			})
+			.inner;
+		let mark = egui::Rect::from_center_size(
+			egui::pos2(response.rect.right() - 16.0, response.rect.center().y),
+			egui::Vec2::splat(20.0),
+		);
+		ui.painter().rect(
+			mark,
+			4,
+			if hide_muted {
+				colors.accent
+			} else {
+				colors.base
+			},
+			egui::Stroke::new(1.0, colors.border),
+			egui::StrokeKind::Inside,
+		);
+		if hide_muted {
+			icons::paint(
+				ui.painter(),
+				icons::Icon::Check,
+				mark.shrink(4.0),
+				colors.text_strong,
+			);
+		}
+		if response.clicked() {
+			self.hide_muted_requested = Some((guild, !hide_muted));
+			ui.close();
+		}
+	}
+	/// Create Channel, Create Category, and Create Event entries.
+	pub fn create_items(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) -> bool {
+		let colors = design::palette(ui);
+		let mut interacted = false;
+		let can_manage = state
+			.channels
+			.iter()
+			.any(|c| c.guild == Some(guild) && state.can_manage_channel(c.id));
+		let available = (state.demo || state.gateway_connected) && !state.channel_action_pending();
+		if can_manage {
+			if ui
+				.add_enabled_ui(available, |ui| {
+					menu_row(
+						ui,
+						icons::Icon::Plus,
+						"server-menu-create-channel",
+						colors.text,
+					)
+				})
+				.inner
+				.clicked()
+			{
+				self.create_channel_requested = Some(guild);
+				interacted = true;
+				ui.close();
+			}
+			if ui
+				.add_enabled_ui(available, |ui| {
+					menu_row(
+						ui,
+						icons::Icon::Folder,
+						"server-menu-create-category",
+						colors.text,
+					)
+				})
+				.inner
+				.clicked()
+			{
+				self.create_category_requested = Some(guild);
+				interacted = true;
+				ui.close();
+			}
+		}
+		if menu_row(
+			ui,
+			icons::Icon::Calendar,
+			"server-menu-create-event",
+			colors.text,
+		)
+		.clicked()
+		{
+			self.create_event_requested = Some(guild);
+			interacted = true;
+			ui.close();
+		}
+		interacted
+	}
+	/// Opens User Settings -> Messaging Permissions scoped to `guild`.
+	pub fn privacy_item(&mut self, ui: &mut egui::Ui, guild: Id) {
+		if menu_row(
+			ui,
+			icons::Icon::ShieldWarning,
+			"server-menu-privacy-settings",
+			design::palette(ui).text,
+		)
+		.clicked()
+		{
+			self.privacy_settings_requested = Some(guild);
+			ui.close();
+		}
+	}
+	/// Opens per-server profile / nickname editing for the current user.
+	pub fn nickname_item(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) {
+		let Some(me) = state.user.as_ref() else {
+			return;
+		};
+		let allowed = state.can_edit_guild_nickname(guild, me.id);
+		if ui
+			.add_enabled_ui(allowed, |ui| {
+				menu_row(
+					ui,
+					icons::Icon::Pencil,
+					"server-menu-edit-server-profile",
+					design::palette(ui).text,
+				)
+			})
+			.inner
+			.clicked()
+		{
+			self.edit_nickname_requested = Some(guild);
+			ui.close();
+		}
 	}
 	/// "Show All Channels" and "Browse Channels", once the opt-in settings are known.
 	pub fn channel_list_items(&mut self, ui: &mut egui::Ui, state: &State, guild: Id) {
@@ -185,6 +368,8 @@ impl ServerMenu {
 		if (state.can_manage_guild(guild)
 			|| state.can_open_role_settings(guild)
 			|| state.can_open_emoji_settings(guild)
+			|| state.can_open_sticker_settings(guild)
+			|| state.can_create_soundboard(guild)
 			|| state.can_open_integration_settings(guild)
 			|| state.can_open_ban_settings(guild)
 			|| state.can_open_audit_log_settings(guild)
@@ -403,11 +588,12 @@ impl ServerMenu {
 				.frame(
 					egui::Frame::popup(ui.style())
 						.fill(colors.chat)
-						.inner_margin(8)
+						.inner_margin(6)
 						.corner_radius(8),
 				)
 				.show(|ui| {
 					ui.set_width(232.0);
+					ui.spacing_mut().item_spacing.y = 2.0;
 					let available = !state.server_action_pending()
 						&& !state.server_invite_pending()
 						&& (state.demo || state.gateway_connected);
@@ -420,7 +606,12 @@ impl ServerMenu {
 					self.read_item(ui, state, guild);
 					ui.separator();
 					self.settings_item(ui, state, guild);
+					self.create_items(ui, state, guild);
+					self.mute_item(ui, state, guild);
 					self.notifications_item(ui, state, guild);
+					self.privacy_item(ui, guild);
+					self.nickname_item(ui, state, guild);
+					self.hide_muted_item(ui, state, guild);
 					self.channel_list_items(ui, state, guild);
 					if crate::power_modules::enabled(ui.ctx(), model::PowerModuleId::MessageLogger)
 						&& menu_row(ui, icons::Icon::FileText, "Message Logs", colors.text)
@@ -629,11 +820,11 @@ fn menu_row(
 ) -> egui::Response {
 	let label = crate::i18n::translate_if_key(label);
 	ui.scope(|ui| {
-		ui.spacing_mut().button_padding = egui::vec2(36.0, 8.0);
+		ui.spacing_mut().button_padding = egui::vec2(34.0, 4.0);
 		let response = ui.add_sized(
-			[ui.available_width(), 36.0],
+			[ui.available_width(), 28.0],
 			egui::Button::new(())
-				.left_text(design::medium(ui, label, 14.0).color(color))
+				.left_text(design::medium(ui, label, 13.5).color(color))
 				.frame_when_inactive(false)
 				.corner_radius(4),
 		);
@@ -641,8 +832,8 @@ fn menu_row(
 			ui.painter(),
 			icon,
 			egui::Rect::from_center_size(
-				egui::pos2(response.rect.left() + 18.0, response.rect.center().y),
-				egui::Vec2::splat(20.0),
+				egui::pos2(response.rect.left() + 17.0, response.rect.center().y),
+				egui::Vec2::splat(18.0),
 			),
 			if ui.is_enabled() {
 				color

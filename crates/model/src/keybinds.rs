@@ -1,4 +1,5 @@
 //! Device-local keyboard bindings shared by the settings UI and native host.
+use std::collections::BTreeSet;
 
 const MAX_KEY_NAME_BYTES: usize = 24;
 
@@ -33,6 +34,10 @@ impl KeyChord {
 		}
 	}
 
+	pub fn is_empty(&self) -> bool {
+		self.key.is_empty() && self.modifiers == 0
+	}
+
 	pub fn is_valid(&self) -> bool {
 		!self.key.is_empty()
 			&& self.key.len() <= MAX_KEY_NAME_BYTES
@@ -49,7 +54,9 @@ pub fn is_mouse_button(name: &str) -> bool {
 /// Upper bound on user-defined extra bindings, keeping saved preferences small.
 pub const MAX_CUSTOM_BINDINGS: usize = 32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+	Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum KeybindAction {
 	ShowShortcuts,
@@ -76,11 +83,14 @@ pub enum KeybindAction {
 	PushToMute,
 	ToggleMute,
 	ToggleDeafen,
+	ToggleStreamerMode,
+	ToggleCamera,
+	ToggleVoiceInputMode,
 	CopyIssueDiagnostics,
 }
 
 impl KeybindAction {
-	pub const ALL: [Self; 25] = [
+	pub const ALL: [Self; 28] = [
 		Self::ShowShortcuts,
 		Self::SwitchConversation,
 		Self::SearchConversation,
@@ -105,6 +115,9 @@ impl KeybindAction {
 		Self::PushToMute,
 		Self::ToggleMute,
 		Self::ToggleDeafen,
+		Self::ToggleStreamerMode,
+		Self::ToggleCamera,
+		Self::ToggleVoiceInputMode,
 		Self::CopyIssueDiagnostics,
 	];
 
@@ -134,13 +147,23 @@ impl KeybindAction {
 			Self::PushToMute => "Push to Mute",
 			Self::ToggleMute => "Toggle Mute",
 			Self::ToggleDeafen => "Toggle Deafen",
+			Self::ToggleStreamerMode => "Toggle Streamer Mode",
+			Self::ToggleCamera => "Toggle Camera",
+			Self::ToggleVoiceInputMode => "Toggle Voice Activity / Push to Talk",
 			Self::CopyIssueDiagnostics => "Copy Issue Diagnostics",
 		}
 	}
 
-	/// Actions that may stay unassigned, stored as an empty key.
+	/// Actions that may stay unassigned by default, stored as an empty key.
 	pub const fn is_optional(self) -> bool {
-		matches!(self, Self::PushToMute | Self::CopyIssueDiagnostics)
+		matches!(
+			self,
+			Self::PushToMute
+				| Self::CopyIssueDiagnostics
+				| Self::ToggleStreamerMode
+				| Self::ToggleCamera
+				| Self::ToggleVoiceInputMode
+		)
 	}
 
 	pub const fn is_global(self) -> bool {
@@ -180,8 +203,21 @@ pub struct Keybinds {
 	pub push_to_mute: KeyChord,
 	pub toggle_mute: KeyChord,
 	pub toggle_deafen: KeyChord,
+	#[serde(skip_serializing_if = "KeyChord::is_empty")]
+	pub toggle_streamer_mode: KeyChord,
+	#[serde(skip_serializing_if = "KeyChord::is_empty")]
+	pub toggle_camera: KeyChord,
+	#[serde(skip_serializing_if = "KeyChord::is_empty")]
+	pub toggle_voice_input_mode: KeyChord,
 	/// Unassigned by default; the empty key is valid only for optional actions.
 	pub copy_issue_diagnostics: KeyChord,
+	/// Built-in actions the user explicitly unbound without corrupting their stored default chord.
+	#[serde(
+		default,
+		skip_serializing_if = "BTreeSet::is_empty",
+		deserialize_with = "deserialize_unbound"
+	)]
+	pub unbound: BTreeSet<KeybindAction>,
 	/// Extra user-defined bindings for any action; unassigned rows are not saved.
 	#[serde(
 		default,
@@ -232,6 +268,27 @@ where
 		.collect())
 }
 
+/// Drops unknown action names in `unbound` so downgrading never fails preference loading.
+fn deserialize_unbound<'de, D>(deserializer: D) -> Result<BTreeSet<KeybindAction>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+{
+	#[derive(serde::Deserialize)]
+	#[serde(untagged)]
+	enum Entry {
+		Known(KeybindAction),
+		Dropped(serde::de::IgnoredAny),
+	}
+	let entries = <Vec<Entry> as serde::Deserialize>::deserialize(deserializer)?;
+	Ok(entries
+		.into_iter()
+		.filter_map(|entry| match entry {
+			Entry::Known(action) => Some(action),
+			Entry::Dropped(_) => None,
+		})
+		.collect())
+}
+
 impl Default for Keybinds {
 	fn default() -> Self {
 		Self {
@@ -260,7 +317,11 @@ impl Default for Keybinds {
 			push_to_mute: KeyChord::new("", 0),
 			toggle_mute: KeyChord::new("M", PRIMARY | SHIFT),
 			toggle_deafen: KeyChord::new("D", PRIMARY | SHIFT),
+			toggle_streamer_mode: KeyChord::new("", 0),
+			toggle_camera: KeyChord::new("", 0),
+			toggle_voice_input_mode: KeyChord::new("", 0),
 			copy_issue_diagnostics: KeyChord::new("", 0),
+			unbound: BTreeSet::new(),
 			custom: Vec::new(),
 		}
 	}
@@ -293,6 +354,9 @@ impl Keybinds {
 			KeybindAction::PushToMute => &self.push_to_mute,
 			KeybindAction::ToggleMute => &self.toggle_mute,
 			KeybindAction::ToggleDeafen => &self.toggle_deafen,
+			KeybindAction::ToggleStreamerMode => &self.toggle_streamer_mode,
+			KeybindAction::ToggleCamera => &self.toggle_camera,
+			KeybindAction::ToggleVoiceInputMode => &self.toggle_voice_input_mode,
 			KeybindAction::CopyIssueDiagnostics => &self.copy_issue_diagnostics,
 		}
 	}
@@ -323,21 +387,56 @@ impl Keybinds {
 			KeybindAction::PushToMute => &mut self.push_to_mute,
 			KeybindAction::ToggleMute => &mut self.toggle_mute,
 			KeybindAction::ToggleDeafen => &mut self.toggle_deafen,
+			KeybindAction::ToggleStreamerMode => &mut self.toggle_streamer_mode,
+			KeybindAction::ToggleCamera => &mut self.toggle_camera,
+			KeybindAction::ToggleVoiceInputMode => &mut self.toggle_voice_input_mode,
 			KeybindAction::CopyIssueDiagnostics => &mut self.copy_issue_diagnostics,
 		}
 	}
 
+	/// Whether a built-in action currently has no active built-in binding.
+	pub fn is_unbound(&self, action: KeybindAction) -> bool {
+		self.unbound.contains(&action) || !self.chord(action).is_valid()
+	}
+
+	/// Returns the active built-in chord for `action`, or `None` when unbound/unassigned.
+	pub fn effective_chord(&self, action: KeybindAction) -> Option<&KeyChord> {
+		(!self.unbound.contains(&action))
+			.then(|| self.chord(action))
+			.filter(|chord| chord.is_valid())
+	}
+
+	/// Clears/unbinds a single built-in action cleanly without invalidating stored preferences.
+	pub fn unbind(&mut self, action: KeybindAction) {
+		if action.is_optional() {
+			*self.chord_mut(action) = KeyChord::new("", 0);
+			self.unbound.remove(&action);
+		} else {
+			self.unbound.insert(action);
+		}
+	}
+
+	/// Assigns `chord` to a built-in action and clears any prior unbound override.
+	pub fn rebind(&mut self, action: KeybindAction, chord: KeyChord) {
+		self.unbound.remove(&action);
+		*self.chord_mut(action) = chord;
+	}
+
+	/// Restores a built-in action to its factory default chord and clears any unbound override.
+	pub fn reset(&mut self, action: KeybindAction) {
+		self.unbound.remove(&action);
+		*self.chord_mut(action) = Keybinds::default().chord(action).clone();
+	}
+
 	/// The built-in chord when assigned, then every custom chord for `action`.
 	pub fn chords(&self, action: KeybindAction) -> impl Iterator<Item = &KeyChord> {
-		std::iter::once(self.chord(action))
-			.filter(|chord| chord.is_valid())
-			.chain(
-				self.custom
-					.iter()
-					.filter(move |binding| binding.action == action)
-					.map(|binding| &binding.chord)
-					.filter(|chord| chord.is_valid()),
-			)
+		self.effective_chord(action).into_iter().chain(
+			self.custom
+				.iter()
+				.filter(move |binding| binding.action == action)
+				.map(|binding| &binding.chord)
+				.filter(|chord| chord.is_valid()),
+		)
 	}
 
 	/// First action already bound to `chord`, ignoring one built-in action and one custom row.
@@ -350,7 +449,7 @@ impl Keybinds {
 		KeybindAction::ALL
 			.into_iter()
 			.filter(|action| Some(*action) != ignore_builtin)
-			.find(|action| self.chord(*action) == chord)
+			.find(|action| self.effective_chord(*action) == Some(chord))
 			.or_else(|| {
 				self.custom
 					.iter()
@@ -367,7 +466,8 @@ impl Keybinds {
 			let chord = self.chord(action);
 			chord.is_valid()
 				|| (action.is_optional() && chord.key.is_empty() && chord.modifiers == 0)
-		}) && self.custom.len() <= MAX_CUSTOM_BINDINGS
+		}) && self.unbound.len() <= KeybindAction::ALL.len()
+			&& self.custom.len() <= MAX_CUSTOM_BINDINGS
 			&& self.custom.iter().all(|binding| {
 				// A row the user added but has not recorded yet is not an invalid preference.
 				binding.chord.is_valid()
@@ -386,6 +486,9 @@ mod tests {
 		assert!(bindings.copy_issue_diagnostics.key.is_empty());
 		assert!(!KeybindAction::CopyIssueDiagnostics.is_global());
 		assert!(bindings.push_to_mute.key.is_empty());
+		assert!(bindings.toggle_streamer_mode.is_empty());
+		assert!(bindings.toggle_camera.is_empty());
+		assert!(bindings.toggle_voice_input_mode.is_empty());
 		bindings.push_to_mute = KeyChord::new("MouseExtra1", 0);
 		assert!(bindings.is_valid());
 		bindings.copy_issue_diagnostics.modifiers = CTRL;
@@ -394,6 +497,42 @@ mod tests {
 		assert!(bindings.is_valid());
 		bindings.send_message = KeyChord::new("", 0);
 		assert!(!bindings.is_valid());
+	}
+
+	#[test]
+	fn unbinding_single_builtin_action_suppresses_chords_and_conflicts_until_rebound() {
+		let mut bindings = Keybinds::default();
+		assert_eq!(
+			bindings.effective_chord(KeybindAction::Bold),
+			Some(&KeyChord::new("B", PRIMARY))
+		);
+		bindings.unbind(KeybindAction::Bold);
+		assert!(bindings.is_valid());
+		assert!(bindings.is_unbound(KeybindAction::Bold));
+		assert_eq!(bindings.effective_chord(KeybindAction::Bold), None);
+		assert_eq!(bindings.chords(KeybindAction::Bold).count(), 0);
+		assert_eq!(
+			bindings.conflict(&KeyChord::new("B", PRIMARY), None, None),
+			None
+		);
+
+		bindings.rebind(
+			KeybindAction::ToggleStreamerMode,
+			KeyChord::new("B", PRIMARY),
+		);
+		assert_eq!(
+			bindings.effective_chord(KeybindAction::ToggleStreamerMode),
+			Some(&KeyChord::new("B", PRIMARY))
+		);
+		bindings.unbind(KeybindAction::ToggleStreamerMode);
+		assert!(bindings.is_unbound(KeybindAction::ToggleStreamerMode));
+
+		bindings.reset(KeybindAction::Bold);
+		assert!(!bindings.is_unbound(KeybindAction::Bold));
+		assert_eq!(
+			bindings.effective_chord(KeybindAction::Bold),
+			Some(&KeyChord::new("B", PRIMARY))
+		);
 	}
 
 	#[test]

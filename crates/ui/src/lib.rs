@@ -1,12 +1,17 @@
 #![allow(clippy::items_after_test_module)]
 //! Native egui views; emits commands without owning transports or session credentials.
+mod accessibility_settings;
 mod account_badge;
 mod account_menu;
 mod archives;
 mod audio;
+mod authorized_apps;
 mod badges;
+mod connections_settings;
+mod devices_settings;
 mod forwarding;
 mod role_names;
+mod streamer_settings;
 pub use audio::{AudioCommand, AudioState, AudioUi};
 mod video;
 pub use video::{VideoCommand, VideoState, VideoUi};
@@ -36,6 +41,7 @@ pub mod css_theme;
 pub mod custom_css_ui;
 pub mod design;
 mod embeds;
+mod events;
 mod extension_actions;
 mod extension_app;
 mod extensions_ui;
@@ -82,12 +88,18 @@ mod rtl;
 mod slash_builtin;
 mod slash_commands;
 pub mod split_view;
+mod stage;
 mod stickers;
 mod timestamp_picker;
 /// Synthetic global profile used exclusively by the desktop's offline command adapter.
 #[cfg(any(test, feature = "demo"))]
 pub fn synthetic_own_profile(user: &model::User) -> model::UserProfile {
 	profiles::synthetic(user, None)
+}
+/// Synthetic per-server profile used exclusively by the desktop's offline command adapter.
+#[cfg(any(test, feature = "demo"))]
+pub fn synthetic_own_guild_profile(user: &model::User, guild: Id) -> model::UserProfile {
+	profiles::synthetic(user, Some(guild))
 }
 mod contact_editor;
 pub mod dialog;
@@ -270,6 +282,23 @@ struct AuthorLookupCache {
 
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u32 = 10 * 60;
 
+/// Action requested by the composer's Voice Message recorder bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceRecordAction {
+	Start,
+	Cancel,
+	StopAndSend,
+}
+
+/// Live UI snapshot published by the desktop host while recording a voice message.
+#[derive(Clone, Debug, Default)]
+pub struct VoiceRecordSnapshot {
+	pub elapsed_secs: f64,
+	pub live_level: f32,
+	pub waveform_preview: Vec<u8>,
+	pub capped: bool,
+}
+
 #[derive(Default)]
 pub struct MessagingUi {
 	/// Interface tweaks switched on by enabled plugins.
@@ -288,6 +317,7 @@ pub struct MessagingUi {
 	preload: preload::Preload,
 	pub image_share_requested: Option<(u64, Id, Vec<model::ImageShare>, String)>,
 	pub interaction_file_request: Option<String>,
+	pub interaction_file_remove: Option<String>,
 	interaction_components: components::Components,
 	pub verification: VerificationUi,
 	onboarding: onboarding::OnboardingUi,
@@ -334,8 +364,11 @@ pub struct MessagingUi {
 	settings: settings::Settings,
 	server_settings: server::settings::Editor,
 	server_icon_sequence: u64,
+	server_banner_sequence: u64,
+	server_splash_sequence: u64,
 	server_emoji_sequence: u64,
 	server_sticker_sequence: u64,
+	server_soundboard_sequence: u64,
 	server_role_icon_sequence: u64,
 	switcher: switcher::Switcher,
 	focus_switched_composer: bool,
@@ -529,6 +562,8 @@ pub struct MessagingUi {
 	pub voice_stream_statuses: Vec<(Id, &'static str)>,
 	/// Streamers whose audio is individually muted during multi-stream playback.
 	pub voice_stream_muted_ids: std::collections::BTreeSet<Id>,
+	/// Per-streamer playback volume (`0..=200`, defaults to `100` when absent).
+	pub voice_stream_volumes: std::collections::BTreeMap<Id, u8>,
 	/// Session-only stream playback level; unset is 100%. Mute preserves the level.
 	voice_stream_volume: Option<u16>,
 	voice_stream_muted: bool,
@@ -564,6 +599,28 @@ pub struct MessagingUi {
 	voice_moderation: Option<(Id, Id, Id, model::server_admin::VoiceChange)>,
 	/// Local `View as Role` preview scope `(guild, role, role_name)`; cleared on guild switch or logout.
 	pub view_as_role: Option<(Id, Id, String)>,
+	/// Additional role IDs combined into the local `View as Role` preview banner.
+	pub view_as_extra_roles: Vec<Id>,
+	/// Pending OS TTS utterances requested by `Speak Message` or `/tts`.
+	pub tts_speak_requests: Vec<String>,
+	/// Stop any active OS TTS utterance immediately.
+	pub tts_stop_requested: bool,
+	/// Action emitted by the composer's Voice Message recorder control.
+	pub voice_record_action: Option<VoiceRecordAction>,
+	/// Live snapshot of the active voice message recording session (owned by desktop host).
+	pub voice_record_snapshot: Option<VoiceRecordSnapshot>,
+	/// Latest error message from starting/finalizing a voice message recording.
+	pub voice_record_error: Option<&'static str>,
+	/// Follow Announcement channel modal `(source_id, source_name, selected_target)`.
+	pub follow_channel_modal: Option<(Id, String, Option<Id>)>,
+	/// Native Stage Channel view modals and lazy-load tracking.
+	stage_ui: stage::StageUi,
+	/// Guild Scheduled Events modal and create/edit forms.
+	events_ui: events::EventsUi,
+	/// Add Friends to DM / Group DM modal target channel.
+	pub add_dm_friends_modal: Option<Id>,
+	/// Request to start a call with camera enabled immediately on the given DM/Group channel.
+	pub start_video_call_requested: Option<Id>,
 	stream_preview_open: Option<((Id, Id, Id), u64)>,
 	stream_preview_hover: Option<((Id, Id, Id), egui::Rect)>,
 	stream_preview_request: Option<(Id, Id, Id)>,
@@ -590,6 +647,10 @@ pub struct MessagingUi {
 	gif_favorites_cache: Option<(u64, u64)>,
 	/// Pending confirmation dialog when `PowerModuleId::MentionEveryoneWarning` intercepts a send.
 	mention_everyone_confirm: Option<MentionEveryoneConfirm>,
+	/// Expandable channel topic modal `(channel_name, topic_markdown)`.
+	topic_modal: Option<(String, String)>,
+	/// Guild nickname edit modal `(guild_id, user, draft_nick)`.
+	guild_nickname_modal: Option<(Id, model::User, String)>,
 	/// Speakers silenced on this device only; never sent to Discord.
 	voice_user_muted: Vec<u64>,
 	pub voice_refresh_devices: bool,
@@ -600,6 +661,20 @@ pub struct MessagingUi {
 	pub voice_muted: bool,
 	pub voice_deafened: bool,
 	pub voice_processing: model::voice_settings::VoiceProcessing,
+	/// Extra Voice & Video controls persisted in `AppPreferences` (exact defaults via `Default`).
+	pub voice_extras: model::user_settings::VoiceExtrasPreferences,
+	/// Extra Accessibility controls persisted in `AppPreferences`.
+	pub accessibility: model::user_settings::AccessibilityPreferences,
+	/// Extra Chat & Media display controls persisted in `AppPreferences`.
+	pub chat_extras: model::user_settings::ChatExtrasPreferences,
+	/// Extra Notification controls persisted in `AppPreferences`.
+	pub notification_extras: model::user_settings::NotificationExtrasPreferences,
+	/// Granular Streamer Mode controls persisted in `AppPreferences`.
+	pub streamer_mode: model::user_settings::StreamerModePreferences,
+	/// Preferred Unicode emoji skin tone modifier (`0..=5`, default `0`).
+	pub emoji_skin_tone: u8,
+	/// Opt-in synchronization of display language to Discord's `localization.locale`.
+	pub sync_locale: bool,
 	pub voice_preview_requested: bool,
 	pub voice_preview_level: Option<f32>,
 	pub voice_preview_telemetry: Option<model::voice_settings::VoiceTelemetry>,
@@ -683,6 +758,7 @@ pub struct MessagingUi {
 	timestamp_picker: timestamp_picker::Picker,
 	slash_commands: slash_commands::Menu,
 	slash_direct: Option<slash_builtin::PendingMessage>,
+	last_app_command_channel: Option<(u64, Id)>,
 	mention_lookup: mentions::MemberSearch,
 	emoji_picker: emoji::picker::Picker,
 	reaction_picker: emoji::picker::Picker,
@@ -701,6 +777,9 @@ pub struct MessagingUi {
 	minimal_sidebar_applied: bool,
 	/// Tracks the last applied ServerColumns rail width so toggling resets the navigation panel width cleanly.
 	reading_rail_applied: Option<f32>,
+	/// Last synchronized snapshot of the 5 duplicated UI/PowerModule toggles:
+	/// `(minimal_mode, voice_mode, server_columns, voice_open_streams_in_popout, streamer_auto_detect)`.
+	last_synced_dups: Option<(bool, bool, u8, bool, bool)>,
 	pub transparency_blur: bool,
 	pub transparency: u8,
 	pub blur: u8,
@@ -781,8 +860,18 @@ impl MessagingUi {
 	pub fn interaction_modal_id(&self) -> Option<Id> {
 		self.interaction_components.modal_id()
 	}
+	pub fn active_slash_command(&self) -> Option<(Id, Vec<String>)> {
+		self.slash_commands
+			.active
+			.as_ref()
+			.map(|active| (active.id, active.path.clone()))
+	}
 	pub fn set_interaction_files(&mut self, custom_id: &str, files: Vec<(usize, String)>) {
-		self.interaction_components.set_files(custom_id, files);
+		if self.interaction_components.modal_id().is_some() {
+			self.interaction_components.set_files(custom_id, files);
+		} else if self.slash_commands.active.is_some() {
+			self.slash_commands.set_files(custom_id, files);
+		}
 	}
 
 	/// Feed the frame's middle button before `show`. Never fed means never pressed.
@@ -905,6 +994,20 @@ impl MessagingUi {
 		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
 	) {
 		if let Err(error) = self.settings.editor.accept_avatar(ctx, request, result) {
+			self.toasts.push(design::Level::Error, error);
+		}
+	}
+	/// Pending profile banner selection: (generation, own user, editor revision).
+	pub fn take_profile_banner_request(&mut self) -> Option<(u64, Id, u64)> {
+		self.settings.editor.banner_request.take()
+	}
+	pub fn accept_profile_banner(
+		&mut self,
+		ctx: &egui::Context,
+		request: (u64, Id, u64),
+		result: Result<Option<(String, egui::ColorImage)>, &'static str>,
+	) {
+		if let Err(error) = self.settings.editor.accept_banner(ctx, request, result) {
 			self.toasts.push(design::Level::Error, error);
 		}
 	}
@@ -1619,23 +1722,74 @@ impl MessagingUi {
 		if self.minimal_mode { 40.0 } else { 48.0 }
 	}
 
-	/// Local `View as Role` banner: displays the active previewed role with an Exit Preview
-	/// button and clears automatically when switching guilds or logging out.
+	/// Returns whether the active local `View as Role` preview allows `bit` in `channel`.
+	pub fn preview_allows_permission(&self, state: &State, channel: Id, bit: u128) -> bool {
+		let Some((preview_guild, primary_role, _)) = self.view_as_role.as_ref() else {
+			return true;
+		};
+		let Some(ch) = state.channel(channel) else {
+			return true;
+		};
+		if ch.guild != Some(*preview_guild) {
+			return true;
+		}
+		let Some(roles) = state.guild_roles(*preview_guild) else {
+			return true;
+		};
+		let mut perms = roles
+			.iter()
+			.find(|r| r.id == *preview_guild)
+			.map_or(0, |r| r.bits);
+		for role in roles {
+			if role.id == *primary_role || self.view_as_extra_roles.contains(&role.id) {
+				perms |= role.bits;
+			}
+		}
+		if perms & model::permissions::ADMINISTRATOR != 0 {
+			return true;
+		}
+		if let Some(overwrites) = state
+			.permissions
+			.channels
+			.get(&channel)
+			.and_then(|c| c.overwrites.as_deref())
+		{
+			for ov in overwrites.iter().filter(|ov| {
+				ov.kind == 0
+					&& (ov.id == *preview_guild
+						|| ov.id == *primary_role
+						|| self.view_as_extra_roles.contains(&ov.id))
+			}) {
+				perms = (perms & !ov.deny) | ov.allow;
+			}
+		}
+		perms & bit != 0
+	}
+
+	/// Local `View as Role` banner: displays the active previewed role(s) with multi-role
+	/// selection and an Exit Preview button; clears automatically on guild switch or logout.
 	pub(crate) fn show_view_as_role_banner(&mut self, ui: &mut egui::Ui, state: &State) {
-		let Some((preview_guild, _, name)) = self.view_as_role.as_ref() else {
+		let Some((preview_guild, primary_role, name)) = self.view_as_role.clone() else {
+			self.view_as_extra_roles.clear();
 			return;
 		};
 		if state.user.is_none()
-			|| Some(*preview_guild) != self.guild
-			|| state.guild(*preview_guild).is_none()
+			|| Some(preview_guild) != self.guild
+			|| state.guild(preview_guild).is_none()
 		{
 			self.view_as_role = None;
+			self.view_as_extra_roles.clear();
 			self.channel_cache.invalidate();
 			return;
 		}
 		let colors = design::palette(ui);
-		let display = name.strip_prefix('@').unwrap_or(name);
-		let banner_text = format!("Viewing server as @{display} — Local preview");
+		let display = name.strip_prefix('@').unwrap_or(&name);
+		let extra_count = self.view_as_extra_roles.len();
+		let banner_text = if extra_count == 0 {
+			format!("Viewing server as @{display} — Local preview")
+		} else {
+			format!("Viewing server as @{display} (+{extra_count}) — Local preview")
+		};
 		let mut exit = false;
 		egui::Panel::top("view-as-role-banner")
 			.exact_size(40.0)
@@ -1671,11 +1825,46 @@ impl MessagingUi {
 						{
 							exit = true;
 						}
+						if let Some(roles) = state.guild_roles(preview_guild) {
+							let add_btn = ui.add(
+								egui::Button::new(
+									egui::RichText::new(crate::i18n::translate(
+										"view-as-role-select-roles",
+									))
+									.size(12.0),
+								)
+								.min_size(egui::vec2(0.0, 26.0)),
+							);
+							egui::Popup::menu(&add_btn).show(|ui| {
+								ui.set_min_width(180.0);
+								egui::ScrollArea::vertical()
+									.max_height(240.0)
+									.show(ui, |ui| {
+										for role in roles {
+											if role.id == preview_guild || role.id == primary_role {
+												continue;
+											}
+											let mut checked =
+												self.view_as_extra_roles.contains(&role.id);
+											if ui.checkbox(&mut checked, &role.name).changed() {
+												if checked {
+													self.view_as_extra_roles.push(role.id);
+												} else {
+													self.view_as_extra_roles
+														.retain(|id| *id != role.id);
+												}
+												self.channel_cache.invalidate();
+											}
+										}
+									});
+							});
+						}
 					});
 				});
 			});
 		if exit {
 			self.view_as_role = None;
+			self.view_as_extra_roles.clear();
 			self.channel_cache.invalidate();
 		}
 	}
@@ -2508,6 +2697,31 @@ impl MessagingUi {
 									design::row_highlight(ui, colors.hover, 1.0),
 								);
 							}
+							if crate::power_modules::enabled(
+								ui.ctx(),
+								model::PowerModuleId::BannersEverywhere,
+							) && let Some(profile) = state.known_profile(member.user.id)
+								&& (profile.banner_key().is_some()
+									|| profile.theme_colors.is_some()
+									|| profile.accent_color.is_some())
+							{
+								self.avatars.paint_banner(
+									ui,
+									profile,
+									row,
+									egui::CornerRadius::same(6),
+									state.demo,
+								);
+								ui.painter().rect_filled(
+									row,
+									6,
+									colors.sidebar.gamma_multiply(if focused {
+										0.58
+									} else {
+										0.72
+									}),
+								);
+							}
 							self.avatars.paint_nameplate(
 								ui,
 								&member.user,
@@ -2733,6 +2947,16 @@ impl MessagingUi {
 									&mut self.profile,
 									&mut self.user_action,
 								);
+								let response = if crate::power_modules::enabled(
+									ui.ctx(),
+									model::PowerModuleId::MutualServersInTooltip,
+								) && let Some(tooltip) =
+									profiles::mutual_servers_tooltip_text(state, member.user.id)
+								{
+									response.on_hover_text(tooltip)
+								} else {
+									response
+								};
 								let mention = (shift_clicked(ui, &response)
 									|| shift_clicked(ui, &avatar))
 									&& state.can_compose(list.channel);
@@ -3170,8 +3394,45 @@ impl MessagingUi {
 									self.shown_presence_status().wire(),
 									ring,
 								);
-								anchor =
-									Some(avatar.on_hover_text(language.text("profile-and-status")));
+								let avatar =
+									avatar.on_hover_text(language.text("profile-and-status"));
+								egui::Popup::context_menu(&avatar)
+									.id(avatar.id.with("avatar-status-quick"))
+									.show(|ui| {
+										ui.set_min_width(160.0);
+										for (status, key) in [
+											(model::PresenceStatus::Online, "status-online"),
+											(model::PresenceStatus::Idle, "status-idle"),
+											(model::PresenceStatus::DoNotDisturb, "status-dnd"),
+											(
+												model::PresenceStatus::Invisible,
+												"account-menu-status-invisible",
+											),
+										] {
+											if ui
+												.selectable_label(
+													self.own_presence.status == status,
+													language.text(key),
+												)
+												.clicked()
+											{
+												self.own_presence.status = status;
+												self.own_presence_changed = true;
+												ui.close();
+											}
+										}
+										ui.separator();
+										if ui
+											.button(crate::i18n::translate(
+												"account-menu-account-menu-custom-status",
+											))
+											.clicked()
+										{
+											self.open_custom_status_editor();
+											ui.close();
+										}
+									});
+								anchor = Some(avatar);
 							}
 							ui.with_layout(
 								egui::Layout::right_to_left(egui::Align::Center),
@@ -3187,6 +3448,33 @@ impl MessagingUi {
 										self.settings.open = true;
 										egui::Popup::close_all(ui.ctx());
 									}
+									egui::Popup::context_menu(&settings)
+										.id(settings.id.with("settings-quick-jump"))
+										.show(|ui| {
+											ui.set_min_width(170.0);
+											for (page, key) in [
+												(
+													settings::Page::Profile,
+													"account-menu-edit-profile",
+												),
+												(settings::Page::Appearance, "settings-appearance"),
+												(settings::Page::Voice, "settings-voice"),
+												(settings::Page::Keybinds, "settings-keybinds"),
+												(
+													settings::Page::Accessibility,
+													"settings-accessibility",
+												),
+												(
+													settings::Page::Notifications,
+													"settings-notifications",
+												),
+											] {
+												if ui.button(language.text(key)).clicked() {
+													self.settings.open_page(page);
+													ui.close();
+												}
+											}
+										});
 									self.mute_toggle_with_settings(ui, state, commands, true);
 									ui.add_space(4.0);
 									self.mute_toggle_with_settings(ui, state, commands, false);
@@ -3840,11 +4128,97 @@ impl MessagingUi {
 					}
 				}
 				if let Some(channel) = state.selected.filter(|_| {
+					channel_info.is_some_and(|(_, kind, has_guild, _)| has_guild && kind == 5)
+				}) && let Some(ch) = state.channel(channel)
+				{
+					let source_name = ch.name.clone();
+					if design::secondary_button(
+						ui,
+						&crate::i18n::translate("channel-header-follow"),
+					)
+					.clicked()
+					{
+						self.follow_channel_modal = Some((channel, source_name, None));
+					}
+				}
+				if let Some(channel) = state.selected.filter(|_| {
 					channel_info
 						.is_some_and(|(_, kind, has_guild, _)| !has_guild && matches!(kind, 1 | 3))
 				}) {
+					let notif_btn = icons::button(
+						ui,
+						icons::Icon::Bell,
+						32.0,
+						&crate::i18n::translate("channel-header-notifications"),
+					);
+					egui::Popup::menu(&notif_btn).show(|ui| {
+						ui.set_min_width(180.0);
+						for (label, mute) in [
+							(
+								"channel-menu-report-capacity-for-15-minutes",
+								client_core::channel_actions::Mute::For(900),
+							),
+							(
+								"channel-menu-report-capacity-for-1-hour",
+								client_core::channel_actions::Mute::For(3600),
+							),
+							(
+								"channel-menu-report-capacity-for-3-hours",
+								client_core::channel_actions::Mute::For(10800),
+							),
+							(
+								"channel-menu-report-capacity-for-8-hours",
+								client_core::channel_actions::Mute::For(28800),
+							),
+							(
+								"channel-menu-report-capacity-for-24-hours",
+								client_core::channel_actions::Mute::For(86400),
+							),
+							(
+								"channel-menu-context-until-i-turn-it-back-on",
+								client_core::channel_actions::Mute::Forever,
+							),
+							(
+								"user-menu-unmute-dm",
+								client_core::channel_actions::Mute::Unmute,
+							),
+						] {
+							if ui.button(crate::i18n::translate_if_key(label)).clicked()
+								&& let Some(cmd) = state.request_channel_action(
+									channel,
+									client_core::channel_actions::Action::PostMute(mute),
+								) {
+								commands.push(cmd);
+								ui.close();
+							}
+						}
+					});
+					if icons::button(
+						ui,
+						icons::Icon::AddPeople,
+						32.0,
+						&crate::i18n::translate("channel-header-add-friends-dm"),
+					)
+					.clicked()
+					{
+						self.add_dm_friends_modal = Some(channel);
+					}
+					if icons::button(
+						ui,
+						icons::Icon::Video,
+						32.0,
+						&crate::i18n::translate("channel-header-start-video-call"),
+					)
+					.clicked()
+					{
+						self.start_video_call_requested = Some(channel);
+					}
 					self.voice_settings(ui, state.demo, state.voice.active.is_some());
-					self.call_button(ui, state, channel, commands);
+					let preview_can_connect =
+						self.preview_allows_permission(state, channel, model::permissions::CONNECT);
+					ui.add_enabled_ui(preview_can_connect, |ui| {
+						self.call_button(ui, state, channel, commands);
+					});
 				}
 				ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
 					// Centre the name block in the fixed-height header even without a subtitle.
@@ -3853,14 +4227,51 @@ impl MessagingUi {
 						|| std::borrow::Cow::Owned(language.text("direct-messages")),
 						|c| std::borrow::Cow::Borrowed(state.conversation_name(c)),
 					);
-					let subtitle = channel
+					let mut subtitle = channel
 						.filter(|_| dm)
 						.and_then(|c| c.recipients.first())
 						.and_then(|user| {
 							let (_, custom, activities, _) =
 								profiles::presence(state, user.id, None);
 							profiles::subtitle(custom, activities)
+						})
+						.or_else(|| {
+							channel
+								.filter(|c| !dm && c.guild.is_some())
+								.and_then(|c| c.topic.as_deref())
+								.map(str::trim)
+								.filter(|t| !t.is_empty())
+								.map(|t| t.replace('\n', " "))
 						});
+					let topic_for_modal =
+						channel.filter(|c| !dm && c.guild.is_some()).and_then(|c| {
+							c.topic
+								.as_deref()
+								.map(str::trim)
+								.filter(|t| !t.is_empty())
+								.map(|t| (state.conversation_name(c).to_owned(), t.to_owned()))
+						});
+					if dm
+						&& crate::power_modules::enabled(
+							ui.ctx(),
+							model::PowerModuleId::LastMessageDate,
+						) && let Some(recipient) = channel.and_then(|c| c.recipients.first())
+						&& let Some(last_msg) =
+							profiles::last_message_id_for_user(state, recipient.id)
+					{
+						let rel = crate::inspect_tools::format_relative_age(
+							crate::inspect_tools::snowflake_timestamp_ms(last_msg.0),
+							crate::inspect_tools::current_unix_ms(),
+						);
+						let label = crate::i18n::translate_args(
+							"dm-header-last-message",
+							&[("time", &rel)],
+						);
+						subtitle = Some(match subtitle {
+							Some(existing) => format!("{existing} · {label}"),
+							None => label,
+						});
+					}
 					let in_call = state.voice.active.as_ref().is_some_and(|call| {
 						Some(call.channel) == state.selected
 							&& matches!(
@@ -3905,13 +4316,26 @@ impl MessagingUi {
 									ui.spacing_mut().item_spacing.x = 4.0;
 									profiles::voice_badge(ui, in_voice, subtitle.is_some());
 									if let Some(text) = subtitle {
-										ui.add(
-											egui::Label::new(
-												RichText::new(&text).size(12.0).color(colors.muted),
+										let lbl = ui
+											.add(
+												egui::Label::new(
+													RichText::new(&text)
+														.size(12.0)
+														.color(colors.muted),
+												)
+												.truncate()
+												.sense(if topic_for_modal.is_some() {
+													egui::Sense::click()
+												} else {
+													egui::Sense::hover()
+												}),
 											)
-											.truncate(),
-										)
-										.on_hover_text(text);
+											.on_hover_text(text);
+										if lbl.clicked()
+											&& let Some((ch_name, full_topic)) = topic_for_modal
+										{
+											self.topic_modal = Some((ch_name, full_topic));
+										}
 									}
 								});
 							}
@@ -4464,6 +4888,15 @@ impl MessagingUi {
 				self.composer_tools.clear_preview_cache();
 			}
 		}
+		self.slash_commands.sync_submitted(state, channel);
+		if !editing_here
+			&& self
+				.slash_commands
+				.interaction_error_banner(ui, state, channel)
+		{
+			self.draft_changes.push(channel);
+			ctx.request_repaint();
+		}
 		// Reply/edit context sits flush on top of the input as one rounded block, like Discord.
 		let mut cap_top: Option<f32> = None;
 		if editing_here {
@@ -4755,7 +5188,7 @@ impl MessagingUi {
 			&& !ime_this_frame
 			&& (mention_enabled || self.slash_commands.form_has_focus(ctx))
 		{
-			self.slash_commands.keys(ctx)
+			self.slash_commands.keys(ctx, state)
 		} else {
 			None
 		};
@@ -4771,6 +5204,7 @@ impl MessagingUi {
 			.filter(|r| r.is_empty())
 			.map(|r| r.primary.index.0);
 		self.mention_menu.hide_nitro_emojis = self.hide_nitro_emojis;
+		self.mention_menu.hide_expression_suggestions = !self.chat_extras.expression_suggestions;
 		self.mention_menu.editing = editing_here;
 		if std::mem::take(&mut self.mention_menu.retry_games) {
 			state.game_mentions.status = client_core::game_mentions::Status::Idle;
@@ -4800,6 +5234,15 @@ impl MessagingUi {
 			// A menu that closed this frame must not leave Tab for the editor to indent with.
 			ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
 		}
+		let sticker_needle = if !editing_here && self.chat_extras.expression_suggestions {
+			composer_content
+				.split_whitespace()
+				.last()
+				.filter(|w| w.len() >= 2 && !w.starts_with('/') && !w.starts_with('<'))
+				.map(str::to_lowercase)
+		} else {
+			None
+		};
 		let mut editing = if editing_here {
 			self.editing.take()
 		} else {
@@ -4831,9 +5274,14 @@ impl MessagingUi {
 				}
 			},
 		);
+		let preview_can_send =
+			self.preview_allows_permission(state, channel, model::permissions::SEND_MESSAGES);
+		let preview_can_attach =
+			self.preview_allows_permission(state, channel, model::permissions::ATTACH_FILES);
 		let can_attach = !editing_here
 			&& self.slash_commands.active.is_none()
 			&& state.can_attach(channel)
+			&& preview_can_attach
 			&& !self.attach_busy
 			&& self.attachment_files.len() + self.attachment_loading < 10;
 		let can_create_poll =
@@ -4847,7 +5295,8 @@ impl MessagingUi {
 			self.slash_commands.can_submit(state, channel)
 		} else {
 			state.can_send(channel)
-				&& (self.attachment.is_none() || state.can_attach(channel))
+				&& preview_can_send
+				&& (self.attachment.is_none() || (state.can_attach(channel) && preview_can_attach))
 				&& !self.upload_busy
 				&& !(state.demo && self.attachment.is_some())
 				&& new_content_valid
@@ -4892,6 +5341,34 @@ impl MessagingUi {
                     egui::pos2(ui.max_rect().left() - 10.0, cap_top.unwrap_or(ui.max_rect().top() - 6.0)),
                     egui::pos2(ui.max_rect().right() + 10.0, ui.max_rect().top()),
                 );
+                if !editing_here && !application_command
+                    && let Some(needle) = sticker_needle
+                {
+                    let matching_stickers: Vec<model::Sticker> = state
+                        .guilds
+                        .iter()
+                        .flat_map(|g| g.stickers.iter().flatten())
+                        .chain(state.stickers.packs.iter().flat_map(|p| p.stickers.iter()))
+                        .filter(|s| s.name.to_lowercase().contains(&needle))
+                        .take(5)
+                        .cloned()
+                        .collect();
+                    if !matching_stickers.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            icons::inline(ui, icons::Icon::Sparkle, 14.0, colors.accent);
+                            for sticker in matching_stickers {
+                                if ui.small_button(&sticker.name).clicked()
+                                    && let Some(cmd) = state.prepare_sticker_send(&sticker)
+                                {
+                                    self.timeline.follow_latest(state);
+                                    commands.push(cmd);
+                                    state.drafts.remove(&channel);
+                                }
+                            }
+                        });
+                    }
+                }
                 if !editing_here && (self.attachment.is_some() || self.attachment_loading > 0) {
                     self.attachment_tray(ui, state.can_send(channel), upload_limit);
                 }
@@ -4967,17 +5444,58 @@ impl MessagingUi {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let mut actions = None;
                         column(ui, "end", &mut |ui| {
-                        let send_button = ui
-                            .add_enabled_ui(can_send, |ui| {
-                                icons::button(
-                                    ui,
-                                    icons::Icon::Send,
-                                    28.0,
-                                    &crate::i18n::translate_if_key(if editing_here { "lib-ime-updates-text-save-edit" } else if application_command { "lib-ime-updates-text-send-command" } else { "lib-ime-updates-text-send-message" }),
-                                )
-                            })
-                            .inner;
-                        let send = enter || send_button.clicked();
+                        let show_send = self.accessibility.show_send_button
+                            || can_send
+                            || editing_here
+                            || application_command;
+                        let send_clicked = if show_send {
+                            let label = crate::i18n::translate_if_key(if editing_here {
+                                "lib-ime-updates-text-save-edit"
+                            } else if application_command {
+                                "lib-ime-updates-text-send-command"
+                            } else {
+                                "lib-ime-updates-text-send-message"
+                            });
+                            let btn = ui
+                                .add_enabled_ui(can_send, |ui| {
+                                    if self.accessibility.show_send_button && can_send {
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            egui::Vec2::splat(28.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let fill = if resp.hovered() {
+                                            design::mix(colors.accent, colors.text_strong, 0.14)
+                                        } else {
+                                            colors.accent
+                                        };
+                                        ui.painter().rect_filled(rect, 6, fill);
+                                        icons::paint(
+                                            ui.painter(),
+                                            icons::Icon::Send,
+                                            egui::Rect::from_center_size(
+                                                rect.center(),
+                                                egui::Vec2::splat(16.0),
+                                            ),
+                                            colors.accent_text,
+                                        );
+                                        resp.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::Button,
+                                                true,
+                                                &label,
+                                            )
+                                        });
+                                        resp.on_hover_text(&label)
+                                    } else {
+                                        icons::button(ui, icons::Icon::Send, 28.0, &label)
+                                    }
+                                })
+                                .inner;
+                            btn.clicked()
+                        } else {
+                            false
+                        };
+                        let send = enter || send_clicked;
                         if !stacked {
                             composer_tools::char_counter_label(
                                 ui,
@@ -4987,12 +5505,84 @@ impl MessagingUi {
                                 permanent_counter,
                             );
                         }
+                        if let Some(snap) = self.voice_record_snapshot.clone() {
+                            // Live voice-message recording bar.
+                            let mins = (snap.elapsed_secs as u64) / 60;
+                            let secs = (snap.elapsed_secs as u64) % 60;
+                            if icons::button(
+                                ui,
+                                icons::Icon::Send,
+                                28.0,
+                                &crate::i18n::translate("voice-record-stop-send"),
+                            )
+                            .clicked()
+                            {
+                                self.voice_record_action = Some(VoiceRecordAction::StopAndSend);
+                            }
+                            if icons::button(
+                                ui,
+                                icons::Icon::Trash,
+                                28.0,
+                                &crate::i18n::translate("voice-record-cancel"),
+                            )
+                            .clicked()
+                            {
+                                self.voice_record_action = Some(VoiceRecordAction::Cancel);
+                            }
+                            ui.label(
+                                design::semibold(ui, format!("{mins}:{secs:02}"), 12.5)
+                                    .color(colors.danger),
+                            );
+                            let (bar_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(72.0, 20.0),
+                                egui::Sense::hover(),
+                            );
+                            let bars = 12usize;
+                            let step = bar_rect.width() / bars as f32;
+                            for i in 0..bars {
+                                let sample = snap
+                                    .waveform_preview
+                                    .iter()
+                                    .rev()
+                                    .nth(bars - 1 - i)
+                                    .map_or(snap.live_level, |v| f32::from(*v) / 255.0);
+                                let h = (sample * 16.0).clamp(3.0, 16.0);
+                                let x = bar_rect.left() + i as f32 * step + 2.0;
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_center_size(
+                                        egui::pos2(x, bar_rect.center().y),
+                                        egui::vec2(3.0, h),
+                                    ),
+                                    1.5,
+                                    colors.accent,
+                                );
+                            }
+                        } else if !editing_here
+                            && !application_command
+                            && state.can_attach(channel)
+                            && preview_can_attach
+                            && icons::button(
+                                ui,
+                                icons::Icon::Microphone,
+                                28.0,
+                                &crate::i18n::translate("voice-record-start"),
+                            )
+                            .clicked()
+                        {
+                            self.voice_record_action = Some(VoiceRecordAction::Start);
+                        }
                         let pick = ui
                             .add_enabled_ui(!application_command && !self.ime_active && !ime_this_frame, |ui| {
                                 self.emoji_picker.hide_nitro_emojis = self.hide_nitro_emojis;
+                                self.emoji_picker.fake_nitro_extended = self
+                                    .power_modules
+                                    .is_enabled(model::PowerModuleId::FakeNitroExtended);
                                 self.emoji_picker.preload = self.preload_on_hover;
-                                self.emoji_picker
-                                    .show(ui, state, channel, &mut self.avatars, commands)
+                                self.emoji_picker.skin_tone = self.emoji_skin_tone;
+                                let picked = self.emoji_picker
+                                    .show(ui, state, channel, &mut self.avatars, commands);
+                                self.emoji_skin_tone = self.emoji_picker.skin_tone;
+                                picked
                             })
                             .inner;
                         if preview_module
@@ -5080,6 +5670,21 @@ impl MessagingUi {
                                     ctx.memory_mut(|memory| memory.request_focus(composer_id));
                                 }
                                 self.slash_commands.show(ui, composer_anchor, state, channel, &mut self.avatars);
+                                if self.slash_commands.claims_tab(ctx, state)
+                                    && let Some(focused) = ctx.memory(|m| m.focused())
+                                {
+                                    ctx.memory_mut(|m| {
+                                        m.set_focus_lock_filter(
+                                            focused,
+                                            egui::EventFilter {
+                                                tab: true,
+                                                horizontal_arrows: true,
+                                                vertical_arrows: true,
+                                                escape: true,
+                                            },
+                                        );
+                                    });
+                                }
                             }).response;
                         }
                         let composer_escape = keyboard_enabled
@@ -5193,6 +5798,7 @@ impl MessagingUi {
                             }
                         }
                         let rich_layout = &mut self.composer_layout;
+                        rich_layout.disable_preview = !self.accessibility.preview_markdown;
                         if !self.ime_active
                             && !ime_this_frame
                             && ctx.input(|i| {
@@ -5344,7 +5950,7 @@ impl MessagingUi {
                         }
                         // egui moves focus on unclaimed Tab before any menu can consume it.
                         self.composer_claims_tab = mention_enabled
-                            && (self.mention_menu.claims_tab() || (!editing_here && self.slash_commands.claims_tab(ctx)));
+                            && (self.mention_menu.claims_tab() || (!editing_here && self.slash_commands.claims_tab(ctx, state)));
                         if self.composer_claims_tab {
                             ctx.memory_mut(|m| m.set_focus_lock_filter(composer_id, egui::EventFilter {
                                 tab: true, horizontal_arrows: true, vertical_arrows: true, escape: editing_here,
@@ -5364,6 +5970,7 @@ impl MessagingUi {
                             } else if cleared {
                                 self.clear_draft(state, channel);
                             } else {
+                                self.slash_commands.clear_submitted();
                                 self.draft_changes.push(channel);
                                 // Tell the conversation, as the official client does, unless SilentTyping is on.
                                 if edit.changed()
@@ -5405,6 +6012,20 @@ impl MessagingUi {
                         ctx.data_mut(|d| d.insert_temp(stack_id, (stacked, height)));
                         if std::mem::take(&mut self.slash_commands.retry)
                             && let Some(command) = state.request_application_commands(channel, true) {
+                            commands.push(command);
+                        }
+                        if std::mem::take(&mut self.slash_commands.clear_autocomplete) {
+                            state.clear_application_command_autocomplete();
+                        }
+                        if let Some(focused_option) = self.slash_commands.autocomplete_pending.take()
+                            && let Some(active) = &self.slash_commands.active
+                            && let Some(command) = state.request_application_command_autocomplete(
+                                active.id,
+                                &active.path,
+                                &active.values,
+                                &focused_option,
+                            )
+                        {
                             commands.push(command);
                         }
                         let slash_run = std::mem::take(&mut self.slash_commands.run)
@@ -5951,33 +6572,190 @@ impl MessagingUi {
 		if *self.power_modules != config {
 			self.power_modules = std::sync::Arc::new(config);
 		}
+		self.mirror_power_modules_to_ui_fields();
+	}
+	/// Mirrors the 5 duplicated PowerModule toggles/values into their dedicated `MessagingUi`
+	/// fields so both settings surfaces stay bidirectionally synchronized.
+	fn mirror_power_modules_to_ui_fields(&mut self) {
+		self.minimal_mode = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::MinimalMode);
+		self.voice_mode = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::VoiceMode);
+		self.server_columns = if self
+			.power_modules
+			.is_enabled(model::PowerModuleId::ServerColumns)
+		{
+			model::clamp_server_columns(self.power_modules.server_columns)
+		} else {
+			1
+		};
+		self.voice_open_streams_in_popout = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::OpenStreamsInPopout);
+		self.streamer_mode.streamer_auto_detect = self
+			.power_modules
+			.is_enabled(model::PowerModuleId::StreamerModeOnStream);
+		self.last_synced_dups = Some((
+			self.minimal_mode,
+			self.voice_mode,
+			self.effective_server_columns(),
+			self.voice_open_streams_in_popout,
+			self.streamer_mode.streamer_auto_detect,
+		));
+	}
+	/// Applies changes produced by the `PowerModules` settings page, keeping the 4 duplicated
+	/// UI preferences (`MinimalMode`, `VoiceMode`, `ServerColumns`, `OpenStreamsInPopout`) and
+	/// `StreamerModeOnStream` synchronized in both directions.
+	pub(crate) fn apply_power_modules_from_settings(
+		&mut self,
+		ctx: &egui::Context,
+		before: &model::PowerModulesConfig,
+		mut next: model::PowerModulesConfig,
+	) {
+		next.sanitize();
+		let was_cols_enabled = before.is_enabled(model::PowerModuleId::ServerColumns);
+		let now_cols_enabled = next.is_enabled(model::PowerModuleId::ServerColumns);
+		if next.server_columns != before.server_columns {
+			next.set_enabled(model::PowerModuleId::ServerColumns, next.server_columns > 1);
+		} else if now_cols_enabled != was_cols_enabled {
+			if now_cols_enabled && next.server_columns <= 1 {
+				next.server_columns = 2;
+			} else if !now_cols_enabled {
+				next.server_columns = 1;
+			}
+		}
+		self.power_modules = std::sync::Arc::new(next);
+		self.power_modules_changed = true;
+		self.mirror_power_modules_to_ui_fields();
+		self.sync_power_modules_runtime(ctx);
 	}
 	/// Toggles a single native module and marks the configuration dirty for persistence.
 	pub fn set_power_module_enabled(&mut self, id: model::PowerModuleId, enabled: bool) {
 		if self.power_modules.is_enabled(id) != enabled {
 			let mut next = (*self.power_modules).clone();
 			next.set_enabled(id, enabled);
+			if id == model::PowerModuleId::ServerColumns {
+				if enabled && next.server_columns <= 1 {
+					next.server_columns = 2;
+				} else if !enabled {
+					next.server_columns = 1;
+				}
+			}
 			self.power_modules = std::sync::Arc::new(next);
 			self.power_modules_changed = true;
+			match id {
+				model::PowerModuleId::MinimalMode => self.minimal_mode = enabled,
+				model::PowerModuleId::VoiceMode => self.voice_mode = enabled,
+				model::PowerModuleId::ServerColumns => {
+					self.server_columns = if enabled {
+						model::clamp_server_columns(self.power_modules.server_columns)
+					} else {
+						1
+					};
+				}
+				model::PowerModuleId::OpenStreamsInPopout => {
+					self.voice_open_streams_in_popout = enabled;
+				}
+				model::PowerModuleId::StreamerModeOnStream => {
+					self.streamer_mode.streamer_auto_detect = enabled;
+				}
+				_ => {}
+			}
+			self.last_synced_dups = Some((
+				self.minimal_mode,
+				self.voice_mode,
+				self.effective_server_columns(),
+				self.voice_open_streams_in_popout,
+				self.streamer_mode.streamer_auto_detect,
+			));
 		}
 	}
 	/// Takes the latest user-modified Modules & Tweaks configuration if it needs persistence.
 	pub fn take_power_modules_changed(&mut self) -> Option<model::PowerModulesConfig> {
 		std::mem::take(&mut self.power_modules_changed).then(|| (*self.power_modules).clone())
 	}
-	/// Publishes [`PowerModulesConfig`] and synchronizes saturation, reduced motion, and media animation.
+	/// Publishes [`PowerModulesConfig`] and synchronizes saturation, reduced motion, contrast,
+	/// link underlines, streamer/chat preferences, duplicated switches, and media animation.
 	pub(crate) fn sync_power_modules_runtime(&mut self, ctx: &egui::Context) {
+		let cols = self.effective_server_columns();
+		let current_dups = (
+			self.minimal_mode,
+			self.voice_mode,
+			cols,
+			self.voice_open_streams_in_popout,
+			self.streamer_mode.streamer_auto_detect,
+		);
+		if self.last_synced_dups != Some(current_dups) {
+			let mut next = (*self.power_modules).clone();
+			let mut changed = false;
+			if next.is_enabled(model::PowerModuleId::MinimalMode) != self.minimal_mode {
+				next.set_enabled(model::PowerModuleId::MinimalMode, self.minimal_mode);
+				changed = true;
+			}
+			if next.is_enabled(model::PowerModuleId::VoiceMode) != self.voice_mode {
+				next.set_enabled(model::PowerModuleId::VoiceMode, self.voice_mode);
+				changed = true;
+			}
+			let cols_on = cols > 1;
+			if next.is_enabled(model::PowerModuleId::ServerColumns) != cols_on
+				|| next.server_columns != cols
+			{
+				next.set_enabled(model::PowerModuleId::ServerColumns, cols_on);
+				next.server_columns = cols;
+				changed = true;
+			}
+			if next.is_enabled(model::PowerModuleId::OpenStreamsInPopout)
+				!= self.voice_open_streams_in_popout
+			{
+				next.set_enabled(
+					model::PowerModuleId::OpenStreamsInPopout,
+					self.voice_open_streams_in_popout,
+				);
+				changed = true;
+			}
+			if next.is_enabled(model::PowerModuleId::StreamerModeOnStream)
+				!= self.streamer_mode.streamer_auto_detect
+			{
+				next.set_enabled(
+					model::PowerModuleId::StreamerModeOnStream,
+					self.streamer_mode.streamer_auto_detect,
+				);
+				changed = true;
+			}
+			if changed {
+				self.power_modules = std::sync::Arc::new(next);
+				if self.last_synced_dups.is_some() {
+					self.power_modules_changed = true;
+				}
+			}
+			self.last_synced_dups = Some(current_dups);
+		}
 		power_modules::publish(ctx, &self.power_modules);
+		let mut reapply_theme = false;
 		let next_saturation = self.power_modules.saturation_percent;
 		if design::saturation_percent() != next_saturation {
 			design::set_saturation_percent(next_saturation);
+			reapply_theme = true;
+		}
+		if design::high_contrast() != self.accessibility.high_contrast {
+			design::set_high_contrast(self.accessibility.high_contrast);
+			reapply_theme = true;
+		}
+		if reapply_theme {
 			design::apply(ctx);
 		}
+		design::set_always_underline_links(self.accessibility.always_underline_links);
 		let reduced = self
 			.power_modules
 			.is_enabled(model::PowerModuleId::ReducedMotion);
 		design::apply_reduced_motion(ctx, reduced);
+		self.avatars.disable_emoji_animation = !self.accessibility.animate_emoji;
+		self.avatars.sticker_animation_mode = self.accessibility.sticker_animation_mode;
 		self.sync_avatar_animation();
+		privacy_tools::publish_streamer_mode_prefs(ctx, self.streamer_mode);
+		privacy_tools::publish_chat_extras(ctx, self.chat_extras);
 	}
 	/// Returns whether Streamer Mode is active right now (either explicitly switched on or
 	/// automatically activated by `StreamerModeOnStream` while screen sharing).
@@ -5986,9 +6764,10 @@ impl MessagingUi {
 			.is_enabled(model::PowerModuleId::StreamerMode)
 			|| (self.screen.sharing
 				&& !self.streamer_mode_stream_dismissed
-				&& self
+				&& (self
 					.power_modules
-					.is_enabled(model::PowerModuleId::StreamerModeOnStream))
+					.is_enabled(model::PowerModuleId::StreamerModeOnStream)
+					|| self.streamer_mode.streamer_auto_detect))
 	}
 	fn streamer_mode_banner(&mut self, ui: &mut egui::Ui) {
 		let colors = design::palette(ui);
@@ -6086,6 +6865,7 @@ impl MessagingUi {
 			self.gif_favorites_cache = Some(fav_key);
 		}
 		crate::scroll::apply_preferences(ui.ctx(), self.reading_preferences);
+		let mut toggle_camera = false;
 		if self.keybind_capture.is_none()
 			&& !self.ime_active
 			&& ui.input(|input| {
@@ -6127,6 +6907,57 @@ impl MessagingUi {
 			if copy_triggered {
 				self.copy_diagnostic_info(ui.ctx());
 			}
+			let streamer_triggered = self
+				.keybinds
+				.chords(model::KeybindAction::ToggleStreamerMode)
+				.any(diagnostics_allowed)
+				&& ui.input_mut(|input| {
+					self.keybinds
+						.chords(model::KeybindAction::ToggleStreamerMode)
+						.filter(|chord| diagnostics_allowed(chord))
+						.any(|chord| crate::keybinds::pressed_exact(input, chord))
+				});
+			if streamer_triggered {
+				let next = !self.streamer_mode_active();
+				self.set_power_module_enabled(model::PowerModuleId::StreamerMode, next);
+				if next {
+					self.streamer_mode_stream_dismissed = false;
+				} else if self.screen.sharing {
+					self.streamer_mode_stream_dismissed = true;
+				}
+				self.sync_power_modules_runtime(ui.ctx());
+				privacy_tools::publish_streamer_mode(ui.ctx(), self.streamer_mode_active());
+			}
+			let voice_input_triggered = self
+				.keybinds
+				.chords(model::KeybindAction::ToggleVoiceInputMode)
+				.any(diagnostics_allowed)
+				&& ui.input_mut(|input| {
+					self.keybinds
+						.chords(model::KeybindAction::ToggleVoiceInputMode)
+						.filter(|chord| diagnostics_allowed(chord))
+						.any(|chord| crate::keybinds::pressed_exact(input, chord))
+				});
+			if voice_input_triggered {
+				self.voice_push_to_talk = !self.voice_push_to_talk;
+				let key = if self.voice_push_to_talk {
+					"keybinds-toast-input-ptt"
+				} else {
+					"keybinds-toast-input-vad"
+				};
+				self.toasts
+					.push(design::Level::Info, crate::i18n::translate(key));
+			}
+			toggle_camera = self
+				.keybinds
+				.chords(model::KeybindAction::ToggleCamera)
+				.any(diagnostics_allowed)
+				&& ui.input_mut(|input| {
+					self.keybinds
+						.chords(model::KeybindAction::ToggleCamera)
+						.filter(|chord| diagnostics_allowed(chord))
+						.any(|chord| crate::keybinds::pressed_exact(input, chord))
+				});
 		}
 		crate::i18n::set_current(self.language);
 		let language = self.language;
@@ -6168,6 +6999,12 @@ impl MessagingUi {
 		self.timeline.video.seen = false;
 		let side = self.drain_side_press();
 		let mut commands = Vec::new();
+		if toggle_camera
+			&& let Some(call) = state.voice.active.as_ref()
+			&& let Some(command) = state.set_call_camera(!call.camera)
+		{
+			commands.push(command);
+		}
 		commands.extend(cosmetics_refresh);
 		// A server joined from an invite opens as soon as the Gateway delivers it.
 		commands.extend(state.navigate_after_join());
@@ -6469,6 +7306,11 @@ impl MessagingUi {
 						commands.push(command);
 					}
 				}
+				switcher::Target::Guild(guild) => {
+					if let Some(command) = self.select_guild_with_nav(state, guild) {
+						commands.push(command);
+					}
+				}
 			}
 		}
 		// Home and other views without a composer must also invalidate its pending dialog.
@@ -6685,6 +7527,185 @@ impl MessagingUi {
 		if let Some(guild) = self.server_menu.message_logs_requested.take() {
 			self.message_logger_modal.open_for_guild(guild);
 		}
+		if let Some((guild, hide_muted)) = self
+			.server_menu
+			.hide_muted_requested
+			.take()
+			.or_else(|| self.channel_menu.hide_muted_requested.take())
+			&& let Some(anchor) = state
+				.channels
+				.iter()
+				.find(|c| c.guild == Some(guild) && state.can_view(c.id))
+				.map(|c| c.id)
+			&& let Some(command) = state.request_channel_action(
+				anchor,
+				client_core::channel_actions::Action::HideMuted(hide_muted),
+			) {
+			self.channel_cache.invalidate();
+			commands.push(command);
+		}
+		if let Some(guild) = self.server_menu.create_channel_requested.take() {
+			self.channel_menu.open_create(state, guild, false);
+		}
+		if let Some(guild) = self.server_menu.create_category_requested.take() {
+			self.channel_menu.open_create(state, guild, true);
+		}
+		if let Some(guild) = self.server_menu.create_event_requested.take() {
+			self.events_ui.open(state, guild, true);
+		}
+		if let Some(guild) = self.server_menu.privacy_settings_requested.take() {
+			self.open_privacy_settings(guild);
+		}
+		if let Some(guild) = self.server_menu.edit_nickname_requested.take()
+			&& let Some(me) = state.user.clone()
+		{
+			let current = state
+				.members
+				.as_ref()
+				.filter(|list| list.guild == Some(guild))
+				.and_then(|list| {
+					list.slots.iter().flatten().find_map(|slot| match slot {
+						model::MemberSlot::Person(m) if m.user.id == me.id => m.nick.clone(),
+						_ => None,
+					})
+				})
+				.unwrap_or_default();
+			self.guild_nickname_modal = Some((guild, me, current));
+		}
+		if let Some((guild, muted, duration)) = self.server_menu.mute_server_requested.take()
+			&& let Some(command) = state.update_server_notifications(
+				guild,
+				client_core::server_actions::NotificationOptions {
+					muted: Some(muted),
+					mute_duration: if muted { duration } else { None },
+					..Default::default()
+				},
+			) {
+			commands.push(command);
+		}
+		if let Some(channel) = self.channel_menu.create_thread_requested.take() {
+			self.thread_create.open(channel, None, String::new());
+		}
+		if let Some(channel) = self.channel_menu.voice_join_requested.take() {
+			if let Some(command) =
+				state.start_call_with_mute(channel, false, self.voice_muted, self.voice_deafened)
+			{
+				commands.push(command);
+			}
+			self.dm_call_expanded = false;
+		}
+		if std::mem::take(&mut self.channel_menu.voice_disconnect_requested)
+			&& let Some(command) = state.leave_call()
+		{
+			commands.push(command);
+		}
+		if let Some(channel) = self.channel_menu.voice_chat_requested.take() {
+			if state.selected != Some(channel)
+				&& let Some(command) = state.select(channel)
+			{
+				commands.push(command);
+			}
+			self.voice_chat_open = true;
+			self.focus_switched_composer = true;
+		}
+		if let Some(category) = self.channel_menu.collapse_category_requested.take() {
+			if let Some(pos) = self
+				.channel_preferences
+				.collapsed_categories
+				.iter()
+				.position(|id| *id == category)
+			{
+				self.channel_preferences.collapsed_categories.remove(pos);
+			} else {
+				self.channel_preferences.collapsed_categories.push(category);
+			}
+			self.channel_preferences_changed = true;
+			self.channel_cache.invalidate();
+		}
+		if let Some(guild) = self.channel_menu.collapse_all_categories_requested.take() {
+			for cat in state
+				.channels
+				.iter()
+				.filter(|c| c.guild == Some(guild) && c.kind == 4)
+			{
+				if !self
+					.channel_preferences
+					.collapsed_categories
+					.contains(&cat.id)
+				{
+					self.channel_preferences.collapsed_categories.push(cat.id);
+				}
+			}
+			self.channel_preferences_changed = true;
+			self.channel_cache.invalidate();
+		}
+		if let Some(category) = self.channel_menu.mark_category_read_requested.take() {
+			let children: Vec<Id> = state
+				.channels
+				.iter()
+				.filter(|c| c.parent_id == Some(category) && state.can_mark_channel_read(c.id))
+				.map(|c| c.id)
+				.collect();
+			for child in children {
+				if let Some(command) = state.prepare_mark_channel_read(child) {
+					commands.push(command);
+				}
+			}
+		}
+		if let Some(channel) = self.group_menu.call_requested.take()
+			&& let Some(command) =
+				state.start_call_with_mute(channel, true, self.voice_muted, self.voice_deafened)
+		{
+			commands.push(command);
+		}
+		if let Some((channel, message)) = self.timeline.crosspost_request.take()
+			&& let Some(command) = state.crosspost_message(channel, message)
+		{
+			commands.push(command);
+		}
+		if let Some((channel, message)) = self.timeline.remove_all_reactions_request.take()
+			&& let Some(command) = state.remove_all_reactions(channel, message)
+		{
+			commands.push(command);
+		}
+		if let Some(key) = self.timeline.notice_toast.take() {
+			self.toasts
+				.push(design::Level::Info, crate::i18n::translate(key));
+		}
+		if let Some((channel, message)) = self.search.pin_unpin_request.take()
+			&& let Some(command) = state.prepare_pin(channel, message, false)
+		{
+			commands.push(command);
+		}
+		if let Some((_channel, message)) = self.search.pin_reply_request.take() {
+			self.timeline.request_reply_target(message);
+		}
+		if let Some((_channel, message)) = self.search.pin_forward_request.take() {
+			self.forwarding.open(state, message);
+		}
+		if let Some((channel_id, message_id, author_name, excerpt, guild_id)) =
+			self.search.pin_bookmark_request.take()
+		{
+			let channel_name = state.channel(channel_id).map_or_else(
+				|| format!("#{channel_id}"),
+				|c| state.conversation_name(c).to_owned(),
+			);
+			let saved_at_unix_ms = std::time::SystemTime::now()
+				.duration_since(std::time::UNIX_EPOCH)
+				.map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64);
+			if self.inbox.upsert_bookmark(model::MessageBookmark {
+				message_id,
+				channel_id,
+				guild_id,
+				author_name,
+				channel_name,
+				excerpt,
+				saved_at_unix_ms,
+				reminder_note: String::new(),
+			}) {
+				self.toasts.push(design::Level::Info, "Message bookmarked");
+			}
+		}
 		for (guild_id, kind, path, label, height) in [
 			(
 				self.server_menu.view_icon_requested.take(),
@@ -6766,6 +7787,10 @@ impl MessagingUi {
 			.selected
 			.and_then(|id| state.channel(id))
 			.is_some_and(|c| c.kind == 2);
+		let selected_stage = state
+			.selected
+			.and_then(|id| state.channel(id))
+			.is_some_and(|c| c.kind == 13);
 		let selected_forum = state.selected.is_some_and(|id| state.is_forum(id));
 		if let Some(id) = state.posting.created.take()
 			&& let Some(command) = state.select(id)
@@ -7138,6 +8163,10 @@ impl MessagingUi {
 							});
 					}
 				}
+				if selected_stage {
+					self.stage_channel_view(ui, state, channel, &mut commands);
+					return;
+				}
 				if selected_forum {
 					// Both post fields paste like the message composer: files and images from
 					// any app join the post's attachments, text lands in the focused field.
@@ -7394,10 +8423,15 @@ impl MessagingUi {
 							ui.ctx().request_repaint();
 						}
 						if let Some((id, action)) = self.timeline.poll_action.take()
-							&& let Some(command) = state.prepare_poll(Some(id), action)
-						{
+							&& let Some(command) = match action {
+								client_core::polls::Action::Voters { answer, after } => {
+									state.request_poll_voters(id, answer, after)
+								}
+								other => state.prepare_poll(Some(id), other),
+							} {
 							commands.push(command);
 						}
+						polls::voters_modal(&ctx, state, &mut self.avatars, &mut commands);
 						if let Some(id) = self.timeline.sticker_request.take() {
 							if let Some(command) = state.request_sticker(id) {
 								commands.push(command);
@@ -7836,7 +8870,40 @@ impl MessagingUi {
 			&mut self.avatars,
 			&mut self.timeline.opening,
 		);
-		self.interaction_file_request = self.interaction_components.file_request.take();
+		self.interaction_file_request = self
+			.interaction_components
+			.file_request
+			.take()
+			.or_else(|| self.slash_commands.file_request.take());
+		self.interaction_file_remove = self.slash_commands.file_remove.take();
+		let current_selected = state.selected.map(|id| (state.generation, id));
+		if self.last_app_command_channel != current_selected {
+			let switched = self.last_app_command_channel.is_some();
+			self.last_app_command_channel = current_selected;
+			if switched
+				&& let Some(channel) = state.selected
+				&& let Some(command) = state.request_application_commands(channel, false)
+			{
+				commands.push(command);
+			}
+		}
+		let load_from_menu = std::mem::take(&mut self.timeline.load_app_commands)
+			| user_menu::take_app_commands_load_requested(&ctx);
+		if load_from_menu
+			&& let Some(channel) = state.selected
+			&& let Some(command) = state.request_application_commands(channel, false)
+		{
+			commands.push(command);
+		}
+		if let Some((command_id, target_id)) = self.timeline.context_command_request.take() {
+			match state.prepare_context_command(command_id, target_id) {
+				Ok(command) => commands.push(command),
+				Err(error) => {
+					state.interactions.error = Some(error);
+					state.status = error;
+				}
+			}
+		}
 		if let Some(id) = self.timeline.dismiss_ephemeral.take() {
 			state.dismiss_ephemeral(id);
 			self.timeline.components.forget_message(id);
@@ -7851,6 +8918,163 @@ impl MessagingUi {
 				}
 			} else {
 				state.refresh_reactions(message);
+			}
+		}
+		if let Some((message, emoji, add)) = self.timeline.burst_reaction.take()
+			&& let Some(command) = state.prepare_burst_reaction(message, emoji, add)
+		{
+			commands.push(command);
+		}
+		if let Some(text) = self.timeline.speak_message.take()
+			&& self.accessibility.tts_enabled
+		{
+			self.tts_speak_requests.push(text);
+		}
+		if let Some((guild, user, role, assigned)) = ctx.data_mut(|d| {
+			let key = egui::Id::unique("profile-role-toggle-req");
+			let req = d.get_temp::<(Id, Id, Id, bool)>(key);
+			if req.is_some() {
+				d.remove::<(Id, Id, Id, bool)>(key);
+			}
+			req
+		}) && let Some(command) = state.request_server_admin(
+			guild,
+			model::server_admin::Action::SetRole {
+				user,
+				role,
+				assigned,
+			},
+		) {
+			commands.push(command);
+		}
+		if ctx.input_mut(|i| {
+			i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::X)
+		}) {
+			self.tts_stop_requested = true;
+		}
+		if let Some((source, source_name, mut target)) = self.follow_channel_modal.clone() {
+			let mut close = false;
+			let mut confirm = false;
+			let candidates: Vec<(Id, String)> = state
+				.channels
+				.iter()
+				.filter(|c| c.kind == 0 && state.can_follow_channel(source, c.id))
+				.take(64)
+				.map(|c| {
+					let label = c.guild.and_then(|g| state.guild(g)).map_or_else(
+						|| format!("#{}", c.name),
+						|g| format!("{} · #{}", g.name, c.name),
+					);
+					(c.id, label)
+				})
+				.collect();
+			let selected_label = target
+				.and_then(|id| candidates.iter().find(|(cid, _)| *cid == id))
+				.map_or_else(
+					|| crate::i18n::translate("channel-follow-pick-target"),
+					|(_, label)| label.clone(),
+				);
+			let res = dialog::Dialog::new(
+				("follow-channel", source),
+				crate::i18n::translate("channel-follow-title"),
+			)
+			.subtitle(format!("#{source_name}"))
+			.width(420.0)
+			.show(&ctx, |d| {
+				d.content(|ui| {
+					if candidates.is_empty() {
+						dialog::hint(ui, &crate::i18n::translate("channel-follow-no-targets"));
+					} else {
+						crate::design::Select::from_id_salt(("follow-target", source))
+							.width(ui.available_width())
+							.selected_text(selected_label)
+							.show_ui(ui, |ui| {
+								for (cid, label) in &candidates {
+									ui.selectable_value(&mut target, Some(*cid), label);
+								}
+							});
+					}
+				});
+				d.footer(|ui| {
+					ui.add_enabled_ui(target.is_some(), |ui| {
+						confirm =
+							dialog::action(ui, "channel-header-follow", dialog::Action::Primary)
+								.clicked();
+					});
+					close = dialog::action(ui, "post-menu-show-cancel", dialog::Action::Neutral)
+						.clicked();
+				});
+			});
+			if confirm
+				&& let Some(target_id) = target
+				&& let Some(cmd) = state.follow_channel(source, target_id)
+			{
+				commands.push(cmd);
+				self.follow_channel_modal = None;
+			} else if close || res.close {
+				self.follow_channel_modal = None;
+			} else {
+				self.follow_channel_modal = Some((source, source_name, target));
+			}
+		}
+		self.show_stage_modals(&ctx, state, &mut commands);
+		self.show_events_modal(&ctx, state, &mut commands);
+		if let Some(dm_channel) = self.start_video_call_requested.take() {
+			self.request_call(state, dm_channel, true, &mut commands);
+			self.voice_camera_available = true;
+		}
+		if let Some(dm_channel) = self.add_dm_friends_modal {
+			let mut close = false;
+			let existing: std::collections::BTreeSet<Id> = state
+				.channel(dm_channel)
+				.map(|c| c.recipients.iter().map(|u| u.id).collect())
+				.unwrap_or_default();
+			let friends: Vec<(Id, String)> = state
+				.friends()
+				.filter(|u| !existing.contains(&u.id))
+				.take(64)
+				.map(|u| (u.id, u.name.clone()))
+				.collect();
+			let mut picked_friend = None;
+			let res = dialog::Dialog::new(
+				("add-dm-friends", dm_channel),
+				crate::i18n::translate("channel-header-add-friends-dm"),
+			)
+			.width(380.0)
+			.show(&ctx, |d| {
+				d.scroll(280.0, |ui| {
+					if friends.is_empty() {
+						dialog::hint(ui, &crate::i18n::translate("friends-none-yet"));
+					}
+					for (uid, uname) in &friends {
+						ui.horizontal(|ui| {
+							ui.label(uname.as_str());
+							ui.with_layout(
+								egui::Layout::right_to_left(egui::Align::Center),
+								|ui| {
+									if ui
+										.button(crate::i18n::translate("post-menu-member-add"))
+										.clicked()
+									{
+										picked_friend = Some(*uid);
+									}
+								},
+							);
+						});
+					}
+				});
+				d.footer(|ui| {
+					close = dialog::action(ui, "post-menu-show-dismiss", dialog::Action::Neutral)
+						.clicked();
+				});
+			});
+			if let Some(uid) = picked_friend
+				&& let Some(cmd) = state.add_group_recipient(dm_channel, uid)
+			{
+				commands.push(cmd);
+				self.add_dm_friends_modal = None;
+			} else if close || res.close {
+				self.add_dm_friends_modal = None;
 			}
 		}
 		self.group_menu
@@ -7884,9 +9108,132 @@ impl MessagingUi {
 				state.close_server_admin();
 			}
 		}
+		if let Some((ch_name, full_topic)) = self.topic_modal.clone() {
+			let mut close = false;
+			let response = dialog::Dialog::new(
+				"channel-topic-modal",
+				format!(
+					"{} · #{ch_name}",
+					crate::i18n::translate("channel-topic-title")
+				),
+			)
+			.width(520.0)
+			.show(&ctx, |d| {
+				d.scroll(180.0, |ui| {
+					ui.add(
+						egui::Label::new(
+							RichText::new(&full_topic)
+								.size(14.0)
+								.color(design::palette(ui).text),
+						)
+						.wrap(),
+					);
+				});
+				d.footer(|ui| {
+					close = dialog::action(ui, "channel-topic-close", dialog::Action::Primary)
+						.clicked();
+				});
+			});
+			if close || response.close {
+				self.topic_modal = None;
+			}
+		}
+		if let Some((guild, user, mut draft)) = self.guild_nickname_modal.take() {
+			let is_own = state.user.as_ref().is_some_and(|me| me.id == user.id);
+			let mut save = false;
+			let mut close = false;
+			let response = dialog::Dialog::new(
+				"guild-nickname-modal",
+				crate::i18n::translate("user-menu-change-nickname"),
+			)
+			.subtitle(state.user_display_name(&user))
+			.width(420.0)
+			.show(&ctx, |d| {
+				d.content(|ui| {
+					dialog::input(
+						ui,
+						egui::TextEdit::singleline(&mut draft)
+							.char_limit(32)
+							.hint_text(crate::i18n::translate(
+								"user-menu-change-nickname-placeholder",
+							)),
+					);
+				});
+				d.footer(|ui| {
+					save = dialog::action(
+						ui,
+						"user-menu-change-nickname-save",
+						dialog::Action::Primary,
+					)
+					.clicked();
+					close |= dialog::action(
+						ui,
+						"user-menu-change-nickname-cancel",
+						dialog::Action::Neutral,
+					)
+					.clicked();
+				});
+			});
+			if save {
+				let nick = draft.trim().to_owned();
+				let action = if is_own {
+					model::server_admin::Action::SetOwnNickname {
+						user: user.id,
+						nick,
+					}
+				} else {
+					model::server_admin::Action::SetNickname {
+						user: user.id,
+						nick,
+					}
+				};
+				if let Some(command) = state.request_server_admin(guild, action) {
+					commands.push(command);
+				}
+			} else if !close && !response.close {
+				self.guild_nickname_modal = Some((guild, user, draft));
+			}
+		}
+		// Publish local voice mute/volume snapshots so user_menu can show & control them.
+		ctx.data_mut(|d| {
+			let muted_set: std::collections::BTreeSet<Id> =
+				self.voice_user_muted.iter().copied().map(Id).collect();
+			d.insert_temp(egui::Id::unique("voice-local-mutes-snapshot"), muted_set);
+			let volumes: Vec<(u64, u16)> = self
+				.voice_user_volumes
+				.as_deref()
+				.map(|v| v.to_vec())
+				.unwrap_or_default();
+			d.insert_temp(egui::Id::unique("voice-user-volumes-snapshot"), volumes);
+		});
 		if let Some(action) = self.user_action.take().or(self.timeline.user_action.take()) {
 			let role_change = matches!(action, user_menu::Action::SetRole { .. });
 			let command = match action {
+				user_menu::Action::GuildNickname { guild, user } => {
+					let current = state
+						.members
+						.as_ref()
+						.filter(|list| list.guild == Some(guild))
+						.and_then(|list| {
+							list.slots.iter().flatten().find_map(|slot| match slot {
+								model::MemberSlot::Person(m) if m.user.id == user.id => {
+									m.nick.clone()
+								}
+								_ => None,
+							})
+						})
+						.unwrap_or_default();
+					self.guild_nickname_modal = Some((guild, user, current));
+					None
+				}
+				user_menu::Action::VoiceLocalMute { user, muted } => {
+					self.set_voice_user_locally_muted(user, muted);
+					None
+				}
+				user_menu::Action::VoiceLocalVolume { user, volume } => {
+					self.set_voice_user_volume(user, volume);
+					None
+				}
 				user_menu::Action::Message(user) => {
 					self.open_user_direct(state, user, user_direct::Intent::Message, &mut commands);
 					None
@@ -7960,6 +9307,16 @@ impl MessagingUi {
 						attachments::Floor::Fit,
 					);
 					None
+				}
+				user_menu::Action::ContextCommand { command, target } => {
+					match state.prepare_context_command(command, target) {
+						Ok(cmd) => Some(cmd),
+						Err(error) => {
+							state.interactions.error = Some(error);
+							state.status = error;
+							None
+						}
+					}
 				}
 				action => user_menu::prepare(action, state),
 			};
@@ -9234,6 +10591,8 @@ mod composer_tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(10),
 				guild: None,
@@ -9260,6 +10619,7 @@ mod composer_tests {
 			.insert(
 				model::Message {
 					poll: None,
+					tts: false,
 					sticker_items: vec![],
 					id: Id(20),
 					channel: Id(10),
@@ -9279,6 +10639,7 @@ mod composer_tests {
 					components: vec![],
 					application_id: None,
 					ephemeral: false,
+					loading: false,
 					flags: 0,
 					embeds: vec![],
 					attachments: vec![],
@@ -11294,6 +12655,8 @@ mod composer_tests {
 			state.channels.push(model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(11),
 				guild: None,
@@ -11370,6 +12733,8 @@ mod composer_tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				last_message: None,
 				id: Id(1),
@@ -11566,6 +12931,8 @@ mod composer_tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				last_message: None,
 				id: Id(1),
@@ -11970,6 +13337,8 @@ mod composer_tests {
 				channels: vec![model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					last_message: None,
 					id: Id(1),
@@ -12463,6 +13832,8 @@ mod composer_tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				last_message: None,
 				id: Id(1),

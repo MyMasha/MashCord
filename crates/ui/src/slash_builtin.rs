@@ -4,19 +4,58 @@ use model::Id;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Builtin {
+	Ban,
 	Gif,
+	Giphy,
+	Kick,
 	Me,
 	Msg,
+	Nick,
 	Shrug,
 	Spoiler,
 	Sticker,
 	Tableflip,
+	Tenor,
+	Thread,
+	Timeout,
+	Tts,
 	Unflip,
 }
 
 impl Builtin {
 	pub fn available(self, state: &State, channel: Id) -> bool {
-		state.can_compose(channel)
+		if !state.can_compose(channel) {
+			return false;
+		}
+		let guild = state.channel(channel).and_then(|c| c.guild);
+		match self {
+			Self::Gif
+			| Self::Giphy
+			| Self::Me
+			| Self::Msg
+			| Self::Shrug
+			| Self::Spoiler
+			| Self::Sticker
+			| Self::Tableflip
+			| Self::Tenor
+			| Self::Unflip => true,
+			Self::Tts => state.can_send_tts(channel),
+			Self::Thread => state.can_create_thread(channel),
+			Self::Nick => guild.is_some_and(|guild| {
+				state
+					.user
+					.as_ref()
+					.is_some_and(|own| state.can_edit_guild_nickname(guild, own.id))
+			}),
+			Self::Kick => {
+				guild.is_some_and(|g| state.guild_permission(g, model::permissions::KICK_MEMBERS))
+			}
+			Self::Ban => {
+				guild.is_some_and(|g| state.guild_permission(g, model::permissions::BAN_MEMBERS))
+			}
+			Self::Timeout => guild
+				.is_some_and(|g| state.guild_permission(g, model::permissions::MODERATE_MEMBERS)),
+		}
 	}
 }
 
@@ -29,10 +68,28 @@ pub(super) struct Descriptor {
 
 pub(super) const ALL: &[Descriptor] = &[
 	Descriptor {
+		command: Builtin::Ban,
+		name: "ban",
+		description: "Ban a server member.",
+		usage: "/ban @user [reason]",
+	},
+	Descriptor {
 		command: Builtin::Gif,
 		name: "gif",
 		description: "Search animated GIFs.",
 		usage: "/gif [search]",
+	},
+	Descriptor {
+		command: Builtin::Giphy,
+		name: "giphy",
+		description: "Search animated GIFs on GIPHY.",
+		usage: "/giphy [search]",
+	},
+	Descriptor {
+		command: Builtin::Kick,
+		name: "kick",
+		description: "Kick a server member.",
+		usage: "/kick @user [reason]",
 	},
 	Descriptor {
 		command: Builtin::Me,
@@ -45,6 +102,12 @@ pub(super) const ALL: &[Descriptor] = &[
 		name: "msg",
 		description: "Message a user.",
 		usage: "/msg @user [message]",
+	},
+	Descriptor {
+		command: Builtin::Nick,
+		name: "nick",
+		description: "Change your nickname on this server.",
+		usage: "/nick [nickname]",
 	},
 	Descriptor {
 		command: Builtin::Shrug,
@@ -71,6 +134,30 @@ pub(super) const ALL: &[Descriptor] = &[
 		usage: "/tableflip [text]",
 	},
 	Descriptor {
+		command: Builtin::Tenor,
+		name: "tenor",
+		description: "Search animated GIFs on Tenor.",
+		usage: "/tenor [search]",
+	},
+	Descriptor {
+		command: Builtin::Thread,
+		name: "thread",
+		description: "Create a new thread in this channel.",
+		usage: "/thread [name]",
+	},
+	Descriptor {
+		command: Builtin::Timeout,
+		name: "timeout",
+		description: "Time out a server member.",
+		usage: "/timeout @user <duration> [reason]",
+	},
+	Descriptor {
+		command: Builtin::Tts,
+		name: "tts",
+		description: "Send a text-to-speech message.",
+		usage: "/tts message",
+	},
+	Descriptor {
 		command: Builtin::Unflip,
 		name: "unflip",
 		description: "Put the table back.",
@@ -87,9 +174,21 @@ pub(super) struct Invocation<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Action<'a> {
 	Text(String),
+	Tts(String),
 	Gifs(&'a str),
 	Stickers(&'a str),
-	Message { recipient: &'a str, text: &'a str },
+	Message {
+		recipient: &'a str,
+		text: &'a str,
+	},
+	Nick(&'a str),
+	Thread(&'a str),
+	Moderate {
+		kind: crate::moderation::Kind,
+		target: &'a str,
+		choice: usize,
+		reason: &'a str,
+	},
 }
 
 /// Completion is only active for the leading command token, never inline text.
@@ -120,10 +219,12 @@ impl<'a> Invocation<'a> {
 		}
 		let text = self.arguments;
 		let content = match self.command {
-			Builtin::Gif | Builtin::Sticker if text.chars().count() > 64 => {
+			Builtin::Gif | Builtin::Tenor | Builtin::Giphy | Builtin::Sticker
+				if text.chars().count() > 64 =>
+			{
 				return Err("Use up to 64 characters in a GIF or sticker search.");
 			}
-			Builtin::Gif => return Ok(Action::Gifs(text)),
+			Builtin::Gif | Builtin::Tenor | Builtin::Giphy => return Ok(Action::Gifs(text)),
 			Builtin::Sticker => return Ok(Action::Stickers(text)),
 			Builtin::Msg => {
 				let (recipient, text) = split_word(text);
@@ -131,6 +232,70 @@ impl<'a> Invocation<'a> {
 					return Err("Choose a recipient: /msg @user [message]");
 				}
 				return Ok(Action::Message { recipient, text });
+			}
+			Builtin::Nick => {
+				let nick = text.trim();
+				if nick.chars().count() > 32 || nick.chars().any(char::is_control) {
+					return Err(
+						"Nicknames must be 32 characters or fewer with no control characters.",
+					);
+				}
+				return Ok(Action::Nick(nick));
+			}
+			Builtin::Thread => {
+				let name = text.trim();
+				if name.chars().count() > 100 || name.chars().any(char::is_control) {
+					return Err(
+						"Thread names must be 100 characters or fewer with no control characters.",
+					);
+				}
+				return Ok(Action::Thread(name));
+			}
+			Builtin::Kick => {
+				let (target, reason) = split_word(text);
+				if target.is_empty() {
+					return Err("Choose a member: /kick @user [reason]");
+				}
+				return Ok(Action::Moderate {
+					kind: crate::moderation::Kind::Kick,
+					target,
+					choice: 0,
+					reason: reason.trim(),
+				});
+			}
+			Builtin::Ban => {
+				let (target, reason) = split_word(text);
+				if target.is_empty() {
+					return Err("Choose a member: /ban @user [reason]");
+				}
+				return Ok(Action::Moderate {
+					kind: crate::moderation::Kind::Ban,
+					target,
+					choice: 0,
+					reason: reason.trim(),
+				});
+			}
+			Builtin::Timeout => {
+				let (target, rest) = split_word(text);
+				if target.is_empty() {
+					return Err("Choose a member and duration: /timeout @user <duration> [reason]");
+				}
+				let (duration, reason) = split_word(rest);
+				let Some(choice) = crate::moderation::parse_timeout_choice(duration) else {
+					return Err("Use a duration like 60s, 5m, 10m, 1h, 1d, 1w, or off.");
+				};
+				return Ok(Action::Moderate {
+					kind: crate::moderation::Kind::Timeout,
+					target,
+					choice,
+					reason: reason.trim(),
+				});
+			}
+			Builtin::Tts => {
+				if text.trim().is_empty() {
+					return Err("Add some text after /tts.");
+				}
+				return Ok(Action::Tts(text.to_owned()));
 			}
 			Builtin::Me | Builtin::Spoiler if text.trim().is_empty() => {
 				return Err("Add some text after the slash command.");
@@ -218,6 +383,35 @@ fn recipient(state: &State, channel: Id, query: &str) -> Result<Id, &'static str
 	found.ok_or("User not found. Use a known user's mention, ID, or exact username with /msg.")
 }
 
+fn guild_member_target(
+	state: &State,
+	channel: Id,
+	query: &str,
+) -> Result<model::User, &'static str> {
+	let token = query
+		.strip_prefix("<@")
+		.and_then(|text| text.strip_suffix('>'))
+		.map(|text| text.strip_prefix('!').unwrap_or(text))
+		.unwrap_or(query);
+	let id = token.parse::<u64>().ok().filter(|id| *id != 0).map(Id);
+	let name = query.strip_prefix('@').unwrap_or(query);
+	let known = crate::mentions::known_users(state, channel);
+	let mut found: Option<model::User> = None;
+	for user in known.iter() {
+		if user.webhook || state.user.as_ref().is_some_and(|owner| owner.id == user.id) {
+			continue;
+		}
+		let matches = id.map_or_else(|| user.name.eq_ignore_ascii_case(name), |id| id == user.id);
+		if matches {
+			if found.as_ref().is_some_and(|other| other.id != user.id) {
+				return Err("Several members match. Use a user mention or ID.");
+			}
+			found = Some(user.clone());
+		}
+	}
+	found.ok_or("Member not found in this channel. Use a user mention, ID, or exact name.")
+}
+
 impl crate::MessagingUi {
 	pub(super) fn handle_builtin_slash(
 		&mut self,
@@ -251,7 +445,8 @@ impl crate::MessagingUi {
 			return true;
 		}
 		match action {
-			Action::Text(content) => {
+			Action::Text(content) | Action::Tts(content) => {
+				let tts = matches!(invocation.command, Builtin::Tts);
 				let content = if self
 					.power_modules
 					.is_enabled(model::PowerModuleId::ClearUrls)
@@ -275,7 +470,12 @@ impl crate::MessagingUi {
 					.map(model::StagedAttachment::wire_filename)
 					.collect();
 				let names: Vec<_> = wire_names.iter().map(String::as_str).collect();
-				if let Some(command) = state.prepare_send_with_attachments(&names) {
+				let prepared = if tts {
+					state.prepare_send_tts_with_attachments(&names)
+				} else {
+					state.prepare_send_with_attachments(&names)
+				};
+				if let Some(command) = prepared {
 					self.stage_pending_upload(ctx, &command);
 					self.clear_draft(state, channel);
 					self.timeline.follow_latest(state);
@@ -290,6 +490,69 @@ impl crate::MessagingUi {
 			}
 			Action::Stickers(query) => {
 				self.emoji_picker.search_stickers(query);
+				self.clear_draft(state, channel);
+			}
+			Action::Nick(nick) => {
+				let Some(guild) = state.channel(channel).and_then(|c| c.guild) else {
+					state.status = "Server nicknames can only be changed inside a server.";
+					return true;
+				};
+				let Some(own_id) = state.user.as_ref().map(|u| u.id) else {
+					state.status = "Sign in before changing your nickname.";
+					return true;
+				};
+				let action = model::server_admin::Action::SetOwnNickname {
+					user: own_id,
+					nick: nick.to_owned(),
+				};
+				if let Some(command) = state.request_server_admin(guild, action) {
+					self.menu_role_change = true;
+					self.clear_draft(state, channel);
+					commands.push(command);
+					state.status = if nick.is_empty() {
+						"Clearing server nickname…"
+					} else {
+						"Updating server nickname…"
+					};
+				} else {
+					state.status = "Unable to change your nickname right now.";
+				}
+			}
+			Action::Thread(name) => {
+				state.clear_channel_action_result(channel);
+				self.thread_create.open(channel, None, name.to_owned());
+				self.clear_draft(state, channel);
+			}
+			Action::Moderate {
+				kind,
+				target,
+				choice,
+				reason,
+			} => {
+				let Some(guild) = state.channel(channel).and_then(|c| c.guild) else {
+					state.status = "Moderation commands are only available in servers.";
+					return true;
+				};
+				let user = match guild_member_target(state, channel, target) {
+					Ok(user) => user,
+					Err(error) => {
+						state.status = error;
+						return true;
+					}
+				};
+				let mut clean_reason = reason.to_owned();
+				crate::moderation::sanitize_ban_reason(&mut clean_reason);
+				let preview = kind.action(
+					user.id,
+					choice,
+					(!clean_reason.is_empty()).then(|| clean_reason.clone()),
+				);
+				if !state.server_admin_action_allowed(guild, &preview) {
+					state.status = "You don't have permission to moderate this member.";
+					return true;
+				}
+				self.moderation
+					.open_prefilled(guild, user, kind, choice, clean_reason, state);
 				self.clear_draft(state, channel);
 			}
 			Action::Message {
@@ -562,5 +825,108 @@ mod tests {
 		assert_eq!(state.drafts[&Id(991)], "new conversation");
 		assert!(!state.drafts.contains_key(&origin));
 		assert!(ui.slash_direct.is_none());
+	}
+
+	#[test]
+	fn extended_builtins_parse_gate_permissions_and_dispatch() {
+		assert_eq!(
+			parse("/tenor cats").unwrap().action(),
+			Ok(Action::Gifs("cats"))
+		);
+		assert_eq!(
+			parse("/giphy dogs").unwrap().action(),
+			Ok(Action::Gifs("dogs"))
+		);
+		assert_eq!(
+			parse("/tts hello world").unwrap().action(),
+			Ok(Action::Tts("hello world".into()))
+		);
+		assert!(parse("/tts   ").unwrap().action().is_err());
+		assert_eq!(
+			parse("/nick NewName").unwrap().action(),
+			Ok(Action::Nick("NewName"))
+		);
+		assert_eq!(parse("/nick").unwrap().action(), Ok(Action::Nick("")));
+		assert_eq!(
+			parse("/thread Release Notes").unwrap().action(),
+			Ok(Action::Thread("Release Notes"))
+		);
+		assert_eq!(
+			parse("/timeout <@77> 10m Spamming").unwrap().action(),
+			Ok(Action::Moderate {
+				kind: crate::moderation::Kind::Timeout,
+				target: "<@77>",
+				choice: 2,
+				reason: "Spamming",
+			})
+		);
+		assert!(parse("/timeout <@77> badunit").unwrap().action().is_err());
+		assert_eq!(
+			parse("/ban <@77> Raid").unwrap().action(),
+			Ok(Action::Moderate {
+				kind: crate::moderation::Kind::Ban,
+				target: "<@77>",
+				choice: 0,
+				reason: "Raid",
+			})
+		);
+		assert_eq!(
+			parse("/kick <@77>").unwrap().action(),
+			Ok(Action::Moderate {
+				kind: crate::moderation::Kind::Kick,
+				target: "<@77>",
+				choice: 0,
+				reason: "",
+			})
+		);
+
+		let (mut state, mika) = crate::moderation::tests::owned_server_with_member();
+		let origin = state.selected.unwrap();
+		let ctx = egui::Context::default();
+		let mut ui = crate::MessagingUi::default();
+		let mut commands = Vec::new();
+
+		// /tts sends with tts: true when permitted.
+		state.drafts.insert(origin, "/tts alert".into());
+		assert!(ui.handle_builtin_slash(&mut state, origin, &ctx, &mut commands));
+		assert!(matches!(
+			commands.as_slice(),
+			[Command::Send { content, tts: true, .. }] if content == "alert"
+		));
+		commands.clear();
+
+		// /nick dispatches SetOwnNickname to PATCH /guilds/{guild}/members/@me.
+		state.drafts.insert(origin, "/nick Captain".into());
+		assert!(ui.handle_builtin_slash(&mut state, origin, &ctx, &mut commands));
+		assert!(matches!(
+			commands.as_slice(),
+			[Command::ServerAdmin { action, .. }]
+			if matches!(action.as_ref(), model::server_admin::Action::SetOwnNickname { nick, .. } if nick == "Captain")
+		));
+		commands.clear();
+
+		// /tenor and /giphy open the GIF picker and clear the draft.
+		state.drafts.insert(origin, "/tenor kittens".into());
+		assert!(ui.handle_builtin_slash(&mut state, origin, &ctx, &mut commands));
+		assert!(!state.drafts.contains_key(&origin));
+		state.drafts.insert(origin, "/giphy puppies".into());
+		assert!(ui.handle_builtin_slash(&mut state, origin, &ctx, &mut commands));
+		assert!(!state.drafts.contains_key(&origin));
+
+		// /thread opens Create Thread dialog pre-filled.
+		state.drafts.insert(origin, "/thread Planning".into());
+		assert!(ui.handle_builtin_slash(&mut state, origin, &ctx, &mut commands));
+		assert!(!state.drafts.contains_key(&origin));
+
+		// /timeout opens Moderation confirmation dialog without sending immediately.
+		state
+			.drafts
+			.insert(origin, format!("/timeout <@{}> 5m Cool off", mika.id));
+		assert!(ui.handle_builtin_slash(&mut state, origin, &ctx, &mut commands));
+		assert!(!state.drafts.contains_key(&origin));
+		assert!(
+			commands.is_empty(),
+			"moderation commands require dialog confirmation"
+		);
 	}
 }

@@ -257,6 +257,10 @@ impl AudioUi {
 							state,
 							AudioState::Playing | AudioState::Paused | AudioState::Loading
 						);
+					let better_player = crate::power_modules::enabled(
+						ui.ctx(),
+						model::PowerModuleId::BetterAudioPlayer,
+					);
 					if voice {
 						if waveform(
 							ui,
@@ -266,6 +270,11 @@ impl AudioUi {
 							can_seek,
 							&colors,
 						) {
+							self.command = Some(AudioCommand::Seek(position));
+						}
+					} else if better_player {
+						let synth = synthetic_waveform(attachment);
+						if waveform(ui, &synth, &mut position, duration, can_seek, &colors) {
 							self.command = Some(AudioCommand::Seek(position));
 						}
 					} else {
@@ -290,10 +299,19 @@ impl AudioUi {
 					}
 				});
 				ui.horizontal(|ui| {
+					let better_player = crate::power_modules::enabled(
+						ui.ctx(),
+						model::PowerModuleId::BetterAudioPlayer,
+					);
 					let speed_enabled = crate::power_modules::enabled(
 						ui.ctx(),
 						model::PowerModuleId::MediaPlaybackSpeed,
-					);
+					) || better_player;
+					let can_seek = duration > 0.0
+						&& matches!(
+							state,
+							AudioState::Playing | AudioState::Paused | AudioState::Loading
+						);
 					if !speed_enabled
 						&& (self.playback_speed - 1.0).abs() > 0.005
 						&& self.command.is_none()
@@ -319,6 +337,25 @@ impl AudioUi {
 						.size(11.0)
 						.color(colors.muted),
 					);
+					if better_player && can_seek {
+						for (delta, label) in [(-5.0_f64, "-5s"), (5.0_f64, "+5s")] {
+							if ui
+								.add(
+									egui::Button::new(
+										egui::RichText::new(label).size(11.0).color(colors.text),
+									)
+									.fill(colors.base)
+									.stroke(egui::Stroke::new(1.0, colors.border))
+									.corner_radius(10)
+									.min_size(egui::vec2(30.0, 22.0)),
+								)
+								.clicked()
+							{
+								let target = (position + delta).clamp(0.0, duration);
+								self.command = Some(AudioCommand::Seek(target));
+							}
+						}
+					}
 					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
 						ui.spacing_mut().item_spacing.x = 6.0;
 						if !voice {
@@ -521,6 +558,26 @@ fn waveform(
 	});
 	response.on_hover_text(crate::i18n::translate("audio-waveform-seek-voice-message"));
 	seek && *position != before
+}
+
+fn synthetic_waveform(attachment: &Attachment) -> Vec<u8> {
+	if !attachment.waveform.is_empty() {
+		return attachment.waveform.clone();
+	}
+	let mut state = attachment.id.0 ^ (attachment.size.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+	for byte in attachment.filename.bytes() {
+		state = state.rotate_left(7) ^ u64::from(byte).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+	}
+	(0..48)
+		.map(|i| {
+			state = state
+				.wrapping_mul(6_364_136_223_846_793_005)
+				.wrapping_add(1_442_695_040_888_963_407 ^ i as u64);
+			let envelope = (std::f32::consts::PI * (i as f32 + 1.0) / 49.0).sin();
+			let raw = ((state >> 56) as u8).clamp(42, 245);
+			((f32::from(raw) * (0.45 + 0.55 * envelope)).round() as u8).clamp(28, 250)
+		})
+		.collect()
 }
 
 fn timestamp(seconds: f64) -> String {

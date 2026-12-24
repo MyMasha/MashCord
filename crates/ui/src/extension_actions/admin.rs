@@ -37,8 +37,7 @@ fn edit(value: ChannelEditInput) -> Result<Edit, String> {
 			.into_iter()
 			.map(overwrite)
 			.collect::<Result<_, _>>()?,
-		forum: None,
-		voice: None,
+		..Edit::default()
 	})
 }
 
@@ -112,6 +111,7 @@ fn settings_edit(value: ServerSettingsPatch) -> Result<server_settings::Edit, St
 		afk_timeout: value.afk_timeout,
 		verification_level: None,
 		explicit_content_filter: None,
+		..server_settings::Edit::default()
 	})
 }
 
@@ -200,10 +200,19 @@ impl MessagingUi {
 				let kind = match kind.as_str() {
 					"text" => CreateKind::Text,
 					"voice" => CreateKind::Voice,
+					"stage" => CreateKind::Stage,
 					"forum" => CreateKind::Forum,
+					"media" => CreateKind::Media,
 					_ => return Err("Invalid channel kind".into()),
 				};
-				state.request_channel_action(channel, Action::Create { name, kind })
+				state.request_channel_action(
+					channel,
+					Action::Create {
+						name,
+						kind,
+						overwrites: None,
+					},
+				)
 			}
 			AppAction::CreateCategory { guild_id, name } => {
 				let guild = id(&guild_id)?;
@@ -344,6 +353,7 @@ impl MessagingUi {
 				id(&guild_id)?,
 				server_admin::Action::Kick {
 					user: id(&user_id)?,
+					reason: None,
 				},
 			),
 			AppAction::PruneMembers {
@@ -440,7 +450,7 @@ mod tests {
 			kind: "forum".into(),
 		});
 		assert!(
-			matches!(command, Command::ChannelAction { guild: Id(10), action: Action::Create { name, kind: CreateKind::Forum }, .. } if name == "sdk-room")
+			matches!(command, Command::ChannelAction { guild: Id(10), action: Action::Create { name, kind: CreateKind::Forum, .. }, .. } if name == "sdk-room")
 		);
 
 		let (_, command) = apply(AppAction::CreateServerInvite {
@@ -509,7 +519,8 @@ mod tests {
 			Command::UserAction {
 				action: client_core::user_actions::Action::Mute {
 					channel: Id(29),
-					muted: true
+					muted: true,
+					duration: None,
 				},
 				..
 			}

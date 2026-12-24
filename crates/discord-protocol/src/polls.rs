@@ -93,3 +93,61 @@ pub struct Vote {
 	pub user_id: model::Id,
 	pub answer_id: u32,
 }
+
+/// Bounded response for `GET /channels/{c}/polls/{m}/answers/{a}`.
+pub const MAX_VOTERS_WIRE: usize = 512 * 1024;
+
+#[derive(Deserialize)]
+struct VotersWire {
+	users: Vec<crate::UserDto>,
+}
+
+/// Decodes a bounded page of voters for one poll answer.
+pub fn decode_voters(bytes: &[u8]) -> Result<Vec<model::User>, crate::DecodeError> {
+	if bytes.len() > MAX_VOTERS_WIRE {
+		return Err(crate::DecodeError);
+	}
+	let wire: VotersWire = crate::decode(bytes)?;
+	if wire.users.len() > model::polls::MAX_VOTERS_PAGE {
+		return Err(crate::DecodeError);
+	}
+	let mut users = Vec::with_capacity(wire.users.len());
+	for dto in wire.users {
+		let user = dto.into_model();
+		if user.id.0 == 0 {
+			return Err(crate::DecodeError);
+		}
+		if !users
+			.iter()
+			.any(|existing: &model::User| existing.id == user.id)
+		{
+			users.push(user);
+		}
+	}
+	Ok(users)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use model::Id;
+
+	#[test]
+	fn decode_voters_bounds_and_deduplicates_users() {
+		let wire = br#"{"users":[
+			{"id":"11","username":"alice","global_name":"Alice"},
+			{"id":"22","username":"bob"},
+			{"id":"11","username":"alice","global_name":"Alice"}
+		]}"#;
+		let users = decode_voters(wire).unwrap();
+		assert_eq!(users.len(), 2);
+		assert_eq!(users[0].id, Id(11));
+		assert_eq!(users[1].id, Id(22));
+		assert!(decode_voters(br#"{"users":[{"id":"0","username":"bad"}]}"#).is_err());
+		let too_many: Vec<_> = (1..=model::polls::MAX_VOTERS_PAGE + 1)
+			.map(|id| serde_json::json!({"id": id.to_string(), "username": "u"}))
+			.collect();
+		let payload = serde_json::to_vec(&serde_json::json!({"users": too_many})).unwrap();
+		assert!(decode_voters(&payload).is_err());
+	}
+}

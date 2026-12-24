@@ -61,8 +61,12 @@ pub struct ForumUi {
 	/// `match_all`.
 	tags: Vec<Id>,
 	match_all: bool,
+	search_archived: Option<bool>,
+	search_requested: Option<(Option<bool>, bool)>,
+	show_guidelines: bool,
 	draft: Option<Draft>,
 	emoji: crate::emoji::picker::Picker,
+	mentions: crate::mentions::Menu,
 	/// A field whose context menu asked to paste from the system clipboard.
 	pub(crate) paste: Option<egui::Id>,
 	list_cache: Option<ForumListCache>,
@@ -126,7 +130,11 @@ impl ForumUi {
 			self.forum = Some(forum);
 			self.query.clear();
 			self.tags.clear();
+			self.search_archived = None;
+			self.search_requested = None;
+			self.show_guidelines = false;
 			self.list_cache = None;
+			state.clear_forum_search();
 			// Each forum opens the way its moderators set it up; members may change it.
 			let defaults = state.forum_defaults(forum).cloned().unwrap_or_default();
 			self.sort = defaults.sort;
@@ -177,6 +185,61 @@ impl ForumUi {
 					.show(ui, |ui| {
 						ui.set_width(ui.available_width());
 						ui.spacing_mut().item_spacing.y = 12.0;
+						let guidelines = state
+							.channel(forum)
+							.and_then(|c| c.topic.as_deref())
+							.filter(|t| !t.trim().is_empty())
+							.map(str::to_owned);
+						if let Some(text) = &guidelines {
+							egui::Frame::new()
+								.fill(colors.raised)
+								.stroke(egui::Stroke::new(1.0, colors.border))
+								.corner_radius(8)
+								.inner_margin(egui::Margin::symmetric(12, 8))
+								.show(ui, |ui| {
+									ui.set_width(ui.available_width());
+									ui.horizontal(|ui| {
+										ui.spacing_mut().item_spacing.x = 8.0;
+										icons::inline(
+											ui,
+											icons::Icon::FileText,
+											16.0,
+											colors.muted,
+										);
+										ui.label(
+											design::semibold(
+												ui,
+												crate::i18n::translate("forum-guidelines-title"),
+												13.0,
+											)
+											.color(colors.text_strong),
+										);
+										ui.add(
+											egui::Label::new(
+												RichText::new(text.replace('\n', " "))
+													.size(12.5)
+													.color(colors.muted),
+											)
+											.truncate(),
+										);
+										ui.with_layout(
+											egui::Layout::right_to_left(egui::Align::Center),
+											|ui| {
+												if design::secondary_button(
+													ui,
+													&crate::i18n::translate(
+														"forum-guidelines-view",
+													),
+												)
+												.clicked()
+												{
+													self.show_guidelines = true;
+												}
+											},
+										);
+									});
+								});
+						}
 						self.toolbar(ui, state, forum);
 						if self.draft.is_some() {
 							self.composer(ui, state, forum, commands, staged, images);
@@ -185,7 +248,41 @@ impl ForumUi {
 							ui.spacing_mut().item_spacing.x = 8.0;
 							self.sort_menu(ui);
 							self.tag_filter(ui, state, forum, images);
+							if !self.query.trim().is_empty() {
+								for (val, key) in [
+									(None, "forum-search-all"),
+									(Some(false), "forum-search-active"),
+									(Some(true), "forum-search-archived"),
+								] {
+									if ui
+										.selectable_label(
+											self.search_archived == val,
+											crate::i18n::translate(key),
+										)
+										.clicked()
+									{
+										self.search_archived = val;
+										self.search_requested = Some((val, false));
+									}
+								}
+								if ui
+									.button(crate::i18n::translate("forum-search-clear"))
+									.clicked()
+								{
+									self.query.clear();
+									state.clear_forum_search();
+								}
+							}
 						});
+						if state.forum_search_state().parent == Some(forum)
+							&& state.forum_search_state().loading
+						{
+							ui.label(
+								RichText::new(crate::i18n::translate("forum-search-loading"))
+									.size(12.0)
+									.color(colors.muted),
+							);
+						}
 						// Only tags the forum still offers filter; a removed one matches nothing.
 						let offered = state.forum_tags(forum);
 						self.tags
@@ -341,10 +438,85 @@ impl ForumUi {
 								open = Some(Open::Archived(post.id));
 							}
 						}
+						let search_state = state.forum_search_state();
+						let server_hits: Vec<Channel> =
+							if search_state.parent == Some(forum) && !query_trimmed.is_empty() {
+								search_state
+									.threads
+									.iter()
+									.filter(|t| {
+										!active.iter().any(|a| a.id == t.id)
+											&& !archived.iter().any(|a| a.id == t.id)
+									})
+									.cloned()
+									.collect()
+							} else {
+								Vec::new()
+							};
+						let server_refs: Vec<&Channel> = server_hits.iter().collect();
+						let server_responses =
+							posts_view(ui, state, images, (&server_refs, false), self.layout, now);
+						for (post, response) in server_refs.iter().zip(server_responses) {
+							menu.context(&response, state, post, view);
+							if response.clicked() {
+								open = Some(Open::Active(post.id));
+							}
+						}
+						if search_state.parent == Some(forum)
+							&& !query_trimmed.is_empty()
+							&& search_state.more && !search_state.loading
+							&& ui.button("Load More Search Results").clicked()
+						{
+							self.search_requested = Some((self.search_archived, true));
+						}
 						ui.add_space(4.0);
 						archive_request = archive_footer(ui, state, forum, archive);
 					});
 			});
+		if self.show_guidelines
+			&& let Some(text) = state
+				.channel(forum)
+				.and_then(|c| c.topic.as_deref())
+				.map(str::to_owned)
+		{
+			let mut close = false;
+			let response = crate::dialog::Dialog::new(
+				"forum-guidelines-modal",
+				crate::i18n::translate("forum-guidelines-title"),
+			)
+			.width(520.0)
+			.show(ui.ctx(), |d| {
+				d.scroll(180.0, |ui| {
+					ui.add(
+						egui::Label::new(
+							RichText::new(&text)
+								.size(14.0)
+								.color(design::palette(ui).text),
+						)
+						.wrap(),
+					);
+				});
+				d.footer(|ui| {
+					close = crate::dialog::action(
+						ui,
+						"forum-guidelines-close",
+						crate::dialog::Action::Primary,
+					)
+					.clicked();
+				});
+			});
+			if close || response.close {
+				self.show_guidelines = false;
+			}
+		}
+		if let Some((archived_filter, more)) = self.search_requested.take() {
+			let q = self.query.trim().to_owned();
+			if !q.is_empty()
+				&& let Some(command) = state.search_forum_threads(forum, &q, archived_filter, more)
+			{
+				commands.push(command);
+			}
+		}
 		if open.is_none()
 			&& let Some(command) = state.request_post_summaries(summary_requests)
 		{
@@ -430,6 +602,13 @@ impl ForumUi {
 							let input = input.accessible_name(crate::i18n::translate(
 								"forum-toolbar-search-or-create-a-post",
 							));
+							if input.changed() {
+								if self.query.trim().is_empty() {
+									self.search_requested = None;
+								} else {
+									self.search_requested = Some((self.search_archived, false));
+								}
+							}
 							if input.lost_focus()
 								&& ui.input(|i| i.key_pressed(egui::Key::Enter))
 								&& !self.query.trim().is_empty()
@@ -677,9 +856,28 @@ impl ForumUi {
 		let posting = state.posting.pending.is_some() || staged.busy;
 		let error = state.posting.error;
 		let emoji = &mut self.emoji;
+		let mentions = &mut self.mentions;
 		let paste = &mut self.paste;
 		let Some(draft) = self.draft.as_mut() else {
 			return;
+		};
+		let mention_users = crate::mentions::known_users(state, forum);
+		let body_cursor = egui::text_edit::TextEditState::load(ui.ctx(), body_id())
+			.and_then(|s| s.cursor.char_range())
+			.filter(|r| r.is_empty())
+			.map(|r| r.primary.index.0);
+		let body_focused = ui.ctx().memory(|m| m.has_focus(body_id()));
+		mentions.refresh(
+			state,
+			forum,
+			&draft.body,
+			body_cursor.filter(|_| body_focused),
+			&mention_users,
+		);
+		let mention_pick = if body_focused {
+			mentions.keys(ui.ctx())
+		} else {
+			None
 		};
 		let mut submit = false;
 		let mut cancel = false;
@@ -777,9 +975,27 @@ impl ForumUi {
 								) {
 									*paste = Some(body_id());
 								}
+								let body_rect = body.rect;
 								body.accessible_name(crate::i18n::translate(
 									"forum-composer-enter-a-message",
 								));
+								if let Some(pick) = mention_pick
+									.or_else(|| mentions.show(ui, body_rect, images, state.demo))
+									&& let Some(next) = crate::mentions::insert(
+										&mut draft.body,
+										pick,
+										false,
+										MAX_CONTENT,
+									) && let Some(mut edit_state) =
+									egui::text_edit::TextEditState::load(ui.ctx(), body_id())
+								{
+									edit_state.cursor.set_char_range(Some(
+										egui::text::CCursorRange::one(egui::text::CCursor::new(
+											next,
+										)),
+									));
+									edit_state.store(ui.ctx(), body_id());
+								}
 								post_tags(ui, state, forum, &mut draft.tags, images);
 							});
 							// Discord parks the image control beside the fields, not under them.
@@ -808,17 +1024,33 @@ impl ForumUi {
 						ui.set_width(ui.available_width());
 						ui.horizontal(|ui| {
 							ui.spacing_mut().item_spacing.x = 8.0;
-							let mut inserted = None;
-							emoji.unicode_button_with(ui, &mut inserted, false);
-							if let Some(text) = inserted {
-								// This composer tracks no caret, so a pick lands at the end.
-								crate::emoji::picker::insert(
-									&mut draft.body,
-									&text,
-									None,
-									MAX_CONTENT,
-									false,
-								);
+							match emoji.show(ui, state, forum, images, commands) {
+								Some(crate::emoji::picker::Pick::Insert(text)) => {
+									crate::emoji::picker::insert(
+										&mut draft.body,
+										&text,
+										None,
+										MAX_CONTENT,
+										false,
+									);
+								}
+								Some(crate::emoji::picker::Pick::Send(url)) => {
+									let sep = if draft.body.is_empty()
+										|| draft.body.ends_with(char::is_whitespace)
+									{
+										""
+									} else {
+										" "
+									};
+									crate::emoji::picker::insert(
+										&mut draft.body,
+										&format!("{sep}{url}"),
+										None,
+										MAX_CONTENT,
+										false,
+									);
+								}
+								_ => {}
 							}
 							ui.with_layout(
 								egui::Layout::right_to_left(egui::Align::Center),
@@ -2388,6 +2620,8 @@ mod tests {
 				Ok(Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: Id(1_548_000_000_000_000_000),
 					guild: Some(Id(10)),
@@ -2498,6 +2732,8 @@ mod tests {
 					threads: vec![Channel {
 						user_limit: None,
 						slowmode: 0,
+						topic: None,
+						owner_id: None,
 						nsfw: false,
 						id: Id(1_549_000_000_000_000_000),
 						guild: Some(Id(10)),

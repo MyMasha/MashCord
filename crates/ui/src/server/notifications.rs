@@ -25,6 +25,8 @@ pub(crate) struct Editor {
 	edits: NotificationOptions,
 	mute_duration: Option<u32>,
 	submitted: bool,
+	added_overrides: Vec<Id>,
+	override_search: String,
 }
 impl Editor {
 	pub fn show(
@@ -53,13 +55,14 @@ impl Editor {
 		)
 		.subtitle(name)
 		.icon(icons::Icon::Bell)
-		.width(440.0)
+		.width(500.0)
 		.show(ctx, |d| {
-			let max_height = (d.available_height() - 220.0).max(100.0);
+			let max_height = (d.available_height() - 220.0).max(160.0);
 			d.content(|ui| {
 				egui::ScrollArea::vertical()
 					.max_height(max_height)
 					.show(ui, |ui| {
+						let colors = design::palette(ui);
 						ui.add_enabled_ui(available && !pending, |ui| {
 							let level = self.edits.level.or(current.level);
 							let default = match state
@@ -151,14 +154,300 @@ impl Editor {
 									current.suppress_roles,
 									&mut self.edits.suppress_roles,
 								),
+								(
+									"server-notifications-mute-events",
+									current.mute_scheduled_events,
+									&mut self.edits.mute_scheduled_events,
+								),
 							] {
 								let mut value = edit.or(original).unwrap_or(false);
 								if design::switch(ui, label, None, &mut value).changed() {
 									*edit = Some(value);
 								}
 							}
+							let highlights = self
+								.edits
+								.notify_highlights
+								.or(current.notify_highlights)
+								.unwrap_or(0);
+							design::row(
+								ui,
+								"server-notifications-highlights",
+								Some("server-notifications-highlights-help"),
+								|ui| {
+									let selected_label = match highlights {
+										1 => "server-notifications-highlights-suppress",
+										2 => "server-notifications-highlights-enabled",
+										_ => "server-notifications-highlights-default",
+									};
+									design::Select::from_id_salt("server-notify-highlights")
+										.width(196.0)
+										.selected_text(translate(selected_label))
+										.show_ui(ui, |ui| {
+											for (val, key) in [
+												(0u8, "server-notifications-highlights-default"),
+												(1u8, "server-notifications-highlights-suppress"),
+												(2u8, "server-notifications-highlights-enabled"),
+											] {
+												if ui
+													.selectable_label(
+														highlights == val,
+														translate(key),
+													)
+													.clicked()
+												{
+													self.edits.notify_highlights = Some(val);
+												}
+											}
+										});
+								},
+							);
+							let mut mobile_push = self
+								.edits
+								.mobile_push
+								.or(current.mobile_push)
+								.unwrap_or(true);
+							if design::switch(
+								ui,
+								"server-notifications-mobile-push",
+								Some("server-notifications-mobile-push-help"),
+								&mut mobile_push,
+							)
+							.changed()
+							{
+								self.edits.mobile_push = Some(mobile_push);
+							}
 						});
+						design::card_divider(ui);
+						ui.add_space(4.0);
+						ui.label(design::eyebrow(
+							ui,
+							translate("server-notifications-channel-overrides-title"),
+							colors.muted,
+						));
 						dialog::hint(ui, "server-notifications-overrides");
+						let channel_busy = state.channel_action_pending();
+						let channel_writable =
+							(state.demo || state.gateway_connected) && !channel_busy;
+						let mut guild_channels: Vec<(Id, u8, String)> = state
+							.channels
+							.iter()
+							.filter(|c| {
+								c.guild == Some(guild)
+									&& matches!(c.kind, 0 | 2 | 4 | 5 | 13 | 15 | 16)
+									&& state.can_view(c.id)
+							})
+							.map(|c| (c.id, c.kind, c.name.clone()))
+							.collect();
+						guild_channels.sort_by_key(|a| a.2.to_lowercase());
+						let mut override_ids: Vec<Id> = guild_channels
+							.iter()
+							.filter(|(id, _, _)| {
+								state.guild_channel_muted(*id) == Some(true)
+									|| matches!(state.channel_notification_level(*id), Some(0..=2))
+							})
+							.map(|(id, _, _)| *id)
+							.collect();
+						self.added_overrides
+							.retain(|id| guild_channels.iter().any(|(cid, _, _)| cid == id));
+						for &id in &self.added_overrides {
+							if !override_ids.contains(&id) {
+								override_ids.push(id);
+							}
+						}
+						ui.add_enabled_ui(channel_writable, |ui| {
+							let add_btn = ui.button(translate("server-notifications-add-override"));
+							egui::Popup::menu(&add_btn)
+								.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+								.show(|ui| {
+									ui.set_width(240.0);
+									ui.add(
+										egui::TextEdit::singleline(&mut self.override_search)
+											.align(egui::Align2::LEFT_CENTER)
+											.hint_text(translate(
+												"server-notifications-search-channels",
+											))
+											.char_limit(64)
+											.desired_width(f32::INFINITY),
+									);
+									let q = self.override_search.trim().to_lowercase();
+									egui::ScrollArea::vertical()
+										.max_height(200.0)
+										.show(ui, |ui| {
+											for (cid, kind, cname) in &guild_channels {
+												if override_ids.contains(cid) {
+													continue;
+												}
+												if !q.is_empty()
+													&& !cname.to_lowercase().contains(&q)
+												{
+													continue;
+												}
+												let icon = if *kind == 4 {
+													icons::Icon::Folder
+												} else {
+													icons::channel(*kind)
+												};
+												if ui
+													.selectable_label(
+														false,
+														(
+															icons::atom(icon, 14.0, colors.muted),
+															cname.as_str(),
+														),
+													)
+													.clicked()
+												{
+													self.added_overrides.push(*cid);
+													self.override_search.clear();
+													ui.close();
+												}
+											}
+										});
+								});
+						});
+						if !override_ids.is_empty() {
+							ui.add_space(6.0);
+							let mut pending_channel_action: Option<(
+								Id,
+								client_core::channel_actions::Action,
+							)> = None;
+							let mut remove_local: Option<Id> = None;
+							design::card(ui, |ui| {
+								for (index, cid) in override_ids.iter().enumerate() {
+									let Some((_, kind, cname)) =
+										guild_channels.iter().find(|(id, _, _)| id == cid)
+									else {
+										continue;
+									};
+									if index > 0 {
+										design::card_divider(ui);
+									}
+									let ch_muted = state.guild_channel_muted(*cid).unwrap_or(false);
+									let ch_level =
+										state.channel_notification_level(*cid).unwrap_or(3);
+									ui.push_id(("notif-override", *cid), |ui| {
+										ui.add_enabled_ui(channel_writable, |ui| {
+											ui.horizontal(|ui| {
+												let icon = if *kind == 4 {
+													icons::Icon::Folder
+												} else {
+													icons::channel(*kind)
+												};
+												icons::inline(ui, icon, 14.0, colors.muted);
+												ui.add(
+													egui::Label::new(
+														design::medium(ui, cname, 13.0)
+															.color(colors.text_strong),
+													)
+													.truncate(),
+												);
+												ui.with_layout(
+													egui::Layout::right_to_left(
+														egui::Align::Center,
+													),
+													|ui| {
+														if icons::button(
+															ui,
+															icons::Icon::Close,
+															24.0,
+															"server-notifications-remove-override",
+														)
+														.clicked()
+														{
+															remove_local = Some(*cid);
+															if ch_muted {
+																pending_channel_action = Some((
+																	*cid,
+																	client_core::channel_actions::Action::Mute(
+																		client_core::channel_actions::Mute::Unmute,
+																	),
+																));
+															} else if ch_level != 3 {
+																pending_channel_action = Some((
+																	*cid,
+																	client_core::channel_actions::Action::Notifications(3),
+																));
+															}
+														}
+														let mut muted_flag = ch_muted;
+														if ui
+															.checkbox(
+																&mut muted_flag,
+																translate(
+																	"server-notifications-override-mute",
+																),
+															)
+															.changed()
+														{
+															let mute = if muted_flag {
+																client_core::channel_actions::Mute::Forever
+															} else {
+																client_core::channel_actions::Mute::Unmute
+															};
+															pending_channel_action = Some((
+																*cid,
+																client_core::channel_actions::Action::Mute(mute),
+															));
+														}
+														let level_key = match ch_level {
+															0 => "server-notifications-all",
+															1 => "server-notifications-mentions",
+															2 => "server-notifications-nothing",
+															_ => "server-notifications-default",
+														};
+														design::Select::from_id_salt((
+															"override-level",
+															*cid,
+														))
+														.width(134.0)
+														.selected_text(translate(level_key))
+														.show_ui(ui, |ui| {
+															for (val, key) in [
+																(
+																	3u8,
+																	"server-notifications-default",
+																),
+																(0u8, "server-notifications-all"),
+																(
+																	1u8,
+																	"server-notifications-mentions",
+																),
+																(
+																	2u8,
+																	"server-notifications-nothing",
+																),
+															] {
+																if ui
+																	.selectable_label(
+																		ch_level == val,
+																		translate(key),
+																	)
+																	.clicked() && ch_level != val
+																{
+																	pending_channel_action = Some((
+																		*cid,
+																		client_core::channel_actions::Action::Notifications(val),
+																	));
+																}
+															}
+														});
+													},
+												);
+											});
+										});
+									});
+								}
+							});
+							if let Some(id) = remove_local {
+								self.added_overrides.retain(|existing| *existing != id);
+							}
+							if let Some((cid, action)) = pending_channel_action
+								&& let Some(command) = state.request_channel_action(cid, action)
+							{
+								commands.push(command);
+							}
+						}
 						if current.level.is_none() || current.muted.is_none() {
 							dialog::notice(
 								ui,

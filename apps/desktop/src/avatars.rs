@@ -93,6 +93,7 @@ fn decode_edge(key: &str) -> u32 {
 		|| key.starts_with("gif:")
 		|| key.starts_with("spotify-")
 		|| key.starts_with("banner-")
+		|| key.starts_with("splash-")
 		|| key.starts_with("member-banner-")
 	{
 		ui::EMBED_EDGE
@@ -735,7 +736,7 @@ fn cdn_url(key: &str) -> Option<String> {
 		let id: Id = id.parse().ok()?;
 		return Some(format!(
 			"{}/applications/{id}/rpc",
-			discord_api::api_v10_base()
+			discord_api::api_v9_base()
 		));
 	}
 	if let Some(value) = key.strip_prefix("activity-") {
@@ -762,6 +763,12 @@ fn cdn_url(key: &str) -> Option<String> {
 		let ext = if hash.starts_with("a_") { "gif" } else { "png" };
 		return Some(format!(
 			"https://cdn.discordapp.com/banners/{id}/{hash}.{ext}?size=512"
+		));
+	}
+	if let Some(value) = key.strip_prefix("splash-") {
+		let (id, hash) = parse_id_hash(value)?;
+		return Some(format!(
+			"https://cdn.discordapp.com/splashes/{id}/{hash}.png?size=512"
 		));
 	}
 	if let Some(value) = key.strip_prefix("member-banner-") {
@@ -2920,7 +2927,7 @@ mod tests {
 			);
 			assert_eq!(
 				super::cdn_url("app-icon-7").as_deref(),
-				Some("https://discord.com/api/v10/applications/7/rpc")
+				Some("https://discord.com/api/v9/applications/7/rpc")
 			);
 			for key in [
 				"activity-0-8",

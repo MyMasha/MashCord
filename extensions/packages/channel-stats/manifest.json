@@ -1,0 +1,27 @@
+{
+  "api_version": 1,
+  "id": "channel-stats",
+  "name": "Channel Stats",
+  "version": "1.0.0",
+  "author": "MashCord contributors",
+  "license": "MIT OR Apache-2.0",
+  "source": "https://github.com/MyMasha/MashCord/tree/main/extensions/packages/channel-stats",
+  "kind": "plugin",
+  "capabilities": [
+    "app_context",
+    "timeline",
+    "clipboard_write"
+  ],
+  "actions": [
+    {
+      "id": "open",
+      "label": "Show channel stats",
+      "surface": "panel"
+    },
+    {
+      "id": "copy-stats",
+      "label": "Copy stats summary",
+      "surface": "panel"
+    }
+  ]
+}

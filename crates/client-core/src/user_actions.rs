@@ -85,6 +85,8 @@ pub enum Action {
 	Mute {
 		channel: Id,
 		muted: bool,
+		/// Optional timed mute window in seconds (`None` = indefinite when `muted == true`).
+		duration: Option<u32>,
 	},
 	MessageRequest {
 		channel: Id,
@@ -117,9 +119,16 @@ impl Action {
 			Self::Block { blocked: false, .. } => "User unblocked",
 			Self::Ignore { ignored: true, .. } => "User ignored",
 			Self::Ignore { ignored: false, .. } => "User unignored",
-			Self::Mute { muted: true, .. } => {
-				"Conversation notifications muted until you turn them back on"
-			}
+			Self::Mute {
+				muted: true,
+				duration: Some(_),
+				..
+			} => "Conversation notifications muted",
+			Self::Mute {
+				muted: true,
+				duration: None,
+				..
+			} => "Conversation notifications muted until you turn them back on",
 			Self::Mute { muted: false, .. } => "Conversation notifications unmuted",
 			Self::MessageRequest { accept: true, .. } => "Message request accepted",
 			Self::MessageRequest { accept: false, .. } => "Message request ignored",
@@ -675,6 +684,28 @@ impl State {
 			&& self.friend_requests_known()
 			&& self.user_blocked(user) == Some(false)
 	}
+	/// Cancels one outgoing pending friend request (`DELETE /users/@me/relationships/{user}`).
+	pub fn cancel_friend_request(&mut self, user: Id) -> Option<Command> {
+		let (_, _, incoming) = self.user_actions.requests.get(&user)?;
+		if *incoming {
+			return None;
+		}
+		self.resolve_friend_request(user, false)
+	}
+	/// True when an outgoing pending friend request to `user` exists.
+	pub fn outgoing_friend_request(&self, user: Id) -> bool {
+		self.user_actions
+			.requests
+			.get(&user)
+			.is_some_and(|(_, _, incoming)| !*incoming)
+	}
+	/// True when an incoming pending friend request from `user` exists.
+	pub fn incoming_friend_request(&self, user: Id) -> bool {
+		self.user_actions
+			.requests
+			.get(&user)
+			.is_some_and(|(_, _, incoming)| *incoming)
+	}
 	/// Accepts or declines one incoming friend request.
 	pub fn resolve_friend_request(&mut self, user: Id, accept: bool) -> Option<Command> {
 		let (_, _, incoming) = self.user_actions.requests.get(&user)?;
@@ -940,6 +971,7 @@ impl State {
 				Action::Mute {
 					channel: target,
 					muted,
+					..
 				},
 				_,
 				false,
@@ -1121,10 +1153,28 @@ impl State {
 		self.request_user_action(Action::Ignore { user, ignored })
 	}
 	pub fn set_dm_muted(&mut self, channel: Id, muted: bool) -> Option<Command> {
+		self.set_dm_muted_for(channel, muted, None)
+	}
+	/// Mutes or unmutes a DM / Group DM, optionally for a bounded window in seconds (`1..=86_400`).
+	pub fn set_dm_muted_for(
+		&mut self,
+		channel: Id,
+		muted: bool,
+		duration: Option<u32>,
+	) -> Option<Command> {
 		if !self.is_one_to_one_dm(channel) && !self.is_group_dm(channel) {
 			return None;
 		}
-		self.request_user_action(Action::Mute { channel, muted })
+		if let Some(secs) = duration
+			&& (!muted || !(1..=86_400).contains(&secs))
+		{
+			return None;
+		}
+		self.request_user_action(Action::Mute {
+			channel,
+			muted,
+			duration,
+		})
 	}
 	fn is_one_to_one_dm(&self, channel: Id) -> bool {
 		self.channel(channel)
@@ -1601,6 +1651,33 @@ impl State {
 						.map(|(u, n, _)| (u.clone(), n.clone()))
 				});
 				if !friend {
+					let self_initiated = matches!(
+						&self.user_actions.pending,
+						Some((
+							Action::ProfileFriend {
+								user: target,
+								friend: false,
+							} | Action::Block {
+								user: target,
+								blocked: true,
+							},
+							_,
+							_,
+						)) if *target == user
+					);
+					let removed = self
+						.user_actions
+						.friends
+						.get(&user)
+						.map(|(record, handle)| {
+							let display = self.user_display_name(record);
+							let name = if !display.is_empty() {
+								display.to_owned()
+							} else {
+								handle.clone()
+							};
+							(name, record.avatar_key())
+						});
 					if let Some((Action::Nickname { user: target, .. }, _, observed)) =
 						&mut self.user_actions.pending
 						&& *target == user
@@ -1610,6 +1687,18 @@ impl State {
 					self.user_actions.remove_friend_entry(&user);
 					self.user_actions.nicknames.remove(&user);
 					self.user_actions.friends_since.remove(&user);
+					if !self_initiated
+						&& self.local_notifications.relationship_notifier
+						&& let Some((name, avatar_key)) = removed
+					{
+						self.push_local_alert(
+							crate::notifications::LocalAlertKind::FriendRemoved,
+							None,
+							"Friend removed",
+							&format!("{name} is no longer on your friends list"),
+							avatar_key,
+						);
+					}
 				} else if let Some((record, name)) = profile {
 					if user != record.id || !valid_friend(&record, &name) {
 						return Err("Invalid friend update");
@@ -1888,7 +1977,11 @@ impl State {
 								profile,
 							})?;
 						}
-						Action::Mute { channel, muted } => self.confirm_dm_muted(channel, muted)?,
+						Action::Mute {
+							channel,
+							muted,
+							duration,
+						} => self.confirm_dm_muted(channel, muted, duration)?,
 						Action::MessageRequest { channel, accept } => {
 							self.set_message_request(channel, false)?;
 							if !accept {
@@ -2967,6 +3060,8 @@ mod tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(10),
 				guild: None,

@@ -500,6 +500,8 @@ mod join_tests {
 			channels: vec![model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: group_id,
 				guild: None,
@@ -533,6 +535,8 @@ mod join_tests {
 				model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: group_id,
 					guild: None,
@@ -550,6 +554,8 @@ mod join_tests {
 				model::Channel {
 					user_limit: None,
 					slowmode: 0,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 					id: other_id,
 					guild: None,

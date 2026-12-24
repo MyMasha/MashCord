@@ -659,6 +659,8 @@ mod tests {
 			sticker_items: vec![],
 			flags: 0,
 			ephemeral: false,
+			loading: false,
+			tts: false,
 			components: vec![],
 			application_id: None,
 			reactions: None,
@@ -734,6 +736,8 @@ mod tests {
 		let channel = Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: Id(20),
 			guild: Some(Id(10)),

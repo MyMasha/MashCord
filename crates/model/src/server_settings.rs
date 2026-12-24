@@ -12,6 +12,47 @@ pub const COMMUNITY: &str = "COMMUNITY";
 pub const MAX_VERIFICATION_LEVEL: u8 = 4;
 /// Highest documented explicit content filter level ("all members").
 pub const MAX_CONTENT_FILTER: u8 = 2;
+/// Highest documented guild MFA moderation level (`1` = 2FA required for moderation).
+pub const MAX_MFA_LEVEL: u8 = 1;
+/// Highest documented guild boost tier (`0`..=`3`).
+pub const MAX_PREMIUM_TIER: u8 = 3;
+
+/// Documented Discord preferred guild locales `(bcp47_tag, display_label)`.
+pub const PREFERRED_LOCALES: [(&str, &str); 33] = [
+	("en-US", "English (US)"),
+	("en-GB", "English (UK)"),
+	("bg", "Bulgarian"),
+	("zh-CN", "Chinese (China)"),
+	("zh-TW", "Chinese (Taiwan)"),
+	("hr", "Croatian"),
+	("cs", "Czech"),
+	("da", "Danish"),
+	("nl", "Dutch"),
+	("fi", "Finnish"),
+	("fr", "French"),
+	("de", "German"),
+	("el", "Greek"),
+	("hi", "Hindi"),
+	("hu", "Hungarian"),
+	("id", "Indonesian"),
+	("it", "Italian"),
+	("ja", "Japanese"),
+	("ko", "Korean"),
+	("lt", "Lithuanian"),
+	("no", "Norwegian"),
+	("pl", "Polish"),
+	("pt-BR", "Portuguese (Brazil)"),
+	("ro", "Romanian"),
+	("ru", "Russian"),
+	("es-ES", "Spanish (Spain)"),
+	("es-419", "Spanish (LATAM)"),
+	("sv-SE", "Swedish"),
+	("th", "Thai"),
+	("tr", "Turkish"),
+	("uk", "Ukrainian"),
+	("vi", "Vietnamese"),
+	("en-AU", "English (Australia)"),
+];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Trait {
@@ -32,8 +73,11 @@ impl Trait {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
 	pub guild: Id,
+	pub owner_id: Option<Id>,
 	pub name: String,
 	pub icon: Option<String>,
+	pub banner: Option<String>,
+	pub splash: Option<String>,
 	pub banner_color: Option<u32>,
 	pub traits: Vec<Trait>,
 	pub description: String,
@@ -47,14 +91,22 @@ pub struct Settings {
 	pub afk_timeout: u32,
 	pub verification_level: u8,
 	pub explicit_content_filter: u8,
+	pub preferred_locale: String,
+	pub premium_progress_bar_enabled: bool,
+	pub mfa_level: u8,
+	pub premium_tier: u8,
+	pub premium_subscription_count: u32,
 	pub features: Vec<String>,
 }
 impl Default for Settings {
 	fn default() -> Self {
 		Self {
 			guild: Id(0),
+			owner_id: None,
 			name: String::new(),
 			icon: None,
+			banner: None,
+			splash: None,
 			banner_color: None,
 			traits: vec![],
 			description: String::new(),
@@ -68,6 +120,11 @@ impl Default for Settings {
 			afk_timeout: 300,
 			verification_level: 0,
 			explicit_content_filter: 0,
+			preferred_locale: "en-US".into(),
+			premium_progress_bar_enabled: false,
+			mfa_level: 0,
+			premium_tier: 0,
+			premium_subscription_count: 0,
 			features: vec![],
 		}
 	}
@@ -76,6 +133,9 @@ impl Settings {
 	pub fn heap_bytes(&self) -> usize {
 		self.name.capacity()
 			+ self.icon.as_ref().map_or(0, String::capacity)
+			+ self.banner.as_ref().map_or(0, String::capacity)
+			+ self.splash.as_ref().map_or(0, String::capacity)
+			+ self.preferred_locale.capacity()
 			+ self.description.capacity()
 			+ trait_bytes(&self.traits)
 			+ self.features.capacity() * size_of::<String>()
@@ -84,8 +144,21 @@ impl Settings {
 	pub fn community(&self) -> bool {
 		self.features.iter().any(|feature| feature == COMMUNITY)
 	}
+	pub fn banner_key(&self) -> Option<String> {
+		self.banner
+			.as_deref()
+			.filter(|hash| crate::valid_avatar_hash(hash))
+			.map(|hash| format!("banner-{}-{hash}", self.guild))
+	}
+	pub fn splash_key(&self) -> Option<String> {
+		self.splash
+			.as_deref()
+			.filter(|hash| crate::valid_avatar_hash(hash))
+			.map(|hash| format!("splash-{}-{hash}", self.guild))
+	}
 	pub fn valid(&self) -> bool {
 		self.guild.0 != 0
+			&& self.owner_id.is_none_or(|id| id.0 != 0)
 			&& self.heap_bytes() <= MAX_SETTINGS_BYTES
 			&& valid_name(&self.name)
 			&& text(&self.description, 300, true)
@@ -93,6 +166,15 @@ impl Settings {
 				.icon
 				.as_ref()
 				.is_none_or(|hash| crate::valid_avatar_hash(hash))
+			&& self
+				.banner
+				.as_ref()
+				.is_none_or(|hash| crate::valid_avatar_hash(hash))
+			&& self
+				.splash
+				.as_ref()
+				.is_none_or(|hash| crate::valid_avatar_hash(hash))
+			&& crate::user_settings::valid_locale_tag(&self.preferred_locale)
 			&& self.banner_color.is_none_or(|color| color <= 0xff_ffff)
 			&& self.traits.len() <= 5
 			&& self.traits.iter().all(Trait::valid)
@@ -100,6 +182,8 @@ impl Settings {
 			&& valid_timeout(self.afk_timeout)
 			&& self.verification_level <= MAX_VERIFICATION_LEVEL
 			&& self.explicit_content_filter <= MAX_CONTENT_FILTER
+			&& self.mfa_level <= MAX_MFA_LEVEL
+			&& self.premium_tier <= MAX_PREMIUM_TIER
 			&& self.system_channel_id.is_none_or(|id| id.0 != 0)
 			&& self.afk_channel_id.is_none_or(|id| id.0 != 0)
 			&& self.features.len() <= 256
@@ -117,6 +201,8 @@ impl Settings {
 pub struct Edit {
 	pub name: Option<String>,
 	pub icon: Patch<String>,
+	pub banner: Patch<String>,
+	pub splash: Patch<String>,
 	pub banner_color: Option<u32>,
 	pub traits: Option<Vec<Trait>>,
 	pub description: Option<String>,
@@ -128,12 +214,26 @@ pub struct Edit {
 	pub afk_timeout: Option<u32>,
 	pub verification_level: Option<u8>,
 	pub explicit_content_filter: Option<u8>,
+	pub preferred_locale: Option<String>,
+	pub premium_progress_bar_enabled: Option<bool>,
+	pub mfa_level: Option<u8>,
+	pub owner_id: Option<Id>,
 }
 impl Edit {
 	pub fn between(before: &Settings, after: &Settings) -> Self {
 		Self {
 			name: (before.name != after.name).then(|| after.name.clone()),
 			icon: if before.icon.is_some() && after.icon.is_none() {
+				Patch::Null
+			} else {
+				Patch::Absent
+			},
+			banner: if before.banner.is_some() && after.banner.is_none() {
+				Patch::Null
+			} else {
+				Patch::Absent
+			},
+			splash: if before.splash.is_some() && after.splash.is_none() {
 				Patch::Null
 			} else {
 				Patch::Absent
@@ -160,6 +260,15 @@ impl Edit {
 			explicit_content_filter: (before.explicit_content_filter
 				!= after.explicit_content_filter)
 				.then_some(after.explicit_content_filter),
+			preferred_locale: (before.preferred_locale != after.preferred_locale)
+				.then(|| after.preferred_locale.clone()),
+			premium_progress_bar_enabled: (before.premium_progress_bar_enabled
+				!= after.premium_progress_bar_enabled)
+				.then_some(after.premium_progress_bar_enabled),
+			mfa_level: (before.mfa_level != after.mfa_level).then_some(after.mfa_level),
+			owner_id: (before.owner_id != after.owner_id)
+				.then_some(after.owner_id)
+				.flatten(),
 		}
 	}
 	pub fn is_empty(&self) -> bool {
@@ -186,6 +295,10 @@ impl Edit {
 			&& self
 				.explicit_content_filter
 				.is_none_or(|value| value <= MAX_CONTENT_FILTER)
+			&& self.preferred_locale.as_ref().is_none_or(|locale| {
+				locale.capacity() <= 64 && crate::user_settings::valid_locale_tag(locale)
+			}) && self.mfa_level.is_none_or(|level| level <= MAX_MFA_LEVEL)
+			&& self.owner_id.is_none_or(|id| id.0 != 0)
 			&& !matches!(self.system_channel_id, Patch::Value(Id(0)))
 			&& !matches!(self.afk_channel_id, Patch::Value(Id(0)))
 			&& match &self.icon {
@@ -201,15 +314,31 @@ impl Edit {
 							})
 				}
 				_ => true,
+			} && match &self.banner {
+			Patch::Value(uri) => {
+				uri.capacity() <= crate::MAX_PROFILE_BANNER_URI && crate::valid_banner_uri(uri)
 			}
+			_ => true,
+		} && match &self.splash {
+			Patch::Value(uri) => {
+				uri.capacity() <= crate::MAX_PROFILE_BANNER_URI && crate::valid_banner_uri(uri)
+			}
+			_ => true,
+		}
 	}
-	/// Apply metadata for synthetic previews only; icon upload data never becomes an icon hash.
+	/// Apply metadata for synthetic previews only; image upload data never becomes an asset hash.
 	pub fn apply(&self, settings: &mut Settings) {
 		if let Some(value) = &self.name {
 			settings.name.clone_from(value);
 		}
 		if matches!(self.icon, Patch::Null) {
 			settings.icon = None;
+		}
+		if matches!(self.banner, Patch::Null) {
+			settings.banner = None;
+		}
+		if matches!(self.splash, Patch::Null) {
+			settings.splash = None;
 		}
 		if let Some(value) = self.banner_color {
 			settings.banner_color = Some(value);
@@ -251,6 +380,18 @@ impl Edit {
 		}
 		if let Some(value) = self.explicit_content_filter {
 			settings.explicit_content_filter = value;
+		}
+		if let Some(value) = &self.preferred_locale {
+			settings.preferred_locale.clone_from(value);
+		}
+		if let Some(value) = self.premium_progress_bar_enabled {
+			settings.premium_progress_bar_enabled = value;
+		}
+		if let Some(value) = self.mfa_level {
+			settings.mfa_level = value;
+		}
+		if let Some(value) = self.owner_id {
+			settings.owner_id = Some(value);
 		}
 	}
 	/// Community servers reject a verification level of none and partial content scanning.

@@ -10,6 +10,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "channel-stats"
+version = "1.0.0"
+dependencies = [
+ "mashcord-extension-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "chat-formatter"
+version = "1.0.0"
+dependencies = [
+ "mashcord-extension-sdk",
+]
+
+[[package]]
 name = "custom-rpc"
 version = "1.0.0"
 dependencies = [
@@ -46,6 +62,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "guild-audit-export"
+version = "1.0.0"
+dependencies = [
+ "mashcord-extension-sdk",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -216,6 +241,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quick-snippets"
+version = "1.0.0"
+dependencies = [
+ "mashcord-extension-sdk",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

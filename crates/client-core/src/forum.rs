@@ -186,6 +186,36 @@ pub struct Posting {
 	pub created: Option<Id>,
 }
 
+/// Bounded server-side forum thread search (`GET /channels/{id}/threads/search?name=...`).
+#[derive(Default)]
+pub struct ForumSearch {
+	pub parent: Option<Id>,
+	pub query: String,
+	pub archived: Option<bool>,
+	pub threads: Vec<Channel>,
+	pub previews: Vec<(Id, model::forum::Starter)>,
+	pub loading: bool,
+	pub more: bool,
+	pub offset: usize,
+	pub error: Option<&'static str>,
+	request: u64,
+}
+
+impl ForumSearch {
+	pub(crate) fn clear(&mut self) {
+		self.parent = None;
+		self.query.clear();
+		self.archived = None;
+		self.threads.clear();
+		self.previews.clear();
+		self.loading = false;
+		self.more = false;
+		self.offset = 0;
+		self.error = None;
+		self.request = self.request.wrapping_add(1);
+	}
+}
+
 impl State {
 	pub(crate) fn prune_post_summaries(&mut self) {
 		let mut summaries = std::mem::take(&mut self.posts.summaries);
@@ -842,6 +872,134 @@ impl State {
 		}
 		self.posting.created = Some(post_id);
 	}
+
+	pub fn forum_search_state(&self) -> &ForumSearch {
+		&self.forum_search
+	}
+
+	pub fn clear_forum_search(&mut self) {
+		self.forum_search.clear();
+	}
+
+	pub fn search_forum_threads(
+		&mut self,
+		parent: Id,
+		query: &str,
+		archived: Option<bool>,
+		more: bool,
+	) -> Option<Command> {
+		let trimmed = query.trim();
+		if trimmed.is_empty()
+			|| trimmed.chars().count() > MAX_TITLE
+			|| trimmed.len() > 400
+			|| trimmed.chars().any(char::is_control)
+			|| !self.can_load_posts(parent)
+		{
+			return None;
+		}
+		let guild = self.channel(parent)?.guild?;
+		let offset = if more {
+			if self.forum_search.parent != Some(parent)
+				|| self.forum_search.query != trimmed
+				|| self.forum_search.archived != archived
+				|| self.forum_search.loading
+				|| !self.forum_search.more
+				|| self.forum_search.offset >= model::forum::MAX_POSTS
+			{
+				return None;
+			}
+			self.forum_search.offset
+		} else {
+			0
+		};
+		self.forum_search.request = self.forum_search.request.wrapping_add(1);
+		let request = self.forum_search.request;
+		self.forum_search.parent = Some(parent);
+		if !more {
+			self.forum_search.query = trimmed.to_owned();
+			self.forum_search.archived = archived;
+			self.forum_search.threads.clear();
+			self.forum_search.previews.clear();
+			self.forum_search.offset = 0;
+			self.forum_search.more = false;
+		}
+		self.forum_search.loading = true;
+		self.forum_search.error = None;
+		Some(Command::ForumSearch {
+			parent,
+			guild,
+			query: trimmed.to_owned(),
+			archived,
+			offset,
+			request,
+		})
+	}
+
+	pub(crate) fn apply_forum_search(
+		&mut self,
+		parent: Id,
+		request: u64,
+		result: Result<model::forum::Page, Failure>,
+	) {
+		if let Err(failure) = &result
+			&& failure.ends_session()
+			&& *failure != Failure::Capacity
+		{
+			self.fail(*failure);
+			return;
+		}
+		if self.forum_search.parent != Some(parent)
+			|| self.forum_search.request != request
+			|| !self.forum_search.loading
+		{
+			return;
+		}
+		self.forum_search.loading = false;
+		let page = match result {
+			Ok(page) => page,
+			Err(failure) => {
+				self.forum_search.error = Some(failure.label());
+				return;
+			}
+		};
+		let Some(guild) = self.channel(parent).and_then(|c| c.guild) else {
+			return;
+		};
+		if !page.valid(parent, guild) {
+			self.forum_search.error = Some("The service returned unexpected search results");
+			return;
+		}
+		let returned = page.threads.len();
+		for thread in page.threads {
+			if self.forum_search.threads.len() >= model::forum::MAX_POSTS {
+				break;
+			}
+			if !self
+				.forum_search
+				.threads
+				.iter()
+				.any(|existing| existing.id == thread.id)
+			{
+				self.forum_search.threads.push(thread);
+			}
+		}
+		for (id, starter) in page.previews {
+			if self.forum_search.previews.len() >= model::forum::MAX_POSTS {
+				break;
+			}
+			if !self
+				.forum_search
+				.previews
+				.iter()
+				.any(|(known, _)| *known == id)
+			{
+				self.forum_search.previews.push((id, starter));
+			}
+		}
+		self.forum_search.offset = self.forum_search.offset.saturating_add(returned);
+		self.forum_search.more =
+			page.more && returned > 0 && self.forum_search.offset < model::forum::MAX_POSTS;
+	}
 }
 
 #[cfg(test)]
@@ -853,6 +1011,8 @@ mod tests {
 		Channel {
 			user_limit: None,
 			slowmode: 0,
+			topic: None,
+			owner_id: None,
 			nsfw: false,
 			id: Id(id),
 			guild: Some(Id(1)),
@@ -1166,6 +1326,8 @@ mod tests {
 				application_id: None,
 				flags: 0,
 				ephemeral: false,
+				loading: false,
+				tts: false,
 				extra_content: Default::default(),
 				embeds: vec![],
 				attachments: vec![],

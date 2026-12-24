@@ -38,6 +38,8 @@ fn ready(state: &mut State) {
 					tags: None,
 					message_count: None,
 					icon: None,
+					topic: None,
+					owner_id: None,
 					nsfw: false,
 				})
 				.collect(),

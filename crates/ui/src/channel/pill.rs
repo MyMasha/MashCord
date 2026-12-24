@@ -305,6 +305,63 @@ pub(crate) fn mention(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn mention_user_avatar(
+	ui: &mut egui::Ui,
+	text: &str,
+	color: egui::Color32,
+	background: egui::Color32,
+	sense: egui::Sense,
+	line: Option<f32>,
+	copy: Option<&mut Surface>,
+	user_art: (&mut Avatars, &model::User, bool),
+) -> egui::Response {
+	let font_id = egui::TextStyle::Body.resolve(ui.style());
+	let text_height = ui.fonts_mut(|fonts| fonts.row_height(&font_id));
+	let avatar_size = (text_height - 2.0).clamp(14.0, 20.0);
+	let format = egui::TextFormat {
+		font_id,
+		color,
+		valign: ui.text_valign(),
+		line_height: line,
+		..Default::default()
+	};
+	let mut job = egui::text::LayoutJob::default();
+	job.append("", 0.0, format.clone());
+	let space = ui.fonts_mut(|fonts| fonts.glyph_width(&format.font_id, ' '));
+	job.append(" ", PAD, format.clone());
+	job.append(text, (avatar_size - space).max(0.0) + GAP, format);
+	let (pos, galley, response) = egui::Label::new(job)
+		.wrap()
+		.selectable(false)
+		.sense(egui::Sense::hover())
+		.layout_in_ui(ui);
+	let rows = backgrounds(&galley, pos, text_height, 0.0);
+	let id = response.id.with("mention-avatar");
+	let copy = copy.map(|surface| (surface, text));
+	let response = interact_rows(ui, id, &rows, sense, copy).unwrap_or(response);
+	if ui.is_rect_visible(response.rect) {
+		let fill = fill(&response, background, color);
+		for rect in rows {
+			ui.painter().rect_filled(rect, RADIUS, fill);
+		}
+		let (images, user, demo) = user_art;
+		let position = galley
+			.pos_from_cursor(egui::text::CCursor::new(0))
+			.translate(pos.to_vec2());
+		let avatar_rect = egui::Rect::from_center_size(
+			egui::pos2(position.left() + avatar_size * 0.5, position.center().y),
+			egui::Vec2::splat(avatar_size),
+		);
+		let mut child = ui.new_child(egui::UiBuilder::new().max_rect(avatar_rect));
+		images.show_plain(&mut child, user, avatar_size, demo);
+		ui.painter()
+			.add(egui::epaint::TextShape::new(pos, galley, color));
+	}
+	ui.add_space(PAD + GAP);
+	response
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn game(
 	ui: &mut egui::Ui,
 	text: &str,

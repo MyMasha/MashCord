@@ -258,6 +258,33 @@ impl Calls {
 	}
 	/// Passive roster for one guild. Rows past the count or byte bound are dropped rather than
 	/// failing sign-in; the roster is display-only and refreshes on reconnect.
+	pub(super) fn stage_voice_snapshot(
+		&self,
+		guild: &GuildDto,
+	) -> Vec<model::stage_events::StageVoiceState> {
+		let mut out = Vec::new();
+		for state in &guild.voice_states {
+			let Some(channel_id) = state.channel_id else {
+				continue;
+			};
+			if self.allowed.get(&channel_id) != Some(&Some(guild.id)) {
+				continue;
+			}
+			if out.len() >= model::stage_events::MAX_STAGE_VOICE_STATES {
+				break;
+			}
+			out.push(model::stage_events::StageVoiceState {
+				guild_id: guild.id,
+				channel_id,
+				user_id: state.user_id,
+				suppress: state.suppress,
+				request_to_speak_ms: discord_protocol::stage_events::parse_rfc3339_ms(
+					state.request_to_speak_timestamp.as_deref(),
+				),
+			});
+		}
+		out
+	}
 	pub(super) fn snapshot(&self, guild: &mut GuildDto, partial: bool) -> Event {
 		let members = self.members(std::mem::take(&mut guild.members));
 		let mut participants = Vec::new();
@@ -334,6 +361,7 @@ impl Calls {
 					mute: false,
 					deaf: false,
 					suppress: false,
+					request_to_speak_timestamp: None,
 					self_video: false,
 					self_stream: false,
 				},
@@ -1120,6 +1148,20 @@ impl Calls {
 		});
 		let secret = secret.filter(|_| !taken_over);
 		let participant = participant(&state);
+		if let Some(guild_id) = state.guild_id {
+			let channel_id = state.channel_id.filter(|_| allowed).unwrap_or(Id(0));
+			emit(Event::StageEventsLive(
+				model::stage_events::LiveEvent::VoiceState(model::stage_events::StageVoiceState {
+					guild_id,
+					channel_id,
+					user_id: state.user_id,
+					suppress: state.suppress,
+					request_to_speak_ms: discord_protocol::stage_events::parse_rfc3339_ms(
+						state.request_to_speak_timestamp.as_deref(),
+					),
+				}),
+			))?;
+		}
 		emit(Event::Voice(voice::Event::State {
 			request,
 			guild: state.guild_id,
@@ -2123,12 +2165,16 @@ mod tests {
 				})
 			));
 			assert!(matches!(
-				events.lock().unwrap()[1],
-				Event::Voice(voice::Event::State {
+				events
+					.lock()
+					.unwrap()
+					.iter()
+					.find(|e| matches!(e, Event::Voice(voice::Event::State { .. }))),
+				Some(Event::Voice(voice::Event::State {
 					request: None,
 					session: None,
 					..
-				})
+				}))
 			));
 			assert!(calls.active_session.is_none() && !calls.has_call());
 			assert!(
@@ -2311,13 +2357,17 @@ mod tests {
 				})
 			));
 			assert!(matches!(
-				events.lock().unwrap()[1],
-				Event::Voice(voice::Event::State {
+				events
+					.lock()
+					.unwrap()
+					.iter()
+					.find(|e| matches!(e, Event::Voice(voice::Event::State { .. }))),
+				Some(Event::Voice(voice::Event::State {
 					channel: Some(Id(21)),
 					request: None,
 					session: None,
 					..
-				})
+				}))
 			));
 			assert!(
 				calls
@@ -2467,14 +2517,31 @@ mod tests {
 			));
 			calls.dispatch("VOICE_STATE_UPDATE", br#"{"guild_id":"10","channel_id":"20","user_id":"1","session_id":"synthetic-session","suppress":true}"#, Some(Id(1)), &emit).unwrap();
 			assert!(matches!(
-				events.lock().unwrap()[2],
-				Event::Voice(voice::Event::State {
+				events
+					.lock()
+					.unwrap()
+					.iter()
+					.filter(|e| matches!(e, Event::Voice(_)))
+					.nth(2),
+				Some(Event::Voice(voice::Event::State {
 					request: Some(5),
 					server_muted: true,
 					muted: true,
 					..
-				})
+				}))
 			));
+			assert!(events.lock().unwrap().iter().any(|e| matches!(
+				e,
+				Event::StageEventsLive(model::stage_events::LiveEvent::VoiceState(
+					model::stage_events::StageVoiceState {
+						guild_id: Id(10),
+						channel_id: Id(20),
+						user_id: Id(1),
+						suppress: true,
+						..
+					}
+				))
+			)));
 			let Frame::Text(leave) = calls
 				.packet(Command::Leave {
 					channel: Id(20),

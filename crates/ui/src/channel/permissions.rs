@@ -1,6 +1,6 @@
 //! Channel and category overwrites share one bounded, unsaved settings draft.
 use crate::{design, dialog};
-use client_core::State;
+use client_core::{Command, State};
 use model::{Channel, Id, User, permissions as p};
 
 #[derive(Default)]
@@ -8,20 +8,125 @@ pub(crate) struct PermissionsUi {
 	selected: Option<(u8, Id)>,
 	search: String,
 	member_id: String,
+	confirm_sync: bool,
+	sync_feedback: Option<&'static str>,
 }
 
 impl PermissionsUi {
 	/// Render the channel permissions editor tabs and overwrite table.
+	/// Returns `true` if `Action::SyncPermissions` was dispatched this frame.
 	pub fn show(
 		&mut self,
 		ui: &mut egui::Ui,
-		state: &State,
+		state: &mut State,
 		channel: &Channel,
 		rows: &mut Vec<p::Overwrite>,
-	) {
-		let Some(guild) = channel.guild else { return };
+		commands: &mut Vec<Command>,
+	) -> bool {
+		let Some(guild) = channel.guild else {
+			return false;
+		};
 		let category = channel.kind == 4;
 		let colors = design::palette(ui);
+		let mut synced_now = false;
+		if !category
+			&& let Some(parent_id) = channel.parent_id
+			&& let Some(parent) = state.channel(parent_id)
+			&& parent.kind == 4
+		{
+			let parent_name = parent.name.clone();
+			let synced = state.channel_permissions_synced(channel.id);
+			let can_sync = state.can_sync_channel_permissions(channel.id)
+				&& !state.channel_action_pending()
+				&& (state.demo || state.gateway_connected);
+			egui::Frame::new()
+				.fill(colors.raised)
+				.stroke(egui::Stroke::new(1.0, colors.border))
+				.corner_radius(12)
+				.inner_margin(14)
+				.show(ui, |ui| {
+					ui.horizontal_wrapped(|ui| {
+						let status_text = match synced {
+							Some(true) => crate::i18n::translate_args(
+								"channel-permissions-synced-with-category",
+								&[("category", &parent_name)],
+							),
+							Some(false) => crate::i18n::translate_args(
+								"channel-permissions-not-synced-with-category",
+								&[("category", &parent_name)],
+							),
+							None => crate::i18n::translate_args(
+								"channel-permissions-sync-category-unknown",
+								&[("category", &parent_name)],
+							),
+						};
+						ui.add(
+							egui::Label::new(design::medium(ui, &status_text, 14.0).color(
+								if synced == Some(true) {
+									colors.positive
+								} else {
+									colors.text_strong
+								},
+							))
+							.wrap(),
+						);
+						if synced != Some(true) {
+							ui.with_layout(
+								egui::Layout::right_to_left(egui::Align::Center),
+								|ui| {
+									if ui
+										.add_enabled_ui(can_sync, |ui| {
+											design::button(
+												ui,
+												"channel-permissions-sync-button",
+												design::ButtonKind::Outline,
+											)
+										})
+										.inner
+										.clicked()
+									{
+										self.confirm_sync = true;
+										self.sync_feedback = None;
+									}
+								},
+							);
+						}
+					});
+				});
+			if let Some(feedback) = self.sync_feedback {
+				dialog::notice(ui, dialog::Level::Success, feedback);
+			}
+			if self.confirm_sync {
+				let message = crate::i18n::translate_args(
+					"channel-permissions-sync-confirm-body",
+					&[("category", &parent_name)],
+				);
+				match dialog::Confirm::new(
+					"sync-channel-permissions",
+					"channel-permissions-sync-confirm-title",
+					message,
+				)
+				.confirm_label("channel-permissions-sync-button")
+				.cancel_label("channel-menu-show-cancel")
+				.enabled(can_sync)
+				.show(ui.ctx())
+				{
+					Some(dialog::Choice::Confirmed) => {
+						self.confirm_sync = false;
+						if let Some(command) = state.sync_channel_permissions(channel.id) {
+							commands.push(command);
+							self.sync_feedback = Some("channel-permissions-sync-requested");
+							synced_now = true;
+						}
+					}
+					Some(dialog::Choice::Cancelled) => {
+						self.confirm_sync = false;
+					}
+					None => {}
+				}
+			}
+			ui.add_space(10.0);
+		}
 		let mut private = rows
 			.iter()
 			.any(|o| o.kind == 0 && o.id == guild && o.deny & p::VIEW_CHANNEL != 0);
@@ -75,6 +180,7 @@ impl PermissionsUi {
 				self.permissions(ui, state, channel, rows);
 			}
 		});
+		synced_now
 	}
 
 	/// Render the role and member target list with add-target popup menu.
@@ -308,7 +414,7 @@ impl PermissionsUi {
 			(
 				"channel-permissions-add-membership-permissions",
 				&[(
-					1,
+					p::CREATE_INSTANT_INVITE,
 					"channel-permissions-add-create-invite",
 					"channel-permissions-add-allows-members-to-invite-people-to-this-server",
 				)][..],
@@ -391,6 +497,41 @@ impl PermissionsUi {
 						"channel-permissions-add-send-text-to-speech-messages",
 						"channel-permissions-add-allows-messages-read-aloud-with-text-to-speech",
 					),
+					(
+						p::SEND_VOICE_MESSAGES,
+						"channel-permissions-add-send-voice-messages",
+						"channel-permissions-add-send-voice-messages-help",
+					),
+					(
+						p::SEND_POLLS,
+						"channel-permissions-add-create-polls",
+						"channel-permissions-add-create-polls-help",
+					),
+					(
+						p::BYPASS_SLOWMODE,
+						"channel-permissions-add-bypass-slowmode",
+						"channel-permissions-add-bypass-slowmode-help",
+					),
+				][..],
+			),
+			(
+				"server-roles-permissions-apps",
+				&[
+					(
+						p::USE_APPLICATION_COMMANDS,
+						"channel-permissions-add-use-application-commands",
+						"channel-permissions-add-use-application-commands-help",
+					),
+					(
+						p::USE_EMBEDDED_ACTIVITIES,
+						"channel-permissions-add-use-activities",
+						"channel-permissions-add-use-activities-help",
+					),
+					(
+						p::USE_EXTERNAL_APPS,
+						"channel-permissions-add-use-external-apps",
+						"channel-permissions-add-use-external-apps-help",
+					),
 				][..],
 			),
 			(
@@ -412,9 +553,24 @@ impl PermissionsUi {
 						"channel-permissions-add-allows-members-to-share-video-and-their-screen",
 					),
 					(
+						p::USE_SOUNDBOARD,
+						"channel-permissions-add-use-soundboard",
+						"channel-permissions-add-use-soundboard-help",
+					),
+					(
+						p::USE_EXTERNAL_SOUNDS,
+						"channel-permissions-add-use-external-sounds",
+						"channel-permissions-add-use-external-sounds-help",
+					),
+					(
 						p::USE_VAD,
 						"channel-permissions-add-use-voice-activity",
 						"channel-permissions-add-allows-speaking-without-push-to-talk",
+					),
+					(
+						p::PRIORITY_SPEAKER,
+						"channel-permissions-add-priority-speaker",
+						"channel-permissions-add-priority-speaker-help",
 					),
 					(
 						p::MUTE_MEMBERS,
@@ -431,12 +587,46 @@ impl PermissionsUi {
 						"channel-permissions-add-move-members",
 						"channel-permissions-add-allows-members-to-move-others-between-voice-channels",
 					),
+					(
+						p::SET_VOICE_CHANNEL_STATUS,
+						"channel-permissions-add-set-voice-channel-status",
+						"channel-permissions-add-set-voice-channel-status-help",
+					),
+				][..],
+			),
+			(
+				"server-roles-permissions-stage",
+				&[(
+					p::REQUEST_TO_SPEAK,
+					"channel-permissions-add-request-to-speak",
+					"channel-permissions-add-request-to-speak-help",
+				)][..],
+			),
+			(
+				"server-roles-permissions-events",
+				&[
+					(
+						p::CREATE_EVENTS,
+						"channel-permissions-add-create-events",
+						"channel-permissions-add-create-events-help",
+					),
+					(
+						p::MANAGE_EVENTS,
+						"channel-permissions-add-manage-events",
+						"channel-permissions-add-manage-events-help",
+					),
 				][..],
 			),
 		] {
-			if group == "channel-permissions-add-voice-channel-permissions"
-				&& !matches!(channel.kind, 2 | 4 | 13)
+			if matches!(
+				group,
+				"channel-permissions-add-voice-channel-permissions"
+					| "server-roles-permissions-events"
+			) && !matches!(channel.kind, 2 | 4 | 13)
 			{
+				continue;
+			}
+			if group == "server-roles-permissions-stage" && !matches!(channel.kind, 4 | 13) {
 				continue;
 			}
 			ui.add_space(20.0);

@@ -397,16 +397,29 @@ impl MessagingUi {
 			design::paint_avatar(ui, &channel.name, RAIL_AVATAR, rect);
 			response
 		};
-		if channel.kind == 1
+		if channel.kind == 3 {
+			let shortcuts_available = self.shortcuts_available(state);
+			self.group_menu.context(
+				&response,
+				state,
+				channel,
+				crate::shortcuts::ShortcutView::new(&self.channel_preferences, shortcuts_available),
+			);
+		} else if channel.kind == 1
 			&& let Some(user) = channel.recipients.first()
 		{
-			crate::user_menu::show(
+			let shortcuts_available = self.shortcuts_available(state);
+			crate::user_menu::show_with_pin(
 				&response,
 				state,
 				user,
 				crate::user_menu::Place::Conversation(channel.id),
 				&mut self.profile,
 				&mut self.user_action,
+				Some(crate::shortcuts::ShortcutView::new(
+					&self.channel_preferences,
+					shortcuts_available,
+				)),
 			);
 		}
 		let (unread, count) = row_activity(state, channel, true);
@@ -911,6 +924,8 @@ mod tests {
 			Event::ChannelCreated(model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(44),
 				guild: None,
@@ -942,6 +957,8 @@ mod tests {
 			Event::ChannelCreated(model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(45),
 				guild: None,

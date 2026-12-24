@@ -1,0 +1,235 @@
+/**
+ * @name GitHub Dark Remastered
+ * @author ThatGuyHyperz (new), Sango (original), adapted for Vencord
+ * @version 3.2.0
+ * @description A theme based off of the GitHub Dark theme. Variables updated for modern Discord + Vencord. Will resume updates periodically.
+ * @source https://github.com/itz-hyperz/GitHub_Dark_Remastered
+ * @website https://github.com/itz-hyperz
+*/
+
+/* GitHub Dark – forced for modern Discord + Vencord */
+
+.theme-dark, .theme-light, :root {
+--background-primary: #090c10 !important;
+--background-secondary: #0d1117 !important;
+--background-secondary-alt: #161b22 !important;
+--background-tertiary: #070a10 !important;
+--background-accent: #111d2e !important;
+--background-floating: #161b22 !important;
+--background-modifier-hover: rgba(33, 38, 45, 0.4) !important;
+--background-modifier-active: rgba(33, 38, 45, 0.55) !important;
+--background-modifier-selected: rgba(33, 38, 45, 0.65) !important;
+--background-modifier-accent: #21262d !important;
+
+--channeltextarea-background: #070a10 !important;
+--background-message-hover: rgba(33, 38, 45, 0.45) !important;
+--background-mentioned: rgba(13, 17, 23, 0.5) !important;
+--background-mentioned-hover: rgba(20, 33, 53, 0.3) !important;
+
+--header-primary: #f0f6fc !important;
+--header-secondary: #8b949e !important;
+--text-normal: #c9d1d9 !important;
+--text-muted: #8b949e !important;
+--text-link: #58a6ff !important;
+--channels-default: #8b949e !important;
+--interactive-normal: #8b949e !important;
+--interactive-hover: #dcddde !important;
+--interactive-active: #ffffff !important;
+--interactive-muted: #4c5258 !important;
+
+--scrollbar-thin-thumb: #161b22 !important;
+--scrollbar-auto-thumb: #161b22 !important;
+--scrollbar-auto-track: rgba(17, 19, 24, 0.4) !important;
+
+--brand-experiment: #5865f2 !important;
+--brand-experiment-560: #4752c4 !important;
+
+--background-base-low: #0d1117 !important;
+--background-base-lower: #090c10 !important;
+--background-base-lowest: #070a10 !important;
+--background-surface-high: #161b22 !important;
+--background-surface-higher: #21262d !important;
+--background-surface-highest: #30363d !important;
+--bg-overlay-app-frame: #090c10 !important;
+--bg-overlay-chat: #090c10 !important;
+--bg-overlay-sidebar: #0d1117 !important;
+}
+
+/* side bar and stuff */
+.sidebar__5e434 {
+background-color: var(--background-secondary);
+border-color: #30363d;
+}
+
+.panels__5e434 {
+background-color: var(--background-secondary);
+border-color: #30363d;
+}
+
+.members__6e500 {
+background-color: var(--background-secondary);
+border-color: #30363d;
+}
+
+/* chat box */
+.channelTextArea_f75fb0, .channelTextArea__74017 {
+background-color: var(--channeltextarea-background);
+border: 1px solid #30363d;
+border-radius: 8px;
+box-shadow: none;
+}
+
+.scrollableContainer__74017 {
+background-color: var(--channeltextarea-background);
+border: 1px solid #30363d;
+border-radius: 8px;
+box-shadow: none;
+}
+
+.slateTextArea_ec4baf {
+background: transparent;
+color: #c9d1d9;
+}
+
+.placeholder__1b31f {
+background: transparent;
+color: #c9d1d9;
+}
+
+/* the + button */
+.attachButton__0923f, .attachButton__74017 {
+background: transparent;
+color: #8b949e;
+}
+
+.attachButton__0923f:hover, .attachButton__74017:hover {
+background: rgba(33, 38, 45, 0.5);
+color: #f0f6fc;
+border-radius: 6px;
+}
+
+/* gif sticker emoji buttons and stuff */
+.buttons__74017 > * {
+background: transparent;
+background-color: transparent;
+border-radius: 6px;
+color: #8b949e;
+box-shadow: none;
+}
+
+.buttonContainer__74017 {
+background: transparent;
+background-color: transparent;
+border-radius: 6px;
+color: #8b949e;
+box-shadow: none;
+}
+
+.expression-picker-chat-input-button {
+background: transparent;
+background-color: transparent;
+border-radius: 6px;
+color: #8b949e;
+box-shadow: none;
+}
+
+.buttons__74017 > *:hover {
+background: rgba(33, 38, 45, 0.55);
+color: #f0f6fc;
+}
+
+.buttonContainer__74017:hover {
+background: rgba(33, 38, 45, 0.55);
+color: #f0f6fc;
+}
+
+.expression-picker-chat-input-button:hover {
+background: rgba(33, 38, 45, 0.55);
+color: #f0f6fc;
+}
+
+.buttons__74017 svg {
+background: transparent;
+}
+
+/* when u hover on messages */
+.message__5126c:hover {
+background-color: var(--background-message-hover);
+}
+
+.messageListItem__5126c:hover {
+background-color: var(--background-message-hover);
+}
+
+.cozyMessage__5126c:hover {
+background-color: var(--background-message-hover);
+}
+
+.groupStart__5126c:hover {
+background-color: var(--background-message-hover);
+}
+
+/* the little bar that pops up on messages */
+.buttons__5126c {
+background-color: #161b22;
+border: 1px solid #30363d;
+border-radius: 8px;
+box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+
+.container__040f0 {
+background-color: #161b22;
+border: 1px solid #30363d;
+border-radius: 8px;
+box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+
+.buttonContainer_c19a55 {
+background-color: #161b22;
+border: 1px solid #30363d;
+border-radius: 8px;
+box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+
+.buttons__5126c button {
+background: transparent;
+color: #8b949e;
+border-radius: 6px;
+}
+
+.container__040f0 button {
+background: transparent;
+color: #8b949e;
+border-radius: 6px;
+}
+
+.hoverBarButton_f84418 {
+background: transparent;
+color: #8b949e;
+border-radius: 6px;
+}
+
+.buttons__5126c button:hover {
+background-color: rgba(33, 38, 45, 0.7);
+color: #f0f6fc;
+}
+
+.container__040f0 button:hover {
+background-color: rgba(33, 38, 45, 0.7);
+color: #f0f6fc;
+}
+
+.hoverBarButton_f84418:hover {
+background-color: rgba(33, 38, 45, 0.7);
+color: #f0f6fc;
+}
+
+/* fix for super dark names that u cant read */
+.username_c19a55[style*="color: rgb(10, 10, 10)"],
+.username_c19a55[style*="color: rgb(15, 15, 15)"],
+.nameContainer__703b9[style*="color: rgb(10, 10, 10)"],
+.nameContainer__703b9[style*="color: rgb(15, 15, 15)"],
+.nameContainer__703b9[style*="color: rgb(10, 10, 10)"] *,
+.nameContainer__703b9[style*="color: rgb(15, 15, 15)"] * {
+color: #c9d1d9 !important;
+}

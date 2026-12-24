@@ -429,7 +429,7 @@ impl State {
 			}
 		}
 	}
-	fn refresh_own_user(&mut self, user: &model::User) -> bool {
+	pub(crate) fn refresh_own_user(&mut self, user: &model::User) -> bool {
 		if self.user.as_ref() == Some(user) {
 			return true;
 		}
@@ -1611,6 +1611,8 @@ mod tests {
 			let channel = |id| model::Channel {
 				user_limit: None,
 				slowmode: 0,
+				topic: None,
+				owner_id: None,
 				nsfw: false,
 				id: Id(id),
 				guild: Some(Id(9)),

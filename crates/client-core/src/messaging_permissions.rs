@@ -9,6 +9,7 @@ use model::messaging_permissions::{Change, Snapshot};
 pub struct Settings {
 	pub snapshot: Option<Snapshot>,
 	pub pending: bool,
+	pub stale: bool,
 	pub error: Option<Failure>,
 	request: u64,
 }
@@ -75,6 +76,7 @@ impl State {
 		match result {
 			Ok(snapshot) => {
 				self.messaging_permissions.snapshot = Some(snapshot);
+				self.messaging_permissions.stale = false;
 				self.messaging_permissions.error = None;
 			}
 			Err(failure) => {
@@ -89,6 +91,7 @@ impl State {
 	pub(crate) fn invalidate_messaging_permissions(&mut self, failure: Option<Failure>) {
 		self.messaging_permissions.snapshot = None;
 		self.messaging_permissions.pending = false;
+		self.messaging_permissions.stale = false;
 		self.messaging_permissions.error = failure;
 		self.messaging_permissions.request = self.messaging_permissions.request.wrapping_add(1);
 	}

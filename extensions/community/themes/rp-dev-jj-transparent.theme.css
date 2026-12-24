@@ -1,0 +1,32 @@
+:root, .theme-dark, .theme-light, .theme-amoled, .theme-darker {
+  --background-primary: transparent;
+  --background-secondary: hsla(220, calc(var(--saturation-factor, 1) * 6.5%), 18%, 27%);
+  --background-secondary-alt: hsla(228, calc(var(--saturation-factor, 1) * 6.7%), 14.7%, 30%);
+  --background-tertiary: hsla(225, calc(var(--saturation-factor, 1) * 6.3%), 12.5%, 33%);
+  --background-floating: hsla(220, calc(var(--saturation-factor, 1) * 8.1%), 7.3%, 33%);
+  --home-background: hsla(225, calc(var(--saturation-factor, 1) * 6.3%), 12.5%, 43.5%);
+  --scrollbar-auto-thumb: hsla(225, calc(var(--saturation-factor, 1) * 7.1%), 11%, 50%);
+  --scrollbar-auto-track: var(--background-secondary);
+  --modal-background: var(--background-secondary);
+  --modal-footer-background: var(--background-tertiary);
+  --deprecated-card-bg: var(--background-secondary);
+  --deprecated-store-bg: var(--home-background);
+  --bg-overlay-3: var(--background-floating);
+  --bg-overlay-chat: var(--background-tertiary);
+}
+
+.appMount-2yBXZl {
+  background: linear-gradient(rgba(0, 0, 0, var(--transparent-bg-dim-upper, .75)), rgba(0, 0, 0, var(--transparent-bg-dim-lower, .75))), var(--transparent-bg-image, none /* [offline-url] */) no-repeat center;
+  background-size: cover !important;
+}
+
+.chat-2ZfjoI > *, .chat-2ZfjoI > * > *, .message-G6O-Wv {
+  background: none !important;
+}
+
+.appMount-2yBXZl .pageWrapper-2PwDoS, .appMount-2yBXZl .directoryContainer-z-0pgp {
+  background: var(--home-background);
+}
+
+
+/* [mashcord-sync] neutralized 1 remote url() reference(s) for offline loading */

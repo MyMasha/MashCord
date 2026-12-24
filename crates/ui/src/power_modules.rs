@@ -779,6 +779,64 @@ fn show_inline_module_options(
 				});
 			});
 		}
+		PowerModuleId::TranslateInline => {
+			ui.indent(("module-opt", id.key()), |ui| {
+				ui.horizontal(|ui| {
+					ui.label(
+						RichText::new("Target language")
+							.size(13.0)
+							.color(colors.muted),
+					);
+					if design::input(
+						ui,
+						egui::TextEdit::singleline(&mut config.translate_inline.target_lang)
+							.char_limit(model::power_modules::MAX_TRANSLATE_LANG_BYTES)
+							.hint_text(model::power_modules::DEFAULT_TRANSLATE_TARGET_LANG)
+							.desired_width(96.0),
+					)
+					.changed()
+					{
+						changed = true;
+					}
+				});
+			});
+		}
+		PowerModuleId::CustomRpcNative => {
+			ui.indent(("module-opt", id.key()), |ui| {
+				for (label, field, hint) in [
+					(
+						"Activity name",
+						&mut config.custom_rpc_native.app_name,
+						"Playing MashCord",
+					),
+					(
+						"Details",
+						&mut config.custom_rpc_native.details,
+						"Optional top line",
+					),
+					(
+						"State",
+						&mut config.custom_rpc_native.state,
+						"Optional second line",
+					),
+				] {
+					ui.horizontal(|ui| {
+						ui.label(RichText::new(label).size(13.0).color(colors.muted));
+						if design::input(
+							ui,
+							egui::TextEdit::singleline(field)
+								.char_limit(model::power_modules::MAX_CUSTOM_RPC_FIELD_CHARS)
+								.hint_text(hint)
+								.desired_width(220.0),
+						)
+						.changed()
+						{
+							changed = true;
+						}
+					});
+				}
+			});
+		}
 		_ => {}
 	}
 	changed
