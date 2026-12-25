@@ -153,14 +153,11 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — LoginView Handoff, WebSocket TLS & IDENTIFY 30461
+          NOTES="## MashCord ${TAG} — Fix blocage écran de connexion (LoginView)
 
-          ### Correctifs principaux
-          - **Handoff \`LoginView\` aligné sur Chrome 131** : UA \`Chrome/131.0.0.0\` sous Windows, transfert sécurisé des cookies \`discord.com\` et de \`x-installation-id\` avant fermeture, blocage du WebSocket concurrent \`gateway.discord.gg\` (\`remote-auth-gateway.discord.gg\` préservé pour le QR code), exclusion des routes pré-auth de la capture de token.
-          - **Transport TLS WebSocket corrigé** : suppression de la contradiction \`ALPN=http/1.1\` + \`ALPS=h2\` sur \`wss://gateway.discord.gg\` via \`websocket_emulation()\` et \`.http1_only()\`.
-          - **Restauration de \`rest_header_order()\` & en-têtes \`/app\`** : ordre Chromium restauré sur \`api_client()\`, en-têtes complets Chrome 131 dans \`warm_device_cookies()\`, ajout de \`device_model_name: \"\"\` dans \`X-Super-Properties\`.
-          - **Gateway \`IDENTIFY 30461\` (aligné sur Discord Web build \`700817\`)** : activation de \`DEDUPE_USER_OBJECTS\`, \`PRIORITIZED_READY_PAYLOAD\` (\`READY_SUPPLEMENTAL\`) et \`PASSIVE_GUILD_UPDATE_V2\` avec hydratation \`ChannelDto.recipient_ids\`, ajout de \`is_fast_connect: false\`, support de \`MESSAGE_REACTION_ADD_MANY\`.
-          - **Télémétrie & stabilité Gateway** : suivi \`ready\` par socket (plus de faux positif \`ready=1\` sur retry \`4004\`), jitter \`op 1\` borné \`[10%..90%]\`, et reset \`retried_4003\` uniquement après \`>= 60s\` post-\`READY\`.
+          ### Correctif critique
+          - **Fin du blocage infini sur l'écran \"Le savais-tu...\"** : retrait du blocage \`window.WebSocket\` introduit dans \`v0.4.15\` dans \`login-handoff.js\`, qui empêchait la page Discord de terminer son chargement après connexion.
+          - **Handoff immédiat depuis \`/api/v*/auth/*\`** : récupération directe du jeton dans la réponse JSON de \`/auth/login\` ou \`/auth/mfa/*\` (XHR et \`fetch\`), sans attendre l'ouverture du Gateway, tout en conservant le fallback \`Authorization\` (QR code / redirection) et le transfert des cookies \`discord.com\` + \`x-installation-id\`.
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
@@ -171,11 +168,11 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --draft=false --title "MashCord ${TAG} — LoginView Handoff, WebSocket TLS & IDENTIFY 30461" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --draft=false --title "MashCord ${TAG} — Fix blocage écran de connexion (LoginView)" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" release-assets/* \
               --draft=false \
-              --title "MashCord ${TAG} — LoginView Handoff, WebSocket TLS & IDENTIFY 30461" \
+              --title "MashCord ${TAG} — Fix blocage écran de connexion (LoginView)" \
               --notes "${NOTES}" \
               --latest
           fi

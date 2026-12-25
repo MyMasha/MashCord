@@ -1,6 +1,6 @@
 // Runs only in MashCord's newly-created ephemeral authentication webview.
-// Observe its own same-origin API Authorization header after the owner logs in.
-// Discord still performs the entire authentication/challenge/QR flow.
+// Observe its own same-origin API Authorization header or auth response token
+// after the owner logs in. Discord still performs the entire authentication/challenge/QR flow.
 (() => {
   if (window !== window.top || location.origin !== "https://discord.com") return;
   const capability = "__MASHCORD_LOGIN_CAPABILITY__";
@@ -8,48 +8,16 @@
   let delivered = false;
   let installId = "";
   const opened = Date.now();
-  const isGatewayUrl = value => {
-    try {
-      return new URL(value, location.href).hostname === "gateway.discord.gg";
-    } catch { return false; }
-  };
-  const OriginalWebSocket = window.WebSocket;
-  if (typeof OriginalWebSocket === "function") {
-    const inertSocket = url => ({
-      CONNECTING: 0,
-      OPEN: 1,
-      CLOSING: 2,
-      CLOSED: 3,
-      readyState: 0,
-      bufferedAmount: 0,
-      extensions: "",
-      protocol: "",
-      binaryType: "blob",
-      url: String(url),
-      send() {},
-      close() {},
-      addEventListener() {},
-      removeEventListener() {},
-      dispatchEvent() { return false; },
-    });
-    function WrappedWebSocket(url, protocols) {
-      if (isGatewayUrl(url)) return inertSocket(url);
-      return arguments.length > 1
-        ? new OriginalWebSocket(url, protocols)
-        : new OriginalWebSocket(url);
-    }
-    WrappedWebSocket.prototype = OriginalWebSocket.prototype;
-    for (const name of ["CONNECTING", "OPEN", "CLOSING", "CLOSED"]) {
-      WrappedWebSocket[name] = OriginalWebSocket[name];
-    }
-    try {
-      window.WebSocket = WrappedWebSocket;
-    } catch {}
-  }
   const isApi = value => {
     try {
       const url = new URL(value, location.href);
       return url.origin === "https://discord.com" && /^\/api\/v\d+\//.test(url.pathname);
+    } catch { return false; }
+  };
+  const isAuthResponse = value => {
+    try {
+      const url = new URL(value, location.href);
+      return url.origin === "https://discord.com" && /^\/api\/v\d+\/auth\//.test(url.pathname);
     } catch { return false; }
   };
   const allowed = value => {
@@ -77,9 +45,10 @@
   const destinations = new WeakMap();
   const open = XMLHttpRequest.prototype.open;
   const setHeader = XMLHttpRequest.prototype.setRequestHeader;
+  const send = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function(method, url, ...rest) {
     try {
-      destinations.set(this, { api: isApi(url), auth: allowed(url) });
+      destinations.set(this, { api: isApi(url), auth: allowed(url), authRes: isAuthResponse(url) });
     } catch {}
     return open.call(this, method, url, ...rest);
   };
@@ -94,17 +63,45 @@
     } catch {}
     return setHeader.call(this, name, value);
   };
+  XMLHttpRequest.prototype.send = function(...rest) {
+    try {
+      const dest = destinations.get(this);
+      if (dest && dest.authRes && !delivered && typeof this.addEventListener === "function") {
+        this.addEventListener("load", function() {
+          try {
+            if (delivered || this.status < 200 || this.status >= 300 || typeof this.responseText !== "string") return;
+            const data = JSON.parse(this.responseText);
+            if (data && typeof data.token === "string") deliver(data.token);
+          } catch {}
+        }, { once: true });
+      }
+    } catch {}
+    return send.apply(this, rest);
+  };
   const originalFetch = window.fetch;
   window.fetch = function(input, init) {
+    let authRes = false;
     try {
       const target = input instanceof Request ? input.url : input;
       if (isApi(target)) {
+        authRes = isAuthResponse(target);
         const auth = allowed(target);
         const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
         captureInstallId(headers.get("x-installation-id"));
         if (auth) deliver(headers.get("authorization"));
       }
     } catch {}
-    return originalFetch.apply(this, arguments);
+    const promise = originalFetch.apply(this, arguments);
+    if (!authRes || delivered || !promise || typeof promise.then !== "function") return promise;
+    return promise.then(res => {
+      try {
+        if (!delivered && res && res.ok && typeof res.clone === "function") {
+          res.clone().json().then(data => {
+            if (data && typeof data.token === "string") deliver(data.token);
+          }).catch(() => {});
+        }
+      } catch {}
+      return res;
+    });
   };
 })();
