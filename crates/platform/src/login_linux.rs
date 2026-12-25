@@ -337,6 +337,14 @@ impl LoginView {
 		self.state.token.borrow_mut().take()
 	}
 
+	pub fn installation_id(&self) -> Option<String> {
+		None
+	}
+
+	pub fn discord_cookies(&self) -> Vec<String> {
+		Vec::new()
+	}
+
 	pub fn expired(&self) -> bool {
 		!self.state.active()
 	}

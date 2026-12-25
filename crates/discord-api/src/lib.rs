@@ -415,6 +415,7 @@ fn api_client(route: &proxy::ApiProxy) -> Result<Client, Failure> {
 		.timeout(Duration::from_secs(20))
 		.connect_timeout(Duration::from_secs(10))
 		.default_headers(fingerprint_headers()?)
+		.orig_headers(client_core::fingerprint::rest_header_order())
 		.cookie_provider(device::store().clone());
 	route
 		.client_builder(builder)
@@ -497,7 +498,10 @@ impl DiscordApi {
 					wreq::header::USER_AGENT,
 					client_core::fingerprint::user_agent(),
 				)
-				.header(wreq::header::ACCEPT, "text/html,application/xhtml+xml")
+				.header(
+					wreq::header::ACCEPT,
+					"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+				)
 				.header(
 					wreq::header::ACCEPT_ENCODING,
 					client_core::fingerprint::accept_encoding(),
@@ -506,9 +510,12 @@ impl DiscordApi {
 					wreq::header::ACCEPT_LANGUAGE,
 					client_core::fingerprint::accept_language(),
 				)
+				.header("upgrade-insecure-requests", "1")
 				.header("sec-fetch-site", "none")
 				.header("sec-fetch-mode", "navigate")
-				.header("sec-fetch-dest", "document");
+				.header("sec-fetch-user", "?1")
+				.header("sec-fetch-dest", "document")
+				.header("priority", "u=0, i");
 			if let Some(hints) = client_core::fingerprint::client_hints() {
 				for (name, value) in hints {
 					if let Ok(value) = HeaderValue::from_str(&value) {
@@ -5048,9 +5055,14 @@ mod tests {
 		let lower_app = raw_app.to_ascii_lowercase();
 		assert!(raw_app.starts_with("GET /app HTTP/1.1\r\n"));
 		assert!(lower_app.contains("\r\nsec-fetch-mode: navigate\r\n"));
+		assert!(lower_app.contains("\r\nsec-fetch-user: ?1\r\n"));
 		assert!(lower_app.contains("\r\nsec-fetch-dest: document\r\n"));
 		assert!(lower_app.contains("\r\nsec-fetch-site: none\r\n"));
-		assert!(lower_app.contains("\r\naccept: text/html,application/xhtml+xml\r\n"));
+		assert!(lower_app.contains("\r\nupgrade-insecure-requests: 1\r\n"));
+		assert!(lower_app.contains("\r\npriority: u=0, i\r\n"));
+		assert!(lower_app.contains(
+			"\r\naccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7\r\n"
+		));
 		assert!(lower_app.contains("\r\nuser-agent: "));
 		assert!(!lower_app.contains("\r\nx-super-properties:"));
 		assert!(!lower_app.contains("\r\nreferer:"));

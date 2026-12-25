@@ -123,6 +123,7 @@ struct SiteSnapshot {
 	last_op: Option<u8>,
 	elapsed_ms: Option<u64>,
 	reason: CloseReason,
+	socket_ready: bool,
 }
 /// A mutex only so the session future stays `Send`.
 #[derive(Default)]
@@ -132,8 +133,14 @@ impl SiteCell {
 		if let Ok(mut current) = self.0.lock() {
 			*current = SiteSnapshot {
 				site,
+				socket_ready: current.socket_ready,
 				..SiteSnapshot::default()
 			};
+		}
+	}
+	fn set_ready(&self, socket_ready: bool) {
+		if let Ok(mut current) = self.0.lock() {
+			current.socket_ready = socket_ready;
 		}
 	}
 	fn set_close(
@@ -142,6 +149,7 @@ impl SiteCell {
 		last_op: Option<u8>,
 		elapsed_ms: Option<u64>,
 		reason: CloseReason,
+		socket_ready: bool,
 	) {
 		if let Ok(mut current) = self.0.lock() {
 			*current = SiteSnapshot {
@@ -149,6 +157,7 @@ impl SiteCell {
 				last_op,
 				elapsed_ms,
 				reason,
+				socket_ready,
 			};
 		}
 	}
@@ -205,6 +214,7 @@ fn dispatch_label(name: &str) -> &'static str {
 		"MESSAGE_POLL_VOTE_REMOVE",
 		"MESSAGE_UPDATE",
 		"MESSAGE_REACTION_ADD",
+		"MESSAGE_REACTION_ADD_MANY",
 		"MESSAGE_REACTION_REMOVE",
 		"MESSAGE_REACTION_REMOVE_ALL",
 		"MESSAGE_REACTION_REMOVE_EMOJI",
@@ -606,11 +616,13 @@ pub fn debug_recovery_check() {
 	});
 }
 fn jitter_ms(max: u64) -> u64 {
-	SystemTime::now()
+	let nanos = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.unwrap_or_default()
-		.subsec_nanos() as u64
-		% max.max(1)
+		.subsec_nanos() as u64;
+	let lo = max / 10;
+	let hi = (max.saturating_mul(9) / 10).max(lo + 1);
+	lo + (nanos % (hi - lo))
 }
 
 // Explicit troubleshooting only. Each scope shares its budgets across reconnects.
@@ -1608,7 +1620,7 @@ async fn run_recoverable(
 			cause: site.cause(),
 			dispatch: site.dispatch(),
 			code: site.code(),
-			ready: established,
+			ready: snap.socket_ready,
 			recoveries: 0,
 			last_op: snap.last_op,
 			elapsed_ms: snap.elapsed_ms,
@@ -1723,6 +1735,7 @@ async fn run_session(
 	// Initial login is bounded, but an established session must survive long outages.
 	while was_ready || attempt < 6 {
 		site.set(Site::Local);
+		site.set_ready(false);
 		let next_backoff = std::mem::replace(&mut backoff, Backoff::Exponential);
 		if attempt > 0 {
 			calls.disconnected();
@@ -1820,14 +1833,14 @@ async fn run_session(
 			let code = u16::from(close.code);
 			let reason = CloseReason::from_wire(&close.reason);
 			let elapsed_ms = Some(connected_at.elapsed().as_millis() as u64);
-			site.set_close(code, last_sent_op, elapsed_ms, reason);
+			site.set_close(code, last_sent_op, elapsed_ms, reason, false);
 			if code == 4003 && was_ready && !*retried_4003 {
 				*retried_4003 = true;
 				report(Report {
 					cause: Site::Close(code).cause(),
 					dispatch: "",
 					code: Some(code),
-					ready: was_ready,
+					ready: false,
 					recoveries: 0,
 					last_op: last_sent_op,
 					elapsed_ms,
@@ -1858,6 +1871,7 @@ async fn run_session(
 			return Err(Failure::Protocol);
 		}
 		site.set(Site::Local);
+		site.set_ready(false);
 		outgoing_activity.update_presence(&own_presence.borrow_and_update())?;
 		outgoing_activity.update_afk(*afk.borrow_and_update());
 		let resuming = state.session.is_some() && state.sequence.is_some();
@@ -1866,10 +1880,16 @@ async fn run_session(
 		} else {
 			// Normal-user Identify with the same client properties as REST and standard v9
 			// client capabilities supported by MashCord's READY decoders (unofficial).
-			const IDENTIFY_CAPABILITIES: u64 =
-				(1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 9) | (1 << 10) | (1 << 13);
+			const IDENTIFY_CAPABILITIES: u64 = (1 << 0)
+				| (1 << 2) | (1 << 3)
+				| (1 << 4) | (1 << 5)
+				| (1 << 6) | (1 << 7)
+				| (1 << 9) | (1 << 10)
+				| (1 << 12) | (1 << 13)
+				| (1 << 14);
 			let mut properties: serde_json::Value =
 				serde_json::from_str(&client_core::fingerprint::properties()).unwrap_or_default();
+			properties["is_fast_connect"] = serde_json::Value::Bool(false);
 			if let Some(installation) = client_core::fingerprint::installation_id() {
 				properties["installation_id"] = installation.into();
 			}
@@ -2250,12 +2270,18 @@ async fn run_session(
 							// Reaction and poll vote counts are additive: do not apply a repeated dispatch or
 							// move the resume cursor backwards when one is replayed.
 							if packet.op == 0
-								&& matches!(packet.t.as_deref(), Some("MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE" | "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" | "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI"))
+								&& matches!(packet.t.as_deref(), Some("MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE" | "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_ADD_MANY" | "MESSAGE_REACTION_REMOVE" | "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI"))
 								&& packet.s.zip(state.sequence).is_some_and(|(next, last)| next <= last)
 							{ continue; }
 							if let Some(sequence) = packet.s { state.sequence = Some(sequence); }
 							match packet.op {
-								11 => { heartbeat.ack(); probe_deadline = None; }
+								11 => {
+									heartbeat.ack();
+									probe_deadline = None;
+									if ready_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(60)) {
+										*retried_4003 = false;
+									}
+								}
 								1 => {
 									let packet = serde_json::json!({"op":1,"d":state.sequence}).to_string();
 									if !send_op(&mut socket, Frame::Text(packet.into()), 1, &mut last_sent_op).await { break; }
@@ -2293,6 +2319,7 @@ async fn run_session(
 										let requests = ready.relationships.as_ref().map(|s| s.requests(&ready.users)).transpose().map_err(|_| Failure::ProtocolAt("Invalid friend request metadata"))?;
 										let restricted = ready.relationships.as_ref().map(|s| s.restricted(&ready.users)).transpose().map_err(|_| Failure::ProtocolAt("Invalid blocked or ignored user metadata"))?;
 										calls.session_reset();
+										ready.hydrate_private_recipients();
 										calls.remember_users(std::mem::take(&mut ready.users));
 										known_guilds=channel_events::ready_calls(&ready,&mut calls)?;
 										let mut participants = Vec::new();
@@ -2432,6 +2459,7 @@ async fn run_session(
 										state.failures = 0;
 										let now = Instant::now();
 										ready_at = Some(now);
+										site.set_ready(true);
 										supplemental_ready = false;
 										supplemental_deadline = Some(now + Duration::from_millis(1500));
 										report(Report {
@@ -2501,7 +2529,7 @@ async fn run_session(
 											action: Action::Milestone,
 										});
 									}
-									"RESUMED" => { emit(Event::Interaction(client_core::interactions::Event::Session(state.session.clone().ok_or(Failure::Protocol)?)))?; emit(Event::Resumed)?; state.failures = 0; ready_at = Some(Instant::now()); supplemental_ready = true; supplemental_deadline = None; },
+									"RESUMED" => { emit(Event::Interaction(client_core::interactions::Event::Session(state.session.clone().ok_or(Failure::Protocol)?)))?; emit(Event::Resumed)?; state.failures = 0; ready_at = Some(Instant::now()); site.set_ready(true); supplemental_ready = true; supplemental_deadline = None; },
 									"CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" | "CHANNEL_INFO" | "VOICE_CHANNEL_START_TIME_UPDATE" | "VOICE_STATE_UPDATE" | "VOICE_SERVER_UPDATE" | "STREAM_CREATE" | "STREAM_SERVER_UPDATE" | "STREAM_UPDATE" | "STREAM_DELETE" => calls.dispatch(packet.t.as_deref().unwrap_or(""),packet.d.get().as_bytes(),owner_id,&emit)?,
 									"VOICE_CHANNEL_STATUS_UPDATE" => {
 										#[derive(serde::Deserialize)]
@@ -2669,7 +2697,7 @@ async fn run_session(
 											user: vote.user_id, answer: vote.answer_id, add: packet.t.as_deref() == Some("MESSAGE_POLL_VOTE_ADD") }))?; }
 									}
 									"MESSAGE_UPDATE" => emit(Event::Patch(decode::<PatchDto>(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?.into_model()))?,
-									"MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" | "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI" => {
+									"MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_ADD_MANY" | "MESSAGE_REACTION_REMOVE" | "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI" => {
 										emit(Event::Reactions(reaction_event(packet.t.as_deref().unwrap_or(""), packet.d.get().as_bytes(), packet.s.is_some())?))?;
 									}
 									"MESSAGE_DELETE" => { let d: Deleted = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?; emit(Event::Delete { channel:d.channel_id, id:d.id })?; }
@@ -2865,14 +2893,15 @@ async fn run_session(
 								.as_ref()
 								.map_or(CloseReason::EMPTY, |f| CloseReason::from_wire(&f.reason));
 							let elapsed_ms = Some(connected_at.elapsed().as_millis() as u64);
-							site.set_close(code, last_sent_op, elapsed_ms, reason);
+							let socket_ready = ready_at.is_some();
+							site.set_close(code, last_sent_op, elapsed_ms, reason, socket_ready);
 							if code == 4003 && was_ready && !*retried_4003 {
 								*retried_4003 = true;
 								report(Report {
 									cause: Site::Close(code).cause(),
 									dispatch: "",
 									code: Some(code),
-									ready: was_ready,
+									ready: socket_ready,
 									recoveries: 0,
 									last_op: last_sent_op,
 									elapsed_ms,
@@ -2889,7 +2918,7 @@ async fn run_session(
 								cause: Site::Close(code).cause(),
 								dispatch: "",
 								code: Some(code),
-								ready: was_ready,
+								ready: socket_ready,
 								recoveries: 0,
 								last_op: last_sent_op,
 								elapsed_ms,
@@ -3234,6 +3263,7 @@ mod tests {
 		}
 		for name in [
 			"MESSAGE_REACTION_ADD",
+			"MESSAGE_REACTION_ADD_MANY",
 			"MESSAGE_REACTION_REMOVE",
 			"MESSAGE_REACTION_REMOVE_ALL",
 			"MESSAGE_REACTION_REMOVE_EMOJI",
@@ -3246,6 +3276,22 @@ mod tests {
 				}
 			));
 		}
+		assert_eq!(
+			dispatch_label("MESSAGE_REACTION_ADD_MANY"),
+			"MESSAGE_REACTION_ADD_MANY"
+		);
+		assert!(matches!(
+			reaction_event(
+				"MESSAGE_REACTION_ADD_MANY",
+				br#"{"channel_id":"2","message_id":"3","reactions":[]}"#,
+				true
+			)
+			.unwrap(),
+			ReactionEvent::Changed {
+				channel: Id(2),
+				message: Id(3)
+			}
+		));
 		assert!(matches!(
 			reaction_event(
 				"MESSAGE_REACTION_REMOVE_EMOJI",
@@ -3389,7 +3435,8 @@ mod tests {
 	                send(&mut socket, json!({"op":10,"d":{"heartbeat_interval":1000}})).await;
 	                let identify = packet(&mut socket).await;
 	                assert_eq!(identify["op"], 2);
-	                assert_eq!(identify["d"]["capabilities"], 9743);
+	                assert_eq!(identify["d"]["capabilities"], 30461);
+	                assert_eq!(identify["d"]["properties"]["is_fast_connect"], false);
 	                assert_eq!(identify["d"]["client_state"], json!({"guild_versions": {}}));
 	                let mut initial = ready(1, "synthetic-legacy-presence");
 	                initial["d"]["private_channels"] = json!([{"id":"2","type":1,"recipients":[{"id":"3","username":"Synthetic player"}]}]);

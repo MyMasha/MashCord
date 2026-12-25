@@ -209,6 +209,9 @@ impl UserDto {
 		}
 	}
 }
+fn recipient_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Id>, D::Error> {
+	lossy::Lossy::<Id, 64, true>::deserialize(d).map(|rows| rows.items)
+}
 #[derive(Deserialize)]
 pub struct ChannelDto {
 	#[serde(default)]
@@ -235,6 +238,9 @@ pub struct ChannelDto {
 	/// An unreadable recipient is dropped without losing the conversation.
 	#[serde(default, deserialize_with = "lossy::recipients")]
 	pub recipients: Vec<UserDto>,
+	/// User IDs referenced by `READY.users` when user objects are deduplicated.
+	#[serde(default, deserialize_with = "recipient_ids")]
+	pub recipient_ids: Vec<Id>,
 	#[serde(default)]
 	pub permission_overwrites: Option<Vec<Overwrite>>,
 	#[serde(default)]
@@ -654,6 +660,47 @@ mod channel_tests {
 			"A duplicate never replaces the first (hidden) channel"
 		);
 	}
+	#[test]
+	fn ready_hydrate_private_recipients_resolves_dm_and_group_dm_ids() {
+		let mut ready: Ready = decode(
+			br#"{
+				"user":{"id":"99","username":"Self"},
+				"session_id":"synthetic",
+				"resume_gateway_url":"wss://gateway.discord.gg",
+				"users":[
+					{"id":"10","username":"Alice"},
+					{"id":"20","username":"Bob"},
+					{"id":"30","username":"Carol"}
+				],
+				"private_channels":[
+					{"id":"1","type":1,"recipient_ids":["10"]},
+					{"id":"2","type":3,"recipient_ids":["20","30","999"]},
+					{"id":"3","type":1,"recipients":[{"id":"10","username":"Inline"}],"recipient_ids":["20"]},
+					{"id":"4","type":1,"recipient_ids":null}
+				]
+			}"#,
+		)
+		.unwrap();
+		ready.hydrate_private_recipients();
+		let (_, channels) = ready.navigation().unwrap();
+		let dm = channels.iter().find(|c| c.id == Id(1)).unwrap();
+		assert_eq!(dm.recipients.len(), 1);
+		assert_eq!(dm.recipients[0].id, Id(10));
+		assert_eq!(dm.recipients[0].name, "Alice");
+		let group = channels.iter().find(|c| c.id == Id(2)).unwrap();
+		assert_eq!(
+			group.recipients.iter().map(|u| u.id).collect::<Vec<_>>(),
+			vec![Id(20), Id(30)]
+		);
+		let inline = channels.iter().find(|c| c.id == Id(3)).unwrap();
+		assert_eq!(
+			inline.recipients.iter().map(|u| u.id).collect::<Vec<_>>(),
+			vec![Id(10)]
+		);
+		assert_eq!(inline.recipients[0].name, "Inline");
+		let null_ids = channels.iter().find(|c| c.id == Id(4)).unwrap();
+		assert!(null_ids.recipients.is_empty());
+	}
 }
 #[derive(Deserialize)]
 pub struct GuildDto {
@@ -769,6 +816,31 @@ pub struct Ready {
 	pub thread_changes: Vec<model::threads::Change>,
 }
 impl Ready {
+	/// Resolves deduplicated `recipient_ids` on private channels from [`Self::users`].
+	pub fn hydrate_private_recipients(&mut self) {
+		if self.users.is_empty()
+			|| !self
+				.private_channels
+				.iter()
+				.any(|c| c.recipients.is_empty() && !c.recipient_ids.is_empty())
+		{
+			return;
+		}
+		let mut users: std::collections::BTreeMap<Id, &UserDto> = std::collections::BTreeMap::new();
+		for user in &self.users {
+			users.entry(user.id).or_insert(user);
+		}
+		for channel in &mut self.private_channels {
+			if channel.recipients.is_empty() && !channel.recipient_ids.is_empty() {
+				channel.recipients = channel
+					.recipient_ids
+					.iter()
+					.take(64)
+					.filter_map(|id| users.get(id).copied().cloned())
+					.collect();
+			}
+		}
+	}
 	pub fn navigation(&mut self) -> Result<(Vec<Guild>, Vec<Channel>), DecodeError> {
 		let incoming = self.private_channels.len()
 			+ self.guilds.len()

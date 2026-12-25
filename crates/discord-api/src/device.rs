@@ -123,6 +123,24 @@ pub(crate) fn set_installation(id: &str) {
 	}
 }
 
+/// Seeds `https://discord.com` cookies from raw `Set-Cookie` header strings (for example
+/// those collected from the ephemeral login webview).
+pub fn seed_cookies(set_cookie_headers: &[String]) {
+	if set_cookie_headers.is_empty() {
+		return;
+	}
+	let Ok(uri) = "https://discord.com/".parse::<Uri>() else {
+		return;
+	};
+	let values: Vec<HeaderValue> = set_cookie_headers
+		.iter()
+		.filter_map(|raw| HeaderValue::from_str(raw).ok())
+		.collect();
+	if !values.is_empty() {
+		store().set_cookies(&mut values.iter(), &uri);
+	}
+}
+
 impl Device {
 	/// Saves the persistent cookies and the installation ID. The snapshot is taken under the
 	/// cookie lock and written outside it.
@@ -555,5 +573,39 @@ mod tests {
 
 		device.state.lock().unwrap().file = previous_file;
 		std::fs::remove_dir_all(directory).unwrap();
+	}
+
+	#[test]
+	fn seed_cookies_keeps_discord_cookies_and_ignores_foreign_domains() {
+		let _guard = TEST_LOCK.blocking_lock();
+		let device = store();
+		let (previous_file, previous_cookies, previous_saved) = {
+			let mut state = device.state.lock().unwrap();
+			(
+				state.file.take(),
+				std::mem::take(&mut state.cookies),
+				std::mem::take(&mut state.saved),
+			)
+		};
+
+		seed_cookies(&[
+			"__dcfduid=abc123; Domain=discord.com; Path=/; Secure; HttpOnly".to_owned(),
+			"__sdcfduid=def456; Domain=.discord.com; Path=/; Secure".to_owned(),
+			"evil=1; Domain=example.com; Path=/".to_owned(),
+			"sub=2; Domain=cdn.discord.com; Path=/".to_owned(),
+		]);
+
+		let seeded = sent(
+			device,
+			"https://discord.com/api/v10/users/@me",
+			Version::HTTP_2,
+		);
+		assert_eq!(seeded, ["__dcfduid=abc123", "__sdcfduid=def456"]);
+		assert!(sent(device, "https://example.com/", Version::HTTP_2).is_empty());
+
+		let mut state = device.state.lock().unwrap();
+		state.file = previous_file;
+		state.cookies = previous_cookies;
+		state.saved = previous_saved;
 	}
 }

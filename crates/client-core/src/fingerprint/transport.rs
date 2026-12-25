@@ -118,6 +118,21 @@ const WEBSOCKET_HEADER_ORDER: [&str; 12] = [
 	"Sec-WebSocket-Extensions",
 ];
 
+/// Chrome 131 TLS options scoped to HTTP/1.1 WebSocket upgrades so ALPN and ALPS agree
+/// instead of advertising `ALPN=http/1.1` alongside `ALPS=h2`.
+fn websocket_emulation() -> wreq::Emulation {
+	let mut emu = wreq::IntoEmulation::into_emulation(emulation());
+	if let Some(tls) = emu.tls_options.as_mut() {
+		tls.alpn_protocols = Some(std::borrow::Cow::Borrowed(&[
+			wreq::tls::AlpnProtocol::HTTP1,
+		]));
+		tls.alps_protocols = None;
+		tls.alps_use_new_codepoint = false;
+	}
+	emu.http2_options = None;
+	emu
+}
+
 /// Opens a WebSocket from discord.com's page origin with the browser TLS handshake.
 /// Proxies are not used, matching the previous direct Gateway and voice dialing.
 pub async fn websocket(
@@ -129,7 +144,8 @@ pub async fn websocket(
 		casing.insert(name);
 	}
 	let socket = wreq::Client::builder()
-		.emulation(emulation())
+		.emulation(websocket_emulation())
+		.http1_only()
 		.no_proxy()
 		.tcp_keepalive(std::time::Duration::from_secs(30))
 		.redirect(wreq::redirect::Policy::none())
@@ -200,5 +216,21 @@ mod tests {
 		let cookie_idx = names.iter().position(|n| *n == "cookie").unwrap();
 		let priority_idx = names.iter().position(|n| *n == "priority").unwrap();
 		assert!(cookie_idx < priority_idx);
+	}
+
+	#[test]
+	fn websocket_emulation_uses_http1_only_without_alps() {
+		let emu = websocket_emulation();
+		let tls = emu
+			.tls_options
+			.as_ref()
+			.expect("Chrome 131 emulation must carry TLS options");
+		assert_eq!(
+			tls.alpn_protocols.as_deref(),
+			Some(&[wreq::tls::AlpnProtocol::HTTP1][..])
+		);
+		assert!(tls.alps_protocols.is_none());
+		assert!(!tls.alps_use_new_codepoint);
+		assert!(emu.http2_options.is_none());
 	}
 }

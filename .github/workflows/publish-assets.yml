@@ -55,7 +55,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           $zipPrimary = "release-assets/mashcord-$env:TAG-Windows-X64.zip"
-          Compress-Archive -Path "$env:PACKAGE_ROOT/*" -DestinationPath $zipPrimary -Force
+          python -c "import os, pathlib, zipfile; root = pathlib.Path(os.environ['PACKAGE_ROOT']); out = pathlib.Path('$zipPrimary'); files = sorted(p for p in root.rglob('*') if p.is_file()); zf = zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED); [zf.write(p, p.relative_to(root).as_posix()) for p in files]; bad = [n for n in zf.namelist() if '\\' in n]; zf.close(); assert not bad, bad; print(f'packed {len(files)} entries, 0 backslashes')"
           Copy-Item -LiteralPath $zipPrimary -Destination "release-assets/mashcord-windows-x64.zip" -Force
           $installer = Get-ChildItem -Path "dist-installer/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($installer) {
@@ -153,33 +153,29 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — Fix Cloudflare 40333 (Chrome131) & Hydratation READY
+          NOTES="## MashCord ${TAG} — LoginView Handoff, WebSocket TLS & IDENTIFY 30461
 
-          ### Correctifs critiques : Cloudflare & Transport TLS
-          - **Fix définitif Cloudflare \`403\` / \`40333\`** : bascule vers \`Profile::Chrome131\` désactivant \`alps_use_new_codepoint(true)\` pour compatibilité ALPS stricte.
-          - **Retrait de \`.orig_headers(...)\` sur \`api_client()\`** : suppression des en-têtes d'origine redondants/incompatibles côté transport REST.
-          - **Pré-chauffe \`/app\`** : amorçage de la session HTTP/cookies avant les appels API authentifiés.
-
-          ### Hydratation READY, Gateway & Auth
-          - **Hydratation dès \`READY.user_settings_proto\`** : chargement immédiat de \`guild_folders\`, \`activity_sharing\` et \`messaging_permissions\` sans requêtes REST bloquantes redondantes.
-          - **Gating \`READY_SUPPLEMENTAL\` & retry unique \`4003\`** : séquencement propre du démarrage Gateway avec reprise unique sur \`4003\`.
-          - **Purge \`ForgetAccount(id)\` sur \`4004\`** : nettoyage propre du compte lorsque le token est définitivement invalide.
-          - **\`command_rejected\` fidèle** : préservation du message d'erreur réel renvoyé par le runtime/serveur.
-          - **Diagnostics enrichis** : contrôle de verbosité via \`MASHCORD_DIAGNOSTICS_LEVEL\`.
+          ### Correctifs principaux
+          - **Handoff \`LoginView\` aligné sur Chrome 131** : UA \`Chrome/131.0.0.0\` sous Windows, transfert sécurisé des cookies \`discord.com\` et de \`x-installation-id\` avant fermeture, blocage du WebSocket concurrent \`gateway.discord.gg\` (\`remote-auth-gateway.discord.gg\` préservé pour le QR code), exclusion des routes pré-auth de la capture de token.
+          - **Transport TLS WebSocket corrigé** : suppression de la contradiction \`ALPN=http/1.1\` + \`ALPS=h2\` sur \`wss://gateway.discord.gg\` via \`websocket_emulation()\` et \`.http1_only()\`.
+          - **Restauration de \`rest_header_order()\` & en-têtes \`/app\`** : ordre Chromium restauré sur \`api_client()\`, en-têtes complets Chrome 131 dans \`warm_device_cookies()\`, ajout de \`device_model_name: \"\"\` dans \`X-Super-Properties\`.
+          - **Gateway \`IDENTIFY 30461\` (aligné sur Discord Web build \`700817\`)** : activation de \`DEDUPE_USER_OBJECTS\`, \`PRIORITIZED_READY_PAYLOAD\` (\`READY_SUPPLEMENTAL\`) et \`PASSIVE_GUILD_UPDATE_V2\` avec hydratation \`ChannelDto.recipient_ids\`, ajout de \`is_fast_connect: false\`, support de \`MESSAGE_REACTION_ADD_MANY\`.
+          - **Télémétrie & stabilité Gateway** : suivi \`ready\` par socket (plus de faux positif \`ready=1\` sur retry \`4004\`), jitter \`op 1\` borné \`[10%..90%]\`, et reset \`retried_4003\` uniquement après \`>= 60s\` post-\`READY\`.
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
-          - \`mashcord-${TAG}-Windows-X64.zip\` / \`mashcord-windows-x64.zip\` : archive auto-updater & portable Windows x64
+          - \`mashcord-${TAG}-Windows-X64.zip\` / \`mashcord-windows-x64.zip\` : archive auto-updater & portable Windows x64 (chemins POSIX \`/\`)
           - \`mashcord.exe\` : exécutable autonome Windows x64
           - \`mashcord-${TAG}-Linux-X64.tar.gz\` : archive portable Linux x64
           - \`SHA256SUMS.txt\` : empreintes SHA-256 vérifiées par l'auto-updater"
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --title "MashCord ${TAG} — Fix Cloudflare 40333 (Chrome131) & Hydratation READY" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --draft=false --title "MashCord ${TAG} — LoginView Handoff, WebSocket TLS & IDENTIFY 30461" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" release-assets/* \
-              --title "MashCord ${TAG} — Fix Cloudflare 40333 (Chrome131) & Hydratation READY" \
+              --draft=false \
+              --title "MashCord ${TAG} — LoginView Handoff, WebSocket TLS & IDENTIFY 30461" \
               --notes "${NOTES}" \
               --latest
           fi

@@ -7462,6 +7462,23 @@ impl Desktop {
 		if let Some(login) = &self.login {
 			login.pump();
 			if let Some(secret) = login.token() {
+				let cookies = login.discord_cookies();
+				let install_id = login.installation_id();
+				if !cookies.is_empty() {
+					discord_api::device::seed_cookies(&cookies);
+				}
+				if let Some(ref id) = install_id {
+					client_core::fingerprint::set_installation_id(id);
+				}
+				diagnostics::record_fields(
+					diagnostics::Category::Session,
+					diagnostics::Level::Info,
+					"login handoff seeded",
+					&[
+						("cookies", cookies.len().into()),
+						("has_installation_id", install_id.is_some().into()),
+					],
+				);
 				self.connect(secret, true, ctx);
 			} else if login.expired() {
 				let crashed = login.crashed();

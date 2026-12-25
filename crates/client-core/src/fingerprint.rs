@@ -168,6 +168,7 @@ pub fn properties() -> String {
 	format!(
 		concat!(
 			"{{\"os\":\"{os}\",\"browser\":\"{browser}\",\"device\":\"\",",
+			"\"device_model_name\":\"\",",
 			"\"system_locale\":\"{locale}\",\"has_client_mods\":false,",
 			"\"browser_user_agent\":\"{ua}\",\"browser_version\":\"{version}\",",
 			"\"os_version\":\"{os_version}\",\"referrer\":\"\",\"referring_domain\":\"\",",
@@ -330,6 +331,7 @@ mod tests {
 		for required in [
 			"\"browser\":\"Chrome\"",
 			"\"device\":\"\"",
+			"\"device_model_name\":\"\"",
 			"\"has_client_mods\":false",
 			"\"browser_version\":\"131.0.0.0\"",
 			"\"referrer\":\"\"",
