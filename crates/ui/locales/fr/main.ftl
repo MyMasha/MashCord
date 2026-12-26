@@ -1060,8 +1060,6 @@ extensions-ui-toolbar-working-on-your-last-action = Travailler sur votre derniè
 
 ## crates/ui/src/fonts.rs
 # Context: show
-fonts-show-import-font = Importer la police…
-# Context: show
 fonts-show-inter-default = Inter (par défaut)
 # Context: show
 fonts-show-interface-font = Police d'interface
@@ -1673,22 +1671,16 @@ main-restoring-screen-use-a-different-account = Utiliser un autre compte
 main-restoring-screen-welcome-back = Content de te revoir
 # Context: sign_in_accounts
 main-sign-in-accounts-saved-accounts = Comptes enregistrés
-# Context: sign_in_consent
-main-sign-in-consent-passwords-and-2fa-stay-on-discord-s-own-login-page = Les mots de passe et 2FA restent sur la propre page de connexion de Discord ; seul le jeton de session est conservé dans le magasin d'informations d'identification de votre système d'exploitation.
 # Context: sign_in_disclosures
 main-sign-in-disclosures-about-mashcord = À propos de MashCord
 # Context: sign_in_disclosures
 main-sign-in-disclosures-connect-with-this-token = Connectez-vous avec ce jeton
 # Context: sign_in_disclosures
-main-sign-in-disclosures-for-owners-who-already-hold-a-valid-discord-session-token = Pour les propriétaires qui détiennent déjà un jeton de session Discord valide, par exemple provenant d'une autre installation MashCord connectée. Les mots de passe et 2FA ne sont jamais utilisés ici ; cela contourne entièrement la page de connexion hébergée par Discord.
-# Context: sign_in_disclosures
 main-sign-in-disclosures-forget-saved-login = Oublier la connexion enregistrée
 # Context: sign_in_disclosures
 main-sign-in-disclosures-session-token = Jeton de session
-# Context: sign_in_disclosures
-main-sign-in-disclosures-sign-in-with-a-session-token = Connectez-vous avec un jeton de session
 # Context: sign_in_header
-main-sign-in-header-continue-with-a-saved-account-or-sign-in-with-another = Continuez avec un compte enregistré ou connectez-vous avec un autre.
+main-sign-in-header-continue-with-a-saved-account-or-sign-in-with-another = Choisissez un compte pour continuer
 # Context: sign_in_header
 main-sign-in-header-sign-in-with-your-discord-account-to-get-started = Connectez-vous avec votre compte Discord pour commencer.
 # Context: sign_in_header
@@ -1704,11 +1696,11 @@ main-sign-in-preview-sample-conversations-no-discord-connection = Exemples de co
 # Context: sign_in_screen
 main-sign-in-screen-independent-and-open-source-not-affiliated-with-discord = Indépendant et open source. Non affilié à Discord.
 # Context: sign_in_screen
-main-sign-in-screen-mashcord = MashCorde
+main-sign-in-screen-mashcord = MashCord
 # Context: ui
 main-ui-cancel = Annuler
 # Context: ui
-main-ui-discord-com-temporary-login-window-passwords-and-2fa-never-leave = discord.com · fenêtre de connexion temporaire · les mots de passe et 2FA ne quittent jamais la page
+main-ui-discord-com-temporary-login-window-passwords-and-2fa-never-leave = Fenêtre de connexion Discord temporaire
 # Context: ui
 main-ui-loading-discord-com = Chargement de discord.com…
 # Context: ui
@@ -3497,12 +3489,6 @@ settings-activity-reading-programs = Lecture des programmes en cours…
 settings-activity-no-matching-programs = Aucun programme correspondant n'est en cours d'exécution.
 # Context: activity_settings
 settings-activity-add-game = Ajouter le jeu
-# Context: appearance_menu
-settings-appearance-menu-display = Afficher
-# Context: appearance_menu
-settings-appearance-menu-mode = Mode
-# Context: appearance_menu
-settings-appearance-menu-theme = Thème
 # Context: appearance_settings
 settings-appearance-settings-accent = Accent
 # Context: appearance_settings
@@ -5786,3 +5772,463 @@ events-end-time-label = Fin (ISO-8601 UTC)
 events-description-label = Description
 status-disconnected = Déconnecté
 connection-banner-retry = Réessayer la connexion
+
+archives-show-no-older-thread-matches-this-search = Aucun fil plus ancien ne correspond à cette recherche.
+
+# Context: viewer
+attachments-viewer-copy-attachment-id = Copier l'identifiant de la pièce jointe
+
+# Context: viewer
+attachments-viewer-copy-media-link = Copier le lien du média
+
+# Context: viewer
+attachments-viewer-filename = Nom du fichier
+
+# Context: viewer
+attachments-viewer-more = Plus
+
+# Context: viewer
+attachments-viewer-size = Taille
+
+# Context: viewer
+attachments-viewer-view-details = Voir les détails
+
+# Context: viewer
+attachments-viewer-zoom-in = Zoom avant
+
+# Context: poll_result
+embeds-poll-result-no-votes = Personne n'a voté
+
+# Context: poll_result
+embeds-poll-result-tie = Il n'y a eu aucun gagnant
+
+# Context: poll_result
+embeds-poll-result-view-poll = Voir le sondage
+
+# Context: poll_result
+embeds-poll-result-winning-answer = Réponse gagnante
+
+# Context: card_body
+extensions-ui-card-body-details = Détails
+
+# Context: details_modal
+extensions-ui-details-modal-author = Auteur
+
+# Context: details_modal
+extensions-ui-details-modal-capabilities = Autorisations
+
+# Context: details_modal
+extensions-ui-details-modal-disable = Désactiver l'extension
+
+# Context: details_modal
+extensions-ui-details-modal-enable-to-use-tools = Activez cette extension pour utiliser ses paramètres et ses outils.
+
+# Context: details_modal
+extensions-ui-details-modal-license = Licence
+
+# Context: details_modal
+extensions-ui-details-modal-no-capabilities = Aucune autorisation demandée.
+
+# Context: details_modal
+extensions-ui-details-modal-no-description = Aucune description fournie.
+
+# Context: details_modal
+extensions-ui-details-modal-no-panel-actions = Cette extension ne déclare aucun paramètre ni outil de panneau.
+
+# Context: details_modal
+extensions-ui-details-modal-package-information-and-native-tools = Informations sur le paquet et paramètres natifs.
+
+# Context: details_modal
+extensions-ui-details-modal-plugin-id = ID du plugin
+
+# Context: details_modal
+extensions-ui-details-modal-retry-cleanup = Réessayer le nettoyage
+
+# Context: details_modal
+extensions-ui-details-modal-review-enable = Examiner et activer
+
+# Context: details_modal
+extensions-ui-details-modal-settings-and-tools = Paramètres et outils
+
+# Context: details_modal
+extensions-ui-details-modal-version = Version
+
+fonts-show-loading = Chargement des polices installées…
+
+fonts-show-no-match = Aucune police installée ne correspond à votre recherche.
+
+fonts-show-none-installed = Aucune police installée n'a été trouvée sur ce système.
+
+fonts-show-search = Rechercher une police installée
+
+game-mentions-empty = Aucun jeu correspondant.
+
+game-mentions-header = JEUX CORRESPONDANT À @{ $query }
+
+game-mentions-loading = Chargement des jeux…
+
+game-mentions-retry = Réessayer
+
+game-mentions-unavailable = Les jeux sont indisponibles.
+
+general-graphics-api = API graphique
+
+general-graphics-api-description = Prend effet après le redémarrage de MashCord. Utilise Automatique si l'API sélectionnée ne peut pas afficher cette fenêtre.
+
+general-graphics-api-env-override = WGPU_BACKEND contrôle l'API pour ce lancement. Supprimez cette variable d'environnement pour utiliser ce paramètre.
+
+gif-favorites-sync-failed = La synchronisation a échoué ; les favoris locaux sont conservés. Actualisez avant de tenter une autre modification synchronisée.
+
+# Synchronized favorite GIFs (unofficial account settings).
+gif-favorites-sync-refresh = Actualiser depuis Discord
+
+gif-favorites-sync-unconfirmed = La modification des favoris n'a pas été confirmée. Actualisez avant de réessayer.
+
+gif-favorites-sync-unsupported = Les favoris Discord ne sont pas pris en charge ou dépassent la limite de sécurité.
+
+invites-show-established = Créé le { $date }
+
+invites-show-in-voice = { $count } en vocal
+
+invites-show-join-voice = Rejoindre le vocal
+
+invites-show-members-see-voice = Seuls les membres du serveur peuvent voir qui est en vocal
+
+invites-show-no-one-in-voice = Personne n'est actuellement en vocal
+
+## Composer notification and timestamp shortcuts
+mention-shortcut-silent = @silent — envoyer sans notifications push
+
+mention-shortcut-time = @time — choisir un horodatage
+
+message-silent-hint = Les notifications push et de bureau sont désactivées. Les badges de mention s'appliquent toujours.
+
+message-silent-indicator = Silencieux
+
+public-upload-add = Ajouter au brouillon
+
+public-upload-cancel = Annuler
+
+public-upload-cancel-upload = Annuler l'envoi
+
+public-upload-close = Fermer
+
+public-upload-copy = Copier le lien
+
+public-upload-draft-full = Le brouillon est plein ; copiez le lien public avant de fermer
+
+public-upload-error-busy = Attendez la fin de l'opération en cours sur la pièce jointe
+
+public-upload-error-cancelled = Envoi public annulé ; des octets déjà reçus peuvent rester sur l'hébergeur de fichiers
+
+public-upload-error-changed = Le fichier a changé ou n'est plus disponible ; sélectionnez-le à nouveau
+
+public-upload-error-conversation = Revenez à la conversation d'origine et vérifiez à nouveau le fichier avant de l'envoyer publiquement
+
+public-upload-error-failed = L'envoi public a échoué ; des octets déjà reçus peuvent rester sur l'hébergeur de fichiers
+
+public-upload-error-incomplete = L'envoi public est incomplet ; des octets déjà reçus peuvent rester sur l'hébergeur de fichiers
+
+public-upload-error-interrupted = L'envoi public a été interrompu ; des octets déjà reçus peuvent rester sur l'hébergeur de fichiers
+
+public-upload-error-invalid-link = L'hébergeur de fichiers a renvoyé un lien invalide
+
+public-upload-error-missing = Sélectionnez à nouveau le fichier avant de l'envoyer publiquement
+
+public-upload-error-prepare = Impossible de préparer l'envoi public
+
+public-upload-error-rejected = L'hébergeur de fichiers a refusé l'envoi ; aucun message Discord n'a été envoyé
+
+public-upload-error-response-limit = La réponse de l'hébergeur de fichiers a dépassé sa limite
+
+public-upload-error-selection = La sélection a changé ; vérifiez à nouveau le fichier avant de l'envoyer publiquement
+
+public-upload-error-unavailable = Cet hébergeur est hors service ou n'accepte pas les envois pour le moment. Réessayez avec un autre hébergeur.
+
+public-upload-heading = Partager avec un lien public
+
+public-upload-host = Hébergeur de fichiers
+
+public-upload-host-catbox = Jusqu'à 200 Mo (GIF 20 Mo) · peut être supprimé après deux ans sans accès
+
+# Explicit public attachment hosting
+public-upload-host-file = Partager plutôt un lien…
+
+public-upload-host-litterbox = Jusqu'à 1 Go · temporaire, supprimé après 72 heures
+
+public-upload-host-x0at = Jusqu'à 1 Go · conservé de 3 à 100 jours, plus longtemps pour les petits fichiers
+
+public-upload-leave = Quitter annule les envois publics et supprime le lien de la fenêtre. Les fichiers déjà envoyés peuvent rester sur l'hébergeur ; copiez le lien avant de continuer.
+
+public-upload-limits = Ce fichier est trop volumineux ou d'un type non accepté par cet hébergeur
+
+public-upload-offline = Aperçu hors ligne · aucun fichier n'est envoyé
+
+public-upload-over-limit = { $size } · au-dessus de votre limite d'envoi Discord de { $limit }
+
+public-upload-oversized = Les fichiers de plus de { $limit } ne peuvent pas être envoyés avec votre offre. Supprimez-les ou partagez plutôt un lien.
+
+public-upload-preparing = Préparation de l'envoi public…
+
+public-upload-privacy = Toute personne disposant du lien peut ouvrir ce fichier. Il est envoyé tel quel, métadonnées comprises, en dehors de Discord, et MashCord ne pourra pas le supprimer par la suite.
+
+public-upload-retry = Réessayer
+
+public-upload-return = Revenez à la conversation d'origine pour ajouter son lien.
+
+public-upload-review = Rien n'est encore envoyé. Ajoutez le lien à votre brouillon ou copiez-le, puis envoyez-le vous-même.
+
+public-upload-subtitle = Envoyez le fichier vers un hébergeur public et envoyez son lien à la place d'une pièce jointe Discord
+
+public-upload-upload = Envoyer vers { $host }
+
+public-upload-uploading = Envoi vers { $host } · { $sent } sur { $total }
+
+# Context: chat_reading_settings
+reading-chat-reading-settings-hide-blocked-messages = Masquer les messages des utilisateurs bloqués
+
+# Context: chat_reading_settings
+reading-chat-reading-settings-hide-blocked-messages-description = Masque les auteurs bloqués dans la discussion sur cet appareil. Les messages restent sur Discord et l'état lu/non lu ne change pas.
+
+# Context: chat_reading_settings
+reading-chat-reading-settings-hide-ignored-messages = Masquer aussi les messages des utilisateurs ignorés
+
+# Context: chat_reading_settings
+reading-chat-reading-settings-hide-ignored-messages-description = Inclut les auteurs ignorés dans le filtre local. Un état de relation inconnu ne masque jamais un message.
+
+server-notifications-all = Tous les messages
+
+server-notifications-default = Utiliser le paramètre par défaut du serveur
+
+server-notifications-default-all = Actuellement : tous les messages
+
+server-notifications-default-mentions = Actuellement : mentions uniquement
+
+server-notifications-default-unknown = Le paramètre par défaut du serveur est indisponible
+
+server-notifications-everyone = Supprimer @everyone et @here
+
+server-notifications-mentions = Mentions uniquement
+
+server-notifications-mute = Mettre le serveur en sourdine
+
+server-notifications-nothing = Rien
+
+server-notifications-offline = Reconnectez-vous pour modifier les paramètres de notification.
+
+server-notifications-roles = Supprimer les mentions de rôle
+
+server-notifications-save = Enregistrer les modifications
+
+server-notifications-saving = Enregistrement…
+
+server-notifications-title = Paramètres de notification
+
+server-notifications-unknown = Certains paramètres sont indisponibles. L'enregistrement ne modifie que les options sélectionnées.
+
+settings-auto-idle = Passer en inactif en cas d'absence
+
+settings-auto-idle-description = S'afficher comme Inactif après la durée ci-dessous sans saisie clavier ni souris, ou immédiatement lorsque vous verrouillez votre ordinateur. Ne s'applique pas pendant les appels vocaux.
+
+settings-chat-box = Zone de discussion
+
+settings-convert-emoticons = Convertir automatiquement les émoticônes de vos messages en émojis
+
+settings-convert-emoticons-description = Convertit les émoticônes isolées telles que :) en 🙂 lors de l'envoi ou de la modification d'un message. Le code et les liens restent inchangés.
+
+settings-cosmetics-all = Afficher tous les éléments cosmétiques
+
+settings-cosmetics-all-description = Tout ce qui suit en une fois. Le désactiver affiche aussi les noms en dégradé en une seule couleur.
+
+settings-cosmetics-clan-tags = Tags de serveur
+
+settings-cosmetics-clan-tags-description = Le tag de serveur qu'une personne porte à côté de son nom.
+
+settings-cosmetics-gradient-names = Noms en dégradé
+
+settings-cosmetics-gradient-names-description = Noms de rôle et Nitro qui mélangent plusieurs couleurs. Désactivé, ils s'affichent dans leur première couleur.
+
+settings-idle-after = Inactif après
+
+settings-idle-after-minutes =
+    { $count ->
+        [one] { $count } minute
+       *[other] { $count } minutes
+    }
+
+settings-preload-on-hover = Précharger au survol
+
+settings-preload-on-hover-description = Charge une conversation, un profil ou le sélecteur de GIF lorsque le pointeur reste dessus, afin qu'il s'ouvre instantanément. Utilise les mêmes requêtes qu'une ouverture, au maximum 12 par minute pour chaque type.
+
+setup-appearance-body = Le mode et les couleurs s'appliquent dès que vous les choisissez
+
+## crates/ui/src/setup.rs
+setup-appearance-title = Personnalisez votre interface
+
+setup-back = Retour
+
+setup-chat-body = Taille du texte, espacement des messages et horloge sur chaque message
+
+setup-chat-title = Lisibilité de la discussion
+
+setup-continue = Continuer
+
+setup-desktop-body = Ouverture de MashCord au démarrage, barre de titre et zone de notification
+
+setup-desktop-title = Sur votre bureau
+
+setup-done = Terminé
+
+setup-later-in-settings = Tout cela reste disponible dans les Paramètres
+
+setup-notifications-body = Ce que fait MashCord lorsqu'un message arrive pendant que vous êtes ailleurs
+
+setup-notifications-desktop-description = Bannières pour les messages privés et les mentions. Ajustez les serveurs et salons depuis leurs menus.
+
+setup-notifications-sounds = Sons de notification
+
+setup-notifications-sounds-description = Sons de message, d'appel et de vocal. Choisissez-les individuellement dans les Paramètres.
+
+setup-notifications-title = Ce qui vous alerte
+
+setup-profiles-body = Ce que cet appareil affiche autour des personnes et de leurs noms
+
+setup-profiles-title = Cosmétiques de profil
+
+setup-run-again = Relancer la configuration initiale
+
+setup-run-again-action = Démarrer
+
+setup-run-again-description = Parcourir à nouveau l'apparence, la fenêtre, le bureau, les cosmétiques, la discussion, les notifications et le vocal.
+
+setup-skip = Passer
+
+setup-voice-body = Votre son en appel. Les périphériques et niveaux se trouvent dans les Paramètres.
+
+setup-voice-noise-description = Filtre les claviers, ventilateurs et bruits ambiants avant qu'ils ne quittent votre microphone.
+
+setup-voice-title = Votre microphone
+
+setup-window-body = Laisser apparaître votre bureau derrière les panneaux de MashCord
+
+setup-window-restart = MashCord doit redémarrer pour activer ou désactiver la transparence. Votre choix est enregistré dès maintenant.
+
+setup-window-title = Voir à travers la fenêtre
+
+setup-window-transparency-description = Les thèmes peuvent ajuster l'effet lorsqu'elle est activée.
+
+timeline-message-actions-translate = Traduire (ouvre le navigateur)
+
+timestamp-picker-cancel = Annuler
+
+timestamp-picker-clock = Heure (HH:MM:SS)
+
+timestamp-picker-date = Date (AAAA-MM-JJ)
+
+timestamp-picker-format = Format d'affichage
+
+timestamp-picker-insert = Insérer
+
+timestamp-picker-invalid = Saisissez une date, une heure et un décalage UTC valides.
+
+timestamp-picker-offset = Décalage UTC (±HH:MM)
+
+timestamp-picker-offset-hint = Commence avec votre décalage local actuel. Ajustez pour un autre fuseau horaire ou l'heure d'été.
+
+timestamp-picker-rejected = Le brouillon a changé ou l'horodatage ne tient pas. Annulez et réessayez.
+
+timestamp-picker-title = Insérer un horodatage
+
+timestamp-style-d = Date courte
+
+timestamp-style-default = Date et heure par défaut
+
+timestamp-style-f = Date et heure
+
+timestamp-style-full = Date et heure complètes
+
+timestamp-style-long-date = Date longue
+
+timestamp-style-long-time = Heure avec secondes
+
+timestamp-style-relative = Temps relatif
+
+timestamp-style-short-date-seconds = Date et heure courtes avec secondes
+
+timestamp-style-short-date-time = Date et heure courtes
+
+timestamp-style-t = Heure courte
+
+# Avatar badge while someone is typing.
+typing-badge-typing = En train d'écrire…
+
+video-show-player-mute = Couper le son
+
+video-show-player-unmute = Rétablir le son
+
+voice-connection-average-ping = Ping moyen : { $value }
+
+voice-connection-last-ping = Dernier ping : { $value }
+
+voice-connection-ping-description = Temps d'aller-retour vers le serveur de signalisation vocale.
+
+voice-connection-ping-pending = En attente du premier ping…
+
+voice-connection-ping-value = { $millis } ms
+
+voice-connection-title = Connexion
+
+voice-disconnect-member = Déconnecter
+
+voice-move-to = Déplacer vers
+
+voice-server-mute = Couper le micro (serveur)
+
+voice-server-unmute = Rétablir le micro (serveur)
+
+# Native sign-in form (email, password, MFA and QR code).
+native-login-email-or-phone = E-mail ou numéro de téléphone
+native-login-password = Mot de passe
+native-login-forgot-password = Mot de passe oublié ?
+native-login-log-in = Se connecter
+native-login-logging-in = Connexion en cours…
+native-login-need-an-account = Besoin d'un compte ?
+native-login-register = S'inscrire
+native-login-or = ou
+native-login-back-to-saved-accounts = Retour aux comptes enregistrés
+native-login-credentials-note = Votre mot de passe et vos codes sont envoyés directement à Discord et ne sont jamais enregistrés.
+native-login-mfa-title = Authentification à deux facteurs
+native-login-mfa-totp-subtitle = Saisissez le code à 6 chiffres de votre application d'authentification
+native-login-mfa-sms-subtitle = Saisissez le code envoyé par SMS par Discord sur votre téléphone
+native-login-mfa-backup-subtitle = Saisissez l'un de vos codes de secours
+native-login-mfa-totp-label = Code d'authentification
+native-login-mfa-sms-label = Code SMS
+native-login-mfa-backup-label = Code de secours
+native-login-mfa-six-digits = Code à 6 chiffres
+native-login-mfa-eight-characters = Code de secours à 8 caractères
+native-login-mfa-use-authenticator = Utiliser votre application d'authentification
+native-login-mfa-use-sms = Recevoir un code par SMS
+native-login-mfa-use-backup = Utiliser un code de secours
+native-login-mfa-resend-sms = Renvoyer le code
+native-login-sms-sent = Discord a envoyé un code sur votre téléphone.
+native-login-back-to-login = Retour à la connexion
+native-login-captcha-title = Minute ! Êtes-vous humain ?
+native-login-captcha-subtitle = Veuillez confirmer que vous n'êtes pas un robot
+native-login-captcha-cancel = Annuler
+native-login-qr-title = Se connecter avec un code QR
+native-login-qr-detail = Scannez avec l'application mobile Discord pour vous connecter.
+native-login-qr-expired = Ce code a expiré.
+native-login-qr-unavailable = Impossible de charger le code QR.
+native-login-qr-refresh = Actualiser
+native-login-qr-check-your-phone = Vérifiez votre téléphone !
+native-login-qr-logging-in-as = Connexion en tant que { $name }
+native-login-qr-confirm-on-phone = Confirmez sur votre téléphone.
+native-login-qr-not-me = Ce n'est pas moi, recommencer
+native-login-settings = Paramètres
+native-login-more-token = Jeton de session
+native-login-more-web = Connexion web
+native-login-token-detail = Collez un jeton de session que vous possédez déjà, par exemple depuis une autre installation de MashCord.
+native-login-about-risk = Les clients non officiels comme MashCord peuvent exposer votre compte Discord à des risques.
+native-login-about-storage = Les messages et brouillons sont mis en cache sur cet appareil. Votre connexion est conservée dans le gestionnaire d'identifiants du système.
+native-login-web-detail = Ouvre la page de connexion de Discord dans une fenêtre temporaire. Nécessaire pour les clés de sécurité et les clés d'accès.
+native-login-web-open = Ouvrir la page de connexion de Discord

@@ -42,7 +42,7 @@ fn accept_cmdline(reader: impl std::io::Read, into: &mut Vec<String>) -> std::io
 /// `"image.exe","1234","Console","1","12,345 K"`: the image name and process id, unless
 /// it runs in the non-interactive services session. The session name is localized; its
 /// number is not.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn interactive_image(line: &str) -> Option<(&str, u32)> {
 	let mut fields = line.strip_prefix('"')?.split("\",\"");
 	let name = fields.next()?;
@@ -125,11 +125,7 @@ mod native {
 
 #[cfg(target_os = "windows")]
 mod native {
-	use super::{MAX_PATH, MAX_PROCESSES, accept, interactive_image, path_or_image};
-	use std::os::windows::process::CommandExt;
-	use std::process::Command;
-
-	const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+	use super::{MAX_PATH, MAX_PROCESSES, accept, path_or_image};
 
 	/// The full image path, read through a handle that grants nothing but limited queries.
 	/// `None` for a process this user may not query, such as one guarded by anti-cheat.
@@ -164,26 +160,58 @@ mod native {
 		String::from_utf16(buffer.get(..length as usize)?).ok()
 	}
 
-	/// `tasklist` lists image names and ids; the path is then read per process, because a
-	/// bare name such as `gh.exe` or `cl.exe` is shared by unrelated programs and games.
+	/// `WTSEnumerateProcessesW` lists image names, session ids and process ids without
+	/// spawning a subprocess; the full path is then read per process, because a bare name
+	/// such as `gh.exe` or `cl.exe` is shared by unrelated programs and games.
 	/// A process that cannot be queried keeps its bare image name.
 	/// Session 0 holds only services, never a game the user is playing; Intel's `LMS.exe`
 	/// service there otherwise matches "Last Man Standing".
+	#[allow(unsafe_code)]
 	pub fn running() -> std::io::Result<Vec<String>> {
-		let output = Command::new("tasklist.exe")
-			.args(["/nh", "/fo", "csv"])
-			.creation_flags(CREATE_NO_WINDOW)
-			.output()?;
-		if !output.status.success() {
-			return Err(std::io::Error::other("process list is unavailable"));
+		use windows::Win32::System::RemoteDesktop::{
+			WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory,
+		};
+
+		struct ProcessTable {
+			ptr: *mut WTS_PROCESS_INFOW,
+			count: u32,
 		}
-		let mut paths = Vec::new();
-		for line in String::from_utf8_lossy(&output.stdout).lines() {
-			if paths.len() >= MAX_PROCESSES {
-				break;
+		impl Drop for ProcessTable {
+			fn drop(&mut self) {
+				if !self.ptr.is_null() {
+					// SAFETY: `self.ptr` was allocated by a successful WTSEnumerateProcessesW call.
+					unsafe { WTSFreeMemory(self.ptr.cast()) };
+				}
 			}
-			if let Some((name, pid)) = interactive_image(line) {
-				accept(&path_or_image(name, image_path(pid)), &mut paths);
+		}
+
+		let mut ptr: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+		let mut count = 0u32;
+		// SAFETY: queries the local host with valid out-parameters; `table` frees `ptr` on drop.
+		unsafe {
+			WTSEnumerateProcessesW(Some(WTS_CURRENT_SERVER_HANDLE), 0, 1, &mut ptr, &mut count)
+		}
+		.map_err(|_| std::io::Error::other("process list is unavailable"))?;
+		let table = ProcessTable { ptr, count };
+		let mut paths = Vec::new();
+		if !table.ptr.is_null() && table.count > 0 {
+			// SAFETY: WTSEnumerateProcessesW guarantees `table.count` initialized entries at `table.ptr`.
+			let entries = unsafe { std::slice::from_raw_parts(table.ptr, table.count as usize) };
+			for entry in entries {
+				if paths.len() >= MAX_PROCESSES {
+					break;
+				}
+				if entry.SessionId == 0 || entry.pProcessName.0.is_null() {
+					continue;
+				}
+				// SAFETY: WTSEnumerateProcessesW provides a NUL-terminated UTF-16 image name.
+				let Ok(name) = (unsafe { entry.pProcessName.to_string() }) else {
+					continue;
+				};
+				accept(
+					&path_or_image(&name, image_path(entry.ProcessId)),
+					&mut paths,
+				);
 			}
 		}
 		Ok(paths)

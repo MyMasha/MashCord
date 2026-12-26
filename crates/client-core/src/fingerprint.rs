@@ -1,24 +1,66 @@
 //! Client identity presented to Discord over REST and the Gateway.
 //!
-//! Observed (unofficial): Discord's web client sends a super-properties payload, a browser
-//! user agent, locale and timezone on REST and the Gateway. How the service weighs any of
+//! Observed (unofficial): Discord's desktop client sends a super-properties payload, its
+//! Electron user agent, locale and timezone on REST and the Gateway; a 0.0.423 session was
+//! recorded on 2026-11-19 (see the compatibility notes). How the service weighs any of
 //! them is unverified; an earlier MashCord identity without them coincided with account
 //! restrictions (spam flag, attachment limits), which is not proof of cause. Every transport
-//! uses the Discord Web Chrome 131 identity matching `wreq-util`'s `Profile::Chrome131` TLS
-//! and HTTP/2 stack. Embedded verification keeps its engine-specific identity. Locale and
-//! timezone come from the operating system.
+//! uses the desktop metadata below. Embedded verification keeps its engine-specific identity.
+//! Locale and timezone come from the operating system. Host and engine versions are those of
+//! the recorded client, not evidence of an Electron runtime.
 
 /// Chrome version advertised on Windows, where verification runs in Chromium WebView2.
 const CHROME_MAJOR: &str = "149";
 /// Safari version advertised on macOS and Linux, where verification runs in WebKit.
 const SAFARI_VERSION: &str = "26.4";
-/// Observed in the public `/app` bundle on 2026-12-24; see identity provenance in the
-/// compatibility notes.
-pub const CLIENT_BUILD_NUMBER: u64 = 700_817;
+/// The web build reported until this launch reads the current one from Discord's `/app` page.
+/// Observed there and in a recorded desktop 0.0.423 session on 2026-11-20; it rose by about
+/// 1,300 in the day before. The remote web build is separate from the native host version.
+const FALLBACK_BUILD_NUMBER: u64 = 700_817;
+static BUILD_NUMBER: std::sync::atomic::AtomicU64 =
+	std::sync::atomic::AtomicU64::new(FALLBACK_BUILD_NUMBER);
+
+/// The web build this launch reports as `client_build_number`.
+pub fn client_build_number() -> u64 {
+	BUILD_NUMBER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Adopts the `BUILD_NUMBER` in the text of Discord's `/app` page, the document the desktop
+/// client loads at every start and takes its web build from (unofficial, observed
+/// 2026-11-20). Builds only count up: an older, missing or implausible number is refused
+/// and the previous one stays.
+pub fn adopt_build_number(page: &str) -> bool {
+	let number = page
+		.split_once("\"BUILD_NUMBER\":\"")
+		.and_then(|(_, rest)| rest.split_once('"'))
+		.map(|(digits, _)| digits)
+		.filter(|digits| digits.len() <= 8 && digits.bytes().all(|b| b.is_ascii_digit()))
+		.and_then(|digits| digits.parse::<u64>().ok())
+		.filter(|number| *number >= FALLBACK_BUILD_NUMBER);
+	if let Some(number) = number {
+		BUILD_NUMBER.fetch_max(number, std::sync::atomic::Ordering::Relaxed);
+	}
+	number.is_some()
+}
+/// The macOS updater's metadata version in the same recording. Discord's update manifests
+/// do not expose it, and no Windows or Linux value was observed, so only macOS sends one.
+const MACOS_NATIVE_BUILD_NUMBER: u64 = 98_981;
 mod locale;
+mod os;
 pub use locale::{accept_language, discord_locale, system_locale, timezone};
-/// Full Chromium version paired with `wreq-util` `Profile::Chrome131` on every transport.
-const WEB_CHROMIUM_VERSION: &str = "131.0.0.0";
+/// Stable host versions from Discord's platform update manifests on 2026-11-19.
+/// Keep the platform mapping explicit: a macOS host version is not a Linux/Windows one.
+fn desktop_version() -> &'static str {
+	match std::env::consts::OS {
+		"windows" => "1.0.9269",
+		"macos" => "0.0.423",
+		_ => "1.0.170",
+	}
+}
+/// The engine of the recorded desktop 0.0.423 client (2026-11-19), paired with wreq-util's
+/// Chromium 152 handshake. Not a claim that MashCord runs on Electron.
+const ELECTRON_VERSION: &str = "44.10.2";
+const DESKTOP_CHROMIUM_VERSION: &str = "152.0.7977.169";
 const WEBKIT: bool = !cfg!(windows);
 
 /// Discord's spelling of the host operating system.
@@ -39,30 +81,22 @@ fn platform_token() -> &'static str {
 	}
 }
 
-/// Discord Web OS version token for `X-Super-Properties`, matching the host OS family.
-fn os_version() -> &'static str {
-	match std::env::consts::OS {
-		"windows" => "10",
-		"macos" => "10.15.7",
-		_ => "",
-	}
-}
-
-/// Browser name used in Discord Web super-properties.
+/// Desktop application name used in super-properties (unofficial).
 pub fn browser() -> &'static str {
-	"Chrome"
+	"Discord Client"
 }
 
-/// Chromium version paired with [`browser`].
+/// Electron version paired with [`browser`].
 pub fn browser_version() -> String {
-	WEB_CHROMIUM_VERSION.to_owned()
+	ELECTRON_VERSION.to_owned()
 }
 
-/// Discord Web Chrome 131 transport identity matching `Profile::Chrome131`.
+/// Desktop transport identity; this does not change the native UI into Electron.
 pub fn user_agent() -> String {
 	format!(
-		"Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{WEB_CHROMIUM_VERSION} Safari/537.36",
-		platform_token()
+		"Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) discord/{} Chrome/{DESKTOP_CHROMIUM_VERSION} Electron/{ELECTRON_VERSION} Safari/537.36",
+		platform_token(),
+		desktop_version()
 	)
 }
 
@@ -86,7 +120,7 @@ mod transport;
 #[cfg(feature = "transport")]
 pub use transport::{discord_request, emulation, rest_header_order, websocket};
 
-/// Chromium client hints matching `wreq-util` `Profile::Chrome131`.
+/// Chromium client hints paired with the desktop transport baseline.
 pub fn client_hints() -> Option<[(&'static str, String); 3]> {
 	let platform = match std::env::consts::OS {
 		"macos" => "macOS",
@@ -96,123 +130,221 @@ pub fn client_hints() -> Option<[(&'static str, String); 3]> {
 	Some([
 		(
 			"sec-ch-ua",
-			r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#.to_owned(),
+			// Electron's brands: no "Google Chrome", unlike the browser profile's own hints.
+			r#""Not?A_Brand";v="24", "Chromium";v="152""#.to_owned(),
 		),
 		("sec-ch-ua-mobile", "?0".to_owned()),
 		("sec-ch-ua-platform", format!("\"{platform}\"")),
 	])
 }
 
-/// Encodings supported by the Chrome 131 transport.
+/// Encodings supported by the desktop transport.
 pub fn accept_encoding() -> &'static str {
 	"gzip, deflate, br, zstd"
 }
 
-/// Generates an RFC 9562 UUIDv4 using stdlib OS-seeded hashing without extra crate dependencies.
-fn uuid_v4(salt: u64) -> String {
-	use std::collections::hash_map::RandomState;
-	use std::hash::{BuildHasher, Hasher};
-	let mut bytes = [0u8; 16];
-	let nanos = std::time::SystemTime::now()
-		.duration_since(std::time::UNIX_EPOCH)
-		.map_or(0u128, |d| d.as_nanos());
-	let pid = u64::from(std::process::id());
-	for (idx, chunk) in bytes.chunks_exact_mut(8).enumerate() {
-		let mut hasher = RandomState::new().build_hasher();
-		hasher.write_u64(pid);
-		hasher.write_u128(nanos);
-		hasher.write_u64(salt);
-		hasher.write_usize(idx);
-		chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+/// A JSON string literal for `value`.
+fn json(value: &str) -> String {
+	let mut out = String::with_capacity(value.len() + 2);
+	out.push('"');
+	for c in value.chars() {
+		match c {
+			'"' => out.push_str("\\\""),
+			'\\' => out.push_str("\\\\"),
+			c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+			c => out.push(c),
+		}
+	}
+	out.push('"');
+	out
+}
+
+/// A random version-4 UUID keeping only the bits set in `mask`; empty without system randomness.
+fn uuid(mask: [u8; 16]) -> String {
+	let mut bytes = [0_u8; 16];
+	if getrandom::fill(&mut bytes).is_err() {
+		return String::new();
 	}
 	bytes[6] = (bytes[6] & 0x0f) | 0x40;
 	bytes[8] = (bytes[8] & 0x3f) | 0x80;
+	let hex: String = bytes
+		.iter()
+		.zip(mask)
+		.map(|(byte, mask)| format!("{:02x}", byte & mask))
+		.collect();
 	format!(
-		"{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-		bytes[0],
-		bytes[1],
-		bytes[2],
-		bytes[3],
-		bytes[4],
-		bytes[5],
-		bytes[6],
-		bytes[7],
-		bytes[8],
-		bytes[9],
-		bytes[10],
-		bytes[11],
-		bytes[12],
-		bytes[13],
-		bytes[14],
-		bytes[15]
+		"{}-{}-{}-{}-{}",
+		&hex[..8],
+		&hex[8..12],
+		&hex[12..16],
+		&hex[16..20],
+		&hex[20..]
 	)
 }
 
-/// Stable per-process UUIDv4 for Discord Web `client_launch_id`.
-fn client_launch_id() -> &'static str {
-	static LAUNCH_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-	LAUNCH_ID.get_or_init(|| uuid_v4(1))
+/// A random version-4 UUID for this launch, as the desktop client makes one per start.
+pub fn launch_id() -> &'static str {
+	static ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| uuid([0xff; 16]));
+	&ID
 }
 
-/// Stable per-process UUIDv4 for Discord Web `client_heartbeat_session_id`.
-fn client_heartbeat_session_id() -> &'static str {
-	static HEARTBEAT_SESSION_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-	HEARTBEAT_SESSION_ID.get_or_init(|| uuid_v4(2))
+/// The launch's second UUID. The official client sets some of its bits when it detects a
+/// client mod; these are the ones it leaves clear otherwise (unofficial: the mask is
+/// Acheron's, and the signatures recorded from the desktop client fit it).
+fn launch_signature() -> &'static str {
+	const UNMODIFIED: [u8; 16] = [
+		0xff, 0x7f, 0xef, 0xef, 0xf7, 0xef, 0xf7, 0xff, 0xdf, 0x7e, 0xff, 0xbf, 0xfe, 0xff, 0xf7,
+		0xff,
+	];
+	static SIGNATURE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| uuid(UNMODIFIED));
+	&SIGNATURE
 }
 
-/// Gateway `identify.d.properties` and the decoded `X-Super-Properties` payload.
-pub fn properties() -> String {
-	// Hand-built JSON keeps this crate free of a serde dependency; every value is a fixed
-	// literal, a validated ASCII string (see `locale`), an integer, or a lowercase UUIDv4,
-	// so no escaping is required.
-	format!(
-		concat!(
-			"{{\"os\":\"{os}\",\"browser\":\"{browser}\",\"device\":\"\",",
-			"\"device_model_name\":\"\",",
-			"\"system_locale\":\"{locale}\",\"has_client_mods\":false,",
-			"\"browser_user_agent\":\"{ua}\",\"browser_version\":\"{version}\",",
-			"\"os_version\":\"{os_version}\",\"referrer\":\"\",\"referring_domain\":\"\",",
-			"\"referrer_current\":\"\",\"referring_domain_current\":\"\",",
-			"\"release_channel\":\"stable\",\"client_build_number\":{build},",
-			"\"client_event_source\":null,\"client_launch_id\":\"{launch_id}\",",
-			"\"client_heartbeat_session_id\":\"{heartbeat_id}\",\"client_app_state\":\"focused\"}}"
-		),
-		os = os_name(),
-		browser = browser(),
-		locale = system_locale(),
-		ua = user_agent(),
-		version = browser_version(),
-		os_version = os_version(),
-		build = CLIENT_BUILD_NUMBER,
-		launch_id = client_launch_id(),
-		heartbeat_id = client_heartbeat_session_id(),
+/// Whether the window has focus and whether a voice connection is live, as last reported.
+static FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RTC_CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records what the interface knows about its own use. The identity reports it as
+/// `client_app_state`, and the Gateway beside each heartbeat.
+pub fn set_activity(focused: bool, rtc_connected: bool) {
+	FOCUSED.store(focused, std::sync::atomic::Ordering::Relaxed);
+	RTC_CONNECTED.store(rtc_connected, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `(focused, rtc_connected)` as last given to [`set_activity`].
+pub fn activity() -> (bool, bool) {
+	(
+		FOCUSED.load(std::sync::atomic::Ordering::Relaxed),
+		RTC_CONNECTED.load(std::sync::atomic::Ordering::Relaxed),
 	)
 }
 
-/// The installation ID Discord issued this device, once known.
-static INSTALLATION: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
-
-/// Discord's installation ID for this device, sent as `X-Installation-ID` on REST and as
-/// `installation_id` in the Gateway identify (unofficial, observed in SakuraCord's desktop
-/// metadata). MashCord never makes one up; without one, both are left out.
-pub fn installation_id() -> Option<String> {
-	INSTALLATION.read().ok()?.clone()
+struct HeartbeatSession {
+	id: String,
+	started_ms: u64,
+	used: std::time::Instant,
 }
+static HEARTBEAT_SESSION: std::sync::Mutex<Option<HeartbeatSession>> = std::sync::Mutex::new(None);
+/// How long a heartbeat session outlives the last moment the app was in use.
+const HEARTBEAT_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-/// Keeps `id` as this device's installation ID when it is a plausible header value.
-pub fn set_installation_id(id: &str) -> bool {
-	let valid = (1..=256).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic());
-	if valid && let Ok(mut slot) = INSTALLATION.write() {
-		*slot = Some(id.to_owned());
-	}
-	valid
-}
-
-/// Forgets the cached installation ID (for example when clearing stale device cookies).
-pub fn clear_installation_id() {
-	if let Ok(mut slot) = INSTALLATION.write() {
+/// The official client's "time spent" session: its ID and start in Unix milliseconds
+/// (unofficial; recorded as `client_heartbeat_session_id` on REST and in Gateway opcode 41).
+/// One starts while the window is focused or a call is connected and ends after 30 idle
+/// minutes, as Acheron models it. It lives in memory only and no analytics event carries it.
+pub fn heartbeat_session() -> Option<(String, u64)> {
+	let (focused, rtc_connected) = activity();
+	let in_use = focused || rtc_connected;
+	let now = std::time::Instant::now();
+	let mut slot = HEARTBEAT_SESSION.lock().ok()?;
+	if slot
+		.as_ref()
+		.is_some_and(|session| now.duration_since(session.used) >= HEARTBEAT_SESSION_IDLE)
+	{
 		*slot = None;
 	}
+	match &mut *slot {
+		Some(session) if in_use => session.used = now,
+		None if in_use => {
+			let id = uuid([0xff; 16]);
+			if id.is_empty() {
+				return None;
+			}
+			*slot = Some(HeartbeatSession {
+				id,
+				started_ms: std::time::SystemTime::now()
+					.duration_since(std::time::UNIX_EPOCH)
+					.map_or(0, |elapsed| {
+						elapsed.as_millis().min(u64::MAX as u128) as u64
+					}),
+				used: now,
+			});
+		}
+		_ => {}
+	}
+	slot.as_ref()
+		.map(|session| (session.id.clone(), session.started_ms))
+}
+
+/// The desktop client's own fields, in its order (observed in recorded 0.0.423 sessions).
+/// The web client's device and referrer fields are not part of it.
+fn fields() -> Vec<(&'static str, String)> {
+	let os = &*os::OS;
+	let mut fields: Vec<(&str, String)> = vec![
+		("os", json(os_name())),
+		("browser", json(browser())),
+		("release_channel", json("stable")),
+		("client_version", json(desktop_version())),
+		("os_version", json(&os.version)),
+		("os_version_is_release", "true".into()),
+	];
+	if let Some(sdk) = &os.sdk {
+		fields.push(("os_sdk_version", json(sdk)));
+	}
+	fields.extend([
+		("os_arch", json(os::arch())),
+		("app_arch", json(os::arch())),
+		("system_locale", json(system_locale())),
+		("has_client_mods", "false".into()),
+		("client_launch_id", json(launch_id())),
+		("browser_user_agent", json(&user_agent())),
+		("browser_version", json(&browser_version())),
+	]);
+	if let Some(linux) = &os.linux {
+		fields.push(("window_manager", json(&linux.window_manager)));
+		if let Some(distro) = &linux.distro {
+			fields.push(("distro", json(distro)));
+		}
+		fields.push(("runtime_environment", json(linux.runtime_environment)));
+		fields.push(("display_server", json(&linux.display_server)));
+	}
+	if let Some(revision) = &os.build_revision {
+		fields.push(("os_build_revision", json(revision)));
+	}
+	fields.push(("client_build_number", client_build_number().to_string()));
+	if cfg!(target_os = "macos") {
+		fields.push(("native_build_number", MACOS_NATIVE_BUILD_NUMBER.to_string()));
+	}
+	fields.push(("client_event_source", "null".into()));
+	fields.push(("launch_signature", json(launch_signature())));
+	fields
+}
+
+fn object(fields: Vec<(&'static str, String)>) -> String {
+	let body: Vec<String> = fields
+		.into_iter()
+		.map(|(key, value)| format!("\"{key}\":{value}"))
+		.collect();
+	format!("{{{}}}", body.join(","))
+}
+
+fn app_state() -> String {
+	json(if activity().0 { "focused" } else { "unfocused" })
+}
+
+/// The decoded `X-Super-Properties` payload of a REST call. The heartbeat session is named
+/// only while there is one.
+pub fn properties() -> String {
+	let mut fields = fields();
+	if let Some((session, _)) = heartbeat_session() {
+		fields.push(("client_heartbeat_session_id", json(&session)));
+	}
+	fields.push(("client_app_state", app_state()));
+	object(fields)
+}
+
+/// Gateway `identify.d.properties` as the desktop client sends them when it connects after
+/// its first screen rather than from its early fast-connect script (unofficial, recorded
+/// 2026-11-19). Both recorded identifies named no heartbeat session, though one existed.
+pub fn identify_properties() -> String {
+	let mut fields = fields();
+	fields.extend([
+		("client_heartbeat_session_id", "null".into()),
+		("client_app_state", app_state()),
+		("is_fast_connect", "false".into()),
+		("gateway_connect_reasons", json("AppSkeleton")),
+	]);
+	object(fields)
 }
 
 /// `X-Super-Properties` header value: standard base64 of [`properties`].
@@ -272,6 +404,38 @@ pub fn nonce(unix_ms: u128, sequence: u64) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	/// Free-text OS fields (a distribution name) must not break the JSON both transports send.
+	#[test]
+	fn properties_are_valid_json_with_escaped_text() {
+		assert_eq!(json("a\"b\\c\u{1}"), r#""a\"b\\c\u0001""#);
+	}
+	/// The page is remote text: only a newer, plain build number may change the identity.
+	#[test]
+	fn build_number_is_adopted_only_from_a_plausible_page() {
+		let page = |value: &str| {
+			format!(r#"<script>window.GLOBAL_ENV = {{"BUILD_NUMBER":{value},"X":1}}"#)
+		};
+		let before = client_build_number();
+		for refused in [
+			String::new(),
+			page("700818"),
+			page("\"\""),
+			page("\"12\""),
+			page("\"-700818\""),
+			page("\"700818e9\""),
+			page("\"999999999999999999\""),
+			page("\"700818"),
+		] {
+			assert!(!adopt_build_number(&refused), "{refused}");
+		}
+		assert_eq!(client_build_number(), before);
+		let newer = before + 7;
+		assert!(adopt_build_number(&page(&format!("\"{newer}\""))));
+		assert_eq!(client_build_number(), newer);
+		// An older page answered later does not move the identity back.
+		assert!(adopt_build_number(&page(&format!("\"{}\"", before + 1))));
+		assert_eq!(client_build_number(), newer);
+	}
 	#[test]
 	fn base64_padding() {
 		{
@@ -281,101 +445,5 @@ mod tests {
 			assert_eq!(base64(b"foo"), "Zm9v");
 			assert_eq!(base64(b"foobar"), "Zm9vYmFy");
 		}
-	}
-
-	fn valid_uuid_v4(value: &str) -> bool {
-		let bytes = value.as_bytes();
-		bytes.len() == 36
-			&& [8, 13, 18, 23].iter().all(|&i| bytes[i] == b'-')
-			&& bytes[14] == b'4'
-			&& matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
-			&& bytes.iter().enumerate().all(|(i, &b)| {
-				[8, 13, 18, 23].contains(&i) || b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-			})
-	}
-
-	#[test]
-	fn web_chrome131_identity_and_properties_are_coherent() {
-		let json = properties();
-		let ua = user_agent();
-		assert_eq!(browser(), "Chrome");
-		assert_eq!(browser_version(), "131.0.0.0");
-		assert!(ua.contains("Chrome/131.0.0.0 Safari/537.36"));
-		assert!(!ua.contains("Electron/"));
-		assert!(!ua.contains("discord/"));
-		if cfg!(windows) {
-			assert_eq!(
-				ua,
-				"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-			);
-			assert!(json.contains("\"os_version\":\"10\""));
-		} else if cfg!(target_os = "macos") {
-			assert_eq!(
-				ua,
-				"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-			);
-			assert!(json.contains("\"os_version\":\"10.15.7\""));
-		} else {
-			assert_eq!(
-				ua,
-				"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-			);
-			assert!(json.contains("\"os_version\":\"\""));
-		}
-		let hints = client_hints().unwrap();
-		assert_eq!(hints[0].0, "sec-ch-ua");
-		assert_eq!(
-			hints[0].1,
-			r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#
-		);
-		for required in [
-			"\"browser\":\"Chrome\"",
-			"\"device\":\"\"",
-			"\"device_model_name\":\"\"",
-			"\"has_client_mods\":false",
-			"\"browser_version\":\"131.0.0.0\"",
-			"\"referrer\":\"\"",
-			"\"referring_domain\":\"\"",
-			"\"referrer_current\":\"\"",
-			"\"referring_domain_current\":\"\"",
-			"\"release_channel\":\"stable\"",
-			"\"client_event_source\":null",
-			"\"client_app_state\":\"focused\"",
-		] {
-			assert!(json.contains(required), "missing field {required}");
-		}
-		for desktop_only in [
-			"\"client_version\":",
-			"\"os_arch\":",
-			"\"app_arch\":",
-			"\"os_sdk_version\":",
-			"\"native_build_number\":",
-			"\"launch_signature\":",
-		] {
-			assert!(
-				!json.contains(desktop_only),
-				"unexpected desktop field {desktop_only}"
-			);
-		}
-		let launch_id = client_launch_id();
-		let heartbeat_id = client_heartbeat_session_id();
-		assert!(valid_uuid_v4(launch_id), "invalid launch_id: {launch_id}");
-		assert!(
-			valid_uuid_v4(heartbeat_id),
-			"invalid heartbeat_id: {heartbeat_id}"
-		);
-		assert_ne!(launch_id, heartbeat_id);
-		assert_eq!(launch_id, client_launch_id());
-		assert_eq!(heartbeat_id, client_heartbeat_session_id());
-		assert!(json.contains(&format!("\"client_launch_id\":\"{launch_id}\"")));
-		assert!(json.contains(&format!(
-			"\"client_heartbeat_session_id\":\"{heartbeat_id}\""
-		)));
-		assert!(set_installation_id("synthetic-install-id"));
-		assert_eq!(installation_id().as_deref(), Some("synthetic-install-id"));
-		clear_installation_id();
-		assert_eq!(installation_id(), None);
-		assert!(json.contains(&format!("\"client_build_number\":{CLIENT_BUILD_NUMBER}")));
-		assert_eq!(CLIENT_BUILD_NUMBER, 700_817);
 	}
 }

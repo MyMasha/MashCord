@@ -14,7 +14,6 @@ const COLUMNS: usize = 8;
 const CELL: f32 = 64.0;
 const GLYPH: f32 = 56.0;
 const LAYER_CELLS: [u32; 4] = [16, 24, 32, 64];
-const TEXTURE_KEY: &str = "phosphor-icons";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
@@ -401,13 +400,23 @@ fn decoded() -> egui::ColorImage {
 /// Upload all 4 icon atlas layers from one single decode during startup, avoiding first-frame
 /// PNG re-decode hitches on 1.0x DPI displays.
 pub fn install(ctx: &egui::Context) {
+	let plugin = ctx.plugin_or_default::<IconAtlasPlugin>();
+	let already_installed = {
+		let guard = plugin.lock();
+		LAYER_CELLS
+			.iter()
+			.all(|cell| guard.layers.cells.iter().any(|(stored, _)| stored == cell))
+	};
+	if already_installed {
+		return;
+	}
 	let source = decoded();
 	for &cell in &LAYER_CELLS {
 		let _ = layer_id_with_source(ctx, cell, Some(&source));
 	}
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct AtlasLayers {
 	cells: Vec<(u32, TextureHandle)>,
 }
@@ -416,6 +425,18 @@ struct AtlasLayers {
 struct AtlasIds {
 	cells: [(u32, Option<egui::TextureId>); LAYER_CELLS.len()],
 	rows: f32,
+}
+
+#[derive(Default)]
+struct IconAtlasPlugin {
+	layers: AtlasLayers,
+	ids: AtlasIds,
+}
+
+impl egui::Plugin for IconAtlasPlugin {
+	fn debug_name(&self) -> &'static str {
+		"Icon atlas"
+	}
 }
 
 thread_local! {
@@ -446,14 +467,19 @@ fn layer_id_with_source(
 	cell: u32,
 	predecoded: Option<&ColorImage>,
 ) -> (egui::TextureId, f32) {
-	let ids_key = egui::Id::unique("phosphor-icon-ids");
-	if let Some(ids) = ctx.data(|data| data.get_temp::<AtlasIds>(ids_key))
-		&& let Some((_, Some(texture_id))) = ids.cells.iter().find(|(stored, _)| *stored == cell)
-	{
+	let plugin = ctx.plugin_or_default::<IconAtlasPlugin>();
+	if let Some((texture_id, rows, ids)) = {
+		let guard = plugin.lock();
+		guard
+			.ids
+			.cells
+			.iter()
+			.find_map(|(stored, id)| (*stored == cell).then_some((*id)?))
+			.map(|id| (id, guard.ids.rows, guard.ids))
+	} {
 		ATLAS_IDS_CACHE.with(|cache| *cache.borrow_mut() = Some((ctx.clone(), ids)));
-		return (*texture_id, ids.rows);
+		return (texture_id, rows);
 	}
-	let handles_key = egui::Id::unique(TEXTURE_KEY);
 	let owned;
 	let source = match predecoded {
 		Some(source) => source,
@@ -463,10 +489,15 @@ fn layer_id_with_source(
 		}
 	};
 	let rows = source.resolution()[1] as f32 / CELL;
-	if let Some(layers) = ctx.data(|data| data.get_temp::<AtlasLayers>(handles_key))
-		&& let Some((_, texture)) = layers.cells.iter().find(|(stored, _)| *stored == cell)
-	{
-		return (texture.id(), rows);
+	if let Some((texture_id, ids)) =
+		{
+			let guard = plugin.lock();
+			guard.layers.cells.iter().find_map(|(stored, texture)| {
+				(*stored == cell).then_some((texture.id(), guard.ids))
+			})
+		} {
+		ATLAS_IDS_CACHE.with(|cache| *cache.borrow_mut() = Some((ctx.clone(), ids)));
+		return (texture_id, rows);
 	}
 	let longest = source.resolution()[0].max(source.resolution()[1]) as u32;
 	let edge = (longest / CELL as u32) * cell;
@@ -476,26 +507,30 @@ fn layer_id_with_source(
 		image::imageops::FilterType::Triangle,
 	);
 	let texture = ctx.load_texture("Phosphor Icons 2.1.1", image, egui::TextureOptions::LINEAR);
-	let texture_id = texture.id();
-	let mut updated_ids = AtlasIds::default();
-	ctx.data_mut(|data| {
-		let mut layers = data
-			.get_temp::<AtlasLayers>(handles_key)
-			.unwrap_or_default();
-		if !layers.cells.iter().any(|(stored, _)| *stored == cell) {
-			layers.cells.push((cell, texture));
-		}
+	let (texture_id, updated_ids) = {
+		let mut guard = plugin.lock();
+		let texture_id = if let Some((_, existing)) = guard
+			.layers
+			.cells
+			.iter()
+			.find(|(stored, _)| *stored == cell)
+		{
+			existing.id()
+		} else {
+			let id = texture.id();
+			guard.layers.cells.push((cell, texture));
+			id
+		};
 		let mut ids = AtlasIds {
 			cells: [(0, None); LAYER_CELLS.len()],
 			rows,
 		};
-		for (slot, (stored, handle)) in ids.cells.iter_mut().zip(layers.cells.iter()) {
+		for (slot, (stored, handle)) in ids.cells.iter_mut().zip(guard.layers.cells.iter()) {
 			*slot = (*stored, Some(handle.id()));
 		}
-		updated_ids = ids;
-		data.insert_temp(handles_key, layers);
-		data.insert_temp(ids_key, ids);
-	});
+		guard.ids = ids;
+		(texture_id, ids)
+	};
 	ATLAS_IDS_CACHE.with(|cache| *cache.borrow_mut() = Some((ctx.clone(), updated_ids)));
 	(texture_id, rows)
 }
@@ -686,5 +721,50 @@ mod tests {
 			"expected >= {MIN_BUTTON_SIZE}px hitbox, got {small_toggle:?}"
 		);
 		assert_eq!(large_btn.size(), Vec2::splat(28.0));
+	}
+
+	#[test]
+	fn icon_atlas_survives_session_reset_and_memory_default() {
+		let ctx = egui::Context::default();
+		install(&ctx);
+		let before: Vec<_> = LAYER_CELLS
+			.iter()
+			.map(|&cell| layer_id(&ctx, cell))
+			.collect();
+		install(&ctx);
+		let after_reinstall: Vec<_> = LAYER_CELLS
+			.iter()
+			.map(|&cell| layer_id(&ctx, cell))
+			.collect();
+		assert_eq!(before, after_reinstall);
+
+		let assert_alive = |ctx: &egui::Context| {
+			let plugin = ctx
+				.plugin_opt::<IconAtlasPlugin>()
+				.expect("icon atlas plugin must stay registered");
+			let guard = plugin.lock();
+			assert_eq!(guard.layers.cells.len(), LAYER_CELLS.len());
+			let tex_manager = ctx.tex_manager();
+			let tex_manager = tex_manager.read();
+			for (&cell, &(expected_id, _)) in LAYER_CELLS.iter().zip(&before) {
+				let handle = guard
+					.layers
+					.cells
+					.iter()
+					.find_map(|(stored, handle)| (*stored == cell).then_some(handle))
+					.expect("atlas texture handle must remain in plugin");
+				assert_eq!(handle.id(), expected_id);
+				assert!(tex_manager.meta(handle.id()).is_some());
+			}
+		};
+
+		assert_alive(&ctx);
+		crate::reset_session_memory(&ctx);
+		assert_eq!(layer_id(&ctx, 16), before[0]);
+		assert_alive(&ctx);
+
+		ctx.memory_mut(|m| *m = egui::Memory::default());
+		assert_eq!(layer_id(&ctx, 16), before[0]);
+		assert_alive(&ctx);
 	}
 }

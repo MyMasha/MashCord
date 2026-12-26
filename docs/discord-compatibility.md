@@ -3241,6 +3241,134 @@ not assumed disabled. Contributions depending on that switch remain unknown unti
 count reconciliation. This is conservative local behavior, not a verified service-equivalence claim.
 No new service setting, protocol request or Identify capability is introduced.
 
+### Installation-ID removal and wire-shape sources — November 30
+
+**Unofficial; based on the November 19 recording, offline checks only.** MashCord presents
+itself as the Electron desktop client, so its requests follow what that client was recorded
+sending. The November 19 session sent no `X-Installation-ID` and made no `/apex` request,
+before or after login. MashCord previously sent `GET /apex/experiments?surface=2` once per
+launch (copied from SakuraCord), an `X-Installation-ID` header on REST and login, and an
+`installation_id` field in the Gateway Identify, and persisted the issued ID. All of this is
+removed; old device files keep loading, with any stored ID ignored.
+
+A REST 429 whose `retry_after` is missing or unusable no longer stops the session when
+`x-ratelimit-scope` is `user` or `shared`
+([documented](https://docs.discord.com/developers/topics/rate-limits)): the
+route waits on a cooldown from a usable reset header, or 60 seconds, and returns a rate-limit
+failure. Unscoped and `global` blocks, code 40333, restriction codes and Cloudflare blocks
+stay terminal as before.
+
+Static strings from the pre-release `Discord Phoenix` native client (`discord-phoenix`
+0.1.0.2233) are not evidence for the Electron client's requests, and fields found only
+there (`enforce_nonce` on message create, a typed reply `message_reference`, op 8
+`presences`) are not sent. Neither recording sent a message or a member request, so those
+request shapes remain unverified.
+
+### Desktop Gateway identity — November 20
+
+**Unofficial; offline and recorded-payload checks only. MashCord has not been run against
+Discord with these changes.** A second recording of the owner's official macOS client
+(0.0.423, web build 677695; same method and redaction as November 19) also decoded the
+Gateway frames it received. This supersedes the November 19 statement that MashCord adopts
+neither capabilities nor `launch_signature`, and the earlier notes that Identify requests no
+capability.
+
+- **Identify:** now sends `capabilities: 1734653`, the value of the recorded identify after
+  the first screen, before `properties`, and ends with `client_state: {"guild_versions": {}}`
+  and `qos_token: "CgIIAQ=="` as recorded. The properties add `launch_signature`,
+  `client_heartbeat_session_id: null`, `client_app_state`, then `is_fast_connect` and
+  `gateway_connect_reasons`. Bits 17, 19 and 20 are undocumented and what `qos_token`
+  means is unknown; both are sent only because the official client sends them.
+- **What capabilities change:** the recorded READY (taken under 1767421, which adds only
+  channel obfuscation) had versioned `read_state` and `user_guild_settings`, `users` with
+  `relationships[].user_id`, `private_channels[].recipient_ids`, `merged_members`,
+  `user_settings_proto` and a separate READY_SUPPLEMENTAL. MashCord's decoder read that
+  payload and its supplement (converted from ETF to JSON) without a warning, including
+  every DM's recipients, which it now resolves from `users`. Seven read-state entries were
+  keyed by `read_state_type` instead of `type`; MashCord now reads that name, so they are no
+  longer taken for channels. The payload stayed on the owner's machine and is not a fixture.
+  `MESSAGE_REACTION_ADD_MANY` (debounced reactions) is applied as one add per user and
+  emoji; its shape is from the [unofficial documentation](https://docs.discord.food/topics/gateway#gateway-capabilities)
+  and Acheron, and none was recorded. READY carried no `auth_token`. If one arrives, the
+  session restarts once with it and the saved login is replaced; that path has only
+  decoder coverage.
+- **Heartbeats:** the official client sent no opcode 1. It sent opcode 41
+  (`initialization_timestamp`, `session_id`, `client_launch_id`) and opcode 40
+  (`seq`, `qos: {active, ver: 31, reasons}`) 70 ms after READY, then opcode 40 on the
+  ordinary jittered heartbeat schedule; the service acknowledged each with opcode 11.
+  MashCord does the same, and answers a requested heartbeat with opcode 40. `reasons` is
+  `foregrounded` while the window has focus and `rtc_connected` during a connected call.
+  A heartbeat reports every reason since the previous one, and use that begins is reported
+  at once: that rule and the 30-minute idle end of the heartbeat session follow Acheron's
+  model of the client, not a recording. The opcode 4 the client sends between READY and
+  opcode 41 is not sent.
+- **REST:** `X-Super-Properties` is now set per request, so it carries the same
+  `launch_signature`, the current `client_app_state` and, while one exists,
+  `client_heartbeat_session_id`.
+- **Web build:** `client_build_number` is read once per launch from the `BUILD_NUMBER` in
+  `https://discord.com/app`, the document the desktop client loads; the client's identify
+  and that page agreed on November 20. The request carries a page load's headers and no
+  credential. Those headers are from a recorded reload, so a cold start's are unverified.
+  An older, missing or implausible number keeps the built-in one.
+
+**What this reports to Discord.** Whether the window is focused, whether a call is
+connected, and a random per-use session ID with its start time: the "time spent" signals the
+official client sends. No `/science` analytics event is sent and nothing is stored. This is
+usage reporting to the service all the same, and the project's no-telemetry statement needs
+the owner's decision before this ships.
+
+### Desktop client recording — November 19
+
+**Observed on the owner's official client; one machine, one account.** The owner's
+Homebrew-installed Discord for macOS (0.0.423, Electron 44.10.2, Chromium 152.0.7977.169,
+web build 676376, native build 98981) was signed in to a burner account and relaunched
+with the Chromium debugging port bound to 127.0.0.1. Startup, a password login and a QR
+login were recorded over the DevTools protocol. Authorization, cookies, the identify token,
+the email, password, tickets and URL query secrets were removed before anything was saved.
+No message, call or setting change was made. Static sources were the installed app, the
+desktop core module from the stable update manifest (hash matched) and the public `/app`
+bundle.
+
+- **REST:** `/api/v9`, all over HTTP/3. Headers as MashCord already sends, with
+  `sec-ch-ua: "Not?A_Brand";v="24", "Chromium";v="152"`. No `X-Installation-ID` was sent and
+  no `/apex` request was made, before or after login.
+- **Super-properties (desktop):** `os`, `browser: "Discord Client"`, `release_channel`,
+  `client_version`, `os_version` (Electron's system version), `os_version_is_release`,
+  `os_sdk_version` (Darwin major on macOS, build number on Windows), `os_arch`, `app_arch`,
+  `system_locale`, `has_client_mods`, `client_launch_id`, `browser_user_agent`,
+  `browser_version` (the Electron version), Linux's `window_manager`, `distro`,
+  `runtime_environment` and `display_server` or Windows' `os_build_revision`, then
+  `client_build_number`, `native_build_number` and `client_event_source`. REST adds
+  `launch_signature`, `client_heartbeat_session_id` and `client_app_state`. The web client's
+  `device` and referrer fields are absent.
+- **Gateway:** `encoding=etf&v=9&compress=zstd-stream`. The fast-connect identify has
+  `capabilities: 1767421` (1734653 without channel obfuscation), the properties with
+  `is_fast_connect: true` and `client_state: {guild_versions: {}}`, and no presence. After a
+  login the identify adds `presence`, `compress: false`, `qos_token`,
+  `is_fast_connect: false` and `gateway_connect_reasons: "AppSkeleton"`. The client then sends
+  op 4, op 41 (analytics heartbeat session) and op 40 (QoS).
+- **Login:** `GET /experiments` (no fingerprint yet, `X-Context-Properties` with the page
+  path), then `GET /auth/location-metadata` with `X-Fingerprint`, then `POST /auth/login`
+  with `{"login","password","undelete":false,"login_source":null,"gift_code_sku_id":null}`,
+  referer `https://discord.com/login`, `Origin` and `X-Fingerprint`. The burner had no MFA, so
+  the MFA step was not recorded.
+- **QR:** the remote-auth socket sent hello (with `timeout_ms`), init, nonce proof,
+  `pending_remote_init`, `pending_ticket` and `pending_login`; the ticket went to
+  `/users/@me/remote-auth/login` with `X-Fingerprint`. Both recorded fingerprints equal
+  base64url(SHA-256(the SPKI key sent in init)).
+
+MashCord adopted the API version, the super-properties field set and order, the identify
+extras of a non-fast-connect start, the opening login requests and the host versions
+(macOS 0.0.423, Windows 1.0.9269, Linux 1.0.170). It did not then adopt `launch_signature`,
+analytics, ETF, zstd, `capabilities` or HTTP/3; see November 20 above for what changed. Its
+transport now uses wreq-util's Chromium 152
+profile from pinned upstream revisions, less `trust_anchors`. The recorded client's TCP
+ClientHellos (taken through a local CONNECT proxy that read only the ClientHello) and MashCord's
+matched in ciphers, extension set, groups, ML-DSA-including signature algorithms, ALPN, ALPS,
+key shares and certificate compression; the ECH GREASE length varied per connection in both.
+HTTP/2 settings inside TLS were not compared. One recording does not show how Discord weighs
+any of these values.
+
 ### Desktop metadata reference — November 12
 
 **Unofficial; static source comparison only, live interoperability unverified.**

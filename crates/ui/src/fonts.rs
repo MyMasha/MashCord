@@ -8,7 +8,67 @@ const CUSTOM: [&str; 3] = [
 	"MashCord Custom Medium",
 	"MashCord Custom SemiBold",
 ];
-const DEFINITIONS_KEY: &str = "mashcord-font-definitions";
+
+struct FontRegistryPlugin {
+	definitions: Arc<Mutex<FontDefinitions>>,
+	cjk_installed: std::sync::atomic::AtomicBool,
+	scan: Mutex<CjkScan>,
+}
+
+impl egui::Plugin for FontRegistryPlugin {
+	fn debug_name(&self) -> &'static str {
+		"Font registry"
+	}
+
+	fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+		// Also true while the decode thread runs, so the scan stops after the first hit.
+		if self
+			.cjk_installed
+			.load(std::sync::atomic::Ordering::Relaxed)
+		{
+			update_cjk(
+				ui.ctx(),
+				&self.definitions,
+				cjk_index(crate::i18n::current()),
+			);
+			return;
+		}
+		let ctx = ui.ctx();
+		let needed = {
+			let mut scan = self.scan.lock().expect("CJK scan");
+			let layers: Vec<_> = ctx.memory(|memory| memory.layer_ids().collect());
+			let needed = ctx.graphics(|graphics| {
+				layers.iter().any(|layer| {
+					graphics.get(*layer).is_some_and(|list| {
+						list.all_entries().any(|entry| scan.shape(&entry.shape))
+					})
+				})
+			});
+			if needed {
+				*scan = CjkScan::default();
+			}
+			needed
+		};
+		if needed {
+			self.cjk_installed
+				.store(true, std::sync::atomic::Ordering::Relaxed);
+			// Inflating 19 MB and reparsing the font set takes tens of milliseconds; keep
+			// it off the UI thread and accept one pass of fallback glyphs.
+			let worker = ctx.clone();
+			let definitions = Arc::clone(&self.definitions);
+			let spawned = std::thread::Builder::new()
+				.name("cjk-font".into())
+				.spawn(move || {
+					install_cjk(&worker, &definitions);
+					worker.request_repaint();
+				});
+			if spawned.is_err() {
+				install_cjk(ctx, &self.definitions);
+				ctx.request_repaint();
+			}
+		}
+	}
+}
 
 #[derive(Clone)]
 pub struct CustomFont {
@@ -363,10 +423,12 @@ pub fn revision(ctx: &Context) -> (usize, usize, u32) {
 }
 
 pub fn apply_custom(ctx: &Context, font: Option<&CustomFont>) {
-	let shared = ctx.data(|data| {
-		data.get_temp::<Arc<Mutex<FontDefinitions>>>(egui::Id::unique(DEFINITIONS_KEY))
-	});
-	let Some(shared) = shared else { return };
+	let Some(shared) = ctx
+		.plugin_opt::<FontRegistryPlugin>()
+		.map(|plugin| Arc::clone(&plugin.lock().definitions))
+	else {
+		return;
+	};
 	let mut definitions = shared.lock().expect("font definitions");
 	for (family, name, weight) in [
 		(FontFamily::Proportional, CUSTOM[0], 400.0),
@@ -510,9 +572,9 @@ pub(crate) fn name_family(ctx: &Context, font: u32) -> Option<FontFamily> {
 	if ctx.fonts(|fonts| fonts.definitions().families.contains_key(family)) {
 		return Some(family.clone());
 	}
-	let shared = ctx.data(|data| {
-		data.get_temp::<Arc<Mutex<FontDefinitions>>>(egui::Id::unique(DEFINITIONS_KEY))
-	})?;
+	let shared = ctx
+		.plugin_opt::<FontRegistryPlugin>()
+		.map(|plugin| Arc::clone(&plugin.lock().definitions))?;
 	let mut definitions = shared.lock().expect("font definitions");
 	if !definitions.families.contains_key(family) {
 		add_name_font(&mut definitions, family.clone(), index);
@@ -579,10 +641,18 @@ impl CjkScan {
 		if self.checked.capacity() == 0 {
 			self.checked.reserve_exact(CHECKED_JOBS);
 		}
-		// ponytail: clear the fixed cache at capacity; unusually busy views rescan text.
-		let index = if self.checked.len() == CHECKED_JOBS {
-			self.checked.clear();
-			0
+		// Compact dead Weak entries before evicting the lower half of the sorted cache.
+		let index = if self.checked.len() >= CHECKED_JOBS {
+			self.checked.retain(|entry| entry.strong_count() > 0);
+			if self.checked.len() >= CHECKED_JOBS {
+				let half = self.checked.len() / 2;
+				self.checked.drain(..half);
+			}
+			self.checked
+				.binary_search_by_key(&(Arc::as_ptr(job) as usize), |entry| {
+					entry.as_ptr() as usize
+				})
+				.unwrap_or_else(|index| index)
 		} else {
 			index
 		};
@@ -601,50 +671,17 @@ impl CjkScan {
 
 /// Install once during application creation, before the first UI pass.
 pub fn install(ctx: &Context) {
-	let shared = Arc::new(Mutex::new(definitions(false)));
-	ctx.set_fonts(shared.lock().expect("font definitions").clone());
-	ctx.data_mut(|data| data.insert_temp(egui::Id::unique(DEFINITIONS_KEY), shared.clone()));
-	let installed = std::sync::atomic::AtomicBool::new(false);
-	let scan = Mutex::new(CjkScan::default());
-	ctx.on_end_pass(
-		"CJK fallback",
-		std::sync::Arc::new(move |ui| {
-			// Also true while the decode thread runs, so the scan stops after the first hit.
-			if installed.load(std::sync::atomic::Ordering::Relaxed) {
-				update_cjk(ui.ctx(), &shared, cjk_index(crate::i18n::current()));
-				return;
-			}
-			let mut scan = scan.lock().expect("CJK scan");
-			let ctx = ui.ctx();
-			let layers: Vec<_> = ctx.memory(|memory| memory.layer_ids().collect());
-			let needed = ctx.graphics(|graphics| {
-				layers.iter().any(|layer| {
-					graphics.get(*layer).is_some_and(|list| {
-						list.all_entries().any(|entry| scan.shape(&entry.shape))
-					})
-				})
-			});
-			if needed {
-				*scan = CjkScan::default();
-				installed.store(true, std::sync::atomic::Ordering::Relaxed);
-				// Inflating 19 MB and reparsing the font set takes tens of milliseconds; keep
-				// it off the UI thread and accept one pass of fallback glyphs.
-				let worker = ctx.clone();
-				let definitions = shared.clone();
-				let spawned =
-					std::thread::Builder::new()
-						.name("cjk-font".into())
-						.spawn(move || {
-							install_cjk(&worker, &definitions);
-							worker.request_repaint();
-						});
-				if spawned.is_err() {
-					install_cjk(ctx, &shared);
-					ctx.request_repaint();
-				}
-			}
-		}),
-	);
+	if ctx.plugin_opt::<FontRegistryPlugin>().is_some() {
+		crate::design::weights_installed(ctx);
+		return;
+	}
+	let initial = definitions(false);
+	ctx.set_fonts(initial.clone());
+	ctx.add_plugin(FontRegistryPlugin {
+		definitions: Arc::new(Mutex::new(initial)),
+		cjk_installed: std::sync::atomic::AtomicBool::new(false),
+		scan: Mutex::new(CjkScan::default()),
+	});
 	crate::design::weights_installed(ctx);
 }
 

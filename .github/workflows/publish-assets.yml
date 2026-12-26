@@ -153,11 +153,12 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — Fix blocage écran de connexion (LoginView)
+          NOTES="## MashCord ${TAG} — Login natif, fix icônes/avatars CDN & perf
 
-          ### Correctif critique
-          - **Fin du blocage infini sur l'écran \"Le savais-tu...\"** : retrait du blocage \`window.WebSocket\` introduit dans \`v0.4.15\` dans \`login-handoff.js\`, qui empêchait la page Discord de terminer son chargement après connexion.
-          - **Handoff immédiat depuis \`/api/v*/auth/*\`** : récupération directe du jeton dans la réponse JSON de \`/auth/login\` ou \`/auth/mfa/*\` (XHR et \`fetch\`), sans attendre l'ouverture du Gateway, tout en conservant le fallback \`Authorization\` (QR code / redirection) et le transfert des cookies \`discord.com\` + \`x-installation-id\`.
+          ### Nouveautés & correctifs principaux
+          - **Connexion native & QR code** : authentification directe e-mail/mot de passe, 2FA (TOTP, SMS, codes de secours), captcha et connexion par QR code (Remote Auth) sans blocage sur la webview, avec alignement d'empreinte TLS/HTTP2 Chromium (\`wreq\`/\`btls\`) et transfert sécurisé de session.
+          - **Fix icônes & avatars CDN** : client HTTP média dédié avec en-têtes Discord et cooldowns \`Retry-After\` / backoff exponentiel bornés par hôte, conservation de l'atlas d'icônes lors des réinitialisations de session, et redimensionnement area-average prémultiplié sans franges sombres.
+          - **Performance, stabilité & i18n** : télémétrie adaptateur GPU (\`backend\`, \`device_type\`, \`software\`), correctifs protocole Discord (réactions, \`read_state\`, \`READY\`, permissions) et parité complète des traductions (\`en-US\`, \`fr\`, \`ko\` — 3 564 clés).
 
           ### Fichiers inclus
           - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
@@ -168,11 +169,11 @@ jobs:
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --draft=false --title "MashCord ${TAG} — Fix blocage écran de connexion (LoginView)" --notes "${NOTES}" --latest
+            gh release edit "${TAG}" --draft=false --title "MashCord ${TAG} — Login natif, fix icônes/avatars CDN & perf" --notes "${NOTES}" --latest
           else
             gh release create "${TAG}" release-assets/* \
               --draft=false \
-              --title "MashCord ${TAG} — Fix blocage écran de connexion (LoginView)" \
+              --title "MashCord ${TAG} — Login natif, fix icônes/avatars CDN & perf" \
               --notes "${NOTES}" \
               --latest
           fi

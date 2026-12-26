@@ -964,6 +964,9 @@ pub enum Event {
 		challenge: Box<captcha::Challenge>,
 	},
 	Failure(auth::Failure),
+	/// The service replaced this login's token in READY (unofficial). The application
+	/// continues, and saves the login, with the new one; the state itself keeps no token.
+	TokenRefreshed(std::sync::Arc<auth::SessionSecret>),
 	Disconnected,
 	Resumed,
 	Resync,
@@ -5548,6 +5551,7 @@ impl State {
 				self.fail(f);
 				Ok(())
 			}
+			Event::TokenRefreshed(_) => Ok(()),
 			Event::FailureDetail(detail) => {
 				self.failure_detail = Some(detail);
 				Ok(())

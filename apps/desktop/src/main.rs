@@ -21,6 +21,7 @@ mod game_mentions;
 mod gpu;
 mod gpu_video;
 mod interaction_uploads;
+mod native_login;
 mod notification_runtime;
 mod notification_sounds;
 mod pointer;
@@ -505,7 +506,7 @@ fn main() -> eframe::Result {
 	// The owner's saved log level takes effect before the window, so an early defect leaves a
 	// trace instead of a description that has to be reconstructed afterwards.
 	let log_directory = local_store::data_dir().ok().map(|root| root.join("logs"));
-	// Discord's cookies and installation ID make each launch the same device to the service.
+	// Discord's cookies make each launch the same device to the service.
 	if !demo && let Ok(root) = local_store::data_dir() {
 		for sub in ["tokens", "themes", "plugins", "logs"] {
 			let _ = std::fs::create_dir_all(root.join(sub));
@@ -1020,6 +1021,7 @@ struct Desktop {
 	extensions: extension_bridge::Bridge,
 	extension_close_pending: bool,
 	login: Option<platform::LoginView>,
+	native: native_login::NativeLogin,
 	captcha: captcha::Captcha,
 	connection: Option<connection::Connection>,
 	state: State,
@@ -1080,6 +1082,7 @@ struct Desktop {
 	/// Native Win32 HWND (0 on non-Windows) used for 1 Hz foreground-occlusion queries behind games.
 	window_hwnd: isize,
 	window_focused: bool,
+	last_gateway_activity: Option<(bool, bool)>,
 	window_occluded: bool,
 	last_occlusion_check: Option<std::time::Instant>,
 	windows_backdrop_suspended: bool,
@@ -1161,6 +1164,9 @@ struct Desktop {
 	/// Written under the account's own entry on every READY, including a launch restore, so
 	/// the switcher can always get back to an account it lists.
 	pending_account_save: Option<Arc<SessionSecret>>,
+	/// Whether this launch already restarted a session with a token Discord issued in READY.
+	/// Once is enough: a service that kept replacing tokens must not loop the login.
+	token_refreshed: bool,
 	/// Where the opt-in diagnostic log belongs, resolved once so a Settings change needs no lookup.
 	log_directory: Option<std::path::PathBuf>,
 	/// Whether the first frame has reported the start-up install's result to the settings page.
@@ -1179,6 +1185,9 @@ struct Desktop {
 	last_stop: Option<SessionStop>,
 	/// Until when the sign-in failure copy button reads "Copied".
 	sign_in_copied: Option<f64>,
+	/// The credential message the sign-in screen is showing and when it appeared, so a one-off
+	/// notice fades instead of staying until the next attempt.
+	sign_in_notice: Option<(&'static str, f64)>,
 	forgetting: bool,
 	confirming_close: bool,
 	confirming_logout: bool,
@@ -2920,6 +2929,8 @@ impl Desktop {
 		let mut sign_in_panels = false;
 		#[cfg_attr(not(feature = "demo"), allow(unused_mut))]
 		let mut sign_in_forget = None;
+		#[cfg_attr(not(feature = "demo"), allow(unused_mut))]
+		let mut native = native_login::NativeLogin::default();
 		#[cfg(feature = "demo")]
 		if demo && std::env::args().any(|arg| arg == "--demo-join-server") {
 			if demo_loading {
@@ -2948,8 +2959,20 @@ impl Desktop {
 			// Fixture-only: render the sign-in screen without a session. `--demo-login` shows the
 			// returning-owner layout with a synthetic roster (the actions stay inert); `=new`
 			// shows the first-run layout, `=panels` the opened disclosures and `=failed` the
-			// attention banner.
-			if !matches!(rest.as_str(), "new" | "panels") {
+			// attention banner. `=mfa`, `=scanned`, `=expired` and `=error` show the native
+			// form in those states.
+			let form = matches!(rest.as_str(), "mfa" | "scanned" | "expired" | "error")
+				|| rest.starts_with("settings");
+			if form {
+				native.preview(&rest);
+			}
+			// `=settings` opens the sign-in settings; `=settings-updates` on its updates page.
+			match rest.as_str() {
+				"settings" => messaging.open_sign_in_settings(),
+				"settings-updates" => messaging.open_update_settings(),
+				_ => {}
+			}
+			if !form && !matches!(rest.as_str(), "new" | "panels") {
 				messaging.accounts = state
 					.user
 					.as_ref()
@@ -3095,12 +3118,17 @@ impl Desktop {
 		};
 		#[cfg(not(target_os = "windows"))]
 		let window_hwnd: isize = 0;
+		let log_directory = local_store::data_dir().ok().map(|root| root.join("logs"));
+		let log_verified = !demo
+			&& log_directory.is_some()
+			&& diagnostics::level() == env_diagnostics_level().unwrap_or(messaging.diagnostics_log);
 		Ok(Self {
 			proxy_auth: proxy_auth::Authentication::default(),
 			api_proxy: tokio::sync::watch::channel(None).0,
 			extensions: extension_bridge::Bridge::default(),
 			extension_close_pending: false,
 			login: None,
+			native,
 			captcha: captcha::Captcha::default(),
 			connection: None,
 			state,
@@ -3162,6 +3190,7 @@ impl Desktop {
 			last_wayland_geometry_poll: None,
 			window_hwnd,
 			window_focused: true,
+			last_gateway_activity: None,
 			window_occluded: false,
 			last_occlusion_check: None,
 			windows_backdrop_suspended: false,
@@ -3234,8 +3263,9 @@ impl Desktop {
 			variant_changed: false,
 			pending_save: None,
 			pending_account_save: None,
-			log_directory: local_store::data_dir().ok().map(|root| root.join("logs")),
-			log_verified: false,
+			token_refreshed: false,
+			log_directory,
+			log_verified,
 			log_open_refused: false,
 			diagnostics_save: None,
 			account_presences,
@@ -3243,13 +3273,14 @@ impl Desktop {
 			presence_saved: None,
 			confirming_forget: sign_in_forget,
 			sign_in_copied: None,
+			sign_in_notice: None,
 			last_stop: None,
 			credential_status: if demo {
-				"Fixture mode skips saved login; extensions use public GitHub downloads"
+				""
 			} else if loading_saved {
 				"Checking saved login…"
 			} else {
-				"Saved login unavailable; could not start credential lookup"
+				"Could not read the saved login. Sign in again."
 			},
 			forgetting: false,
 			confirming_close: false,
@@ -4126,7 +4157,13 @@ impl Desktop {
 			let event = match command {
 				Command::Settings | Command::Updates => {
 					self.tray_window.show(ctx);
-					if self.state.user.is_some() {
+					if self.native.open {
+						if command == Command::Settings {
+							self.messaging.open_sign_in_settings();
+						} else {
+							self.messaging.open_update_settings();
+						}
+					} else if self.state.user.is_some() {
 						if command == Command::Settings {
 							self.messaging.open_settings();
 						} else {
@@ -6431,7 +6468,13 @@ impl Desktop {
 				}
 			}
 		}
-		if !self.fixture_only && !self.state.demo && self.state.auth != AuthState::Authenticated {
+		if !self.fixture_only
+			&& !self.state.demo
+			&& self.state.auth != AuthState::Authenticated
+			&& !(self.token_refreshed
+				&& self.state.auth == AuthState::Authenticating
+				&& self.state.user.is_some())
+		{
 			if let Some(worker) = self.avatars.take() {
 				self.avatar_cleanup = Some(worker.shutdown());
 			}
@@ -6473,10 +6516,12 @@ impl Desktop {
 				ctx.request_repaint();
 			}
 			self.messaging.image_cache_usage = worker.usage();
-			for _ in 0..32 {
+			let mut processed = 0usize;
+			for _ in 0..8 {
 				let Some(result) = worker.poll() else {
 					break;
 				};
+				processed += 1;
 				if let Some(error) = result.error {
 					self.cache_error = true;
 					self.cache_status = error;
@@ -6489,6 +6534,9 @@ impl Desktop {
 				} else {
 					self.messaging.accept_avatar(ctx, result.key, result.image);
 				}
+			}
+			if processed == 8 {
+				ctx.request_repaint();
 			}
 		}
 	}
@@ -6898,10 +6946,11 @@ impl Desktop {
 									has_token: false,
 								},
 							);
-							self.credential_status = "No saved login for that account on this device. Use another account to sign in again, or forget it with ×.";
+							self.credential_status =
+								"No saved login for that account. Sign in again to refresh it.";
 							self.messaging.toasts.push(
 								ui::design::Level::Warning,
-								"That account's saved login is missing; sign in again to refresh it",
+								"That account's saved login is missing. Sign in again to refresh it.",
 							);
 						}
 					}
@@ -6917,7 +6966,7 @@ impl Desktop {
 						);
 					} else if result != Err(platform::CredentialError::NoStore) {
 						self.credential_status =
-							"Could not save this account for the switcher; sign in again to retry";
+							"Could not save this account for switching. Sign in again to retry.";
 					}
 				}
 				credentials::Outcome::Saved(Ok(saved)) => {
@@ -6926,7 +6975,7 @@ impl Desktop {
 							"Login saved in the OS credential store"
 						}
 						platform::Saved::Plaintext => {
-							"No OS keyring found, so the login is saved in a private file in MashCord's data folder"
+							"No OS keyring found. The login is saved in a private file in MashCord's data folder."
 						}
 					}
 				}
@@ -6938,7 +6987,7 @@ impl Desktop {
 				}
 				credentials::Outcome::Saved(Err(_)) => {
 					self.credential_status =
-						"Could not save login; this session will not restore automatically"
+						"Could not save the login. You will need to sign in again next time."
 				}
 				credentials::Outcome::AccountForgotten(result) => {
 					if result.is_err_and(|error| error != platform::CredentialError::NoStore) {
@@ -6964,7 +7013,7 @@ impl Desktop {
 							// Nothing could have been saved without a credential store.
 							Err(platform::CredentialError::NoStore) => "",
 							Err(_) => {
-								"Could not remove the MashCord saved login in your OS credential manager"
+								"Could not remove the saved login from the OS credential store."
 							}
 						};
 					}
@@ -7033,8 +7082,22 @@ impl Desktop {
 		let mut persist_timeline = false;
 		let mut full_window = false;
 		let mut changed_messages = std::collections::BTreeSet::new();
+		let mut refreshed_token = None;
+		if !self.token_refreshed {
+			for event in &events {
+				if event.generation == self.state.generation
+					&& let Event::TokenRefreshed(secret) = &event.event
+					&& let Ok(parsed) = SessionSecret::from_owner_input(secret.expose().to_owned())
+				{
+					refreshed_token = Some(parsed);
+				}
+			}
+		}
 		for mut event in events {
 			if event.generation != self.state.generation {
+				continue;
+			}
+			if matches!(&event.event, Event::TokenRefreshed(_)) {
 				continue;
 			}
 			let user_action_notice = user_action_notice(&event.event);
@@ -7075,7 +7138,7 @@ impl Desktop {
 			removed_channels.retain(|id| self.state.can_read_history(*id));
 			let invalidate = matches!(
 				event.event,
-				Event::Resync | Event::PermissionsChanged | Event::Unavailable(_)
+				Event::PermissionsChanged | Event::Unavailable(_)
 			) || matches!(&event.event, Event::RecipientRemoved { user, .. } if self.state.user.as_ref().is_some_and(|owner| owner.id == *user))
 				|| matches!(&event.event, Event::Reactions(client_core::reactions::Event::Read {channel,result:Err(Failure::Forbidden),..}) if self.state.selected==Some(*channel))
 				|| matches!(&event.event, Event::HistoryFailed { channel, request, failure: Failure::Forbidden }
@@ -7245,7 +7308,8 @@ impl Desktop {
 					self.messaging.channel_preferences_reload = true;
 				}
 			}
-			if terminal != Some(Failure::Expired)
+			if refreshed_token.is_none()
+				&& terminal != Some(Failure::Expired)
 				&& ready && self.state.auth == AuthState::Authenticated
 				&& let Some(store) = &self.store
 			{
@@ -7284,7 +7348,8 @@ impl Desktop {
 						.is_ok();
 				}
 				if !queued {
-					self.credential_status = "Could not queue saved login; session only";
+					self.credential_status =
+						"Could not save the login. You will need to sign in again next time.";
 				}
 			}
 			if terminal.is_none()
@@ -7459,25 +7524,36 @@ impl Desktop {
 				}
 			}
 		}
+		// Discord replaced the login token (unofficial). Restart the session with the new one,
+		// as after a sign-in, so every request uses it and it replaces the saved login.
+		if let Some(secret) = refreshed_token {
+			self.token_refreshed = true;
+			self.connect_refresh(secret, true, ctx);
+		}
+		let native_visible = self.login.is_none()
+			&& (self.native.open
+				|| (self.state.user.is_none() && self.messaging.accounts.is_empty()));
+		if let Some(secret) = self.native.poll(ctx, native_visible) {
+			diagnostics::record_fields(
+				diagnostics::Category::Session,
+				diagnostics::Level::Info,
+				"native sign-in completed",
+				&[],
+			);
+			self.connect(secret, true, ctx);
+		}
 		if let Some(login) = &self.login {
 			login.pump();
 			if let Some(secret) = login.token() {
 				let cookies = login.discord_cookies();
-				let install_id = login.installation_id();
 				if !cookies.is_empty() {
 					discord_api::device::seed_cookies(&cookies);
-				}
-				if let Some(ref id) = install_id {
-					client_core::fingerprint::set_installation_id(id);
 				}
 				diagnostics::record_fields(
 					diagnostics::Category::Session,
 					diagnostics::Level::Info,
 					"login handoff seeded",
-					&[
-						("cookies", cookies.len().into()),
-						("has_installation_id", install_id.is_some().into()),
-					],
+					&[("cookies", cookies.len().into())],
 				);
 				self.connect(secret, true, ctx);
 			} else if login.expired() {
@@ -7485,9 +7561,9 @@ impl Desktop {
 				self.login = None;
 				self.state.auth = AuthState::Challenged;
 				self.state.status = if crashed {
-					"Login window stopped unexpectedly (web process ended); no session accepted"
+					"The login window closed unexpectedly. Try again."
 				} else {
-					"Login timed out or token handoff unavailable; no session accepted"
+					"Login did not finish. Try again."
 				};
 			}
 		}
@@ -7752,6 +7828,18 @@ impl eframe::App for Desktop {
 				self.last_activity_at = now;
 			}
 			self.window_focused = focused_now;
+			// The client identity says whether the app is in use: focused, or in a connected call.
+			let rtc_connected = self
+				.state
+				.voice
+				.active
+				.as_ref()
+				.is_some_and(|call| matches!(call.phase, client_core::voice::Phase::Connected));
+			let activity = (self.window_focused, rtc_connected);
+			if self.last_gateway_activity != Some(activity) {
+				self.last_gateway_activity = Some(activity);
+				discord_gateway::set_activity(activity.0, activity.1);
+			}
 			let root_minimized = raw_input
 				.viewports
 				.get(&egui::ViewportId::ROOT)
@@ -8403,7 +8491,7 @@ impl eframe::App for Desktop {
 		let ctx = ui.ctx().clone();
 		let title_bar_height = if self.login.is_some() {
 			platform::LOGIN_HEADER_HEIGHT
-		} else if self.state.user.is_some() {
+		} else if self.state.user.is_some() && !self.native.open {
 			ui::design::TITLE_BAR_HEIGHT
 		} else {
 			sign_in::SIGN_IN_HEADER_HEIGHT
@@ -8420,12 +8508,14 @@ impl eframe::App for Desktop {
 		});
 		if !(self.login.is_none()
 			&& self.state.user.is_some()
+			&& !self.native.open
 			&& self.messaging.is_media_fullscreen())
 		{
 			ui::design::paint_backdrop(&ctx);
 		}
 		// A history page loading while browsing must not refuse a paste or drop.
 		let upload_allowed = self.state.user.is_some()
+			&& !self.native.open
 			&& self.state.gateway_connected
 			&& self.state.freshness != model::Freshness::Unavailable;
 		// A forum container carries its own attachment permission for a post's first message.
@@ -8438,6 +8528,7 @@ impl eframe::App for Desktop {
 			if paste.generation == self.state.generation
 				&& Some(paste.channel) == self.state.selected
 				&& self.state.user.is_some()
+				&& !self.native.open
 				&& !self.messaging.has_edit_in(self.state.selected)
 			{
 				match result {
@@ -8493,16 +8584,17 @@ impl eframe::App for Desktop {
 			self.uploads.cancel();
 		}
 		let state = &self.state;
+		let uploads_ready = state.user.is_some() && !self.native.open && state.gateway_connected;
 		self.uploads.follow_conversation(
 			state.generation,
 			state.selected,
-			state.user.is_some() && state.gateway_connected,
+			uploads_ready,
 			|channel| state.can_view(channel),
 		);
 		self.uploads.poll(
 			self.state.generation,
 			self.state.selected,
-			self.state.user.is_some() && self.state.gateway_connected,
+			uploads_ready,
 			&ctx,
 		);
 		// A dismissed, expired or refused check releases the upload still waiting on it, so
@@ -8822,6 +8914,7 @@ impl eframe::App for Desktop {
 							{
 								self.login = None;
 								self.state.auth = AuthState::Unauthenticated;
+								self.state.status = "Disconnected";
 							}
 						});
 					});
@@ -8839,7 +8932,7 @@ impl eframe::App for Desktop {
 			if let Some(login) = &self.login {
 				login.resize(&self.window);
 			}
-		} else if self.state.user.is_some() {
+		} else if self.state.user.is_some() && !self.native.open {
 			self.messaging.storage_status = self.cache_status;
 			self.messaging.notification_status = self.notifications.status().label();
 			if self.app_settings.state.failed {
@@ -9476,19 +9569,20 @@ impl eframe::App for Desktop {
 				) {
 				self.messaging.toasts.push(ui::design::Level::Error, error);
 			}
-			for key in self.messaging.take_avatar_requests() {
-				if !self
-					.avatars
-					.as_ref()
-					.is_some_and(|worker| worker.request(key.clone()))
-				{
-					self.messaging.accept_avatar(&ctx, key, None);
+			if let Some(worker) = &self.avatars {
+				for key in self.messaging.take_avatar_requests() {
+					if !worker.request(key.clone()) {
+						self.messaging.accept_avatar(&ctx, key, None);
+					}
 				}
 			}
 			// Idle frames are freed, and stalled image placeholders give way to fallback art, on a
 			// pass, so an otherwise idle window wakes once for them.
 			if let Some(at) = self.messaging.avatar_release_at() {
-				ctx.request_repaint_after(at.saturating_duration_since(std::time::Instant::now()));
+				ctx.request_repaint_after(
+					at.saturating_duration_since(std::time::Instant::now())
+						.max(Duration::from_millis(50)),
+				);
 			}
 			let retry_saved = std::mem::take(&mut self.messaging.retry_saved_session_requested);
 			let sign_in_again = std::mem::take(&mut self.messaging.sign_in_again_requested);
@@ -9501,10 +9595,10 @@ impl eframe::App for Desktop {
 						.is_some_and(|stop| stop.reason == Failure::ServiceBlocked.label());
 				if retry_saved {
 					if !self.retry_saved_session(true, &ctx) {
-						self.open_login_view(clear_device_after_block, &ctx);
+						self.open_native_sign_in(clear_device_after_block, &ctx);
 					}
 				} else if sign_in_again {
-					self.open_login_view(clear_device_after_block, &ctx);
+					self.open_native_sign_in(clear_device_after_block, &ctx);
 				} else if self.state.auth == AuthState::Authenticated {
 					if let Some(connection) = &self.connection {
 						connection.reconnect();
@@ -9515,7 +9609,7 @@ impl eframe::App for Desktop {
 				{
 					// Reconnecting directly with the saved token (no incognito login popup).
 				} else {
-					self.open_login_view(clear_device_after_block, &ctx);
+					self.open_native_sign_in(clear_device_after_block, &ctx);
 				}
 			}
 			let draft_changes = std::mem::take(&mut self.messaging.draft_changes);
@@ -9669,7 +9763,11 @@ impl eframe::App for Desktop {
 					.as_ref()
 					.is_none_or(|user| user.id != account)
 			{
-				self.request_session_end(&ctx, SessionEnd::Switch(account));
+				if self.state.user.is_none() && self.connection.is_none() && self.login.is_none() {
+					self.begin_switch(account);
+				} else {
+					self.request_session_end(&ctx, SessionEnd::Switch(account));
+				}
 			}
 			if add {
 				self.request_session_end(&ctx, SessionEnd::Add);

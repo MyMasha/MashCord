@@ -5,12 +5,12 @@ use model::Id;
 use rasterlottie::{Animation as Lottie, RenderConfig, Renderer, Rgba8};
 use sha2::{Digest, Sha256};
 use std::{
-	collections::{BinaryHeap, VecDeque},
+	collections::{BinaryHeap, HashMap, VecDeque},
 	fs::{self, OpenOptions},
 	io::{self, Cursor, Read, Write},
 	path::{Path, PathBuf},
 	sync::{
-		Arc, LazyLock,
+		Arc, LazyLock, Mutex,
 		atomic::{AtomicBool, AtomicU64, Ordering},
 		mpsc,
 	},
@@ -1254,6 +1254,236 @@ fn open_disks(root: Option<&Path>, limits: model::CachePreferences) -> [Option<D
 	]
 }
 
+const DISCORD_DOMAINS: [&str; 5] = [
+	"discord.com",
+	"discord.gg",
+	"discord.media",
+	"discordapp.com",
+	"discordapp.net",
+];
+const MAX_COOLDOWN_HOSTS: usize = 64;
+const DEFAULT_RETRY_AFTER_SECS: f64 = 60.0;
+const MAX_RETRY_AFTER_SECS: f64 = 300.0;
+const DIAG_INTERVAL: Duration = Duration::from_secs(5);
+
+fn url_host(url: &str) -> Option<String> {
+	Some(url.parse::<wreq::Uri>().ok()?.host()?.to_ascii_lowercase())
+}
+
+fn is_discord_host(host: &str) -> bool {
+	DISCORD_DOMAINS.iter().any(|domain| {
+		host.strip_suffix(domain)
+			.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+	})
+}
+
+fn is_discord_url(url: &str) -> bool {
+	url_host(url).is_some_and(|host| is_discord_host(&host))
+}
+
+fn host_kind_for_host(host: &str) -> &'static str {
+	if host == "cdn.discordapp.com" {
+		"cdn_discordapp_com"
+	} else if host == "media.discordapp.net" {
+		"media_discordapp_net"
+	} else if is_discord_host(host) {
+		if host.ends_with("discordapp.net") {
+			"discord_media_ext"
+		} else if host.ends_with("discordapp.com") || host.ends_with("discord.media") {
+			"discord_cdn"
+		} else {
+			"discord_api"
+		}
+	} else {
+		"third_party"
+	}
+}
+
+fn host_kind_for_url(url: &str) -> &'static str {
+	url_host(url)
+		.as_deref()
+		.map_or("third_party", host_kind_for_host)
+}
+
+#[derive(Clone, Default)]
+struct HttpClients {
+	discord: Option<wreq::Client>,
+	plain: Option<wreq::Client>,
+}
+
+impl HttpClients {
+	fn for_url(&self, url: &str) -> Option<&wreq::Client> {
+		if is_discord_url(url) {
+			self.discord.as_ref()
+		} else {
+			self.plain.as_ref()
+		}
+	}
+}
+
+fn discord_media_headers() -> wreq::header::HeaderMap {
+	let mut headers = wreq::header::HeaderMap::new();
+	headers.insert(
+		wreq::header::ACCEPT,
+		wreq::header::HeaderValue::from_static(
+			"image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+		),
+	);
+	headers.insert(
+		wreq::header::ACCEPT_LANGUAGE,
+		wreq::header::HeaderValue::from_static("en-US,en;q=0.9"),
+	);
+	headers.insert(
+		"sec-fetch-dest",
+		wreq::header::HeaderValue::from_static("image"),
+	);
+	headers.insert(
+		"sec-fetch-mode",
+		wreq::header::HeaderValue::from_static("no-cors"),
+	);
+	headers.insert(
+		"sec-fetch-site",
+		wreq::header::HeaderValue::from_static("cross-site"),
+	);
+	headers
+}
+
+fn build_http_clients() -> HttpClients {
+	let discord = wreq::Client::builder()
+		.emulation(client_core::fingerprint::emulation())
+		.user_agent(client_core::fingerprint::user_agent())
+		.default_headers(discord_media_headers())
+		.https_only(true)
+		.no_proxy()
+		.redirect(wreq::redirect::Policy::none())
+		.timeout(Duration::from_secs(15))
+		.connect_timeout(Duration::from_secs(5))
+		// Keep one warm connection per concurrent job so bursts skip new TLS handshakes.
+		.pool_max_idle_per_host(JOBS)
+		.retry(wreq::retry::Policy::never())
+		.build()
+		.map_err(|_| {
+			diagnostics::record_fields(
+				diagnostics::Category::Media,
+				diagnostics::Level::Error,
+				"media client build failed",
+				&[("host_kind", "discord".into())],
+			);
+		})
+		.ok();
+	let plain = wreq::Client::builder()
+		.https_only(true)
+		.no_proxy()
+		.redirect(wreq::redirect::Policy::none())
+		.timeout(Duration::from_secs(15))
+		.connect_timeout(Duration::from_secs(5))
+		.pool_max_idle_per_host(JOBS)
+		.retry(wreq::retry::Policy::never())
+		.build()
+		.map_err(|_| {
+			diagnostics::record_fields(
+				diagnostics::Category::Media,
+				diagnostics::Level::Error,
+				"media client build failed",
+				&[("host_kind", "third_party".into())],
+			);
+		})
+		.ok();
+	HttpClients { discord, plain }
+}
+
+#[derive(Default)]
+struct Cooldowns {
+	hosts: HashMap<String, Instant>,
+}
+
+impl Cooldowns {
+	fn is_active(&mut self, host: &str, now: Instant) -> bool {
+		let Some(&until) = self.hosts.get(host) else {
+			return false;
+		};
+		if now >= until {
+			self.hosts.remove(host);
+			false
+		} else {
+			true
+		}
+	}
+
+	fn record(&mut self, host: String, until: Instant, now: Instant) {
+		if until <= now {
+			return;
+		}
+		if let Some(existing) = self.hosts.get_mut(&host) {
+			*existing = (*existing).max(until);
+			return;
+		}
+		if self.hosts.len() >= MAX_COOLDOWN_HOSTS {
+			self.hosts.retain(|_, expiry| *expiry > now);
+		}
+		if self.hosts.len() >= MAX_COOLDOWN_HOSTS
+			&& let Some(shortest) = self
+				.hosts
+				.iter()
+				.min_by_key(|(_, expiry)| **expiry)
+				.map(|(h, _)| h.clone())
+		{
+			self.hosts.remove(&shortest);
+		}
+		self.hosts.insert(host, until);
+	}
+}
+
+fn clamp_retry_after_secs(parsed: Option<f64>) -> u64 {
+	let seconds = parsed
+		.filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+		.unwrap_or(DEFAULT_RETRY_AFTER_SECS);
+	seconds.clamp(1.0, MAX_RETRY_AFTER_SECS).ceil() as u64
+}
+
+fn retry_after_secs(response: &wreq::Response) -> u64 {
+	let parsed = response
+		.headers()
+		.get(wreq::header::RETRY_AFTER)
+		.and_then(|value| value.to_str().ok())
+		.and_then(|value| value.trim().parse::<f64>().ok());
+	clamp_retry_after_secs(parsed)
+}
+
+#[derive(Default)]
+struct DiagLimiter {
+	last: Mutex<HashMap<(&'static str, &'static str), Instant>>,
+}
+
+impl DiagLimiter {
+	fn allow(&self, host_kind: &'static str, event: &'static str) -> bool {
+		let now = Instant::now();
+		let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(prev) = last.get(&(host_kind, event))
+			&& now.duration_since(*prev) < DIAG_INTERVAL
+		{
+			return false;
+		}
+		if last.len() >= 64 {
+			last.retain(|_, prev| now.duration_since(*prev) < DIAG_INTERVAL);
+		}
+		last.insert((host_kind, event), now);
+		true
+	}
+
+	fn record(
+		&self,
+		level: diagnostics::Level,
+		host_kind: &'static str,
+		event: &'static str,
+		fields: &[(&'static str, diagnostics::Value)],
+	) {
+		if diagnostics::is_enabled(level) && self.allow(host_kind, event) {
+			diagnostics::record_fields(diagnostics::Category::Media, level, event, fields);
+		}
+	}
+}
+
 async fn run(
 	root: Option<&Path>,
 	mut requests: async_mpsc::Receiver<String>,
@@ -1265,22 +1495,14 @@ async fn run(
 	let limits = *control.limits.borrow_and_update();
 	let mut disks = open_disks(root, limits);
 	control.publish(&disks);
-	let client = (!bundled_only)
-		.then(|| {
-			wreq::Client::builder()
-				.https_only(true)
-				.no_proxy()
-				.redirect(wreq::redirect::Policy::none())
-				.timeout(Duration::from_secs(15))
-				.connect_timeout(Duration::from_secs(5))
-				// Keep one warm connection per concurrent job so bursts skip new TLS handshakes.
-				.pool_max_idle_per_host(JOBS)
-				.build()
-				.ok()
-		})
-		.flatten();
-	let mut cooldown = Instant::now();
-	// Eight bounded loads overlap; each downloads and decodes off this loop, which owns the disk.
+	let clients = if bundled_only {
+		HttpClients::default()
+	} else {
+		build_http_clients()
+	};
+	let cooldowns = Arc::new(Mutex::new(Cooldowns::default()));
+	let diag = Arc::new(DiagLimiter::default());
+	// Four bounded loads overlap; each downloads and decodes off this loop, which owns the disk.
 	let mut jobs = tokio::task::JoinSet::new();
 	// Blocking disk reads outlive an aborted async waiter; hold a permit inside each read so
 	// shutdown waits for them before clear_directory removes the cache root.
@@ -1319,7 +1541,6 @@ async fn run(
 						image,
 						frames: Vec::new(),
 						error: None,
-						until: Instant::now(),
 					};
 					(u64::MAX, loaded)
 				});
@@ -1353,8 +1574,9 @@ async fn run(
 				cache,
 				read_slots: read_slots.clone(),
 				error,
-				client: client.clone(),
-				cooldown,
+				clients: clients.clone(),
+				cooldowns: cooldowns.clone(),
+				diag: diag.clone(),
 				early: results.clone(),
 			});
 			jobs.spawn(async move { (generation, job.await) });
@@ -1420,10 +1642,8 @@ async fn run(
 				image,
 				frames,
 				mut error,
-				until,
 			},
 		) = loaded;
-		cooldown = cooldown.max(until);
 		if *cancelled.borrow() {
 			break;
 		}
@@ -1496,7 +1716,7 @@ fn job_urls(key: &str) -> Option<MediaUrls> {
 	}
 }
 
-const JOBS: usize = 8;
+const JOBS: usize = 4;
 // Blocking decoders outlive an aborted async waiter. Share admission across
 // worker/account replacements and retain each permit in the actual decoder.
 static DECODE_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(JOBS)));
@@ -1524,8 +1744,9 @@ struct Job {
 	cache: Option<DiskReader>,
 	read_slots: Arc<Semaphore>,
 	error: Option<&'static str>,
-	client: Option<wreq::Client>,
-	cooldown: Instant,
+	clients: HttpClients,
+	cooldowns: Arc<Mutex<Cooldowns>>,
+	diag: Arc<DiagLimiter>,
 	/// Animated sources post their first frame here while the remaining frames decode.
 	early: ResultSender,
 }
@@ -1539,7 +1760,6 @@ struct Loaded {
 	image: Option<egui::ColorImage>,
 	frames: ui::GifFrames,
 	error: Option<&'static str>,
-	until: Instant,
 }
 
 async fn load(job: Job) -> Loaded {
@@ -1554,8 +1774,9 @@ async fn load(job: Job) -> Loaded {
 		cache,
 		read_slots,
 		mut error,
-		client,
-		cooldown,
+		clients,
+		cooldowns,
+		diag,
 		early,
 	} = job;
 	let cached = match (cache, disk_name.as_deref()) {
@@ -1580,7 +1801,6 @@ async fn load(job: Job) -> Loaded {
 		_ => None,
 	};
 	let animated = budget.frames.is_some();
-	let mut until = cooldown;
 	let mut early = animated.then_some(early);
 	let mut stale = None;
 	if let Some(bytes) = cached {
@@ -1598,8 +1818,19 @@ async fn load(job: Job) -> Loaded {
 				image,
 				frames,
 				error,
-				until,
 			};
+		}
+		if image.is_none() {
+			diag.record(
+				diagnostics::Level::Warn,
+				"cache",
+				"media decode failed",
+				&[
+					("host_kind", "cache".into()),
+					("animated", animated.into()),
+					("lottie", lottie_key(&key).into()),
+				],
+			);
 		}
 		if image.is_some() {
 			early = None;
@@ -1607,19 +1838,26 @@ async fn load(job: Job) -> Loaded {
 		stale = image;
 	}
 	let (mut image, mut frames, mut fetched) = (None, Vec::new(), None);
-	if let Some(client) = &client
-		&& Instant::now() >= cooldown
-	{
-		for url in std::iter::once(url).chain(fallback) {
-			let Some(bytes) = fetch(client, &key, url, &mut until, encoded_limit).await else {
-				continue;
-			};
-			(image, frames, fetched) =
-				decode_blocking(&key, bytes, lottie_key(&key), budget, early.clone()).await;
-			if image.is_some() {
-				break;
-			}
+	for url in std::iter::once(url).chain(fallback) {
+		let kind = host_kind_for_url(&url);
+		let Some(bytes) = fetch(&clients, &key, url, &cooldowns, encoded_limit, &diag).await else {
+			continue;
+		};
+		(image, frames, fetched) =
+			decode_blocking(&key, bytes, lottie_key(&key), budget, early.clone()).await;
+		if image.is_some() {
+			break;
 		}
+		diag.record(
+			diagnostics::Level::Warn,
+			kind,
+			"media decode failed",
+			&[
+				("host_kind", kind.into()),
+				("animated", animated.into()),
+				("lottie", lottie_key(&key).into()),
+			],
+		);
 	}
 	let fetched = fetched.filter(|_| image.is_some());
 	let image = image.or(stale);
@@ -1632,19 +1870,20 @@ async fn load(job: Job) -> Loaded {
 		image,
 		frames,
 		error,
-		until,
 	}
 }
 
 async fn fetch(
-	client: &wreq::Client,
+	clients: &HttpClients,
 	key: &str,
 	url: String,
-	until: &mut Instant,
+	cooldowns: &Mutex<Cooldowns>,
 	encoded_limit: usize,
+	diag: &DiagLimiter,
 ) -> Option<Vec<u8>> {
 	let url = if key.starts_with("app-icon-") {
-		let metadata = download(client, &url, until, MAX_APPLICATION_METADATA).await?;
+		let client = clients.for_url(&url)?;
+		let metadata = download(client, &url, cooldowns, MAX_APPLICATION_METADATA, diag).await?;
 		application_icon_url(key, &metadata)?
 	} else {
 		url
@@ -1654,7 +1893,8 @@ async fn fetch(
 	} else {
 		encoded_limit
 	};
-	download(client, &url, until, limit).await
+	let client = clients.for_url(&url)?;
+	download(client, &url, cooldowns, limit, diag).await
 }
 
 /// Decode on a blocking thread so loads decode in parallel. Returns the stored bytes too:
@@ -1771,34 +2011,73 @@ fn render_lottie(bytes: &[u8]) -> Option<Vec<u8>> {
 async fn download(
 	client: &wreq::Client,
 	url: &str,
-	cooldown: &mut Instant,
+	cooldowns: &Mutex<Cooldowns>,
 	limit: usize,
+	diag: &DiagLimiter,
 ) -> Option<Vec<u8>> {
-	if Instant::now() < *cooldown {
+	let host = url_host(url)?;
+	let kind = host_kind_for_host(&host);
+	let now = Instant::now();
+	if cooldowns
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.is_active(&host, now)
+	{
 		return None;
 	}
-	let response = client_core::fingerprint::discord_request(client.get(url), url)
-		.send()
-		.await
-		.ok()?;
-	if response.status() == wreq::StatusCode::TOO_MANY_REQUESTS {
-		let seconds = response
-			.headers()
-			.get(wreq::header::RETRY_AFTER)
-			.and_then(|value| value.to_str().ok())
-			.and_then(|value| value.parse::<f64>().ok())
-			.filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-			.unwrap_or(60.0);
-		// A nonsensical delay suspends this session's CDN requests, rather than retrying early.
-		*cooldown = Instant::now()
-			.checked_add(Duration::try_from_secs_f64(seconds.max(1.0)).unwrap_or(Duration::MAX))
-			.unwrap_or_else(|| Instant::now() + Duration::from_secs(100 * 365 * 24 * 60 * 60));
+	let response = match client.get(url).send().await {
+		Ok(response) => response,
+		Err(err) => {
+			diag.record(
+				diagnostics::Level::Warn,
+				kind,
+				"media request failed",
+				&[
+					("host_kind", kind.into()),
+					("connect", err.is_connect().into()),
+					("timeout", err.is_timeout().into()),
+					("decode", err.is_decode().into()),
+				],
+			);
+			return None;
+		}
+	};
+	let status = response.status();
+	if status == wreq::StatusCode::TOO_MANY_REQUESTS {
+		let retry_secs = retry_after_secs(&response);
+		let now = Instant::now();
+		let until = now + Duration::from_secs(retry_secs);
+		cooldowns
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.record(host, until, now);
+		diag.record(
+			diagnostics::Level::Warn,
+			kind,
+			"media rate limited",
+			&[
+				("host_kind", kind.into()),
+				("status", status.as_u16().into()),
+				("retry_after", retry_secs.into()),
+			],
+		);
 		return None;
 	}
-	if !response.status().is_success()
-		|| response
-			.content_length()
-			.is_some_and(|length| length > limit as u64)
+	if !status.is_success() {
+		diag.record(
+			diagnostics::Level::Warn,
+			kind,
+			"media http status",
+			&[
+				("host_kind", kind.into()),
+				("status", status.as_u16().into()),
+			],
+		);
+		return None;
+	}
+	if response
+		.content_length()
+		.is_some_and(|length| length > limit as u64)
 	{
 		return None;
 	}
@@ -1809,11 +2088,24 @@ async fn download(
 			.min((limit as u64).min(64 * 1024)) as usize,
 	);
 	let mut response_body = std::pin::pin!(response.bytes_stream());
-	while let Some(chunk) = futures_util::StreamExt::next(&mut response_body)
-		.await
-		.transpose()
-		.ok()?
-	{
+	while let Some(chunk) = futures_util::StreamExt::next(&mut response_body).await {
+		let chunk = match chunk {
+			Ok(chunk) => chunk,
+			Err(err) => {
+				diag.record(
+					diagnostics::Level::Warn,
+					kind,
+					"media body failed",
+					&[
+						("host_kind", kind.into()),
+						("connect", err.is_connect().into()),
+						("timeout", err.is_timeout().into()),
+						("decode", err.is_decode().into()),
+					],
+				);
+				return None;
+			}
+		};
 		if bytes.len().checked_add(chunk.len())? > limit {
 			return None;
 		}
@@ -3614,21 +3906,22 @@ mod tests {
 			.timeout(Duration::from_secs(2))
 			.build()
 			.unwrap();
-		let mut cooldown = Instant::now();
+		let cooldowns = Mutex::new(Cooldowns::default());
+		let diag = DiagLimiter::default();
 		let url = format!("http://{address}/synthetic.png");
 		assert_eq!(
-			download(&client, &url, &mut cooldown, MAX_ENCODED)
+			download(&client, &url, &cooldowns, MAX_ENCODED, &diag)
 				.await
 				.unwrap(),
 			expected
 		);
 		assert!(
-			download(&client, &url, &mut cooldown, MAX_ENCODED)
+			download(&client, &url, &cooldowns, MAX_ENCODED, &diag)
 				.await
 				.is_none()
 		);
 		assert!(
-			download(&client, &url, &mut cooldown, MAX_ENCODED)
+			download(&client, &url, &cooldowns, MAX_ENCODED, &diag)
 				.await
 				.is_none()
 		);
@@ -3636,11 +3929,11 @@ mod tests {
 		let limit = MAX_APPLICATION_METADATA;
 		// The metadata path also refuses redirects.
 		assert!(
-			download(&client, &metadata_url, &mut cooldown, limit)
+			download(&client, &metadata_url, &cooldowns, limit, &diag)
 				.await
 				.is_none()
 		);
-		let metadata = download(&client, &metadata_url, &mut cooldown, limit)
+		let metadata = download(&client, &metadata_url, &cooldowns, limit, &diag)
 			.await
 			.unwrap();
 		assert_eq!(
@@ -3652,20 +3945,50 @@ mod tests {
 		// Oversized declared length, oversized streamed body, then a rate limit.
 		for _ in 0..3 {
 			assert!(
-				download(&client, &metadata_url, &mut cooldown, limit)
+				download(&client, &metadata_url, &cooldowns, limit, &diag)
 					.await
 					.is_none()
 			);
 		}
-		assert!(cooldown.duration_since(Instant::now()) > Duration::from_secs(120));
+		let retry_at = cooldowns.lock().unwrap().hosts["127.0.0.1"];
+		assert!(retry_at.duration_since(Instant::now()) > Duration::from_secs(120));
 		server.await.unwrap();
-		let retry_at = cooldown;
 		assert!(
-			download(&client, &metadata_url, &mut cooldown, limit)
+			download(&client, &metadata_url, &cooldowns, limit, &diag)
 				.await
 				.is_none()
 		);
-		assert_eq!(cooldown, retry_at);
+		assert_eq!(cooldowns.lock().unwrap().hosts["127.0.0.1"], retry_at);
+	}
+
+	#[test]
+	fn cooldowns_are_scoped_per_host_clamped_and_bounded() {
+		let now = Instant::now();
+		let mut cooldowns = Cooldowns::default();
+		cooldowns.record("discord.com".into(), now + Duration::from_secs(60), now);
+		assert!(cooldowns.is_active("discord.com", now));
+		assert!(!cooldowns.is_active("cdn.discordapp.com", now));
+		assert!(!cooldowns.is_active("media.discordapp.net", now));
+
+		assert_eq!(clamp_retry_after_secs(None), 60);
+		assert_eq!(clamp_retry_after_secs(Some(f64::NAN)), 60);
+		assert_eq!(clamp_retry_after_secs(Some(-5.0)), 60);
+		assert_eq!(clamp_retry_after_secs(Some(0.0)), 1);
+		assert_eq!(clamp_retry_after_secs(Some(123.5)), 124);
+		assert_eq!(clamp_retry_after_secs(Some(99_999.0)), 300);
+
+		for i in 0..MAX_COOLDOWN_HOSTS {
+			cooldowns.record(
+				format!("host-{i}.example"),
+				now + Duration::from_secs(10 + i as u64),
+				now,
+			);
+		}
+		assert_eq!(cooldowns.hosts.len(), MAX_COOLDOWN_HOSTS);
+		assert!(!cooldowns.is_active("host-0.example", now + Duration::from_secs(11)));
+		assert!(is_discord_url("https://CDN.DISCORDAPP.COM/emojis/1.png"));
+		assert!(!is_discord_url("https://media.tenor.com/x.gif"));
+		assert!(!is_discord_url("https://discord.com.evil.example/x.png"));
 	}
 }
 

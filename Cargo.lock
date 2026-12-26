@@ -207,12 +207,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
 name = "alloc-stdlib"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
 dependencies = [
- "alloc-no-stdlib",
+ "alloc-no-stdlib 2.0.4",
+]
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
 ]
 
 [[package]]
@@ -806,9 +821,20 @@ version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
- "brotli-decompressor",
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
+ "brotli-decompressor 5.0.3",
+]
+
+[[package]]
+name = "brotli"
+version = "9.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f0a0059e8bade81e72d4f7f1c4a13f23b8463f325e2c847b0eb144fd795d8d2"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
+ "brotli-decompressor 6.4.2",
 ]
 
 [[package]]
@@ -817,15 +843,24 @@ version = "5.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
 ]
 
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c5e60b8c8d282c86360cab651ded04ab0335a7b5390c8d34145cbeab8cacf5f"
+source = "git+https://github.com/0x676e67/btls?rev=129887582a538b8f4dcf371d15c953335312ca37#129887582a538b8f4dcf371d15c953335312ca37"
 dependencies = [
  "bitflags 2.13.2",
  "btls-sys",
@@ -837,8 +872,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b1b8638a2e1c38a5ae4efa90ae57e643baec35a30d03fc5b399b893adc4954b"
+source = "git+https://github.com/0x676e67/btls?rev=129887582a538b8f4dcf371d15c953335312ca37#129887582a538b8f4dcf371d15c953335312ca37"
 dependencies = [
  "bindgen",
  "cmake",
@@ -1067,6 +1101,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chromium-roots"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55a642974be380d5bfe5c24f6c4f4f5ea0aae6e31cd4a7b676665402cf575904"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1100,8 +1143,9 @@ dependencies = [
 
 [[package]]
 name = "client-core"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
+ "getrandom 0.4.3",
  "iana-time-zone",
  "model",
  "session-cache",
@@ -1179,12 +1223,12 @@ version = "0.4.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bef16c47ba2797aa6a909cc37d39911f3a6743811fe7408ac0b0cc0276b656e9"
 dependencies = [
- "brotli",
+ "brotli 8.0.4",
  "compression-core",
  "flate2",
  "memchr",
- "zstd 0.14.3",
- "zstd-safe 8.2.0",
+ "zstd",
+ "zstd-safe",
 ]
 
 [[package]]
@@ -1641,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "diagnostics"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "rustix 1.1.6",
  "serde",
@@ -1696,8 +1740,9 @@ dependencies = [
 
 [[package]]
 name = "discord-api"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
+ "bytes",
  "client-core",
  "diagnostics",
  "discord-protocol",
@@ -1713,8 +1758,9 @@ dependencies = [
 
 [[package]]
 name = "discord-gateway"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
+ "btls",
  "client-core",
  "discord-protocol",
  "flate2",
@@ -1730,7 +1776,7 @@ dependencies = [
 
 [[package]]
 name = "discord-protocol"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "base64",
  "model",
@@ -1744,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "discord-voice"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "block2 0.6.2",
  "chacha20poly1305",
@@ -2279,7 +2325,7 @@ checksum = "af9673d8203fcb076b19dfd17e38b3d4ae9f44959416ea532ce72415a6020365"
 
 [[package]]
 name = "extensions"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "mashcord-extension-sdk",
  "serde",
@@ -4158,7 +4204,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "local-store"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "diagnostics",
  "dirs",
@@ -4249,7 +4295,7 @@ dependencies = [
 
 [[package]]
 name = "mashcord"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "arboard",
  "client-core",
@@ -4274,6 +4320,7 @@ dependencies = [
  "opus2",
  "platform",
  "png",
+ "qrcodegen",
  "rasterlottie",
  "resvg",
  "rtrb",
@@ -4305,7 +4352,7 @@ dependencies = [
 
 [[package]]
 name = "mashcord-mobile-ffi"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "chacha20poly1305",
  "jni 0.21.1",
@@ -4316,7 +4363,7 @@ dependencies = [
 
 [[package]]
 name = "mashcord-noise-suppressor"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "deep-filter-rt",
  "ndarray",
@@ -4427,7 +4474,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "serde",
  "zeroize",
@@ -5718,7 +5765,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "platform"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "ashpd",
  "block2 0.6.2",
@@ -6005,6 +6052,12 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quick-error"
@@ -6314,7 +6367,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "replay-bench"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "client-core",
  "model",
@@ -6777,7 +6830,7 @@ dependencies = [
 
 [[package]]
 name = "session-cache"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "model",
 ]
@@ -7529,7 +7582,7 @@ dependencies = [
 
 [[package]]
 name = "test-support"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "client-core",
  "model",
@@ -7734,8 +7787,7 @@ dependencies = [
 [[package]]
 name = "tokio-btls"
 version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e1fd638ec35427faf3b8f412e0fdd6fae76591d79dba40f38fa667d22bc44dd"
+source = "git+https://github.com/0x676e67/btls?rev=129887582a538b8f4dcf371d15c953335312ca37#129887582a538b8f4dcf371d15c953335312ca37"
 dependencies = [
  "btls",
  "tokio",
@@ -7846,9 +7898,9 @@ dependencies = [
 
 [[package]]
 name = "tower-http"
-version = "0.6.11"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
+checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
 dependencies = [
  "async-compression",
  "bitflags 2.13.2",
@@ -7857,6 +7909,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "percent-encoding",
  "pin-project-lite",
  "tokio",
  "tokio-util",
@@ -8115,7 +8168,7 @@ dependencies = [
 
 [[package]]
 name = "tray-debug"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "egui",
  "image",
@@ -8225,7 +8278,7 @@ dependencies = [
 
 [[package]]
 name = "ui"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "bytemuck",
  "client-core",
@@ -8860,15 +8913,6 @@ dependencies = [
  "libc",
  "soup3-sys",
  "system-deps 7.0.8",
-]
-
-[[package]]
-name = "webpki-root-certs"
-version = "1.0.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e49d0e65abc00c142e8f9428da991da9f1a250c39be97459901eb12b9b49f62a"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]
@@ -9622,13 +9666,13 @@ dependencies = [
 
 [[package]]
 name = "wreq"
-version = "6.0.0-rc.31"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b100d81c46113fa7f0719e43b26b13264b38589a4f059e6ebfccb5308159336"
+version = "0.16.1"
+source = "git+https://github.com/0x676e67/wreq?rev=cd76bcdf1307153de289d34e072528bdf0510a3b#cd76bcdf1307153de289d34e072528bdf0510a3b"
 dependencies = [
  "btls",
  "btls-sys",
  "bytes",
+ "chromium-roots",
  "cookie",
  "futures-util",
  "http",
@@ -9652,7 +9696,6 @@ dependencies = [
  "tower",
  "tower-http",
  "url",
- "webpki-root-certs",
  "wreq-proto",
  "wreq-rt",
 ]
@@ -9690,15 +9733,14 @@ dependencies = [
 
 [[package]]
 name = "wreq-util"
-version = "3.0.0-rc.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d8d73c75be86fbde675988dbe5cb15f02567025c13f6ffab910361ad1ba6c89"
+version = "0.2.0"
+source = "git+https://github.com/0x676e67/wreq-util?rev=917d2581d6761a94db66466caa6c2eb4d4cdbd43#917d2581d6761a94db66466caa6c2eb4d4cdbd43"
 dependencies = [
- "brotli",
+ "brotli 9.1.6",
  "flate2",
  "typed-builder",
  "wreq",
- "zstd 0.13.4",
+ "zstd",
 ]
 
 [[package]]
@@ -9828,7 +9870,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.4.16"
+version = "0.4.17"
 dependencies = [
  "serde_json",
 ]
@@ -10108,29 +10150,11 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zstd"
-version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdb02c3132d251ab1606e9fc913a7da6c6ed08cc263df15edf082e1dc497d157"
-dependencies = [
- "zstd-safe 7.4.0",
-]
-
-[[package]]
-name = "zstd"
 version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db3ae9bf90af6e40197bef767eeefc46ad6397420fe873830bd85e5fbbfb3c70"
 dependencies = [
- "zstd-safe 8.2.0",
-]
-
-[[package]]
-name = "zstd-safe"
-version = "7.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c8ea04668f5de8d8d51051714ba560c9536519cadcdb8829bba4fe2ad159b03"
-dependencies = [
- "zstd-sys",
+ "zstd-safe",
 ]
 
 [[package]]

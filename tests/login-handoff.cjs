@@ -24,12 +24,12 @@ function setup(origin = 'https://discord.com') {
   assert.equal(messages.length, 0);
   xhr.setRequestHeader('Authorization', 'SYNTHETIC_SESSION_MARKER');
   xhr.setRequestHeader('Authorization', 'SYNTHETIC_DUPLICATE_MARKER');
-  assert.deepEqual(messages, ['SYNTHETIC_CAPABILITY:SYNTHETIC_SESSION_MARKER']);
+  assert.deepEqual(messages, ['SYNTHETIC_CAPABILITY:t:SYNTHETIC_SESSION_MARKER']);
 }
 {
   const {context, messages} = setup();
   context.fetch('https://discord.com/api/v10/users/@me', {headers:{authorization:'SYNTHETIC_FETCH_MARKER'}});
-  assert.deepEqual(messages, ['SYNTHETIC_CAPABILITY:SYNTHETIC_FETCH_MARKER']);
+  assert.deepEqual(messages, ['SYNTHETIC_CAPABILITY:t:SYNTHETIC_FETCH_MARKER']);
 }
 {
   const {context, messages} = setup('https://evil.test');

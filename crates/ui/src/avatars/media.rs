@@ -1,4 +1,4 @@
-use super::{Animation, Avatars, GifFrames, REQUESTS, RETRY, paint_texture};
+use super::{Animation, Avatars, GifFrames, REQUESTS, RETRY_BACKOFF, paint_texture};
 use egui::{Color32, ColorImage, TextureHandle};
 use std::{
 	collections::HashMap,
@@ -404,10 +404,17 @@ enum Learned {
 	Unplayable,
 }
 
+fn retry_blocked(at: Instant, count: u8, now: Instant) -> bool {
+	match RETRY_BACKOFF.get(usize::from(count.saturating_sub(1))) {
+		Some(&backoff) => now.saturating_duration_since(at) < backoff,
+		None => true,
+	}
+}
+
 #[derive(Clone, Copy)]
 enum Attempt {
-	Pending,
-	Failed(Instant),
+	Pending { failures: u8 },
+	Failed { at: Instant, count: u8 },
 	Rejected,
 }
 
@@ -465,6 +472,14 @@ impl Held {
 			(Lane::Inline, Pixels::Playing { .. }) => Pool::Frames,
 		}
 	}
+	fn release_deadline(&self) -> Instant {
+		match &self.pixels {
+			Pixels::Playing { animation, .. } => {
+				(animation.played + super::IDLE_FRAMES).min(self.painted + IDLE_TEXTURES)
+			}
+			Pixels::Still(_) => self.painted + IDLE_TEXTURES,
+		}
+	}
 }
 
 #[derive(Default)]
@@ -488,7 +503,23 @@ impl Slot {
 			.map(|(_, _, attempt)| *attempt)
 	}
 	fn pending(&self, motion: Motion, size: Size) -> bool {
-		matches!(self.attempt(motion, size), Some(Attempt::Pending))
+		matches!(self.attempt(motion, size), Some(Attempt::Pending { .. }))
+	}
+	fn record_pending(&mut self, motion: Motion, size: Size) {
+		let failures = match self.attempt(motion, size) {
+			Some(Attempt::Failed { count, .. }) => count,
+			Some(Attempt::Pending { failures }) => failures,
+			_ => 0,
+		};
+		self.record(motion, size, Attempt::Pending { failures });
+	}
+	fn record_failed(&mut self, motion: Motion, size: Size, at: Instant) {
+		let count = match self.attempt(motion, size) {
+			Some(Attempt::Pending { failures }) => failures.saturating_add(1),
+			Some(Attempt::Failed { count, .. }) => count.saturating_add(1),
+			_ => 1,
+		};
+		self.record(motion, size, Attempt::Failed { at, count });
 	}
 	fn record(&mut self, motion: Motion, size: Size, attempt: Attempt) {
 		if let Some(entry) = self
@@ -504,7 +535,7 @@ impl Slot {
 			let oldest = self
 				.attempts
 				.iter()
-				.position(|(.., attempt)| !matches!(attempt, Attempt::Pending))
+				.position(|(.., attempt)| !matches!(attempt, Attempt::Pending { .. }))
 				.unwrap_or(0);
 			self.attempts.remove(oldest);
 		}
@@ -574,9 +605,9 @@ fn choose(slot: &Slot, motion: Motion, size: Size, now: Instant) -> Choice {
 		.or_else(|| ranked().max_by_key(longest))
 		.map(|(index, _)| index);
 	let (failed, request) = match slot.attempt(motion, size) {
-		Some(Attempt::Pending) => (false, false),
+		Some(Attempt::Pending { .. }) => (false, false),
 		Some(Attempt::Rejected) => (true, false),
-		Some(Attempt::Failed(at)) if now.saturating_duration_since(at) < RETRY => (true, false),
+		Some(Attempt::Failed { at, count }) if retry_blocked(at, count, now) => (true, false),
 		_ => (false, true),
 	};
 	Choice {
@@ -644,10 +675,10 @@ impl MediaLibrary {
 		now: Instant,
 	) -> (Rendition, Choice) {
 		let slot = self.slot(source);
-		// Temporary failures show a still during backoff, then retry this rendition.
+		// Temporary failures show a still during backoff, then retry up to the cap.
 		let animation_failed = matches!(
 			slot.attempt(Motion::Animated, size),
-			Some(Attempt::Failed(at)) if now.saturating_duration_since(at) < RETRY
+			Some(Attempt::Failed { at, count }) if retry_blocked(at, count, now)
 		);
 		let motion = if may_animate && slot.learned == Learned::Unknown && !animation_failed {
 			Motion::Animated
@@ -699,17 +730,25 @@ impl MediaLibrary {
 		if lane == Lane::Inline {
 			held.lane = Lane::Inline;
 		}
-		match &mut held.pixels {
-			Pixels::Still(still) => (Some(still.clone()), None),
+		let (result, deadline) = match &mut held.pixels {
+			Pixels::Still(still) => ((Some(still.clone()), None), held.painted + IDLE_TEXTURES),
 			Pixels::Playing { still, animation } => {
-				if playing {
+				let result = if playing {
 					let (frame, wake) = animation.advance(ctx, anim_now);
 					(Some(frame.unwrap_or_else(|| still.clone())), wake)
 				} else {
 					(Some(still.clone()), None)
-				}
+				};
+				let deadline =
+					(animation.played + super::IDLE_FRAMES).min(held.painted + IDLE_TEXTURES);
+				(result, deadline)
 			}
+		};
+		let inline_deadline = (held.lane == Lane::Inline).then_some(deadline);
+		if let Some(deadline) = inline_deadline {
+			self.note_release_deadline(deadline);
 		}
+		result
 	}
 
 	pub(super) fn set_animation(&mut self, enabled: bool) {
@@ -759,7 +798,7 @@ impl MediaLibrary {
 				// A rejected clip still must not download and start a decoder on every backoff.
 				slot.record(motion, size, Attempt::Rejected);
 			} else {
-				slot.record(motion, size, Attempt::Failed(Instant::now()));
+				slot.record_failed(motion, size, Instant::now());
 			}
 			return true;
 		};
@@ -773,7 +812,7 @@ impl MediaLibrary {
 		if lane == Lane::Viewer {
 			self.has_viewer_entries = true;
 		}
-		let pool = match slot.index(motion, size) {
+		let (pool, inline_deadline) = match slot.index(motion, size) {
 			Some(index) => {
 				let held = &mut slot.held[index];
 				match &mut held.pixels {
@@ -781,7 +820,8 @@ impl MediaLibrary {
 				}
 				held.used = used;
 				held.painted = now;
-				held.pool()
+				let inline_deadline = (held.lane == Lane::Inline).then(|| held.release_deadline());
+				(held.pool(), inline_deadline)
 			}
 			None => {
 				if slot.held.len() >= HELD
@@ -806,12 +846,13 @@ impl MediaLibrary {
 					inline_pass: 0,
 				};
 				let pool = held.pool();
+				let inline_deadline = (held.lane == Lane::Inline).then(|| held.release_deadline());
 				slot.held.push(held);
-				pool
+				(pool, inline_deadline)
 			}
 		};
-		if lane == Lane::Inline {
-			self.note_release_deadline(now + IDLE_TEXTURES);
+		if let Some(deadline) = inline_deadline {
+			self.note_release_deadline(deadline);
 		}
 		self.evict(pool, (&source, motion, size));
 		true
@@ -901,8 +942,9 @@ impl MediaLibrary {
 		};
 		held.arrived = now;
 		let pool = held.pool();
-		if held.lane == Lane::Inline {
-			self.note_release_deadline(now + super::IDLE_FRAMES);
+		let inline_deadline = (held.lane == Lane::Inline).then(|| held.release_deadline());
+		if let Some(deadline) = inline_deadline {
+			self.note_release_deadline(deadline);
 		}
 		self.evict(pool, (&source, motion, size));
 	}
@@ -1005,12 +1047,7 @@ impl MediaLibrary {
 				{
 					held.pixels = Pixels::Still(still.clone());
 				}
-				let deadline = match &held.pixels {
-					Pixels::Playing { animation, .. } => {
-						(animation.played + super::IDLE_FRAMES).min(held.painted + IDLE_TEXTURES)
-					}
-					Pixels::Still(_) => held.painted + IDLE_TEXTURES,
-				};
+				let deadline = held.release_deadline();
 				next = Some(next.map_or(deadline, |cur| cur.min(deadline)));
 				true
 			});
@@ -1080,7 +1117,7 @@ impl MediaLibrary {
 			}
 		}
 		self.slot(&rendition.source)
-			.record(rendition.motion, rendition.size, Attempt::Pending);
+			.record_pending(rendition.motion, rendition.size);
 		self.accept_still(ctx, rendition.clone(), Some(image));
 	}
 }
@@ -1204,7 +1241,7 @@ mod retention_tests {
 		);
 		library
 			.slot(&source)
-			.record(rendition.motion, rendition.size, Attempt::Pending);
+			.record_pending(rendition.motion, rendition.size);
 		assert!(library.accept_still(
 			ctx,
 			rendition.clone(),
@@ -1265,9 +1302,7 @@ mod retention_tests {
 		let (animated, choice) = library.want(&source, true, size, Lane::Inline, Instant::now());
 		assert_eq!(animated.motion, Motion::Animated);
 		assert!(choice.request);
-		library
-			.slot(&source)
-			.record(Motion::Animated, size, Attempt::Pending);
+		library.slot(&source).record_pending(Motion::Animated, size);
 		assert!(library.accept_still(&ctx, animated, None));
 		let (still, choice) = library.want(&source, true, size, Lane::Inline, Instant::now());
 		assert_eq!(still.motion, Motion::Still);
@@ -1338,6 +1373,175 @@ mod retention_tests {
 			0,
 			"Closed viewers still release immediately"
 		);
+	}
+
+	#[test]
+	fn viewer_to_inline_promotion_updates_next_release_deadline() {
+		let ctx = egui::Context::default();
+		let mut library = MediaLibrary::default();
+		let now = Instant::now();
+
+		// Subcase A: promoting a Viewer still when next_release_at is None must schedule eviction.
+		let viewer_source = library
+			.source("https://cdn.discordapp.com/attachments/1/10/viewer.png")
+			.unwrap();
+		let size = Size::Exact {
+			width: 128,
+			height: 128,
+		};
+		let (viewer_still, _) = library.want(&viewer_source, false, size, Lane::Viewer, now);
+		library
+			.slot(&viewer_source)
+			.record_pending(viewer_still.motion, viewer_still.size);
+		assert!(library.accept_still(
+			&ctx,
+			viewer_still.clone(),
+			Some(ColorImage::filled([128, 128], Color32::WHITE)),
+		));
+		assert!(library.next_release_at.is_none());
+		drop(library.texture(
+			&viewer_still.source,
+			0,
+			&ctx,
+			false,
+			Lane::Inline,
+			1,
+			0,
+			now,
+		));
+		let painted = library.find(&viewer_still).unwrap().painted;
+		assert_eq!(library.next_release_at, Some(painted + IDLE_TEXTURES));
+		assert_eq!(library.next_release(), Some(painted + IDLE_TEXTURES));
+		library.release_idle(painted + IDLE_TEXTURES);
+		assert!(library.texture_id(&viewer_still).is_none());
+		assert!(library.next_release_at.is_none());
+
+		// Subcase B: promoting a Viewer animation with a stale played timestamp behind a future
+		// next_release_at must lower next_release_at immediately (no Duration::ZERO loop).
+		let _inline_keep = load(&mut library, &ctx, 11);
+		let anim_source = library
+			.source("https://cdn.discordapp.com/attachments/1/12/viewer.gif")
+			.unwrap();
+		let (viewer_anim, _) = library.want(&anim_source, true, size, Lane::Viewer, now);
+		assert_eq!(viewer_anim.motion, Motion::Animated);
+		library
+			.slot(&anim_source)
+			.record_pending(viewer_anim.motion, viewer_anim.size);
+		let frame = Arc::new(ColorImage::filled([128, 128], Color32::WHITE));
+		assert!(library.accept_still(&ctx, viewer_anim.clone(), Some((*frame).clone())));
+		library.accept_frames(
+			viewer_anim.clone(),
+			vec![
+				(Duration::from_millis(100), frame.clone()),
+				(Duration::from_millis(100), frame),
+			],
+		);
+		let stale_played = now - super::super::IDLE_FRAMES - Duration::from_secs(1);
+		library.animation(&viewer_anim).unwrap().played = stale_played;
+		assert!(library.next_release_at.unwrap() > now);
+		drop(library.texture(&viewer_anim.source, 0, &ctx, false, Lane::Inline, 2, 0, now));
+		let expected = library.find(&viewer_anim).unwrap().release_deadline();
+		assert!(expected <= now);
+		assert!(library.next_release_at.unwrap() <= expected);
+		assert_eq!(library.next_release(), Some(expected));
+		library.release_idle(now);
+		assert!(library.animation(&viewer_anim).is_none());
+		assert!(library.texture_id(&viewer_anim).is_some());
+		assert!(library.next_release().unwrap() > now);
+
+		// Subcase C: promoting a fresh Viewer animation lowers next_release_at from +60s to +3s.
+		let fresh_source = library
+			.source("https://cdn.discordapp.com/attachments/1/13/fresh.gif")
+			.unwrap();
+		let (fresh_anim, _) = library.want(&fresh_source, true, size, Lane::Viewer, now);
+		library
+			.slot(&fresh_source)
+			.record_pending(fresh_anim.motion, fresh_anim.size);
+		let frame = Arc::new(ColorImage::filled([128, 128], Color32::WHITE));
+		assert!(library.accept_still(&ctx, fresh_anim.clone(), Some((*frame).clone())));
+		library.accept_frames(
+			fresh_anim.clone(),
+			vec![
+				(Duration::from_millis(100), frame.clone()),
+				(Duration::from_millis(100), frame),
+			],
+		);
+		let fresh_deadline = library.find(&fresh_anim).unwrap().release_deadline();
+		assert!(library.next_release_at.unwrap() > fresh_deadline);
+		drop(library.texture(&fresh_anim.source, 0, &ctx, false, Lane::Inline, 3, 0, now));
+		assert_eq!(library.next_release_at, Some(fresh_deadline));
+		assert_eq!(library.next_release(), Some(fresh_deadline));
+	}
+
+	#[test]
+	fn media_retries_use_exponential_backoff_and_stop_after_cap() {
+		let ctx = egui::Context::default();
+		let mut library = MediaLibrary::default();
+		let source = library
+			.source("https://cdn.discordapp.com/attachments/1/99/missing.png")
+			.unwrap();
+		let size = Size::Exact {
+			width: 128,
+			height: 128,
+		};
+
+		// Initial request is issued immediately.
+		let (rendition, choice) = library.want(&source, false, size, Lane::Inline, Instant::now());
+		assert!(choice.request);
+		assert_eq!(choice.quality, Quality::Placeholder { failed: false });
+
+		// Backoffs match RETRY_BACKOFF (5s, 15s, 60s), then automatic retries stop.
+		for (attempt_idx, &backoff) in RETRY_BACKOFF.iter().enumerate() {
+			library
+				.slot(&source)
+				.record_pending(rendition.motion, rendition.size);
+			assert!(library.accept_still(&ctx, rendition.clone(), None));
+			let (at, count) = match library.slots[&source].attempt(Motion::Still, size) {
+				Some(Attempt::Failed { at, count }) => (at, count),
+				_ => panic!("expected Attempt::Failed"),
+			};
+			assert_eq!(count, (attempt_idx + 1) as u8);
+
+			let (_, blocked) = library.want(
+				&source,
+				false,
+				size,
+				Lane::Inline,
+				at + backoff - Duration::from_secs(1),
+			);
+			assert!(!blocked.request);
+			assert_eq!(blocked.quality, Quality::Placeholder { failed: true });
+
+			let (_, retry) = library.want(&source, false, size, Lane::Inline, at + backoff);
+			assert!(retry.request);
+		}
+
+		// Final failure beyond RETRY_BACKOFF stops automatic retries permanently for this URL.
+		library
+			.slot(&source)
+			.record_pending(rendition.motion, rendition.size);
+		assert!(library.accept_still(&ctx, rendition, None));
+		let (at, count) = match library.slots[&source].attempt(Motion::Still, size) {
+			Some(Attempt::Failed { at, count }) => (at, count),
+			_ => panic!("expected Attempt::Failed"),
+		};
+		assert_eq!(count, (RETRY_BACKOFF.len() + 1) as u8);
+		let (_, exhausted) = library.want(
+			&source,
+			false,
+			size,
+			Lane::Inline,
+			at + Duration::from_secs(3600),
+		);
+		assert!(!exhausted.request);
+		assert_eq!(exhausted.quality, Quality::Placeholder { failed: true });
+
+		// A different URL starts with a clean retry budget.
+		let other = library
+			.source("https://cdn.discordapp.com/attachments/1/100/other.png")
+			.unwrap();
+		let (_, fresh) = library.want(&other, false, size, Lane::Inline, at);
+		assert!(fresh.request);
 	}
 
 	#[test]
@@ -1585,7 +1789,7 @@ impl Avatars {
 			self.requests.push(want.key());
 			self.media
 				.slot(&source)
-				.record(want.motion, want.size, Attempt::Pending);
+				.record_pending(want.motion, want.size);
 		}
 		let inline_pass = self.current_paint_pass();
 		let anim_now = if playing {

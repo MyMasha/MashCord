@@ -114,9 +114,12 @@ fn image_share_client() -> Result<wreq::Client, &'static str> {
 	CLIENT
 		.get_or_init(|| {
 			wreq::Client::builder()
+				.emulation(client_core::fingerprint::emulation())
+				.user_agent(client_core::fingerprint::user_agent())
 				.https_only(true)
 				.no_proxy()
 				.redirect(wreq::redirect::Policy::none())
+				.retry(wreq::retry::Policy::never())
 				.timeout(std::time::Duration::from_secs(15))
 				.connect_timeout(std::time::Duration::from_secs(5))
 				.build()

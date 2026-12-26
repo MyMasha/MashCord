@@ -1,7 +1,7 @@
 //! Rules screening and onboarding for the current user. Unofficial user endpoints, documented by
 //! discord-userdoccers (resources/guild: member verification, join requests, onboarding).
 use crate::{
-	DecodeError, decode,
+	DecodeError, decode, decode_gateway,
 	lossy::{Lossy, Slots, null_default},
 	permissions::List,
 };
@@ -138,7 +138,7 @@ pub fn ready(guilds: &[u8], merged: Option<&[u8]>, user: Id) -> Vec<GuildGate> {
 }
 /// GUILD_CREATE and GUILD_UPDATE; a payload without members only refreshes features.
 pub fn guild(bytes: &[u8], user: Id) -> Option<GuildGate> {
-	decode::<Guild>(bytes).ok()?.gate(Vec::new(), user)
+	decode_gateway::<Guild>(bytes).ok()?.gate(Vec::new(), user)
 }
 /// GUILD_MEMBER_UPDATE for the current user.
 pub fn member(bytes: &[u8], user: Id) -> Option<GuildGate> {

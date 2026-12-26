@@ -590,7 +590,6 @@ fn login_navigation(value: &str) -> bool {
 pub struct LoginView {
 	view: WebView,
 	tokens: Receiver<SessionSecret>,
-	installation_id: Arc<std::sync::Mutex<Option<String>>>,
 	opened: Instant,
 }
 #[cfg(not(target_os = "linux"))]
@@ -600,8 +599,6 @@ impl LoginView {
 		wake: impl Fn() + Send + Sync + 'static,
 	) -> Result<Self, Failure> {
 		let (send, tokens) = mpsc::sync_channel(1);
-		let installation_id = Arc::new(std::sync::Mutex::new(None));
-		let install_slot = Arc::clone(&installation_id);
 		let mut random = [0_u8; 32];
 		getrandom::fill(&mut random).map_err(|_| Failure::Protocol)?;
 		let capability = random
@@ -627,15 +624,6 @@ impl LoginView {
 				let Some(value) = body.strip_prefix(&capability) else {
 					return;
 				};
-				if let Some(id) = value.strip_prefix("i:") {
-					if (1..=256).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic()) {
-						let mut slot = install_slot
-							.lock()
-							.unwrap_or_else(std::sync::PoisonError::into_inner);
-						*slot = Some(id.to_owned());
-					}
-					return;
-				}
 				let token_val = value.strip_prefix("t:").unwrap_or(value);
 				if let Ok(secret) = SessionSecret::from_owner_input(token_val.to_owned()) {
 					let _ = send.try_send(secret);
@@ -651,18 +639,11 @@ impl LoginView {
 		Ok(Self {
 			view,
 			tokens,
-			installation_id,
 			opened: Instant::now(),
 		})
 	}
 	pub fn token(&self) -> Option<SessionSecret> {
 		self.tokens.try_recv().ok()
-	}
-	pub fn installation_id(&self) -> Option<String> {
-		self.installation_id
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-			.clone()
 	}
 	pub fn discord_cookies(&self) -> Vec<String> {
 		match self.view.cookies() {

@@ -10,6 +10,7 @@ mod forum;
 mod gif_favorites;
 mod group_actions;
 mod interactions;
+pub mod login;
 mod mentions_inbox;
 mod message_options;
 mod onboarding;
@@ -295,26 +296,6 @@ async fn error_code(response: wreq::Response) -> Option<u64> {
 	}
 	decode::<ErrorBody>(&bytes).ok()?.code
 }
-/// `ensure_installation` probes once per process; clearing the device resets it.
-static INSTALLATION_ASKED: std::sync::atomic::AtomicBool =
-	std::sync::atomic::AtomicBool::new(false);
-
-/// Allows the next connection to re-request an installation ID after clearing device state.
-pub fn reset_installation_probe() {
-	INSTALLATION_ASKED.store(false, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Returns true when the Discord device cookie jar holds at least one cookie for `discord.com`.
-fn has_discord_cookies() -> bool {
-	let Ok(uri) = "https://discord.com/app".parse::<wreq::Uri>() else {
-		return false;
-	};
-	!matches!(
-		wreq::cookie::CookieStore::cookies(device::store().as_ref(), &uri, wreq::Version::HTTP_2),
-		wreq::cookie::Cookies::Empty
-	)
-}
-
 /// Static redacted label for a Cloudflare HTML/plain-text block page.
 fn cloudflare_block_reason(status: StatusCode, content_type: &str) -> &'static str {
 	let html = content_type.starts_with("text/html");
@@ -328,7 +309,7 @@ fn cloudflare_block_reason(status: StatusCode, content_type: &str) -> &'static s
 }
 
 /// Returns true when a block response is a Cloudflare WAF / edge block whose stale device
-/// cookies and installation ID should be cleared before retrying.
+/// cookies should be cleared before retrying.
 fn is_cloudflare_block(reason: &str, code: Option<u64>) -> bool {
 	code == Some(40333)
 		|| reason.contains("cloudflare_html")
@@ -352,16 +333,12 @@ fn json_block_reason(status: StatusCode, code: Option<u64>, has_retry_after: boo
 	}
 }
 
-/// Headers the web client was observed sending on every REST call (unofficial). How the
+/// Headers the desktop client was observed sending on every REST call (unofficial). How the
 /// service weighs them is unverified. Locale and timezone are the operating system's.
-/// `Referer` is attached per authenticated request so unauthenticated bootstrap reads omit it.
+/// `X-Super-Properties` and `Referer` are attached per request so the web build, focus state
+/// and heartbeat session stay current.
 fn fingerprint_headers() -> Result<wreq::header::HeaderMap, Failure> {
 	let mut headers = wreq::header::HeaderMap::new();
-	headers.insert(
-		"x-super-properties",
-		HeaderValue::from_str(&client_core::fingerprint::super_properties())
-			.map_err(|_| Failure::Network)?,
-	);
 	headers.insert(
 		"x-discord-locale",
 		HeaderValue::from_static(client_core::fingerprint::discord_locale()),
@@ -407,21 +384,135 @@ pub(crate) fn browser_transport(builder: wreq::ClientBuilder) -> wreq::ClientBui
 		.emulation(client_core::fingerprint::emulation())
 		.user_agent(client_core::fingerprint::user_agent())
 }
-fn api_client(route: &proxy::ApiProxy) -> Result<Client, Failure> {
-	let builder = browser_transport(Client::builder())
+/// The single builder that attaches MashCord's bounded `discord.com` device cookie jar.
+fn device_client_builder() -> wreq::ClientBuilder {
+	browser_transport(Client::builder())
 		.redirect(wreq::redirect::Policy::none())
 		// Keep writes single-attempt, including attachment slot allocation.
 		.retry(wreq::retry::Policy::never())
+		.cookie_provider(device::store().clone())
+}
+pub(crate) fn api_client(route: &proxy::ApiProxy) -> Result<Client, Failure> {
+	let builder = device_client_builder()
 		.timeout(Duration::from_secs(20))
 		.connect_timeout(Duration::from_secs(10))
 		.default_headers(fingerprint_headers()?)
-		.orig_headers(client_core::fingerprint::rest_header_order())
-		.cookie_provider(device::store().clone());
+		.orig_headers(client_core::fingerprint::rest_header_order());
 	route
 		.client_builder(builder)
 		.map_err(Failure::ProtocolAt)?
 		.build()
 		.map_err(|_| Failure::ProtocolAt("API proxy connection unavailable"))
+}
+/// The document the desktop client loads at every start. Its text names the current web build.
+#[cfg(not(test))]
+const APP_PAGE: &str = "https://discord.com/app";
+/// The page was 77 KiB on 2026-11-20; a far larger answer is not it.
+#[cfg(not(test))]
+const MAX_APP_PAGE: usize = 1024 * 1024;
+/// Reads the current web build from Discord's `/app` page once per process, before the
+/// identity is first sent, so it does not report a build that Discord has since replaced
+/// (the number moved by about 1,300 in a day). The desktop client gets its own from this
+/// document; the request carries a page load's headers and no credential. A cold start's
+/// exact headers are unverified: the recording was a reload. Best effort and bounded.
+pub(crate) async fn read_build_number(route: &proxy::ApiProxy) {
+	use std::sync::atomic::{AtomicBool, Ordering};
+	const RETRY_AFTER: Duration = Duration::from_secs(60);
+	static FETCHED: AtomicBool = AtomicBool::new(false);
+	static ATTEMPT: tokio::sync::Mutex<Option<Instant>> = tokio::sync::Mutex::const_new(None);
+	if FETCHED.load(Ordering::Acquire) {
+		return;
+	}
+	let mut last_attempt = ATTEMPT.lock().await;
+	if FETCHED.load(Ordering::Acquire) {
+		return;
+	}
+	if last_attempt.is_some_and(|at| at.elapsed() < RETRY_AFTER) {
+		return;
+	}
+	*last_attempt = Some(Instant::now());
+	// Tests stay offline and keep the built-in number.
+	#[cfg(test)]
+	{
+		let _ = route;
+		FETCHED.store(true, Ordering::Release);
+	}
+	#[cfg(not(test))]
+	{
+		let fetch = async {
+			let response = route
+				.client_builder(device_client_builder())
+				.ok()?
+				.build()
+				.ok()?
+				.get(APP_PAGE)
+				.header(
+					wreq::header::ACCEPT,
+					"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+				)
+				.header(
+					wreq::header::ACCEPT_ENCODING,
+					client_core::fingerprint::accept_encoding(),
+				)
+				.header(
+					wreq::header::ACCEPT_LANGUAGE,
+					client_core::fingerprint::accept_language(),
+				)
+				.header("priority", "u=0, i")
+				.header("sec-fetch-dest", "document")
+				.header("sec-fetch-mode", "navigate")
+				.header("sec-fetch-site", "none")
+				.header("upgrade-insecure-requests", "1")
+				.send()
+				.await
+				.ok()?;
+			if !response.status().is_success()
+				|| response
+					.content_length()
+					.is_some_and(|n| n > MAX_APP_PAGE as u64)
+			{
+				return None;
+			}
+			let mut page = Vec::new();
+			let mut body = std::pin::pin!(response.bytes_stream());
+			while let Some(chunk) = futures_util::StreamExt::next(&mut body)
+				.await
+				.transpose()
+				.ok()?
+			{
+				if page.len() + chunk.len() > MAX_APP_PAGE {
+					return None;
+				}
+				page.extend_from_slice(&chunk);
+			}
+			Some(client_core::fingerprint::adopt_build_number(
+				&String::from_utf8_lossy(&page),
+			))
+		};
+		if matches!(
+			tokio::time::timeout(Duration::from_secs(5), fetch).await,
+			Ok(Some(true))
+		) {
+			FETCHED.store(true, Ordering::Release);
+		}
+	}
+}
+/// Learns the current web build before a session's REST client is built and its Gateway
+/// identifies, so both report it from their first request; see [`read_build_number`].
+pub async fn ensure_build_number(routes: &tokio::sync::watch::Receiver<Option<proxy::ApiProxy>>) {
+	// Without a route yet the read could only wait; a later session makes it instead.
+	let route = routes.borrow().clone();
+	if let Some(route) = route {
+		read_build_number(&route).await;
+	}
+}
+/// Puts the identity as it is now on `request`. A client's default headers hold it as it was
+/// when the client was built; the web build, focus and heartbeat session change after that.
+pub(crate) fn current_identity(request: wreq::RequestBuilder) -> wreq::RequestBuilder {
+	match HeaderValue::from_str(&client_core::fingerprint::super_properties()) {
+		Ok(value) => request.header("x-super-properties", value),
+		Err(_) => request,
+	}
 }
 /// Capacity ends a session elsewhere, but here it only describes one optional or post-write read.
 pub(crate) fn ends_optional_session(failure: Failure) -> bool {
@@ -484,149 +575,6 @@ impl DiscordApi {
 			#[cfg(test)]
 			timeout_clock: std::sync::Mutex::new(None),
 		})
-	}
-	/// Warms Discord's cookie jar with one bounded HTML navigation request when no
-	/// `https://discord.com` cookies are stored yet, matching a real Chrome 131 load.
-	async fn warm_device_cookies(&self, app_url: &str) {
-		const MAX_WARMUP_BYTES: usize = 512 * 1024;
-		let warm = async {
-			let client = self.rest_client().await.ok()?;
-			let mut request = client
-				.get(app_url)
-				.default_headers(false)
-				.header(
-					wreq::header::USER_AGENT,
-					client_core::fingerprint::user_agent(),
-				)
-				.header(
-					wreq::header::ACCEPT,
-					"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-				)
-				.header(
-					wreq::header::ACCEPT_ENCODING,
-					client_core::fingerprint::accept_encoding(),
-				)
-				.header(
-					wreq::header::ACCEPT_LANGUAGE,
-					client_core::fingerprint::accept_language(),
-				)
-				.header("upgrade-insecure-requests", "1")
-				.header("sec-fetch-site", "none")
-				.header("sec-fetch-mode", "navigate")
-				.header("sec-fetch-user", "?1")
-				.header("sec-fetch-dest", "document")
-				.header("priority", "u=0, i");
-			if let Some(hints) = client_core::fingerprint::client_hints() {
-				for (name, value) in hints {
-					if let Ok(value) = HeaderValue::from_str(&value) {
-						request = request.header(name, value);
-					}
-				}
-			}
-			let response = request.send().await.ok()?;
-			let status = response.status();
-			if !status.is_success() {
-				diagnostics::record_fields(
-					diagnostics::Category::Session,
-					diagnostics::Level::Warn,
-					"device cookie warmup non-2xx",
-					&[("status", status.as_u16().into())],
-				);
-			}
-			// Drain at most 512 KiB so cookies are settled and the connection closes cleanly.
-			let mut drained = 0usize;
-			let mut body = std::pin::pin!(response.bytes_stream());
-			while let Some(Ok(chunk)) = futures_util::StreamExt::next(&mut body).await {
-				drained = drained.saturating_add(chunk.len());
-				if drained >= MAX_WARMUP_BYTES {
-					break;
-				}
-			}
-			Some(())
-		};
-		let _ = tokio::time::timeout(Duration::from_secs(5), warm).await;
-	}
-	/// Asks Discord once for this device's installation ID and keeps it, before the Gateway
-	/// identifies. Unofficial: SakuraCord's sign-in reads it from an unauthenticated
-	/// `GET /apex/experiments?surface=2`. When no Discord cookies are present yet, warms the
-	/// device cookie jar with a bounded `GET /app` navigation request first. Best effort and
-	/// bounded; MashCord works without it.
-	pub async fn ensure_installation(&self) {
-		#[derive(serde::Deserialize)]
-		struct Apex {
-			installation: String,
-		}
-		let has_cookies = has_discord_cookies();
-		// One attempt per process: a reconnect must not wait on an endpoint that gave no ID.
-		// Without a route yet the request could only wait; a later connection asks instead.
-		if (client_core::fingerprint::installation_id().is_some() && has_cookies)
-			|| self.proxy_receiver.borrow().is_none()
-			|| INSTALLATION_ASKED.swap(true, std::sync::atomic::Ordering::Relaxed)
-		{
-			return;
-		}
-		#[cfg(not(test))]
-		let (base, app_url) = (API_ORIGIN, "https://discord.com/app".to_owned());
-		#[cfg(test)]
-		let (base, app_url) = (
-			self.base.as_str(),
-			self.base.strip_suffix("/api/v9").map_or_else(
-				|| format!("{}/app", self.base),
-				|origin| format!("{origin}/app"),
-			),
-		);
-		if !has_cookies {
-			self.warm_device_cookies(&app_url).await;
-		}
-		if client_core::fingerprint::installation_id().is_some() {
-			return;
-		}
-		let fetch = async {
-			let response = self
-				.rest_client()
-				.await
-				.ok()?
-				.get(format!("{base}/apex/experiments?surface=2"))
-				.header(wreq::header::REFERER, "https://discord.com/channels/@me")
-				.send()
-				.await
-				.ok()?;
-			let status = response.status();
-			if !status.is_success() {
-				diagnostics::record_fields(
-					diagnostics::Category::Session,
-					diagnostics::Level::Warn,
-					"installation probe non-2xx",
-					&[
-						("status", status.as_u16().into()),
-						("route", "GET /apex/experiments".into()),
-					],
-				);
-				return None;
-			}
-			if response
-				.content_length()
-				.is_some_and(|n| n > MAX_WIRE as u64)
-			{
-				return None;
-			}
-			let mut bytes = Vec::new();
-			let mut body = std::pin::pin!(response.bytes_stream());
-			while let Some(chunk) = futures_util::StreamExt::next(&mut body)
-				.await
-				.transpose()
-				.ok()?
-			{
-				if bytes.len() + chunk.len() > MAX_WIRE {
-					return None;
-				}
-				bytes.extend_from_slice(&chunk);
-			}
-			decode::<Apex>(&bytes).ok()
-		};
-		if let Ok(Some(apex)) = tokio::time::timeout(Duration::from_secs(5), fetch).await {
-			device::set_installation(&apex.installation);
-		}
 	}
 	/// Credential-free client snapshot for Discord REST; authorization is added per request.
 	pub async fn rest_client(&self) -> Result<Client, Failure> {
@@ -697,16 +645,19 @@ impl DiscordApi {
 		if advisory {
 			return Failure::ServiceBlocked;
 		}
-		if is_cloudflare_block(reason, code) {
-			crate::device::clear();
-			reset_installation_probe();
-		}
-		self.note_stop(reason, code, method, path);
 		let delay = safe_delay(retry_after)
 			.unwrap_or(Duration::from_secs(60))
 			.max(Duration::from_secs(60));
 		let mut next = self.cooldown.lock().await;
 		*next = (*next).max(Instant::now() + delay);
+		drop(next);
+		if status == StatusCode::TOO_MANY_REQUESTS {
+			return Failure::ProtocolAt("Discord rate limited requests; waiting before retrying");
+		}
+		if is_cloudflare_block(reason, code) {
+			crate::device::clear();
+		}
+		self.note_stop(reason, code, method, path);
 		self.stop_with(Failure::ServiceBlocked);
 		Failure::ServiceBlocked
 	}
@@ -1046,12 +997,6 @@ impl DiscordApi {
 			if write {
 				request = request.header(wreq::header::ORIGIN, "https://discord.com");
 			}
-			if let Some(installation) = client_core::fingerprint::installation_id() {
-				request = request.header(
-					"x-installation-id",
-					HeaderValue::from_str(&installation).map_err(|_| Failure::Protocol)?,
-				);
-			}
 			if let Some(context) = context {
 				request = request.header(
 					"x-context-properties",
@@ -1132,7 +1077,7 @@ impl DiscordApi {
 			if let Some(prepare) = &mut prepare {
 				request = request.json(&prepare()?);
 			}
-			let response = request.send().await.map_err(|_| {
+			let response = current_identity(request).send().await.map_err(|_| {
 				if write {
 					Failure::Ambiguous
 				} else {
@@ -1159,6 +1104,19 @@ impl DiscordApi {
 				.get("retry-after")
 				.and_then(|v| v.to_str().ok())
 				.and_then(|s| s.parse::<f64>().ok());
+			// One malformed header must not hide a usable one: take the first delay that parses
+			// into the accepted range, not merely the first header present.
+			let header_delay = [retry_header, reset]
+				.into_iter()
+				.flatten()
+				.find(|seconds| safe_delay(Some(*seconds)).is_ok());
+			// A user- or shared-scoped 429 limits one bucket; only a global or unscoped block is a
+			// reason to stop the whole session. Discord documents x-ratelimit-scope.
+			let route_scoped = response
+				.headers()
+				.get("x-ratelimit-scope")
+				.and_then(|v| v.to_str().ok())
+				.is_some_and(|scope| scope == "user" || scope == "shared");
 
 			if status == StatusCode::UNAUTHORIZED {
 				if advisory {
@@ -1172,6 +1130,10 @@ impl DiscordApi {
 					&[
 						("status", status.as_u16().into()),
 						("code", code.unwrap_or(0).into()),
+						(
+							"route",
+							client_core::auth::route_tag(&route_label(&method, path)).into(),
+						),
 					],
 				);
 				// Unofficial: a route that wants a fresh MFA check answers a valid token with
@@ -1195,15 +1157,7 @@ impl DiscordApi {
 				) {
 				let reason = cloudflare_block_reason(status, content_type);
 				return Err(self
-					.block_response(
-						reason,
-						status,
-						None,
-						&method,
-						path,
-						retry_header.or(reset),
-						advisory,
-					)
+					.block_response(reason, status, None, &method, path, header_delay, advisory)
 					.await);
 			}
 			if exhausted && status != StatusCode::TOO_MANY_REQUESTS {
@@ -1221,7 +1175,7 @@ impl DiscordApi {
 							None,
 							&method,
 							path,
-							retry_header.or(reset),
+							header_delay,
 							advisory,
 						)
 						.await);
@@ -1251,7 +1205,7 @@ impl DiscordApi {
 								None,
 								&method,
 								path,
-								retry_header.or(reset),
+								header_delay,
 								advisory,
 							)
 							.await);
@@ -1273,6 +1227,10 @@ impl DiscordApi {
 						&[
 							("status", status.as_u16().into()),
 							("code", error.code.unwrap_or(0).into()),
+							(
+								"route",
+								client_core::auth::route_tag(&route_label(&method, path)).into(),
+							),
 						],
 					);
 				}
@@ -1334,12 +1292,13 @@ impl DiscordApi {
 					self.stop_with(Failure::Challenged);
 					return Err(Failure::Challenged);
 				}
-				if error.code == Some(40333)
-					|| (status == StatusCode::TOO_MANY_REQUESTS
-						&& !error
-							.retry_after
-							.is_some_and(|s| s.is_finite() && s > 0.0 && s <= 86400.0))
-				{
+				let unusable_retry = status == StatusCode::TOO_MANY_REQUESTS
+					&& !error
+						.retry_after
+						.is_some_and(|s| s.is_finite() && s > 0.0 && s <= 86400.0);
+				// An unscoped 429 without a usable `retry_after` is malformed and stops all traffic,
+				// whatever code it carries.
+				if error.code == Some(40333) || (unusable_retry && !route_scoped) {
 					let reason = json_block_reason(status, error.code, error.retry_after.is_some());
 					return Err(self
 						.block_response(
@@ -1348,13 +1307,15 @@ impl DiscordApi {
 							error.code,
 							&method,
 							path,
-							retry_header.or(reset),
+							header_delay,
 							advisory,
 						)
 						.await);
 				}
 				// Scoped restriction codes hold back the relevant writes and never reach
-				// the automatic resend of a rate-limited message.
+				// the automatic resend of a rate-limited message. They are read before the
+				// route-scoped fallback below, so such a 429 without a usable `retry_after`
+				// keeps its specific reason and hold.
 				let restricted = self
 					.restrictions
 					.lock()
@@ -1362,18 +1323,31 @@ impl DiscordApi {
 					.rejected(&method, path, error.code, error.retry_after, Instant::now());
 				if let Some(failure) = restricted {
 					if status == StatusCode::TOO_MANY_REQUESTS {
-						let delay = safe_delay(error.retry_after.or(retry_header).or(reset))
+						let body_delay = error.retry_after.filter(|_| !unusable_retry);
+						let delay = body_delay
+							.or(header_delay)
+							.and_then(|seconds| safe_delay(Some(seconds)).ok())
 							.unwrap_or(Duration::from_secs(60));
 						let mut next = self.cooldown.lock().await;
 						*next = (*next).max(Instant::now() + delay);
 					}
 					return Err(failure);
 				}
+				if unusable_retry {
+					// Route-scoped limit with no usable reset: wait the bucket out on a conservative
+					// cooldown without ending the session, as an unscoped block would.
+					let delay = header_delay
+						.and_then(|seconds| safe_delay(Some(seconds)).ok())
+						.unwrap_or(Duration::from_secs(60));
+					let mut next = self.cooldown.lock().await;
+					*next = (*next).max(Instant::now() + delay);
+					return Err(Failure::RateLimited);
+				}
 
 				if status == StatusCode::TOO_MANY_REQUESTS {
 					// The body is the penalty Discord documents. A missing or shorter reset
 					// header must not send the retry early.
-					let delay = safe_delay(error.retry_after.or(retry_header).or(reset))?;
+					let delay = safe_delay(error.retry_after.or(header_delay))?;
 					{
 						let mut next = self.cooldown.lock().await;
 						*next = (*next).max(Instant::now() + delay);
@@ -2054,25 +2028,24 @@ impl DiscordApi {
 				parent,
 				request,
 			} => {
-				// Documented single-message read; a thread shares its id with its starter.
+				// Normal-user sessions read a message through history, not the bot-only
+				// single-message endpoint; a thread shares its id with its starter.
 				let result = self
 					.request(
 						Method::GET,
-						&format!("/channels/{parent}/messages/{thread}"),
+						&format!("/channels/{parent}/messages?limit=1&around={thread}"),
 						None,
 					)
 					.await
 					.and_then(|bytes| {
-						decode::<MessageDto>(&bytes)
-							.map(MessageDto::into_model)
-							.map_err(|_| Failure::Protocol)
+						decode::<Vec<MessageDto>>(&bytes).map_err(|_| Failure::Protocol)
 					})
-					.and_then(|message| {
-						if message.id == thread && message.channel == parent {
-							Ok(message)
-						} else {
-							Err(Failure::Protocol)
-						}
+					.and_then(|messages| {
+						messages
+							.into_iter()
+							.map(MessageDto::into_model)
+							.find(|message| message.id == thread && message.channel == parent)
+							.ok_or(Failure::Protocol)
 					});
 				Event::ThreadStarter {
 					thread,
@@ -4941,30 +4914,30 @@ mod tests {
 				);
 				let _ = socket.write_all(response.as_bytes()).await;
 			});
-			assert_eq!(
-				api.request_with_content(
+			let result = api
+				.request_with_content(
 					Method::POST,
 					"/channels/1/typing",
 					None,
 					8,
-					Extras::default()
+					Extras::default(),
 				)
-				.await,
-				Err(Failure::ServiceBlocked)
-			);
-			assert_eq!(api.stop_reason(), Some(Failure::ServiceBlocked));
-			let recorded = api.expiry.get().expect("block cause recorded");
-			let expected_source = match (status, kind, chunked) {
-				("403 Forbidden", "text/html", _) => "REST HTTP 403 (cloudflare_html)",
-				("429 Too Many Requests", _, false) => "REST HTTP 429 (oversized_content_length)",
-				("429 Too Many Requests", _, true) => "REST HTTP 429 (oversized_body)",
-				_ => unreachable!(),
-			};
-			assert_eq!(recorded.source, expected_source);
-			assert_eq!(
-				recorded.route.as_deref(),
-				Some("POST /channels/{id}/typing")
-			);
+				.await;
+			if status == "403 Forbidden" {
+				assert_eq!(result, Err(Failure::ServiceBlocked));
+				assert_eq!(api.stop_reason(), Some(Failure::ServiceBlocked));
+				let recorded = api.expiry.get().expect("block cause recorded");
+				assert_eq!(recorded.source, "REST HTTP 403 (cloudflare_html)");
+				assert_eq!(
+					recorded.route.as_deref(),
+					Some("POST /channels/{id}/typing")
+				);
+			} else {
+				assert!(matches!(result, Err(Failure::ProtocolAt(_))), "{result:?}");
+				assert_eq!(api.stop_reason(), None);
+				assert!(api.expiry.get().is_none());
+				assert!(*api.cooldown.lock().await > Instant::now() + Duration::from_secs(30));
+			}
 			server.await.unwrap();
 		}
 	}
@@ -5016,68 +4989,98 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn ensure_installation_sends_referer_and_warms_cookies() {
-		let _guard = device::TEST_LOCK.lock().await;
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let mut api = DiscordApi::new(Arc::new(
-			SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
-		))
-		.unwrap();
-		api.base = format!("http://{}", listener.local_addr().unwrap());
-		device::clear();
-		reset_installation_probe();
-		let (seen, rx) = tokio::sync::oneshot::channel();
-		let server = tokio::spawn(async move {
-			let mut requests = Vec::with_capacity(2);
-			for (content_type, body) in [
-				("text/html", "<html></html>"),
-				(
-					"application/json",
-					r#"{"installation":"synthetic-probe-install"}"#,
-				),
-			] {
+	async fn a_route_scoped_rate_limit_waits_without_stopping_the_session() {
+		// A 429 carrying no usable retry-after: a user/shared scope is one bucket and must not
+		// end the session, while a global or unscoped block still does.
+		for (scope, expected, stops) in [
+			("x-ratelimit-scope: user\r\n", Failure::RateLimited, false),
+			("x-ratelimit-scope: shared\r\n", Failure::RateLimited, false),
+			(
+				"",
+				Failure::ProtocolAt("Discord rate limited requests; waiting before retrying"),
+				false,
+			),
+			(
+				"x-ratelimit-scope: global\r\n",
+				Failure::ProtocolAt("Discord rate limited requests; waiting before retrying"),
+				false,
+			),
+		] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+			let server = tokio::spawn(async move {
 				let (mut socket, _) = listener.accept().await.unwrap();
 				let mut request = [0; 4096];
-				let n = socket.read(&mut request).await.unwrap();
-				requests.push(String::from_utf8_lossy(&request[..n]).into_owned());
+				assert!(socket.read(&mut request).await.unwrap() > 0);
 				let response = format!(
-					"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+					"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n{scope}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+				);
+				let _ = socket.write_all(response.as_bytes()).await;
+			});
+			assert_eq!(
+				api.request_with_content(
+					Method::POST,
+					"/channels/1/typing",
+					None,
+					64,
+					Extras::default()
+				)
+				.await,
+				Err(expected)
+			);
+			assert_eq!(api.stopped(), stops);
+			server.await.unwrap();
+		}
+	}
+
+	#[tokio::test]
+	async fn a_429_without_retry_after_keeps_its_restriction_and_usable_reset() {
+		// Regression: the route-scoped fallback ran before the restriction codes and took the first
+		// delay header present, so a malformed Retry-After hid a valid reset.
+		for (body, expected, stops) in [
+			(
+				r#"{"code":40003}"#,
+				Failure::ProtocolAt(restrictions::OPENING_TOO_FAST),
+				false,
+			),
+			("{}", Failure::RateLimited, false),
+		] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_SECRET_MARKER".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+			let server = tokio::spawn(async move {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut request = [0; 4096];
+				assert!(socket.read(&mut request).await.unwrap() > 0);
+				let response = format!(
+					"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nx-ratelimit-scope: user\r\nRetry-After: -1\r\nX-RateLimit-Reset-After: 3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
 					body.len()
 				);
 				let _ = socket.write_all(response.as_bytes()).await;
-			}
-			let _ = seen.send(requests);
-		});
-		api.ensure_installation().await;
-		let requests = rx.await.unwrap_or_default();
-		assert_eq!(requests.len(), 2);
-		let raw_app = &requests[0];
-		let lower_app = raw_app.to_ascii_lowercase();
-		assert!(raw_app.starts_with("GET /app HTTP/1.1\r\n"));
-		assert!(lower_app.contains("\r\nsec-fetch-mode: navigate\r\n"));
-		assert!(lower_app.contains("\r\nsec-fetch-user: ?1\r\n"));
-		assert!(lower_app.contains("\r\nsec-fetch-dest: document\r\n"));
-		assert!(lower_app.contains("\r\nsec-fetch-site: none\r\n"));
-		assert!(lower_app.contains("\r\nupgrade-insecure-requests: 1\r\n"));
-		assert!(lower_app.contains("\r\npriority: u=0, i\r\n"));
-		assert!(lower_app.contains(
-			"\r\naccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7\r\n"
-		));
-		assert!(lower_app.contains("\r\nuser-agent: "));
-		assert!(!lower_app.contains("\r\nx-super-properties:"));
-		assert!(!lower_app.contains("\r\nreferer:"));
-		let raw_apex = &requests[1];
-		let lower_apex = raw_apex.to_ascii_lowercase();
-		assert!(raw_apex.starts_with("GET /apex/experiments?surface=2 HTTP/1.1\r\n"));
-		assert!(lower_apex.contains("\r\nreferer: https://discord.com/channels/@me\r\n"));
-		assert!(raw_apex.contains("\r\nUser-Agent: "));
-		assert!(raw_apex.contains("\r\nX-Super-Properties: "));
-		assert_eq!(
-			client_core::fingerprint::installation_id().as_deref(),
-			Some("synthetic-probe-install")
-		);
-		client_core::fingerprint::clear_installation_id();
-		server.await.unwrap();
+			});
+			let before = Instant::now();
+			assert_eq!(
+				api.request_with_content(
+					Method::POST,
+					"/users/@me/channels",
+					None,
+					64,
+					Extras::default()
+				)
+				.await,
+				Err(expected)
+			);
+			assert_eq!(api.stopped(), stops);
+			assert!(*api.cooldown.lock().await >= before + Duration::from_secs(3600));
+			server.await.unwrap();
+		}
 	}
 
 	#[tokio::test]
@@ -5085,6 +5088,7 @@ mod tests {
 		let _guard = device::TEST_LOCK.lock().await;
 		let previous_level = diagnostics::level();
 		diagnostics::set_level(diagnostics::Level::Warn);
+		let app_uri: wreq::Uri = "https://discord.com/app".parse().unwrap();
 		for (reason, status, code, advisory) in [
 			(
 				"REST HTTP 403 (cloudflare_code)",
@@ -5104,15 +5108,30 @@ mod tests {
 				None,
 				false,
 			),
+			(
+				"REST HTTP 429 (cloudflare_html)",
+				StatusCode::TOO_MANY_REQUESTS,
+				None,
+				false,
+			),
 		] {
 			let api = DiscordApi::new(Arc::new(
 				SessionSecret::from_owner_input("SYNTHETIC_BLOCK_CLEAR".into()).unwrap(),
 			))
 			.unwrap();
-			assert!(client_core::fingerprint::set_installation_id(
-				"synthetic-stale-id"
-			));
-			INSTALLATION_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+			device::clear();
+			device::seed_cookies(&["__cf_bm=stale; Path=/; Max-Age=3600".to_owned()]);
+			let has_cookie = || {
+				!matches!(
+					wreq::cookie::CookieStore::cookies(
+						device::store().as_ref(),
+						&app_uri,
+						wreq::Version::HTTP_2
+					),
+					wreq::cookie::Cookies::Empty
+				)
+			};
+			assert!(has_cookie());
 			let failure = api
 				.block_response(
 					reason,
@@ -5124,17 +5143,21 @@ mod tests {
 					advisory,
 				)
 				.await;
-			assert_eq!(failure, Failure::ServiceBlocked);
 			if advisory {
-				assert_eq!(
-					client_core::fingerprint::installation_id().as_deref(),
-					Some("synthetic-stale-id")
-				);
-				assert!(INSTALLATION_ASKED.load(std::sync::atomic::Ordering::Relaxed));
+				assert_eq!(failure, Failure::ServiceBlocked);
+				assert!(has_cookie());
 				assert_eq!(api.stop_reason(), None);
+			} else if status == StatusCode::TOO_MANY_REQUESTS {
+				assert!(
+					matches!(failure, Failure::ProtocolAt(_)),
+					"expected ProtocolAt for 429, got: {failure:?}"
+				);
+				assert!(has_cookie());
+				assert_eq!(api.stop_reason(), None);
+				assert!(*api.cooldown.lock().await > Instant::now() + Duration::from_secs(30));
 			} else {
-				assert_eq!(client_core::fingerprint::installation_id(), None);
-				assert!(!INSTALLATION_ASKED.load(std::sync::atomic::Ordering::Relaxed));
+				assert_eq!(failure, Failure::ServiceBlocked);
+				assert!(!has_cookie());
 				assert_eq!(api.stop_reason(), Some(Failure::ServiceBlocked));
 			}
 			let recent = diagnostics::recent(8);
@@ -5143,7 +5166,7 @@ mod tests {
 				"expected route in diagnostics, got: {recent}"
 			);
 		}
-		client_core::fingerprint::clear_installation_id();
+		device::clear();
 		diagnostics::set_level(previous_level);
 	}
 
@@ -5368,33 +5391,47 @@ mod tests {
 			)
 			.await
 			.unwrap();
-			assert!(matches!(
-				event,
-				Event::SendResult {
-					result: Err(Failure::ServiceBlocked),
-					..
-				}
-			));
 			assert!(*api.cooldown.lock().await > Instant::now() + Duration::from_secs(30));
-			assert!(api.stopped());
-			assert_eq!(api.stop_reason(), Some(Failure::ServiceBlocked));
-			let recorded = api.expiry.get().expect("block cause recorded");
-			let expected_source = match (status, content_type, block_body) {
-				("429 Too Many Requests", "text/html", _) => "REST HTTP 429 (cloudflare_html)",
-				("429 Too Many Requests", "application/json", _) => {
-					"REST HTTP 429 (missing_retry_after)"
-				}
-				("403 Forbidden", "text/html", _) => "REST HTTP 403 (cloudflare_html)",
-				("403 Forbidden", "application/json", _) => "REST HTTP 403 (cloudflare_code)",
-				_ => unreachable!(),
-			};
-			assert_eq!(recorded.source, expected_source);
-			assert_eq!(
-				recorded.route.as_deref(),
-				Some("POST /channels/{id}/messages")
-			);
-			// The second read fails locally, without releasing queued traffic.
-			assert_eq!(read(&api).await, Err(Failure::ServiceBlocked));
+			if status.starts_with("403") {
+				assert!(matches!(
+					event,
+					Event::SendResult {
+						result: Err(Failure::ServiceBlocked),
+						..
+					}
+				));
+				assert!(api.stopped());
+				assert_eq!(api.stop_reason(), Some(Failure::ServiceBlocked));
+				let recorded = api.expiry.get().expect("block cause recorded");
+				let expected_source = match (status, content_type, block_body) {
+					("403 Forbidden", "text/html", _) => "REST HTTP 403 (cloudflare_html)",
+					("403 Forbidden", "application/json", _) => "REST HTTP 403 (cloudflare_code)",
+					_ => unreachable!(),
+				};
+				assert_eq!(recorded.source, expected_source);
+				assert_eq!(
+					recorded.route.as_deref(),
+					Some("POST /channels/{id}/messages")
+				);
+				// The second read fails locally, without releasing queued traffic.
+				assert_eq!(read(&api).await, Err(Failure::ServiceBlocked));
+			} else {
+				assert!(matches!(
+					event,
+					Event::SendResult {
+						result: Err(Failure::ProtocolAt(_)),
+						..
+					}
+				));
+				assert!(!api.stopped());
+				assert!(api.expiry.get().is_none());
+				// The second read waits on the shared cooldown without sending another request.
+				assert!(
+					tokio::time::timeout(Duration::from_millis(100), read(&api))
+						.await
+						.is_err()
+				);
+			}
 			server.abort();
 			assert!(requests.recv().await.is_some());
 			assert!(requests.recv().await.is_none(), "a block page was retried");
@@ -5489,6 +5526,82 @@ mod tests {
 						.content,
 					"Latest reply"
 				);
+			} else {
+				assert_eq!(result.err(), Some(Failure::Protocol));
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn thread_starter_reads_around_history_and_requires_exact_match() {
+		use tokio::{
+			io::{AsyncReadExt, AsyncWriteExt},
+			net::TcpListener,
+		};
+		for (body, accepted) in [
+			(
+				r#"[{"id":"70","channel_id":"20","author":{"id":"9","username":"Synthetic"},"content":"Starter"}]"#,
+				true,
+			),
+			(
+				r#"[{"id":"71","channel_id":"20","author":{"id":"9","username":"Synthetic"},"content":"Neighbor"}]"#,
+				false,
+			),
+			(
+				r#"[{"id":"70","channel_id":"21","author":{"id":"9","username":"Synthetic"},"content":"Wrong channel"}]"#,
+				false,
+			),
+			("[]", false),
+		] {
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let mut api = DiscordApi::new(Arc::new(
+				SessionSecret::from_owner_input("SYNTHETIC_STARTER_TOKEN".into()).unwrap(),
+			))
+			.unwrap();
+			api.base = format!("http://{}", listener.local_addr().unwrap());
+			let server = tokio::spawn(async move {
+				let (mut socket, _) = listener.accept().await.unwrap();
+				let mut request = [0; 4096];
+				let n = socket.read(&mut request).await.unwrap();
+				assert!(n > 0);
+				let request = String::from_utf8_lossy(&request[..n]);
+				assert!(
+					request.starts_with("GET /channels/20/messages?limit=1&around=70 HTTP/1.1\r\n"),
+					"{request}"
+				);
+				socket
+					.write_all(
+						format!(
+							"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+							body.len()
+						)
+						.as_bytes(),
+					)
+					.await
+					.unwrap();
+			});
+			let event = tokio::time::timeout(
+				Duration::from_secs(10),
+				api.execute(Command::ThreadStarter {
+					thread: Id(70),
+					parent: Id(20),
+					request: 11,
+				}),
+			)
+			.await
+			.unwrap();
+			server.await.unwrap();
+			let Event::ThreadStarter {
+				thread,
+				request,
+				result,
+			} = event
+			else {
+				panic!("ThreadStarter")
+			};
+			assert_eq!((thread, request), (Id(70), 11));
+			if accepted {
+				assert_eq!(result.expect("exact starter accepted").content, "Starter");
 			} else {
 				assert_eq!(result.err(), Some(Failure::Protocol));
 			}

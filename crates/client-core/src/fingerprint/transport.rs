@@ -1,10 +1,7 @@
 //! Browser TLS/HTTP2 handshake and WebSocket dialing for the advertised identity.
 //! Gated so offline consumers such as the fuzz targets do not build BoringSSL.
 
-/// Chromium profile paired with the Discord Web Chrome 131 user agent baseline.
-/// `wreq-util` `v132+` profiles enable `alps_use_new_codepoint(true)` on HTTP/2, which
-/// Cloudflare on `discord.com` rejects with 403 / code 40333; `Chrome131` keeps HTTP/2
-/// with the accepted `alps_use_new_codepoint(false)` handshake.
+/// Chromium profile paired with the desktop user agent baseline.
 fn profile() -> (wreq_util::Profile, wreq_util::Platform) {
 	use wreq_util::{Platform, Profile};
 	let platform = match std::env::consts::OS {
@@ -12,20 +9,30 @@ fn profile() -> (wreq_util::Profile, wreq_util::Platform) {
 		"windows" => Platform::Windows,
 		_ => Platform::Linux,
 	};
-	let profile = Profile::Chrome131;
+	let profile = Profile::Chrome152;
 	(profile, platform)
 }
 
 /// TLS and HTTP/2 handshake of [`super::browser`], so every transport agrees with
 /// [`super::user_agent`]. Every Discord connection must take its handshake from here.
-pub fn emulation() -> wreq_util::Emulation {
+///
+/// Chromium 152's own profile, less the `trust_anchors` extension: Chrome sends it, but the
+/// recorded desktop client's Electron 44.10.2 did not (2026-11-19). Every other ClientHello
+/// field matched that recording.
+pub fn emulation() -> wreq::Emulation {
 	let (profile, platform) = profile();
-	wreq_util::Emulation::builder()
-		.profile(profile)
-		.platform(platform)
-		// Its headers describe a page navigation; each transport sends its own.
-		.headers(false)
-		.build()
+	let mut emulation = wreq::IntoEmulation::into_emulation(
+		wreq_util::Emulation::builder()
+			.profile(profile)
+			.platform(platform)
+			// Its headers describe a page navigation; each transport sends its own.
+			.headers(false)
+			.build(),
+	);
+	if let Some(tls) = &mut emulation.tls_options {
+		tls.trust_anchors = None;
+	}
+	emulation
 }
 
 /// Domains the official web client reaches with the page's own handshake.
@@ -61,7 +68,7 @@ pub fn discord_request(request: wreq::RequestBuilder, url: &str) -> wreq::Reques
 }
 
 /// Header names, in order, as Chromium writes a same-origin `fetch()` request.
-const REST_HEADER_ORDER: [&str; 28] = [
+const REST_HEADER_ORDER: [&str; 27] = [
 	"Host",
 	"Content-Length",
 	"Sec-Ch-Ua-Platform",
@@ -77,7 +84,6 @@ const REST_HEADER_ORDER: [&str; 28] = [
 	"X-Debug-Options",
 	"X-Discord-Locale",
 	"X-Discord-Timezone",
-	"X-Installation-ID",
 	"X-Super-Properties",
 	"Content-Type",
 	"Accept",
@@ -118,21 +124,6 @@ const WEBSOCKET_HEADER_ORDER: [&str; 12] = [
 	"Sec-WebSocket-Extensions",
 ];
 
-/// Chrome 131 TLS options scoped to HTTP/1.1 WebSocket upgrades so ALPN and ALPS agree
-/// instead of advertising `ALPN=http/1.1` alongside `ALPS=h2`.
-fn websocket_emulation() -> wreq::Emulation {
-	let mut emu = wreq::IntoEmulation::into_emulation(emulation());
-	if let Some(tls) = emu.tls_options.as_mut() {
-		tls.alpn_protocols = Some(std::borrow::Cow::Borrowed(&[
-			wreq::tls::AlpnProtocol::HTTP1,
-		]));
-		tls.alps_protocols = None;
-		tls.alps_use_new_codepoint = false;
-	}
-	emu.http2_options = None;
-	emu
-}
-
 /// Opens a WebSocket from discord.com's page origin with the browser TLS handshake.
 /// Proxies are not used, matching the previous direct Gateway and voice dialing.
 pub async fn websocket(
@@ -143,11 +134,15 @@ pub async fn websocket(
 	for name in WEBSOCKET_HEADER_ORDER {
 		casing.insert(name);
 	}
+	let mut emu = emulation();
+	if let Some(tls) = &mut emu.tls_options {
+		tls.alps_protocols = None;
+		tls.alps_use_new_codepoint = false;
+	}
 	let socket = wreq::Client::builder()
-		.emulation(websocket_emulation())
-		.http1_only()
-		.no_proxy()
+		.emulation(emu)
 		.tcp_keepalive(std::time::Duration::from_secs(30))
+		.no_proxy()
 		.redirect(wreq::redirect::Policy::none())
 		.retry(wreq::retry::Policy::never())
 		.build()
@@ -204,7 +199,6 @@ mod tests {
 		assert_eq!(names, expected);
 		assert!(names.contains(&"authorization"));
 		assert!(names.contains(&"x-super-properties"));
-		assert!(names.contains(&"x-installation-id"));
 		assert!(names.contains(&"sec-fetch-site"));
 		assert!(names.contains(&"priority"));
 		assert!(names.contains(&"cookie"));
@@ -216,21 +210,5 @@ mod tests {
 		let cookie_idx = names.iter().position(|n| *n == "cookie").unwrap();
 		let priority_idx = names.iter().position(|n| *n == "priority").unwrap();
 		assert!(cookie_idx < priority_idx);
-	}
-
-	#[test]
-	fn websocket_emulation_uses_http1_only_without_alps() {
-		let emu = websocket_emulation();
-		let tls = emu
-			.tls_options
-			.as_ref()
-			.expect("Chrome 131 emulation must carry TLS options");
-		assert_eq!(
-			tls.alpn_protocols.as_deref(),
-			Some(&[wreq::tls::AlpnProtocol::HTTP1][..])
-		);
-		assert!(tls.alps_protocols.is_none());
-		assert!(!tls.alps_use_new_codepoint);
-		assert!(emu.http2_options.is_none());
 	}
 }

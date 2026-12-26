@@ -51,7 +51,11 @@ async fn login_metadata(
 				json!({"op":10,"d":{"heartbeat_interval":30000}}),
 			)
 			.await;
-			assert_eq!(packet(&mut socket).await["op"], 2);
+			let identify = packet(&mut socket).await;
+			assert_eq!(identify["op"], 2);
+			assert_eq!(identify["d"]["capabilities"], CAPABILITIES);
+			assert_eq!(identify["d"]["qos_token"], "CgIIAQ==");
+			assert!(identify["d"]["properties"].get("installation_id").is_none());
 			let mut initial = json!({"op":0,"t":"READY","s":1,"d":{
 				"user":{"id":"1","username":"Synthetic owner"},
 				"session_id":"synthetic-large-login",
@@ -77,9 +81,9 @@ async fn login_metadata(
 			// A reflected dispatch sequence proves startup continued past metadata processing.
 			loop {
 				let heartbeat = packet(&mut socket).await;
-				assert_eq!(heartbeat["op"], 1);
+				assert_eq!(heartbeat["op"], 40);
 				send(&mut socket, json!({"op":11,"d":null})).await;
-				if heartbeat["d"] == sequence {
+				if heartbeat["d"]["seq"] == sequence {
 					break;
 				}
 			}
@@ -271,7 +275,11 @@ async fn oversized_frames_stop_login_during_and_after_hello() {
 						json!({"op":10,"d":{"heartbeat_interval":1000}}),
 					)
 					.await;
-					assert_eq!(packet(&mut socket).await["op"], 2);
+					let identify = packet(&mut socket).await;
+					assert_eq!(identify["op"], 2);
+					assert_eq!(identify["d"]["capabilities"], CAPABILITIES);
+					assert_eq!(identify["d"]["qos_token"], "CgIIAQ==");
+					assert!(identify["d"]["properties"].get("installation_id").is_none());
 				}
 				// The client may close as soon as it reads the oversized frame header.
 				let _ = socket
@@ -333,7 +341,11 @@ async fn invalid_owner_identity_or_session_never_emits_startup() {
 					json!({"op":10,"d":{"heartbeat_interval":1000}}),
 				)
 				.await;
-				assert_eq!(packet(&mut socket).await["op"], 2);
+				let identify = packet(&mut socket).await;
+				assert_eq!(identify["op"], 2);
+				assert_eq!(identify["d"]["capabilities"], CAPABILITIES);
+				assert_eq!(identify["d"]["qos_token"], "CgIIAQ==");
+				assert!(identify["d"]["properties"].get("installation_id").is_none());
 				let mut payload = json!({"op":0,"t":"READY","s":1,"d":{
 					"user":{"id":"1","username":"Synthetic"},"session_id":"synthetic",
 					"resume_gateway_url":"wss://gateway.discord.gg/"}});

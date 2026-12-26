@@ -152,6 +152,26 @@ fn prefer_integrated(preference: GpuPreference) -> bool {
 	}
 }
 
+fn backend_tag(backend: wgpu::Backend) -> &'static str {
+	match backend {
+		wgpu::Backend::Vulkan => "vulkan",
+		wgpu::Backend::Dx12 => "dx12",
+		wgpu::Backend::Metal => "metal",
+		wgpu::Backend::Gl => "gl",
+		_ => "other",
+	}
+}
+
+fn device_type_tag(device_type: wgpu::DeviceType) -> &'static str {
+	match device_type {
+		wgpu::DeviceType::DiscreteGpu => "discrete",
+		wgpu::DeviceType::IntegratedGpu => "integrated",
+		wgpu::DeviceType::VirtualGpu => "virtual",
+		wgpu::DeviceType::Cpu => "cpu",
+		wgpu::DeviceType::Other => "other",
+	}
+}
+
 /// Describes an adapter for settings and bug reports.
 pub fn describe(info: &wgpu::AdapterInfo) -> String {
 	format!("{} ({:?})", info.name, info.backend)
@@ -186,6 +206,17 @@ fn select(
 		});
 	};
 	let info = adapter.get_info();
+	let is_software = software(&info);
+	diagnostics::record_fields(
+		diagnostics::Category::App,
+		diagnostics::Level::Info,
+		"gpu adapter selected",
+		&[
+			("backend", backend_tag(info.backend).into()),
+			("device_type", device_type_tag(info.device_type).into()),
+			("software", is_software.into()),
+		],
+	);
 	if let Some(preferred) = preferred
 		&& info.backend != preferred
 	{
@@ -194,7 +225,7 @@ fn select(
 		);
 	}
 	eprintln!("[MashCord] GPU adapter: {}", describe(&info));
-	if software(&info) {
+	if is_software {
 		// Already on OpenGL, the override has nothing left to try.
 		if info.backend == wgpu::Backend::Gl {
 			eprintln!(

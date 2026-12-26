@@ -39,6 +39,21 @@ pub struct Envelope<'a> {
 	merged_presences: Option<&'a RawValue>,
 	#[serde(default, borrow)]
 	user_settings_proto: Option<&'a RawValue>,
+	#[serde(default, deserialize_with = "text_or_nothing")]
+	auth_token: Option<String>,
+}
+/// Anything but text reads as absent: a malformed optional field must not reject the login.
+fn text_or_nothing<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+	#[derive(Deserialize)]
+	#[serde(untagged)]
+	enum Field {
+		Text(String),
+		Other(serde::de::IgnoredAny),
+	}
+	Ok(match Field::deserialize(d)? {
+		Field::Text(text) => Some(text),
+		Field::Other(_) => None,
+	})
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InitialSettings {
@@ -50,6 +65,13 @@ pub struct InitialSettings {
 }
 
 impl<'a> Envelope<'a> {
+	/// The login token the service issued in place of the one that identified (unofficial
+	/// `auth_token`, sent to clients that identify with the token-refresh capability). Taken
+	/// once, so the text does not outlive the caller's own protected copy.
+	pub fn refreshed_token(&mut self) -> Option<String> {
+		self.auth_token.take()
+	}
+
 	fn settings_proto_json(&self) -> Option<Vec<u8>> {
 		let raw = self.user_settings_proto?.get();
 		if !raw.starts_with('"')
@@ -192,25 +214,24 @@ impl Envelope<'_> {
 		let presences = checked_presences(self.presences, &mut warnings.presence);
 		let merged_presences =
 			checked_merged_presences(self.merged_presences, &mut warnings.presence);
-		Ok((
-			Ready {
-				relationships: self.relationships,
-				user: self.user,
-				session_id: self.session_id,
-				resume_gateway_url: self.resume_gateway_url,
-				users: self.users.items,
-				read_state,
-				user_guild_settings,
-				sessions,
-				private_channels: self.private_channels.items,
-				guilds: guilds.items,
-				presences,
-				merged_presences,
-				skipped,
-				thread_changes: Vec::new(),
-			},
-			warnings,
-		))
+		let mut ready = Ready {
+			relationships: self.relationships,
+			user: self.user,
+			session_id: self.session_id,
+			resume_gateway_url: self.resume_gateway_url,
+			users: self.users.items,
+			read_state,
+			user_guild_settings,
+			sessions,
+			private_channels: self.private_channels.items,
+			guilds: guilds.items,
+			presences,
+			merged_presences,
+			skipped,
+			thread_changes: Vec::new(),
+		};
+		ready.hydrate_private_recipients();
+		Ok((ready, warnings))
 	}
 }
 
@@ -723,8 +744,16 @@ mod tests {
 			payload["private_channels"] =
 				json!([{"id":"30","type":1,"recipients":[{"id":"31","username":null}]},{"id":"x"}]);
 			payload["relationships"] = json!([{"id":"31","type":1,"user_ignored":null},{"type":1}]);
+			// The deduplicated form names recipients by ID; one without a profile is dropped.
+			payload["private_channels"]
+				.as_array_mut()
+				.unwrap()
+				.push(json!({"id":"32","type":1,"recipient_ids":["33","34",false]}));
+			payload["users"] = json!([{"id":"33","username":"Synthetic recipient"}]);
+			payload["auth_token"] = json!(7);
 			let bytes = serde_json::to_vec(&payload).unwrap();
-			let envelope = decode(&bytes).unwrap();
+			let mut envelope = decode(&bytes).unwrap();
+			assert!(envelope.refreshed_token().is_none());
 			assert!(envelope.permissions().is_ok());
 			let (mut ready, _) = envelope.navigation().unwrap();
 			assert!(ready.skipped);
@@ -733,6 +762,19 @@ mod tests {
 			assert_eq!(guilds.len(), 1);
 			assert!(channels.iter().any(|c| c.id == model::Id(30)));
 			assert!(!channels.iter().any(|c| c.id == model::Id(20)));
+			let direct = channels.iter().find(|c| c.id == model::Id(32)).unwrap();
+			assert_eq!(
+				direct.recipients.iter().map(|u| u.id).collect::<Vec<_>>(),
+				[model::Id(33)]
+			);
+			payload["auth_token"] = json!("synthetic-replacement");
+			let bytes = serde_json::to_vec(&payload).unwrap();
+			let mut envelope = decode(&bytes).unwrap();
+			assert_eq!(
+				envelope.refreshed_token().as_deref(),
+				Some("synthetic-replacement")
+			);
+			assert!(envelope.refreshed_token().is_none());
 		}
 		{
 			let mut payload = fixture();

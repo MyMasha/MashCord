@@ -111,6 +111,17 @@ pub fn role_dot_mode(ctx: &egui::Context) -> RoleDotMode {
 
 const TWEAKS_KEY: &str = "interface-tweaks";
 
+/// Clears session-scoped caches for power modules and plugin interface tweaks.
+pub(crate) fn clear_session_caches(ctx: &egui::Context) {
+	CONFIG_CACHE.with(|cache| *cache.borrow_mut() = None);
+	TWEAKS_CACHE.with(|cache| *cache.borrow_mut() = None);
+	ctx.data_mut(|data| {
+		data.remove::<Arc<std::collections::BTreeSet<extensions::InterfaceTweak>>>(
+			egui::Id::unique(TWEAKS_KEY),
+		);
+	});
+}
+
 /// Publishes this frame's plugin interface tweaks for [`tweak_on`] to read.
 pub(crate) fn publish_tweaks(
 	ctx: &egui::Context,

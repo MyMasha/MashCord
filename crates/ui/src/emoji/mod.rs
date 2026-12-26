@@ -177,21 +177,32 @@ pub(crate) fn wait_until_ready(ctx: &Context) {
 	}
 }
 
+#[derive(Default)]
+struct EmojiAtlasPlugin {
+	twemoji: Option<TextureHandle>,
+	blank: Option<TextureHandle>,
+}
+
+impl egui::Plugin for EmojiAtlasPlugin {
+	fn debug_name(&self) -> &'static str {
+		"Emoji atlas"
+	}
+}
+
 fn upload_atlas(ctx: &Context, image: Arc<egui::ColorImage>) {
 	let texture = ctx.load_texture(
 		"Twemoji 17.0.3",
 		egui::ImageData::Color(image),
 		egui::TextureOptions::LINEAR,
 	);
-	ctx.data_mut(|data| data.insert_temp(egui::Id::unique("twemoji"), texture));
+	let plugin = ctx.plugin_or_default::<EmojiAtlasPlugin>();
+	plugin.lock().twemoji = Some(texture);
 	ctx.request_repaint();
 }
 
 pub(crate) fn ready(ctx: &Context) -> bool {
-	ctx.data(|data| {
-		data.get_temp::<TextureHandle>(egui::Id::unique("twemoji"))
-			.is_some()
-	})
+	ctx.plugin_opt::<EmojiAtlasPlugin>()
+		.is_some_and(|plugin| plugin.lock().twemoji.is_some())
 }
 
 pub(crate) fn inline_size(ui: &egui::Ui) -> f32 {
@@ -260,7 +271,11 @@ pub(crate) fn image(ctx: &Context, text: &str, size: f32) -> Option<Image<'stati
 }
 
 pub(crate) fn atlas(ctx: &Context) -> Option<egui::load::SizedTexture> {
-	let texture = ctx.data(|data| data.get_temp::<TextureHandle>(egui::Id::unique("twemoji")))?;
+	let texture = ctx
+		.plugin_opt::<EmojiAtlasPlugin>()?
+		.lock()
+		.twemoji
+		.clone()?;
 	Some((&texture).into())
 }
 
@@ -290,16 +305,16 @@ pub(crate) fn button(ctx: &Context, emoji: &str, text: String) -> egui::Button<'
 }
 
 pub(crate) fn blank(ctx: &Context, size: f32) -> Image<'static> {
-	let id = egui::Id::unique("emoji-blank");
-	let texture = ctx.data(|data| data.get_temp::<TextureHandle>(id));
-	let texture = texture.unwrap_or_else(|| {
+	let plugin = ctx.plugin_or_default::<EmojiAtlasPlugin>();
+	let existing = plugin.lock().blank.clone();
+	let texture = existing.unwrap_or_else(|| {
 		let texture = ctx.load_texture(
 			"emoji-blank",
 			egui::ColorImage::filled([1, 1], egui::Color32::TRANSPARENT),
 			egui::TextureOptions::LINEAR,
 		);
-		ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
-		texture
+		let mut guard = plugin.lock();
+		guard.blank.get_or_insert(texture).clone()
 	});
 	Image::new(&texture).fit_to_exact_size(egui::Vec2::splat(size))
 }

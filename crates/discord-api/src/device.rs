@@ -1,12 +1,11 @@
 //! Discord device state kept across launches, as a browser profile keeps it: the cookies the
-//! API sets (Discord's `__dcfduid`/`__sdcfduid` device IDs and Cloudflare's) and the installation
-//! ID Discord issues. Without them every launch looks like a new device with no history. Yapfast
-//! and SakuraCord keep both; how the service weighs them is unverified.
+//! API sets (Discord's `__dcfduid`/`__sdcfduid` device IDs and Cloudflare's). Without them every
+//! launch looks like a new device with no history. The recorded official client sent no
+//! installation ID, so MashCord keeps and sends none.
 //!
 //! Only `https://discord.com` cookies are taken and sent. Session cookies stay in memory;
-//! persistent ones and the installation ID are saved in one private, bounded file that can
-//! be deleted at any time. They are device state, not credentials: the account token is never
-//! written here.
+//! persistent ones are saved in one private, bounded file that can be deleted at any time.
+//! They are device state, not credentials: the account token is never written here.
 use std::{
 	path::{Path, PathBuf},
 	sync::{Arc, Mutex, OnceLock},
@@ -41,7 +40,6 @@ struct Cookie {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Saved {
-	installation: Option<String>,
 	cookies: Vec<Cookie>,
 }
 
@@ -77,9 +75,6 @@ pub fn keep_in(file: PathBuf) {
 		.and_then(|_| std::fs::read(&file).ok())
 		.and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
 		.unwrap_or_default();
-	if let Some(installation) = &saved.installation {
-		client_core::fingerprint::set_installation_id(installation);
-	}
 	let now = unix_now();
 	let Ok(mut state) = store().state.lock() else {
 		return;
@@ -94,7 +89,7 @@ pub fn keep_in(file: PathBuf) {
 	state.file = Some(file);
 }
 
-/// Clears all in-memory and persisted Discord device cookies and the installation ID,
+/// Clears all in-memory and persisted Discord device cookies,
 /// removing `discord-device.json` from disk if present.
 pub fn clear() {
 	let device = store();
@@ -109,17 +104,9 @@ pub fn clear() {
 		state.saved.clear();
 		state.file.clone()
 	};
-	client_core::fingerprint::clear_installation_id();
 	if let Some(file) = file {
 		let _ = std::fs::remove_file(file.with_extension("json.partial"));
 		let _ = std::fs::remove_file(&file);
-	}
-}
-
-/// Keeps the installation ID Discord issued and saves it with the device.
-pub(crate) fn set_installation(id: &str) {
-	if client_core::fingerprint::set_installation_id(id) {
-		store().save();
 	}
 }
 
@@ -142,8 +129,8 @@ pub fn seed_cookies(set_cookie_headers: &[String]) {
 }
 
 impl Device {
-	/// Saves the persistent cookies and the installation ID. The snapshot is taken under the
-	/// cookie lock and written outside it.
+	/// Saves the persistent cookies. The snapshot is taken under the cookie lock and written
+	/// outside it.
 	fn save(&self) {
 		let Ok(_writing) = self.writing.lock() else {
 			return;
@@ -157,10 +144,7 @@ impl Device {
 			};
 			(file, persistent(&state.cookies).cloned().collect())
 		};
-		let saved = Saved {
-			installation: client_core::fingerprint::installation_id(),
-			cookies,
-		};
+		let saved = Saved { cookies };
 		if write_private(&file, &saved)
 			&& let Ok(mut state) = self.state.lock()
 		{
@@ -544,7 +528,7 @@ mod tests {
 	}
 
 	#[test]
-	fn clear_removes_persisted_device_file_cookies_and_installation_id() {
+	fn clear_removes_persisted_device_file_and_cookies() {
 		let _guard = TEST_LOCK.blocking_lock();
 		let directory = std::env::temp_dir().join(format!(
 			"mashcord-device-clear-{}-{}",
@@ -555,20 +539,25 @@ mod tests {
 		let file = directory.join("discord-device.json");
 		let device = store();
 		let previous_file = device.state.lock().unwrap().file.clone();
+		// An older device file carrying an installation ID still loads its cookies cleanly.
+		let future = unix_now() + 3600;
+		std::fs::write(
+			&file,
+			format!(
+				r#"{{"installation":"legacy-install-id","cookies":[{{"name":"__cf_bm","value":"stale","path":"/","expires":{future}}}]}}"#
+			),
+		)
+		.unwrap();
 		keep_in(file.clone());
-		set_installation("synthetic-clear-install");
-		set(device, "/api", &["__cf_bm=stale; Path=/; Max-Age=3600"]);
 		assert!(file.exists());
 		assert_eq!(
-			client_core::fingerprint::installation_id().as_deref(),
-			Some("synthetic-clear-install")
+			sent(device, "https://discord.com/api", Version::HTTP_2),
+			["__cf_bm=stale"]
 		);
-		assert!(!sent(device, "https://discord.com/api", Version::HTTP_2).is_empty());
 
 		clear();
 
 		assert!(!file.exists());
-		assert_eq!(client_core::fingerprint::installation_id(), None);
 		assert!(sent(device, "https://discord.com/api", Version::HTTP_2).is_empty());
 
 		device.state.lock().unwrap().file = previous_file;

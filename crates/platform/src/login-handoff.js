@@ -6,7 +6,6 @@
   const capability = "__MASHCORD_LOGIN_CAPABILITY__";
   const linuxBridge = typeof window["__mashcord_login_take_" + capability.slice(0, -1)] === "function";
   let delivered = false;
-  let installId = "";
   const opened = Date.now();
   const isApi = value => {
     try {
@@ -28,13 +27,6 @@
         && !/^\/api\/v\d+\/auth\/(login|mfa|register|verify|fingerprint|location-metadata|forgot|reset)\b/.test(url.pathname);
     } catch { return false; }
   };
-  const captureInstallId = value => {
-    if (linuxBridge || delivered || Date.now() - opened > 600000 || typeof value !== "string" || value === installId || !/^[\x21-\x7e]{1,256}$/.test(value)) return;
-    installId = value;
-    try {
-      window.ipc.postMessage(capability + "i:" + installId);
-    } catch {}
-  };
   const deliver = value => {
     if (delivered || Date.now() - opened > 600000 || typeof value !== "string" || value.length < 16 || value.length > 2048 || /\s/.test(value)) return;
     delivered = true;
@@ -55,10 +47,8 @@
   XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
     try {
       const dest = destinations.get(this);
-      if (dest) {
-        const lower = String(name).toLowerCase();
-        if (dest.api && lower === "x-installation-id") captureInstallId(value);
-        else if (dest.auth && lower === "authorization") deliver(value);
+      if (dest && dest.auth && String(name).toLowerCase() === "authorization") {
+        deliver(value);
       }
     } catch {}
     return setHeader.call(this, name, value);
@@ -87,7 +77,6 @@
         authRes = isAuthResponse(target);
         const auth = allowed(target);
         const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-        captureInstallId(headers.get("x-installation-id"));
         if (auth) deliver(headers.get("authorization"));
       }
     } catch {}

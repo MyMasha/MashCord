@@ -185,9 +185,14 @@ fn worker_loop(slot: Arc<Slot>, generation: Arc<AtomicU64>, cache: Cache) {
 		return;
 	};
 	let Ok(client) = wreq::Client::builder()
+		.emulation(client_core::fingerprint::emulation())
+		.user_agent(client_core::fingerprint::user_agent())
+		.https_only(true)
 		.no_proxy()
 		.redirect(wreq::redirect::Policy::none())
+		.retry(wreq::retry::Policy::never())
 		.timeout(Duration::from_secs(10))
+		.connect_timeout(Duration::from_secs(5))
 		.build()
 	else {
 		return;

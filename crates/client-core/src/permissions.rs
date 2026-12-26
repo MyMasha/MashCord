@@ -683,7 +683,10 @@ impl State {
 					0
 				},
 			)
-			.map(|permissions| permissions & bits == bits)
+			.and_then(|permissions| {
+				let granted = permissions & bits == bits;
+				(granted || guild.owner.is_some()).then_some(granted)
+			})
 	}
 	pub(crate) fn permission_time() -> i64 {
 		std::time::SystemTime::now()
@@ -1205,5 +1208,88 @@ mod tests {
 		assert!(decide(101));
 		assert!(!decide(95));
 		assert!(decide(100));
+	}
+
+	#[test]
+	fn missing_owner_keeps_grants_and_treats_denials_as_unknown() {
+		let make_state = |owner: Option<Id>| {
+			let mut state = State {
+				user: Some(model::User {
+					kind: model::AccountKind::Human,
+					webhook: false,
+					id: Id(3),
+					name: "Synthetic".into(),
+					avatar: None,
+					discriminator: 0,
+					primary_guild: None,
+					cosmetics: None,
+				}),
+				guilds: vec![model::Guild {
+					id: Id(1),
+					name: "Synthetic".into(),
+					icon: None,
+					banner: None,
+					default_message_notifications: None,
+					stickers: None,
+					emojis: None,
+				}],
+				channels: vec![model::Channel {
+					id: Id(2),
+					guild: Some(Id(1)),
+					parent_id: None,
+					owner_id: None,
+					nsfw: false,
+					kind: 0,
+					name: "general".into(),
+					topic: None,
+					position: 0,
+					recipients: vec![],
+					last_message: None,
+					icon: None,
+					member_list_id: None,
+					tags: None,
+					message_count: None,
+					user_limit: None,
+					slowmode: 0,
+				}],
+				..State::default()
+			};
+			state
+				.permissions
+				.update(Event::Snapshot(p::Snapshot {
+					guilds: vec![p::Guild {
+						id: Id(1),
+						owner,
+						roles: Some(vec![p::Role {
+							name: String::new(),
+							color: 0,
+							secondary_color: None,
+							tertiary_color: None,
+							position: 0,
+							hoist: false,
+							managed: false,
+							id: Id(1),
+							bits: p::VIEW_CHANNEL,
+						}]),
+						member: Some(p::Member {
+							roles: vec![],
+							timeout_until: None,
+						}),
+					}],
+					channels: vec![p::Channel {
+						id: Id(2),
+						guild: Id(1),
+						overwrites: Some(vec![]),
+					}],
+				}))
+				.unwrap();
+			state
+		};
+		let unknown_owner = make_state(None);
+		assert_eq!(unknown_owner.permission(Id(2), p::VIEW_CHANNEL), Some(true));
+		assert_eq!(unknown_owner.permission(Id(2), p::SEND_MESSAGES), None);
+		let known_owner = make_state(Some(Id(9)));
+		assert_eq!(known_owner.permission(Id(2), p::VIEW_CHANNEL), Some(true));
+		assert_eq!(known_owner.permission(Id(2), p::SEND_MESSAGES), Some(false));
 	}
 }

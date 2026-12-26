@@ -100,9 +100,64 @@ impl TryFrom<ReactionDeltaWire> for ReactionDelta {
 	}
 }
 
+/// Most users one batched emoji row may name; a larger row fails the decode.
+const MAX_BATCH_USERS: usize = 256;
+
+/// Unofficial `MESSAGE_REACTION_ADD_MANY`: normal reactions several users added to one message
+/// within a short time, sent in place of single adds once Identify asks for debounced reactions.
+#[derive(Deserialize)]
+pub struct ReactionBatch {
+	pub channel_id: Id,
+	pub message_id: Id,
+	#[serde(deserialize_with = "batch_rows")]
+	pub reactions: Vec<ReactionBatchRow>,
+}
+
+#[derive(Deserialize)]
+pub struct ReactionBatchRow {
+	#[serde(deserialize_with = "batch_users")]
+	pub users: Vec<Id>,
+	#[serde(deserialize_with = "reaction_emoji")]
+	pub emoji: ReactionEmoji,
+}
+
+fn batch_rows<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ReactionBatchRow>, D::Error> {
+	bounded(d, model::MAX_REACTIONS)
+}
+
+fn batch_users<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Id>, D::Error> {
+	bounded(d, MAX_BATCH_USERS)
+}
+
+fn bounded<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+	d: D,
+	limit: usize,
+) -> Result<Vec<T>, D::Error> {
+	struct List<T>(usize, std::marker::PhantomData<T>);
+	impl<'de, T: Deserialize<'de>> Visitor<'de> for List<T> {
+		type Value = Vec<T>;
+		fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+			f.write_str("a bounded list")
+		}
+		fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+			let mut items = Vec::new();
+			while let Some(item) = seq.next_element()? {
+				if items.len() >= self.0 {
+					return Err(serde::de::Error::custom("List capacity exceeded"));
+				}
+				items.push(item);
+			}
+			Ok(items)
+		}
+	}
+	d.deserialize_seq(List(limit, std::marker::PhantomData))
+}
+
 #[cfg(test)]
 mod tests {
-	use super::{ReactionDelta, ReactionEmojiTarget, ReactionTarget};
+	use super::{
+		MAX_BATCH_USERS, ReactionBatch, ReactionDelta, ReactionEmojiTarget, ReactionTarget,
+	};
 	use crate::{MessageDto, PatchDto, decode};
 	use model::{Id, Patch};
 	use serde_json::json;
@@ -216,6 +271,45 @@ mod tests {
 				assert!(decode::<MessageDto>(&serde_json::to_vec(&bad).unwrap()).is_err());
 			}
 		}
+	}
+
+	#[test]
+	fn reaction_batches_validate_bounds_and_emoji() {
+		let batch = json!({
+			"channel_id": "2",
+			"message_id": "3",
+			"reactions": [
+				{"users": ["4", "6"], "emoji": {"id": null, "name": "x"}},
+				{"users": ["4"], "emoji": {"id": "5", "name": null}},
+			]
+		});
+		let decoded: ReactionBatch = decode(&serde_json::to_vec(&batch).unwrap()).unwrap();
+		assert_eq!((decoded.channel_id, decoded.message_id), (Id(2), Id(3)));
+		assert_eq!(decoded.reactions.len(), 2);
+		assert_eq!(decoded.reactions[0].users, vec![Id(4), Id(6)]);
+		assert_eq!(decoded.reactions[0].emoji.name.as_deref(), Some("x"));
+		assert_eq!(decoded.reactions[1].users, vec![Id(4)]);
+		assert_eq!(decoded.reactions[1].emoji.id, Some(Id(5)));
+
+		let mut too_many_users = batch.clone();
+		too_many_users["reactions"][0]["users"] = (1..=MAX_BATCH_USERS + 1)
+			.map(|id| json!(id.to_string()))
+			.collect();
+		assert!(decode::<ReactionBatch>(&serde_json::to_vec(&too_many_users).unwrap()).is_err());
+
+		let mut too_many_rows = batch.clone();
+		too_many_rows["reactions"] = (0..=model::MAX_REACTIONS)
+			.map(|_| json!({"users": ["4"], "emoji": {"id": null, "name": "x"}}))
+			.collect();
+		assert!(decode::<ReactionBatch>(&serde_json::to_vec(&too_many_rows).unwrap()).is_err());
+
+		let mut bad_emoji = batch.clone();
+		bad_emoji["reactions"][1]["emoji"] = json!({"id": null, "name": null});
+		assert!(decode::<ReactionBatch>(&serde_json::to_vec(&bad_emoji).unwrap()).is_err());
+
+		let mut zero_user = batch;
+		zero_user["reactions"][0]["users"] = json!(["0"]);
+		assert!(decode::<ReactionBatch>(&serde_json::to_vec(&zero_user).unwrap()).is_err());
 	}
 }
 

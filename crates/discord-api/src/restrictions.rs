@@ -301,15 +301,24 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn malformed_scoped_429_stops_unrelated_reads_too() {
+	async fn malformed_scoped_429_holds_unrelated_reads_without_stopping_session() {
 		let (api, served) = serve_status(&[r#"{"code":40003}"#], "429 Too Many Requests").await;
+		let before = *api.cooldown.lock().await;
 		assert_eq!(
 			api.open_dm(model::Id(7), None, None).await.err(),
-			Some(Failure::ServiceBlocked)
+			Some(Failure::ProtocolAt(
+				"Discord rate limited requests; waiting before retrying"
+			))
 		);
-		assert_eq!(
-			api.request(Method::GET, "/users/@me", None).await,
-			Err(Failure::ServiceBlocked)
+		assert!(*api.cooldown.lock().await > before + Duration::from_secs(30));
+		assert!(!api.stopped());
+		assert!(
+			tokio::time::timeout(
+				Duration::from_millis(100),
+				api.request(Method::GET, "/users/@me", None)
+			)
+			.await
+			.is_err()
 		);
 		assert_eq!(served.load(Ordering::SeqCst), 1);
 	}

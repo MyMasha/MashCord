@@ -18,6 +18,10 @@ pub(crate) fn set_content_limit(limit: usize) {
 	CONTENT_LIMIT.set(limit);
 }
 
+pub(crate) fn reset_content_limit() {
+	CONTENT_LIMIT.set(client_core::MAX_CONTENT);
+}
+
 pub(crate) fn composer_limit(draft: &str, editing: bool) -> usize {
 	CONTENT_LIMIT.get()
 		+ if !editing && model::message_options::content(draft).1 {

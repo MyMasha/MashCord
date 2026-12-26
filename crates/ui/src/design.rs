@@ -1802,7 +1802,13 @@ pub fn paint_backdrop(ctx: &egui::Context) {
 
 pub const SEMIBOLD: &str = "semibold";
 pub const MEDIUM: &str = "medium";
-const WEIGHTS_KEY: &str = "mashcord-font-weights";
+#[derive(Default)]
+struct WeightsInstalledPlugin;
+impl egui::Plugin for WeightsInstalledPlugin {
+	fn debug_name(&self) -> &'static str {
+		"Font weights installed"
+	}
+}
 // Called by `fonts::install` for one context; until then the weight families resolve to
 // the default face so headless contexts (tests) never reference an unknown family.
 thread_local! {
@@ -1810,7 +1816,7 @@ thread_local! {
 	static WEIGHT_CONTEXT: std::cell::RefCell<Option<(egui::Context, bool)>> = const { std::cell::RefCell::new(None) };
 }
 pub fn weights_installed(ctx: &egui::Context) {
-	ctx.data_mut(|d| d.insert_temp(egui::Id::unique(WEIGHTS_KEY), true));
+	ctx.add_plugin(WeightsInstalledPlugin);
 	WEIGHT_CONTEXT.with(|cache| *cache.borrow_mut() = Some((ctx.clone(), true)));
 }
 fn weight(ctx: &egui::Context, name: &str) -> FontFamily {
@@ -1821,8 +1827,7 @@ fn weight(ctx: &egui::Context, name: &str) -> FontFamily {
 		{
 			return *installed;
 		}
-		let installed =
-			ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(WEIGHTS_KEY))) == Some(true);
+		let installed = ctx.plugin_opt::<WeightsInstalledPlugin>().is_some();
 		*cache = Some((ctx.clone(), installed));
 		installed
 	});
@@ -2560,7 +2565,8 @@ pub fn avatar(ui: &mut egui::Ui, name: &str, size: f32) -> egui::Response {
 	paint_avatar(ui, name, size, rect);
 	response.on_hover_text(name)
 }
-pub(crate) fn paint_avatar(ui: &egui::Ui, name: &str, size: f32, rect: egui::Rect) {
+/// The initials avatar painted into `rect`, for a place the layout does not allocate.
+pub fn paint_avatar(ui: &egui::Ui, name: &str, size: f32, rect: egui::Rect) {
 	let initials: String = name
 		.split_whitespace()
 		.take(2)
@@ -4446,6 +4452,9 @@ pub fn selection_row(
 	response
 }
 
+/// Below this width a settings row puts its control under the text.
+const NARROW_ROW: f32 = 440.0;
+
 /// Settings row: title and optional detail on the left, `control` laid out right-to-left on
 /// the right. Combo boxes, colour wells and buttons all sit on the same baseline this way.
 pub fn row<R>(
@@ -4458,6 +4467,25 @@ pub fn row<R>(
 	let detail = detail.map(crate::i18n::translate_if_key);
 	let p = palette(ui);
 	let width = ui.available_width();
+	// Too narrow for text and control side by side: a pair of buttons would overlap the text.
+	if width < NARROW_ROW {
+		return ui
+			.vertical(|ui| {
+				ui.spacing_mut().item_spacing.y = 8.0;
+				ui.add(egui::Label::new(medium(ui, &title, 15.0).color(p.text_strong)).wrap());
+				if let Some(detail) = detail {
+					ui.add(
+						egui::Label::new(RichText::new(detail).size(13.0).color(p.muted)).wrap(),
+					);
+				}
+				ui.horizontal(|ui| {
+					ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control)
+						.inner
+				})
+				.inner
+			})
+			.inner;
+	}
 	let text_width = (width * 0.55).max(120.0);
 	ui.horizontal(|ui| {
 		ui.spacing_mut().item_spacing.x = 12.0;

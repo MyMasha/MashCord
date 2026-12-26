@@ -36,6 +36,10 @@ pub(crate) fn recipients<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<crate::U
 	Lossy::<crate::UserDto, 64, true>::deserialize(d).map(|rows| rows.items)
 }
 
+pub(crate) fn recipient_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<model::Id>, D::Error> {
+	Lossy::<model::Id, 64, true>::deserialize(d).map(|rows| rows.items)
+}
+
 pub(crate) fn stage_instances<'de, D: Deserializer<'de>>(
 	d: D,
 ) -> Result<Vec<crate::stage_events::StageInstanceWire>, D::Error> {

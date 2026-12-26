@@ -54,6 +54,25 @@ pub use extensions_ui::{ExtensionContext, ExtensionEntry, ExtensionRequest, Exte
 pub mod emoji;
 pub mod fonts;
 pub mod i18n;
+/// Clears session-scoped egui state while keeping app-lifetime plugins, options, and pending fonts.
+pub fn reset_session_memory(ctx: &egui::Context) {
+	ctx.memory_mut(|m| {
+		m.data.clear();
+		m.caches = Default::default();
+		m.to_global.clear();
+		m.reset_areas();
+		if let Some(id) = m.focused() {
+			m.surrender_focus(id);
+		}
+		m.stop_text_input();
+	});
+	egui::Popup::close_all(ctx);
+	ctx.clear_animations();
+	crate::select::clear(ctx);
+	crate::power_modules::clear_session_caches(ctx);
+	crate::emoji::picker::reset_content_limit();
+}
+
 #[cfg(all(debug_assertions, feature = "demo"))]
 pub fn debug_channel_creation(state: client_core::State) {
 	channel::menu::debug_creation(state);
@@ -1673,6 +1692,7 @@ impl MessagingUi {
 			graphics_api_env_override: self.graphics_api_env_override,
 			// G-SYNC belongs to the device, and the desktop hands its finding over only once.
 			gsync_detected: self.gsync_detected,
+			custom_font: std::mem::take(&mut self.custom_font),
 			power_modules: self.power_modules.clone(),
 			..Self::default()
 		};

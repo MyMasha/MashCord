@@ -51,7 +51,10 @@ pub mod user_settings;
 use attachments::AttachmentList;
 use embeds::EmbedList;
 use model::{Channel, Guild, Id, Message, MessagePatch, Patch, User};
-pub use reactions::{GuildEmojisUpdate, ReactionDelta, ReactionEmojiTarget, ReactionTarget};
+pub use reactions::{
+	GuildEmojisUpdate, ReactionBatch, ReactionBatchRow, ReactionDelta, ReactionEmojiTarget,
+	ReactionTarget,
+};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -209,9 +212,6 @@ impl UserDto {
 		}
 	}
 }
-fn recipient_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Id>, D::Error> {
-	lossy::Lossy::<Id, 64, true>::deserialize(d).map(|rows| rows.items)
-}
 #[derive(Deserialize)]
 pub struct ChannelDto {
 	#[serde(default)]
@@ -238,8 +238,8 @@ pub struct ChannelDto {
 	/// An unreadable recipient is dropped without losing the conversation.
 	#[serde(default, deserialize_with = "lossy::recipients")]
 	pub recipients: Vec<UserDto>,
-	/// User IDs referenced by `READY.users` when user objects are deduplicated.
-	#[serde(default, deserialize_with = "recipient_ids")]
+	/// READY's deduplicated form of `recipients`: IDs into its top-level `users`.
+	#[serde(default, deserialize_with = "lossy::recipient_ids")]
 	pub recipient_ids: Vec<Id>,
 	#[serde(default)]
 	pub permission_overwrites: Option<Vec<Overwrite>>,

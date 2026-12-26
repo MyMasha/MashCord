@@ -366,7 +366,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn ensure_installation_does_not_block_on_waiting_rest_client_and_stop_wakes_it() {
+	async fn stop_wakes_rest_client_waiting_for_proxy_config() {
 		use std::{sync::Arc, time::Duration};
 		use tokio::{sync::watch, time::timeout};
 		let (_route, receive) = watch::channel(None);
@@ -375,11 +375,8 @@ mod tests {
 			let api = api.clone();
 			async move { api.rest_client().await }
 		});
-		// Let the waiter enter receiver.changed().await before probing ensure_installation().
+		// Let the waiter enter receiver.changed().await before stopping the API.
 		tokio::task::yield_now().await;
-		timeout(Duration::from_millis(200), api.ensure_installation())
-			.await
-			.expect("ensure_installation blocked behind rest_client waiting for proxy config");
 		api.stop_with(crate::Failure::Expired);
 		let result = timeout(Duration::from_millis(200), waiter)
 			.await
