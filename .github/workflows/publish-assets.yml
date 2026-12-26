@@ -25,6 +25,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # A tag is published only once the same checks as main pass on it.
+  verify:
+    name: Verify (${{ matrix.os }})
+    if: inputs.artifact_run_id == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav \
+            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev \
+            libvulkan-dev libasound2-dev libpulse-dev cmake libclang-dev pkg-config
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2.9.2
+      - run: cargo xtask check
+
   build-windows:
     name: Build Windows x64
     if: inputs.artifact_run_id == ''
@@ -115,8 +145,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build-windows, build-linux]
-    if: always() && (inputs.artifact_run_id != '' || (needs.build-windows.result == 'success' && needs.build-linux.result == 'success'))
+    needs: [verify, build-windows, build-linux]
+    if: always() && (inputs.artifact_run_id != '' || (needs.verify.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux.result == 'success'))
     runs-on: ubuntu-latest
     permissions:
       contents: write

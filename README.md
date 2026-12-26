@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Client Discord natif ultra-rapide écrit en Rust (egui + wgpu), conçu par <a href="https://github.com/MyMasha">MyMasha</a>.</strong><br/>
-  <em>Zéro Electron • Coffre de tokens chiffrés dans <code>%APPDATA%\.MashCord</code> • Compatibilité BetterDiscord, Vencord &amp; Equicord • Voix &amp; Stream 60 FPS</em>
+  <em>Zéro Electron • Tokens dans le gestionnaire d'identifiants du système • Compatibilité BetterDiscord, Vencord &amp; Equicord • Voix &amp; Stream 60 FPS</em>
 </p>
 
 <h3 align="center">
@@ -45,13 +45,15 @@
 
 ## 📥 Téléchargement & Installation (Windows)
 
-Les binaires pré-compilés pour Windows 10 / 11 (64-bit) sont disponibles directement sur la page [**GitHub Releases**](https://github.com/MyMasha/MashCord/releases/tag/v0.2.0-pro) :
+Les binaires pré-compilés pour Windows 10 / 11 (64-bit) sont disponibles sur la page [**GitHub Releases**](https://github.com/MyMasha/MashCord/releases/latest). Ces liens mènent toujours à la dernière version :
 
 | Format | Fichier | Description |
 | :--- | :--- | :--- |
-| **Installateur Windows (`installateur.exe`)** | [**`installateur.exe`**](https://github.com/MyMasha/MashCord/raw/v0.2.0-pro/installateur.exe) | Installe MashCord dans `%LOCALAPPDATA%\Programs\MashCord`, initialise `%APPDATA%\.MashCord`, crée les raccourcis Bureau & Menu Démarrer et lance l'application. |
-| **Exécutable & Mise à jour (`windows.exe`)** | [**`windows.exe`**](https://github.com/MyMasha/MashCord/raw/v0.2.0-pro/windows.exe) | Déploie ou met à jour directement MashCord et le lance immédiatement sans assistant d'installation. |
-| **Package Auto-Updater (`.zip`)** | [**`mashcord-v0.2.0-pro-Windows-X64.zip`**](https://github.com/MyMasha/MashCord/raw/v0.2.0-pro/mashcord-v0.2.0-pro-Windows-X64.zip) | Archive de mise à jour automatique (`Updater`) accompagnée de [`SHA256SUMS.txt`](https://github.com/MyMasha/MashCord/raw/v0.2.0-pro/SHA256SUMS.txt). |
+| **Installateur Windows** | [**`MashCord-Setup.exe`**](https://github.com/MyMasha/MashCord/releases/latest/download/MashCord-Setup.exe) | Installe MashCord et crée les raccourcis. Recommandé. |
+| **Archive portable** | [**`mashcord-windows-x64.zip`**](https://github.com/MyMasha/MashCord/releases/latest/download/mashcord-windows-x64.zip) | Version sans installation, aussi utilisée par la mise à jour automatique. |
+| **Exécutable seul** | [**`mashcord.exe`**](https://github.com/MyMasha/MashCord/releases/latest/download/mashcord.exe) | L'application en un seul fichier. |
+
+Les empreintes sont dans [`SHA256SUMS.txt`](https://github.com/MyMasha/MashCord/releases/latest/download/SHA256SUMS.txt). Une archive Linux x64 (`.tar.gz`) est jointe à chaque release.
 
 ---
 
@@ -60,9 +62,9 @@ Les binaires pré-compilés pour Windows 10 / 11 (64-bit) sont disponibles direc
 - ⚡ **Moteur Natif Rust (`egui` + `wgpu`) Optimisé**
   - Aucune surcharge Electron, Chromium ou Node.js.
   - Cache d'atlas de glyphes Twemoji, cache LRU des modules WebAssembly compilés, mise en cache du rééchantillonnage d'images et réduction des allocations mémoire sur chaque frame.
-- 🔐 **Dossier `.MashCord` dans `Roaming` & Tokens Chiffrés**
+- 🔐 **Dossier `.MashCord` dans `Roaming` & Tokens protégés par le système**
   - Création automatique de `%APPDATA%\.MashCord` (`C:\Users\<User>\AppData\Roaming\.MashCord`).
-  - Tous les tokens de connexion sont sauvegardés de manière **chiffrée et authentifiée** (`ChaCha20-MAC` au format `MASHCORD_ENC_V1`) dans `%APPDATA%\.MashCord\tokens\`, en complément du gestionnaire d'identifiants du système.
+  - Les tokens de connexion sont stockés dans le **gestionnaire d'identifiants du système** (Windows, macOS, Linux). Un fichier local n'est utilisé que sur les systèmes Linux qui n'en ont aucun ; les copies laissées par les anciennes versions sont supprimées automatiquement.
 - 🎨 **13 Thèmes Pro Intégrés & Import `.theme.css`**
   - Inclut d'office **Cyberpunk Neon**, **Dracula Pro**, **Catppuccin Mocha**, **Tokyo Night**, **Ocean**, **Midnight**, **Rose**, **Forest**, **Latte**, **Golden**, **Katana**, **Obsidian** et **Teal**.
   - Importation directe des thèmes **BetterDiscord**, **Vencord** et **Equicord** (`.theme.css` / `.css`).
@@ -109,7 +111,7 @@ Au lancement ou lors de l'installation via `MashCord-Setup.exe`, MashCord struct
 
 ```text
 %APPDATA%\.MashCord\
-├── tokens\               # Tokens de connexion chiffrés (MASHCORD_ENC_V1 / ChaCha20-MAC) + clé locale .vault.key
+├── tokens\               # Marqueurs sans token ; fichier de secours + clé .vault.key si le système n'a aucun coffre
 ├── themes\               # Thèmes installés + dossier de dépôt automatique pour vos fichiers .theme.css
 ├── plugins\              # Dossier de dépôt automatique pour vos plugins (.plugin.js, .mashcord-extension)
 ├── extensions\           # Extensions Wasm actives isolées par compte et cache du catalogue
@@ -138,7 +140,7 @@ Au lancement ou lors de l'installation via `MashCord-Setup.exe`, MashCord struct
 
 ## 🛠️ Compilation Rapide
 
-Le profil `[profile.release]` de MashCord est configuré pour la compilation incrémentale parallèle (`lto = false`, `codegen-units = 16`, `strip = "symbols"`, `debug = false`).
+Le profil `[profile.release]` de MashCord est configuré pour la compilation parallèle (`lto = "thin"`, `codegen-units = 8`, `strip = "symbols"`, `debug = false`).
 
 ```sh
 # Cloner le dépôt

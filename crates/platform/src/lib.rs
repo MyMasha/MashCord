@@ -537,8 +537,9 @@ fn load_entry(name: &str) -> Result<Option<SessionSecret>, CredentialError> {
 		Ok(value) => {
 			let secret =
 				SessionSecret::from_owner_input(value).map_err(|_| CredentialError::Invalid)?;
+			// Older builds also kept a file copy beside its key; the OS entry is enough.
 			if let Some(directory) = plaintext_login::configuration() {
-				let _ = plaintext_login::save_encrypted_token(&directory, name, &secret);
+				let _ = plaintext_login::forget_encrypted_token(&directory, name);
 			}
 			Ok(Some(secret))
 		}
@@ -546,6 +547,10 @@ fn load_entry(name: &str) -> Result<Option<SessionSecret>, CredentialError> {
 			if let Some(directory) = plaintext_login::configuration()
 				&& let Ok(Some(secret)) = plaintext_login::load_encrypted_token(&directory, name)
 			{
+				// Move an older build's copy into the OS store; keep it if the store refuses.
+				if entry(name)?.set_password(secret.expose()).is_ok() {
+					let _ = plaintext_login::forget_encrypted_token(&directory, name);
+				}
 				return Ok(Some(secret));
 			}
 			Ok(None)
@@ -556,11 +561,7 @@ fn load_entry(name: &str) -> Result<Option<SessionSecret>, CredentialError> {
 fn save_entry(name: &str, secret: &SessionSecret) -> Result<(), CredentialError> {
 	entry(name)?
 		.set_password(secret.expose())
-		.map_err(|_| CredentialError::Unavailable)?;
-	if let Some(directory) = plaintext_login::configuration() {
-		let _ = plaintext_login::save_encrypted_token(&directory, name, secret);
-	}
-	Ok(())
+		.map_err(|_| CredentialError::Unavailable)
 }
 fn forget_entry(name: &str) -> Result<(), CredentialError> {
 	if let Some(directory) = plaintext_login::configuration() {

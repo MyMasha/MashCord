@@ -15,7 +15,7 @@ assert(['nightly', 'production'].includes(channel), 'Choose nightly or productio
 const planPath = 'target/release-plan.json';
 const plan = mode === 'publish' ? JSON.parse(readFileSync(planPath, 'utf8')) : null;
 if (plan) assert.equal(channel, plan.channel, 'Release channel changed');
-const tapRepo = 'ViceVerse-cz/homebrew-mashcord';
+const tapRepo = 'MyMasha/homebrew-mashcord';
 const caskPath = 'Casks/mashcord.rb';
 const tapToken = process.env.HOMEBREW_TAP_TOKEN;
 if (plan) assert(tapToken, 'HOMEBREW_TAP_TOKEN is required to publish the Homebrew cask');

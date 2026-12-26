@@ -112,7 +112,11 @@ fn wrap_codeblock(input: &str) -> String {
 	if trimmed.starts_with("```") && trimmed.ends_with("```") && trimmed.len() >= 6 {
 		return trimmed.to_owned();
 	}
-	let fence = if trimmed.contains("```") { "````" } else { "```" };
+	let fence = if trimmed.contains("```") {
+		"````"
+	} else {
+		"```"
+	};
 	format!("{fence}\n{trimmed}\n{fence}")
 }
 
@@ -153,8 +157,9 @@ fn handle(input: Invocation) -> Output {
 	if transformed.len() > MAX_REPLACEMENT_BYTES {
 		return Output {
 			panel: vec![Element::Text {
-				text: "Transformed text exceeds the composer safety limit; draft was left unchanged."
-					.to_owned(),
+				text:
+					"Transformed text exceeds the composer safety limit; draft was left unchanged."
+						.to_owned(),
 			}],
 			..Default::default()
 		};

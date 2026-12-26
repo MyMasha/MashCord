@@ -454,6 +454,10 @@ mod tests {
 				Action::CreateThread {
 					name: "Synthetic thread".into(),
 					message: Some(starter),
+					private: false,
+					invitable: true,
+					auto_archive_duration: 1440,
+					starter_content: None,
 				},
 			)
 			.expect("a thread may be started here")

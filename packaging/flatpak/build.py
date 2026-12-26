@@ -10,7 +10,7 @@ import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_REPO_URL = "https://viceverse-cz.github.io/MashCord/flatpak/repo"
+DEFAULT_REPO_URL = "https://mymasha.github.io/MashCord/flatpak/repo"
 
 
 def output(*args, cwd=ROOT):
@@ -23,7 +23,7 @@ Name=cz.viceverse.mashcord
 Branch=master
 Title=MashCord
 Comment=Fast, secure and lightweight native Discord client
-Icon=https://viceverse-cz.github.io/MashCord/icons/mashcord.png
+Icon=https://mymasha.github.io/MashCord/icons/mashcord.png
 Url={repo_url}
 RuntimeRepo=https://flathub.org/repo/flathub.flatpakrepo
 IsRuntime=false

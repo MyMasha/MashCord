@@ -4,7 +4,7 @@
 # imports and verifies the GPG signing key, and configures the package repository.
 set -eu
 
-BASE_URL="${MASHCORD_REPO_BASE_URL:-https://viceverse-cz.github.io/MashCord}"
+BASE_URL="${MASHCORD_REPO_BASE_URL:-https://mymasha.github.io/MashCord}"
 CHANNEL="${MASHCORD_CHANNEL:-nightly}"
 EXPECTED_FINGERPRINT="${MASHCORD_FINGERPRINT:-CA19DA939E9BCAB500751CE480FE95CAD86141A5}"
 

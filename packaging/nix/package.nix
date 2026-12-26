@@ -209,7 +209,7 @@ in
 
         meta = {
             description = "Tiny, performant, native Discord client written in Rust (egui/wgpu)";
-            homepage = "https://github.com/ViceVerse-cz/MashCord";
+            homepage = "https://github.com/MyMasha/MashCord";
             license = with lib.licenses; [
                 mit
                 asl20

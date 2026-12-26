@@ -9,6 +9,7 @@ default = []
 development-data = []
 
 [dependencies]
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
 client-core.workspace = true
 cpal = { version = "=0.18.2", default-features = false }
 model.workspace = true

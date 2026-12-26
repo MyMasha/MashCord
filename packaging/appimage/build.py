@@ -22,8 +22,8 @@ def update_metadata(version, release_tag):
         raise ValueError("AppImage release tag must match the application version")
     name = f"mashcord-{release_tag or version}-Linux-X64.AppImage"
     channel = "latest-pre" if "-" in version.split("+", 1)[0] else "latest"
-    information = f"gh-releases-zsync|ViceVerse-cz|MashCord|{channel}|mashcord-*-Linux-X64.AppImage.zsync"
-    url = f"https://github.com/ViceVerse-cz/MashCord/releases/download/v{version}/mashcord-v{version}-Linux-X64.AppImage"
+    information = f"gh-releases-zsync|MyMasha|MashCord|{channel}|mashcord-*-Linux-X64.AppImage.zsync"
+    url = f"https://github.com/MyMasha/MashCord/releases/download/v{version}/mashcord-v{version}-Linux-X64.AppImage"
     return name, information, url
 
 

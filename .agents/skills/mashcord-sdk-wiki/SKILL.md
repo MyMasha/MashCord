@@ -5,8 +5,8 @@ description: Synchronize MashCord’s creator wiki for author-visible extension 
 
 # Maintain the MashCord SDK wiki
 
-The creator wiki is `https://github.com/ViceVerse-cz/MashCord/wiki`; its separate Git
-remote is `https://github.com/ViceVerse-cz/MashCord.wiki.git`. The authoritative sources
+The creator wiki is `https://github.com/MyMasha/MashCord/wiki`; its separate Git
+remote is `https://github.com/MyMasha/MashCord.wiki.git`. The authoritative sources
 are `examples/extensions/README.md`, `docs/extension-sdk-reference.md`,
 `docs/extension-sdk-actions.md`, `docs/extension-sdk-overview.md`,
 `docs/extension-sdk-troubleshooting.md`, `docs/extensions.md`, and `docs/theme-api.md`.

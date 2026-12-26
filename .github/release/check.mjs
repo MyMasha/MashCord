@@ -6,7 +6,7 @@ import { load } from 'js-yaml';
 import { analyzeCommits } from '@semantic-release/commit-analyzer';
 import { generateNotes } from '@semantic-release/release-notes-generator';
 import getLastRelease from './node_modules/semantic-release/lib/get-last-release.js';
-import { generateReleaseNotes } from './notes.mjs';
+import { generateReleaseNotes, getLatestReleaseTag } from './notes.mjs';
 
 const logger = { log() {} };
 for (const [message, expected] of [
@@ -30,20 +30,24 @@ const notes = await generateNotes({ preset: 'conventionalcommits' }, {
 });
 assert(notes.includes('fix scrolling'));
 
+// The nightly filter reads real history: one commit after the latest tag, one already in it.
+const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
+const latestTag = getLatestReleaseTag('HEAD');
+assert(latestTag, 'The release smoke needs tags; fetch the full history');
 const releaseNotesContext = {
-  cwd: process.cwd(), logger, options: { repositoryUrl: 'https://github.com/ViceVerse-cz/MashCord' },
+  cwd: process.cwd(), logger, options: { repositoryUrl: 'https://github.com/MyMasha/MashCord' },
   commits: [
-    { hash: 'eb98a663421d6e142fe0f5f3be6f175a1b95a8e9', author: { name: 'Release Note Author', email: 'release-note-author@example.invalid' }, message: 'feat(ui): add category and channel permission settings (#149)' },
-    { hash: 'baec1dfc7b5755b0f063a1ea16d05f81936d0dc0', author: { name: 'Audio Note Author', email: 'audio-note-author@example.invalid' }, message: 'feat(audio): bundle notification sounds (#140)' },
+    { hash: git('rev-parse', 'HEAD'), author: { name: 'Release Note Author', email: 'release-note-author@example.invalid' }, message: 'feat(ui): add category and channel permission settings (#149)' },
+    { hash: git('rev-parse', `${latestTag}^{commit}`), author: { name: 'Audio Note Author', email: 'audio-note-author@example.invalid' }, message: 'feat(audio): bundle notification sounds (#140)' },
   ],
   lastRelease: { gitTag: 'v1.0.0' },
-  nextRelease: { version: '1.0.0', gitHead: 'v1.0.0-nightly.10.1' },
+  nextRelease: { version: '1.0.0', gitHead: 'HEAD' },
 };
 const prodNotes = await generateReleaseNotes('production', { preset: 'conventionalcommits' }, releaseNotesContext);
 assert(prodNotes.includes('category and channel permission settings'));
 assert(prodNotes.includes('notification sounds'));
 assert(prodNotes.includes('by Release Note Author'));
-assert(prodNotes.includes('[#149](https://github.com/ViceVerse-cz/MashCord/pull/149)'));
+assert(prodNotes.includes('[#149](https://github.com/MyMasha/MashCord/pull/149)'));
 assert(prodNotes.includes('## New Contributors'));
 assert(prodNotes.indexOf('## New Contributors') > prodNotes.indexOf('notification sounds'));
 assert(prodNotes.includes('Release Note Author made their first contribution'));
@@ -53,7 +57,7 @@ assert(nightlyNotes.includes('category and channel permission settings'));
 assert(!nightlyNotes.includes('notification sounds'));
 
 const workflow = load(readFileSync('.github/workflows/release.yml', 'utf8'));
-assert.deepEqual(Object.keys(workflow.on), ['schedule', 'workflow_dispatch']);
+assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
 assert(workflow.jobs.build.strategy.matrix.os.includes('windows-11-arm'));
 for (const job of Object.values(workflow.jobs)) {
   for (const step of job.steps ?? []) {
@@ -85,5 +89,6 @@ with tempfile.TemporaryDirectory() as directory:
             assert next(p['version'] for p in packages if p['name'] == 'model' and 'source' not in p) == version
     import plistlib
     assert plistlib.loads(pathlib.Path('packaging/macos/Info.plist').read_bytes())['CFBundleShortVersionString'] == '1.2.3'
+    os.chdir(root)  # Windows cannot remove the current directory.
 `], { stdio: 'inherit' });
 console.log('Release smoke passed: semantic bumps/notes, nightly isolation, manifest/lock versions, YAML and shell syntax.');

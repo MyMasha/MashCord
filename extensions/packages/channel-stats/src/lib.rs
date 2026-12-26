@@ -1,6 +1,4 @@
-use mashcord_extension_sdk::{
-	AppInvocation, AppOutput, Element, HostEffect, TimelineSnapshot,
-};
+use mashcord_extension_sdk::{AppInvocation, AppOutput, Element, HostEffect, TimelineSnapshot};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -157,7 +155,14 @@ fn format_report(stats: &Stats) -> String {
 			} else {
 				0.0
 			};
-			let _ = writeln!(out, "{}. {} — {} msg(s) ({:.0}%)", idx + 1, name, count, pct);
+			let _ = writeln!(
+				out,
+				"{}. {} — {} msg(s) ({:.0}%)",
+				idx + 1,
+				name,
+				count,
+				pct
+			);
 		}
 	}
 
