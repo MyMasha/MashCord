@@ -7726,6 +7726,18 @@ impl Desktop {
 	fn frame_period(&self) -> Option<Duration> {
 		self.monitor_period
 	}
+	/// A frame this long stops the window from moving; its length alone reaches the local log.
+	fn record_stall(&self, last_frame: Option<f32>) {
+		const STALL: f32 = 0.25;
+		if let Some(seconds) = last_frame.filter(|seconds| *seconds >= STALL) {
+			diagnostics::record_fields(
+				diagnostics::Category::App,
+				diagnostics::Level::Warn,
+				"window stalled",
+				&[("ms", ((seconds * 1000.0) as u64).into())],
+			);
+		}
+	}
 	fn refresh_monitor(&mut self) -> Option<Duration> {
 		let monitor = self.window.current_monitor()?;
 		app_settings::update_window_minimum(&self.window, &monitor, &mut self.window_minimum);
@@ -8040,7 +8052,8 @@ impl eframe::App for Desktop {
 		}
 	}
 	/// One UI frame: pumps workers, expires challenges, renders and drains commands.
-	fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+	fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+		self.record_stall(frame.info().cpu_usage);
 		// Last frame's shapes are painted; video textures retired since then can go.
 		gpu_video::collect();
 		// `raw_input_hook` samples placements before the pass begins, where a requested repaint
