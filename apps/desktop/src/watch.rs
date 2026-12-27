@@ -303,7 +303,8 @@ struct Live {
 	task: JoinHandle<()>,
 	events: watch::Receiver<Option<Notice>>,
 	frames: Arc<Mutex<Scheduled>>,
-	muted: Arc<std::sync::atomic::AtomicBool>,
+	/// Level of this stream alone in percent; `0` while it is muted.
+	volume: Arc<std::sync::atomic::AtomicU8>,
 	visible: Arc<std::sync::atomic::AtomicBool>,
 	popout_target: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -354,7 +355,48 @@ struct AudioLane {
 	streamer: Id,
 	rx: std::sync::mpsc::Receiver<discord_voice::PlaybackFrame>,
 	queue: std::collections::VecDeque<discord_voice::PlaybackFrame>,
-	muted: Arc<std::sync::atomic::AtomicBool>,
+	volume: Arc<std::sync::atomic::AtomicU8>,
+}
+
+/// Takes one frame from every stream, each at its own level, and mixes them. Streams whose
+/// connection ended are dropped.
+fn mix_lanes(lanes: &mut Vec<AudioLane>) -> Option<discord_voice::PlaybackFrame> {
+	let mut mixed: Option<discord_voice::PlaybackFrame> = None;
+	lanes.retain_mut(|lane| {
+		let mut alive = true;
+		for _ in 0..8 {
+			match lane.rx.try_recv() {
+				Ok(frame) => {
+					if lane.queue.len() >= 4 {
+						lane.queue.pop_front();
+					}
+					lane.queue.push_back(frame);
+				}
+				Err(std::sync::mpsc::TryRecvError::Empty) => break,
+				Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+					alive = false;
+					break;
+				}
+			}
+		}
+		if let Some(mut frame) = lane.queue.pop_front() {
+			let volume = lane.volume.load(std::sync::atomic::Ordering::Acquire);
+			if volume == 0 {
+				if let Some(presentation) = &frame.presentation {
+					presentation.clear_audio_wait();
+				}
+			} else {
+				frame.apply_volume(u16::from(volume));
+				if let Some(dst) = mixed.as_mut() {
+					dst.mix_stream(frame);
+				} else {
+					mixed = Some(frame);
+				}
+			}
+		}
+		alive
+	});
+	mixed
 }
 
 #[derive(Default)]
@@ -401,7 +443,7 @@ impl StreamAudioMixer {
 		&mut self,
 		runtime: &Runtime,
 		streamer: Id,
-		muted: Arc<std::sync::atomic::AtomicBool>,
+		volume: Arc<std::sync::atomic::AtomicU8>,
 		output: std::sync::mpsc::SyncSender<discord_voice::PlaybackFrame>,
 	) -> std::sync::mpsc::SyncSender<discord_voice::PlaybackFrame> {
 		let (tx, rx) = std::sync::mpsc::sync_channel(8);
@@ -412,7 +454,7 @@ impl StreamAudioMixer {
 					streamer,
 					rx,
 					queue: std::collections::VecDeque::with_capacity(4),
-					muted,
+					volume,
 				});
 			}
 			let spawn = !state.lanes.is_empty() && !state.running;
@@ -441,38 +483,7 @@ impl StreamAudioMixer {
 							guard.running = false;
 							break;
 						}
-						let mut mixed: Option<discord_voice::PlaybackFrame> = None;
-						guard.lanes.retain_mut(|lane| {
-							let mut alive = true;
-							for _ in 0..8 {
-								match lane.rx.try_recv() {
-									Ok(frame) => {
-										if lane.queue.len() >= 4 {
-											lane.queue.pop_front();
-										}
-										lane.queue.push_back(frame);
-									}
-									Err(std::sync::mpsc::TryRecvError::Empty) => break,
-									Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-										alive = false;
-										break;
-									}
-								}
-							}
-							if let Some(frame) = lane.queue.pop_front() {
-								if lane.muted.load(std::sync::atomic::Ordering::Acquire) {
-									if let Some(presentation) = &frame.presentation {
-										presentation.clear_audio_wait();
-									}
-								} else if let Some(dst) = mixed.as_mut() {
-									dst.mix_stream(frame);
-								} else {
-									mixed = Some(frame);
-								}
-							}
-							alive
-						});
-						mixed
+						mix_lanes(&mut guard.lanes)
 					};
 					if let Some(frame) = mixed
 						&& matches!(
@@ -783,19 +794,19 @@ impl Watch {
 			};
 			if let Some(pending) = ready_pending {
 				let context = pending.context;
-				let muted = Arc::new(std::sync::atomic::AtomicBool::new(
-					ui.voice_stream_muted_ids.contains(&streamer),
+				let volume = Arc::new(std::sync::atomic::AtomicU8::new(
+					ui.voice_stream_volume_for(streamer),
 				));
 				let lane_audio = pending
 					.audio
 					.clone()
-					.map(|out| self.mixer.add_lane(runtime, streamer, muted.clone(), out));
+					.map(|out| self.mixer.add_lane(runtime, streamer, volume.clone(), out));
 				if let Err(error) = start_slot(
 					slot,
 					runtime,
 					pending,
 					lane_audio,
-					muted,
+					volume,
 					!hidden,
 					use_popout_target,
 					ctx,
@@ -805,10 +816,10 @@ impl Watch {
 					ctx.request_repaint();
 				}
 			}
-			let is_muted = ui.voice_stream_muted_ids.contains(&streamer);
+			let stream_volume = ui.voice_stream_volume_for(streamer);
 			if let Some(live) = &mut slot.live {
-				live.muted
-					.store(is_muted, std::sync::atomic::Ordering::Release);
+				live.volume
+					.store(stream_volume, std::sync::atomic::Ordering::Release);
 				live.visible
 					.store(!hidden, std::sync::atomic::Ordering::Release);
 				live.popout_target
@@ -915,7 +926,7 @@ fn start_slot(
 	runtime: &Runtime,
 	mut pending: Pending,
 	audio: Option<std::sync::mpsc::SyncSender<discord_voice::PlaybackFrame>>,
-	muted: Arc<std::sync::atomic::AtomicBool>,
+	volume: Arc<std::sync::atomic::AtomicU8>,
 	initially_visible: bool,
 	initially_popout: bool,
 	ctx: &egui::Context,
@@ -939,7 +950,7 @@ fn start_slot(
 	let popout_target = Arc::new(std::sync::atomic::AtomicBool::new(initially_popout));
 	let queue = frames.clone();
 	let sink_visible = visible.clone();
-	let sink_muted = muted.clone();
+	let sink_volume = volume.clone();
 	let sink_popout = popout_target.clone();
 	let wake = ctx.clone();
 	let streamer = pending.context.streamer.0;
@@ -947,7 +958,7 @@ fn start_slot(
 		if frame.user != streamer {
 			return;
 		}
-		if sink_muted.load(std::sync::atomic::Ordering::Acquire)
+		if sink_volume.load(std::sync::atomic::Ordering::Acquire) == 0
 			&& let Some(presentation) = &frame.presentation
 		{
 			presentation.clear_audio_wait();
@@ -1033,7 +1044,7 @@ fn start_slot(
 		task,
 		events,
 		frames,
-		muted,
+		volume,
 		visible,
 		popout_target,
 	});
@@ -1050,6 +1061,46 @@ impl Drop for Watch {
 mod tests {
 	use super::*;
 
+	#[test]
+	fn each_watched_stream_keeps_its_own_level() {
+		let (first, second) = (Id(1), Id(2));
+		let mut senders = Vec::new();
+		let mut lanes = Vec::new();
+		for streamer in [first, second] {
+			let (send, rx) = std::sync::mpsc::sync_channel(8);
+			senders.push(send);
+			lanes.push(AudioLane {
+				streamer,
+				rx,
+				queue: Default::default(),
+				volume: Arc::new(std::sync::atomic::AtomicU8::new(100)),
+			});
+		}
+		let mut ui = ui::MessagingUi::default();
+		let mut play = |ui: &ui::MessagingUi| {
+			senders[0].send([0.1; 960].into()).unwrap();
+			senders[1].send([0.2; 960].into()).unwrap();
+			for lane in &lanes {
+				lane.volume.store(
+					ui.voice_stream_volume_for(lane.streamer),
+					std::sync::atomic::Ordering::Release,
+				);
+			}
+			mix_lanes(&mut lanes).map(|frame| (frame.samples[0] * 100.0).round())
+		};
+		assert_eq!(play(&ui), Some(30.0));
+		// The stream opened last used to silence every other one.
+		ui.voice_stream_muted_ids.insert(second);
+		assert_eq!(play(&ui), Some(10.0));
+		assert_eq!(ui.voice_stream_volume(), 100);
+		ui.voice_stream_muted_ids = [first].into();
+		assert_eq!(play(&ui), Some(20.0));
+		ui.voice_stream_muted_ids.clear();
+		ui.voice_stream_volumes.insert(second, 50);
+		assert_eq!(play(&ui), Some(20.0));
+		ui.voice_stream_muted_ids = [first, second].into();
+		assert_eq!(play(&ui), None);
+	}
 	#[test]
 	fn watch_survives_call_recovery_until_its_selection_ends() {
 		let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1082,7 +1133,7 @@ mod tests {
 						task: runtime.spawn(std::future::pending()),
 						events,
 						frames: Arc::new(Mutex::new(Scheduled::default())),
-						muted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+						volume: Arc::new(std::sync::atomic::AtomicU8::new(100)),
 						visible: Arc::new(std::sync::atomic::AtomicBool::new(true)),
 						popout_target: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 					}),

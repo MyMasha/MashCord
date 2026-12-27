@@ -225,6 +225,17 @@ pub struct PlaybackFrame {
 	pub(crate) mixed: bool,
 }
 impl PlaybackFrame {
+	/// Applies a `0..=200` percent level, replacing non-finite samples with silence.
+	pub fn apply_volume(&mut self, volume: u16) {
+		let gain = f32::from(volume.min(200)) / 100.0;
+		for sample in &mut self.samples {
+			*sample = if sample.is_finite() {
+				(*sample * gain).clamp(-1.0, 1.0)
+			} else {
+				0.0
+			};
+		}
+	}
 	/// Mixes another watched stream's frame into `self` with soft limiting and preserves
 	/// both streams' presentation clocks so multi-watch A/V sync stays locked.
 	pub fn mix_stream(&mut self, other: Self) {
