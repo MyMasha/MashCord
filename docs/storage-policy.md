@@ -1016,7 +1016,7 @@ the UI copies it for GPU colour conversion. No live media was used to establish 
 
 Service-confirmed DM ringing retains at most 64 calls × 64 recipient IDs (32 KiB ID storage plus bounded vector metadata), alongside the existing call roster. It is session-only and clears on call deletion, access loss, fresh resync and disconnect. Targeted ringing adds one fixed-size pending UI action and one cancellable HTTP task, with no retries or persisted history. The dispatcher reuses a navigation-limited private-channel map, retaining at most 63 recipient IDs and 512 allocated ID bytes per channel for membership checks; no directory fetch is added. A coalesced revision invalidates pending actions when membership changes.
 
-Voice introduces no application audio files, recordings or voice-key store. Device preferences are saved locally as described above. Voice tokens/session IDs use redacted, zeroizing buffers and never enter SQLite or diagnostics; DAVE identities are regenerated for a new call. Eight-frame PCM queues, bounded Opus packets and one bounded decoder/jitter/PCM working set per remote speaker (up to 63) are transient media allocations, not disk caches. Guild voice rosters are session-only with 4,096-entry and 1 MiB budgets; they are never persisted. Upstream cryptographic tracing is compiled out. Audio-device shutdown is fenced before another device session starts. Synthetic crypto, transport and device-free capture-gate tests passed; actual audio-driver/permission artifacts and process writes during a physical call have not been traced. OS microphone permissions and driver behavior are outside MashCord's cache-clearing guarantee.
+Voice introduces no application audio files, recordings or voice-key store. Device preferences are saved locally as described above, together with the voice bitrate and the last screen-share quality, frame rate, cursor and audio choices (fixed-size values, never a source name). Voice tokens/session IDs use redacted, zeroizing buffers and never enter SQLite or diagnostics; DAVE identities are regenerated for a new call. Eight-frame PCM queues, bounded Opus packets and one bounded decoder/jitter/PCM working set per remote speaker (up to 63) are transient media allocations, not disk caches. Guild voice rosters are session-only with 4,096-entry and 1 MiB budgets; they are never persisted. Upstream cryptographic tracing is compiled out. Audio-device shutdown is fenced before another device session starts. Synthetic crypto, transport and device-free capture-gate tests passed; actual audio-driver/permission artifacts and process writes during a physical call have not been traced. OS microphone permissions and driver behavior are outside MashCord's cache-clearing guarantee.
 
 The optional READY voice-user lookup and per-snapshot/passive-update member lookup each admit
 at most 4,096 unique nonzero users / 1 MiB of estimated model storage, checking before insertion.
@@ -1279,7 +1279,8 @@ there is no telemetry, backend or automatic reporting.
 The first coverage is the call lifecycle (join requested, session description and voice server
 received, media started, media failure with its fixed reason, each automatic rejoin attempt, a
 connection-details deadline, giving up, and the terminal failure), plus session started/ready,
-gateway disconnect and resync, and the log level itself. A defect that ends a call by itself is
+gateway disconnect and resync, frames that stall the window for at least 250 ms (their length only),
+and the log level itself. A defect that ends a call by itself is
 therefore readable as a timeline instead of a description. The copy button copies the recent lines
 from memory, so a report does not depend on the file still being open.
 
