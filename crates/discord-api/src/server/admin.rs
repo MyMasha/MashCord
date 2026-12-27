@@ -839,6 +839,8 @@ mod sticker_tests {
 		});
 		tokio::time::advance(Duration::from_millis(1)).await;
 		tokio::time::advance(Duration::from_secs(3600)).await;
+		// A paused clock jumps to the request timeout whenever the real socket is idle.
+		tokio::time::resume();
 		assert!(matches!(action.await.unwrap(), Ok(Outcome::Member(_))));
 		server.await.unwrap();
 	}

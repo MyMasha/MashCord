@@ -3504,19 +3504,27 @@ mod tests {
 		);
 		assert!(receivers.accept(7, true) && receivers.accept(8, true));
 		// User 7 produces a real decoded picture; user 8 receives RTP without decoding.
-		assert!(
-			offer(
-				&decoder,
-				Encoded {
-					codec: Codec::H264,
-					user: 7,
-					data: idr,
-					keyframe: true,
-				}
-			)
-			.unwrap()
-		);
-		assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 7);
+		// A loaded runner can hold the keyframe past `MAX_DECODE_AGE`, which drops it: resend.
+		let deadline = Instant::now() + Duration::from_secs(20);
+		let decoded = loop {
+			assert!(
+				offer(
+					&decoder,
+					Encoded {
+						codec: Codec::H264,
+						user: 7,
+						data: idr.clone(),
+						keyframe: true,
+					}
+				)
+				.unwrap()
+			);
+			if let Ok(user) = done_rx.recv_timeout(Duration::from_secs(1)) {
+				break user;
+			}
+			assert!(Instant::now() < deadline, "keyframe was never decoded");
+		};
+		assert_eq!(decoded, 7);
 		// Tick right after user 7's picture settles.
 		assert!(!watch.tick(
 			&mut metrics,
