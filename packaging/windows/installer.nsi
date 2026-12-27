@@ -15,7 +15,7 @@ SetCompressor /SOLID lzma
 
 !define PRODUCT_NAME "MashCord"
 !define PRODUCT_PUBLISHER "MashCord contributors"
-!define PRODUCT_WEB_SITE "https://github.com/ViceVerse-cz/MashCord"
+!define PRODUCT_WEB_SITE "https://github.com/MyMasha/MashCord"
 !define APP_EXE "mashcord.exe"
 !define APP_ID "cz.viceverse.mashcord"
 

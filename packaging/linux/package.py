@@ -153,7 +153,7 @@ def package(root, application_version):
             f"Package: mashcord\nVersion: {version}\nArchitecture: {architecture}\n"
             "Section: net\nPriority: optional\n"
             "Maintainer: MashCord contributors <noreply@github.com>\n"
-            "Homepage: https://github.com/ViceVerse-cz/MashCord\n"
+            "Homepage: https://github.com/MyMasha/MashCord\n"
             f"Installed-Size: {installed_kib}\nDepends: {depends}\n"
             # apt installs Recommends by default; a keyring or desktop-specific portal would
             # pull a whole desktop. The desktop provides both, and logins fall back to a file.
@@ -258,7 +258,7 @@ def rpm_package(temporary, stage, application_version, distro):
         "%global _build_id_links none\n"
         f"Name: mashcord\nVersion: {version}\nRelease: {release}\n"
         "Summary: Unofficial native Discord client\nLicense: MIT OR Apache-2.0\n"
-        "URL: https://github.com/ViceVerse-cz/MashCord\n"
+        "URL: https://github.com/MyMasha/MashCord\n"
         + "\n".join(f"Requires: {item}" for item in requires)
         + f"\nRecommends: {plugins}\nSuggests: gnome-keyring\n"
         "\n%description\nNative Rust client for existing Discord accounts, including voice.\n"
@@ -321,7 +321,7 @@ def arch_package(temporary, stage, application_version, libraries):
     (temporary / "PKGBUILD").write_text(
         f"pkgname=mashcord\npkgver='{version}'\npkgrel=1\n"
         "pkgdesc='Unofficial native Discord client'\n"
-        f"arch=('{platform.machine()}')\nurl='https://github.com/ViceVerse-cz/MashCord'\n"
+        f"arch=('{platform.machine()}')\nurl='https://github.com/MyMasha/MashCord'\n"
         "license=('MIT' 'Apache-2.0')\noptions=('!strip' '!debug' '!lto')\n"
         + "depends=(" + " ".join(f"'{item}'" for item in sorted(depends)) + ")\n"
         "optdepends=('gnome-keyring: OS keyring for saved logins (any Secret Service provider works)' "

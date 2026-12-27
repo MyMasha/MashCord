@@ -4211,13 +4211,13 @@ impl Desktop {
 				}
 				Command::Website => {
 					ctx.open_url(egui::OpenUrl::new_tab(
-						"https://github.com/ViceVerse-cz/MashCord",
+						"https://github.com/MyMasha/MashCord",
 					));
 					None
 				}
 				Command::ReportIssue => {
 					ctx.open_url(egui::OpenUrl::new_tab(
-						"https://github.com/ViceVerse-cz/MashCord/issues/new/choose",
+						"https://github.com/MyMasha/MashCord/issues/new/choose",
 					));
 					None
 				}

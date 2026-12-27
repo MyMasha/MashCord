@@ -32,7 +32,7 @@ To install MashCord configured to receive automatic updates from the hosted OSTr
 ```sh
 flatpak install --user packaging/flatpak/mashcord.flatpakref
 # Or from a published URL:
-# flatpak install --user https://viceverse-cz.github.io/MashCord/flatpak/mashcord.flatpakref
+# flatpak install --user https://mymasha.github.io/MashCord/flatpak/mashcord.flatpakref
 ```
 
 Once installed via `.flatpakref`, your desktop environment (GNOME Software, KDE Discover)

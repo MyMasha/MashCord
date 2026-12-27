@@ -904,8 +904,12 @@ D-Bus session bus (no address and no socket where zbus looks for one), or the bu
 that neither `org.freedesktop.secrets` nor a KWallet daemon is owned or activatable. A keyring that exists but is
 locked, refuses its session or the write, times out, or a bus that cannot be asked, never
 causes a plaintext save. Absence is rechecked before every save, even within the 15-second
-retry interval. The token is unencrypted and can
-be read by software running as the same user, administrators and backups. Unix
+retry interval. The token is sealed with XChaCha20-Poly1305 under `.vault.key` in the same
+folder, which guards against damage and casual viewing only: it can still
+be read by software running as the same user, administrators and backups. Nothing is
+written there when an OS store works; the `<entry>.enc` copies that builds up to v0.4.17
+kept beside a working store are removed at the next successful read, or moved into the
+store when its entry is missing. Unix
 storage requires a nonsymlink 0700 directory and 0600 regular files; Windows uses
 the user data directory's inherited ACL. Files are published through exclusively
 created temporary files and atomic replacement. There are at most ten secret files

@@ -2001,8 +2001,8 @@ mod tests {
 			.drop_without_applying_deltas();
 		};
 		frame(&mut view, &mut state);
-		let key = view.channel_cache.key;
-		let rows = view.channel_cache.rows.as_ptr();
+		let mut key = view.channel_cache.key;
+		let mut rows = view.channel_cache.rows.as_ptr();
 		assert!(!view.channel_cache.rows.is_empty());
 		for id in 1_000_000..1_000_010 {
 			state.apply(client_core::Envelope {
@@ -2010,6 +2010,12 @@ mod tests {
 				event: client_core::Event::Message(test_support::message(id, selected)),
 			});
 			frame(&mut view, &mut state);
+			// The clock may turn a minute mid-loop, which rebuilds the rows by design.
+			let minute = view.channel_cache.key.unwrap().minute;
+			if key.unwrap().minute != minute {
+				key.as_mut().unwrap().minute = minute;
+				rows = view.channel_cache.rows.as_ptr();
+			}
 			assert!(view.channel_cache.key == key);
 			assert_eq!(view.channel_cache.rows.as_ptr(), rows);
 		}

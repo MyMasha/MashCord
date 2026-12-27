@@ -10,8 +10,8 @@
     <p>This client is unofficial and is not affiliated with Discord.</p>
   </description>
   <launchable type="desktop-id">cz.viceverse.mashcord.desktop</launchable>
-  <url type="homepage">https://github.com/ViceVerse-cz/MashCord</url>
-  <url type="bugtracker">https://github.com/ViceVerse-cz/MashCord/issues</url>
+  <url type="homepage">https://github.com/MyMasha/MashCord</url>
+  <url type="bugtracker">https://github.com/MyMasha/MashCord/issues</url>
   <developer id="cz.viceverse"><name>MashCord contributors</name></developer>
   <content_rating type="oars-1.1">
     <content_attribute id="social-chat">intense</content_attribute>

@@ -32,6 +32,9 @@ fn ready() -> Event {
 		}],
 		channels: (20..23)
 			.map(|id| Channel {
+				nsfw: false,
+				owner_id: None,
+				topic: None,
 				id: Id(id),
 				guild: Some(Id(10)),
 				parent_id: None,
@@ -90,6 +93,8 @@ fn payload(selector: u8, remaining: &mut usize) -> String {
 
 fn message(id: Id, channel: Id, content: String) -> Message {
 	Message {
+		loading: false,
+		tts: false,
 		poll: None,
 		sticker_items: vec![],
 		flags: 0,

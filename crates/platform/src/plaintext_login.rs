@@ -1,6 +1,10 @@
 //! Saved-login fallback for systems without any OS keyring. Secret files are private and
 //! bounded; empty authority markers prevent older keyring entries reappearing after deletion.
 use crate::CredentialError;
+use chacha20poly1305::{
+	KeyInit, XChaCha20Poly1305, XNonce,
+	aead::{Aead, Payload},
+};
 use client_core::auth::SessionSecret;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +16,11 @@ const MAX_TOKEN_BYTES: u64 = 2048;
 const MAX_ENTRIES: usize = 10; // Launch, eight remembered accounts and one incoming account.
 const MAX_MARKERS: usize = 64; // Bounded tombstones for native stores awaiting deletion.
 const MAX_FILES: usize = MAX_ENTRIES * 2 + MAX_MARKERS + 4;
-const ENC_PREFIX: &str = "MASHCORD_ENC_V1:";
+/// XChaCha20-Poly1305. The key sits in the same folder, so this only guards against damage
+/// and casual viewing, not against software that can read the folder.
+const ENC_PREFIX: &str = "MASHCORD_ENC_V2:";
+/// Read-only: ChaCha20 with a homemade authenticator, written up to v0.4.17.
+const LEGACY_ENC_PREFIX: &str = "MASHCORD_ENC_V1:";
 const VAULT_KEY_FILE: &str = ".vault.key";
 static CONFIG: Mutex<Option<PathBuf>> = Mutex::new(None);
 
@@ -121,19 +129,7 @@ pub(crate) fn load(directory: &Path, name: &str) -> Result<Option<SessionSecret>
 	}
 	load_file(directory, name, name)
 }
-pub(crate) fn save_encrypted_token(
-	directory: &Path,
-	name: &str,
-	secret: &SessionSecret,
-) -> Result<(), CredentialError> {
-	if !valid_name(name) || secret.expose().len() as u64 > MAX_TOKEN_BYTES {
-		return Err(CredentialError::Invalid);
-	}
-	private_directory(directory, true)?;
-	cleanup_temporary(directory)?;
-	let encrypted = encrypt_payload(directory, name, secret.expose().as_bytes())?;
-	atomic_write(directory, &enc_filename(name), encrypted.as_bytes())
-}
+/// Reads the copy older builds kept beside a working OS store. Nothing writes it any more.
 pub(crate) fn load_encrypted_token(
 	directory: &Path,
 	name: &str,
@@ -192,6 +188,8 @@ fn load_file(
 	let trimmed = value.trim();
 	let decoded = if let Some(rest) = trimmed.strip_prefix(ENC_PREFIX) {
 		decrypt_payload(directory, aad_name, rest)?
+	} else if let Some(rest) = trimmed.strip_prefix(LEGACY_ENC_PREFIX) {
+		decrypt_legacy_payload(directory, aad_name, rest)?
 	} else {
 		if trimmed.len() as u64 > MAX_TOKEN_BYTES {
 			return Err(CredentialError::Invalid);
@@ -222,7 +220,6 @@ pub(crate) fn save(
 	mark_stale(directory, name)?;
 	let encrypted = encrypt_payload(directory, name, secret.expose().as_bytes())?;
 	atomic_write(directory, name, encrypted.as_bytes())?;
-	let _ = atomic_write(directory, &enc_filename(name), encrypted.as_bytes());
 	Ok(())
 }
 fn vault_key(directory: &Path, create: bool) -> Result<Zeroizing<[u8; 32]>, CredentialError> {
@@ -362,18 +359,52 @@ fn encrypt_payload(
 	plaintext: &[u8],
 ) -> Result<Zeroizing<String>, CredentialError> {
 	let key = vault_key(directory, true)?;
-	let mut nonce = [0_u8; 12];
+	let mut nonce = [0_u8; 24];
 	getrandom::fill(&mut nonce).map_err(|_| CredentialError::Unavailable)?;
-	let ciphertext = chacha20_xor(&key, &nonce, plaintext);
-	let tag = compute_mac(&key, &nonce, name.as_bytes(), &ciphertext);
+	let ciphertext = XChaCha20Poly1305::new((&*key).into())
+		.encrypt(
+			XNonce::from_slice(&nonce),
+			Payload {
+				msg: plaintext,
+				aad: name.as_bytes(),
+			},
+		)
+		.map_err(|_| CredentialError::Unavailable)?;
 	Ok(Zeroizing::new(format!(
-		"{ENC_PREFIX}{}:{}:{}",
+		"{ENC_PREFIX}{}:{}",
 		encode_hex(&nonce),
-		encode_hex(&ciphertext),
-		encode_hex(&tag)
+		encode_hex(&ciphertext)
 	)))
 }
 fn decrypt_payload(
+	directory: &Path,
+	name: &str,
+	payload: &str,
+) -> Result<Zeroizing<String>, CredentialError> {
+	let (nonce, ciphertext) = payload.split_once(':').ok_or(CredentialError::Invalid)?;
+	let nonce: [u8; 24] = decode_hex(nonce)?
+		.try_into()
+		.map_err(|_| CredentialError::Invalid)?;
+	let ciphertext = decode_hex(ciphertext)?;
+	let key = vault_key(directory, false)?;
+	let plain = Zeroizing::new(
+		XChaCha20Poly1305::new((&*key).into())
+			.decrypt(
+				XNonce::from_slice(&nonce),
+				Payload {
+					msg: &ciphertext,
+					aad: name.as_bytes(),
+				},
+			)
+			.map_err(|_| CredentialError::Invalid)?,
+	);
+	if plain.is_empty() || plain.len() as u64 > MAX_TOKEN_BYTES {
+		return Err(CredentialError::Invalid);
+	}
+	let text = std::str::from_utf8(&plain).map_err(|_| CredentialError::Invalid)?;
+	Ok(Zeroizing::new(text.to_owned()))
+}
+fn decrypt_legacy_payload(
 	directory: &Path,
 	name: &str,
 	payload: &str,
@@ -531,6 +562,65 @@ fn private_directory(directory: &Path, create: bool) -> Result<bool, CredentialE
 #[cfg(test)]
 mod tests {
 	use super::*;
+	fn encrypt_legacy_payload(
+		directory: &Path,
+		name: &str,
+		plaintext: &[u8],
+	) -> Result<Zeroizing<String>, CredentialError> {
+		let key = vault_key(directory, true)?;
+		let mut nonce = [0_u8; 12];
+		getrandom::fill(&mut nonce).map_err(|_| CredentialError::Unavailable)?;
+		let ciphertext = chacha20_xor(&key, &nonce, plaintext);
+		let tag = compute_mac(&key, &nonce, name.as_bytes(), &ciphertext);
+		Ok(Zeroizing::new(format!(
+			"{LEGACY_ENC_PREFIX}{}:{}:{}",
+			encode_hex(&nonce),
+			encode_hex(&ciphertext),
+			encode_hex(&tag)
+		)))
+	}
+	#[test]
+	fn reads_older_files_and_rejects_altered_or_swapped_ones() {
+		let root = tempfile::tempdir().unwrap();
+		let directory = root.path().join("login");
+		let secret = SessionSecret::from_owner_input("SYNTHETIC_SAVED_LOGIN".into()).unwrap();
+		save(&directory, crate::ACCOUNT, &secret).unwrap();
+		// The fallback keeps one copy, sealed with the current format.
+		assert!(!directory.join(enc_filename(crate::ACCOUNT)).exists());
+		let sealed = std::fs::read_to_string(directory.join(crate::ACCOUNT)).unwrap();
+		assert!(sealed.starts_with(ENC_PREFIX));
+		// A file is bound to its entry name and to every byte of its ciphertext.
+		let other = format!("{}.7", crate::ACCOUNT);
+		atomic_write(&directory, &other, sealed.as_bytes()).unwrap();
+		assert_eq!(
+			load(&directory, &other).err(),
+			Some(CredentialError::Invalid)
+		);
+		let last = if sealed.ends_with('0') { "1" } else { "0" };
+		let altered = format!("{}{last}", &sealed[..sealed.len() - 1]);
+		atomic_write(&directory, crate::ACCOUNT, altered.as_bytes()).unwrap();
+		assert_eq!(
+			load(&directory, crate::ACCOUNT).err(),
+			Some(CredentialError::Invalid)
+		);
+		// Copies written up to v0.4.17 still open once, then can be removed.
+		let legacy =
+			encrypt_legacy_payload(&directory, crate::ACCOUNT, secret.expose().as_bytes()).unwrap();
+		atomic_write(&directory, &enc_filename(crate::ACCOUNT), legacy.as_bytes()).unwrap();
+		assert_eq!(
+			load_encrypted_token(&directory, crate::ACCOUNT)
+				.unwrap()
+				.unwrap()
+				.expose(),
+			secret.expose()
+		);
+		forget_encrypted_token(&directory, crate::ACCOUNT).unwrap();
+		assert!(
+			load_encrypted_token(&directory, crate::ACCOUNT)
+				.unwrap()
+				.is_none()
+		);
+	}
 	#[test]
 	fn round_trips_privately_and_forgets_without_restoring_stale_keyring() {
 		let root = tempfile::tempdir().unwrap();

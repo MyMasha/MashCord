@@ -15,7 +15,7 @@ on:
       base_url:
         description: Public HTTPS root where the generated repository tree will be hosted
         required: false
-        default: https://viceverse-cz.github.io/MashCord
+        default: https://mymasha.github.io/MashCord
         type: string
       deploy:
         description: Deploy the signed tree to the configured GitHub Pages site
@@ -182,7 +182,7 @@ jobs:
           import os
           from pathlib import Path
           template = Path("packaging/flatpak/mashcord.flatpakref").read_text()
-          reference = template.replace("https://viceverse-cz.github.io/MashCord", os.environ["BASE_URL"].rstrip("/"))
+          reference = template.replace("https://mymasha.github.io/MashCord", os.environ["BASE_URL"].rstrip("/"))
           Path("site/flatpak/mashcord.flatpakref").write_text(reference)
           PY
           cp packaging/linux/hicolor/256x256/apps/mashcord.png site/icons/mashcord.png

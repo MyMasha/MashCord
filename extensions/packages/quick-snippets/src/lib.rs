@@ -73,9 +73,7 @@ fn selected_index(selection: &str, options: &[String]) -> Option<usize> {
 	}
 	let (head, _) = selection.split_once('.')?;
 	let one_based = head.trim().parse::<usize>().ok()?;
-	one_based
-		.checked_sub(1)
-		.filter(|&idx| idx < options.len())
+	one_based.checked_sub(1).filter(|&idx| idx < options.len())
 }
 
 fn validate_store(store: &Store) -> bool {
@@ -379,9 +377,10 @@ mod tests {
 				"snippet-body": "Yesterday: done\nToday: ship Wasm"
 			}
 		});
-		let add_out: Output =
-			serde_json::from_slice(&dispatch(&serde_json::to_vec(&add_in).unwrap(), handle).unwrap())
-				.unwrap();
+		let add_out: Output = serde_json::from_slice(
+			&dispatch(&serde_json::to_vec(&add_in).unwrap(), handle).unwrap(),
+		)
+		.unwrap();
 		let storage = add_out.storage.clone().expect("storage saved");
 
 		let insert_in = serde_json::json!({
@@ -403,9 +402,10 @@ mod tests {
 			"storage": storage,
 			"values": { "snippet-selection": "1. standup" }
 		});
-		let del_out: Output =
-			serde_json::from_slice(&dispatch(&serde_json::to_vec(&del_in).unwrap(), handle).unwrap())
-				.unwrap();
+		let del_out: Output = serde_json::from_slice(
+			&dispatch(&serde_json::to_vec(&del_in).unwrap(), handle).unwrap(),
+		)
+		.unwrap();
 		let empty_store: Store = serde_json::from_str(del_out.storage.as_deref().unwrap()).unwrap();
 		assert!(empty_store.snippets.is_empty());
 	}

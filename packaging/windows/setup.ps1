@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $appName = 'MashCord'
 $publisher = 'MashCord contributors'
-$website = 'https://github.com/ViceVerse-cz/MashCord'
+$website = 'https://github.com/MyMasha/MashCord'
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\$appName"
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appName"
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$appName.lnk"

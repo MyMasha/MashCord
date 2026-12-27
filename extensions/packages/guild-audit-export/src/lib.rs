@@ -90,11 +90,7 @@ fn build_report(app: &AppSnapshot) -> AuditReport {
 		.channel_metadata
 		.as_ref()
 		.map(|m| m.guild_id.clone())
-		.or_else(|| {
-			app.member_details
-				.as_ref()
-				.map(|m| m.guild_id.clone())
-		})
+		.or_else(|| app.member_details.as_ref().map(|m| m.guild_id.clone()))
 		.or_else(|| active_channel.as_ref().and_then(|c| c.guild_id.clone()));
 
 	let (guilds, guilds_truncated) = match app.guilds.as_ref() {
@@ -149,7 +145,11 @@ fn build_report(app: &AppSnapshot) -> AuditReport {
 							.collect::<Vec<_>>()
 					})
 					.unwrap_or_default();
-				roles.sort_by(|a, b| b.position.cmp(&a.position).then_with(|| a.name.cmp(&b.name)));
+				roles.sort_by(|a, b| {
+					b.position
+						.cmp(&a.position)
+						.then_with(|| a.name.cmp(&b.name))
+				});
 				(roles, md.roles_truncated, md.items.len(), md.truncated)
 			}
 			None => (Vec::new(), false, 0, false),
@@ -481,7 +481,7 @@ mod tests {
 				Element::Text { text } => Some(text.as_str()),
 				_ => None,
 			})
-			.last()
+			.next_back()
 			.unwrap();
 		assert!(md_text.contains("# Guild Audit Summary"));
 		assert!(md_text.contains("MashCord Lab"));

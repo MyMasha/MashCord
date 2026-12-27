@@ -1,7 +1,7 @@
 # Linux AppImage
 
 Download `mashcord-<version>-Linux-X64.AppImage` from
-[Releases](https://github.com/ViceVerse-cz/MashCord/releases), keep it in a writable
+[Releases](https://github.com/MyMasha/MashCord/releases), keep it in a writable
 directory, and make it executable:
 
 ```sh

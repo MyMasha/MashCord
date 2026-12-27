@@ -25,6 +25,36 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # A tag is published only once the same checks as main pass on it.
+  verify:
+    name: Verify (${{ matrix.os }})
+    if: inputs.artifact_run_id == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav \
+            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev \
+            libvulkan-dev libasound2-dev libpulse-dev cmake libclang-dev pkg-config
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2.9.2
+      - run: cargo xtask check
+
   build-windows:
     name: Build Windows x64
     if: inputs.artifact_run_id == ''
@@ -115,8 +145,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build-windows, build-linux]
-    if: always() && (inputs.artifact_run_id != '' || (needs.build-windows.result == 'success' && needs.build-linux.result == 'success'))
+    needs: [verify, build-windows, build-linux]
+    if: always() && (inputs.artifact_run_id != '' || (needs.verify.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux.result == 'success'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -153,27 +183,17 @@ jobs:
 
       - name: Create or update GitHub Release
         run: |
-          NOTES="## MashCord ${TAG} — Login natif, fix icônes/avatars CDN & perf
-
-          ### Nouveautés & correctifs principaux
-          - **Connexion native & QR code** : authentification directe e-mail/mot de passe, 2FA (TOTP, SMS, codes de secours), captcha et connexion par QR code (Remote Auth) sans blocage sur la webview, avec alignement d'empreinte TLS/HTTP2 Chromium (\`wreq\`/\`btls\`) et transfert sécurisé de session.
-          - **Fix icônes & avatars CDN** : client HTTP média dédié avec en-têtes Discord et cooldowns \`Retry-After\` / backoff exponentiel bornés par hôte, conservation de l'atlas d'icônes lors des réinitialisations de session, et redimensionnement area-average prémultiplié sans franges sombres.
-          - **Performance, stabilité & i18n** : télémétrie adaptateur GPU (\`backend\`, \`device_type\`, \`software\`), correctifs protocole Discord (réactions, \`read_state\`, \`READY\`, permissions) et parité complète des traductions (\`en-US\`, \`fr\`, \`ko\` — 3 564 clés).
-
-          ### Fichiers inclus
-          - \`mashcord-${TAG}-Windows-X64-Setup.exe\` / \`MashCord-Setup.exe\` : installateur Windows x64 (NSIS)
-          - \`mashcord-${TAG}-Windows-X64.zip\` / \`mashcord-windows-x64.zip\` : archive auto-updater & portable Windows x64 (chemins POSIX \`/\`)
-          - \`mashcord.exe\` : exécutable autonome Windows x64
-          - \`mashcord-${TAG}-Linux-X64.tar.gz\` : archive portable Linux x64
-          - \`SHA256SUMS.txt\` : empreintes SHA-256 vérifiées par l'auto-updater"
-
+          # Handwritten notes when the tag has some, otherwise GitHub's generated ones.
+          notes=(--generate-notes)
+          path="repos/${GH_REPO}/contents/.github/release/notes/${TAG}.md?ref=${TAG}"
+          if gh api -H 'Accept: application/vnd.github.raw' "$path" > notes.md 2>/dev/null; then
+            notes=(--notes-file notes.md)
+          fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-assets/* --clobber
-            gh release edit "${TAG}" --draft=false --title "MashCord ${TAG} — Login natif, fix icônes/avatars CDN & perf" --notes "${NOTES}" --latest
+            if [ "${notes[0]}" = --generate-notes ]; then notes=(); fi
+            gh release edit "${TAG}" --draft=false --title "MashCord ${TAG}" "${notes[@]}" --latest
           else
             gh release create "${TAG}" release-assets/* \
-              --draft=false \
-              --title "MashCord ${TAG} — Login natif, fix icônes/avatars CDN & perf" \
-              --notes "${NOTES}" \
-              --latest
+              --draft=false --verify-tag --title "MashCord ${TAG}" "${notes[@]}" --latest
           fi
