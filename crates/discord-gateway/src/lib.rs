@@ -2884,7 +2884,7 @@ async fn run_session(
 									"MESSAGE_DELETE_BULK" => { let d: BulkDeleted = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?; if d.ids.len() > 100 { return Err(Failure::Capacity); } emit(Event::DeleteBulk { channel:d.channel_id, ids: d.ids })?; }
 									// Only the auth-session hash changed; revocation arrives as HTTP 401 or close 4004.
 									"AUTH_SESSION_CHANGE" => {}
-									"CHANNEL_DELETE" => { let c: ChannelDto = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?; inbox.forget(c.id); calls.invalidate(c.id); emit(Event::Unavailable(c.id))?; }
+									"CHANNEL_DELETE" => { let c: ChannelDto = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?; inbox.forget(c.id); let in_call=calls.in_channel(c.id); calls.invalidate(c.id); if in_call {emit(Event::Voice(client_core::voice::Event::Deleted{channel:c.id}))?;} emit(Event::Unavailable(c.id))?; }
 									"CHANNEL_CREATE" => {
 										let permissions=owner_id.map(|owner|channel_events::permission_metadata(packet.d.get().as_bytes(),owner)).transpose()?.flatten();
 										let (event, request, spam)=channel_events::create(packet.d.get().as_bytes(),&mut inbox)?;
@@ -2893,7 +2893,7 @@ async fn run_session(
 												channel_events::admit_call(c,&known_guilds,&mut calls);
 												if c.guild.is_none() && matches!(c.kind,1|3) { for user in &c.recipients { shared_presence.add_recipient(user.id); } }
 											}
-											Event::Unavailable(id) => calls.invalidate(*id),
+											Event::Unavailable(id) => calls.hide(*id),
 											_=>{}
 										}
 										emit(event)?;
@@ -2909,7 +2909,7 @@ async fn run_session(
 										let permissions=owner_id.map(|owner|channel_events::permission_metadata(packet.d.get().as_bytes(),owner)).transpose()?.flatten();
 										let update=channel_events::update(packet.d.get().as_bytes(),&mut inbox)?;
 										if let Some(channel)=update.restored {channel_events::admit_call(&channel,&known_guilds,&mut calls);emit(Event::ChannelRestored(channel))?;}
-										if let Event::Unavailable(id)=&update.event {calls.invalidate(*id);}
+										if let Event::Unavailable(id)=&update.event {calls.hide(*id);}
 										if let Event::ChannelChanged(patch)=&update.event && let model::Patch::Value(kind)=patch.kind && !matches!(kind,1..=3) {calls.invalidate(patch.id);}
 										emit(update.event)?;
 										if let Some((channel, pending)) = update.message_request {
@@ -2997,7 +2997,7 @@ async fn run_session(
 											let event=if matches!(channel.kind,10..=12) && channel.parent_id.is_some_and(|id|hidden.contains(&id)) {Event::Unavailable(channel.id)} else {channel_events::created(channel)};
 											match &event {
 												Event::ChannelCreated(channel)=>channel_events::admit_call(channel,&known_guilds,&mut calls),
-												Event::Unavailable(id)=>calls.invalidate(*id),
+												Event::Unavailable(id)=>calls.hide(*id),
 												_=>{}
 											}
 											emit(event)?;
@@ -3038,7 +3038,7 @@ async fn run_session(
 										let guild: GuildDto = decode(packet.d.get().as_bytes()).map_err(|_| Failure::Protocol)?;
 										known_guilds.remove(&guild.id);
 										let removed: Vec<_> = calls.allowed.iter().filter_map(|(channel, id)| (*id == Some(guild.id)).then_some(*channel)).collect();
-										for channel in removed { calls.invalidate(channel); emit(Event::Unavailable(channel))?; }
+										for channel in removed { let in_call=calls.in_channel(channel); calls.invalidate(channel); if in_call {emit(Event::Voice(client_core::voice::Event::Deleted{channel}))?;} emit(Event::Unavailable(channel))?; }
 										emit(Event::GuildStickers { guild: guild.id, stickers: Vec::new() })?;
 										emit(Event::GuildEmojis { guild: guild.id, emojis: Vec::new() })?;
 										emit(Event::StageEventsLive(model::stage_events::LiveEvent::StageInstancesSnapshot { guild_id: guild.id, instances: Vec::new() }))?;

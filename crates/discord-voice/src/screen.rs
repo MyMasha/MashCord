@@ -76,6 +76,25 @@ pub struct Video {
 	/// Interleaved 48 kHz stereo system audio, present only when the share requested it.
 	pub audio: Option<tokio::sync::mpsc::Receiver<AudioChunk>>,
 	pub audio_epoch: Arc<AtomicU64>,
+	/// Another capture that takes over this running stream; see [`Video::replaceable`].
+	pub replacement: Option<tokio::sync::mpsc::Receiver<Video>>,
+}
+impl Video {
+	/// Lets a later capture (another source, size or frame rate) take over the same stream,
+	/// so viewers stay connected. Send the new one before stopping the old worker.
+	pub fn replaceable(mut self) -> (Self, tokio::sync::mpsc::Sender<Video>) {
+		let (send, receive) = tokio::sync::mpsc::channel(1);
+		self.replacement = Some(receive);
+		(self, send)
+	}
+}
+
+/// 90 kHz RTP time on one clock for every capture of this process: a stream whose capture was
+/// replaced must not go back in time.
+pub(crate) fn rtp_timestamp() -> u32 {
+	static ORIGIN: std::sync::LazyLock<std::time::Instant> =
+		std::sync::LazyLock::new(std::time::Instant::now);
+	(ORIGIN.elapsed().as_micros() * 90 / 1000) as u32
 }
 
 /// Whether this platform can capture system audio with the screen.
@@ -240,6 +259,7 @@ impl Worker {
 				bitrate,
 				audio,
 				audio_epoch,
+				replacement: None,
 			},
 		))
 	}
@@ -306,7 +326,6 @@ fn encode_loop(
 	if stop.load(Ordering::Acquire) || send.is_closed() {
 		return Ok(());
 	}
-	let origin = Instant::now();
 	let (frame_send, frames) = mpsc::sync_channel::<capture::CapturedFrame>(1);
 	let capture_stop = Arc::new(AtomicBool::new(false));
 	let mut native = capture::Capture::start(
@@ -511,7 +530,7 @@ fn encode_loop(
 		}
 		let frame = EncodedFrame {
 			data,
-			timestamp: (origin.elapsed().as_micros() * 90 / 1000) as u32,
+			timestamp: rtp_timestamp(),
 			keyframe: is_keyframe,
 		};
 		let dropped = u64::from(send.try_send(frame).is_err());
@@ -589,7 +608,6 @@ fn encode_loop(
 	if stop.load(Ordering::Acquire) || send.is_closed() {
 		return Ok(());
 	}
-	let origin = Instant::now();
 	let (raw_send, raw) = mpsc::sync_channel(1);
 	let capture_stop = Arc::new(AtomicBool::new(false));
 	// The worker's stop also reaches a pending macOS picker, so call teardown closes it now.
@@ -740,7 +758,7 @@ fn encode_loop(
 		}
 		let frame = EncodedFrame {
 			data,
-			timestamp: (origin.elapsed().as_micros() * 90 / 1000) as u32,
+			timestamp: rtp_timestamp(),
 			keyframe: is_keyframe,
 		};
 		if send.try_send(frame).is_err() {
@@ -779,9 +797,19 @@ struct ScreenEncoder {
 	hardware: Option<crate::video_encode::hardware::Encoder>,
 	#[cfg(target_os = "windows")]
 	gpu_ctx: Option<capture::GpuCaptureContext>,
+	/// When to try the zero-copy encoder again after it failed, and how long to wait then.
+	#[cfg(target_os = "windows")]
+	gpu_retry: (Instant, Duration),
 	settings: Settings,
 	bitrate: u32,
 }
+
+/// First wait before the zero-copy encoder is tried again. A game can starve the GPU for a
+/// moment; staying on the CPU for the rest of the share would cost far more.
+#[cfg(target_os = "windows")]
+const GPU_RETRY: Duration = Duration::from_secs(5);
+#[cfg(target_os = "windows")]
+const MAX_GPU_RETRY: Duration = Duration::from_secs(120);
 
 #[cfg(not(target_os = "linux"))]
 impl ScreenEncoder {
@@ -800,7 +828,8 @@ impl ScreenEncoder {
 			config,
 			crate::video_encode::SourceFormat::Bgra,
 		)
-		.ok();
+		.ok()
+		.filter(|_| crate::options::hardware_video());
 		let software = if hardware.is_none() {
 			Some(encoder(settings, bitrate)?)
 		} else {
@@ -832,6 +861,7 @@ impl ScreenEncoder {
 			profile: crate::video_encode::Profile::Main,
 		};
 		let hardware = match &gpu_ctx {
+			_ if !crate::options::hardware_video() => None,
 			Some(ctx) => crate::video_encode::hardware::Encoder::new_with_d3d11(
 				config,
 				ctx.device.clone(),
@@ -853,6 +883,7 @@ impl ScreenEncoder {
 			converter: convert::Converter::default(),
 			hardware,
 			gpu_ctx,
+			gpu_retry: (Instant::now() + GPU_RETRY, GPU_RETRY),
 			settings,
 			bitrate,
 		})
@@ -904,7 +935,9 @@ impl ScreenEncoder {
 			#[cfg(target_os = "windows")]
 			{
 				let gpu_ctx = self.gpu_ctx.clone();
+				let gpu_retry = self.gpu_retry;
 				*self = Self::new_windows(self.settings, bitrate, gpu_ctx)?;
+				self.gpu_retry = gpu_retry;
 			}
 			#[cfg(not(target_os = "windows"))]
 			{
@@ -912,6 +945,44 @@ impl ScreenEncoder {
 			}
 		}
 		Ok(true)
+	}
+
+	/// Returns to the zero-copy encoder after a failure sent this share to the CPU.
+	#[cfg(target_os = "windows")]
+	fn restore_gpu(&mut self) -> bool {
+		if self.hardware.as_ref().is_some_and(|hw| hw.is_d3d11())
+			|| Instant::now() < self.gpu_retry.0
+			|| !crate::options::hardware_video()
+		{
+			return false;
+		}
+		let wait = (self.gpu_retry.1 * 2).min(MAX_GPU_RETRY);
+		self.gpu_retry = (Instant::now() + wait, wait);
+		let Some(ctx) = &self.gpu_ctx else {
+			return false;
+		};
+		let config = crate::video_encode::Config {
+			width: self.settings.width,
+			height: self.settings.height,
+			fps: self.settings.fps,
+			bit_rate: self.bitrate,
+			max_bytes: MAX_ENCODED_BYTES,
+			profile: crate::video_encode::Profile::Main,
+		};
+		let Ok(encoder) = crate::video_encode::hardware::Encoder::new_with_d3d11(
+			config,
+			ctx.device.clone(),
+			ctx.manager.clone(),
+		) else {
+			return false;
+		};
+		if !encoder.is_d3d11() {
+			return false;
+		}
+		self.hardware = Some(encoder);
+		self.software = None;
+		self.diagnostics.set(Some(true));
+		true
 	}
 
 	/// Tier-1 zero-copy GPU encode (`ID3D11VideoProcessor` BGRA->NV12 -> HW MFT), falling back
@@ -925,6 +996,10 @@ impl ScreenEncoder {
 		force_keyframe: bool,
 	) -> Result<(Vec<u8>, bool), &'static str> {
 		let mut fallback_force = force_keyframe;
+		if self.restore_gpu() {
+			fallback_force = true;
+		}
+		let force_keyframe = fallback_force;
 		if let Some(hardware) = self.hardware.as_mut()
 			&& hardware.is_d3d11()
 		{
@@ -940,6 +1015,7 @@ impl ScreenEncoder {
 			// starting from an IDR so viewers resynchronize immediately.
 			self.hardware = None;
 			self.diagnostics.set(None);
+			self.gpu_retry.0 = Instant::now() + self.gpu_retry.1;
 			let config = crate::video_encode::Config {
 				width: self.settings.width,
 				height: self.settings.height,

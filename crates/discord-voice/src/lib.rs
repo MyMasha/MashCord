@@ -1,5 +1,6 @@
 //! Discord DM and guild voice media. No bot manager, relay, recording, or key persistence.
 mod activity;
+pub mod attenuation;
 pub mod audio;
 pub mod camera;
 mod capture;
@@ -7,6 +8,7 @@ mod crypto;
 mod diagnostics;
 mod jitter;
 mod mixer;
+mod options;
 mod presentation;
 pub mod screen;
 mod stream_audio_receive;
@@ -26,8 +28,11 @@ mod video_feedback;
 mod video_playout;
 mod video_receive;
 pub use crypto::Identity;
+pub use options::{set_hardware_video, set_voice_priority};
 pub use teardown::wait_for_media_threads;
-pub use transport::{DISCONNECTED_BY_DISCORD, run, run_stream, run_with_identity, watch_stream};
+pub use transport::{
+	DISCONNECTED_BY_DISCORD, SESSION_CLOSED, run, run_stream, run_with_identity, watch_stream,
+};
 pub use video_receive::{RemoteFrame, VideoSink};
 pub mod camera_video;
 
@@ -37,6 +42,8 @@ pub type Frame = [f32; 960];
 #[derive(Clone, Copy)]
 pub struct Controls {
 	pub muted: bool,
+	/// Microphone bitrate in bits per second, applied to a running call.
+	pub voice_bitrate: u32,
 	/// Local indicator threshold; independent of received participants.
 	pub activity_threshold_db: i16,
 	/// Zero means off; a new value invalidates frames from the previous camera instance.
@@ -52,6 +59,7 @@ impl Default for Controls {
 	fn default() -> Self {
 		Self {
 			muted: false,
+			voice_bitrate: 96_000,
 			activity_threshold_db: -45,
 			camera: 0,
 			camera_rate: model::voice_settings::CameraFrameRate::default(),

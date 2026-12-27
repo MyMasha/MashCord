@@ -4,7 +4,10 @@ use client_core::{
 	screen::{self, Settings},
 	voice,
 };
-use discord_voice::{Identity, Status, screen::Worker};
+use discord_voice::{
+	Identity, Status,
+	screen::{Video, Worker},
+};
 use eframe::egui;
 use model::Id;
 use std::{
@@ -19,6 +22,17 @@ const SIGNAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Slightly above the gateway's 10 s stream-departure deadline so an unacknowledged
 /// StopStream unblocks sharing instead of locking the call permanently.
 const STOP_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Waits before reconnecting a stream whose own connection failed. The call may be fine: the
+/// stream uses another server, which a network change can cut on its own.
+const RETRY_DELAYS: [Duration; 4] = [
+	Duration::from_millis(500),
+	Duration::from_secs(2),
+	Duration::from_secs(5),
+	Duration::from_secs(10),
+];
+/// A share this old earned its full set of retries back.
+const STABLE_SHARE: Duration = Duration::from_secs(60);
 
 fn voice_diagnostics_enabled() -> bool {
 	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -62,6 +76,9 @@ struct Pending {
 	rtc: Option<(Id, Id)>,
 	server: Option<(voice::Secret, String)>,
 	started: Instant,
+	/// Reconnections already used, and when the next one may start.
+	retries: usize,
+	not_before: Option<Instant>,
 }
 #[derive(Clone, Copy)]
 enum Notice {
@@ -76,9 +93,56 @@ struct Live {
 	session: Zeroizing<String>,
 	identity: Arc<Identity>,
 	rtc: (Id, Id),
+	server: (voice::Secret, String),
+	started: Instant,
+	retries: usize,
 	worker: Worker,
+	/// Hands another capture to the running stream.
+	replace: tokio::sync::mpsc::Sender<Video>,
+	/// A requested change; the current picture stays until the new one exists.
+	next: Option<Change>,
 	task: JoinHandle<()>,
 	events: watch::Receiver<Option<Notice>>,
+}
+struct Change {
+	settings: Settings,
+	worker: Worker,
+	video: Video,
+}
+impl Live {
+	/// What to share after a reconnection: a change that was still starting included.
+	fn wanted(&self) -> Settings {
+		self.next
+			.as_ref()
+			.map_or(self.settings, |next| next.settings)
+	}
+	fn shutdown(self) -> mpsc::Receiver<Result<(), Cow<'static, str>>> {
+		self.task.abort();
+		if let Some(next) = self.next {
+			drop(next.worker.shutdown());
+		}
+		self.worker.shutdown()
+	}
+	/// Stops the capture and prepares the same stream again on `server`.
+	fn redial(
+		mut self,
+		server: Option<(voice::Secret, String)>,
+	) -> (Pending, mpsc::Receiver<Result<(), Cow<'static, str>>>) {
+		let pending = Pending {
+			context: self.context,
+			settings: self.wanted(),
+			user: self.user,
+			peer: self.peer,
+			session: std::mem::take(&mut self.session),
+			identity: self.identity.clone(),
+			rtc: Some(self.rtc),
+			server,
+			started: Instant::now(),
+			retries: self.retries,
+			not_before: None,
+		};
+		(pending, self.shutdown())
+	}
 }
 struct Closing {
 	context: Context,
@@ -120,11 +184,108 @@ impl Screen {
 		self.status = "Screen sharing stopped".into();
 	}
 
+	/// What is being shared, so a rejoined call can start the same share again.
+	pub fn shared(&self) -> Option<Settings> {
+		self.pending
+			.as_ref()
+			.map(|pending| pending.settings)
+			.or_else(|| self.live.as_ref().map(Live::wanted))
+	}
+	/// Whether a share is running, starting or still closing.
+	pub fn active(&self) -> bool {
+		self.context().is_some() || self.retiring.is_some()
+	}
+
 	fn retire_live(&mut self) {
 		if let Some(live) = self.live.take() {
-			live.task.abort();
-			self.retiring = Some(live.worker.shutdown());
+			self.retiring = Some(live.shutdown());
 		}
+	}
+
+	/// Prepares another source, size or frame rate for the running share.
+	fn change(&mut self, settings: Settings, ctx: &egui::Context) -> Result<(), &'static str> {
+		if !settings.valid() {
+			return Err("Screen sharing is unavailable for these settings or this platform");
+		}
+		if let Some(pending) = &mut self.pending {
+			pending.settings = settings;
+			return Ok(());
+		}
+		let live = self
+			.live
+			.as_mut()
+			.ok_or("Previous screen share is still closing")?;
+		if let Some(next) = live.next.take() {
+			drop(next.worker.shutdown());
+		}
+		let wake = ctx.clone();
+		let (worker, video) = Worker::start(settings, move || wake.request_repaint())?;
+		live.next = Some(Change {
+			settings,
+			worker,
+			video,
+		});
+		self.status = "Changing what you share…".into();
+		Ok(())
+	}
+
+	/// Swaps in a requested change once it has a picture. `Err` leaves the old share running.
+	fn finish_change(&mut self) -> Option<Result<(), Cow<'static, str>>> {
+		let live = self.live.as_mut()?;
+		let next = live.next.as_ref()?;
+		if let Some(result) = next.worker.result() {
+			live.next = None;
+			return Some(Err(result
+				.err()
+				.unwrap_or(Cow::Borrowed("Screen capture stopped"))));
+		}
+		if !next.worker.captured() {
+			return None;
+		}
+		let next = live.next.take()?;
+		if live.replace.try_send(next.video).is_err() {
+			drop(next.worker.shutdown());
+			return Some(Err(
+				"The screen share is still reconnecting; try again".into()
+			));
+		}
+		let old = std::mem::replace(&mut live.worker, next.worker);
+		live.settings = next.settings;
+		drop(old.shutdown());
+		self.status = "Sharing your screen".into();
+		Some(Ok(()))
+	}
+
+	/// Reconnects a stream whose connection failed; `false` when it should end instead.
+	fn retry(&mut self, error: &str) -> bool {
+		if error == discord_voice::DISCONNECTED_BY_DISCORD || error == discord_voice::SESSION_CLOSED
+		{
+			return false;
+		}
+		let Some(live) = &mut self.live else {
+			return false;
+		};
+		if live.started.elapsed() >= STABLE_SHARE {
+			live.retries = 0;
+		}
+		let Some(delay) = RETRY_DELAYS.get(live.retries) else {
+			return false;
+		};
+		let Ok(token) = voice::Secret::new(live.server.0.expose().to_owned()) else {
+			return false;
+		};
+		let server = Some((token, live.server.1.clone()));
+		let Some(live) = self.live.take() else {
+			return false;
+		};
+		note("share_reconnecting", error);
+		let (mut pending, retiring) = live.redial(server);
+		pending.retries += 1;
+		pending.not_before = Some(Instant::now() + *delay);
+		self.pending = Some(pending);
+		self.retiring = Some(retiring);
+		self.status = "Reconnecting screen share…".into();
+		true
 	}
 
 	fn context(&self) -> Option<Context> {
@@ -218,39 +379,19 @@ impl Screen {
 						.take()
 						.filter(|endpoint| !endpoint.trim().is_empty());
 					let next_token = token.take();
-					live.task.abort();
-					self.retiring = Some(live.worker.shutdown());
-					let Some(next_endpoint) = next_endpoint else {
+					let server = match (next_token, next_endpoint) {
 						// Discord is reallocating the stream server; wait for the replacement endpoint.
-						self.pending = Some(Pending {
-							context: live.context,
-							settings: live.settings,
-							user: live.user,
-							peer: live.peer,
-							session: live.session,
-							identity: live.identity,
-							rtc: Some(live.rtc),
-							server: None,
-							started: Instant::now(),
-						});
-						self.status = "Reconnecting screen share…".into();
-						return;
+						(_, None) => None,
+						(None, Some(_)) => {
+							self.live = Some(live);
+							self.fail("Discord omitted the screen-share token");
+							return;
+						}
+						(Some(token), Some(endpoint)) => Some((token, endpoint)),
 					};
-					let Some(next_token) = next_token else {
-						self.fail("Discord omitted the screen-share token");
-						return;
-					};
-					self.pending = Some(Pending {
-						context: live.context,
-						settings: live.settings,
-						user: live.user,
-						peer: live.peer,
-						session: live.session,
-						identity: live.identity,
-						rtc: Some(live.rtc),
-						server: Some((next_token, next_endpoint)),
-						started: Instant::now(),
-					});
+					let (pending, retiring) = live.redial(server);
+					self.pending = Some(pending);
+					self.retiring = Some(retiring);
 					self.status = "Reconnecting screen share…".into();
 					return;
 				}
@@ -478,6 +619,8 @@ impl Screen {
 							rtc: None,
 							server: None,
 							started: Instant::now(),
+							retries: 0,
+							not_before: None,
 						});
 						self.status = "Requesting screen-share connection…".into();
 						self.command = Some(Command::Voice(voice::Command::StartStream {
@@ -488,6 +631,22 @@ impl Screen {
 					} else {
 						self.status = "Screen sharing requires the current connected call".into();
 						self.toast = Some((ui::design::Level::Error, self.status.clone()));
+					}
+				}
+				ui::screen::Request::Change(settings) => {
+					let current = self
+						.context()
+						.map(|context| (context.generation, context.channel, context.request));
+					let result = if current.is_some() && current == ui.screen.context {
+						self.change(settings, ctx)
+					} else {
+						Err("Screen sharing requires the current connected call")
+					};
+					if let Err(error) = result {
+						ui.screen.change_failed();
+						self.toast = Some((ui::design::Level::Error, error.into()));
+					} else if self.pending.is_some() {
+						ui.screen.change_applied();
 					}
 				}
 				ui::screen::Request::Stop => {
@@ -511,25 +670,41 @@ impl Screen {
 		}
 		if let Some(pending) = &self.pending {
 			ctx.request_repaint_after(SIGNAL_TIMEOUT.saturating_sub(pending.started.elapsed()));
+			if let Some(at) = pending.not_before {
+				ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+			}
 		}
 
 		if self.retiring.is_some() && self.pending.is_some() {
 			ctx.request_repaint_after(Duration::from_millis(50));
 		}
 		if self.retiring.is_none()
-			&& self
-				.pending
-				.as_ref()
-				.is_some_and(|pending| pending.rtc.is_some() && pending.server.is_some())
-		{
+			&& self.pending.as_ref().is_some_and(|pending| {
+				pending.rtc.is_some()
+					&& pending.server.is_some()
+					&& pending.not_before.is_none_or(|at| Instant::now() >= at)
+			}) {
 			self.finish_start(runtime, ctx);
 		}
 
+		match self.finish_change() {
+			Some(Ok(())) => ui.screen.change_applied(),
+			Some(Err(error)) => {
+				ui.screen.change_failed();
+				self.status = "Sharing your screen".into();
+				self.toast = Some((ui::design::Level::Error, error));
+			}
+			None => {}
+		}
 		let mut failure: Option<Cow<'static, str>> = None;
+		let mut lost = None;
 		if let Some(live) = &mut self.live {
 			match *live.events.borrow_and_update() {
 				Some(Notice::Status(status)) => self.status = status.into(),
-				Some(Notice::Failed(error)) => failure = Some(error.into()),
+				Some(Notice::Failed(error)) => {
+					failure = Some(error.into());
+					lost = Some(error);
+				}
 				None => {}
 			}
 			if failure.is_none() {
@@ -543,7 +718,9 @@ impl Screen {
 				failure = Some("Screen-share connection ended".into());
 			}
 		}
-		if let Some(error) = failure {
+		if let Some(error) = failure
+			&& !lost.is_some_and(|error| self.retry(error))
+		{
 			self.fail(error);
 		}
 		ui.screen.sharing = self
@@ -646,6 +823,12 @@ impl Screen {
 		mut pending: Pending,
 		ctx: &egui::Context,
 	) -> Result<(), &'static str> {
+		let retained = pending.server.as_ref().ok_or("Missing screen server")?;
+		let retained = (
+			voice::Secret::new(retained.0.expose().to_owned())
+				.map_err(|_| "Invalid screen server token")?,
+			retained.1.clone(),
+		);
 		let (rtc_server, rtc_channel) = pending.rtc.take().ok_or("Missing screen RTC identity")?;
 		let (token, endpoint) = pending.server.take().ok_or("Missing screen server")?;
 		let session = voice::Secret::new(pending.session.to_string())
@@ -662,6 +845,7 @@ impl Screen {
 		};
 		let wake = ctx.clone();
 		let (worker, video) = Worker::start(pending.settings, move || wake.request_repaint())?;
+		let (video, replace) = video.replaceable();
 		let (send, events) = watch::channel(None);
 		let wake = ctx.clone();
 		let identity = pending.identity.clone();
@@ -704,7 +888,12 @@ impl Screen {
 			session: pending.session,
 			identity: pending.identity,
 			rtc: (rtc_server, rtc_channel),
+			server: retained,
+			started: Instant::now(),
+			retries: pending.retries,
 			worker,
+			replace,
+			next: None,
 			task,
 			events,
 		});
@@ -782,7 +971,38 @@ mod tests {
 				"voice.discord.media:443".into(),
 			)),
 			started: Instant::now(),
+			retries: 0,
+			not_before: None,
 		}
+	}
+
+	#[test]
+	fn a_share_waiting_for_its_server_takes_a_requested_change() {
+		let settings = |height| Settings {
+			source: screen::SourceId::Display(1),
+			width: 1280,
+			height,
+			fps: 30,
+			cursor: true,
+			audio: false,
+		};
+		let context = Context {
+			generation: 0,
+			channel: Id(20),
+			request: 7,
+			stream_request: 8,
+		};
+		let mut screen = Screen {
+			pending: Some(pending(context, settings(720))),
+			..Screen::default()
+		};
+		let ctx = egui::Context::default();
+		screen.change(settings(480), &ctx).unwrap();
+		assert_eq!(screen.shared().unwrap().height, 480);
+		assert!(screen.change(settings(1), &ctx).is_err());
+		assert_eq!(screen.shared().unwrap().height, 480);
+		// Without a running stream there is nothing to reconnect.
+		assert!(!screen.retry("Stream resume failed"));
 	}
 
 	#[test]

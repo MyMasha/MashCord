@@ -44,6 +44,22 @@ pub enum Resolution {
 	Preset { width: u32, height: u32 },
 }
 
+impl Resolution {
+	/// Saved form: the preset's height, or zero for the source's own size.
+	pub fn from_height(height: u16) -> Self {
+		PRESETS
+			.into_iter()
+			.find(|preset| preset.saved_height() == height)
+			.unwrap_or(Self::Source)
+	}
+	pub fn saved_height(self) -> u16 {
+		match self {
+			Self::Source => 0,
+			Self::Preset { height, .. } => height as u16,
+		}
+	}
+}
+
 pub const MAX_SHARE_WIDTH: u32 = 3840;
 pub const MAX_SHARE_HEIGHT: u32 = 2160;
 

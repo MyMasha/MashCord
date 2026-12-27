@@ -74,6 +74,8 @@ Les empreintes sont dans [`SHA256SUMS.txt`](https://github.com/MyMasha/MashCord/
 - 🎙️ **Appels Vocaux, Vidéo & Partage d'Écran 60 FPS**
   - Appels DM, groupes et salons vocaux serveurs avec codec Opus, chiffrement de bout en bout **DAVE v1**, annulation d'écho **Sonora AEC3** et réduction de bruit **RNNoise**.
   - Partage d'écran fluide jusqu'en 4K / 60 FPS avec décodage matériel DirectX / D3D11 / VideoToolbox / VA-API.
+  - Reconnexion automatique du vocal et du stream après un changement de réseau (VPN, Wi-Fi).
+  - Changement de fenêtre, d'écran, de résolution ou de FPS sans arrêter le stream.
 - 🪟 **Barre de Titre Native & Glissement Instantané**
   - Déplacement fluide de la fenêtre depuis le haut de l'écran dès l'écran de connexion initial, l'écran de restauration de session et la vue principale.
 

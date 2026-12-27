@@ -163,7 +163,6 @@ pub(super) fn run(
 			source_size.map_or(bound, |(width, height)| bound.fitted_to(width, height));
 		// Whether `source_size` came from the caps, so later changes are window resizes.
 		let mut measured = false;
-		let origin = Instant::now();
 		let mut metrics = crate::diagnostics::Metrics::new(crate::diagnostics::Scope::ScreenVideo);
 		let mut audio = None;
 		// Sticky: the label must keep saying so after the worker is gone.
@@ -454,7 +453,7 @@ pub(super) fn run(
 								let frame = EncodedFrame {
 									data,
 									keyframe: is_keyframe,
-									timestamp: (origin.elapsed().as_micros() * 90 / 1000) as u32,
+									timestamp: crate::screen::rtp_timestamp(),
 								};
 								if ready.load(Ordering::Acquire)
 									&& !stop.load(Ordering::Acquire)

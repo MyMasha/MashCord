@@ -321,6 +321,94 @@ fn transient_receive(error: &std::io::Error) -> bool {
 			| std::io::ErrorKind::Interrupted
 	) || (cfg!(windows) && error.raw_os_error() == Some(WSAEMSGSIZE))
 }
+/// This device now reaches the voice server through another network (a VPN, Wi-Fi or Ethernet
+/// change). Discord keeps sending media to the old address, so only a new transport helps.
+pub(crate) const NETWORK_CHANGED: &str = "The network changed; reconnecting the call";
+/// Longest wait for a signaling connection. A changed network drops packets silently.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// How soon an unanswered heartbeat is repeated, so a dead path is noticed within seconds.
+const HEARTBEAT_RETRY: Duration = Duration::from_secs(5);
+
+/// Watches which local address the system routes to the voice server.
+struct NetworkPath {
+	server: SocketAddr,
+	local: Option<IpAddr>,
+	changes: u8,
+	next: Instant,
+	/// This device's public address, as the voice server saw it.
+	external: Option<(IpAddr, u16)>,
+}
+impl NetworkPath {
+	fn new(server: SocketAddr) -> Self {
+		Self {
+			server,
+			local: routed_address(server),
+			changes: 0,
+			next: Instant::now() + Duration::from_secs(1),
+			external: None,
+		}
+	}
+	/// Checks once a second. Two consecutive differences count, so a route that flaps while
+	/// a VPN starts does not restart the call twice. Being offline is not a change yet.
+	fn changed(&mut self, now: Instant) -> bool {
+		if now < self.next {
+			return false;
+		}
+		self.next = now + Duration::from_secs(1);
+		self.observe(routed_address(self.server))
+	}
+	/// Whether the route differs right now; a dead signaling socket needs no second check.
+	fn rerouted(&self) -> bool {
+		routed_address(self.server).is_some_and(|now| self.local.is_some_and(|local| local != now))
+	}
+	fn observe(&mut self, address: Option<IpAddr>) -> bool {
+		let Some(address) = address else {
+			return false;
+		};
+		match self.local {
+			None => {
+				self.local = Some(address);
+				false
+			}
+			Some(local) if local == address => {
+				self.changes = 0;
+				false
+			}
+			Some(_) => {
+				self.changes = self.changes.saturating_add(1);
+				self.changes >= 2
+			}
+		}
+	}
+	/// Asks the voice server which address it sees. Only an answer that differs matters.
+	fn probe(&self, socket: &UdpSocket, ssrc: u32) {
+		let _ = socket.try_send(&discovery_request(ssrc));
+	}
+	/// Whether `packet` answers such a probe, and if so whether the address moved.
+	fn answer(&self, packet: &[u8], ssrc: u32) -> Option<bool> {
+		let address = discovery(packet, ssrc).ok()?;
+		Some(self.external.is_some_and(|known| known != address))
+	}
+}
+/// The local address the system would use for `server`. Connecting a datagram socket only
+/// selects a route; nothing is sent.
+fn routed_address(server: SocketAddr) -> Option<IpAddr> {
+	let any: SocketAddr = if server.is_ipv4() {
+		(std::net::Ipv4Addr::UNSPECIFIED, 0).into()
+	} else {
+		(std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+	};
+	let socket = std::net::UdpSocket::bind(any).ok()?;
+	socket.connect(server).ok()?;
+	let address = socket.local_addr().ok()?.ip();
+	(!address.is_unspecified()).then_some(address)
+}
+fn discovery_request(ssrc: u32) -> [u8; 74] {
+	let mut probe = [0; 74];
+	probe[..4].copy_from_slice(&[0, 1, 0, 70]);
+	probe[4..8].copy_from_slice(&ssrc.to_be_bytes());
+	probe
+}
 // Native voice UDP ping: signaling heartbeats alone do not maintain an idle
 // media path (notably a receive-only stream or a muted call).
 fn udp_keepalive(
@@ -332,6 +420,21 @@ fn udp_keepalive(
 	let mut packet = [0x13, 0x37, 0xca, 0xfe, 0, 0, 0, 0];
 	packet[4..].copy_from_slice(&sequence.to_le_bytes());
 	failures.send(socket, &packet, "Voice UDP keepalive failed")
+}
+/// Bits per second for the microphone. A mono voice gains nothing audible above 128 kb/s.
+fn clamp_voice_bitrate(bitrate: u32) -> i32 {
+	bitrate.clamp(32_000, 128_000) as i32
+}
+/// The loss percentage announced to the voice encoder. `reported` is of 256. Rises at once and
+/// falls slowly; a stray lost packet does not give up the full-band codec.
+fn announced_loss(current: u8, reported: u8) -> u8 {
+	let percent = (u16::from(reported) * 100 / 256).min(20) as u8;
+	if percent >= current {
+		if percent < 3 { 0 } else { percent }
+	} else {
+		let next = current - (current - percent).div_ceil(4);
+		if next < 3 { 0 } else { next }
+	}
 }
 fn number(data: &Value, key: &str) -> Result<u64, &'static str> {
 	data[key].as_u64().ok_or("Malformed voice signaling field")
@@ -655,7 +758,7 @@ async fn run_inner(
 		.max_write_buffer_size(MAX_SIGNAL * 2);
 	let mut ws = WsChannel::new(
 		timeout(
-			Duration::from_secs(15),
+			CONNECT_TIMEOUT,
 			client_core::fingerprint::websocket(&url, config),
 		)
 		.await
@@ -677,6 +780,7 @@ async fn run_inner(
 	// this grace does a sole member conclude nobody else is in the call.
 	let mut secured_at: Option<Instant> = None;
 	let mut udp: Option<UdpSocket> = None;
+	let mut path: Option<NetworkPath> = None;
 	let mut next_udp_ping = Instant::now();
 	let mut udp_ping_sequence = 0;
 	let mut udp_failures = UdpFailures::default();
@@ -701,6 +805,8 @@ async fn run_inner(
 	let mut seq_ack: i64 = -1;
 	let mut heartbeat_ms: Option<u64> = None;
 	let mut heartbeat_at = Instant::now();
+	// When the next heartbeat is due once the current one is acknowledged.
+	let mut heartbeat_due = Instant::now();
 	let mut awaiting_ack = None;
 	let mut heartbeat_nonce = 0u64;
 	let mut missed_acks = 0u8;
@@ -715,14 +821,19 @@ async fn run_inner(
 	let mut speaking = false;
 	let mut silence = 0u8;
 	let mut mic_starve_ticks = 0u8;
-	// Capture stays mono; send dual-mono stereo Opus at 96 kb/s constrained VBR with
-	// in-band FEC so every 20 ms datagram stays well under path MTU (~240 bytes vs 1,351
-	// bytes at 510 kb/s CBR) and recovers smoothly from transient UDP packet loss.
-	let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Voip)
+	// The microphone is mono, and so is the packet: spending bits on two equal channels only
+	// takes them from the voice. The full-band music-grade mode is kept as long as the network
+	// delivers; announcing loss (see `voice_loss`) makes Opus fall back to its speech codec,
+	// which survives lost packets but sounds clearly worse.
+	let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Audio)
 		.map_err(|_| "Opus encoder initialization failed")?;
+	let mut voice_bitrate = controls.borrow().voice_bitrate;
 	encoder
-		.set_bitrate(Bitrate::Bits(96_000))
+		.set_bitrate(Bitrate::Bits(clamp_voice_bitrate(voice_bitrate)))
 		.map_err(|_| "Opus bitrate configuration failed")?;
+	let mut voice_loss = 0u8;
+	// Declared before the socket is moved into it, and kept until the call ends.
+	let mut _priority = None;
 	encoder
 		.set_vbr(true)
 		.map_err(|_| "Opus VBR configuration failed")?;
@@ -734,14 +845,8 @@ async fn run_inner(
 		.set_lsb_depth(24)
 		.map_err(|_| "Opus LSB depth configuration failed")?;
 	encoder
-		.set_complexity(8)
+		.set_complexity(10)
 		.map_err(|_| "Opus complexity configuration failed")?;
-	encoder
-		.set_signal(opus2::Signal::Voice)
-		.map_err(|_| "Opus signal configuration failed")?;
-	encoder
-		.set_force_channels(Some(Channels::Stereo))
-		.map_err(|_| "Opus stereo configuration failed")?;
 	encoder
 		.set_max_bandwidth(opus2::Bandwidth::Fullband)
 		.map_err(|_| "Opus bandwidth configuration failed")?;
@@ -749,7 +854,7 @@ async fn run_inner(
 		.set_inband_fec(true)
 		.map_err(|_| "Opus FEC configuration failed")?;
 	encoder
-		.set_packet_loss_perc(10)
+		.set_packet_loss_perc(0)
 		.map_err(|_| "Opus packet-loss configuration failed")?;
 	encoder
 		.set_dtx(false)
@@ -762,8 +867,8 @@ async fn run_inner(
 	let mut wire_buf = Vec::with_capacity(MAX_PACKET);
 	let mut rtcp_buf = Vec::with_capacity(MAX_PACKET);
 	let mut encoded = [0u8; 1275];
-	let mut stereo = [0.0f32; 1_920];
-	let mut soft_clip = SoftClip::new(Channels::Stereo);
+	let mut pcm = [0.0f32; 960];
+	let mut soft_clip = SoftClip::new(Channels::Mono);
 	let mut tick = tokio::time::interval(Duration::from_millis(20));
 	tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 	let mut signal_window = Instant::now();
@@ -779,6 +884,10 @@ async fn run_inner(
 		if let Some(reason) = reconnect.take() {
 			if encryption.is_none() || resume_attempts >= MAX_RESUME_ATTEMPTS {
 				return Err(reason);
+			}
+			// A resumed session keeps the old media address, which a new network cannot use.
+			if path.as_ref().is_some_and(NetworkPath::rerouted) {
+				return Err(NETWORK_CHANGED);
 			}
 			restart_camera(
 				&mut video,
@@ -818,7 +927,7 @@ async fn run_inner(
 				.write_buffer_size(0)
 				.max_write_buffer_size(MAX_SIGNAL * 2);
 			let connect = timeout(
-				Duration::from_secs(15),
+				CONNECT_TIMEOUT,
 				client_core::fingerprint::websocket(&url, config),
 			);
 			tokio::pin!(connect);
@@ -886,6 +995,7 @@ async fn run_inner(
 				let now_std=now.into_std();
 				if deadline.is_some_and(|d|now>=d) {return Err(negotiation_timeout(heartbeat_ms.is_some(),udp.is_some(),encryption.is_some(),&dave,resuming));}
 				if discovering && now>=discovery_deadline {return Err("Discord voice UDP discovery timed out; check the network firewall");}
+				if path.as_mut().is_some_and(|path| path.changed(now)) {return Err(NETWORK_CHANGED);}
 				if !discovering && now>=next_udp_ping && let Some(socket)=&udp {
 					udp_keepalive(socket,&mut udp_failures,&mut udp_ping_sequence)?;
 					next_udp_ping=now+Duration::from_secs(5);
@@ -895,6 +1005,7 @@ async fn run_inner(
 					// silent intervals before resuming so transient Wi-Fi jitter survives.
 					if awaiting_ack.is_some() {
 						missed_acks+=1;
+						if !discovering && let (Some(path),Some(socket))=(&path,&udp) {path.probe(socket,ssrc);}
 						if missed_acks>=3 {reconnect=Some("Discord voice heartbeat was not acknowledged; rejoin the call");continue;}
 					}
 					heartbeat_nonce=heartbeat_nonce.wrapping_add(1);
@@ -903,7 +1014,7 @@ async fn run_inner(
 						reconnect=Some("Voice signaling write timed out; rejoin the call");
 						continue;
 					}
-					awaiting_ack=Some((heartbeat_nonce,sent_at));heartbeat_at=now+Duration::from_millis(interval);
+					awaiting_ack=Some((heartbeat_nonce,sent_at));heartbeat_at=now+Duration::from_millis(interval).min(HEARTBEAT_RETRY);heartbeat_due=now+Duration::from_millis(interval);
 				}
 				if secured_at.is_some_and(|at| now>=at+PEER_GRACE) && !discovering && !resuming && dave.should_wait_for_peer() {dave.enter_sole_member_waiting()?;}
 				let enabled=dave.ready && encryption.is_some() && !discovering && !resuming;
@@ -961,13 +1072,15 @@ async fn run_inner(
 					let crypto = encryption.as_mut().ok_or("Missing voice transport key")?;
 					if active {
 						let frame=latest.unwrap();
-						for (sample, pair) in frame.iter().zip(stereo.as_chunks_mut::<2>().0) {
-							let sample = if sample.is_finite() {sample.clamp(-1.0,1.0)} else {0.0};
-							pair[0] = sample;
-							pair[1] = sample;
+						for (sample, out) in frame.iter().zip(&mut pcm) {
+							*out = if sample.is_finite() {sample.clamp(-1.0,1.0)} else {0.0};
 						}
-						soft_clip.apply(&mut stereo);
-						let length=encoder.encode_float(&stereo,&mut encoded).map_err(|_|"Opus encoding failed")?;
+						soft_clip.apply(&mut pcm);
+						if control.voice_bitrate != voice_bitrate {
+							voice_bitrate = control.voice_bitrate;
+							let _ = encoder.set_bitrate(Bitrate::Bits(clamp_voice_bitrate(voice_bitrate)));
+						}
+						let length=encoder.encode_float(&pcm,&mut encoded).map_err(|_|"Opus encoding failed")?;
 						let data=dave.session.encrypt_opus(&encoded[..length]).map_err(|_|"DAVE audio encryption failed")?;
 						crypto.seal_into(&header, &data, &mut wire_buf)?;
 					} else {
@@ -1133,8 +1246,13 @@ async fn run_inner(
 					if length>MAX_PACKET {continue;}
 					if discovering {
 						let (address,port)=discovery(&packet[..length],ssrc)?;
+						if let Some(path)=&mut path {path.external=Some((address,port));}
 						ws.try_send_json(json!({"op":1,"d":{"protocol":"udp","data":{"address":address.to_string(),"port":port,"mode":MODE},"codecs":if video_capable{vec![json!({"name":"opus","type":"audio","priority":1000,"payload_type":120}),json!({"name":"H264","type":"video","priority":1000,"payload_type":101,"rtx_payload_type":102,"encode":camera.is_some(),"decode":remote_video.is_some()})]}else{vec![json!({"name":"opus","type":"audio","priority":1000,"payload_type":120})]}}}))?;
 						discovering=false;break;
+					}
+					if length==74 && let Some(moved)=path.as_ref().and_then(|path| path.answer(&packet[..length],ssrc)) {
+						if moved {return Err(NETWORK_CHANGED);}
+						continue;
 					}
 					let Some(crypto)=&encryption else{continue;};
 					let now=Instant::now();
@@ -1144,6 +1262,10 @@ async fn run_inner(
 					// so request one at most twice a second.
 					if crypto.open_rtcp_into(&packet[..length], &mut rtcp_buf) {
 						let _=receive_reports.sender_reports(&rtcp_buf,received_at);
+						if let Some(loss)=crate::crypto::Encryption::parse_feedback(&rtcp_buf,ssrc).and_then(|feedback| feedback.loss) {
+							let next=announced_loss(voice_loss,loss);
+							if next!=voice_loss {voice_loss=next;let _=encoder.set_packet_loss_perc(i32::from(next));}
+						}
 						if video.announced && let Some(feedback)=crate::crypto::Encryption::parse_feedback(&rtcp_buf,video.ssrc()) && (feedback.keyframe || !feedback.nacks.is_empty()) && now>=camera_keyframe_at {
 							crate::camera::request_keyframe();
 							camera_keyframe_at=now+Duration::from_millis(500);
@@ -1213,7 +1335,7 @@ async fn run_inner(
 								if data["t"].as_u64()==Some(sent_nonce) {
 									emit(Status::Latency(Some(sent_at.elapsed()))).map_err(|_|"Call interface closed")?;
 								}
-								awaiting_ack=None;missed_acks=0;
+								awaiting_ack=None;missed_acks=0;heartbeat_at=heartbeat_due;
 								// A healthy resumed socket renews the consecutive resume budget.
 								if !resuming {resume_attempts=0;}
 							},
@@ -1230,7 +1352,8 @@ async fn run_inner(
 								let socket=UdpSocket::bind(if address.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"}).await.map_err(|_|"Could not bind voice UDP socket")?;
 								configure_udp_socket(&socket);
 								socket.connect(SocketAddr::new(address,port)).await.map_err(|_|"Could not connect voice UDP socket")?;
-								let mut probe=[0;74];probe[..4].copy_from_slice(&[0,1,0,70]);probe[4..8].copy_from_slice(&ssrc.to_be_bytes());socket.send(&probe).await.map_err(|_|"Voice UDP discovery failed")?;
+								_priority=crate::options::Priority::apply(&socket);
+								path=Some(NetworkPath::new(SocketAddr::new(address,port)));socket.send(&discovery_request(ssrc)).await.map_err(|_|"Voice UDP discovery failed")?;
 								udp=Some(socket);discovering=true;discovery_deadline=Instant::now()+Duration::from_secs(8);
 								emit(Status::Discovering).map_err(|_|"Call interface closed")?;
 							},
@@ -1337,6 +1460,7 @@ async fn run_inner(
 							},
 							9=>{
 								if !resuming{return Err("Unexpected voice resumption");}
+								if let (Some(path),Some(socket))=(&path,&udp) {path.probe(socket,ssrc);}
 								if camera.is_some() && ws.try_send_json(video.announcement(ssrc,false,Default::default())).is_err() {
 									reconnect=Some("Voice signaling write timed out; rejoin the call");
 									continue;
@@ -1433,7 +1557,7 @@ async fn run_inner(
 					},
 					// Kicked, rate limited, or call terminated: Discord says not to reconnect.
 					Message::Close(Some(frame)) if matches!(u16::from(frame.code),4014|4021|4022)=>return Err(DISCONNECTED_BY_DISCORD),
-					Message::Close(_)=>return Err("Discord voice connection closed; rejoin the call"),
+					Message::Close(_)=>return Err(SESSION_CLOSED),
 					Message::Pong(_)=>{},
 					_=>return Err("Unsupported voice websocket frame"),
 				}
@@ -1468,6 +1592,23 @@ struct StreamAudio {
 	last_tick: Instant,
 }
 impl StreamAudio {
+	/// The encoder for a capture that carries system audio.
+	fn open(video: Option<&crate::screen::Video>) -> Result<Option<Self>, &'static str> {
+		if video.is_none_or(|video| video.audio.is_none()) {
+			return Ok(None);
+		}
+		let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Audio)
+			.map_err(|_| "Stream audio encoder initialization failed")?;
+		encoder
+			.set_bitrate(Bitrate::Bits(160_000))
+			.map_err(|_| "Stream audio bitrate configuration failed")?;
+		Ok(Some(Self {
+			encoder,
+			pending: Vec::with_capacity(STREAM_AUDIO_PENDING),
+			speaking: false,
+			last_tick: Instant::now(),
+		}))
+	}
 	fn clear(&mut self) {
 		self.pending.clear();
 		self.speaking = false;
@@ -1520,6 +1661,8 @@ fn soundshare_announcement(audio: &mut Option<StreamAudio>, ssrc: u32) -> Option
 	Some(json!({"op":5,"d":{"speaking":2,"delay":0,"ssrc":ssrc}}))
 }
 
+/// The voice server closed the session for good; its credentials cannot be used again.
+pub const SESSION_CLOSED: &str = "Discord voice connection closed; rejoin the call";
 /// The voice server ended this device's session on purpose; rejoining automatically is wrong.
 pub const DISCONNECTED_BY_DISCORD: &str = "Discord disconnected this device from the call";
 
@@ -1930,22 +2073,7 @@ async fn run_stream_inner(
 	let mut watch = VideoWatch::new();
 	let mut receive_tick = Instant::now();
 	// Shared system audio: 20 ms stereo Opus frames on the stream's own audio SSRC.
-	let mut share_audio = match video.as_ref().and_then(|video| video.audio.as_ref()) {
-		Some(_) => {
-			let mut encoder = Encoder::new(48_000, Channels::Stereo, Application::Audio)
-				.map_err(|_| "Stream audio encoder initialization failed")?;
-			encoder
-				.set_bitrate(Bitrate::Bits(128_000))
-				.map_err(|_| "Stream audio bitrate configuration failed")?;
-			Some(StreamAudio {
-				encoder,
-				pending: Vec::with_capacity(STREAM_AUDIO_PENDING),
-				speaking: false,
-				last_tick: Instant::now(),
-			})
-		}
-		None => None,
-	};
+	let mut share_audio = StreamAudio::open(video.as_ref())?;
 	// Audio has its own RTP sequence space; the video SSRC keeps `sequence`.
 	let mut audio_encoded = [0u8; 1275];
 	getrandom::fill(&mut audio_encoded[..2]).map_err(|_| "Stream random initialization failed")?;
@@ -1959,9 +2087,11 @@ async fn run_stream_inner(
 		.checked_sub(1)
 		.filter(|id| *id != 0)
 		.ok_or("Unsupported Discord stream media-session identifier")?;
-	let _ready = video
+	let mut _ready = video
 		.as_ref()
 		.map(|video| StreamReady::new(video.ready.clone()));
+	let mut replacement = video.as_mut().and_then(|video| video.replacement.take());
+	let mut next_video: Option<crate::screen::Video> = None;
 	emit(Status::Connecting).map_err(|_| "Stream interface closed")?;
 	let config = WebSocketConfig::default()
 		.max_message_size(Some(MAX_SIGNAL))
@@ -1970,7 +2100,7 @@ async fn run_stream_inner(
 		.max_write_buffer_size(MAX_SIGNAL * 2);
 	let mut ws = WsChannel::new(
 		timeout(
-			Duration::from_secs(15),
+			CONNECT_TIMEOUT,
 			client_core::fingerprint::websocket(&url, config),
 		)
 		.await
@@ -1994,6 +2124,7 @@ async fn run_stream_inner(
 	let mut encryption: Option<Encryption> = None;
 	let mut secured_at: Option<Instant> = None;
 	let mut udp: Option<UdpSocket> = None;
+	let mut path: Option<NetworkPath> = None;
 	let mut next_udp_ping = Instant::now();
 	let mut udp_ping_sequence = 0;
 	let mut udp_failures = UdpFailures::default();
@@ -2019,6 +2150,8 @@ async fn run_stream_inner(
 	}
 	let mut heartbeat_ms = None;
 	let mut heartbeat_at = Instant::now();
+	// When the next heartbeat is due once the current one is acknowledged.
+	let mut heartbeat_due = Instant::now();
 	let mut heartbeat_nonce = 0u64;
 	let mut missed_acks = 0u8;
 	let mut awaiting_ack = None;
@@ -2045,6 +2178,9 @@ async fn run_stream_inner(
 			if encryption.is_none() || resume_attempts >= MAX_RESUME_ATTEMPTS {
 				return Err(reason);
 			}
+			if path.as_ref().is_some_and(NetworkPath::rerouted) {
+				return Err(NETWORK_CHANGED);
+			}
 			resume_attempts += 1;
 			resuming = true;
 			announced = false;
@@ -2068,7 +2204,7 @@ async fn run_stream_inner(
 				.write_buffer_size(0)
 				.max_write_buffer_size(MAX_SIGNAL * 2);
 			let replacement = match timeout(
-				Duration::from_secs(15),
+				CONNECT_TIMEOUT,
 				client_core::fingerprint::websocket(&url, config),
 			)
 			.await
@@ -2100,6 +2236,19 @@ async fn run_stream_inner(
 				reconnect = Some("Stream resume signaling failed");
 				continue;
 			}
+		}
+		// Another capture takes over: the transport, keys and viewers stay, and the next tick
+		// announces the new picture and starts it with a keyframe.
+		if let Some(next) = next_video.take() {
+			invalidate_stream(&mut video, &mut share_audio);
+			share_audio = StreamAudio::open(Some(&next))?;
+			rate.set_maximum(next.settings.bit_rate());
+			next.bitrate.store(rate.target, Ordering::Release);
+			metrics.video_set(Video::TargetBps, u64::from(rate.target));
+			_ready = Some(StreamReady::new(next.ready.clone()));
+			video = Some(next);
+			announced = false;
+			awaiting_keyframe = true;
 		}
 		// A transition must discard the rest of an access unit encrypted with the old
 		// epoch before any further packet is sent, including between paced batches.
@@ -2208,6 +2357,7 @@ async fn run_stream_inner(
 				history.expire(now);
 				if deadline.is_some_and(|at| now>=at) {return Err(negotiation_timeout(heartbeat_ms.is_some(),udp.is_some(),encryption.is_some(),&dave,resuming));}
 				if discovering && now>=discovery_deadline {return Err("Discord stream UDP discovery timed out");}
+				if path.as_mut().is_some_and(|path| path.changed(now)) {return Err(NETWORK_CHANGED);}
 				if !discovering && now>=next_udp_ping && let Some(socket)=&udp {
 					udp_keepalive(socket,&mut udp_failures,&mut udp_ping_sequence)?;
 					next_udp_ping=now+Duration::from_secs(5);
@@ -2215,6 +2365,7 @@ async fn run_stream_inner(
 				if let Some(interval)=heartbeat_ms && now>=heartbeat_at {
 					if awaiting_ack.is_some() {
 						missed_acks+=1;
+						if !discovering && let (Some(path),Some(socket))=(&path,&udp) {path.probe(socket,audio_ssrc);}
 						if missed_acks>=3 {
 							reconnect=Some("Discord stream heartbeat was not acknowledged");
 							continue;
@@ -2225,7 +2376,7 @@ async fn run_stream_inner(
 						reconnect=Some("Stream signaling write timed out");
 						continue;
 					}
-					awaiting_ack=Some(heartbeat_nonce); heartbeat_at=now+Duration::from_millis(interval);
+					awaiting_ack=Some(heartbeat_nonce); heartbeat_at=now+Duration::from_millis(interval).min(HEARTBEAT_RETRY);heartbeat_due=now+Duration::from_millis(interval);
 				}
 				if secured_at.is_some_and(|at| now>=at+PEER_GRACE) && !discovering && !resuming && dave.should_wait_for_peer() {dave.enter_sole_member_waiting()?;}
 				let waiting=dave.waiting && !dave.transitioning() && encryption.is_some() && !discovering && !resuming;
@@ -2407,8 +2558,17 @@ async fn run_stream_inner(
 				audio_timestamp=audio_timestamp.wrapping_add(960);
 				metrics.poll(false,0,stream_stalled,0);
 			},
+			next=async {match replacement.as_mut() {Some(next)=>next.recv().await,None=>std::future::pending().await}}, if replacement.is_some()=>{
+				match next {Some(next)=>next_video=Some(next),None=>replacement=None}
+				continue;
+			},
 			frame=async {match video.as_mut() {Some(video)=>video.frames.recv().await,None=>std::future::pending().await}}, if outgoing.is_empty()=>{
-				let Some(frame)=frame else {return Ok(());};
+				let Some(frame)=frame else {
+					// The old capture ends right after its replacement was sent.
+					next_video=replacement.as_mut().and_then(|next| next.try_recv().ok());
+					if next_video.is_some() {continue;}
+					return Ok(());
+				};
 				let secure=announced&&!resuming&&dave.ready&&dave.session.is_ready()&&!dave.transitioning()&&encryption.is_some()&&!discovering&&video.as_ref().is_some_and(|video|video.ready.load(Ordering::Acquire));
 				if !secure {awaiting_keyframe=true;invalidate_stream(&mut video, &mut share_audio);continue;}
 				if awaiting_keyframe && !frame.keyframe {continue;}
@@ -2460,9 +2620,14 @@ async fn run_stream_inner(
 					last_received_at = received_at;
 					if discovering {
 						let (address,port)=discovery(&packet[..length],audio_ssrc)?;
+						if let Some(path)=&mut path {path.external=Some((address,port));}
 						ws.try_send_json(json!({"op":1,"d":{"protocol":"udp","data":{"address":address.to_string(),"port":port,"mode":MODE},"codecs":stream_codecs(video.is_some(),decoder.is_some(),hevc,av1)}}))?;
 						discovering=false;
 						break;
+					}
+					if length==74 && let Some(moved)=path.as_ref().and_then(|path| path.answer(&packet[..length],audio_ssrc)) {
+						if moved {return Err(NETWORK_CHANGED);}
+						continue;
 					}
 					if length>MAX_PACKET {continue;}
 					let Some(crypto)=&encryption else {continue;};
@@ -2554,11 +2719,12 @@ async fn run_stream_inner(
 						match op {
 							8=>{let interval=data["heartbeat_interval"].as_f64().filter(|v|v.is_finite()&&*v>=100.&&*v<=120000.).ok_or("Invalid stream heartbeat")? as u64; heartbeat_ms=Some(interval.clamp(5000,15000));heartbeat_at=Instant::now();},
 							6=>if acknowledges(awaiting_ack,missed_acks,data["t"].as_u64()) {
-								awaiting_ack=None;missed_acks=0;
+								awaiting_ack=None;missed_acks=0;heartbeat_at=heartbeat_due;
 								if !resuming {resume_attempts=0;}
 							},
 							9=>{
 								if !resuming {return Err("Unexpected stream resumption");}
+								if let (Some(path),Some(socket))=(&path,&udp) {path.probe(socket,audio_ssrc);}
 								resuming=false;
 								announced=false;
 								awaiting_keyframe=true;
@@ -2579,7 +2745,7 @@ async fn run_stream_inner(
 								let socket=UdpSocket::bind(if address.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"}).await.map_err(|_|"Could not bind stream UDP socket")?;
 								configure_udp_socket(&socket);
 								socket.connect(SocketAddr::new(address,port)).await.map_err(|_|"Could not connect stream UDP socket")?;
-								let mut probe=[0;74];probe[..4].copy_from_slice(&[0,1,0,70]);probe[4..8].copy_from_slice(&audio_ssrc.to_be_bytes());socket.send(&probe).await.map_err(|_|"Stream UDP discovery failed")?;
+								path=Some(NetworkPath::new(SocketAddr::new(address,port)));socket.send(&discovery_request(audio_ssrc)).await.map_err(|_|"Stream UDP discovery failed")?;
 								udp=Some(socket);discovering=true;discovery_deadline=Instant::now()+Duration::from_secs(8);emit(Status::Discovering).map_err(|_|"Stream interface closed")?;
 							},
 							4=>{
@@ -2707,6 +2873,58 @@ mod tests {
 	use super::*;
 	use crate::video_receive::Receivers;
 	use opus2::Decoder;
+	#[test]
+	fn voice_uses_the_full_band_codec_until_loss_is_reported() {
+		assert_eq!(announced_loss(0, 0), 0);
+		assert_eq!(announced_loss(0, 5), 0);
+		assert_eq!(announced_loss(0, 26), 10);
+		assert_eq!(announced_loss(0, 255), 20);
+		let mut loss = 20;
+		for _ in 0..12 {
+			loss = announced_loss(loss, 0);
+		}
+		assert_eq!(loss, 0);
+		assert_eq!(clamp_voice_bitrate(0), 32_000);
+		assert_eq!(clamp_voice_bitrate(u32::MAX), 128_000);
+	}
+	#[test]
+	fn a_changed_route_is_reported_once_it_is_stable() {
+		let ip = |last| Some(IpAddr::from([192, 168, 1, last]));
+		let mut path = NetworkPath {
+			server: "127.0.0.1:9".parse().unwrap(),
+			local: ip(2),
+			changes: 0,
+			next: Instant::now(),
+			external: None,
+		};
+		assert!(!path.observe(ip(2)));
+		// Offline is an outage, not another network.
+		assert!(!path.observe(None));
+		// A route that flaps back is ignored; one that stays is a change.
+		assert!(!path.observe(ip(3)));
+		assert!(!path.observe(ip(2)));
+		assert!(!path.observe(ip(3)));
+		assert!(path.observe(ip(3)));
+	}
+	#[test]
+	fn a_discovery_answer_reports_only_a_moved_public_address() {
+		let mut path = NetworkPath::new("127.0.0.1:9".parse().unwrap());
+		assert!(path.local.is_some_and(|local| local.is_loopback()));
+		assert!(!path.rerouted());
+		let mut reply = [0u8; 74];
+		reply[..4].copy_from_slice(&[0, 2, 0, 70]);
+		reply[4..8].copy_from_slice(&7u32.to_be_bytes());
+		reply[8..15].copy_from_slice(b"1.2.3.4");
+		reply[72..].copy_from_slice(&5000u16.to_be_bytes());
+		let known = discovery(&reply, 7).unwrap();
+		// Before negotiation there is nothing to compare with.
+		assert_eq!(path.answer(&reply, 7), Some(false));
+		path.external = Some(known);
+		assert_eq!(path.answer(&reply, 7), Some(false));
+		path.external = Some(("5.6.7.8".parse().unwrap(), 5000));
+		assert_eq!(path.answer(&reply, 7), Some(true));
+		assert_eq!(path.answer(&reply, 8), None);
+	}
 	#[test]
 	fn camera_transition_requests_a_keyframe_despite_the_feedback_throttle() {
 		let frame = |sequence, keyframe| crate::camera_video::Frame {
@@ -3663,6 +3881,7 @@ mod tests {
 			bitrate: Arc::new(std::sync::atomic::AtomicU32::new(4_000_000)),
 			audio_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
 			audio: Some(receive),
+			replacement: None,
 		});
 		let mut shared = Some(shared);
 		invalidate_stream(&mut video, &mut shared);
@@ -4049,10 +4268,10 @@ mod tests {
 				.session
 				.decrypt(1, davey::MediaType::AUDIO, &ciphertext)
 				.unwrap();
-			// MTU-safe stereo VBR+FEC voice frame (well below 1,200-byte path MTU ceiling).
+			// MTU-safe mono VBR voice frame (well below 1,200-byte path MTU ceiling).
 			assert_eq!(
 				opus2::packet::get_nb_channels(&encoded).unwrap(),
-				Channels::Stereo
+				Channels::Mono
 			);
 			assert!((40..=600).contains(&encoded.len()));
 			let mut decoder = Decoder::new(48_000, Channels::Mono).unwrap();

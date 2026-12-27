@@ -69,8 +69,8 @@ use windows_future::AsyncStatus;
 mod audio;
 
 /// Maximum number of recycled BGRA capture textures resident in VRAM at once.
-const MAX_CAPTURE_VRAM_SLOTS: usize = 2;
-/// Total VRAM byte budget for the recycled BGRA capture texture pool (2x 4K BGRA = ~63.3 MiB).
+const MAX_CAPTURE_VRAM_SLOTS: usize = 3;
+/// Total VRAM byte budget for the recycled BGRA capture texture pool (3x 4K BGRA = ~95 MiB).
 const MAX_CAPTURE_VRAM_BYTES: usize = MAX_RAW_BYTES * MAX_CAPTURE_VRAM_SLOTS;
 /// Consecutive transient capture errors before aborting the share.
 const MAX_CONSECUTIVE_CAPTURE_ERRORS: u32 = 60;
@@ -259,7 +259,7 @@ impl TexturePool {
 	}
 }
 
-/// GPU-resident BGRA capture frame backed by a bounded 2-slot recycled VRAM texture ring.
+/// GPU-resident BGRA capture frame backed by a bounded recycled VRAM texture ring.
 /// Dropping `GpuFrame` returns its VRAM texture slot to the pool automatically.
 pub(crate) struct GpuFrame {
 	texture: Option<ID3D11Texture2D>,
@@ -485,7 +485,7 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
-	/// Starts capturing the selected source directly into a 2-slot recycled VRAM ring and, when
+	/// Starts capturing the selected source directly into a recycled VRAM ring and, when
 	/// asked, captures system audio with an isolated stop signal so audio errors never abort video.
 	#[allow(clippy::too_many_arguments)] // One capture's output, stop, readiness, audio and consent flags.
 	pub(crate) fn start(
@@ -690,7 +690,7 @@ impl Capture {
 						let dst_tex =
 							match TexturePool::acquire(&tex_pool, &cb_device, width, height) {
 								Ok(Some(tex)) => tex,
-								// All 2 VRAM slots are currently leased; drop this frame without stalling WGC.
+								// All VRAM slots are currently leased; drop this frame without stalling WGC.
 								Ok(None) => return Ok(()),
 								Err(_) => {
 									note_transient_error(&cb_stop, &mut consecutive_errors);
@@ -918,6 +918,16 @@ fn create_d3d11_context() -> Result<(GpuCaptureContext, IDirect3DDevice), &'stat
 		}
 	}
 
+	// Capture and encoding take a small, regular slice of the GPU. Without this a game that keeps
+	// it full delays every shared frame. Drivers may refuse; the share still works then.
+	if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
+		// SAFETY: `dxgi` is the live DXGI interface of the device created above.
+		#[allow(unsafe_code)]
+		unsafe {
+			let _ = dxgi.SetGPUThreadPriority(7);
+		}
+	}
+
 	let mut reset_token = 0u32;
 	let mut manager: Option<IMFDXGIDeviceManager> = None;
 	// SAFETY: Media Foundation is initialized by `WinRtRuntime`; binds our D3D11 device to MF.
@@ -1088,7 +1098,10 @@ mod tests {
 		let second = TexturePool::acquire(&pool, &ctx.device, 64, 64)
 			.unwrap()
 			.expect("second slot");
-		// Third concurrent lease is bounded out (2-slot ring).
+		let third = TexturePool::acquire(&pool, &ctx.device, 64, 64)
+			.unwrap()
+			.expect("third slot");
+		// A fourth concurrent lease is bounded out (3-slot ring).
 		assert!(
 			TexturePool::acquire(&pool, &ctx.device, 64, 64)
 				.unwrap()
@@ -1106,6 +1119,7 @@ mod tests {
 			let mut guard = pool.lock().unwrap();
 			guard.release(reused, 64, 64);
 			guard.release(second, 64, 64);
+			guard.release(third, 64, 64);
 		}
 		assert_eq!(pool.lock().unwrap().live, 0);
 		assert_eq!(pool.lock().unwrap().idle.len(), MAX_CAPTURE_VRAM_SLOTS);

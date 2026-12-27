@@ -242,6 +242,12 @@ async fn recovery_probes_a_ready_socket_and_resumes_only_when_it_is_silent() {
 			send(&mut socket, ready).await;
 			acknowledge(&mut socket, 41).await;
 			gateway.manual.store(true, Ordering::Relaxed);
+			// A heartbeat still in flight from the exchange above would pass for the probe, and
+			// its ack would then arrive before the probe is sent.
+			while let Ok(heartbeat) = timeout(Duration::from_millis(250), packet(&mut socket)).await
+			{
+				assert_eq!(heartbeat["op"], 40);
+			}
 			// A healthy socket acknowledges the probe heartbeat and is kept.
 			gateway.reconnect.notify_one();
 			let probe = packet(&mut socket).await;

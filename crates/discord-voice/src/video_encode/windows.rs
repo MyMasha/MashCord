@@ -72,8 +72,10 @@ const MAX_PREVIEW_BYTES: usize = MAX_PREVIEW_WIDTH as usize * MAX_PREVIEW_HEIGHT
 /// Maximum BGRA/NV12 frame dimensions enforced across all GPU surface allocations.
 const MAX_SURFACE_WIDTH: u32 = 3840;
 const MAX_SURFACE_HEIGHT: u32 = 2160;
-/// Hard deadline for an async MFT event before declaring the hardware encoder stalled.
-const MFT_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Hard deadline for an async MFT event before declaring the hardware encoder stalled. A game
+/// that saturates the GPU can hold one for a few hundred milliseconds; giving up then would
+/// move the whole share to the CPU.
+const MFT_EVENT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Private attribute key attaching a `SurfaceLease` COM object to submitted DXGI `IMFSample`s.
 const SAMPLE_LEASE_GUID: GUID = GUID::from_u128(0x9f7b_4c2a_8e1d_4a63_b9c1_5d2e_7f8a_3104);
 

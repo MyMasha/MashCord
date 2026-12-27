@@ -931,15 +931,32 @@ pub(super) fn prepare_restart(
 	}
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	{
-		for _ in 0..200 {
-			if ready.is_file() {
-				return Ok(Prepared { marker, child });
-			}
-			std::thread::sleep(std::time::Duration::from_millis(10));
+		if wait_ready(&mut child, &ready, HELPER_START) {
+			return Ok(Prepared { marker, child });
 		}
 		let _ = child.kill();
 		let _ = child.wait();
 		Err("The update helper did not start. MashCord will remain open.".into())
+	}
+}
+
+/// Longest wait for the helper. PowerShell alone needs several seconds on a busy computer,
+/// such as during a game, a stream or an antivirus scan.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+const HELPER_START: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Waits until the helper says it is ready. A helper that ended will never be.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn wait_ready(child: &mut Child, ready: &Path, limit: std::time::Duration) -> bool {
+	let deadline = std::time::Instant::now() + limit;
+	loop {
+		if ready.is_file() {
+			return true;
+		}
+		if !matches!(child.try_wait(), Ok(None)) || std::time::Instant::now() >= deadline {
+			return false;
+		}
+		std::thread::sleep(std::time::Duration::from_millis(10));
 	}
 }
 
@@ -1190,5 +1207,55 @@ mod tests {
 	#[test]
 	fn guarded_zip_reader_and_archive_limits() {
 		super::debug_check().unwrap();
+	}
+
+	/// The real helper, with a parent that is already gone: it reports ready, then ends
+	/// without installing. A helper that fails is noticed long before the limit.
+	#[cfg(windows)]
+	#[test]
+	fn the_update_helper_is_awaited_and_its_failure_is_noticed() {
+		use std::{fs, time::Instant};
+		let mut nonce = [0_u8; 8];
+		getrandom::fill(&mut nonce).unwrap();
+		let directory = std::env::temp_dir().join(format!(
+			"mashcord-update-helper-check-{:016x}",
+			u64::from_ne_bytes(nonce)
+		));
+		fs::create_dir(&directory).unwrap();
+		let script = directory.join("install.ps1");
+		let ready = directory.join("helper-ready");
+		fs::write(&script, super::WINDOWS_HELPER).unwrap();
+		let run = || {
+			super::powershell()
+				.args([
+					"-NoProfile",
+					"-NonInteractive",
+					"-ExecutionPolicy",
+					"Bypass",
+					"-File",
+				])
+				.arg(&script)
+				.stdout(super::Stdio::null())
+				.stderr(super::Stdio::null())
+				.spawn()
+				.unwrap()
+		};
+		// Without its plan the helper stops with an error.
+		let started = Instant::now();
+		let mut child = run();
+		assert!(!super::wait_ready(&mut child, &ready, super::HELPER_START));
+		assert!(started.elapsed() < super::HELPER_START);
+		let plan = serde_json::json!({
+			"installation": directory.join("none"),
+			"parent": u32::MAX - 3,
+			"files": [],
+			"marker": directory.join("never"),
+			"version": "0.0.0",
+		});
+		fs::write(directory.join("plan.json"), plan.to_string()).unwrap();
+		let mut child = run();
+		assert!(super::wait_ready(&mut child, &ready, super::HELPER_START));
+		let _ = child.wait();
+		fs::remove_dir_all(&directory).unwrap();
 	}
 }

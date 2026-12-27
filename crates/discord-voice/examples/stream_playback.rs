@@ -3,6 +3,9 @@
 #![allow(dead_code)]
 #[path = "../src/diagnostics.rs"]
 pub(crate) mod diagnostics;
+#[allow(dead_code)]
+#[path = "../src/options.rs"]
+pub mod options;
 #[path = "../src/presentation.rs"]
 mod presentation;
 #[path = "../src/stream_playout.rs"]

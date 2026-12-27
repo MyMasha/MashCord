@@ -427,7 +427,10 @@ HTTPS/checksum trust boundary because its published packages are unsigned. When
 installed via the per-user installer (`%LOCALAPPDATA%\Programs\MashCord`), write
 permissions are maintained without administrator elevation, and the update helper
 automatically updates the Windows uninstall `DisplayVersion` registry key upon
-successful upgrade. Native helpers wait for the old process to exit, retain a rollback
+successful upgrade. MashCord waits up to 30 seconds for the native helper
+to report that it is ready, and stays open if it ends or never does. Versions before v0.4.19 wait
+only two seconds, which a busy Windows computer can exceed ("The update helper did not start").
+Native helpers wait for the old process to exit, retain a rollback
 copy during replacement, and relaunch MashCord. A failed recovery leaves its backup
 available with a visible recovery path on the next update attempt.
 

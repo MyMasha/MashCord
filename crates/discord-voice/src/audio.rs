@@ -74,6 +74,8 @@ pub struct Gate {
 	/// Bumped when the speaker gate changes; only playback drops queued audio.
 	playback_generation: AtomicU64,
 	input_enabled: AtomicBool,
+	/// Without a manual threshold, follow the measured room noise.
+	auto_sensitivity: AtomicBool,
 	input_gain: AtomicU16,
 	output_gain: AtomicU16,
 	echo_reset: AtomicBool,
@@ -112,6 +114,7 @@ impl Default for Gate {
 			capture_generation: AtomicU64::new(0),
 			playback_generation: AtomicU64::new(0),
 			input_enabled: AtomicBool::new(true),
+			auto_sensitivity: AtomicBool::new(false),
 			input_gain: AtomicU16::new(100),
 			output_gain: AtomicU16::new(100),
 			echo_reset: AtomicBool::new(false),
@@ -688,9 +691,18 @@ impl Audio {
 									worker_gate
 										.preview_calibrated
 										.store(telemetry.calibrated, Ordering::Relaxed);
-									let audible = active
-										.input_gate
-										.apply(&mut frame, processing.sensitivity_db);
+									let automatic =
+										worker_gate.auto_sensitivity.load(Ordering::Relaxed)
+											&& telemetry.calibrated;
+									let threshold = processing.sensitivity_db.or_else(|| {
+										automatic.then(|| {
+											crate::activity::automatic_threshold(
+												telemetry.noise_floor_db,
+												input_gain_pct,
+											)
+										})
+									});
+									let audible = active.input_gate.apply(&mut frame, threshold);
 									if let Some(preview_tx) = &preview_send {
 										drops +=
 											u64::from(preview_tx.try_send(frame.into()).is_err());
@@ -861,6 +873,10 @@ impl Audio {
 			true
 		});
 		self.thread.unpark();
+	}
+	/// Gates room noise at a measured level when no manual threshold is set.
+	pub fn set_auto_sensitivity(&self, enabled: bool) {
+		self.gate.auto_sensitivity.store(enabled, Ordering::Relaxed);
 	}
 	/// Adjusts software gain without reopening devices. Defaults to 100%; clamps to 0..=200%.
 	pub fn set_gain(&self, input_percent: u16, output_percent: u16) {
@@ -2525,7 +2541,7 @@ pub fn debug_processing_check() {
 	let mut speech = [0.1; 960];
 	assert!(gate.apply(&mut speech, Some(-55)));
 	assert!(speech[0] < speech[959]);
-	for _ in 0..11 {
+	for _ in 0..17 {
 		gate.apply(&mut [0.0; 960], Some(-55));
 	}
 	assert!(!gate.apply(&mut [0.0; 960], Some(-55)));

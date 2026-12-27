@@ -3410,6 +3410,11 @@ mod tests {
 				audio_subsystem: model::AudioSubsystem::Experimental,
 				voice_qos: true,
 				video_hw_accel: false,
+				voice_bitrate_kbps: 128,
+				stream_height: Some(1080),
+				stream_fps: 60,
+				stream_cursor: false,
+				stream_audio: Some(true),
 			},
 			accessibility: model::user_settings::AccessibilityPreferences {
 				high_contrast: true,

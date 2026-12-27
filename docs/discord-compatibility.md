@@ -1053,6 +1053,12 @@ RTCP sender-clock synchronization remains absent. The
 [Discord-RE sender](https://github.com/Discord-RE/Discord-video-stream/blob/master/src/client/voice/WebRtcWrapper.ts)
 provides the comparison for pacing, feedback and retransmission behavior.
 
+December 27 voice follow-up (v0.4.19): the microphone is sent as mono Opus packets. UDP
+discovery requests are repeated during a call to detect a changed public address, and a
+changed network redials the same voice session before leaving and joining again. A moderator's
+move is followed without prior access to the destination. These behaviors have synthetic
+coverage only and are unverified against live Discord.
+
 September 15 transport follow-up: screen audio keeps stereo 48 kHz Opus, 20 ms
 frames, the stream connection's audio SSRC, and opcode 5 Soundshare. It now also
 marks each audio packet with the native speaking RTP extension (ID 9, value 4).

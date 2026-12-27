@@ -118,6 +118,16 @@ impl Pacer {
 	}
 }
 
+/// Starting target. At 1080p60, 6 Mb/s already shows visible blocks in motion.
+const INITIAL_RATE: u32 = 8_000_000;
+/// Loss (of 256) that calls for a lower rate, and the loss that cannot wait. Below the first,
+/// retransmission repairs the picture; Wi-Fi and VPN paths lose a few percent at any rate, so
+/// cutting for that only ruins the picture.
+const CONGESTED_LOSS: u8 = 26;
+const SEVERE_LOSS: u8 = 51;
+/// Loss (of 256) below which the rate may grow.
+const HEALTHY_LOSS: u8 = 13;
+
 /// Conservative loss-based control with REMB ceiling, hysteresis cooldown, and smooth recovery.
 pub(crate) struct Rate {
 	pub target: u32,
@@ -132,8 +142,8 @@ pub(crate) struct Rate {
 impl Rate {
 	pub fn new(maximum: u32, now: Instant) -> Self {
 		// Avoid blasting 16 Mb/s on frame 1 before path capacity is proven; start at up to
-		// 6 Mb/s and ramp smoothly to the configured ceiling within seconds when healthy.
-		let initial = maximum.min(6_000_000);
+		// 8 Mb/s and ramp smoothly to the configured ceiling within seconds when healthy.
+		let initial = maximum.min(INITIAL_RATE);
 		Self {
 			target: initial,
 			maximum,
@@ -144,6 +154,16 @@ impl Rate {
 			limit: None,
 			estimate: None,
 		}
+	}
+	/// The stream now carries another picture size or frame rate.
+	pub fn set_maximum(&mut self, maximum: u32) {
+		// Keep what the path has proven; only a bigger picture may start higher.
+		self.target = if maximum > self.maximum {
+			self.target.max(maximum.min(INITIAL_RATE))
+		} else {
+			self.target.min(maximum)
+		};
+		self.maximum = maximum;
 	}
 	pub fn observe(&mut self, loss: Option<u8>, estimate: Option<u32>) {
 		if let Some(loss) = loss {
@@ -165,7 +185,7 @@ impl Rate {
 		if let Some(estimate) = estimate {
 			self.limit = Some((estimate, now));
 		}
-		let floor = 500_000.min(self.maximum);
+		let floor = (self.maximum / 12).max(500_000).min(self.maximum);
 		// Smoothly relax a stale REMB ceiling (>5 s without fresh REMB) by +25%/s toward
 		// `maximum` instead of jumping abruptly from a low ceiling straight to 16 Mb/s.
 		let ceiling = match self.limit {
@@ -191,13 +211,15 @@ impl Rate {
 		// REMB and loss multiplicatively, and apply a 2 s cooldown between moderate loss cuts
 		// so a single transient packet burst does not double-cut or oscillate bitrate.
 		let mut target = remb_target;
-		if let Some(loss_val) = loss.filter(|loss| *loss >= 13) {
-			let severe = loss_val >= 51;
+		if let Some(loss_val) = loss.filter(|loss| *loss >= CONGESTED_LOSS) {
+			let severe = loss_val >= SEVERE_LOSS;
 			let cooldown_elapsed = self
 				.last_loss_cut
 				.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(2));
 			if severe || cooldown_elapsed {
-				let loss_reduced = self.target.saturating_mul(4) / 5;
+				// Reduce by half the loss, as libwebrtc does: 10% loss costs 5%, 40% costs 20%.
+				let loss_reduced =
+					(u64::from(self.target) * (512 - u64::from(loss_val)) / 512) as u32;
 				target = remb_target.min(loss_reduced);
 				self.last_loss_cut = Some(now);
 			}
@@ -205,13 +227,14 @@ impl Rate {
 		} else if remb_target < self.target.saturating_mul(19) / 20 {
 			// Only treat a material (>5%) REMB drop as congestion; ignore minor jitter.
 			self.last_congestion = now;
-		} else if (loss.is_some_and(|loss| loss <= 5) || (loss.is_none() && estimate.is_some()))
+		} else if (loss.is_some_and(|loss| loss < HEALTHY_LOSS)
+			|| (loss.is_none() && estimate.is_some()))
 			&& now.duration_since(self.last_congestion) >= Duration::from_secs(2)
 		{
 			let step = if self.last_loss_cut.is_none() && self.limit.is_none() {
-				(target / 5).max(200_000)
+				(target / 4).max(400_000)
 			} else {
-				(target / 8).max(150_000)
+				(target / 6).max(250_000)
 			};
 			target = target.saturating_add(step).min(ceiling);
 		} else if loss.is_none()
@@ -219,7 +242,7 @@ impl Rate {
 			&& now.duration_since(self.last_congestion) >= Duration::from_secs(3)
 		{
 			target = target
-				.saturating_add((target / 8).max(150_000))
+				.saturating_add((target / 6).max(250_000))
 				.min(ceiling);
 		}
 		target = target.clamp(floor, self.maximum);
@@ -569,16 +592,16 @@ mod tests {
 	fn rate_control_avoids_double_penalty_applies_hysteresis_and_recovers_smoothly() {
 		let start = Instant::now();
 		let mut rate = Rate::new(16_000_000, start);
-		assert_eq!(rate.target, 6_000_000);
+		assert_eq!(rate.target, 8_000_000);
 
-		// Simultaneous REMB (4_000_000 -> 3_600_000 ceiling) and >=5% loss (6_000_000 * 4/5 = 4_800_000)
-		// must take min(3_600_000, 4_800_000) = 3_600_000 instead of 0.8 * 3_600_000 = 2_880_000.
-		rate.observe(Some(20), Some(4_000_000));
+		// Simultaneous REMB (4_000_000 -> 3_600_000 ceiling) and a loss cut must take the lower
+		// of the two instead of stacking them.
+		rate.observe(Some(30), Some(4_000_000));
 		assert_eq!(rate.tick(start + Duration::from_secs(1)), Some(3_600_000));
 
 		// Lingering moderate loss on the immediately following 1 s tick is absorbed by the 2 s
 		// cooldown so a single packet burst does not double-cut bitrate.
-		rate.observe(Some(15), None);
+		rate.observe(Some(30), None);
 		assert_eq!(rate.tick(start + Duration::from_secs(2)), None);
 		assert_eq!(rate.target, 3_600_000);
 
@@ -600,6 +623,24 @@ mod tests {
 			let _ = rate.tick(start + Duration::from_secs(sec));
 		}
 		assert_eq!(rate.target, 16_000_000);
+
+		// A steady few percent of loss, normal on Wi-Fi or a VPN, never erodes the picture.
+		for sec in 31..=60u64 {
+			rate.observe(Some(18), None);
+			assert_eq!(rate.tick(start + Duration::from_secs(sec)), None);
+		}
+		// Real congestion does lower it, down to a floor that suits the picture size.
+		for sec in 61..=120u64 {
+			rate.observe(Some(120), None);
+			let _ = rate.tick(start + Duration::from_secs(sec));
+		}
+		assert_eq!(rate.target, 16_000_000 / 12);
+		// Another picture size keeps the proven rate within its own ceiling.
+		rate.target = 12_000_000;
+		rate.set_maximum(4_000_000);
+		assert_eq!(rate.target, 4_000_000);
+		rate.set_maximum(16_000_000);
+		assert_eq!(rate.target, 8_000_000);
 
 		// History O(1) lookup handles u16 sequence wraparound cleanly.
 		let mut history = History::default();

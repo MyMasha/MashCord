@@ -1141,6 +1141,8 @@ struct Desktop {
 	gsync: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	tray: Option<platform::tray::Tray>,
 	hotkeys: platform::hotkeys::Hotkeys,
+	/// When the push-to-talk key was last down, for the release delay.
+	ptt_down: Option<std::time::Instant>,
 	/// Linux desktop light/dark preference; winit reports it everywhere else.
 	system_theme: platform::system_theme::SystemTheme,
 	tray_error: Option<&'static str>,
@@ -3252,6 +3254,7 @@ impl Desktop {
 			app_menu,
 			instance: Default::default(),
 			hotkeys,
+			ptt_down: None,
 			system_theme,
 			tray_error: None,
 			#[cfg(feature = "demo")]
@@ -7723,6 +7726,18 @@ impl Desktop {
 	fn frame_period(&self) -> Option<Duration> {
 		self.monitor_period
 	}
+	/// A frame this long stops the window from moving; its length alone reaches the local log.
+	fn record_stall(&self, last_frame: Option<f32>) {
+		const STALL: f32 = 0.25;
+		if let Some(seconds) = last_frame.filter(|seconds| *seconds >= STALL) {
+			diagnostics::record_fields(
+				diagnostics::Category::App,
+				diagnostics::Level::Warn,
+				"window stalled",
+				&[("ms", ((seconds * 1000.0) as u64).into())],
+			);
+		}
+	}
 	fn refresh_monitor(&mut self) -> Option<Duration> {
 		let monitor = self.window.current_monitor()?;
 		app_settings::update_window_minimum(&self.window, &monitor, &mut self.window_minimum);
@@ -8037,7 +8052,8 @@ impl eframe::App for Desktop {
 		}
 	}
 	/// One UI frame: pumps workers, expires challenges, renders and drains commands.
-	fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+	fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+		self.record_stall(frame.info().cpu_usage);
 		// Last frame's shapes are painted; video textures retired since then can go.
 		gpu_video::collect();
 		// `raw_input_hook` samples placements before the pass begins, where a requested repaint
@@ -8383,9 +8399,25 @@ impl eframe::App for Desktop {
 				}
 			}
 		}
-		self.messaging.voice_ptt_active = self.messaging.voice_push_to_talk
-			&& self.state.voice.active.is_some()
+		let ptt_usable = self.messaging.voice_push_to_talk && self.state.voice.active.is_some();
+		let ptt_held = ptt_usable
 			&& (self.messaging.push_to_talk_down(ctx) || self.hotkeys.push_to_talk_down());
+		if ptt_held {
+			self.ptt_down = Some(std::time::Instant::now());
+		} else if !ptt_usable {
+			self.ptt_down = None;
+		}
+		let ptt_remaining = self.ptt_down.and_then(|down| {
+			std::time::Duration::from_millis(u64::from(
+				self.messaging.voice_extras.ptt_release_delay_ms,
+			))
+			.checked_sub(down.elapsed())
+			.filter(|left| !left.is_zero())
+		});
+		if !ptt_held && let Some(left) = ptt_remaining {
+			ctx.request_repaint_after(left);
+		}
+		self.messaging.voice_ptt_active = ptt_held || ptt_remaining.is_some();
 		let ptt_options = if self.messaging.streamer_mode_active()
 			&& self.messaging.streamer_mode.streamer_disable_sounds
 		{

@@ -206,7 +206,7 @@ Until actual two-way official-client audio and the relevant encryption/teardown 
 
 Select an existing server voice channel to inspect its roster, then explicitly Join. Browsing alone never opens media devices. Participant rows show names/avatars and separate mute/deafen states; the connected channel shows elapsed local connection time. Mute/deafen, audio settings and Leave remain available while reading other channels. Server-enforced mute/deafen cannot be overridden locally. To switch rooms, select the next room and Join, then confirm **Switch call**. The current call closes immediately; the new call waits for the matching service departure acknowledgment and local audio teardown. Cancelling keeps the current call. The pending switch expires after 12 seconds and is cancelled on disconnect, account change or lost target access; it never retries automatically. A rejected/full/inaccessible room fails visibly after the bounded allocation deadline.
 
-An authenticated empty room displays “Connected · waiting for others”; audio devices open for local microphone detection, respecting mute, deafen, push-to-talk and SPEAK permission. Captured audio is consumed locally while alone; transmission waits until another participant joins and DAVE is secured. The client does not transmit unencrypted microphone audio to make an empty room appear connected. A server move or changed voice endpoint/session requires an explicit rejoin. A resumable main Gateway disconnect preserves the call; a fresh Gateway session invalidates it. The roster is session-only, bounded to 4,096 entries and 1 MiB, and is cleared on fresh login/resync and relevant access invalidation; during a resumable disconnect it is labeled last-known until missed events replay. Missing user details use a fallback identity rather than fetching a whole guild directory.
+An authenticated empty room displays “Connected · waiting for others”; audio devices open for local microphone detection, respecting mute, deafen, push-to-talk and SPEAK permission. Captured audio is consumed locally while alone; transmission waits until another participant joins and DAVE is secured. The client does not transmit unencrypted microphone audio to make an empty room appear connected. When a moderator moves this account, the call follows it, including into a channel the account cannot see or join by itself; a deleted channel or a real removal still ends the call. A resumable main Gateway disconnect preserves the call. After a fresh Gateway session the desktop rejoins it. The roster is session-only, bounded to 4,096 entries and 1 MiB, and is cleared on fresh login/resync and relevant access invalidation; during a resumable disconnect it is labeled last-known until missed events replay. Missing user details use a fallback identity rather than fetching a whole guild directory.
 
 Hovering a participant marked LIVE opens a compact still preview when Discord supplies one.
 **Watch Stream** joins that voice channel when no call is active, then starts the existing
@@ -233,6 +233,14 @@ device-free capture tests; owner-operated live permission changes/audio remain u
 
 ## Connection and playback recovery
 
+A network change (VPN, Wi-Fi or Ethernet) is detected by the voice and stream transports.
+Once a second they check which local address the system routes to the voice server; two
+consecutive differences count. They also ask the voice server which public address it sees.
+Either change ends the transport, because media sent to the old address is lost. The desktop
+redials the same voice session up to three times, then leaves and joins again, with at most
+ten attempts in total. A running screen share keeps its own connection and is retried
+after 0.5, 2, 5 and 10 seconds; one that ended with the call starts again once connected.
+
 Default-device polling and microphone retries reuse the audio host that opened the
 active streams. In particular, the one-second poll no longer creates a new
 PulseAudio connection and reactor thread. A failed default-device lookup leaves
@@ -244,7 +252,7 @@ resets; the reporter's Linux/PipeWire call still requires a live retest.
 
 A voice-server crash (WebSocket close 4015) uses the existing two-attempt resume budget,
 retaining the UDP connection, acknowledged signaling cursor and encrypted group. Terminal
-closes, including 4014, still require an explicit new call. Bounded proposals arriving before
+closes are not resumed. Bounded proposals arriving before
 DAVE has a local group are ignored as required by its initial-group procedure; established
 groups retain strict proposal validation and no early proposal enables audio.
 
@@ -456,8 +464,14 @@ and an attenuation limit slider (12–100 dB, default 40 dB) in addition to thre
   push-to-talk and permission/security gates still apply.
 - **Custom:** Off, Balanced (RNNoise), Maximum (DeepFilter AI), or WebRTC (four suppression strengths);
   independent echo cancellation and automatic gain controls; and optional manual
-  sensitivity from −80 to 0 dBFS. The gate uses 3 dB hysteresis, a 200 ms release
-  hold and a 5 ms ramp. This controls transmitted audio, not just the speaking glow.
+  sensitivity from −80 to 0 dBFS. The gate uses 3 dB hysteresis, 20 ms of lookahead, a
+  300 ms release hold and a 5 ms ramp. **Automatic** sensitivity places the threshold 6 dB
+  above the measured room noise, between −75 and −52 dBFS. This controls transmitted audio, not just the speaking glow.
+
+Voice & Video also saves the microphone bitrate (32–128 kbit/s, 96 by default), a
+push-to-talk release delay, the lowering of other apps while someone speaks (Windows only),
+network priority for voice packets, and hardware video coding. Priority and hardware video
+apply to the next call or encoder. Windows restores other apps' volume 700 ms after speech.
 
 Switching profiles retains Custom settings; editing a preset starts from its visible
 values. Saved preferences without a profile migrate to Custom with their prior
@@ -490,6 +504,12 @@ Like Discord, the quality row offers every choice, smallest first: 480p (854×48
 
 Target bitrate is 2 Mbps at 480p, 4 Mbps at 720p, and 8 Mbps at 1080p for 15 and 30 fps. 60 fps doubles that, 90 fps triples it, and 120 fps quadruples it, with a ceiling of 16 Mbps. Above 1080p the 8 Mbps base scales with pixel count, up to 12 Mbps before the frame-rate multiplier; 2160p uses a 16 Mbps base. Encoder support for these sizes depends on the installed hardware and plugins, and the software fallback costs substantially more CPU.
 
+The sender starts at up to 8 Mbps and adapts to receiver reports. Loss below 5% lets the rate grow; it falls only from about 10%, by half the measured loss, and never below a twelfth of the preset's target or 500 kbps, whichever is higher.
+
+**Screen share options** changes the source, size or frame rate of a live share. The stream connection and its viewers stay; the running picture continues until the new capture has one. The last quality, frame rate, cursor and audio choices are saved as defaults.
+
+On Windows, a stalled zero-copy GPU encoder moves the share to the CPU path and is tried again after five seconds, with growing waits up to two minutes.
+
 Capture uses macOS 14+ ScreenCaptureKit or Windows Graphics Capture. On macOS,
 Share Screen offers the native `SCContentSharingPicker` to choose one display or
 window. Source discovery only advertises that choice; it does not enumerate private
@@ -510,7 +530,7 @@ setting in the share dialog and the diagnostic log records the reason. The Windo
 permission applies to the exact executable path, so a build run from a new folder can be
 refused even when an installed copy was already allowed.
 
-Source discovery alone does not start streaming. Closing or minimizing a selected source may pause frames or end capture, according to the native API. The initial Windows adapter accepts source dimensions up to 3840×2160. Changes to screen-server metadata, lost video permission, leaving the call and logout stop sharing. The sender never starts itself after reconnection.
+Source discovery alone does not start streaming. Closing or minimizing a selected source may pause frames or end capture, according to the native API. The initial Windows adapter accepts source dimensions up to 3840×2160. Changes to screen-server metadata, lost video permission, leaving the call and logout stop sharing. A share this device started resumes after a reconnection, see [Connection and playback recovery](#connection-and-playback-recovery).
 
 Windows capture requests border removal when the native `IsBorderRequired` API is
 supported (Windows 11), and keeps the system's default border on Windows 10 builds
@@ -625,7 +645,7 @@ apart from per-application lane writes. Turn audio off to share video alone. The
 Native contracts: [PulseAudio per-stream monitoring](https://www.freedesktop.org/wiki/Software/PulseAudio/Documentation/Developer/Clients/WritingVolumeControlUIs/)
 and [Microsoft process-loopback capture](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/).
 
-Both feed the existing stream RTC connection with 48 kHz stereo Opus at 128 kbps and
+Both feed the existing stream RTC connection with 48 kHz stereo Opus at 160 kbps and
 DAVE/transport encryption, independently of microphone mute. Capture output is gated
 by secure readiness. The transport keeps at most 100 ms pending, sends one 20 ms frame
 per tick, and clears queued/pending PCM on encryption transitions or a 100 ms stall.

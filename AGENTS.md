@@ -3,6 +3,9 @@
 MashCord is an unofficial native Rust/egui client for existing Discord accounts. It is not a bot,
 backend, web wrapper, or separate voice service.
 
+Continuing earlier work? Start with `.agents/HANDOFF.md` for the current state and open items, and
+update it when a session ends.
+
 ## Product and security boundaries
 
 - Voice ships in every build. Keep media processing outside UI rendering and audio callbacks.
