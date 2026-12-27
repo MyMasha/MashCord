@@ -5584,7 +5584,7 @@ impl State {
 				self.status = "";
 				Ok(())
 			}
-			Event::Resync | Event::PermissionsChanged => {
+			event @ (Event::Resync | Event::PermissionsChanged) => {
 				self.cancel_message_actions();
 				self.cancel_all_actions();
 				self.clear_direct_presences();
@@ -5594,9 +5594,13 @@ impl State {
 				self.read_state.cancel();
 				self.clear_profile();
 				self.profile_cache.clear();
-				self.disconnect_voice(
-					"Discord session or permissions changed; rejoin after refreshing",
-				);
+				if matches!(event, Event::Resync) {
+					self.resync_voice("Discord session was renewed; rejoining the call");
+				} else {
+					self.disconnect_voice(
+						"Discord session or permissions changed; rejoin after refreshing",
+					);
+				}
 				self.member_search = Default::default();
 				self.members = None;
 				self.member_list_cache.clear();
@@ -5776,7 +5780,11 @@ impl State {
 			if self.channel_invites.channel == Some(*id) {
 				self.channel_invites.reset();
 			}
-			self.end_voice_channel(*id);
+			// A channel can turn invisible around a member a moderator placed there; a deleted
+			// one ends the call through its own voice event.
+			if !self.placed_in_call(*id) {
+				self.end_voice_channel(*id);
+			}
 			self.read_state.forget(*id);
 			self.forget_direct_inbox(*id);
 		}

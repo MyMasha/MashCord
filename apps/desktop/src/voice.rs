@@ -28,6 +28,32 @@ fn permission_mutes_microphone(
 			&& !(push_to_talk && ptt_active))
 }
 
+/// The studio profile sends the microphone untouched, so nothing gates it there.
+fn auto_sensitivity(ui: &ui::MessagingUi) -> bool {
+	ui.voice_extras.voice_auto_sensitivity
+		&& ui.voice_processing.profile != model::voice_settings::InputProfile::Studio
+}
+
+/// How much other apps are lowered right now, following who speaks.
+fn attenuation(
+	extras: &model::user_settings::VoiceExtrasPreferences,
+	own: Option<Id>,
+	speaking: impl IntoIterator<Item = Id>,
+) -> u8 {
+	let heard = speaking.into_iter().any(|user| {
+		if Some(user) == own {
+			extras.voice_attenuation_self
+		} else {
+			extras.voice_attenuation_others
+		}
+	});
+	if heard {
+		extras.voice_attenuation_percent
+	} else {
+		0
+	}
+}
+
 fn negotiated_media(confirmed: bool, media_ready: bool) -> bool {
 	confirmed && media_ready
 }
@@ -85,6 +111,13 @@ struct Pending {
 	had_audio: bool,
 	/// Preserve joined cue/rejoin eligibility across a mid-call server migration or move.
 	preserve_joined: bool,
+	/// The gateway already accepted this session for this device, so a redial of it needs no
+	/// new confirmation. New credentials clear this.
+	confirmed: bool,
+	/// Call identity shared with a running screen share; `None` creates a new one.
+	identity: Option<Arc<discord_voice::Identity>>,
+	/// Credentials to use when Discord names no new voice server after a move.
+	fallback: Option<(Secret, String, u64)>,
 }
 impl Pending {
 	fn confirm_transport(&self, revision: u64) -> Option<Command> {
@@ -163,6 +196,9 @@ struct Live {
 	session: Zeroizing<String>,
 	/// Sanitized voice server hostname for the RTC connection info popout.
 	endpoint: Option<String>,
+	/// The voice server this transport runs on, kept (zeroized on drop) so a network change
+	/// can redial it without leaving the channel.
+	server: (Secret, String),
 	negotiation_revision: u64,
 	/// When Discord last moved this session to another channel; its voice server may follow.
 	moved: Option<Instant>,
@@ -445,11 +481,27 @@ struct CameraTest {
 
 /// Waits before each automatic rejoin after joined media dropped, like Discord's client.
 /// Once these are spent the call fails and needs an explicit rejoin.
+/// The first ones are quick for a VPN or Wi-Fi switch; the last ones outlast a router restart.
 const REJOIN_DELAYS: [Duration; voice::MAX_REJOIN_ATTEMPTS as usize] = [
+	Duration::from_millis(500),
 	Duration::from_secs(1),
-	Duration::from_secs(3),
-	Duration::from_secs(10),
+	Duration::from_secs(2),
+	Duration::from_secs(4),
+	Duration::from_secs(8),
+	Duration::from_secs(15),
+	Duration::from_secs(20),
+	Duration::from_secs(30),
+	Duration::from_secs(30),
+	Duration::from_secs(30),
 ];
+/// Redials of the same voice session before a rejoin leaves the channel and joins it again.
+const MAX_REDIALS: u8 = 3;
+/// How long a rejoin waits for the renewed Discord session to report channel permissions.
+const REJOIN_ACCESS_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a moved call waits for a new voice server before redialing the one it had.
+const MOVE_SERVER_WAIT: Duration = Duration::from_millis(2500);
+/// The gateway reported this account's removal while the connection was down.
+const DROPPED_IN_OUTAGE: &str = "Discord dropped the call during a connection loss";
 
 /// Applies ±25% jitter to automatic rejoin backoff so simultaneous server drops do not produce
 /// synchronized reconnect bursts.
@@ -509,10 +561,74 @@ struct Rejoin {
 	departed: bool,
 	/// Whether Discord confirmed that departure.
 	departure_confirmed: bool,
+	/// The dropped session, redialed first: it needs neither a leave nor join permission, and
+	/// is the only way back into a channel a moderator placed this account in.
+	retained: Option<Retained>,
+	/// Attempts that redialed `retained`.
+	redials: u8,
+	/// Screen share that ended with the old session; it starts again once connected.
+	share: Option<client_core::screen::Settings>,
+	/// When waiting for channel permissions after a renewed session stops.
+	access_deadline: Option<Instant>,
+}
+
+fn copy_secret(secret: &Secret) -> Option<Secret> {
+	Secret::new(secret.expose().to_owned()).ok()
+}
+
+/// One accepted voice session kept while its media is down.
+struct Retained {
+	request: u64,
+	user: Id,
+	peer: Option<Id>,
+	guild: Option<Id>,
+	session: Secret,
+	server: (Secret, String),
+	revision: u64,
+	confirmed: bool,
+	identity: Arc<discord_voice::Identity>,
+}
+impl Retained {
+	fn from_live(live: &Live, guild: Option<Id>) -> Option<Self> {
+		Some(Self {
+			request: live.request,
+			user: live.user,
+			peer: live.peer,
+			guild,
+			session: Secret::new(live.session.to_string()).ok()?,
+			server: (copy_secret(&live.server.0)?, live.server.1.clone()),
+			revision: live.negotiation_revision,
+			confirmed: live.negotiation.is_none(),
+			identity: live.identity.clone(),
+		})
+	}
+	fn pending(&self, generation: u64, channel: Id, had_audio: bool) -> Option<Pending> {
+		Some(Pending {
+			generation,
+			channel,
+			request: self.request,
+			ring: false,
+			user: self.user,
+			peer: self.peer,
+			guild: self.guild,
+			session: Some(copy_secret(&self.session)?),
+			negotiation_revision: Some(self.revision),
+			server: Some((copy_secret(&self.server.0)?, self.server.1.clone())),
+			started: Instant::now(),
+			failed_candidate: false,
+			had_audio,
+			preserve_joined: false,
+			confirmed: self.confirmed,
+			identity: Some(self.identity.clone()),
+			fallback: None,
+		})
+	}
 }
 
 #[derive(Default)]
 pub struct Voice {
+	/// Other apps lowered while someone speaks; exists only once that was needed.
+	attenuation: Option<discord_voice::attenuation::Attenuation>,
 	camera_test: Option<CameraTest>,
 	mic_preview: Option<MicPreview>,
 	screen: crate::screen::Screen,
@@ -547,6 +663,12 @@ impl Voice {
 	}
 
 	pub fn stop(&mut self) {
+		self.screen.stop();
+		self.stop_media();
+	}
+	/// Ends this call's own transport and audio. A screen share runs on its own connection
+	/// and survives while the call redials the same session.
+	fn stop_media(&mut self) {
 		self.camera_test = None;
 		self.mic_preview = None;
 		// Logout stops polling; the next poll (or `MessagingUi::clear`) drops the borrowed
@@ -554,9 +676,9 @@ impl Voice {
 		self.remote_textures.clear();
 		self.pending_remote_uploads.clear();
 		self.pending_remote_recycles.clear();
-		self.screen.stop();
 		self.watch.stop();
 		self.pending = None;
+		self.attenuation = None;
 		self.stop_camera();
 		if let Some(live) = self.live.take() {
 			live.audio.set_ready(false);
@@ -648,6 +770,9 @@ impl Voice {
 			failed_candidate: false,
 			had_audio,
 			preserve_joined: false,
+			confirmed: false,
+			identity: None,
+			fallback: None,
 		});
 		note(
 			Level::Info,
@@ -672,9 +797,47 @@ impl Voice {
 	pub fn observe(&mut self, state: &State, event: &mut Event) -> Option<&'static str> {
 		self.screen.observe(state, event);
 		self.watch.observe(state, event);
+		if matches!(event, Event::Resync) {
+			return self.session_lost(state).then_some(DROPPED_IN_OUTAGE);
+		}
 		let Event::Voice(event) = event else {
 			return None;
 		};
+		if let voice::Event::State {
+			request: Some(request),
+			guild,
+			channel: None,
+			user,
+			..
+		} = event && state.removal_is_outage()
+			&& state.user.as_ref().is_some_and(|own| own.id == *user)
+			&& state
+				.voice
+				.active
+				.as_ref()
+				.is_some_and(|call| call.request == *request && call.guild == *guild)
+		{
+			return self.session_lost(state).then_some(DROPPED_IN_OUTAGE);
+		}
+		// Credentials that change while media is down belong to the next redial.
+		if let voice::Event::Server {
+			request,
+			token: Some(token),
+			endpoint: Some(endpoint),
+			negotiation_revision: Some(revision),
+			..
+		} = event && self.live.is_none()
+			&& self.pending.is_none()
+			&& let Some(rejoin) = &mut self.rejoin
+			&& let Some(retained) = &mut rejoin.retained
+			&& retained.request == *request
+			&& let Some(token) = copy_secret(token)
+		{
+			retained.server = (token, endpoint.clone());
+			retained.revision = *revision;
+			retained.confirmed = false;
+			rejoin.redials = 0;
+		}
 		// A rejoin waits for the departure it asked for: Discord ignores a join for a channel it
 		// still has this account in, so the join goes out only once the departure is confirmed.
 		if let voice::Event::Departed { channel, request } = event
@@ -699,6 +862,13 @@ impl Voice {
 			request,
 		} = event
 		{
+			if let Some(rejoin) = self
+				.rejoin
+				.as_mut()
+				.filter(|rejoin| (rejoin.generation, rejoin.channel) == (state.generation, *from))
+			{
+				rejoin.channel = *channel;
+			}
 			if let Some(live) = self.live.as_mut().filter(|live| {
 				(live.generation, live.channel, live.request) == (state.generation, *from, *request)
 			}) {
@@ -711,11 +881,10 @@ impl Voice {
 				(pending.generation, pending.channel, pending.request)
 					== (state.generation, *from, *request)
 			}) {
-				// Moved again while media was restarting for the previous move: keep the
-				// session, and wait for the voice server Discord names for this channel.
+				// Moved while media was restarting: the voice server Discord names can arrive
+				// before or after the move itself, so credentials already received stay valid
+				// and newer ones replace them.
 				pending.channel = *channel;
-				pending.server = None;
-				pending.negotiation_revision = None;
 				pending.failed_candidate = false;
 				pending.started = Instant::now();
 			}
@@ -752,7 +921,7 @@ impl Voice {
 			let current = pending.is_some_and(|pending| {
 				pending.generation == state.generation
 					&& pending.accepts_confirmation(*channel, *request, *revision)
-					&& state.can_call(*channel)
+					&& state.can_stay_in_call(*channel)
 					&& state.voice.active.as_ref().is_some_and(|call| {
 						(call.channel, call.request) == (*channel, *request)
 							&& matches!(
@@ -777,7 +946,7 @@ impl Voice {
 				&& live.channel == *channel
 				&& live.request == *request
 				&& live.negotiation_revision == *revision
-				&& state.can_call(live.channel)
+				&& state.can_stay_in_call(live.channel)
 				&& state.voice.active.as_ref().is_some_and(|call| {
 					call.channel == live.channel
 						&& call.request == live.request
@@ -865,6 +1034,8 @@ impl Voice {
 		let changed = pending.changed(event);
 		if changed {
 			pending.failed_candidate = false;
+			pending.confirmed = false;
+			pending.fallback = None;
 		}
 		match event {
 			voice::Event::State {
@@ -894,6 +1065,7 @@ impl Voice {
 				negotiation_revision,
 			} if *request == pending.request && *channel == pending.channel => {
 				pending.negotiation_revision = *negotiation_revision;
+				pending.fallback = None;
 				let Some(endpoint) = endpoint.take() else {
 					pending.server = None;
 					let _ = token.take();
@@ -908,6 +1080,27 @@ impl Voice {
 			_ => {}
 		}
 		None
+	}
+	/// Discord no longer has this account in the call: the retained session is worthless and
+	/// the departure already happened. Returns whether live media still has to be failed.
+	fn session_lost(&mut self, state: &State) -> bool {
+		if let Some(rejoin) = self
+			.rejoin
+			.as_mut()
+			.filter(|rejoin| rejoin.generation == state.generation && rejoin.recovered.is_none())
+		{
+			rejoin.retained = None;
+			rejoin.departed = true;
+			rejoin.departure_confirmed = true;
+			if self.live.is_none() {
+				self.pending = None;
+				rejoin.at = Some(Instant::now());
+				return false;
+			}
+		}
+		self.live
+			.as_ref()
+			.is_some_and(|live| live.generation == state.generation)
 	}
 	/// Discord moved this session a moment ago and is replacing its voice server: restart media
 	/// for the new channel with the same session. A join would be ignored, and a leave would
@@ -964,9 +1157,23 @@ impl Voice {
 			failed_candidate: false,
 			had_audio: live.had_audio || live.audio.opened_once(),
 			preserve_joined: live.cues.joined,
+			confirmed: false,
+			identity: Some(live.identity.clone()),
+			fallback: live.moved.and_then(|_| {
+				Some((
+					copy_secret(&live.server.0)?,
+					live.server.1.clone(),
+					live.negotiation_revision,
+				))
+			}),
 		};
+		// Discord ends a screen share with the channel it was in; a server change keeps it.
+		let moved = live.moved.is_some_and(|at| at.elapsed() < MOVE_WINDOW);
 		note(Level::Info, reason, &[]);
-		self.stop();
+		if moved {
+			self.screen.stop();
+		}
+		self.stop_media();
 		self.pending = Some(pending);
 		true
 	}
@@ -1017,7 +1224,7 @@ impl Voice {
 			"media failure",
 			&[("reason", message.into()), ("joined", joined.into())],
 		);
-		let previous = self
+		let mut previous = self
 			.rejoin
 			.take()
 			.filter(|rejoin| rejoin.generation == state.generation && rejoin.channel == channel);
@@ -1026,13 +1233,51 @@ impl Voice {
 			None if joined => 1,
 			None => return self.fail(state, message),
 		};
-		if message == discord_voice::DISCONNECTED_BY_DISCORD
+		// A refused redial says the old session is gone, not that a moderator removed anyone.
+		let refused_redial = !joined
+			&& self.live.is_some()
+			&& previous
+				.as_ref()
+				.is_some_and(|rejoin| rejoin.retained.is_some());
+		if (message == discord_voice::DISCONNECTED_BY_DISCORD && !refused_redial)
 			|| usize::from(attempt) > REJOIN_DELAYS.len()
 		{
 			return self.give_up_rejoin(state, message, true);
 		}
+		let departed = state.voice.departed == Some((channel, request));
+		let usable = !departed
+			&& message != discord_voice::SESSION_CLOSED
+			&& message != discord_voice::DISCONNECTED_BY_DISCORD;
+		let guild = call.guild;
+		let retained = self
+			.live
+			.as_ref()
+			.filter(|live| live.request == request && live.channel == channel)
+			.and_then(|live| Retained::from_live(live, guild))
+			.or_else(|| {
+				previous
+					.as_mut()
+					.and_then(|rejoin| rejoin.retained.take())
+					.filter(|retained| retained.request == request)
+			})
+			.filter(|_| usable);
+		// A call that had recovered starts counting redials again.
+		let redials = previous
+			.as_ref()
+			.filter(|rejoin| rejoin.recovered.is_none())
+			.map_or(0, |rejoin| rejoin.redials);
+		let share = if retained.is_some() {
+			previous.as_ref().and_then(|rejoin| rejoin.share)
+		} else {
+			self.screen
+				.shared()
+				.or_else(|| previous.as_ref().and_then(|rejoin| rejoin.share))
+		};
 		self.leave_cue |= joined;
-		self.stop();
+		if retained.is_none() {
+			self.screen.stop();
+		}
+		self.stop_media();
 		self.gateway_check = true;
 		let delay = jittered_rejoin_delay(REJOIN_DELAYS[usize::from(attempt) - 1]);
 		let watching = if !watching_now.is_empty() {
@@ -1061,8 +1306,12 @@ impl Voice {
 			camera: camera || previous.is_some_and(|rejoin| rejoin.camera),
 			watching,
 			had_audio,
-			departed: false,
-			departure_confirmed: false,
+			departed,
+			departure_confirmed: departed,
+			retained,
+			redials,
+			share,
+			access_deadline: None,
 		});
 		// Discord keeps this account in the channel meanwhile; the next attempt leaves it first.
 		state.reconnect_call(request, attempt, message);
@@ -1100,7 +1349,7 @@ impl Voice {
 	fn poll_rejoin(
 		&mut self,
 		state: &mut State,
-		ui: &ui::MessagingUi,
+		ui: &mut ui::MessagingUi,
 		ctx: &egui::Context,
 	) -> Option<Command> {
 		let rejoin = self.rejoin.as_mut()?;
@@ -1126,6 +1375,20 @@ impl Voice {
 					let _ = state.watch_stream(streamer);
 				}
 			}
+			if state.gateway_connected
+				&& self.live.is_some()
+				&& ui.screen.request.is_none()
+				&& state.can_stream(rejoin.channel)
+				&& !self.screen.active()
+				&& let Some(settings) = rejoin.share.take()
+			{
+				ui.screen.context = state
+					.voice
+					.active
+					.as_ref()
+					.map(|call| (state.generation, call.channel, call.request));
+				ui.screen.request = Some(ui::screen::Request::Start(settings));
+			}
 			if rejoin.camera && ui.voice_camera_available {
 				rejoin.camera = false;
 				return state.set_call_camera(true);
@@ -1147,6 +1410,38 @@ impl Voice {
 		}
 		let at = rejoin.at?;
 		let now = Instant::now();
+		// The voice server knows this session independently of the gateway, so a redial works
+		// while the gateway is still reconnecting, and in channels this account cannot join.
+		let redial = !rejoin.departed
+			&& rejoin
+				.retained
+				.as_ref()
+				.is_some_and(|retained| retained.confirmed || state.gateway_connected)
+			&& (rejoin.redials < MAX_REDIALS
+				|| !state.gateway_connected
+				|| !state.can_call(rejoin.channel));
+		if redial {
+			if now < at || self.retiring.is_some() {
+				ctx.request_repaint_after(
+					at.saturating_duration_since(now)
+						.max(Duration::from_millis(50)),
+				);
+				return None;
+			}
+			rejoin.at = None;
+			rejoin.redials = rejoin.redials.saturating_add(1);
+			let pending = rejoin.retained.as_ref().and_then(|retained| {
+				retained.pending(rejoin.generation, rejoin.channel, rejoin.had_audio)
+			});
+			if pending.is_some() {
+				note(Level::Info, "redial started", &[]);
+				self.pending = pending;
+				return None;
+			}
+			rejoin.retained = None;
+			rejoin.at = Some(now);
+			return None;
+		}
 		if now >= at && !state.gateway_connected {
 			// The gateway's reconnect event wakes the next frame.
 			return None;
@@ -1171,7 +1466,30 @@ impl Voice {
 		// Discord ignores a join for a channel it still has this account in, and no voice
 		// credentials ever arrive, so a rejoin leaves first and joins only once the departure is
 		// confirmed — the same order the official client uses.
+		if !rejoin.departed || rejoin.departure_confirmed {
+			// Leaving a channel this account may not enter by itself would lose its place, and a
+			// renewed session reports channel permissions a moment after it connects.
+			if !state.can_call(call.channel) {
+				let deadline = *rejoin
+					.access_deadline
+					.get_or_insert(now + REJOIN_ACCESS_TIMEOUT);
+				if now < deadline {
+					ctx.request_repaint_after(Duration::from_millis(250));
+					return None;
+				}
+				return self.give_up_rejoin(
+					state,
+					"Voice reconnect is no longer allowed in this channel",
+					true,
+				);
+			}
+			rejoin.access_deadline = None;
+		}
 		if !rejoin.departed {
+			rejoin.retained = None;
+			let share = self.screen.shared();
+			rejoin.share = share.or(rejoin.share);
+			self.screen.stop();
 			rejoin.departed = true;
 			rejoin.at = Some(now + REJOIN_DEPARTURE_TIMEOUT);
 			return Some(Command::Voice(voice::Command::Leave {
@@ -1232,6 +1550,8 @@ impl Voice {
 			self.pending.is_none() && self.live.is_none() && self.retiring.is_none();
 		self.poll_mic_preview(state, ui, ctx);
 		self.poll_camera_test(state, ui, ctx);
+		discord_voice::set_hardware_video(ui.voice_extras.video_hw_accel);
+		discord_voice::set_voice_priority(ui.voice_extras.voice_qos);
 		ui.voice_speaking.clear();
 		ui.voice_microphone_unavailable = false;
 		self.poll_camera_devices(state.demo, ui, ctx);
@@ -1325,8 +1645,10 @@ impl Voice {
 		// Ask again once the gateway is back instead of spending an attempt on the outage.
 		if !state.gateway_connected
 			&& let Some(pending) = self.pending.as_ref()
+			&& !pending.confirmed
 			&& let Some(rejoin) = self.rejoin.as_mut()
 			&& rejoin.at.is_none()
+			&& rejoin.recovered.is_none()
 		{
 			// If Discord already began answering the join before the gateway dropped, the account
 			// may already be in the channel and a blind second Join would be ignored — leave first.
@@ -1337,6 +1659,20 @@ impl Voice {
 			rejoin.at = Some(Instant::now());
 			self.pending = None;
 			return None;
+		}
+		// A move inside one server often keeps the voice server, and then Discord names none.
+		if let Some(pending) = self.pending.as_mut()
+			&& pending.server.is_none()
+			&& pending.fallback.is_some()
+		{
+			let waited = pending.started.elapsed();
+			if waited < MOVE_SERVER_WAIT {
+				ctx.request_repaint_after(MOVE_SERVER_WAIT - waited);
+			} else if let Some((token, endpoint, revision)) = pending.fallback.take() {
+				note(Level::Info, "keeping the voice server after a move", &[]);
+				pending.server = Some((token, endpoint));
+				pending.negotiation_revision.get_or_insert(revision);
+			}
 		}
 		if let Some(pending) = self.pending.as_ref().or_else(|| {
 			self.live
@@ -1408,6 +1744,8 @@ impl Voice {
 				|| ui.voice_ptm_active;
 			live.audio.set_controls(muted, deafened);
 			live.audio.set_processing(ui.voice_processing.effective());
+			live.audio.set_auto_sensitivity(auto_sensitivity(ui));
+			let voice_bitrate = u32::from(ui.voice_extras.voice_bitrate_kbps) * 1000;
 			live.audio.set_input_enabled(state.can_speak(call.channel));
 			live.audio
 				.set_gain(ui.voice_gain.input_percent, ui.voice_gain.output_percent);
@@ -1420,6 +1758,7 @@ impl Voice {
 				.unwrap_or(-70);
 			live.controls.send_if_modified(|control| {
 				if control.muted == muted
+					&& control.voice_bitrate == voice_bitrate
 					&& control.deafened == deafened
 					&& control.user_volumes == user_volumes
 					&& control.stream_volume == stream_volume
@@ -1428,6 +1767,7 @@ impl Voice {
 					false
 				} else {
 					control.muted = muted;
+					control.voice_bitrate = voice_bitrate;
 					control.deafened = deafened;
 					control.user_volumes = user_volumes;
 					control.stream_volume = stream_volume;
@@ -1721,8 +2061,25 @@ impl Voice {
 					.map(Id),
 			);
 		}
+		let lowered = attenuation(
+			&ui.voice_extras,
+			state.user.as_ref().map(|own| own.id),
+			ui.voice_speaking.iter().copied(),
+		);
+		if self.live.is_none() || ui.voice_extras.voice_attenuation_percent == 0 {
+			self.attenuation = None;
+		} else if lowered > 0 && self.attenuation.is_none() {
+			self.attenuation = discord_voice::attenuation::Attenuation::start();
+		}
+		if let Some(attenuation) = &mut self.attenuation {
+			attenuation.set(lowered);
+		}
 		// Discord removed this account mid-rejoin; never wait for or retry a replacement.
-		if failure == Some(discord_voice::DISCONNECTED_BY_DISCORD) && self.rejoin.is_some() {
+		// Only a redial Discord refuses before it connects falls through to a normal rejoin.
+		if failure == Some(discord_voice::DISCONNECTED_BY_DISCORD)
+			&& self.rejoin.as_ref().is_some_and(|rejoin| {
+				rejoin.retained.is_none() || self.live.as_ref().is_some_and(|live| live.cues.joined)
+			}) {
 			note(Level::Error, "removed by the service", &[]);
 			return self.give_up_rejoin(state, discord_voice::DISCONNECTED_BY_DISCORD, true);
 		}
@@ -1730,7 +2087,10 @@ impl Voice {
 			&& self
 				.live
 				.as_ref()
-				.is_some_and(|live| live.negotiation.is_some())
+				// A joined call or its rejoin owns this session and retries it; only a first join
+				// may be looking at another client's credentials.
+				.is_some_and(|live| live.negotiation.is_some() && !live.cues.joined)
+			&& self.rejoin.is_none()
 		{
 			let mut pending = self.live.as_mut().unwrap().negotiation.take().unwrap();
 			pending.failed_candidate = true;
@@ -1765,15 +2125,44 @@ impl Voice {
 		if command.is_some() {
 			return command;
 		}
-		let call = self.live.as_ref().map(|live| crate::screen::Call {
-			generation: live.generation,
-			channel: live.channel,
-			request: live.request,
-			user: live.user,
-			peer: live.peer,
-			session: live.session.as_str(),
-			identity: live.identity.clone(),
+		let redialed = self.rejoin.as_ref().and_then(|rejoin| {
+			let retained = rejoin.retained.as_ref()?;
+			Some(crate::screen::Call {
+				generation: rejoin.generation,
+				channel: rejoin.channel,
+				request: retained.request,
+				user: retained.user,
+				peer: retained.peer,
+				session: retained.session.expose(),
+				identity: retained.identity.clone(),
+			})
 		});
+		let migrated = self.pending.as_ref().and_then(|pending| {
+			Some(crate::screen::Call {
+				generation: pending.generation,
+				channel: pending.channel,
+				request: pending.request,
+				user: pending.user,
+				peer: pending.peer,
+				session: pending.session.as_ref()?.expose(),
+				identity: pending.identity.clone()?,
+			})
+		});
+		// The share outlives a redial or a server change of the same session.
+		let call = self
+			.live
+			.as_ref()
+			.map(|live| crate::screen::Call {
+				generation: live.generation,
+				channel: live.channel,
+				request: live.request,
+				user: live.user,
+				peer: live.peer,
+				session: live.session.as_str(),
+				identity: live.identity.clone(),
+			})
+			.or(migrated)
+			.or(redialed);
 		let watched = self.live.as_ref().map(|live| crate::screen::Call {
 			generation: live.generation,
 			channel: live.channel,
@@ -2238,6 +2627,7 @@ impl Voice {
 				.sensitivity_db
 				.unwrap_or(-70),
 			muted: listen_only || ui.voice_push_to_talk,
+			voice_bitrate: u32::from(ui.voice_extras.voice_bitrate_kbps) * 1000,
 			camera: 0,
 			camera_rate: ui.voice_camera_rate,
 			deafened: false,
@@ -2301,6 +2691,7 @@ impl Voice {
 		audio.set_controls(listen_only || ui.voice_push_to_talk, false);
 		audio.set_input_enabled(input_enabled);
 		audio.set_processing(ui.voice_processing.effective());
+		audio.set_auto_sensitivity(auto_sensitivity(ui));
 		audio.set_gain(ui.voice_gain.input_percent, ui.voice_gain.output_percent);
 		let session = Secret::new(
 			pending
@@ -2318,6 +2709,10 @@ impl Voice {
 		let (token, endpoint) = pending.server.as_ref().ok_or("Missing voice server")?;
 		let token = Secret::new(token.expose().to_owned()).map_err(|_| "Invalid voice token")?;
 		let endpoint = endpoint.clone();
+		let server = (
+			Secret::new(token.expose().to_owned()).map_err(|_| "Invalid voice token")?,
+			endpoint.clone(),
+		);
 		let sanitized_endpoint = ui::sanitize_rtc_endpoint(&endpoint).map(|ep| ep.host);
 		let credentials = voice::VoiceConnection {
 			channel: pending.channel,
@@ -2329,7 +2724,10 @@ impl Voice {
 			token,
 			endpoint,
 		};
-		let identity = discord_voice::Identity::generate();
+		let identity = pending
+			.identity
+			.clone()
+			.unwrap_or_else(discord_voice::Identity::generate);
 		let media_identity = identity.clone();
 		let transport_failure = failure.clone();
 		let wake = ctx.clone();
@@ -2467,9 +2865,10 @@ impl Voice {
 			status_popout,
 			had_audio,
 			stream_audio,
+			server,
 			moved: None,
 			closed: None,
-			negotiation: Some(pending),
+			negotiation: (!pending.confirmed).then_some(pending),
 		});
 		Ok(())
 	}
@@ -3032,13 +3431,17 @@ mod tests {
 			generation: state.generation,
 			channel: Id(25),
 			attempt: 2,
-			at: Some(Instant::now() + REJOIN_DELAYS[1]),
+			at: Some(Instant::now() + Duration::from_secs(5)),
 			recovered: None,
 			camera: false,
 			watching: Vec::new(),
 			had_audio: false,
 			departed: false,
 			departure_confirmed: false,
+			retained: None,
+			redials: 0,
+			share: None,
+			access_deadline: None,
 		});
 		let mut stale = Event::Voice(voice::Event::Departed {
 			channel: Id(25),
@@ -3082,10 +3485,14 @@ mod tests {
 			had_audio: false,
 			departed: false,
 			departure_confirmed: false,
+			retained: None,
+			redials: 0,
+			share: None,
+			access_deadline: None,
 		});
 		let command = manager.poll_rejoin(
 			&mut state,
-			&ui::MessagingUi::default(),
+			&mut ui::MessagingUi::default(),
 			&egui::Context::default(),
 		);
 		assert!(
@@ -3095,17 +3502,37 @@ mod tests {
 	}
 
 	#[test]
+	fn other_apps_are_lowered_only_for_the_chosen_speakers() {
+		let mut extras = model::user_settings::VoiceExtrasPreferences {
+			voice_attenuation_percent: 60,
+			..Default::default()
+		};
+		let own = Some(Id(1));
+		assert_eq!(attenuation(&extras, own, [Id(1), Id(2)]), 0);
+		extras.voice_attenuation_others = true;
+		assert_eq!(attenuation(&extras, own, [Id(1)]), 0);
+		assert_eq!(attenuation(&extras, own, [Id(2)]), 60);
+		extras.voice_attenuation_self = true;
+		assert_eq!(attenuation(&extras, own, [Id(1)]), 60);
+		assert_eq!(attenuation(&extras, own, []), 0);
+	}
+
+	#[test]
 	fn a_failed_rejoin_leaves_the_channel_and_plays_the_leave_cue() {
 		let mut state = test_support::demo_state();
 		state.demo = false;
 		state.start_call(Id(25), false).unwrap();
 		let request = state.voice.active.as_ref().unwrap().request;
-		state.reconnect_call(request, 3, "Voice socket failed; rejoin the call");
+		state.reconnect_call(
+			request,
+			voice::MAX_REJOIN_ATTEMPTS,
+			"Voice socket failed; rejoin the call",
+		);
 		let mut manager = Voice::default();
 		manager.rejoin = Some(Rejoin {
 			generation: state.generation,
 			channel: Id(25),
-			attempt: 3,
+			attempt: voice::MAX_REJOIN_ATTEMPTS,
 			at: None,
 			recovered: None,
 			camera: false,
@@ -3113,6 +3540,10 @@ mod tests {
 			had_audio: false,
 			departed: true,
 			departure_confirmed: true,
+			retained: None,
+			redials: 0,
+			share: None,
+			access_deadline: None,
 		});
 		assert!(!manager.leave_cue);
 		let command = manager.fail_or_rejoin(&mut state, "Rejoin failed");
@@ -3150,6 +3581,10 @@ mod tests {
 			had_audio: false,
 			departed: true,
 			departure_confirmed: true,
+			retained: None,
+			redials: 0,
+			share: None,
+			access_deadline: None,
 		});
 		assert!(matches!(
 			manager.fail_or_rejoin(&mut state, "Audio devices stopped"),
@@ -3182,6 +3617,10 @@ mod tests {
 			had_audio: false,
 			departed: true,
 			departure_confirmed: true,
+			retained: None,
+			redials: 0,
+			share: None,
+			access_deadline: None,
 		});
 		let mut ui = ui::MessagingUi::default();
 		let context = egui::Context::default();
@@ -3195,7 +3634,7 @@ mod tests {
 				}))
 			)
 		};
-		assert!(is_join(&manager.poll_rejoin(&mut state, &ui, &context)));
+		assert!(is_join(&manager.poll_rejoin(&mut state, &mut ui, &context)));
 		manager.begin(&state, false).unwrap();
 		// The gateway drops before Discord answers the join: that answer is lost.
 		state.gateway_connected = false;
@@ -3257,8 +3696,12 @@ mod tests {
 			had_audio: false,
 			departed: true,
 			departure_confirmed: true,
+			retained: None,
+			redials: 0,
+			share: None,
+			access_deadline: None,
 		});
-		let ui = ui::MessagingUi::default();
+		let mut ui = ui::MessagingUi::default();
 		let context = egui::Context::default();
 		// A later socket resume interrupts the recovered call: the timer restarts.
 		state.apply_voice(voice::Event::Progress {
@@ -3266,7 +3709,7 @@ mod tests {
 			request,
 			phase: Phase::Securing,
 		});
-		assert!(manager.poll_rejoin(&mut state, &ui, &context).is_none());
+		assert!(manager.poll_rejoin(&mut state, &mut ui, &context).is_none());
 		let rejoin = manager
 			.rejoin
 			.as_ref()
@@ -3278,10 +3721,10 @@ mod tests {
 			request,
 			phase: Phase::Connected,
 		});
-		assert!(manager.poll_rejoin(&mut state, &ui, &context).is_none());
+		assert!(manager.poll_rejoin(&mut state, &mut ui, &context).is_none());
 		assert!(manager.rejoin.as_ref().unwrap().recovered.is_some());
 		manager.rejoin.as_mut().unwrap().recovered = Some(stable_since);
-		assert!(manager.poll_rejoin(&mut state, &ui, &context).is_none());
+		assert!(manager.poll_rejoin(&mut state, &mut ui, &context).is_none());
 		assert!(
 			manager.rejoin.is_none(),
 			"stable long enough renews the budget"
@@ -3577,6 +4020,10 @@ mod tests {
 			ui_focused: Arc::new(std::sync::atomic::AtomicBool::new(true)),
 			status_popout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			had_audio: false,
+			server: (
+				Secret::new("synthetic-token".into()).unwrap(),
+				"synthetic.discord.media".into(),
+			),
 			stream_audio,
 		});
 		let failure = |revision| {
@@ -3915,6 +4362,10 @@ mod tests {
 			ui_focused: Arc::new(std::sync::atomic::AtomicBool::new(true)),
 			status_popout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			had_audio: true,
+			server: (
+				Secret::new("old-token".into()).unwrap(),
+				"old.discord.media".into(),
+			),
 			stream_audio,
 		});
 
@@ -3989,11 +4440,15 @@ mod tests {
 			had_audio: true,
 			departed: true,
 			departure_confirmed: true,
+			retained: None,
+			redials: 0,
+			share: None,
+			access_deadline: None,
 		});
 		let mut ui = ui::MessagingUi::default();
 		let ctx = egui::Context::default();
 		assert!(matches!(
-			manager.poll_rejoin(&mut state, &ui, &ctx),
+			manager.poll_rejoin(&mut state, &mut ui, &ctx),
 			Some(Command::Voice(voice::Command::Join { .. }))
 		));
 		manager.begin(&state, false).unwrap();
@@ -4014,7 +4469,7 @@ mod tests {
 		));
 		// Gateway drop while awaiting Departed resets `departed` so Leave is resent on reconnect.
 		state.gateway_connected = false;
-		assert!(manager.poll_rejoin(&mut state, &ui, &ctx).is_none());
+		assert!(manager.poll_rejoin(&mut state, &mut ui, &ctx).is_none());
 		assert!(!manager.rejoin.as_ref().unwrap().departed);
 
 		// Once the rejoined call connects, previously watched active streamers are restored.
@@ -4023,7 +4478,7 @@ mod tests {
 		active.reconnecting = None;
 		active.phase = Phase::Connected;
 		active.watching.clear();
-		assert!(manager.poll_rejoin(&mut state, &ui, &ctx).is_none());
+		assert!(manager.poll_rejoin(&mut state, &mut ui, &ctx).is_none());
 		assert_eq!(state.voice.active.as_ref().unwrap().watching, vec![Id(3)]);
 	}
 }

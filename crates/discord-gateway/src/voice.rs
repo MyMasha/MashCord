@@ -124,6 +124,21 @@ impl Calls {
 			self.camera = false;
 		}
 	}
+	/// The channel became invisible to this account. A confirmed call inside it goes on: a
+	/// moderator can place a member in a channel they cannot see, and a real removal still
+	/// arrives as a voice state.
+	pub(super) fn hide(&mut self, channel: Id) {
+		if !(self.session_confirmed
+			&& self.active_guild.is_some()
+			&& self.active.is_some_and(|(active, _)| active == channel))
+		{
+			self.invalidate(channel);
+		}
+	}
+	/// Whether this device's call is in `channel`, so its deletion must end the call.
+	pub(super) fn in_channel(&self, channel: Id) -> bool {
+		self.active.is_some_and(|(active, _)| active == channel)
+	}
 	pub(super) fn has_call(&self) -> bool {
 		self.active.is_some() || self.departing.is_some()
 	}
@@ -1060,7 +1075,7 @@ impl Calls {
 				return Ok(());
 			}
 		}
-		let allowed = state
+		let mut allowed = state
 			.channel_id
 			.is_none_or(|channel| self.allowed.get(&channel) == Some(&state.guild_id));
 		if !allowed && !own {
@@ -1073,9 +1088,10 @@ impl Calls {
 			&& self.active_guild == state.guild_id;
 		// Someone moved this device's own confirmed session to another voice channel of the
 		// server (unverified: the moved voice state keeps its session ID). The call follows it;
-		// a different session there is still another client taking the call over.
+		// a different session there is still another client taking the call over. A moderator
+		// can move it into a channel this account cannot join or even see by itself, so the
+		// destination needs no prior admission.
 		if own
-			&& allowed
 			&& !matches_active
 			&& self.session_confirmed
 			&& self.active_guild.is_some()
@@ -1088,6 +1104,8 @@ impl Calls {
 					.is_some_and(|active| active.expose() == session.as_str())
 			}) {
 			self.active = Some((channel, request));
+			self.allowed.insert(channel, state.guild_id);
+			allowed = true;
 			self.clear_streams();
 			self.camera = false;
 			matches_active = true;
@@ -2420,6 +2438,67 @@ mod tests {
 			);
 			assert_eq!(calls.active, Some((Id(21), 6)));
 		}
+	}
+
+	#[test]
+	fn a_moderator_can_move_this_call_into_a_channel_it_cannot_see() {
+		let mut calls = Calls::default();
+		calls.allowed.insert(Id(20), Some(Id(10)));
+		let events = Mutex::new(Vec::new());
+		let emit = |event| {
+			events.lock().unwrap().push(event);
+			Ok(())
+		};
+		calls
+			.packet(Command::Join {
+				channel: Id(20),
+				request: 5,
+				ring: false,
+				mute: false,
+				deaf: false,
+			})
+			.unwrap();
+		let update = |channel: Option<Id>| {
+			serde_json::to_vec(
+				&json!({"guild_id":Id(10),"channel_id":channel,"user_id":Id(1),"session_id":"local"}),
+			)
+			.unwrap()
+		};
+		calls
+			.dispatch(
+				"VOICE_STATE_UPDATE",
+				&update(Some(Id(20))),
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		confirm_transport(&mut calls, &emit);
+		events.lock().unwrap().clear();
+
+		// Channel 21 was never admitted: it is private to this account.
+		calls
+			.dispatch(
+				"VOICE_STATE_UPDATE",
+				&update(Some(Id(21))),
+				Some(Id(1)),
+				&emit,
+			)
+			.unwrap();
+		assert_eq!(calls.active, Some((Id(21), 5)));
+		assert_eq!(calls.active_session.as_ref().unwrap().expose(), "local");
+		assert!(
+			events
+				.lock()
+				.unwrap()
+				.iter()
+				.any(|event| matches!(event, Event::Voice(voice::Event::Moved { .. })))
+		);
+
+		// Discord then reports the channel as invisible; the call goes on inside it.
+		calls.hide(Id(21));
+		assert!(calls.has_call() && calls.in_channel(Id(21)));
+		calls.invalidate(Id(21));
+		assert!(!calls.has_call());
 	}
 
 	#[test]

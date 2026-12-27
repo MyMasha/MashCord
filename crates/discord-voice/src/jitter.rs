@@ -1,10 +1,11 @@
-//! Bounded adaptive jitter buffer (20–120 ms) with Opus in-band FEC lookahead
+//! Bounded adaptive jitter buffer (40–120 ms) with Opus in-band FEC lookahead
 //! and graceful drift/reorder handling for 2.5–120 ms Opus packets.
 
 /// Maximum compressed packets retained per speaker (`16 * 1275 B <= 20.4 KiB`).
 const SLOTS: usize = 16;
-/// Lower bound on adaptive playout delay (`1 * 20 ms = 20 ms`).
-const MIN_TARGET_FRAMES: u8 = 1;
+/// Lower bound on adaptive playout delay (`2 * 20 ms = 40 ms`). One frame leaves nothing for
+/// the 20 ms playout tick itself, so ordinary scheduling made voices crackle.
+const MIN_TARGET_FRAMES: u8 = 2;
 /// Initial playout delay before the network stabilizes (`2 * 20 ms = 40 ms`).
 const DEFAULT_TARGET_FRAMES: u8 = 2;
 /// Upper bound on adaptive playout delay (`6 * 20 ms = 120 ms`).
@@ -40,7 +41,7 @@ pub(crate) struct Jitter {
 	missing: u8,
 	/// Smoothed jitter estimate in 20 ms frames (fast attack, slow release).
 	jitter_frames: f32,
-	/// Current adaptive playout delay target in 20 ms frames (`[1, 6]` = 20–120 ms).
+	/// Current adaptive playout delay target in 20 ms frames (`[2, 6]` = 40–120 ms).
 	target_frames: u8,
 	/// Consecutive clean in-order packets popped without late/missing events.
 	steady_frames: u16,
@@ -86,13 +87,13 @@ impl Jitter {
 		self.excess_streak = 0;
 	}
 
-	/// Current adaptive playout target in 20 ms frame units (`1..=6`).
+	/// Current adaptive playout target in 20 ms frame units (`2..=6`).
 	#[cfg(test)]
 	pub fn target_frames(&self) -> u8 {
 		self.target_frames
 	}
 
-	/// Current adaptive playout target in milliseconds (`20..=120`).
+	/// Current adaptive playout target in milliseconds (`40..=120`).
 	#[cfg(test)]
 	pub fn target_delay_ms(&self) -> u16 {
 		u16::from(self.target_frames) * 20
@@ -350,7 +351,7 @@ mod tests {
 		let mut jitter = Jitter::default();
 		assert_eq!(jitter.target_delay_ms(), 40);
 
-		// Steady in-order stream relaxes smoothly down to the 20 ms floor.
+		// A steady in-order stream stays at the 40 ms floor.
 		let mut seq = 0u16;
 		jitter.push(seq, vec![0]);
 		seq = seq.wrapping_add(1);
@@ -361,7 +362,7 @@ mod tests {
 			seq = seq.wrapping_add(1);
 			assert!(matches!(jitter.pop_next(), PopResult::Packet(_)));
 		}
-		assert_eq!(jitter.target_delay_ms(), 20);
+		assert_eq!(jitter.target_delay_ms(), 40);
 
 		// Late packet spike expands quickly and clamps cleanly at 120 ms ceiling.
 		let late_seq = seq.wrapping_sub(5);
@@ -373,13 +374,13 @@ mod tests {
 		jitter.push(seq.wrapping_sub(12), vec![88]);
 		assert_eq!(jitter.target_delay_ms(), 120);
 
-		// Sustained steady playback relaxes gradually back down to 20 ms.
+		// Sustained steady playback relaxes gradually back down to 40 ms.
 		for _ in 0..450 {
 			jitter.push(seq, vec![seq as u8]);
 			seq = seq.wrapping_add(1);
 			assert!(matches!(jitter.pop_next(), PopResult::Packet(_)));
 		}
-		assert_eq!(jitter.target_delay_ms(), 20);
+		assert_eq!(jitter.target_delay_ms(), 40);
 	}
 
 	#[test]

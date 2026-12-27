@@ -288,11 +288,16 @@ impl CameraEncoder {
 			config,
 			crate::video_encode::SourceFormat::Rgb,
 		)
-		.ok();
+		.ok()
+		.filter(|_| crate::options::hardware_video());
 		#[cfg(target_os = "windows")]
-		let hardware = crate::video_encode::hardware::Encoder::new(config).ok();
+		let hardware = crate::options::hardware_video()
+			.then(|| crate::video_encode::hardware::Encoder::new(config).ok())
+			.flatten();
 		#[cfg(target_os = "linux")]
-		let hardware = encode_linux::Encoder::new(config).ok();
+		let hardware = crate::options::hardware_video()
+			.then(|| encode_linux::Encoder::new(config).ok())
+			.flatten();
 		#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 		let software = if hardware.is_some() {
 			None

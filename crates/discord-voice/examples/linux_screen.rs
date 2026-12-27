@@ -42,6 +42,10 @@ mod video_receive;
 #[path = "../src/diagnostics.rs"]
 mod diagnostics;
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../src/options.rs"]
+mod options;
+#[cfg(target_os = "linux")]
 #[path = "../src/teardown.rs"]
 mod teardown;
 #[cfg(target_os = "linux")]

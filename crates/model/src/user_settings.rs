@@ -24,6 +24,12 @@ const fn is_zero_u8(v: &u8) -> bool {
 const fn is_default_ptt_release_delay(v: &u16) -> bool {
 	*v == 20
 }
+const fn is_default_voice_bitrate(v: &u16) -> bool {
+	*v == 96
+}
+const fn is_default_stream_fps(v: &u8) -> bool {
+	*v == 30
+}
 const fn is_default_percent_100(v: &u8) -> bool {
 	*v == 100
 }
@@ -145,6 +151,18 @@ pub struct VoiceExtrasPreferences {
 	pub voice_qos: bool,
 	#[serde(skip_serializing_if = "is_true")]
 	pub video_hw_accel: bool,
+	#[serde(skip_serializing_if = "is_default_voice_bitrate")]
+	pub voice_bitrate_kbps: u16,
+	/// Last screen-share height: `None` before the first share, zero for the source's own size.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub stream_height: Option<u16>,
+	#[serde(skip_serializing_if = "is_default_stream_fps")]
+	pub stream_fps: u8,
+	#[serde(skip_serializing_if = "is_true")]
+	pub stream_cursor: bool,
+	/// `None` keeps the platform's own default.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub stream_audio: Option<bool>,
 }
 
 impl Default for VoiceExtrasPreferences {
@@ -160,6 +178,11 @@ impl Default for VoiceExtrasPreferences {
 			audio_subsystem: AudioSubsystem::Standard,
 			voice_qos: false,
 			video_hw_accel: true,
+			voice_bitrate_kbps: 96,
+			stream_height: None,
+			stream_fps: 30,
+			stream_cursor: true,
+			stream_audio: None,
 		}
 	}
 }
@@ -173,6 +196,11 @@ impl VoiceExtrasPreferences {
 		self.ptt_release_delay_ms <= 2000
 			&& self.voice_attenuation_percent <= 100
 			&& self.soundboard_volume <= 200
+			&& (32..=128).contains(&self.voice_bitrate_kbps)
+			&& self
+				.stream_height
+				.is_none_or(|height| [0, 480, 720, 1080, 1440, 2160].contains(&height))
+			&& [15, 30, 60, 90, 120].contains(&self.stream_fps)
 	}
 }
 
@@ -679,6 +707,20 @@ mod tests {
 		assert!(
 			!VoiceExtrasPreferences {
 				soundboard_volume: 201,
+				..voice
+			}
+			.is_valid()
+		);
+		assert!(
+			!VoiceExtrasPreferences {
+				stream_height: Some(1081),
+				..voice
+			}
+			.is_valid()
+		);
+		assert!(
+			!VoiceExtrasPreferences {
+				voice_bitrate_kbps: 0,
 				..voice
 			}
 			.is_valid()

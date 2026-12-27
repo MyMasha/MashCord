@@ -8778,7 +8778,9 @@ impl MessagingUi {
 		self.thread_create.show(&ctx, state, &mut commands);
 		self.new_message
 			.show(&ctx, state, &mut self.avatars, &mut commands);
+		self.screen.load(&self.voice_extras);
 		self.screen.show(&ctx, state);
+		self.screen.save(&mut self.voice_extras);
 		if let Some(id) = self.timeline.channel_reference_load.take()
 			&& state.channel(id).is_none()
 			&& state.channel_reference_name(id).is_none()

@@ -4,7 +4,7 @@
 
 #[path = "../src/crypto.rs"]
 mod crypto;
-use stream_playback::{diagnostics, video_codec};
+use stream_playback::{diagnostics, options, video_codec};
 use video_codec::sps as video_sps;
 #[path = "support/stream_feedback.rs"]
 mod stream_feedback;

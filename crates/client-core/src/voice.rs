@@ -118,7 +118,7 @@ pub struct StreamPreview {
 	pub error: Option<&'static str>,
 }
 /// Automatic rejoins after joined media drops before the call fails.
-pub const MAX_REJOIN_ATTEMPTS: u8 = 3;
+pub const MAX_REJOIN_ATTEMPTS: u8 = 10;
 /// Maximum number of remote Go Live streams watched simultaneously in multi-stream view.
 pub const MAX_WATCHED_STREAMS: usize = 4;
 pub struct Call {
@@ -554,6 +554,35 @@ impl ClientState {
 			&& self.gateway_connected
 			&& self.has_voice_access(channel)
 	}
+	/// Whether this account is already inside the guild call in `channel`: it connected there or
+	/// a moderator moved it in. Staying needs no join permission; joining still does.
+	pub fn placed_in_call(&self, channel: Id) -> bool {
+		self.auth == AuthState::Authenticated
+			&& self.voice.active.as_ref().is_some_and(|call| {
+				call.channel == channel
+					&& call.guild.is_some()
+					&& call.connected_at.is_some()
+					&& call.phase != Phase::Failed
+			})
+	}
+	/// Whether the current call in `channel` may continue, unlike [`Self::can_call`] which
+	/// decides whether a new join is possible.
+	pub fn can_stay_in_call(&self, channel: Id) -> bool {
+		self.can_call(channel)
+			|| (!self.demo && self.gateway_connected && self.placed_in_call(channel))
+	}
+	/// Whether a removal of this account from the call it is in comes from a connection loss
+	/// rather than a moderator: media is already down, or Discord is replaying what happened
+	/// while the gateway was away.
+	pub fn removal_is_outage(&self) -> bool {
+		self.voice.active.as_ref().is_some_and(|call| {
+			call.phase != Phase::Failed
+				&& (call.reconnecting.is_some()
+					|| (call.connected_at.is_some()
+						&& (!self.gateway_connected
+							|| !matches!(call.phase, Phase::Connected | Phase::Waiting))))
+		})
+	}
 	/// Why `channel` has no room for this account, if it is full: the most people a call can
 	/// hold, or a guild channel's user limit, which members allowed to move others bypass.
 	pub fn call_full(&self, channel: Id) -> Option<&'static str> {
@@ -611,7 +640,7 @@ impl ClientState {
 	pub fn has_camera_access(&self, channel: Id) -> bool {
 		!self.demo
 			&& self.auth == AuthState::Authenticated
-			&& self.has_voice_access(channel)
+			&& (self.has_voice_access(channel) || self.placed_in_call(channel))
 			&& self.permission(channel, model::permissions::STREAM) == Some(true)
 	}
 	pub fn start_call(&mut self, channel: Id, ring: bool) -> Option<crate::Command> {
@@ -786,7 +815,7 @@ impl ClientState {
 	}
 	pub fn set_call_mute(&mut self, muted: bool, deafened: bool) -> Option<crate::Command> {
 		let channel = self.voice.active.as_ref()?.channel;
-		if !self.demo && !self.can_call(channel) {
+		if !self.demo && !self.can_stay_in_call(channel) {
 			return None;
 		}
 		let muted = muted || (!self.demo && !self.can_speak(channel));
@@ -1211,11 +1240,18 @@ impl ClientState {
 				}) {
 					self.voice.preview = None;
 				}
+				let outage = self.removal_is_outage();
 				let Some(call) = &mut self.voice.active else {
 					return;
 				};
 				if self.user.as_ref().is_some_and(|u| u.id == user) {
 					if request != Some(call.request) {
+						return;
+					}
+					if outage && channel.is_none() && guild == call.guild {
+						// The connection loss cost this account its place; the rejoin takes it back.
+						call.participants.retain(|p| p.user != user);
+						self.voice.departed = Some((call.channel, call.request));
 						return;
 					}
 					if channel != Some(call.channel) || guild != call.guild {
@@ -1550,6 +1586,22 @@ impl ClientState {
 			self.voice.active = None;
 		}
 	}
+	/// A fresh gateway session: Discord dropped every voice state of the previous one. A call
+	/// this device had joined stays, already departed, for the desktop to rejoin.
+	pub(crate) fn resync_voice(&mut self, reason: &'static str) {
+		let kept = self.voice.active.take_if(|call| {
+			call.phase != Phase::Failed
+				&& (call.connected_at.is_some() || call.reconnecting.is_some())
+		});
+		self.disconnect_voice(reason);
+		if let Some(mut call) = kept {
+			call.phase = Phase::Connecting;
+			call.participants.clear();
+			call.reconnecting.get_or_insert((1, reason));
+			self.voice.departed = Some((call.channel, call.request));
+			self.voice.active = Some(call);
+		}
+	}
 	pub fn disconnect_voice(&mut self, reason: &'static str) {
 		self.voice.outgoing = None;
 		self.voice.dm_calls.clear();
@@ -1639,6 +1691,55 @@ mod tests {
 		};
 		crate::tests::grant_permissions(&mut state);
 		state
+	}
+
+	#[test]
+	fn a_connected_call_outlives_an_outage_but_not_a_removal() {
+		let joined = || {
+			let mut state = stream_preview_state();
+			state.start_call(Id(20), false).unwrap();
+			let call = state.voice.active.as_mut().unwrap();
+			call.phase = Phase::Connected;
+			call.connected_at = Some(std::time::Instant::now());
+			state
+		};
+
+		// The channel turning invisible does not end a call this account is in.
+		let mut state = joined();
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::Unavailable(Id(20)),
+		});
+		assert!(state.placed_in_call(Id(20)));
+
+		// While everything is connected, a removal is a moderator's decision.
+		assert!(!state.removal_is_outage());
+		state.gateway_connected = false;
+		assert!(state.removal_is_outage());
+
+		// A renewed gateway session keeps a joined call for the rejoin, and only that.
+		let mut state = joined();
+		let request = state.voice.active.as_ref().unwrap().request;
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::Resync,
+		});
+		let call = state.voice.active.as_ref().unwrap();
+		assert!(call.phase == Phase::Connecting && call.reconnecting.is_some());
+		assert_eq!(state.voice.departed, Some((Id(20), request)));
+		let mut state = joined();
+		state.voice.active.as_mut().unwrap().connected_at = None;
+		state.apply(Envelope {
+			generation: state.generation,
+			event: CoreEvent::Resync,
+		});
+		assert!(
+			state
+				.voice
+				.active
+				.as_ref()
+				.is_none_or(|call| call.phase == Phase::Failed)
+		);
 	}
 
 	#[test]

@@ -812,6 +812,11 @@ impl State {
 			&& self.permission(channel, p::ATTACH_FILES) == Some(true)
 	}
 	pub fn can_speak(&self, channel: Id) -> bool {
+		// Discord suppresses a member it moved into a channel they may not speak in; that
+		// arrives as a server mute, so the missing join permission alone never mutes here.
+		if self.placed_in_call(channel) && !self.has_voice_access(channel) {
+			return true;
+		}
 		self.permission(channel, p::VIEW_CHANNEL | p::CONNECT | p::SPEAK) == Some(true)
 	}
 	/// Whether an already-established screen share remains permitted to send media.
@@ -819,8 +824,8 @@ impl State {
 	pub fn has_stream_access(&self, channel: Id) -> bool {
 		!self.demo
 			&& self.auth == AuthState::Authenticated
-			&& self.has_voice_access(channel)
-			&& self.permission(channel, p::VIEW_CHANNEL | p::CONNECT | p::STREAM) == Some(true)
+			&& (self.has_voice_access(channel) || self.placed_in_call(channel))
+			&& self.permission(channel, p::STREAM) == Some(true)
 	}
 	pub fn can_stream(&self, channel: Id) -> bool {
 		self.gateway_connected && self.has_stream_access(channel)
@@ -1164,6 +1169,9 @@ impl State {
 			self.voice.preview = None;
 		}
 		if let Some(channel) = self.voice.active.as_ref().map(|call| call.channel)
+			// Discord keeps a member in the channel when join access changes under them, or when
+			// a moderator placed them there; a real removal arrives as a voice state.
+			&& !self.placed_in_call(channel)
 			&& !self.has_voice_access(channel)
 		{
 			self.end_voice_channel(channel);

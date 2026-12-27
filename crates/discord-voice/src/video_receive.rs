@@ -1117,7 +1117,7 @@ impl Backend {
 		timings: Arc<Mutex<Timings>>,
 		pool: &platform::video::BufferPool,
 	) -> Option<Self> {
-		if prefer_hardware || codec != Codec::H264 {
+		if (prefer_hardware && crate::options::hardware_video()) || codec != Codec::H264 {
 			let sink = sink.clone();
 			let counters = counters.clone();
 			let lifetime = lifetime.clone();

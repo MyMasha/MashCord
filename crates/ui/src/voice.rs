@@ -5636,6 +5636,66 @@ impl MessagingUi {
 		}
 	}
 
+	/// Options a new screen share starts with; the share dialog changes them too.
+	fn stream_defaults(&mut self, ui: &mut egui::Ui) {
+		let saved = &mut self.voice_extras;
+		let height_label = |height: Option<u16>| match height {
+			None => crate::i18n::translate("voice-extras-stream-automatic"),
+			Some(0) => crate::i18n::translate("screen-body-source"),
+			Some(height) => format!("{height}p"),
+		};
+		design::row(
+			ui,
+			"voice-extras-stream-resolution",
+			Some("voice-extras-stream-resolution-description"),
+			|ui| {
+				crate::design::Select::from_id_salt("voice-stream-resolution")
+					.selected_text(height_label(saved.stream_height))
+					.width(ui.available_width().min(180.0))
+					.show_ui(ui, |ui| {
+						for height in [
+							None,
+							Some(480),
+							Some(720),
+							Some(1080),
+							Some(1440),
+							Some(2160),
+							Some(0),
+						] {
+							ui.selectable_value(
+								&mut saved.stream_height,
+								height,
+								height_label(height),
+							);
+						}
+					});
+			},
+		);
+		design::card_divider(ui);
+		design::row(ui, "screen-body-frame-rate", None, |ui| {
+			crate::design::Select::from_id_salt("voice-stream-fps")
+				.selected_text(format!("{} fps", saved.stream_fps))
+				.width(ui.available_width().min(180.0))
+				.show_ui(ui, |ui| {
+					for fps in [15, 30, 60, 90, 120] {
+						ui.selectable_value(&mut saved.stream_fps, fps, format!("{fps} fps"));
+					}
+				});
+		});
+		design::card_divider(ui);
+		design::switch(
+			ui,
+			"screen-body-show-cursor",
+			Some("screen-body-include-the-pointer-in-the-shared-video"),
+			&mut saved.stream_cursor,
+		);
+		design::card_divider(ui);
+		let mut audio = saved.stream_audio.unwrap_or(cfg!(target_os = "macos"));
+		if design::switch(ui, "screen-body-share-system-audio", None, &mut audio).changed() {
+			saved.stream_audio = Some(audio);
+		}
+	}
+
 	pub(super) fn voice_settings_content(
 		&mut self,
 		ui: &mut egui::Ui,
@@ -5713,32 +5773,40 @@ impl MessagingUi {
 			});
 			design::group(
 				ui,
-				&crate::i18n::translate("voice-extras-attenuation-group"),
-				|ui| {
-					design::slider_row(
-						ui,
-						"voice-extras-attenuation",
-						Some("voice-extras-attenuation-description"),
-						&mut self.voice_extras.voice_attenuation_percent,
-						0..=100,
-						"%",
-					);
-					design::card_divider(ui);
-					design::switch(
-						ui,
-						"voice-extras-attenuation-self",
-						None,
-						&mut self.voice_extras.voice_attenuation_self,
-					);
-					design::card_divider(ui);
-					design::switch(
-						ui,
-						"voice-extras-attenuation-others",
-						None,
-						&mut self.voice_extras.voice_attenuation_others,
-					);
-				},
+				&crate::i18n::translate("voice-extras-stream-group"),
+				|ui| self.stream_defaults(ui),
 			);
+			// Only Windows lets an app change the volume of others.
+			if cfg!(target_os = "windows") {
+				design::group(
+					ui,
+					&crate::i18n::translate("voice-extras-attenuation-group"),
+					|ui| {
+						design::slider_row(
+							ui,
+							"voice-extras-attenuation",
+							Some("voice-extras-attenuation-description"),
+							&mut self.voice_extras.voice_attenuation_percent,
+							0..=100,
+							"%",
+						);
+						design::card_divider(ui);
+						design::switch(
+							ui,
+							"voice-extras-attenuation-self",
+							None,
+							&mut self.voice_extras.voice_attenuation_self,
+						);
+						design::card_divider(ui);
+						design::switch(
+							ui,
+							"voice-extras-attenuation-others",
+							None,
+							&mut self.voice_extras.voice_attenuation_others,
+						);
+					},
+				);
+			}
 			design::group(
 				ui,
 				&crate::i18n::translate("voice-extras-advanced-group"),
@@ -5752,38 +5820,13 @@ impl MessagingUi {
 						"%",
 					);
 					design::card_divider(ui);
-					design::row(
+					design::slider_row(
 						ui,
-						"voice-extras-audio-subsystem",
-						Some("voice-extras-audio-subsystem-description"),
-						|ui| {
-							let subsystem_key =
-								|sub: model::user_settings::AudioSubsystem| match sub {
-									model::user_settings::AudioSubsystem::Standard => {
-										"voice-extras-subsystem-standard"
-									}
-									model::user_settings::AudioSubsystem::Legacy => {
-										"voice-extras-subsystem-legacy"
-									}
-									model::user_settings::AudioSubsystem::Experimental => {
-										"voice-extras-subsystem-experimental"
-									}
-								};
-							crate::design::Select::from_id_salt("voice-audio-subsystem")
-								.selected_text(crate::i18n::translate(subsystem_key(
-									self.voice_extras.audio_subsystem,
-								)))
-								.width(ui.available_width().min(180.0))
-								.show_ui(ui, |ui| {
-									for sub in model::user_settings::AudioSubsystem::ALL {
-										ui.selectable_value(
-											&mut self.voice_extras.audio_subsystem,
-											sub,
-											crate::i18n::translate(subsystem_key(sub)),
-										);
-									}
-								});
-						},
+						"voice-extras-bitrate",
+						Some("voice-extras-bitrate-description"),
+						&mut self.voice_extras.voice_bitrate_kbps,
+						32..=128,
+						" kb/s",
 					);
 					design::card_divider(ui);
 					design::switch(
@@ -7101,36 +7144,39 @@ impl MessagingUi {
 				egui::Shape::rect_filled(response.rect.shrink(4.0), 8, fill),
 			);
 		}
-		if self.screen.busy {
-			egui::Popup::menu(&response)
-				.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-				.show(|ui| {
-					if ui
-						.button(crate::i18n::translate("screen-live-change-source"))
-						.clicked()
-					{
-						self.screen.launch(state);
-						ui.close();
-					}
-					if ui
-						.button(crate::i18n::translate("screen-live-change-quality"))
-						.clicked()
-					{
-						self.screen.launch(state);
-						ui.close();
-					}
-					ui.separator();
-					if ui
-						.button(crate::i18n::translate("screen-live-stop"))
-						.clicked()
-					{
-						self.screen.stop();
-						ui.close();
-					}
-				});
-		} else if response.clicked() {
-			self.screen.launch(state);
+		self.screen_share_action(&response, state);
+	}
+
+	/// Opens the share dialog, or the change and stop menu while a share is running.
+	fn screen_share_action(&mut self, response: &egui::Response, state: &State) {
+		if !self.screen.busy {
+			if response.clicked() {
+				self.screen.launch(state);
+			}
+			return;
 		}
+		egui::Popup::menu(response)
+			.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+			.show(|ui| {
+				let mut change = ui
+					.button(crate::i18n::translate("screen-live-change-source"))
+					.clicked();
+				change |= ui
+					.button(crate::i18n::translate("screen-live-change-quality"))
+					.clicked();
+				if change {
+					self.screen.launch(state);
+					ui.close();
+				}
+				ui.separator();
+				if ui
+					.button(crate::i18n::translate("screen-live-stop"))
+					.clicked()
+				{
+					self.screen.stop();
+					ui.close();
+				}
+			});
 	}
 
 	/// Soundboard popover trigger shared by the Voice control bar and Stage channel view.
@@ -7831,9 +7877,14 @@ impl MessagingUi {
 		let reconnecting = call.reconnecting;
 		let reconnecting_title =
 			reconnecting.map(|_| crate::i18n::translate("voice-voice-card-section-reconnecting"));
-		let channel = state
-			.channel(call.channel)
-			.map_or("Direct message", |c| c.name.as_str());
+		let channel = state.channel(call.channel).map_or(
+			if call.guild.is_some() {
+				"Private channel"
+			} else {
+				"Direct message"
+			},
+			|c| c.name.as_str(),
+		);
 		let guild = call
 			.guild
 			.and_then(|id| state.guild(id))
@@ -7873,7 +7924,6 @@ impl MessagingUi {
 		let mut leave_clicked = false;
 		let mut switch_to_channel = false;
 		let mut camera_clicked = false;
-		let mut share_clicked = false;
 		egui::Frame::new()
 			.inner_margin(egui::Margin {
 				left: 8,
@@ -8139,7 +8189,7 @@ impl MessagingUi {
 						&crate::i18n::translate("voice-voice-card-section-camera-settings"),
 					);
 					self.camera_settings_popup(&camera_settings, state.demo);
-					share_clicked = card_action(
+					let share = card_action(
 						ui,
 						width,
 						if self.screen.busy {
@@ -8150,7 +8200,7 @@ impl MessagingUi {
 						can_share,
 						self.screen.busy,
 						if self.screen.busy {
-							"Stop sharing"
+							"screen-live-options"
 						} else {
 							"Share your screen"
 						},
@@ -8158,15 +8208,15 @@ impl MessagingUi {
 							if let Some(status) = self.screen.capture_status {
 								status
 							} else if self.screen.busy {
-								"Stop sharing your screen"
+								"screen-live-options"
 							} else {
 								"Share a screen or window"
 							}
 						} else {
 							"Screen sharing requires a connected call and video permission on a supported desktop."
 						},
-					)
-					.clicked();
+					);
+					self.screen_share_action(&share, state);
 					if card_action(
 						ui,
 						width,
@@ -8212,9 +8262,6 @@ impl MessagingUi {
 		if camera_clicked && let Some(command) = state.set_call_camera(!camera) {
 			self.voice_camera_status = "";
 			commands.push(command);
-		}
-		if share_clicked {
-			self.screen.launch(state);
 		}
 	}
 

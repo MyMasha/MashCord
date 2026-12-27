@@ -11,6 +11,8 @@ use std::borrow::Cow;
 
 pub enum Request {
 	Start(Settings),
+	/// Another source or quality for the running share; viewers stay connected.
+	Change(Settings),
 	Stop,
 }
 
@@ -39,6 +41,10 @@ pub struct ScreenUi {
 	pub viewer_ids: Vec<Id>,
 	/// Kept apart from the dialog so later picker changes do not relabel a running share.
 	pub(crate) started: Option<LiveShare>,
+	/// Source of the running share, selected again when the dialog reopens.
+	source: Option<SourceId>,
+	/// What was shared before a requested change, restored if the change fails.
+	previous: Option<(Option<LiveShare>, Option<SourceId>)>,
 	/// Owned when it carries a run-time detail such as a Windows error code.
 	pub status: Cow<'static, str>,
 	pub capture_status: Option<&'static str>,
@@ -47,6 +53,8 @@ pub struct ScreenUi {
 	/// The share is running and the local picture is intentionally not updating.
 	pub preview_paused: bool,
 	resolution: Resolution,
+	/// Last chosen resolution, offered first; `None` until one was chosen.
+	preferred: Option<Resolution>,
 	/// Selection the current resolution was chosen for. `None` until sources arrive.
 	quality_for: Option<SourceId>,
 	fps: u32,
@@ -67,12 +75,15 @@ impl Default for ScreenUi {
 			viewers: 0,
 			viewer_ids: Vec::new(),
 			started: None,
+			source: None,
+			previous: None,
 			status: Cow::Borrowed(""),
 			capture_status: None,
 			supported: false,
 			preview: None,
 			preview_paused: false,
 			resolution: Resolution::Source,
+			preferred: None,
 			quality_for: None,
 			fps: 30,
 			cursor: true,
@@ -87,16 +98,45 @@ impl ScreenUi {
 		}
 	}
 
+	/// Picks up the saved share options; an open dialog keeps what is being chosen.
+	pub(crate) fn load(&mut self, saved: &model::user_settings::VoiceExtrasPreferences) {
+		if self.open {
+			return;
+		}
+		self.preferred = saved.stream_height.map(Resolution::from_height);
+		self.fps = u32::from(saved.stream_fps);
+		self.cursor = saved.stream_cursor;
+		self.audio = saved.stream_audio.unwrap_or(cfg!(target_os = "macos"));
+	}
+
+	/// Remembers the options of a share that was just requested.
+	pub(crate) fn save(&self, saved: &mut model::user_settings::VoiceExtrasPreferences) {
+		if matches!(self.request, Some(Request::Start(_) | Request::Change(_))) {
+			saved.stream_height = Some(self.resolution.saved_height());
+			saved.stream_fps = u8::try_from(self.fps).unwrap_or(30);
+			saved.stream_cursor = self.cursor;
+			saved.stream_audio = Some(self.audio);
+		}
+	}
+
+	/// The requested change could not start, so the previous picture is still shared.
+	pub fn change_failed(&mut self) {
+		if let Some((started, source)) = self.previous.take() {
+			self.started = started;
+			self.source = source;
+		}
+	}
+	pub fn change_applied(&mut self) {
+		self.previous = None;
+	}
+
 	pub(crate) fn launch(&mut self, state: &State) {
 		let Some(call) = &state.voice.active else {
 			return;
 		};
 		self.context = Some((state.generation, call.channel, call.request));
 		self.open = true;
-		if self.busy && !self.sources.is_empty() {
-			return;
-		}
-		self.selected = None;
+		self.selected = if self.busy { self.source } else { None };
 		self.quality_for = None;
 		self.sources.clear();
 		if state.demo {
@@ -126,7 +166,9 @@ impl ScreenUi {
 					},
 				]
 			};
-			self.selected = self.sources.first().map(|source| source.id);
+			self.selected = self
+				.selected
+				.or_else(|| self.sources.first().map(|source| source.id));
 			self.status = "Offline preview · no screen is captured".into();
 		} else {
 			self.refresh_requested = true;
@@ -158,7 +200,9 @@ impl ScreenUi {
 			return;
 		}
 		if self.quality_for.is_none() && self.quality_for != self.selected {
-			self.resolution = preferred_resolution(&offered);
+			self.resolution = self
+				.preferred
+				.unwrap_or_else(|| preferred_resolution(&offered));
 		}
 		self.quality_for = self.selected;
 		if !offered.contains(&self.resolution) {
@@ -209,6 +253,8 @@ impl ScreenUi {
 			self.refresh_requested = false;
 			self.sharing = false;
 			self.started = None;
+			self.source = None;
+			self.previous = None;
 		}
 		if !self.open {
 			return;
@@ -217,7 +263,11 @@ impl ScreenUi {
 		let mut share = false;
 		let response = crate::dialog::Dialog::new(
 			"screen-share-settings",
-			crate::i18n::translate("screen-show-share-your-screen"),
+			crate::i18n::translate(if self.busy {
+				"screen-live-options"
+			} else {
+				"screen-show-share-your-screen"
+			}),
 		)
 		.subtitle(crate::i18n::translate(
 			"screen-show-choose-what-people-in-this-call-can-see",
@@ -228,7 +278,8 @@ impl ScreenUi {
 			d.footer(|ui| {
 				let allowed = !state.demo
 					&& self.supported
-					&& !self.busy && self.settings().is_some()
+					&& (!self.busy || self.sharing)
+					&& self.settings().is_some()
 					&& state.voice.active.as_ref().is_some_and(|call| {
 						matches!(call.phase, Phase::Connected | Phase::Waiting)
 							&& state.can_stream(call.channel)
@@ -236,7 +287,11 @@ impl ScreenUi {
 				ui.add_enabled_ui(allowed, |ui| {
 					share = crate::dialog::action(
 						ui,
-						"screen-show-share-screen",
+						if self.busy {
+							"screen-live-apply"
+						} else {
+							"screen-show-share-screen"
+						},
 						crate::dialog::Action::Primary,
 					)
 					.clicked();
@@ -251,13 +306,21 @@ impl ScreenUi {
 			&& !cancel
 			&& let Some(settings) = self.settings()
 		{
+			if self.busy && self.previous.is_none() {
+				self.previous = Some((self.started.clone(), self.source));
+			}
+			self.source = Some(settings.source);
 			self.started = self.selected_source().map(|source| LiveShare {
 				title: (!matches!(source.id, SourceId::SystemPicker | SourceId::Portal))
 					.then(|| source.name.clone()),
 				height: settings.height,
 				fps: settings.fps,
 			});
-			self.request = Some(Request::Start(settings));
+			self.request = Some(if self.busy {
+				Request::Change(settings)
+			} else {
+				Request::Start(settings)
+			});
 		}
 		if cancel || share {
 			self.open = false;
@@ -568,6 +631,59 @@ fn segment(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_running_share_can_change_and_its_options_are_remembered() {
+		let mut picker = ScreenUi {
+			busy: true,
+			sharing: true,
+			source: Some(SourceId::Display(1)),
+			resolution: Resolution::from_height(720),
+			fps: 60,
+			cursor: false,
+			audio: true,
+			..Default::default()
+		};
+		let settings = Settings {
+			source: SourceId::Window(7),
+			width: 1280,
+			height: 720,
+			fps: 60,
+			cursor: false,
+			audio: true,
+		};
+		picker.request = Some(Request::Change(settings));
+		let mut saved = model::user_settings::VoiceExtrasPreferences::default();
+		picker.save(&mut saved);
+		assert!(saved.is_valid() && !saved.is_default());
+		let mut next = ScreenUi::default();
+		next.load(&saved);
+		next.sources.push(Source {
+			id: SourceId::Window(7),
+			name: "Synthetic window".into(),
+			width: 1920,
+			height: 1080,
+			refresh_hz: 60,
+		});
+		next.selected = Some(SourceId::Window(7));
+		next.align_quality();
+		let restored = next.settings().unwrap();
+		assert_eq!(
+			(
+				restored.height,
+				restored.fps,
+				restored.cursor,
+				restored.audio
+			),
+			(720, 60, false, true)
+		);
+
+		// A failed change names the picture that is still shared.
+		picker.previous = Some((None, Some(SourceId::Display(1))));
+		picker.source = Some(SourceId::Window(7));
+		picker.change_failed();
+		assert_eq!(picker.source, Some(SourceId::Display(1)));
+	}
 
 	#[test]
 	fn stale_source_cannot_start_capture() {

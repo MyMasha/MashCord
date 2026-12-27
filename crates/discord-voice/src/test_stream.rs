@@ -148,7 +148,9 @@ async fn exchange(rekey_timeout: bool) {
 		bitrate: Arc::new(std::sync::atomic::AtomicU32::new(4_000_000)),
 		audio: Some(audio),
 		audio_epoch: epoch.clone(),
+		replacement: None,
 	};
+	let (video, replace) = video.replaceable();
 	let sender_url = url.clone();
 	let mut sender = tokio::spawn(async move {
 		run_stream_inner(
@@ -427,6 +429,62 @@ async fn exchange(rekey_timeout: bool) {
 	let (user, width, height, layout, len) = picture.unwrap();
 	assert_eq!((user, width, height), (1, 320, 240));
 	assert_eq!(layout.len(width, height), Some(len));
+	// Dropping the new capture's sender would end the stream.
+	let mut _next_capture = None;
+	if !rekey_timeout {
+		// Another source, size and frame rate take over without a new connection: the same
+		// SSRCs are announced again and the new capture is ready and asked for a keyframe.
+		let (next_tx, frames) = tokio::sync::mpsc::channel(3);
+		_next_capture = Some(next_tx);
+		let next_ready = Arc::new(AtomicBool::new(false));
+		let next_keyframe = Arc::new(AtomicBool::new(false));
+		replace
+			.send(Video {
+				settings: Settings {
+					source: SourceId::Window(2),
+					width: 640,
+					height: 360,
+					fps: 60,
+					cursor: true,
+					audio: false,
+				},
+				frames,
+				ready: next_ready.clone(),
+				keyframe: next_keyframe.clone(),
+				bitrate: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+				audio: None,
+				audio_epoch: Arc::new(AtomicU64::new(0)),
+				replacement: None,
+			})
+			.await
+			.ok()
+			.unwrap();
+		// The old capture stops right after, which must not end the stream.
+		drop(frames_tx);
+		loop {
+			let value = message(&mut send_ws).await;
+			let Ok(text) = value.to_text() else { continue };
+			let Ok(value) = serde_json::from_str::<Value>(text) else {
+				continue;
+			};
+			if value["op"] == 12 {
+				assert_eq!(value["d"]["video_ssrc"], 51);
+				let stream = &value["d"]["streams"][0];
+				assert_eq!(stream["max_framerate"], 60);
+				assert_eq!(stream["max_resolution"]["width"], 640);
+				break;
+			}
+		}
+		timeout(Duration::from_secs(1), async {
+			while !next_ready.load(Ordering::Acquire) {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.expect("the replacing capture never became ready");
+		assert!(next_keyframe.load(Ordering::Acquire));
+		assert!(!ready.load(Ordering::Acquire));
+	}
 	if rekey_timeout {
 		// Both have cleared their initial negotiation deadline. Keep acknowledging
 		// heartbeats, but withhold the sender's Execute and viewer's new Welcome.
