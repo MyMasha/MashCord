@@ -1750,7 +1750,7 @@ impl Voice {
 			live.audio
 				.set_gain(ui.voice_gain.input_percent, ui.voice_gain.output_percent);
 			let user_volumes = ui.voice_user_volumes();
-			let stream_volume = ui.voice_stream_volume_for_call(call);
+			let stream_volume = ui.voice_stream_volume();
 			let activity_threshold_db = ui
 				.voice_processing
 				.effective()

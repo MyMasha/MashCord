@@ -1553,7 +1553,8 @@ impl MessagingUi {
 		}
 	}
 
-	/// Effective screen-share audio level, independent of participant voice levels.
+	/// Level shared by every watched stream, independent of participant voice levels. Each
+	/// stream's own level is [`Self::voice_stream_volume_for`].
 	pub fn voice_stream_volume(&self) -> u16 {
 		if self.voice_stream_muted {
 			0
@@ -1573,14 +1574,6 @@ impl MessagingUi {
 				.unwrap_or(100)
 				.min(200)
 		}
-	}
-
-	/// Playback volume for the active call's primary watched stream, falling back to the global level.
-	pub fn voice_stream_volume_for_call(&self, call: &client_core::voice::Call) -> u16 {
-		call.primary_watched().map_or_else(
-			|| self.voice_stream_volume(),
-			|streamer| u16::from(self.voice_stream_volume_for(streamer)),
-		)
 	}
 
 	/// Effective per-user volume ceiling: up to `config.volume_booster_max_percent` (200..=500%)
