@@ -519,37 +519,41 @@ fn enter_workspace() -> Result<(), String> {
 		.ok_or("Workspace manifest has no parent")?;
 	std::env::set_current_dir(root).map_err(|e| e.to_string())
 }
+/// Everything `check` covers except the tests; releases run the two on separate machines.
+fn lint() -> Result<(), String> {
+	run(&["fmt", "--all", "--", "--check"])?;
+	run(&[
+		"clippy",
+		"--workspace",
+		"--all-targets",
+		"--locked",
+		"--",
+		"-D",
+		"warnings",
+	])?;
+	run(&[
+		"check",
+		"-p",
+		"mashcord",
+		"--no-default-features",
+		"--locked",
+	])?;
+	policy()
+}
+fn test() -> Result<(), String> {
+	run(&["test", "--workspace", "--locked"])
+}
 fn main() -> ExitCode {
 	let result = enter_workspace().and_then(|()| {
 		match std::env::args().nth(1).as_deref().unwrap_or("check") {
-			"check" => run(&["fmt", "--all", "--", "--check"])
-				.and_then(|_| {
-					run(&[
-						"clippy",
-						"--workspace",
-						"--all-targets",
-						"--locked",
-						"--",
-						"-D",
-						"warnings",
-					])
-				})
-				.and_then(|_| run(&["test", "--workspace", "--locked"]))
-				.and_then(|_| {
-					run(&[
-						"check",
-						"-p",
-						"mashcord",
-						"--no-default-features",
-						"--locked",
-					])
-				})
-				.and_then(|_| policy()),
+			"check" => lint().and_then(|_| test()),
+			"lint" => lint(),
+			"test" => test(),
 			"policy" => policy(),
 			"licenses" => licenses(),
 			"fuzz" => fuzz(),
 			"package" => package(),
-			_ => Err("Use cargo xtask [check|policy|licenses|fuzz|package]".into()),
+			_ => Err("Use cargo xtask [check|lint|test|policy|licenses|fuzz|package]".into()),
 		}
 	});
 	match result {
