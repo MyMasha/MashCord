@@ -29,6 +29,9 @@ Publier une version :
 
 Un tag poussé trop tôt échoue tout de suite, sans rien publier : attendre le vert, puis relancer le job.
 
+La v0.4.20 donne à chaque stream regardé son propre muet et son propre volume (`mix_lanes` dans
+`apps/desktop/src/watch.rs`). Pas encore essayé avec deux vrais streams.
+
 ## Ce que contient la v0.4.19
 
 | Sujet | Où |
