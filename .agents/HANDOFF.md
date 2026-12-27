@@ -20,9 +20,14 @@ gh pr list --limit 10
 gh release view --json tagName,publishedAt
 ```
 
-La publication réutilise le cache enregistré par `main` et sépare `cargo xtask lint` et
-`cargo xtask test` : environ 18 minutes au lieu de 35, mesuré sur un essai sans publication. Elle
-part d'un tag `vX.Y.Z` poussé sur `main`.
+Publier une version :
+
+1. Fusionner dans `main` le changement de version. `prepare-release.yml` lance alors tous les tests et
+   construit les fichiers en arrière-plan (environ 17 minutes, mesuré).
+2. Quand ce contrôle est vert, pousser le tag `vX.Y.Z` sur ce même commit. `publish-assets.yml`
+   publie les fichiers déjà vérifiés, sans rien compiler ; il s'arrête au bout de 5 minutes.
+
+Un tag poussé trop tôt échoue tout de suite, sans rien publier : attendre le vert, puis relancer le job.
 
 ## Ce que contient la v0.4.19
 

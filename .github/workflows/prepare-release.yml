@@ -1,0 +1,157 @@
+name: Prepare release
+
+# Runs the release checks and builds the release files for every commit on main, so that
+# publishing a tag (publish-assets.yml) only has to upload files that are already verified.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mashcord-prepare-${{ github.sha }}
+
+jobs:
+  verify:
+    name: Verify ${{ matrix.part }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        # Together these are `cargo xtask check`.
+        part: [lint, test]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav \
+            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev \
+            libvulkan-dev libasound2-dev libpulse-dev cmake libclang-dev pkg-config
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+      # Reuses the dependencies the `native` job of ci.yml saved on main. Saving
+      # a second copy would only cost minutes and cache space.
+      - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          shared-key: native
+          save-if: false
+      - run: cargo xtask ${{ matrix.part }}
+
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PACKAGE_ROOT: dist
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # The tag this version will be released under; the asset names contain it.
+      - name: Read the version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\([0-9][^"]*\)".*/\1/p' Cargo.toml | head -1)
+          test -n "$version"
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      # Reuses the dependencies the `native` job of ci.yml saved on main. Saving
+      # a second copy would only cost minutes and cache space.
+      - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          shared-key: native
+          save-if: false
+
+      - name: Install NSIS
+        shell: bash
+        run: choco install nsis --no-progress -y
+
+      - name: Package Windows release
+        shell: bash
+        run: cargo xtask package
+
+      - name: Assemble Windows release assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $zipPrimary = "release-assets/mashcord-$env:TAG-Windows-X64.zip"
+          python -c "import os, pathlib, zipfile; root = pathlib.Path(os.environ['PACKAGE_ROOT']); out = pathlib.Path('$zipPrimary'); files = sorted(p for p in root.rglob('*') if p.is_file()); zf = zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED); [zf.write(p, p.relative_to(root).as_posix()) for p in files]; bad = [n for n in zf.namelist() if '\\' in n]; zf.close(); assert not bad, bad; print(f'packed {len(files)} entries, 0 backslashes')"
+          Copy-Item -LiteralPath $zipPrimary -Destination "release-assets/mashcord-windows-x64.zip" -Force
+          $installer = Get-ChildItem -Path "dist-installer/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($installer) {
+            Copy-Item -LiteralPath $installer.FullName -Destination "release-assets/mashcord-$env:TAG-Windows-X64-Setup.exe" -Force
+            Copy-Item -LiteralPath $installer.FullName -Destination "release-assets/MashCord-Setup.exe" -Force
+          }
+          if (Test-Path "$env:PACKAGE_ROOT/mashcord.exe") {
+            Copy-Item -LiteralPath "$env:PACKAGE_ROOT/mashcord.exe" -Destination "release-assets/mashcord.exe" -Force
+          }
+          Get-ChildItem release-assets
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: windows-x64-assets
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 30
+
+  build-linux:
+    name: Build Linux x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # The tag this version will be released under; the asset names contain it.
+      - name: Read the version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\([0-9][^"]*\)".*/\1/p' Cargo.toml | head -1)
+          test -n "$version"
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      # Reuses the dependencies the `native` job of ci.yml saved on main. Saving
+      # a second copy would only cost minutes and cache space.
+      - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          shared-key: native
+          save-if: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libwebkitgtk-6.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav \
+            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev \
+            libvulkan-dev libasound2-dev libpulse-dev cmake libclang-dev pkg-config
+
+      - name: Package Linux directory bundle
+        run: |
+          cargo xtask package --format dir
+          mkdir -p release-assets
+          tar -C dist -czf "release-assets/mashcord-${TAG}-Linux-X64.tar.gz" .
+          ls -lh release-assets
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: linux-x64-assets
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 30
