@@ -27,12 +27,14 @@ concurrency:
 jobs:
   # A tag is published only once the same checks as main pass on it.
   verify:
-    name: Verify (${{ matrix.os }})
+    name: Verify ${{ matrix.part }} (${{ matrix.os }})
     if: inputs.artifact_run_id == ''
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
+        # Together these are `cargo xtask check`.
+        part: [lint, test]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -52,8 +54,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
+      # Reuses the dependencies the `native` job of ci.yml saved on main. A cache saved by a tag
+      # is invisible to every other tag, so saving one only costs minutes.
       - uses: Swatinem/rust-cache@v2.9.2
-      - run: cargo xtask check
+        with:
+          shared-key: native
+          save-if: false
+      - run: cargo xtask ${{ matrix.part }}
 
   build-windows:
     name: Build Windows x64
@@ -70,7 +77,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.99.1
 
+      # Reuses the dependencies the `native` job of ci.yml saved on main. A cache saved by a tag
+      # is invisible to every other tag, so saving one only costs minutes.
       - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          shared-key: native
+          save-if: false
 
       - name: Install NSIS
         shell: bash
@@ -118,7 +130,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@1.99.1
 
+      # Reuses the dependencies the `native` job of ci.yml saved on main. A cache saved by a tag
+      # is invisible to every other tag, so saving one only costs minutes.
       - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          shared-key: native
+          save-if: false
 
       - name: Install Linux build dependencies
         run: |

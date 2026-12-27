@@ -11,20 +11,18 @@ seulement les docs utiles à la tâche.
 
 ## Où on en est
 
-La v0.4.19 regroupe la PR [#25](https://github.com/MyMasha/MashCord/pull/25). Le propriétaire a
-demandé de la fusionner et de la publier. Vérifie l'état réel avant toute chose :
+La v0.4.19 (PR [#25](https://github.com/MyMasha/MashCord/pull/25)) est publiée et ses fichiers sont
+vérifiés. Vérifie l'état réel avant toute chose :
 
 ```sh
 git fetch origin && git status --short && git log --oneline -5 origin/main
-gh pr view 25 --json state,mergedAt
-gh release view v0.4.19 --json tagName,publishedAt,assets
-gh run list --workflow publish-assets.yml --limit 3
+gh pr list --limit 10
+gh release view --json tagName,publishedAt
 ```
 
-- PR ouverte : fusionner (`gh pr merge 25 --merge`), les tests Windows et Linux ayant réussi.
-- PR fusionnée sans tag : `git tag -a v0.4.19 -m "MashCord v0.4.19"` sur `main`, puis pousser le tag.
-- Tag sans release : lire l'échec de `publish-assets.yml`.
-- Release publiée : vérifier `SHA256SUMS.txt` sur les fichiers téléchargés et le lien `releases/latest`.
+La publication réutilise le cache enregistré par `main` et sépare `cargo xtask lint` et
+`cargo xtask test` : environ 18 minutes au lieu de 35, mesuré sur un essai sans publication. Elle
+part d'un tag `vX.Y.Z` poussé sur `main`.
 
 ## Ce que contient la v0.4.19
 
