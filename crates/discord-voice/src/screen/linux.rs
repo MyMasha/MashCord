@@ -453,7 +453,7 @@ pub(super) fn run(
 								let frame = EncodedFrame {
 									data,
 									keyframe: is_keyframe,
-									timestamp: super::rtp_timestamp(),
+									timestamp: crate::screen::rtp_timestamp(),
 								};
 								if ready.load(Ordering::Acquire)
 									&& !stop.load(Ordering::Acquire)

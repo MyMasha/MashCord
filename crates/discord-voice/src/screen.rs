@@ -91,7 +91,7 @@ impl Video {
 
 /// 90 kHz RTP time on one clock for every capture of this process: a stream whose capture was
 /// replaced must not go back in time.
-fn rtp_timestamp() -> u32 {
+pub(crate) fn rtp_timestamp() -> u32 {
 	static ORIGIN: std::sync::LazyLock<std::time::Instant> =
 		std::sync::LazyLock::new(std::time::Instant::now);
 	(ORIGIN.elapsed().as_micros() * 90 / 1000) as u32
