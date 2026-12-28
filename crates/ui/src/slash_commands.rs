@@ -1431,6 +1431,7 @@ impl Menu {
 		let mut demo_pick: Option<String> = None;
 		let mut demo_remove: Option<String> = None;
 		let mut focused_ac: Option<(Id, String, String)> = None;
+		let (mut focused_option, mut hovered_option) = (None, None);
 		let response = egui::ScrollArea::vertical()
 			.id_salt(("inline-arguments", channel, active.id))
 			.max_height(112.0)
@@ -1543,8 +1544,8 @@ impl Menu {
 									.map(|(_, (_, filename))| filename.as_str())
 							})
 							.flatten();
-						// Size the value segment for what the control shows: the chosen label
-						// and arrow for choice/boolean/mention controls, the text otherwise.
+						// Size the value segment for what the control shows: the file name, the
+						// mention and its arrow, or the typed text.
 						let shown = if option.kind == 11 {
 							attached_name.map_or_else(
 								|| {
@@ -1554,30 +1555,30 @@ impl Menu {
 								},
 								|filename| filename.chars().count() + 6,
 							)
-						} else if !option.choices.is_empty() || option.kind == 5 {
-							option
-								.choices
-								.iter()
-								.find(|choice| value_text(&choice.value) == *value)
-								.map_or_else(
-									|| {
-										if value.is_empty() {
-											"Choose…".chars().count()
-										} else {
-											value.chars().count()
-										}
-									},
-									|choice| choice.name.chars().count(),
-								) + 3
 						} else if matches!(option.kind, 6..=9) {
 							value.chars().count().max("ID or choose…".chars().count()) + 3
 						} else {
 							value.chars().count()
 						};
-						let value_width = (shown as f32 * 7.5 + 30.0).clamp(
-							if option.kind == 11 { 96.0 } else { 60.0 },
-							if option.kind == 11 { 240.0 } else { 220.0 },
-						);
+						let value_width = if is_select(option) {
+							// Measured, so ordinary choices are not cut short.
+							let text = ui.fonts_mut(|fonts| {
+								fonts
+									.layout_no_wrap(
+										select_text(option, value),
+										egui::FontId::proportional(14.0),
+										colors.text,
+									)
+									.size()
+									.x
+							});
+							(text.ceil() + design::Select::INLINE_EXTRA + 17.0).clamp(60.0, 260.0)
+						} else {
+							(shown as f32 * 7.5 + 30.0).clamp(
+								if option.kind == 11 { 96.0 } else { 60.0 },
+								if option.kind == 11 { 240.0 } else { 220.0 },
+							)
+						};
 						let label_span = label_width + 20.0;
 						let chip_width = (label_span + value_width).min(width);
 						let id =
@@ -1652,8 +1653,9 @@ impl Menu {
 								.on_hover_text(&option.description);
 								ui.add_space(18.0);
 								if had_focus
-									&& !ac_visible && option.choices.is_empty()
-									&& option.kind != 5 && option.kind != 11
+									&& !ac_visible && option.kind != 11
+									// Enter opens an empty choice control, and sends a filled one.
+									&& (!is_select(option) || !value.is_empty())
 									&& inline_submit(ui, bindings)
 								{
 									self.run = true;
@@ -1691,8 +1693,10 @@ impl Menu {
 								if response.gained_focus() || (focus_first && index == 0) {
 									response.scroll_to_me(None);
 								}
-								if response.has_focus() || response.hovered() {
-									self.focused_option = index;
+								if response.has_focus() {
+									focused_option = Some(index);
+								} else if response.hovered() {
+									hovered_option = Some(index);
 								}
 								if (response.has_focus() || (focus_first && index == 0))
 									&& option.autocomplete && matches!(option.kind, 3 | 4 | 10)
@@ -1706,6 +1710,11 @@ impl Menu {
 				})
 			});
 		self.argument_rect = Some(response.inner_rect);
+		// A pointer resting on another chip must not take the help line or the autocomplete
+		// list away from the argument being typed.
+		if let Some(index) = focused_option.or(hovered_option) {
+			self.focused_option = index;
+		}
 		if let Some(option_name) = demo_remove {
 			self.files.retain(|(key, _)| *key != option_name);
 			let reassigned: Vec<_> = self
@@ -2089,6 +2098,30 @@ fn value_text(value: &Value) -> String {
 	}
 }
 
+/// Options picked from a fixed list instead of typed.
+fn is_select(option: &CommandOption) -> bool {
+	!option.choices.is_empty() || option.kind == 5
+}
+
+/// What a closed choice control shows for `value`.
+fn select_text(option: &CommandOption, value: &str) -> String {
+	if value.is_empty() {
+		return crate::i18n::translate("slash-commands-argument-choose");
+	}
+	if option.kind == 5 {
+		return crate::i18n::translate(if value == "true" {
+			"slash-commands-argument-true"
+		} else {
+			"slash-commands-argument-false"
+		});
+	}
+	option
+		.choices
+		.iter()
+		.find(|choice| value_text(&choice.value) == value)
+		.map_or_else(|| value.to_owned(), |choice| choice.name.clone())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn argument(
 	ui: &mut egui::Ui,
@@ -2100,21 +2133,20 @@ fn argument(
 	channel: Id,
 	id: egui::Id,
 ) -> egui::Response {
-	if !option.choices.is_empty() || option.kind == 5 {
-		let label = option
-			.choices
-			.iter()
-			.find(|choice| value_text(&choice.value) == *value)
-			.map_or(value.as_str(), |choice| choice.name.as_str());
-		crate::design::Select::from_id_salt(id)
+	if is_select(option) {
+		let before = value.clone();
+		let color = if value.is_empty() {
+			design::palette(ui).muted
+		} else {
+			design::palette(ui).text_strong
+		};
+		let text = egui::RichText::new(select_text(option, value))
+			.font(egui::FontId::proportional(14.0))
+			.color(color);
+		let response = design::Select::from_id_salt(id)
+			.inline(id, CHIP)
 			.width(ui.available_width())
-			.selected_text(crate::i18n::translate_if_key(
-				&(if label.is_empty() {
-					crate::i18n::translate("slash-commands-argument-choose")
-				} else {
-					label.to_owned()
-				}),
-			))
+			.selected_text(text)
 			.show_ui(ui, |ui| {
 				ui.selectable_value(
 					value,
@@ -2137,7 +2169,12 @@ fn argument(
 					ui.selectable_value(value, value_text(&choice.value), &choice.name);
 				}
 			})
-			.response
+			.response;
+		// The closing list drops focus; keep it here so Enter and Tab still work.
+		if response.clicked() || *value != before {
+			response.request_focus();
+		}
+		response
 	} else if matches!(option.kind, 6..=9) {
 		ui.horizontal(|ui| {
 			let response = ui.add(
@@ -2994,5 +3031,136 @@ mod tests {
 			Some(""),
 			"stale attachment indices clear on restore so user can re-pick"
 		);
+	}
+
+	#[test]
+	fn choice_control_picks_by_mouse_then_sends_with_enter() {
+		let ctx = egui::Context::default();
+		design::apply(&ctx);
+		let mut state = test_support::demo_state();
+		state.auth = client_core::auth::AuthState::Authenticated;
+		state.gateway_connected = true;
+		state.freshness = model::Freshness::Fresh;
+		let channel = state.selected.unwrap();
+		let mut permissions = test_support::permission_snapshot(&state);
+		for guild in &mut permissions.guilds {
+			for role in guild.roles.iter_mut().flatten() {
+				role.bits |= model::permissions::USE_APPLICATION_COMMANDS
+					| model::permissions::SEND_MESSAGES;
+			}
+		}
+		state.permissions.replace(permissions).unwrap();
+		let Some(Command::ApplicationCommands { request, .. }) =
+			state.request_application_commands(channel, true)
+		else {
+			panic!("catalog request");
+		};
+		let option = |kind, name: &str| CommandOption {
+			kind,
+			name: name.into(),
+			description: "Synthetic argument".into(),
+			..Default::default()
+		};
+		let command = model::application_commands::Command {
+			id: Id(990),
+			version: Id(1),
+			application_id: Id(986),
+			guild_id: None,
+			kind: 1,
+			name: "download".into(),
+			name_default: None,
+			description: "Synthetic download".into(),
+			description_default: None,
+			options: vec![option(3, "url"), option(5, "verbose")],
+			contexts: None,
+			integration_types: None,
+			raw: String::new(),
+			application_name: "SynthBot".into(),
+			application_icon: None,
+			default_member_permissions: None,
+			permissions: Default::default(),
+			application_permissions: Default::default(),
+			user_installed: false,
+		};
+		state.apply_application_commands(channel, request, Ok(vec![command]));
+		state.drafts.insert(channel, "/download ".into());
+		let mut view = crate::MessagingUi::default();
+		view.slash_commands
+			.refresh(&state, channel, "/download ", true);
+		view.slash_commands.active = Some(Active {
+			id: Id(990),
+			path: Vec::new(),
+			values: Vec::new(),
+			name: "download".into(),
+		});
+		view.slash_commands.focus_argument = true;
+		let mut time = 0.0;
+		let mut frame = |view: &mut crate::MessagingUi, state: &mut State, events| {
+			let mut commands = Vec::new();
+			time += 0.1;
+			ctx.run_ui(
+				egui::RawInput {
+					time: Some(time),
+					screen_rect: Some(egui::Rect::from_min_size(
+						egui::Pos2::ZERO,
+						egui::vec2(960.0, 720.0),
+					)),
+					events,
+					..Default::default()
+				},
+				|ui| {
+					ui.add_space(600.0);
+					view.composer(ui, state, channel, &ctx, &mut commands);
+				},
+			)
+			.drop_without_applying_deltas();
+			commands
+		};
+		let button = |pos, pressed| egui::Event::PointerButton {
+			pos,
+			button: egui::PointerButton::Primary,
+			pressed,
+			modifiers: egui::Modifiers::NONE,
+		};
+		for _ in 0..3 {
+			frame(&mut view, &mut state, vec![]);
+		}
+		let id = egui::Id::unique(("slash-argument", channel, Id(990), "verbose"));
+		let field = ctx.read_response(id).expect("choice control");
+		let at = field.rect.center();
+		for _ in 0..2 {
+			frame(&mut view, &mut state, vec![egui::Event::PointerMoved(at)]);
+		}
+		assert_eq!(
+			view.slash_commands.focused_option, 0,
+			"hovering a chip must not replace the argument being typed"
+		);
+		frame(&mut view, &mut state, vec![button(at, true)]);
+		frame(&mut view, &mut state, vec![button(at, false)]);
+		for _ in 0..3 {
+			frame(&mut view, &mut state, vec![]);
+		}
+		let popup = ctx
+			.memory(|memory| memory.area_rect(egui::Popup::default_response_id(&field)))
+			.expect("open choices");
+		let last = egui::pos2(popup.center().x, popup.bottom() - 20.0);
+		frame(&mut view, &mut state, vec![egui::Event::PointerMoved(last)]);
+		frame(&mut view, &mut state, vec![button(last, true)]);
+		frame(&mut view, &mut state, vec![button(last, false)]);
+		frame(&mut view, &mut state, vec![]);
+		let values = &view.slash_commands.active.as_ref().unwrap().values;
+		assert_eq!(values[1], ("verbose".into(), "false".into()));
+		let commands = frame(
+			&mut view,
+			&mut state,
+			vec![egui::Event::Key {
+				key: egui::Key::Enter,
+				physical_key: None,
+				pressed: true,
+				repeat: false,
+				modifiers: egui::Modifiers::NONE,
+			}],
+		);
+		assert!(matches!(commands.as_slice(), [Command::Interaction(_)]));
 	}
 }
