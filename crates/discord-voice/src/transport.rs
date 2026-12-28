@@ -329,6 +329,43 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// How soon an unanswered heartbeat is repeated, so a dead path is noticed within seconds.
 const HEARTBEAT_RETRY: Duration = Duration::from_secs(5);
 
+/// How long a new route must hold before the call reconnects over it. Switching VPN servers
+/// goes through the bare connection first; reconnecting there would only drop again.
+const NETWORK_SETTLE: Duration = Duration::from_secs(3);
+/// Longest wait for a route that keeps changing or is missing.
+const NETWORK_SETTLE_LIMIT: Duration = Duration::from_secs(15);
+
+/// Tells when a changing route has stopped changing.
+struct Settling {
+	last: Option<IpAddr>,
+	since: Instant,
+}
+impl Settling {
+	fn observe(&mut self, address: Option<IpAddr>, now: Instant) -> bool {
+		if address.is_none() || address != self.last {
+			self.last = address;
+			self.since = now;
+			return false;
+		}
+		now.duration_since(self.since) >= NETWORK_SETTLE
+	}
+}
+/// Waits for the route to `server` to settle and returns it, or `None` once the limit passed.
+async fn settled(server: SocketAddr) -> Option<IpAddr> {
+	let started = Instant::now();
+	let mut settling = Settling {
+		last: None,
+		since: started,
+	};
+	while started.elapsed() < NETWORK_SETTLE_LIMIT {
+		if settling.observe(routed_address(server), Instant::now()) {
+			return settling.last;
+		}
+		tokio::time::sleep(Duration::from_millis(250)).await;
+	}
+	None
+}
+
 /// Watches which local address the system routes to the voice server.
 struct NetworkPath {
 	server: SocketAddr,
@@ -357,9 +394,14 @@ impl NetworkPath {
 		self.next = now + Duration::from_secs(1);
 		self.observe(routed_address(self.server))
 	}
-	/// Whether the route differs right now; a dead signaling socket needs no second check.
+	/// Whether the route differs or is gone right now; a dead signaling socket needs no
+	/// second check.
 	fn rerouted(&self) -> bool {
-		routed_address(self.server).is_some_and(|now| self.local.is_some_and(|local| local != now))
+		self.local.is_some() && routed_address(self.server) != self.local
+	}
+	/// Whether a disturbed route settles back to the one this transport runs on.
+	async fn restored(&self) -> bool {
+		settled(self.server).await == self.local
 	}
 	fn observe(&mut self, address: Option<IpAddr>) -> bool {
 		let Some(address) = address else {
@@ -886,8 +928,11 @@ async fn run_inner(
 				return Err(reason);
 			}
 			// A resumed session keeps the old media address, which a new network cannot use.
-			if path.as_ref().is_some_and(NetworkPath::rerouted) {
-				return Err(NETWORK_CHANGED);
+			if let Some(path) = path.as_ref().filter(|path| path.rerouted()) {
+				emit(Status::Securing).map_err(|_| "Call interface closed")?;
+				if !path.restored().await {
+					return Err(NETWORK_CHANGED);
+				}
 			}
 			restart_camera(
 				&mut video,
@@ -995,7 +1040,7 @@ async fn run_inner(
 				let now_std=now.into_std();
 				if deadline.is_some_and(|d|now>=d) {return Err(negotiation_timeout(heartbeat_ms.is_some(),udp.is_some(),encryption.is_some(),&dave,resuming));}
 				if discovering && now>=discovery_deadline {return Err("Discord voice UDP discovery timed out; check the network firewall");}
-				if path.as_mut().is_some_and(|path| path.changed(now)) {return Err(NETWORK_CHANGED);}
+				if let Some(path)=path.as_mut() && path.changed(now) {emit(Status::Securing).map_err(|_|"Call interface closed")?;settled(path.server).await;return Err(NETWORK_CHANGED);}
 				if !discovering && now>=next_udp_ping && let Some(socket)=&udp {
 					udp_keepalive(socket,&mut udp_failures,&mut udp_ping_sequence)?;
 					next_udp_ping=now+Duration::from_secs(5);
@@ -2178,8 +2223,11 @@ async fn run_stream_inner(
 			if encryption.is_none() || resume_attempts >= MAX_RESUME_ATTEMPTS {
 				return Err(reason);
 			}
-			if path.as_ref().is_some_and(NetworkPath::rerouted) {
-				return Err(NETWORK_CHANGED);
+			if let Some(path) = path.as_ref().filter(|path| path.rerouted()) {
+				emit(Status::Securing).map_err(|_| "Stream interface closed")?;
+				if !path.restored().await {
+					return Err(NETWORK_CHANGED);
+				}
 			}
 			resume_attempts += 1;
 			resuming = true;
@@ -2357,7 +2405,7 @@ async fn run_stream_inner(
 				history.expire(now);
 				if deadline.is_some_and(|at| now>=at) {return Err(negotiation_timeout(heartbeat_ms.is_some(),udp.is_some(),encryption.is_some(),&dave,resuming));}
 				if discovering && now>=discovery_deadline {return Err("Discord stream UDP discovery timed out");}
-				if path.as_mut().is_some_and(|path| path.changed(now)) {return Err(NETWORK_CHANGED);}
+				if let Some(path)=path.as_mut() && path.changed(now) {emit(Status::Securing).map_err(|_|"Stream interface closed")?;settled(path.server).await;return Err(NETWORK_CHANGED);}
 				if !discovering && now>=next_udp_ping && let Some(socket)=&udp {
 					udp_keepalive(socket,&mut udp_failures,&mut udp_ping_sequence)?;
 					next_udp_ping=now+Duration::from_secs(5);
@@ -2905,6 +2953,29 @@ mod tests {
 		assert!(!path.observe(ip(2)));
 		assert!(!path.observe(ip(3)));
 		assert!(path.observe(ip(3)));
+	}
+	#[test]
+	fn a_vpn_switch_through_the_bare_network_settles_once() {
+		let ip = |last| Some(IpAddr::from([10, 0, 0, last]));
+		let start = Instant::now();
+		let mut settling = Settling {
+			last: None,
+			since: start,
+		};
+		// The old VPN goes away, the bare network shows up briefly, nothing routes, then the
+		// new VPN stays: only that last route may carry the reconnection.
+		let settled: Vec<u64> = (0..=10)
+			.filter(|second| {
+				let route = match second {
+					0..=2 => ip(1),
+					3 => None,
+					_ => ip(2),
+				};
+				settling.observe(route, start + Duration::from_secs(*second))
+			})
+			.collect();
+		assert_eq!(settled, [7, 8, 9, 10]);
+		assert_eq!(settling.last, ip(2));
 	}
 	#[test]
 	fn a_discovery_answer_reports_only_a_moved_public_address() {

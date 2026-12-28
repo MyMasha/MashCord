@@ -236,7 +236,10 @@ device-free capture tests; owner-operated live permission changes/audio remain u
 A network change (VPN, Wi-Fi or Ethernet) is detected by the voice and stream transports.
 Once a second they check which local address the system routes to the voice server; two
 consecutive differences count. They also ask the voice server which public address it sees.
-Either change ends the transport, because media sent to the old address is lost. The desktop
+Either change ends the transport, because media sent to the old address is lost. A changed
+route must first hold for three seconds (fifteen at most), so switching VPN servers through the
+bare connection normally reconnects once. Reconnecting is silent: the join, leave and
+screen-share cues play only when the call or share really starts or ends. The desktop
 redials the same voice session up to three times, then leaves and joins again, with at most
 ten attempts in total. A running screen share keeps its own connection and is retried
 after 0.5, 2, 5 and 10 seconds; one that ended with the call starts again once connected.
