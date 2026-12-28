@@ -4210,9 +4210,13 @@ pub struct Select {
 	width: Option<f32>,
 	height: f32,
 	icon: Option<crate::icons::Icon>,
+	inline: Option<(egui::Id, f32)>,
 }
 
 impl Select {
+	/// Room an [`Self::inline`] field needs beside its text: a gap and the chevron.
+	pub const INLINE_EXTRA: f32 = 20.0;
+
 	pub fn from_id_salt(id_salt: impl egui::AsIdSalt) -> Self {
 		Self {
 			id_salt: egui::IdSalt::new(id_salt),
@@ -4220,7 +4224,14 @@ impl Select {
 			width: None,
 			height: 300.0,
 			icon: None,
+			inline: None,
 		}
+	}
+	/// Drop the field's own frame and padding so it sits flat inside a host of this height,
+	/// such as a command argument chip. `id` is the field's exact focus id.
+	pub fn inline(mut self, id: egui::Id, height: f32) -> Self {
+		self.inline = Some((id, height));
+		self
 	}
 	pub fn selected_text(mut self, text: impl Into<egui::WidgetText>) -> Self {
 		self.text = text.into();
@@ -4254,9 +4265,12 @@ impl Select {
 			.unwrap_or(ui.spacing().combo_width)
 			.min(ui.available_width())
 			.max(48.0);
-		let id = ui.make_persistent_id(self.id_salt);
+		let (id, field_height) = self
+			.inline
+			.unwrap_or_else(|| (ui.make_persistent_id(self.id_salt), SELECT_HEIGHT));
+		let inline = self.inline.is_some();
 		let (rect, _) =
-			ui.allocate_exact_size(egui::vec2(width, SELECT_HEIGHT), egui::Sense::hover());
+			ui.allocate_exact_size(egui::vec2(width, field_height), egui::Sense::hover());
 		let response = ui.interact(rect, id, egui::Sense::click());
 		let label = self.text.text().to_owned();
 		response.widget_info(|| {
@@ -4273,14 +4287,21 @@ impl Select {
 			} else {
 				Stroke::new(1.0, p.border)
 			};
-			ui.painter()
-				.rect(rect, 8, p.base, stroke, egui::StrokeKind::Inside);
+			if !inline {
+				ui.painter()
+					.rect(rect, 8, p.base, stroke, egui::StrokeKind::Inside);
+			}
 			let ink = if ui.is_enabled() {
 				p.text_strong
 			} else {
 				p.muted
 			};
-			let mut left = rect.left() + 14.0;
+			let (padding, chevron_inset, chevron_size, gap) = if inline {
+				(0.0, 7.0, 14.0, 6.0)
+			} else {
+				(14.0, 20.0, 16.0, 8.0)
+			};
+			let mut left = rect.left() + padding;
 			if let Some(icon) = self.icon {
 				crate::icons::paint(
 					ui.painter(),
@@ -4294,13 +4315,13 @@ impl Select {
 				left += 30.0;
 			}
 			let chevron = egui::Rect::from_center_size(
-				rect.right_center() - egui::vec2(20.0, 0.0),
-				egui::Vec2::splat(16.0),
+				rect.right_center() - egui::vec2(chevron_inset, 0.0),
+				egui::Vec2::splat(chevron_size),
 			);
 			let galley = self.text.into_galley(
 				ui,
 				Some(egui::TextWrapMode::Truncate),
-				(chevron.left() - 8.0 - left).max(0.0),
+				(chevron.left() - gap - left).max(0.0),
 				egui::TextStyle::Body,
 			);
 			ui.painter().galley(
@@ -4315,6 +4336,8 @@ impl Select {
 				if open { p.text_strong } else { p.muted },
 			);
 		}
+		// An inline field is only as wide as its value; its options need more room.
+		let width = if inline { width.max(180.0) } else { width };
 		let inner = egui::Popup::menu(&response)
 			.width(width)
 			.gap(6.0)
