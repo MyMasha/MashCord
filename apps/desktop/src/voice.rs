@@ -244,6 +244,8 @@ struct Live {
 #[derive(Default)]
 struct CallCues {
 	joined: bool,
+	/// This transport reconnects a call that was already announced.
+	reconnecting: bool,
 	peers: Option<[u64; voice::MAX_PARTICIPANTS]>,
 	/// Peers announcing Go Live in the last snapshot; the local share cues itself.
 	streamers: Option<[u64; voice::MAX_PARTICIPANTS]>,
@@ -261,7 +263,7 @@ impl CallCues {
 		if !self.joined {
 			return None;
 		}
-		let cue = joined.then_some(Sound::UserJoin);
+		let cue = (joined && !self.reconnecting).then_some(Sound::UserJoin);
 		if !gateway_connected {
 			self.peers = None;
 			return cue;
@@ -687,13 +689,41 @@ impl Voice {
 		}
 	}
 	/// Hang up this device's call. A call it had joined plays the leave cue on the next poll,
-	/// mirroring its local join cue; a call still connecting ends silently.
+	/// mirroring its local join cue; a call still connecting ends silently. So does the leave
+	/// an automatic rejoin sends before it joins again.
 	pub fn hang_up(&mut self, state: &State) {
-		self.leave_cue |= self
-			.live
-			.as_ref()
-			.is_some_and(|live| live.cues.joined && live.generation == state.generation);
+		let rejoining =
+			self.rejoin.as_ref().is_some_and(|rejoin| {
+				state.voice.active.as_ref().is_some_and(|call| {
+					call.channel == rejoin.channel && call.reconnecting.is_some()
+				})
+			});
+		if !rejoining {
+			self.leave_cue |= self.announced(state);
+			self.rejoin = None;
+		}
 		self.stop();
+	}
+	/// Whether this device's call played its join cue, even if its media is down right now.
+	fn announced(&self, state: &State) -> bool {
+		self.live
+			.as_ref()
+			.is_some_and(|live| live.cues.joined && live.generation == state.generation)
+			|| self
+				.rejoin
+				.as_ref()
+				.is_some_and(|rejoin| rejoin.generation == state.generation)
+	}
+	/// Cue state for a new transport; one that reconnects an announced call stays quiet.
+	fn new_cues(&self, generation: u64, channel: Id, joined: bool) -> CallCues {
+		CallCues {
+			joined,
+			reconnecting: self
+				.rejoin
+				.as_ref()
+				.is_some_and(|rejoin| (rejoin.generation, rejoin.channel) == (generation, channel)),
+			..Default::default()
+		}
 	}
 	pub fn stop_camera(&mut self) {
 		self.camera_restart_deadline = None;
@@ -902,6 +932,7 @@ impl Voice {
 				});
 			if current == Some((state.generation, *channel, *request)) {
 				// The established local transport was invalidated; stop only local media.
+				self.rejoin = None;
 				self.stop();
 			}
 			return None;
@@ -1273,7 +1304,6 @@ impl Voice {
 				.shared()
 				.or_else(|| previous.as_ref().and_then(|rejoin| rejoin.share))
 		};
-		self.leave_cue |= joined;
 		if retained.is_none() {
 			self.screen.stop();
 		}
@@ -1338,7 +1368,7 @@ impl Voice {
 			.map(|call| (call.channel, call.request))?;
 		let command = self.fail(state, message);
 		if rejoining {
-			// The drop already played its cue; the failed rejoin ends the call audibly too.
+			// Reconnecting was silent; only now is the call really over.
 			self.leave_cue = true;
 			Some(Command::Voice(voice::Command::Leave { channel, request }))
 		} else {
@@ -1358,8 +1388,11 @@ impl Voice {
 				&& call.channel == rejoin.channel
 				&& call.phase != Phase::Failed
 		}) else {
-			// Hung up, moved, replaced or signed out: nothing to rejoin.
+			// Ended, replaced or signed out: nothing to rejoin. Live media plays its own cue.
+			let audible = self.live.as_ref().is_some_and(|live| live.cues.joined);
+			self.leave_cue |= !audible && rejoin.generation == state.generation;
 			self.rejoin = None;
+			ctx.request_repaint();
 			return None;
 		};
 		if call.reconnecting.is_none() {
@@ -1388,6 +1421,7 @@ impl Voice {
 					.as_ref()
 					.map(|call| (state.generation, call.channel, call.request));
 				ui.screen.request = Some(ui::screen::Request::Start(settings));
+				self.screen.restart_quietly();
 			}
 			if rejoin.camera && ui.voice_camera_available {
 				rejoin.camera = false;
@@ -2826,10 +2860,7 @@ impl Voice {
 			}
 			wake.request_repaint();
 		});
-		let cues = CallCues {
-			joined: pending.preserve_joined,
-			..Default::default()
-		};
+		let cues = self.new_cues(pending.generation, pending.channel, pending.preserve_joined);
 		let had_audio = pending.had_audio;
 		self.live = Some(Live {
 			generation: pending.generation,
@@ -4301,16 +4332,8 @@ mod tests {
 		assert!(manager.pending.is_none());
 	}
 
-	#[test]
-	fn mid_call_server_migration_hot_replaces_transport_without_leaving_channel() {
-		let runtime = Runtime::new().unwrap();
-		let mut state = test_support::demo_state();
-		state.demo = false;
-		state.gateway_connected = true;
-		state.start_call(Id(25), false).unwrap();
-		state.voice.active.as_mut().unwrap().phase = Phase::Connected;
-		let request = state.voice.active.as_ref().unwrap().request;
-
+	/// A joined call whose devices stay closed and whose transport never runs.
+	fn joined_live(runtime: &Runtime, state: &State, request: u64) -> Live {
 		let (capture, _captured) = mpsc::sync_channel(8);
 		let (_playback, playback) = mpsc::sync_channel(8);
 		let audio = Audio::start(Devices::default(), capture, playback, |_| {}).unwrap();
@@ -4320,20 +4343,17 @@ mod tests {
 		let (_latency, latency) = watch::channel(ui::VoiceLatency::default());
 		let (camera_frames, _camera_frames) = mpsc::sync_channel(1);
 		let (stream_audio, _stream_audio) = mpsc::sync_channel(8);
-		let cues = CallCues {
-			joined: true,
-			..Default::default()
-		};
-
-		let mut manager = Voice::default();
-		manager.live = Some(Live {
+		Live {
 			generation: state.generation,
 			channel: Id(25),
 			request,
 			user: Id(1),
 			peer: None,
 			ring_pending: false,
-			cues,
+			cues: CallCues {
+				joined: true,
+				..Default::default()
+			},
 			session: Zeroizing::new("live-session".into()),
 			endpoint: Some("old.discord.media".into()),
 			negotiation_revision: 1,
@@ -4367,7 +4387,78 @@ mod tests {
 				"old.discord.media".into(),
 			),
 			stream_audio,
-		});
+		}
+	}
+
+	#[test]
+	fn a_vpn_switch_reconnects_the_call_without_join_or_leave_cues() {
+		let runtime = Runtime::new().unwrap();
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		state.gateway_connected = true;
+		state.start_call(Id(25), false).unwrap();
+		let request = state.voice.active.as_ref().unwrap().request;
+		let connected = voice::Event::Progress {
+			channel: Id(25),
+			request,
+			phase: Phase::Connected,
+		};
+		state.apply_voice(connected);
+		let mut manager = Voice::default();
+		let mut ui = ui::MessagingUi::default();
+		let ctx = egui::Context::default();
+		manager.live = Some(joined_live(&runtime, &state, request));
+
+		// The network changes, the call comes back, then the main gateway loses its session
+		// and the call has to come back once more.
+		for reason in [
+			"The network changed; reconnecting the call",
+			DROPPED_IN_OUTAGE,
+		] {
+			assert!(manager.fail_or_rejoin(&mut state, reason).is_none());
+			assert!(manager.live.is_none() && manager.rejoin.is_some());
+			assert!(!manager.leave_cue, "a reconnection is not a departure");
+			let mut live = joined_live(&runtime, &state, request);
+			live.cues = manager.new_cues(state.generation, Id(25), false);
+			assert_eq!(live.cues.poll(true, true, Id(1), &[]), None);
+			assert!(live.cues.joined);
+			manager.live = Some(live);
+			state.apply_voice(voice::Event::Progress {
+				channel: Id(25),
+				request,
+				phase: Phase::Connected,
+			});
+			assert!(manager.poll_rejoin(&mut state, &mut ui, &ctx).is_none());
+		}
+
+		// The leave a rejoin sends for itself is silent; hanging up meanwhile is not.
+		manager.fail_or_rejoin(&mut state, DROPPED_IN_OUTAGE);
+		manager.hang_up(&state);
+		assert!(!manager.leave_cue && manager.rejoin.is_some());
+		state.leave_call();
+		manager.hang_up(&state);
+		assert!(manager.leave_cue && manager.rejoin.is_none());
+		// The next call the user starts is announced again.
+		assert_eq!(
+			manager
+				.new_cues(state.generation, Id(25), false)
+				.poll(true, true, Id(1), &[]),
+			Some(Sound::UserJoin)
+		);
+	}
+
+	#[test]
+	fn mid_call_server_migration_hot_replaces_transport_without_leaving_channel() {
+		let runtime = Runtime::new().unwrap();
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		state.gateway_connected = true;
+		state.start_call(Id(25), false).unwrap();
+		state.voice.active.as_mut().unwrap().phase = Phase::Connected;
+		let request = state.voice.active.as_ref().unwrap().request;
+
+		let mut manager = Voice::default();
+		manager.live = Some(joined_live(&runtime, &state, request));
 
 		// Duplicate server event on the current revision is ignored without interrupting media.
 		let mut duplicate = Event::Voice(voice::Event::Server {

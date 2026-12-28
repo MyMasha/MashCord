@@ -170,7 +170,10 @@ pub(super) struct Screen {
 	/// Last viewer count and bounded viewer IDs Discord reported for the own stream.
 	viewers: Option<(Context, u16, Vec<Id>)>,
 	viewer_cue: bool,
+	/// The current share already played its start cue; a reconnection keeps this.
 	share_cued: bool,
+	/// The next start only brings back a share a reconnection ended.
+	restarting: bool,
 }
 impl Screen {
 	pub fn stop(&mut self) {
@@ -190,6 +193,10 @@ impl Screen {
 			.as_ref()
 			.map(|pending| pending.settings)
 			.or_else(|| self.live.as_ref().map(Live::wanted))
+	}
+	/// The next start resumes the share a reconnection ended, so it is not announced again.
+	pub fn restart_quietly(&mut self) {
+		self.restarting = self.share_cued;
 	}
 	/// Whether a share is running, starting or still closing.
 	pub fn active(&self) -> bool {
@@ -578,6 +585,7 @@ impl Screen {
 		}
 
 		if let Some(request) = ui.screen.request.take() {
+			let restarting = std::mem::take(&mut self.restarting);
 			match request {
 				ui::screen::Request::Start(settings) => {
 					let requested = ui.screen.context;
@@ -602,6 +610,7 @@ impl Screen {
 						self.status = "Previous screen share is still closing".into();
 						self.toast = Some((ui::design::Level::Warning, self.status.clone()));
 					} else if let Some(call) = valid {
+						self.share_cued = restarting;
 						self.sequence = self.sequence.wrapping_add(1).max(1);
 						let context = Context {
 							generation: call.generation,
@@ -652,7 +661,9 @@ impl Screen {
 				ui::screen::Request::Stop => {
 					// Discord cues the end of this device's own share, like its start.
 					let cue = model::notification_preferences::Sound::ScreenShareOff;
-					if self.live.is_some() && ui.notification_options.allows(cue) {
+					let announced =
+						self.live.is_some() || (self.pending.is_some() && self.share_cued);
+					if announced && ui.notification_options.allows(cue) {
 						ui.notification_preview = Some(cue);
 						ctx.request_repaint();
 					}
@@ -752,9 +763,6 @@ impl Screen {
 				ui.notification_preview = Some(cue);
 				ctx.request_repaint();
 			}
-		}
-		if self.live.is_none() {
-			self.share_cued = false;
 		}
 		if let Some(live) = &self.live {
 			let on_channel = state.selected == Some(live.context.channel);
@@ -1003,6 +1011,84 @@ mod tests {
 		assert_eq!(screen.shared().unwrap().height, 480);
 		// Without a running stream there is nothing to reconnect.
 		assert!(!screen.retry("Stream resume failed"));
+	}
+
+	#[test]
+	fn only_a_new_share_is_announced() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let ctx = egui::Context::default();
+		let mut state = test_support::demo_state();
+		state.demo = false;
+		let mut role = state.permissions.guilds[&Id(10)].roles.as_ref().unwrap()[0].clone();
+		role.bits |= model::permissions::STREAM;
+		state.apply(client_core::Envelope {
+			generation: state.generation,
+			event: Event::Permissions(client_core::permissions::Event::Role {
+				guild: Id(10),
+				role,
+			}),
+		});
+		state.start_call(Id(25), false).unwrap();
+		let active = state.voice.active.as_mut().unwrap();
+		active.phase = voice::Phase::Waiting;
+		let request = active.request;
+		let generation = state.generation;
+		let settings = Settings {
+			source: screen::SourceId::Display(1),
+			width: 1280,
+			height: 720,
+			fps: 30,
+			cursor: true,
+			audio: false,
+		};
+		let mut waiting = pending(
+			Context {
+				generation,
+				channel: Id(25),
+				request,
+				stream_request: 1,
+			},
+			settings,
+		);
+		waiting.not_before = Some(Instant::now() + Duration::from_secs(20));
+		// An announced share lost its connection and waits to reconnect.
+		let mut screen = Screen {
+			pending: Some(waiting),
+			share_cued: true,
+			..Screen::default()
+		};
+		let mut ui = ui::MessagingUi::default();
+		let mut poll = |screen: &mut Screen, start: bool| {
+			if start {
+				ui.screen.context = Some((generation, Id(25), request));
+				ui.screen.request = Some(ui::screen::Request::Start(settings));
+			}
+			let call = Call {
+				generation,
+				channel: Id(25),
+				request,
+				user: Id(1),
+				peer: None,
+				session: "synthetic-session",
+				identity: Identity::generate(),
+			};
+			screen.poll(&runtime, &state, &mut ui, &ctx, Some(call));
+		};
+		poll(&mut screen, false);
+		assert!(screen.pending.is_some() && screen.share_cued);
+		// The call left and joined again: the share starts over without its cue.
+		screen.stop();
+		poll(&mut screen, false);
+		screen.restart_quietly();
+		poll(&mut screen, true);
+		assert!(screen.pending.is_some() && screen.share_cued);
+		// A share the user starts is announced.
+		screen.stop();
+		poll(&mut screen, true);
+		assert!(screen.pending.is_some() && !screen.share_cued);
 	}
 
 	#[test]
